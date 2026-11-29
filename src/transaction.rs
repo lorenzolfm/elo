@@ -552,24 +552,33 @@ impl<'a> SpendingInput<'a> {
         assert!(lock_time >= 0);
         let transaction_lock_time = self.transaction.lock_time;
         let threshold = i64::from(LOCK_TIME_THRESHOLD);
-        let same_kind = (transaction_lock_time < LOCK_TIME_THRESHOLD) == (lock_time < threshold);
-        same_kind
-            && lock_time <= i64::from(transaction_lock_time)
-            && self.input().sequence != SEQUENCE_FINAL
+        if (transaction_lock_time < LOCK_TIME_THRESHOLD) != (lock_time < threshold) {
+            return false;
+        }
+        if lock_time > i64::from(transaction_lock_time) {
+            return false;
+        }
+        self.input().sequence != SEQUENCE_FINAL
     }
 
     pub(crate) fn check_sequence(self, sequence: i64) -> bool {
         assert!(sequence >= 0);
         assert!(sequence & i64::from(SEQUENCE_LOCK_TIME_DISABLE_FLAG) == 0);
         let input_sequence = self.input().sequence;
-        if self.transaction.version < 2 || input_sequence & SEQUENCE_LOCK_TIME_DISABLE_FLAG != 0 {
+        if self.transaction.version < 2 {
+            return false;
+        }
+        if input_sequence & SEQUENCE_LOCK_TIME_DISABLE_FLAG != 0 {
             return false;
         }
         let mask = i64::from(SEQUENCE_LOCK_TIME_FIELDS);
         let input_masked = i64::from(input_sequence) & mask;
         let masked = sequence & mask;
         let type_flag = i64::from(SEQUENCE_LOCK_TIME_TYPE_FLAG);
-        (input_masked < type_flag) == (masked < type_flag) && masked <= input_masked
+        if (input_masked < type_flag) != (masked < type_flag) {
+            return false;
+        }
+        masked <= input_masked
     }
 }
 

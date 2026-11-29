@@ -785,6 +785,7 @@ fn malformed_op_size(script: &[u8]) -> usize {
 }
 
 fn write_script_code(out: &mut Vec<u8>, script_code: &[u8]) {
+    assert!(script_code.len() <= SCRIPT_SIZE_MAX);
     let mut kept = Vec::with_capacity(script_code.len());
     let mut separators: usize = 0;
     let mut rest = script_code;
@@ -798,6 +799,7 @@ fn write_script_code(out: &mut Vec<u8>, script_code: &[u8]) {
                 break;
             }
         }
+        assert!(rest.len() < before.len());
     }
     assert!(kept.len() + separators <= script_code.len());
     crate::serialize::write_compact_size(out, script_code.len() - separators);
@@ -824,20 +826,28 @@ fn legacy_signature_hash(
         SignedOutputs::Single if index < outputs.len() => index + 1,
         SignedOutputs::Single => return SIGHASH_SINGLE_WITHOUT_OUTPUT,
     };
-    let (inputs_first, inputs_count) = if hash_type & SIGHASH_ANYONECANPAY == 0 {
-        (0, inputs.len())
-    } else {
+    let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
+    let (inputs_first, inputs_count) = if anyone_can_pay {
         (index, 1)
+    } else {
+        (0, inputs.len())
     };
+    assert!(inputs_first + inputs_count <= inputs.len());
+    assert!(outputs_count <= outputs.len());
     let mut bytes = Vec::new();
     transaction.version.encode(&mut bytes);
     crate::serialize::write_compact_size(&mut bytes, inputs_count);
+    let mut inputs_written: usize = 0;
     for (position, input) in inputs
         .iter()
         .enumerate()
         .skip(inputs_first)
         .take(inputs_count)
     {
+        if anyone_can_pay {
+            assert_eq!(position, index);
+        }
+        inputs_written += 1;
         input.previous_output.encode(&mut bytes);
         if position == index {
             write_script_code(&mut bytes, script_code);
@@ -851,6 +861,7 @@ fn legacy_signature_hash(
             sequence.encode(&mut bytes);
         }
     }
+    assert_eq!(inputs_written, inputs_count);
     crate::serialize::write_compact_size(&mut bytes, outputs_count);
     for (position, output) in outputs[..outputs_count].iter().enumerate() {
         if signed_outputs == SignedOutputs::Single && position != index {
@@ -882,7 +893,9 @@ fn push_encoding(data: &[u8]) -> Vec<u8> {
 }
 
 fn find_and_delete(script: &[u8], data: &[u8]) -> Vec<u8> {
+    assert!(script.len() <= SCRIPT_SIZE_MAX);
     let pattern = push_encoding(data);
+    assert!(!pattern.is_empty());
     let mut result = Vec::with_capacity(script.len());
     let mut rest = script;
     loop {
@@ -894,6 +907,7 @@ fn find_and_delete(script: &[u8], data: &[u8]) -> Vec<u8> {
             result.extend_from_slice(before);
             break;
         }
+        assert!(rest.len() < before.len());
         result.extend_from_slice(&before[..before.len() - rest.len()]);
     }
     assert!(result.len() <= script.len());
@@ -913,7 +927,10 @@ fn is_valid_signature_encoding(signature: &[u8]) -> bool {
     let Some((_, der)) = signature.split_last() else {
         return false;
     };
-    if !(SIGNATURE_DER_SIZE_MIN..=SIGNATURE_DER_SIZE_MAX).contains(&der.len()) {
+    if der.len() < SIGNATURE_DER_SIZE_MIN {
+        return false;
+    }
+    if der.len() > SIGNATURE_DER_SIZE_MAX {
         return false;
     }
     let [DER_SEQUENCE, length, DER_INTEGER, r_length, ref rest @ ..] = *der else {
@@ -928,14 +945,25 @@ fn is_valid_signature_encoding(signature: &[u8]) -> bool {
     let [DER_INTEGER, s_length, ref s @ ..] = *rest else {
         return false;
     };
-    usize::from(s_length) == s.len() && is_der_integer(r) && is_der_integer(s)
+    if usize::from(s_length) != s.len() {
+        return false;
+    }
+    assert_eq!(r.len() + s.len() + 6, der.len());
+    is_der_integer(r) && is_der_integer(s)
 }
 
 fn check_signature_encoding(signature: &[u8], flags: ScriptFlags) -> Result<(), ScriptError> {
-    if flags.dersig && !signature.is_empty() && !is_valid_signature_encoding(signature) {
-        return Err(ScriptError::SigDer);
+    if !flags.dersig {
+        return Ok(());
     }
-    Ok(())
+    if signature.is_empty() {
+        return Ok(());
+    }
+    if is_valid_signature_encoding(signature) {
+        Ok(())
+    } else {
+        Err(ScriptError::SigDer)
+    }
 }
 
 fn check_ecdsa_signature(
