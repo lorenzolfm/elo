@@ -48,9 +48,11 @@ const WITNESS_PROGRAM_SIZE_MIN: usize = 2;
 
 const WITNESS_PROGRAM_SIZE_MAX: usize = 40;
 
+const WITNESS_V0_KEYHASH_PUSH: u8 = 20;
+
 const P2WPKH_SCRIPT_CODE_SIZE: usize = 25;
 
-const WITNESS_V0_SIGHASH_FIXED_SIZE: usize = 156;
+const WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED: usize = 156;
 
 const _: () = assert!(SCRIPT_NUM_OPERAND_MAX == 2_147_483_647);
 const _: () = assert!(SCRIPT_NUM_RESULT_MAX < 1 << (8 * SCRIPT_NUM_SIZE_MAX));
@@ -67,11 +69,13 @@ const _: () = assert!(MULTISIG_PUBKEYS_COUNT_MAX < OPS_COUNT_MAX);
 const _: () = assert!(SIGNATURE_DER_SIZE_MAX < ELEMENT_SIZE_MAX);
 const _: () = assert!(SIGHASH_ANYONECANPAY & ECDSA_SIGHASH_OUTPUTS_BITS == 0);
 const _: () = assert!(WITNESS_PROGRAM_SIZE_MIN <= WITNESS_V0_KEYHASH_SIZE);
+const _: () = assert!(WITNESS_V0_KEYHASH_PUSH as usize == WITNESS_V0_KEYHASH_SIZE);
 const _: () = assert!(WITNESS_V0_KEYHASH_SIZE < WITNESS_V0_SCRIPTHASH_SIZE);
 const _: () = assert!(WITNESS_V0_SCRIPTHASH_SIZE <= WITNESS_PROGRAM_SIZE_MAX);
 const _: () = assert!(WITNESS_PROGRAM_SIZE_MAX < OP_PUSHDATA1 as usize);
 const _: () = assert!(P2WPKH_SCRIPT_CODE_SIZE == 1 + 1 + 1 + WITNESS_V0_KEYHASH_SIZE + 1 + 1);
-const _: () = assert!(WITNESS_V0_SIGHASH_FIXED_SIZE == 4 + 32 + 32 + 36 + 8 + 4 + 32 + 4 + 4);
+const _: () =
+    assert!(WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED == 4 + 32 + 32 + 36 + 8 + 4 + 32 + 4 + 4);
 
 pub(crate) const OP_0: u8 = 0x00;
 
@@ -938,7 +942,7 @@ fn witness_v0_signature_hash(
             .map_or([0; 32], |output| hash_of_each(std::iter::once(output))),
         SignedOutputs::None => [0; 32],
     };
-    let size = WITNESS_V0_SIGHASH_FIXED_SIZE
+    let size = WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED
         + crate::serialize::compact_size_length(script_code.len())
         + script_code.len();
     let mut bytes = Vec::with_capacity(size);
@@ -963,23 +967,23 @@ fn legacy_signature_hash(
 ) -> [u8; 32] {
     let transaction = spending.transaction();
     let index = spending.index();
-    let inputs_len = transaction.inputs_count().get();
-    let outputs_len = transaction.outputs().len().get();
+    let inputs_count_all = transaction.inputs_count().get();
+    let outputs_count_all = transaction.outputs().len().get();
     let signed_outputs = signed_outputs(hash_type);
     let outputs_count = match signed_outputs {
-        SignedOutputs::All => outputs_len,
+        SignedOutputs::All => outputs_count_all,
         SignedOutputs::None => 0,
-        SignedOutputs::Single if index < outputs_len => index + 1,
+        SignedOutputs::Single if index < outputs_count_all => index + 1,
         SignedOutputs::Single => return SIGHASH_SINGLE_WITHOUT_OUTPUT,
     };
     let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
     let (inputs_first, inputs_count) = if anyone_can_pay {
         (index, 1)
     } else {
-        (0, inputs_len)
+        (0, inputs_count_all)
     };
-    assert!(inputs_first + inputs_count <= inputs_len);
-    assert!(outputs_count <= outputs_len);
+    assert!(inputs_first + inputs_count <= inputs_count_all);
+    assert!(outputs_count <= outputs_count_all);
     let mut bytes = Vec::new();
     transaction.version().encode(&mut bytes);
     crate::serialize::write_compact_size(&mut bytes, inputs_count);
@@ -1316,7 +1320,7 @@ fn eval_script(
     checker: Checker<'_>,
 ) -> Result<ScriptOps, ScriptError> {
     assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
-    let stack_count_max = stack.len().max(STACK_COUNT_MAX);
+    let stack_count_unchecked_max = stack.len().max(STACK_COUNT_MAX);
     let mut script = script.as_slice();
     let mut script_code = script;
     let mut conditions = Conditions::default();
@@ -1379,7 +1383,7 @@ fn eval_script(
             OP_CHECKSEQUENCEVERIFY => check_sequence_verify(stack, checker)?,
             _ => operation(opcode, stack, &mut altstack)?,
         }
-        assert!(stack.len() + altstack.len() <= stack_count_max + STACK_GROWTH_MAX);
+        assert!(stack.len() + altstack.len() <= stack_count_unchecked_max + STACK_GROWTH_MAX);
         if stack.len() + altstack.len() > STACK_COUNT_MAX {
             return Err(ScriptError::StackSize);
         }
@@ -1404,10 +1408,12 @@ fn pop_true(stack: &mut Vec<element::Element>) -> Result<(), ScriptError> {
 }
 
 fn witness_stack(items: &[&[u8]]) -> Result<Vec<element::Element>, ScriptError> {
-    items
+    let stack: Vec<element::Element> = items
         .iter()
         .map(|item| element::Element::new(item))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(stack.len(), items.len());
+    Ok(stack)
 }
 
 fn execute_witness_script(
@@ -1428,7 +1434,7 @@ fn p2wpkh_script_code(hash: [u8; WITNESS_V0_KEYHASH_SIZE]) -> [u8; P2WPKH_SCRIPT
     let [dup, hash160, size, middle @ .., equal_verify, checksig] = &mut script;
     *dup = OP_DUP;
     *hash160 = OP_HASH160;
-    *size = u8::try_from(WITNESS_V0_KEYHASH_SIZE).unwrap_or(u8::MAX);
+    *size = WITNESS_V0_KEYHASH_PUSH;
     middle.copy_from_slice(&hash);
     *equal_verify = OP_EQUALVERIFY;
     *checksig = OP_CHECKSIG;
@@ -1455,7 +1461,6 @@ fn verify_witness_program(
                 return Err(ScriptError::WitnessProgramMismatch);
             }
             let stack = witness_stack(&items)?;
-            assert_eq!(stack.len(), items.len());
             execute_witness_script(stack, bounded_script::BoundedScript::new(script)?, checker)
         }
         WitnessProgram::KeyHash(hash) => {
@@ -1464,7 +1469,6 @@ fn verify_witness_program(
                 return Err(ScriptError::WitnessProgramMismatch);
             }
             let stack = witness_stack(&items)?;
-            assert_eq!(stack.len(), 2);
             let script_code = p2wpkh_script_code(hash);
             execute_witness_script(
                 stack,
@@ -1477,12 +1481,19 @@ fn verify_witness_program(
     }
 }
 
+enum WitnessProgramSource {
+    ScriptPubKey,
+    RedeemScript(element::Element),
+}
+
 fn verify_bounded(
     spending: crate::transaction::SpendingInput<'_>,
     script_pubkey: bounded_script::BoundedScript<'_>,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    assert!(flags.p2sh || !flags.witness);
+    if flags.witness {
+        assert!(flags.p2sh);
+    }
     let checker = Checker {
         spending,
         flags,
@@ -1492,18 +1503,11 @@ fn verify_bounded(
     let script_sig = bounded_script::BoundedScript::new(script_sig_bytes)?;
     let mut stack: Vec<element::Element> = Vec::new();
     let sig_ops = eval_script(&mut stack, script_sig, checker)?;
-    let program = match flags.p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
+    let source = match flags.p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
         None => {
             eval_script(&mut stack, script_pubkey, checker)?;
             pop_true(&mut stack)?;
-            let program = flags
-                .witness
-                .then(|| witness_program(script_pubkey.as_slice()))
-                .flatten();
-            if program.is_some() && !script_sig_bytes.is_empty() {
-                return Err(ScriptError::WitnessMalleated);
-            }
-            program
+            WitnessProgramSource::ScriptPubKey
         }
         Some(expected_hash) => {
             if stack.len() == STACK_COUNT_MAX {
@@ -1525,23 +1529,36 @@ fn verify_bounded(
                 checker,
             )?;
             pop_true(&mut stack)?;
-            let program = flags
-                .witness
-                .then(|| witness_program(redeem_script.as_slice()))
-                .flatten();
-            if program.is_some() && script_sig_bytes != push_encoding(&redeem_script) {
-                return Err(ScriptError::WitnessMalleatedP2sh);
-            }
-            program
+            WitnessProgramSource::RedeemScript(redeem_script)
         }
     };
-    match program {
-        Some(program) => verify_witness_program(program, spending, flags),
-        None if flags.witness && !spending.input().witness().is_empty() => {
-            Err(ScriptError::WitnessUnexpected)
-        }
-        None => Ok(()),
+    if !flags.witness {
+        return Ok(());
     }
+    let program_script = match &source {
+        WitnessProgramSource::ScriptPubKey => script_pubkey.as_slice(),
+        WitnessProgramSource::RedeemScript(redeem_script) => redeem_script.as_slice(),
+    };
+    let Some(program) = witness_program(program_script) else {
+        return if spending.input().witness().is_empty() {
+            Ok(())
+        } else {
+            Err(ScriptError::WitnessUnexpected)
+        };
+    };
+    match source {
+        WitnessProgramSource::ScriptPubKey => {
+            if !script_sig_bytes.is_empty() {
+                return Err(ScriptError::WitnessMalleated);
+            }
+        }
+        WitnessProgramSource::RedeemScript(redeem_script) => {
+            if script_sig_bytes != push_encoding(&redeem_script) {
+                return Err(ScriptError::WitnessMalleatedP2sh);
+            }
+        }
+    }
+    verify_witness_program(program, spending, flags)
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
