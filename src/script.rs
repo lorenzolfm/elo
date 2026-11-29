@@ -221,12 +221,48 @@ const _: () = assert!(OP_16 == OP_1_OFFSET + 16);
 const _: () = assert!(OP_1NEGATE + 1 == OP_1_OFFSET);
 const _: () = assert!(P2SH_HASH_SIZE < OP_PUSHDATA1);
 
-pub(crate) fn is_p2sh(script: &[u8]) -> bool {
-    assert!(script.len() <= SCRIPT_SIZE_MAX);
-    match script {
-        [OP_HASH160, P2SH_HASH_SIZE, .., OP_EQUAL] => script.len() == P2SH_SCRIPT_SIZE,
-        _ => false,
+mod bounded_script {
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct BoundedScript<'a>(&'a [u8]);
+
+    impl<'a> BoundedScript<'a> {
+        pub(super) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
+            if bytes.len() > super::SCRIPT_SIZE_MAX {
+                return Err(super::ScriptError::ScriptSize);
+            }
+            Ok(BoundedScript(bytes))
+        }
+
+        pub(super) fn from_spendable(
+            script: &'a crate::transaction::SpendableScript,
+        ) -> BoundedScript<'a> {
+            let bytes = script.as_slice();
+            assert!(bytes.len() <= super::SCRIPT_SIZE_MAX);
+            BoundedScript(bytes)
+        }
+
+        pub(super) fn from_element(element: &'a super::element::Element) -> BoundedScript<'a> {
+            const { assert!(super::ELEMENT_SIZE_MAX <= super::SCRIPT_SIZE_MAX) };
+            BoundedScript(element.as_slice())
+        }
+
+        pub(super) fn as_slice(self) -> &'a [u8] {
+            assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
+            self.0
+        }
     }
+}
+
+fn p2sh_hash(script: bounded_script::BoundedScript<'_>) -> Option<[u8; P2SH_HASH_SIZE as usize]> {
+    let bytes: &[u8; P2SH_SCRIPT_SIZE] = script.as_slice().try_into().ok()?;
+    match bytes {
+        [OP_HASH160, P2SH_HASH_SIZE, hash @ .., OP_EQUAL] => Some(*hash),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_p2sh(script: &crate::transaction::SpendableScript) -> bool {
+    p2sh_hash(bounded_script::BoundedScript::from_spendable(script)).is_some()
 }
 
 #[cfg(test)]
@@ -236,7 +272,13 @@ pub(crate) fn p2sh_script(hash: [u8; P2SH_HASH_SIZE as usize]) -> Vec<u8> {
     script.push(P2SH_HASH_SIZE);
     script.extend_from_slice(&hash);
     script.push(OP_EQUAL);
-    assert!(is_p2sh(&script));
+    assert_eq!(
+        p2sh_hash(
+            bounded_script::BoundedScript::new(&script)
+                .expect("P2SH script fits in SCRIPT_SIZE_MAX")
+        ),
+        Some(hash)
+    );
     script
 }
 
@@ -669,11 +711,18 @@ fn operation(
     }
 }
 
-fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(), ScriptError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptOps {
+    PushOnly,
+    HasNonPush,
+}
+
+fn eval_script(
+    stack: &mut Vec<element::Element>,
+    script: bounded_script::BoundedScript<'_>,
+) -> Result<ScriptOps, ScriptError> {
     assert!(stack.len() <= STACK_COUNT_MAX);
-    if script.len() > SCRIPT_SIZE_MAX {
-        return Err(ScriptError::ScriptSize);
-    }
+    let mut script = script.as_slice();
     let mut conditions = Conditions::default();
     let mut altstack: Vec<element::Element> = Vec::new();
     let mut ops_count: usize = 0;
@@ -722,66 +771,49 @@ fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(
     if !conditions.is_empty() {
         return Err(ScriptError::UnbalancedConditional);
     }
-    Ok(())
-}
-
-fn is_push_only(mut script: &[u8]) -> bool {
-    assert!(script.len() <= SCRIPT_SIZE_MAX);
-    while !script.is_empty() {
-        let length_before = script.len();
-        let (opcode, _) = next_op(&mut script).expect("eval_script already decoded script_sig");
-        assert!(script.len() < length_before);
-        if opcode > OP_16 {
-            return false;
-        }
+    if ops_count == 0 {
+        Ok(ScriptOps::PushOnly)
+    } else {
+        Ok(ScriptOps::HasNonPush)
     }
-    true
 }
 
-fn require_true(stack: &[element::Element]) -> Result<(), ScriptError> {
+fn pop_true(stack: &mut Vec<element::Element>) -> Result<(), ScriptError> {
     assert!(stack.len() <= STACK_COUNT_MAX);
-    match stack.last() {
+    match stack.pop() {
         Some(top) if cast_to_bool(top.as_slice()) => Ok(()),
         Some(_) | None => Err(ScriptError::EvalFalse),
     }
 }
 
-fn verify_bytes(
-    script_sig: &[u8],
-    script_pubkey: &[u8],
+fn verify_after_sig(
+    stack: &mut Vec<element::Element>,
+    sig_ops: ScriptOps,
+    script_pubkey: bounded_script::BoundedScript<'_>,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    let mut stack: Vec<element::Element> = Vec::new();
-    eval_script(&mut stack, script_sig)?;
-    if script_pubkey.len() > SCRIPT_SIZE_MAX {
-        return Err(ScriptError::ScriptSize);
-    }
-    let run_p2sh = flags.p2sh && is_p2sh(script_pubkey);
-    let redeem_script = if run_p2sh {
-        stack.last().cloned()
-    } else {
-        None
+    assert!(stack.len() <= STACK_COUNT_MAX);
+    let Some(expected_hash) = flags.p2sh.then(|| p2sh_hash(script_pubkey)).flatten() else {
+        eval_script(stack, script_pubkey)?;
+        return pop_true(stack);
     };
-    let stack_len_before = stack.len();
-    eval_script(&mut stack, script_pubkey)?;
-    require_true(&stack)?;
-    if run_p2sh {
-        if !is_push_only(script_sig) {
-            return Err(ScriptError::SigPushOnly);
-        }
-        let redeem_script = redeem_script.expect("P2SH script_pubkey requires a non-empty stack");
-        assert_eq!(stack.len(), stack_len_before);
-        let matched = stack
-            .pop()
-            .expect("require_true verified a non-empty stack");
-        assert!(cast_to_bool(matched.as_slice()));
-        assert!(stack.len() < STACK_COUNT_MAX);
-        eval_script(&mut stack, redeem_script.as_slice())?;
-        require_true(&stack)?;
-    } else {
-        assert!(redeem_script.is_none());
+    if stack.len() == STACK_COUNT_MAX {
+        return Err(ScriptError::StackSize);
     }
-    Ok(())
+    let redeem_script = pop_element(stack)?;
+    let actual_hash = bitcoin_hashes::hash160::Hash::hash(redeem_script.as_slice()).to_byte_array();
+    if actual_hash != expected_hash {
+        return Err(ScriptError::EvalFalse);
+    }
+    match sig_ops {
+        ScriptOps::PushOnly => {}
+        ScriptOps::HasNonPush => return Err(ScriptError::SigPushOnly),
+    }
+    eval_script(
+        stack,
+        bounded_script::BoundedScript::from_element(&redeem_script),
+    )?;
+    pop_true(stack)
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -790,8 +822,30 @@ pub(crate) fn verify_script(
     script_pubkey: &crate::transaction::SpendableScript,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    assert!(script_pubkey.as_slice().len() <= SCRIPT_SIZE_MAX);
-    verify_bytes(script_sig, script_pubkey.as_slice(), flags)
+    let mut stack: Vec<element::Element> = Vec::new();
+    let sig_ops = eval_script(&mut stack, bounded_script::BoundedScript::new(script_sig)?)?;
+    verify_after_sig(
+        &mut stack,
+        sig_ops,
+        bounded_script::BoundedScript::from_spendable(script_pubkey),
+        flags,
+    )
+}
+
+#[cfg(test)]
+fn verify_bytes(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: ScriptFlags,
+) -> Result<(), ScriptError> {
+    let mut stack: Vec<element::Element> = Vec::new();
+    let sig_ops = eval_script(&mut stack, bounded_script::BoundedScript::new(script_sig)?)?;
+    verify_after_sig(
+        &mut stack,
+        sig_ops,
+        bounded_script::BoundedScript::new(script_pubkey)?,
+        flags,
+    )
 }
 
 #[cfg(test)]
