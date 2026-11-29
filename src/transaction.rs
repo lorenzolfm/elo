@@ -1938,12 +1938,7 @@ mod tests {
             20
         );
 
-        let p2sh_script = || {
-            let mut script = vec![0xa9, 20];
-            script.extend_from_slice(&[0x11; 20]);
-            script.push(0x87);
-            script
-        };
+        let p2sh_script = || crate::script::p2sh_script([0x11; 20]);
         let witness_from = |items: &[&[u8]]| {
             let mut bytes = Vec::new();
             crate::serialize::write_compact_size(&mut bytes, items.len());
