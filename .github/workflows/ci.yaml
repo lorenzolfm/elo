@@ -78,17 +78,18 @@ jobs:
           attic="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#attic-client)/bin/attic"
           "$attic" login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
           nix path-info --all | grep -v '\.drv$' > "$RUNNER_TEMP/attic-paths"
-          for attempt in 1 2 3; do
+          for pause in 0 5 5; do
+            sleep "$pause"
             if timeout 80 "$attic" push homelab:main --stdin < "$RUNNER_TEMP/attic-paths"; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "Attic push attempt $attempt failed."
-            sleep 5
+            echo "An Attic push attempt failed."
           done
           exit 1
 
-      - if: ${{ !cancelled() && steps.attic.outcome == 'failure' }}
-        run: echo "::warning title=Attic push failed::The cache did not take the store paths of this job."
+      - if: ${{ !cancelled() && !github.event.pull_request.head.repo.fork && steps.attic.outputs.pushed != 'true' }}
+        run: echo "::warning title=Attic cache not filled::The cache did not take the store paths of this job."
 
   mutants:
     name: mutants (${{ strategy.job-index }}/${{ strategy.job-total }})
@@ -111,6 +112,15 @@ jobs:
           git -c core.quotePath=false diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
           nix develop --command cargo mutants --in-diff "$RUNNER_TEMP/pull-request.diff" \
             --shard "${{ strategy.job-index }}/${{ strategy.job-total }}" --jobs 2
+
+  mutants-all:
+    name: mutants
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: mutants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.mutants.result }}" = success
 
   fuzz-image:
     name: fuzz image
