@@ -4,7 +4,9 @@ const ELEMENT_SIZE_MAX: usize = 520;
 
 const OPS_COUNT_MAX: usize = 201;
 
-const STACK_SIZE_MAX: usize = 1000;
+const STACK_COUNT_MAX: usize = 1000;
+
+const STACK_GROWTH_MAX: usize = 3;
 
 const SCRIPT_NUM_SIZE_MAX: usize = 4;
 
@@ -15,8 +17,9 @@ const SCRIPT_NUM_RESULT_MAX: i64 = 2 * SCRIPT_NUM_OPERAND_MAX;
 const _: () = assert!(SCRIPT_NUM_OPERAND_MAX == 2_147_483_647);
 const _: () = assert!(SCRIPT_NUM_RESULT_MAX < 1 << (8 * SCRIPT_NUM_SIZE_MAX));
 const _: () = assert!(ELEMENT_SIZE_MAX <= SCRIPT_SIZE_MAX);
-const _: () = assert!(STACK_SIZE_MAX <= u16::MAX as usize);
-const _: () = assert!(STACK_SIZE_MAX as i64 <= SCRIPT_NUM_RESULT_MAX);
+const _: () = assert!(ELEMENT_SIZE_MAX <= STACK_COUNT_MAX);
+const _: () = assert!(STACK_COUNT_MAX <= u16::MAX as usize);
+const _: () = assert!(STACK_COUNT_MAX as i64 <= SCRIPT_NUM_RESULT_MAX);
 
 pub(crate) const OP_0: u8 = 0x00;
 
@@ -269,7 +272,7 @@ impl Conditions {
     }
 
     fn push(&mut self, value: bool) {
-        assert!(self.depth < SCRIPT_SIZE_MAX);
+        assert!(self.depth < OPS_COUNT_MAX);
         if self.first_false.is_none() && !value {
             self.first_false = Some(self.depth);
         }
@@ -281,6 +284,9 @@ impl Conditions {
             .depth
             .checked_sub(1)
             .ok_or(ScriptError::UnbalancedConditional)?;
+        if let Some(first) = self.first_false {
+            assert!(first <= top);
+        }
         match self.first_false {
             None => self.first_false = Some(top),
             Some(first) if first == top => self.first_false = None,
@@ -294,6 +300,9 @@ impl Conditions {
             .depth
             .checked_sub(1)
             .ok_or(ScriptError::UnbalancedConditional)?;
+        if let Some(first) = self.first_false {
+            assert!(first <= top);
+        }
         if self.first_false == Some(top) {
             self.first_false = None;
         }
@@ -351,17 +360,15 @@ fn script_num_element(value: i64) -> Vec<u8> {
 }
 
 fn count_element(count: usize) -> Vec<u8> {
-    assert!(count <= STACK_SIZE_MAX);
-    script_num_element(i64::from(
-        u16::try_from(count).expect("a count is at most STACK_SIZE_MAX"),
-    ))
+    assert!(count <= STACK_COUNT_MAX);
+    script_num_element(i64::from(u16::try_from(count).unwrap_or(u16::MAX)))
 }
 
-fn pop(stack: &mut Vec<Vec<u8>>) -> Result<Vec<u8>, ScriptError> {
+fn pop_element(stack: &mut Vec<Vec<u8>>) -> Result<Vec<u8>, ScriptError> {
     stack.pop().ok_or(ScriptError::InvalidStackOperation)
 }
 
-fn from_top(stack: &[Vec<u8>], count: usize) -> Result<usize, ScriptError> {
+fn index_from_top(stack: &[Vec<u8>], count: usize) -> Result<usize, ScriptError> {
     stack
         .len()
         .checked_sub(count)
@@ -369,13 +376,13 @@ fn from_top(stack: &[Vec<u8>], count: usize) -> Result<usize, ScriptError> {
 }
 
 fn operands(stack: &mut Vec<Vec<u8>>) -> Result<(i64, i64), ScriptError> {
-    let second = pop(stack)?;
-    let first = pop(stack)?;
+    let second = pop_element(stack)?;
+    let first = pop_element(stack)?;
     Ok((script_num(&first)?, script_num(&second)?))
 }
 
 fn unary(stack: &mut Vec<Vec<u8>>, operation: impl FnOnce(i64) -> i64) -> Result<(), ScriptError> {
-    let operand = script_num(&pop(stack)?)?;
+    let operand = script_num(&pop_element(stack)?)?;
     stack.push(script_num_element(operation(operand)));
     Ok(())
 }
@@ -393,7 +400,7 @@ fn hash(
     stack: &mut Vec<Vec<u8>>,
     digest: impl FnOnce(&[u8]) -> Vec<u8>,
 ) -> Result<(), ScriptError> {
-    let element = pop(stack)?;
+    let element = pop_element(stack)?;
     stack.push(digest(&element));
     Ok(())
 }
@@ -425,53 +432,53 @@ fn stack_operation(
     altstack: &mut Vec<Vec<u8>>,
 ) -> Result<(), ScriptError> {
     match opcode {
-        OP_TOALTSTACK => altstack.push(pop(stack)?),
+        OP_TOALTSTACK => altstack.push(pop_element(stack)?),
         OP_FROMALTSTACK => stack.push(
             altstack
                 .pop()
                 .ok_or(ScriptError::InvalidAltstackOperation)?,
         ),
         OP_2DROP => {
-            from_top(stack, 2)?;
-            stack.truncate(stack.len() - 2);
+            let start = index_from_top(stack, 2)?;
+            stack.truncate(start);
         }
-        OP_2DUP => stack.extend_from_within(from_top(stack, 2)?..),
-        OP_3DUP => stack.extend_from_within(from_top(stack, 3)?..),
+        OP_2DUP => stack.extend_from_within(index_from_top(stack, 2)?..),
+        OP_3DUP => stack.extend_from_within(index_from_top(stack, 3)?..),
         OP_2OVER => {
-            let start = from_top(stack, 4)?;
+            let start = index_from_top(stack, 4)?;
             stack.extend_from_within(start..start + 2);
         }
         OP_2ROT => {
-            let start = from_top(stack, 6)?;
+            let start = index_from_top(stack, 6)?;
             stack[start..].rotate_left(2);
         }
         OP_2SWAP => {
-            let start = from_top(stack, 4)?;
+            let start = index_from_top(stack, 4)?;
             stack[start..].rotate_left(2);
         }
         OP_IFDUP => {
-            let top = from_top(stack, 1)?;
+            let top = index_from_top(stack, 1)?;
             if cast_to_bool(&stack[top]) {
                 stack.extend_from_within(top..);
             }
         }
         OP_DEPTH => stack.push(count_element(stack.len())),
         OP_DROP => {
-            pop(stack)?;
+            pop_element(stack)?;
         }
-        OP_DUP => stack.extend_from_within(from_top(stack, 1)?..),
+        OP_DUP => stack.extend_from_within(index_from_top(stack, 1)?..),
         OP_NIP => {
-            stack.remove(from_top(stack, 2)?);
+            stack.remove(index_from_top(stack, 2)?);
         }
         OP_OVER => {
-            let start = from_top(stack, 2)?;
+            let start = index_from_top(stack, 2)?;
             stack.extend_from_within(start..start + 1);
         }
         OP_PICK | OP_ROLL => {
-            from_top(stack, 2)?;
-            let depth = script_num(&pop(stack)?)?;
-            let depth = usize::try_from(depth).map_err(|_| ScriptError::InvalidStackOperation)?;
-            let index = from_top(stack, depth + 1)?;
+            index_from_top(stack, 2)?;
+            let offset = usize::try_from(script_num(&pop_element(stack)?)?)
+                .map_err(|_| ScriptError::InvalidStackOperation)?;
+            let index = index_from_top(stack, offset + 1)?;
             if opcode == OP_ROLL {
                 stack[index..].rotate_left(1);
             } else {
@@ -479,20 +486,20 @@ fn stack_operation(
             }
         }
         OP_ROT => {
-            let start = from_top(stack, 3)?;
+            let start = index_from_top(stack, 3)?;
             stack[start..].rotate_left(1);
         }
         OP_SWAP => {
-            let start = from_top(stack, 2)?;
+            let start = index_from_top(stack, 2)?;
             stack.swap(start, start + 1);
         }
         OP_TUCK => {
-            let start = from_top(stack, 2)?;
+            let start = index_from_top(stack, 2)?;
             let top = stack[start + 1].clone();
             stack.insert(start, top);
         }
         OP_SIZE => {
-            let top = from_top(stack, 1)?;
+            let top = index_from_top(stack, 1)?;
             stack.push(count_element(stack[top].len()));
         }
         _ => return Err(ScriptError::BadOpcode),
@@ -515,7 +522,7 @@ fn operation(
         OP_NOP | OP_NOP1 | OP_NOP4 | OP_NOP5 | OP_NOP6 | OP_NOP7 | OP_NOP8 | OP_NOP9 | OP_NOP10
         | OP_CODESEPARATOR => Ok(()),
         OP_VERIFY => {
-            if cast_to_bool(&pop(stack)?) {
+            if cast_to_bool(&pop_element(stack)?) {
                 Ok(())
             } else {
                 Err(ScriptError::Verify)
@@ -523,8 +530,8 @@ fn operation(
         }
         OP_RETURN => Err(ScriptError::OpReturn),
         OP_EQUAL | OP_EQUALVERIFY => {
-            let second = pop(stack)?;
-            let first = pop(stack)?;
+            let second = pop_element(stack)?;
+            let first = pop_element(stack)?;
             if opcode == OP_EQUAL {
                 stack.push(script_num_element(i64::from(first == second)));
                 Ok(())
@@ -561,7 +568,7 @@ fn operation(
         OP_MIN => binary(stack, i64::min),
         OP_MAX => binary(stack, i64::max),
         OP_WITHIN => {
-            let max = pop(stack)?;
+            let max = pop_element(stack)?;
             let (value, min) = operands(stack)?;
             let max = script_num(&max)?;
             stack.push(script_num_element(i64::from(min <= value && value < max)));
@@ -603,7 +610,12 @@ fn operation(
 }
 
 fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), ScriptError> {
-    assert!(stack.len() <= STACK_SIZE_MAX);
+    assert!(stack.len() <= STACK_COUNT_MAX);
+    assert!(
+        stack
+            .iter()
+            .all(|element| element.len() <= ELEMENT_SIZE_MAX)
+    );
     if script.len() > SCRIPT_SIZE_MAX {
         return Err(ScriptError::ScriptSize);
     }
@@ -635,7 +647,11 @@ fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), Script
                 }
             }
             OP_IF | OP_NOTIF => {
-                let value = executing && cast_to_bool(&pop(stack)?) == (opcode == OP_IF);
+                let value = if executing {
+                    cast_to_bool(&pop_element(stack)?) == (opcode == OP_IF)
+                } else {
+                    false
+                };
                 conditions.push(value);
             }
             OP_VERIF | OP_VERNOTIF => return Err(ScriptError::BadOpcode),
@@ -647,7 +663,8 @@ fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), Script
                 }
             }
         }
-        if stack.len() + altstack.len() > STACK_SIZE_MAX {
+        assert!(stack.len() + altstack.len() <= STACK_COUNT_MAX + STACK_GROWTH_MAX);
+        if stack.len() + altstack.len() > STACK_COUNT_MAX {
             return Err(ScriptError::StackSize);
         }
         assert!(stack.last().is_none_or(|top| top.len() <= ELEMENT_SIZE_MAX));
@@ -680,9 +697,12 @@ mod tests {
     }
 
     fn script_of_size(size: usize) -> Vec<u8> {
+        let element_size = u16::try_from(super::ELEMENT_SIZE_MAX).unwrap();
+        let push_and_drop_size = 1 + size_of::<u16>() + super::ELEMENT_SIZE_MAX + 1;
         let mut script = Vec::new();
-        while script.len() + 524 < size {
-            script.extend_from_slice(&[super::OP_PUSHDATA2, 0x08, 0x02]);
+        while script.len() + push_and_drop_size < size {
+            script.push(super::OP_PUSHDATA2);
+            script.extend_from_slice(&element_size.to_le_bytes());
             script.extend_from_slice(&[0xaa; super::ELEMENT_SIZE_MAX]);
             script.push(super::OP_DROP);
         }
