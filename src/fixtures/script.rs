@@ -1,6 +1,14 @@
 pub(crate) type Vector = (&'static str, &'static str, &'static str);
 
-pub(crate) static VALID: [Vector; 607] = [
+pub(crate) type WitnessVector = (
+    &'static str,
+    &'static [&'static str],
+    i64,
+    &'static str,
+    &'static str,
+);
+
+pub(crate) static VALID: [Vector; 609] = [
     ("P2SH", "", "740087"),
     ("P2SH", "5152", "52885187"),
     ("P2SH", "51", ""),
@@ -1628,7 +1636,7 @@ pub(crate) static VALID: [Vector; 607] = [
         "a91431edc23bdafda4639e669f89ad6b2318dd79d03287",
     ),
     (
-        "P2SH",
+        "P2SH,WITNESS",
         concat!(
             "47304402202f7505132be14872581f35d74b759212d9da40482653f1ffa3116c",
             "3294a4a51702206adbf347a2240ca41c66522b1a22a41693610b76a8e7770645",
@@ -1638,31 +1646,33 @@ pub(crate) static VALID: [Vector; 607] = [
         ),
         "a91431edc23bdafda4639e669f89ad6b2318dd79d03287",
     ),
-    ("P2SH", "52", "635168"),
-    ("P2SH", "020100", "635168"),
-    ("P2SH", "0100", "645168"),
+    ("P2SH,WITNESS", "51", "635168"),
+    ("P2SH,WITNESS", "52", "635168"),
+    ("P2SH,WITNESS", "020100", "635168"),
+    ("P2SH,WITNESS", "00", "645168"),
+    ("P2SH,WITNESS", "0100", "645168"),
     (
-        "P2SH",
+        "P2SH,WITNESS",
         "5103635168",
         "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
     ),
     (
-        "P2SH",
+        "P2SH,WITNESS",
         "5203635168",
         "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
     ),
     (
-        "P2SH",
+        "P2SH,WITNESS",
         "02010003635168",
         "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
     ),
     (
-        "P2SH",
+        "P2SH,WITNESS",
         "0003645168",
         "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
     ),
     (
-        "P2SH",
+        "P2SH,WITNESS",
         "010003645168",
         "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
     ),
@@ -1688,7 +1698,7 @@ pub(crate) static VALID: [Vector; 607] = [
     ),
 ];
 
-pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 21] = [
+pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 22] = [
     (
         crate::script::ScriptError::EvalFalse,
         &[
@@ -1919,32 +1929,33 @@ pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 21] = [
                     "d4b8ac91",
                 ),
             ),
-            ("P2SH", "0100", "635168"),
-            ("P2SH", "51", "645168"),
-            ("P2SH", "52", "645168"),
-            ("P2SH", "020100", "645168"),
+            ("P2SH,WITNESS", "00", "635168"),
+            ("P2SH,WITNESS", "0100", "635168"),
+            ("P2SH,WITNESS", "51", "645168"),
+            ("P2SH,WITNESS", "52", "645168"),
+            ("P2SH,WITNESS", "020100", "645168"),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "0003635168",
                 "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
             ),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "010003635168",
                 "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
             ),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "5103645168",
                 "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
             ),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "5203645168",
                 "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
             ),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "02010003645168",
                 "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
             ),
@@ -2215,12 +2226,12 @@ pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 21] = [
             ),
             ("CHECKSEQUENCEVERIFY", "", "b2"),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "03635168",
                 "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
             ),
             (
-                "P2SH",
+                "P2SH,WITNESS",
                 "03645168",
                 "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
             ),
@@ -2829,6 +2840,17 @@ pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 21] = [
         ],
     ),
     (
+        crate::script::ScriptError::WitnessProgramWitnessEmpty,
+        &[(
+            "P2SH,WITNESS",
+            "",
+            concat!(
+                "0020b95237b48faaa69eb078e1170be3b5cbb3fddf16d0a991e14ad274f7b33a",
+                "4f64",
+            ),
+        )],
+    ),
+    (
         crate::script::ScriptError::NegativeLockTime,
         &[("CHECKSEQUENCEVERIFY", "4f", "b2")],
     ),
@@ -2837,6 +2859,1102 @@ pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 21] = [
         &[
             ("CHECKSEQUENCEVERIFY", "00", "b2"),
             ("CHECKSEQUENCEVERIFY", "050000000001", "b2"),
+        ],
+    ),
+];
+
+pub(crate) static WITNESS_VALID: [WitnessVector; 36] = [
+    (
+        "",
+        &["00"],
+        0,
+        "",
+        concat!(
+            "00206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617af",
+            "a01d",
+        ),
+    ),
+    (
+        "",
+        &["51"],
+        0,
+        "",
+        concat!(
+            "00206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617af",
+            "a01d",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402200d461c140cfdfcf36b94961db57ae8c18d1cb80e9d95a9e47ac22470",
+                "c1bf125502201c8dc1cbfef6a3ef90acbbb992ca22fe9466ee6f9d4898eda277",
+                "a7ac3ab4b25101",
+            ),
+            concat!(
+                "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                "1798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10",
+                "d4b8ac",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "0020b95237b48faaa69eb078e1170be3b5cbb3fddf16d0a991e14ad274f7b33a",
+            "4f64",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402201e7216e5ccb3b61d46946ec6cc7e8c4e0117d13ac2fd4b152197e480",
+                "5191c74202203e9903e33e84d9ee1dd13fb057afb7ccfb47006c23f6a067185e",
+                "fbc9dd780fc501",
+            ),
+            concat!(
+                "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                "b8",
+            ),
+        ],
+        1,
+        "",
+        "001491b24bf9f5288532960ac687abb035127b1d28a5",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "3044022066e02c19a513049d49349cf5311a1b012b7c4fae023795a18ab1d91c",
+                "23496c22022025e216342c8e07ce8ef51e8daee88f84306a9de66236cab230bb",
+                "63067ded1ad301",
+            ),
+            concat!(
+                "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                "1798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10",
+                "d4b8ac",
+            ),
+        ],
+        1,
+        concat!(
+            "220020b95237b48faaa69eb078e1170be3b5cbb3fddf16d0a991e14ad274f7b3",
+            "3a4f64",
+        ),
+        "a914f386c2ba255cc56d20cfa6ea8b062f8b5994551887",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402200929d11561cd958460371200f82e9cae64c727a495715a31828e27a7",
+                "ad57b36d0220361732ced04a6f97351ecca21a56d0b8cd4932c1da1f8f569a2b",
+                "68e5e48aed7801",
+            ),
+            concat!(
+                "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                "b8",
+            ),
+        ],
+        1,
+        "16001491b24bf9f5288532960ac687abb035127b1d28a5",
+        "a91417743beb429c55c942d2ec703b98c4d57c2df5c687",
+    ),
+    (
+        "P2SH",
+        &[
+            concat!(
+                "304402202589f0512cb2408fb08ed9bd24f85eb3059744d9e4f2262d0b7f1338",
+                "cff6e8b902206c0978f449693e0578c71bc543b11079fd0baae700ee5e9a6bee",
+                "94db490af9fc01",
+            ),
+            concat!(
+                "41048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f5",
+                "150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e2",
+                "6cafac",
+            ),
+        ],
+        0,
+        "",
+        concat!(
+            "0020ac8ebd9e52c17619a381fa4f71aebb696087c6ef17c960fd0587addad99c",
+            "0610",
+        ),
+    ),
+    (
+        "P2SH",
+        &[
+            concat!(
+                "304402206ef7fdb2986325d37c6eb1a8bb24aeb46dede112ed8fc76c7d7500b9",
+                "b83c0d3d02201edc2322c794fe2d6b0bd73ed319e714aa9b86d8891961530d5c",
+                "9b7156b60d4e01",
+            ),
+            concat!(
+                "048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f515",
+                "0811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e26c",
+                "af",
+            ),
+        ],
+        0,
+        "",
+        "00147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+    ),
+    (
+        "P2SH",
+        &[
+            concat!(
+                "30440220069ea3581afaf8187f63feee1fd2bd1f9c0dc71ea7d6e8a8b07ee2eb",
+                "cf824bf402201a4fdef4c532eae59223be1eda6a397fc835142d4ddc6c74f4aa",
+                "85b766a5c16f01",
+            ),
+            concat!(
+                "41048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f5",
+                "150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e2",
+                "6cafac",
+            ),
+        ],
+        0,
+        concat!(
+            "220020ac8ebd9e52c17619a381fa4f71aebb696087c6ef17c960fd0587addad9",
+            "9c0610",
+        ),
+        "a91461039a003883787c0d6ebc66d97fdabe8e31449d87",
+    ),
+    (
+        "P2SH",
+        &[
+            concat!(
+                "304402204209e49457c2358f80d0256bc24535b8754c14d08840fc4be762d6f5",
+                "a0aed80b02202eaf7d8fc8d62f60c67adcd99295528d0e491ae93c195cec5a67",
+                "e7a09532a88001",
+            ),
+            concat!(
+                "048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f515",
+                "0811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e26c",
+                "af",
+            ),
+        ],
+        0,
+        "1600147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+        "a9144e0c2aed91315303fc6a1dc4c7bc21c88f75402e87",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402204256146fcf8e73b0fd817ffa2a4e408ff0418ff987dd08a4f485b625",
+                "46f6c43c02203f3c8c3e2febc051e1222867f5f9d0eaf039d6792911c10940aa",
+                "3cc74123378e01",
+            ),
+            concat!(
+                "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                "1798ac",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c632960490",
+            "3262",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402204edf27486f11432466b744df533e1acac727e0c83e5f912eb289a3df",
+                "5bf8035f022075809fdd876ede40ad21667eba8b7e96394938f9c9c50f11b6a1",
+                "280cce2cea8601",
+            ),
+            concat!(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98",
+            ),
+        ],
+        1,
+        "",
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402203a549090cc46bce1e5e95c4922ea2c12747988e0207b04c42f81cdbe",
+                "87bb1539022050f57a245b875fd5119c419aaf050bcdf41384f0765f04b809e5",
+                "bced1fe7093d01",
+            ),
+            concat!(
+                "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                "1798ac",
+            ),
+        ],
+        1,
+        concat!(
+            "2200201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604",
+            "903262",
+        ),
+        "a914e4300531190587e3880d4c3004f5355d88ff928d87",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            concat!(
+                "304402201bc0d53046827f4a35a3166e33e3b3366c4085540dc383b95d21ed2a",
+                "b11e368a0220333e78c6231214f5f8e59621e15d7eeab0d4e4d0796437e00bfb",
+                "d2680c5f9c1701",
+            ),
+            concat!(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98",
+            ),
+        ],
+        1,
+        "160014751e76e8199196d454941c45d1b3a323f1433bd6",
+        "a914bcfeb728b584253d5f3f70bcb780e9ef218a68f487",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "304402207eb8a59b5c65fc3f6aeef77066556ed5c541948a53a3ba7f7c375b8e",
+                "ed76ee7502201e036a7a9a98ff919ff94dc905d67a1ec006f79ef7cff0708485",
+                "c8bb79dce38e01",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "002006c24420938f0fa3c1cb2707d867154220dca365cdbfa0dd2a8385473022",
+            "1460",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "3044022033706aed33b8155d5486df3b9bca8cdd3bd4bdb5436dce46d72cdaba",
+                "51d22b4002203626e94fe53a178af46624f17315c6931f20a30b103f5e044e1e",
+                "da0c3fe185c601",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        concat!(
+            "22002006c24420938f0fa3c1cb2707d867154220dca365cdbfa0dd2a83854730",
+            "221460",
+        ),
+        "a91426282aad7c29369d15fed062a778b6100d31a34087",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "304402204048b7371ab1c544362efb89af0c80154747d665aa4fcfb2edfd2d16",
+                "1e57b42e02207e043748e96637080ffc3acbd4dcc6fee1e58d30f6d1269535f3",
+                "2188e5ddae7301",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "002006c24420938f0fa3c1cb2707d867154220dca365cdbfa0dd2a8385473022",
+            "1460",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "3044022073902ef0b8a554c36c44cc03c1b64df96ce2914ebcf946f5bb36078f",
+                "d5245cdf02205b148f1ba127065fb8c83a5a9576f2dcd111739788ed4bb3ee08",
+                "b2bd3860c91c01",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        concat!(
+            "22002006c24420938f0fa3c1cb2707d867154220dca365cdbfa0dd2a83854730",
+            "221460",
+        ),
+        "a91426282aad7c29369d15fed062a778b6100d31a34087",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "304402202d092ededd1f060609dbf8cb76950634ff42b3e62cf4adb69ab92397",
+                "b07d742302204ff886f8d0817491a96d1daccdcc820f6feb122ee62301433031",
+                "00db37dfa79f01",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d0",
+                "8ffb10d4b852ae",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "002008a6665ebfd43b02323423e764e185d98d1587f903b81507dbb69bfc4100",
+            "5efa",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "304402202dd7e91243f2235481ffb626c3b7baf2c859ae3a5a77fb750ef97b99",
+                "a8125dc002204960de3d3c3ab9496e218ec57e5240e0e10a6f9546316fe240c2",
+                "16d45116d29301",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d0",
+                "8ffb10d4b852ae",
+            ),
+        ],
+        1,
+        concat!(
+            "22002008a6665ebfd43b02323423e764e185d98d1587f903b81507dbb69bfc41",
+            "005efa",
+        ),
+        "a9146f5ecd4b83b77f3c438f5214eff96454934fc5d187",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "304402201e9e6f7deef5b2f21d8223c5189b7d5e82d237c10e97165dd08f547c",
+                "4e5ce6ed02206796372eb1cc6acb52e13ee2d7f45807780bf96b132cb6697f69",
+                "434be74b1af901",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d0",
+                "8ffb10d4b852ae",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "002008a6665ebfd43b02323423e764e185d98d1587f903b81507dbb69bfc4100",
+            "5efa",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "3044022045e667f3f0f3147b95597a24babe9afecea1f649fd23637dfa7ed7e9",
+                "f3ac18440220295748e81005231135289fe3a88338dabba55afa1bdb44786913",
+                "37009d82b68d01",
+            ),
+            concat!(
+                "5121038282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f51508410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d0",
+                "8ffb10d4b852ae",
+            ),
+        ],
+        1,
+        concat!(
+            "22002008a6665ebfd43b02323423e764e185d98d1587f903b81507dbb69bfc41",
+            "005efa",
+        ),
+        "a9146f5ecd4b83b77f3c438f5214eff96454934fc5d187",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "3044022046f5367a261fd8f8d7de6eb390491344f8ec2501638fb9a1095a0599",
+                "a21d3f4c02205c1b3b51d20091c5f1020841bbca87b44ebe25405c64e4acf758",
+                "f2eae8665f8401",
+            ),
+            concat!(
+                "5141048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f5150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6",
+                "e26caf210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "0020230828ed48871f0f362ce9432aa52f620f442cc8d9ce7a8b5e798365595a",
+            "38bb",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "3044022053e210e4fb1881e6092fd75c3efc5163105599e246ded661c0ee2b56",
+                "82cc2d6c02203a26b7ada8682a095b84c6d1b881637000b47d761fc837c4cee3",
+                "3555296d63f101",
+            ),
+            concat!(
+                "5141048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f5150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6",
+                "e26caf210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        concat!(
+            "220020230828ed48871f0f362ce9432aa52f620f442cc8d9ce7a8b5e79836559",
+            "5a38bb",
+        ),
+        "a9143478e7019ce61a68148f87549579b704cbe4c39387",
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "304402206c6d9f5daf85b54af2a93ec38b15ab27f205dbf5c735365ff12451e4",
+                "3613d1f40220736a44be63423ed5ebf53491618b7cc3d8a5093861908da85373",
+                "9c73717938b701",
+            ),
+            concat!(
+                "5141048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f5150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6",
+                "e26caf210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "0020230828ed48871f0f362ce9432aa52f620f442cc8d9ce7a8b5e798365595a",
+            "38bb",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &[
+            "",
+            concat!(
+                "30440220687871bc6144012d75baf585bb26ce13997f7d8c626f4d8825b069c3",
+                "b2d064470220108936fe1c57327764782253e99090b09c203ec400ed35ce9e02",
+                "6ce2ecf842a001",
+            ),
+            concat!(
+                "5141048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5",
+                "f5150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6",
+                "e26caf210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f281",
+                "5b16f8179852ae",
+            ),
+        ],
+        1,
+        concat!(
+            "220020230828ed48871f0f362ce9432aa52f620f442cc8d9ce7a8b5e79836559",
+            "5a38bb",
+        ),
+        "a9143478e7019ce61a68148f87549579b704cbe4c39387",
+    ),
+    (
+        "P2SH,WITNESS",
+        &["01", "635168"],
+        1,
+        "",
+        concat!(
+            "0020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e590",
+            "665d",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &["02", "635168"],
+        1,
+        "",
+        concat!(
+            "0020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e590",
+            "665d",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &["0100", "635168"],
+        1,
+        "",
+        concat!(
+            "0020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e590",
+            "665d",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &["", "645168"],
+        1,
+        "",
+        concat!(
+            "0020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a8c",
+            "28e8",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &["00", "645168"],
+        1,
+        "",
+        concat!(
+            "0020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a8c",
+            "28e8",
+        ),
+    ),
+    (
+        "P2SH,WITNESS",
+        &["01", "635168"],
+        1,
+        concat!(
+            "220020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e5",
+            "90665d",
+        ),
+        "a9149b27ee6d9010c21bf837b334d043be5d150e7ba787",
+    ),
+    (
+        "P2SH,WITNESS",
+        &["02", "635168"],
+        1,
+        concat!(
+            "220020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e5",
+            "90665d",
+        ),
+        "a9149b27ee6d9010c21bf837b334d043be5d150e7ba787",
+    ),
+    (
+        "P2SH,WITNESS",
+        &["0100", "635168"],
+        1,
+        concat!(
+            "220020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e5",
+            "90665d",
+        ),
+        "a9149b27ee6d9010c21bf837b334d043be5d150e7ba787",
+    ),
+    (
+        "P2SH,WITNESS",
+        &["", "645168"],
+        1,
+        concat!(
+            "220020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a",
+            "8c28e8",
+        ),
+        "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
+    ),
+    (
+        "P2SH,WITNESS",
+        &["00", "645168"],
+        1,
+        concat!(
+            "220020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a",
+            "8c28e8",
+        ),
+        "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
+    ),
+];
+
+pub(crate) static WITNESS_INVALID: [(crate::script::ScriptError, &[WitnessVector]); 8] = [
+    (
+        crate::script::ScriptError::EvalFalse,
+        &[
+            (
+                "P2SH,WITNESS",
+                &["00"],
+                0,
+                "",
+                concat!(
+                    "00206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617af",
+                    "a01d",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402202589f0512cb2408fb08ed9bd24f85eb3059744d9e4f2262d0b7f1338",
+                        "cff6e8b902206c0978f449693e0578c71bc543b11079fd0baae700ee5e9a6bee",
+                        "94db490af9fc01",
+                    ),
+                    concat!(
+                        "41048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f5",
+                        "150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e2",
+                        "6cafac",
+                    ),
+                ],
+                0,
+                "",
+                concat!(
+                    "0020ac8ebd9e52c17619a381fa4f71aebb696087c6ef17c960fd0587addad99c",
+                    "0610",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402206ef7fdb2986325d37c6eb1a8bb24aeb46dede112ed8fc76c7d7500b9",
+                        "b83c0d3d02201edc2322c794fe2d6b0bd73ed319e714aa9b86d8891961530d5c",
+                        "9b7156b60d4e01",
+                    ),
+                    concat!(
+                        "048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f515",
+                        "0811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e26c",
+                        "af",
+                    ),
+                ],
+                0,
+                "",
+                "00147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "30440220069ea3581afaf8187f63feee1fd2bd1f9c0dc71ea7d6e8a8b07ee2eb",
+                        "cf824bf402201a4fdef4c532eae59223be1eda6a397fc835142d4ddc6c74f4aa",
+                        "85b766a5c16f01",
+                    ),
+                    concat!(
+                        "41048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f5",
+                        "150811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e2",
+                        "6cafac",
+                    ),
+                ],
+                0,
+                concat!(
+                    "220020ac8ebd9e52c17619a381fa4f71aebb696087c6ef17c960fd0587addad9",
+                    "9c0610",
+                ),
+                "a91461039a003883787c0d6ebc66d97fdabe8e31449d87",
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402204209e49457c2358f80d0256bc24535b8754c14d08840fc4be762d6f5",
+                        "a0aed80b02202eaf7d8fc8d62f60c67adcd99295528d0e491ae93c195cec5a67",
+                        "e7a09532a88001",
+                    ),
+                    concat!(
+                        "048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f515",
+                        "0811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e26c",
+                        "af",
+                    ),
+                ],
+                0,
+                "1600147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+                "a9144e0c2aed91315303fc6a1dc4c7bc21c88f75402e87",
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "3044022066faa86e74e8b30e82691b985b373de4f9e26dc144ec399c4f066aa5",
+                        "9308e7c202204712b86f28c32503faa051dbeabff2c238ece861abc36c5e0b40",
+                        "b1139ca222f001",
+                    ),
+                    concat!(
+                        "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                        "1798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10",
+                        "d4b8ac",
+                    ),
+                ],
+                0,
+                "",
+                concat!(
+                    "0020b95237b48faaa69eb078e1170be3b5cbb3fddf16d0a991e14ad274f7b33a",
+                    "4f64",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402203b3389b87448d7dfdb5e82fb854fcf92d7925f9938ea5444e36abef0",
+                        "2c3d6a9602202410bc3265049abb07fd2e252c65ab7034d95c9d5acccabe9fad",
+                        "bdc63a52712601",
+                    ),
+                    concat!(
+                        "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                        "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                        "b8",
+                    ),
+                ],
+                0,
+                "",
+                "001491b24bf9f5288532960ac687abb035127b1d28a5",
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "3044022000a30c4cfc10e4387be528613575434826ad3c15587475e0df8ce3b1",
+                        "746aa210022008149265e4f8e9dafe1f3ea50d90cb425e9e40ea7ebdd383069a",
+                        "7cfa2b77004701",
+                    ),
+                    concat!(
+                        "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                        "1798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10",
+                        "d4b8ac",
+                    ),
+                ],
+                0,
+                concat!(
+                    "220020b95237b48faaa69eb078e1170be3b5cbb3fddf16d0a991e14ad274f7b3",
+                    "3a4f64",
+                ),
+                "a914f386c2ba255cc56d20cfa6ea8b062f8b5994551887",
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402204fc3a2cd61a47913f2a5f9107d0ad4a504c7b31ee2d6b3b2f38c2b10",
+                        "ee031e940220055d58b7c3c281aaa381d8f486ac0f3e361939acfd568046cb6a",
+                        "311cdfa974cf01",
+                    ),
+                    concat!(
+                        "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                        "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                        "b8",
+                    ),
+                ],
+                0,
+                "16001491b24bf9f5288532960ac687abb035127b1d28a5",
+                "a91417743beb429c55c942d2ec703b98c4d57c2df5c687",
+            ),
+        ],
+    ),
+    (
+        crate::script::ScriptError::WitnessProgramMismatch,
+        &[
+            (
+                "P2SH,WITNESS",
+                &["51"],
+                0,
+                "",
+                concat!(
+                    "00206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617af",
+                    "a01d",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "3044022039105b995a5f448639a997a5c90fda06f50b49df30c3bdb6663217bf",
+                        "79323db002206fecd54269dec569fcc517178880eb58bb40f381a282bb75766f",
+                        "f3637d5f4b4301",
+                    ),
+                    concat!(
+                        "400479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                        "1798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10",
+                        "d4b8ac",
+                    ),
+                ],
+                0,
+                "",
+                concat!(
+                    "0020b95237b48faaa69eb078e1170be3b5cbb3fddf16d0a991e14ad274f7b33a",
+                    "4f64",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402201a96950593cb0af32d080b0f193517f4559241a8ebd1e95e414533ad",
+                        "64a3f423022047f4f6d3095c23235bdff3aeff480d0529c027a3f093cb265b7c",
+                        "bf148553b85101",
+                    ),
+                    concat!(
+                        "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                        "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                        "b8",
+                    ),
+                    "",
+                ],
+                0,
+                "",
+                "001491b24bf9f5288532960ac687abb035127b1d28a5",
+            ),
+        ],
+    ),
+    (
+        crate::script::ScriptError::WitnessUnexpected,
+        &[
+            ("P2SH,WITNESS", &["51"], 0, "", "4f021234"),
+            ("P2SH,WITNESS", &["51"], 0, "", "61021234"),
+            (
+                "P2SH,WITNESS",
+                &[""],
+                0,
+                concat!(
+                    "47304402200a5c6163f07b8d3b013c4d1d6dba25e780b39658d79ba37af7057a",
+                    "3b7f15ffa102201fd9b4eaa9943f734928b99a83592c2e7bf342ea2680f6a2bb",
+                    "705167966b742001",
+                ),
+                concat!(
+                    "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8",
+                    "1798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10",
+                    "d4b8ac",
+                ),
+            ),
+        ],
+    ),
+    (
+        crate::script::ScriptError::WitnessMalleated,
+        &[
+            ("P2SH,WITNESS", &["51"], 0, "00", "51021234"),
+            ("P2SH,WITNESS", &["51"], 0, "00", "60021234"),
+            (
+                "P2SH,WITNESS",
+                &[
+                    concat!(
+                        "304402201a96950593cb0af32d080b0f193517f4559241a8ebd1e95e414533ad",
+                        "64a3f423022047f4f6d3095c23235bdff3aeff480d0529c027a3f093cb265b7c",
+                        "bf148553b85101",
+                    ),
+                    concat!(
+                        "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                        "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                        "b8",
+                    ),
+                ],
+                0,
+                "5b",
+                "001491b24bf9f5288532960ac687abb035127b1d28a5",
+            ),
+        ],
+    ),
+    (
+        crate::script::ScriptError::WitnessProgramWrongLength,
+        &[(
+            "P2SH,WITNESS",
+            &[
+                concat!(
+                    "3044022064100ca0e2a33332136775a86cd83d0230e58b9aebb889c5ac952abf",
+                    "f79a46ef02205f1bf900e022039ad3091bdaf27ac2aef3eae9ed9f190d821d3e",
+                    "508405b9513101",
+                ),
+                concat!(
+                    "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                    "98483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4",
+                    "b8",
+                ),
+            ],
+            0,
+            "",
+            concat!(
+                "001fb34b78da162751647974d5cb7410aa428ad339dbf7d1e16e833f68a0cbf1",
+                "c3",
+            ),
+        )],
+    ),
+    (
+        crate::script::ScriptError::WitnessMalleatedP2sh,
+        &[(
+            "P2SH,WITNESS",
+            &[
+                concat!(
+                    "304402204209e49457c2358f80d0256bc24535b8754c14d08840fc4be762d6f5",
+                    "a0aed80b02202eaf7d8fc8d62f60c67adcd99295528d0e491ae93c195cec5a67",
+                    "e7a09532a88001",
+                ),
+                concat!(
+                    "048282263212c609d9ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f515",
+                    "0811f8a8098557dfe45e8256e830b60ace62d613ac2f7b17bed31b6eaff6e26c",
+                    "af",
+                ),
+            ],
+            0,
+            "5b1600147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+            "a9144e0c2aed91315303fc6a1dc4c7bc21c88f75402e87",
+        )],
+    ),
+    (
+        crate::script::ScriptError::CleanStack,
+        &[
+            (
+                "P2SH,WITNESS",
+                &["", "635168"],
+                1,
+                "",
+                concat!(
+                    "0020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e590",
+                    "665d",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["00", "635168"],
+                1,
+                "",
+                concat!(
+                    "0020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e590",
+                    "665d",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["01", "645168"],
+                1,
+                "",
+                concat!(
+                    "0020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a8c",
+                    "28e8",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["02", "645168"],
+                1,
+                "",
+                concat!(
+                    "0020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a8c",
+                    "28e8",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["0100", "645168"],
+                1,
+                "",
+                concat!(
+                    "0020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a8c",
+                    "28e8",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["", "635168"],
+                1,
+                concat!(
+                    "220020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e5",
+                    "90665d",
+                ),
+                "a9149b27ee6d9010c21bf837b334d043be5d150e7ba787",
+            ),
+            (
+                "P2SH,WITNESS",
+                &["00", "635168"],
+                1,
+                concat!(
+                    "220020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e5",
+                    "90665d",
+                ),
+                "a9149b27ee6d9010c21bf837b334d043be5d150e7ba787",
+            ),
+            (
+                "P2SH,WITNESS",
+                &["01", "645168"],
+                1,
+                concat!(
+                    "220020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a",
+                    "8c28e8",
+                ),
+                "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
+            ),
+            (
+                "P2SH,WITNESS",
+                &["02", "645168"],
+                1,
+                concat!(
+                    "220020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a",
+                    "8c28e8",
+                ),
+                "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
+            ),
+            (
+                "P2SH,WITNESS",
+                &["0100", "645168"],
+                1,
+                concat!(
+                    "220020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a",
+                    "8c28e8",
+                ),
+                "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
+            ),
+        ],
+    ),
+    (
+        crate::script::ScriptError::InvalidStackOperation,
+        &[
+            (
+                "P2SH,WITNESS",
+                &["635168"],
+                1,
+                "",
+                concat!(
+                    "0020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e590",
+                    "665d",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["645168"],
+                1,
+                "",
+                concat!(
+                    "0020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a8c",
+                    "28e8",
+                ),
+            ),
+            (
+                "P2SH,WITNESS",
+                &["635168"],
+                1,
+                concat!(
+                    "220020c7eaf06d5ae01a58e376e126eb1e6fab2036076922b96b2711ffbec1e5",
+                    "90665d",
+                ),
+                "a9149b27ee6d9010c21bf837b334d043be5d150e7ba787",
+            ),
+            (
+                "P2SH,WITNESS",
+                &["645168"],
+                1,
+                concat!(
+                    "220020f913eacf2e38a5d6fc3a8311d72ae704cb83866350a984dd3e5eb76d2a",
+                    "8c28e8",
+                ),
+                "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
+            ),
         ],
     ),
 ];

@@ -8,7 +8,7 @@ pub(crate) mod tx_invalid;
 
 pub(crate) mod tx_valid;
 
-pub(crate) type Prevout = (&'static str, u32, &'static str);
+pub(crate) type Prevout = (&'static str, u32, &'static str, i64);
 
 pub(crate) const MAINNET_BLOCK_1: &str = concat!(
     "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000",
