@@ -66,7 +66,7 @@ jobs:
       - id: attic
         if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -80,7 +80,7 @@ jobs:
           nix path-info --all | grep -v '\.drv$' > "$RUNNER_TEMP/attic-paths"
           for pause in 0 5 5; do
             sleep "$pause"
-            if timeout 80 "$attic" push homelab:main --stdin < "$RUNNER_TEMP/attic-paths"; then
+            if timeout 180 "$attic" push homelab:main --stdin < "$RUNNER_TEMP/attic-paths"; then
               echo "pushed=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
