@@ -17,6 +17,7 @@ const SCRIPT_NUM_RESULT_MAX: i64 = 2 * SCRIPT_NUM_OPERAND_MAX;
 const _: () = assert!(SCRIPT_NUM_OPERAND_MAX == 2_147_483_647);
 const _: () = assert!(SCRIPT_NUM_RESULT_MAX < 1 << (8 * SCRIPT_NUM_SIZE_MAX));
 const _: () = assert!(ELEMENT_SIZE_MAX <= SCRIPT_SIZE_MAX);
+const _: () = assert!(SCRIPT_NUM_SIZE_MAX < ELEMENT_SIZE_MAX);
 const _: () = assert!(ELEMENT_SIZE_MAX <= STACK_COUNT_MAX);
 const _: () = assert!(STACK_COUNT_MAX <= u16::MAX as usize);
 const _: () = assert!(STACK_COUNT_MAX as i64 <= SCRIPT_NUM_RESULT_MAX);
@@ -260,6 +261,51 @@ pub(crate) enum ScriptError {
     NeedsTransaction,
 }
 
+mod element {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Element(Vec<u8>);
+
+    impl Element {
+        pub(super) fn new(bytes: &[u8]) -> Result<Element, super::ScriptError> {
+            if bytes.len() > super::ELEMENT_SIZE_MAX {
+                return Err(super::ScriptError::PushSize);
+            }
+            Ok(Element(bytes.to_vec()))
+        }
+
+        pub(super) fn from_array<const N: usize>(bytes: [u8; N]) -> Element {
+            const { assert!(N <= super::ELEMENT_SIZE_MAX) };
+            Element(bytes.to_vec())
+        }
+
+        pub(super) fn from_num(value: i64) -> Element {
+            assert!(value.abs() <= super::SCRIPT_NUM_RESULT_MAX);
+            let bytes = value.unsigned_abs().to_le_bytes();
+            let length = bytes
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |last| last + 1);
+            let mut element = bytes[..length].to_vec();
+            match element.last_mut() {
+                None => {}
+                Some(last) if *last & 0x80 == 0 => {
+                    if value.is_negative() {
+                        *last |= 0x80;
+                    }
+                }
+                Some(_) => element.push(if value.is_negative() { 0x80 } else { 0x00 }),
+            }
+            assert!(element.len() <= super::SCRIPT_NUM_SIZE_MAX + 1);
+            Element(element)
+        }
+
+        pub(super) fn as_slice(&self) -> &[u8] {
+            assert!(self.0.len() <= super::ELEMENT_SIZE_MAX);
+            &self.0
+        }
+    }
+}
+
 struct Conditions {
     depth: usize,
     first_false: Option<usize>,
@@ -338,70 +384,55 @@ fn script_num(element: &[u8]) -> Result<i64, ScriptError> {
     })
 }
 
-fn script_num_element(value: i64) -> Vec<u8> {
-    assert!(value.abs() <= SCRIPT_NUM_RESULT_MAX);
-    let bytes = value.unsigned_abs().to_le_bytes();
-    let length = bytes
-        .iter()
-        .rposition(|&byte| byte != 0)
-        .map_or(0, |last| last + 1);
-    let mut element = bytes[..length].to_vec();
-    match element.last_mut() {
-        None => {}
-        Some(last) if *last & 0x80 == 0 => {
-            if value.is_negative() {
-                *last |= 0x80;
-            }
-        }
-        Some(_) => element.push(if value.is_negative() { 0x80 } else { 0x00 }),
-    }
-    assert!(element.len() <= SCRIPT_NUM_SIZE_MAX + 1);
-    element
-}
-
-fn count_element(count: usize) -> Vec<u8> {
+fn count_element(count: usize) -> element::Element {
     assert!(count <= STACK_COUNT_MAX);
-    script_num_element(i64::from(u16::try_from(count).unwrap_or(u16::MAX)))
+    element::Element::from_num(i64::from(u16::try_from(count).unwrap_or(u16::MAX)))
 }
 
-fn pop_element(stack: &mut Vec<Vec<u8>>) -> Result<Vec<u8>, ScriptError> {
+fn pop_element(stack: &mut Vec<element::Element>) -> Result<element::Element, ScriptError> {
     stack.pop().ok_or(ScriptError::InvalidStackOperation)
 }
 
-fn index_from_top(stack: &[Vec<u8>], count: usize) -> Result<usize, ScriptError> {
+fn index_from_top(stack: &[element::Element], count: usize) -> Result<usize, ScriptError> {
     stack
         .len()
         .checked_sub(count)
         .ok_or(ScriptError::InvalidStackOperation)
 }
 
-fn operands(stack: &mut Vec<Vec<u8>>) -> Result<(i64, i64), ScriptError> {
+fn operands(stack: &mut Vec<element::Element>) -> Result<(i64, i64), ScriptError> {
     let second = pop_element(stack)?;
     let first = pop_element(stack)?;
-    Ok((script_num(&first)?, script_num(&second)?))
+    Ok((
+        script_num(first.as_slice())?,
+        script_num(second.as_slice())?,
+    ))
 }
 
-fn unary(stack: &mut Vec<Vec<u8>>, operation: impl FnOnce(i64) -> i64) -> Result<(), ScriptError> {
-    let operand = script_num(&pop_element(stack)?)?;
-    stack.push(script_num_element(operation(operand)));
+fn unary(
+    stack: &mut Vec<element::Element>,
+    operation: impl FnOnce(i64) -> i64,
+) -> Result<(), ScriptError> {
+    let operand = script_num(pop_element(stack)?.as_slice())?;
+    stack.push(element::Element::from_num(operation(operand)));
     Ok(())
 }
 
 fn binary(
-    stack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<element::Element>,
     operation: impl FnOnce(i64, i64) -> i64,
 ) -> Result<(), ScriptError> {
     let (first, second) = operands(stack)?;
-    stack.push(script_num_element(operation(first, second)));
+    stack.push(element::Element::from_num(operation(first, second)));
     Ok(())
 }
 
-fn hash(
-    stack: &mut Vec<Vec<u8>>,
-    digest: impl FnOnce(&[u8]) -> Vec<u8>,
+fn hash<const N: usize>(
+    stack: &mut Vec<element::Element>,
+    digest: impl FnOnce(&[u8]) -> [u8; N],
 ) -> Result<(), ScriptError> {
     let element = pop_element(stack)?;
-    stack.push(digest(&element));
+    stack.push(element::Element::from_array(digest(element.as_slice())));
     Ok(())
 }
 
@@ -428,8 +459,8 @@ fn is_disabled(opcode: u8) -> bool {
 
 fn stack_operation(
     opcode: u8,
-    stack: &mut Vec<Vec<u8>>,
-    altstack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<element::Element>,
+    altstack: &mut Vec<element::Element>,
 ) -> Result<(), ScriptError> {
     match opcode {
         OP_TOALTSTACK => altstack.push(pop_element(stack)?),
@@ -458,7 +489,7 @@ fn stack_operation(
         }
         OP_IFDUP => {
             let top = index_from_top(stack, 1)?;
-            if cast_to_bool(&stack[top]) {
+            if cast_to_bool(stack[top].as_slice()) {
                 stack.extend_from_within(top..);
             }
         }
@@ -476,7 +507,7 @@ fn stack_operation(
         }
         OP_PICK | OP_ROLL => {
             index_from_top(stack, 2)?;
-            let offset = usize::try_from(script_num(&pop_element(stack)?)?)
+            let offset = usize::try_from(script_num(pop_element(stack)?.as_slice())?)
                 .map_err(|_| ScriptError::InvalidStackOperation)?;
             let index = index_from_top(stack, offset + 1)?;
             if opcode == OP_ROLL {
@@ -500,7 +531,7 @@ fn stack_operation(
         }
         OP_SIZE => {
             let top = index_from_top(stack, 1)?;
-            stack.push(count_element(stack[top].len()));
+            stack.push(count_element(stack[top].as_slice().len()));
         }
         _ => return Err(ScriptError::BadOpcode),
     }
@@ -509,12 +540,12 @@ fn stack_operation(
 
 fn operation(
     opcode: u8,
-    stack: &mut Vec<Vec<u8>>,
-    altstack: &mut Vec<Vec<u8>>,
+    stack: &mut Vec<element::Element>,
+    altstack: &mut Vec<element::Element>,
 ) -> Result<(), ScriptError> {
     match opcode {
         OP_1NEGATE | OP_1..=OP_16 => {
-            stack.push(script_num_element(
+            stack.push(element::Element::from_num(
                 i64::from(opcode) - i64::from(OP_1_OFFSET),
             ));
             Ok(())
@@ -522,7 +553,7 @@ fn operation(
         OP_NOP | OP_NOP1 | OP_NOP4 | OP_NOP5 | OP_NOP6 | OP_NOP7 | OP_NOP8 | OP_NOP9 | OP_NOP10
         | OP_CODESEPARATOR => Ok(()),
         OP_VERIFY => {
-            if cast_to_bool(&pop_element(stack)?) {
+            if cast_to_bool(pop_element(stack)?.as_slice()) {
                 Ok(())
             } else {
                 Err(ScriptError::Verify)
@@ -533,7 +564,7 @@ fn operation(
             let second = pop_element(stack)?;
             let first = pop_element(stack)?;
             if opcode == OP_EQUAL {
-                stack.push(script_num_element(i64::from(first == second)));
+                stack.push(element::Element::from_num(i64::from(first == second)));
                 Ok(())
             } else if first == second {
                 Ok(())
@@ -570,34 +601,26 @@ fn operation(
         OP_WITHIN => {
             let max = pop_element(stack)?;
             let (value, min) = operands(stack)?;
-            let max = script_num(&max)?;
-            stack.push(script_num_element(i64::from(min <= value && value < max)));
+            let max = script_num(max.as_slice())?;
+            stack.push(element::Element::from_num(i64::from(
+                min <= value && value < max,
+            )));
             Ok(())
         }
-        OP_RIPEMD160 => hash(stack, |element| {
-            bitcoin_hashes::ripemd160::Hash::hash(element)
-                .to_byte_array()
-                .to_vec()
+        OP_RIPEMD160 => hash(stack, |bytes| {
+            bitcoin_hashes::ripemd160::Hash::hash(bytes).to_byte_array()
         }),
-        OP_SHA1 => hash(stack, |element| {
-            bitcoin_hashes::sha1::Hash::hash(element)
-                .to_byte_array()
-                .to_vec()
+        OP_SHA1 => hash(stack, |bytes| {
+            bitcoin_hashes::sha1::Hash::hash(bytes).to_byte_array()
         }),
-        OP_SHA256 => hash(stack, |element| {
-            bitcoin_hashes::sha256::Hash::hash(element)
-                .to_byte_array()
-                .to_vec()
+        OP_SHA256 => hash(stack, |bytes| {
+            bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
         }),
-        OP_HASH160 => hash(stack, |element| {
-            bitcoin_hashes::hash160::Hash::hash(element)
-                .to_byte_array()
-                .to_vec()
+        OP_HASH160 => hash(stack, |bytes| {
+            bitcoin_hashes::hash160::Hash::hash(bytes).to_byte_array()
         }),
-        OP_HASH256 => hash(stack, |element| {
-            bitcoin_hashes::sha256d::Hash::hash(element)
-                .to_byte_array()
-                .to_vec()
+        OP_HASH256 => hash(stack, |bytes| {
+            bitcoin_hashes::sha256d::Hash::hash(bytes).to_byte_array()
         }),
         OP_CHECKSIG
         | OP_CHECKSIGVERIFY
@@ -609,13 +632,8 @@ fn operation(
     }
 }
 
-fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), ScriptError> {
+fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(), ScriptError> {
     assert!(stack.len() <= STACK_COUNT_MAX);
-    assert!(
-        stack
-            .iter()
-            .all(|element| element.len() <= ELEMENT_SIZE_MAX)
-    );
     if script.len() > SCRIPT_SIZE_MAX {
         return Err(ScriptError::ScriptSize);
     }
@@ -623,14 +641,11 @@ fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), Script
         depth: 0,
         first_false: None,
     };
-    let mut altstack: Vec<Vec<u8>> = Vec::new();
+    let mut altstack: Vec<element::Element> = Vec::new();
     let mut ops_count: usize = 0;
     while !script.is_empty() {
         let executing = conditions.all_true();
         let (opcode, data) = next_op(&mut script).ok_or(ScriptError::BadOpcode)?;
-        if data.len() > ELEMENT_SIZE_MAX {
-            return Err(ScriptError::PushSize);
-        }
         if opcode > OP_16 {
             ops_count += 1;
             if ops_count > OPS_COUNT_MAX {
@@ -642,13 +657,14 @@ fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), Script
         }
         match opcode {
             OP_0..=OP_PUSHDATA4 => {
+                let element = element::Element::new(data)?;
                 if executing {
-                    stack.push(data.to_vec());
+                    stack.push(element);
                 }
             }
             OP_IF | OP_NOTIF => {
                 let value = if executing {
-                    cast_to_bool(&pop_element(stack)?) == (opcode == OP_IF)
+                    cast_to_bool(pop_element(stack)?.as_slice()) == (opcode == OP_IF)
                 } else {
                     false
                 };
@@ -667,7 +683,6 @@ fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), Script
         if stack.len() + altstack.len() > STACK_COUNT_MAX {
             return Err(ScriptError::StackSize);
         }
-        assert!(stack.last().is_none_or(|top| top.len() <= ELEMENT_SIZE_MAX));
         assert!(ops_count <= OPS_COUNT_MAX);
     }
     if conditions.depth != 0 {
@@ -678,11 +693,11 @@ fn eval_script(stack: &mut Vec<Vec<u8>>, mut script: &[u8]) -> Result<(), Script
 
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn verify_script(script_sig: &[u8], script_pubkey: &[u8]) -> Result<(), ScriptError> {
-    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut stack: Vec<element::Element> = Vec::new();
     eval_script(&mut stack, script_sig)?;
     eval_script(&mut stack, script_pubkey)?;
     match stack.last() {
-        Some(top) if cast_to_bool(top) => Ok(()),
+        Some(top) if cast_to_bool(top.as_slice()) => Ok(()),
         Some(_) | None => Err(ScriptError::EvalFalse),
     }
 }
