@@ -41,8 +41,6 @@ const _: () = assert!((SEQUENCE_LOCK_TIME_DISABLE_FLAG & SEQUENCE_LOCK_TIME_MASK
 const _: () = assert!((SEQUENCE_LOCK_TIME_TYPE_FLAG & SEQUENCE_LOCK_TIME_MASK) == 0);
 const _: () = assert!(SEQUENCE_LOCK_TIME_GRANULARITY_BITS < u32::BITS);
 
-const MULTISIG_PUBKEYS_COUNT_MAX: usize = 20;
-
 const WITNESS_V0_KEYHASH_SIZE: u8 = 20;
 
 const WITNESS_V0_SCRIPTHASH_SIZE: u8 = 32;
@@ -54,10 +52,13 @@ const TX_INPUTS_COUNT_MAX: usize = BLOCK_BASE_SIZE_MAX / TxIn::SIZE_MIN;
 
 pub(crate) const TX_OUTPUTS_COUNT_MAX: usize = BLOCK_BASE_SIZE_MAX / TxOut::SIZE_MIN;
 
-const TX_LEGACY_SIGOPS_MAX: usize = BLOCK_BASE_SIZE_MAX * MULTISIG_PUBKEYS_COUNT_MAX;
+const TX_LEGACY_SIGOPS_MAX: usize = BLOCK_BASE_SIZE_MAX * crate::script::MULTISIG_PUBKEYS_COUNT_MAX;
 
-const _: () = assert!(TX_LEGACY_SIGOPS_MAX.is_multiple_of(MULTISIG_PUBKEYS_COUNT_MAX));
-const _: () = assert!(TX_LEGACY_SIGOPS_MAX / MULTISIG_PUBKEYS_COUNT_MAX == BLOCK_BASE_SIZE_MAX);
+const _: () =
+    assert!(TX_LEGACY_SIGOPS_MAX.is_multiple_of(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
+const _: () = assert!(
+    TX_LEGACY_SIGOPS_MAX / crate::script::MULTISIG_PUBKEYS_COUNT_MAX == BLOCK_BASE_SIZE_MAX
+);
 
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(TX_OUTPUTS_COUNT_MAX < u32::MAX as usize);
@@ -372,7 +373,7 @@ pub(crate) enum RelativeLockTime {
     Seconds(u64),
 }
 
-fn sequence_relative_lock_time(sequence: u32) -> RelativeLockTime {
+pub(crate) fn sequence_relative_lock_time(sequence: u32) -> RelativeLockTime {
     if sequence & SEQUENCE_LOCK_TIME_DISABLE_FLAG != 0 {
         return RelativeLockTime::Disabled;
     }
@@ -486,6 +487,14 @@ pub(crate) enum LockTime {
     Time(u32),
 }
 
+pub(crate) fn absolute_lock_time(lock_time: u32) -> LockTime {
+    match std::num::NonZeroU32::new(lock_time) {
+        None => LockTime::Unlocked,
+        Some(value) if value.get() < LOCK_TIME_THRESHOLD => LockTime::Height(value),
+        Some(value) => LockTime::Time(value.get()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NonEmptyInputs(Vec<TxIn>);
 
@@ -518,6 +527,58 @@ pub(crate) struct Transaction {
     pub(crate) version: u32,
     transfers: Transfers,
     lock_time: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpendingInput<'a> {
+    transaction: &'a Transaction,
+    index: usize,
+}
+
+impl<'a> SpendingInput<'a> {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn new(transaction: &'a Transaction, index: usize) -> Option<SpendingInput<'a>> {
+        (index < transaction.inputs_slice().len()).then_some(SpendingInput { transaction, index })
+    }
+
+    pub(crate) fn transaction(self) -> &'a Transaction {
+        self.transaction
+    }
+
+    pub(crate) fn index(self) -> usize {
+        assert!(self.index < self.transaction.inputs_slice().len());
+        self.index
+    }
+
+    pub(crate) fn input(self) -> &'a TxIn {
+        &self.transaction.inputs_slice()[self.index()]
+    }
+
+    pub(crate) fn check_lock_time(self, required: LockTime) -> bool {
+        let satisfied = match (required, self.transaction.lock_time()) {
+            (LockTime::Unlocked, LockTime::Unlocked | LockTime::Height(_)) => true,
+            (LockTime::Height(required), LockTime::Height(actual)) => required <= actual,
+            (LockTime::Time(required), LockTime::Time(actual)) => required <= actual,
+            (LockTime::Height(_), LockTime::Unlocked)
+            | (LockTime::Unlocked | LockTime::Height(_), LockTime::Time(_))
+            | (LockTime::Time(_), LockTime::Unlocked | LockTime::Height(_)) => false,
+        };
+        satisfied && self.input().sequence != SEQUENCE_FINAL
+    }
+
+    pub(crate) fn check_sequence(self, required: RelativeLockTime) -> bool {
+        let actual = sequence_relative_lock_time(self.input().sequence);
+        match required {
+            RelativeLockTime::Disabled => true,
+            _ if self.transaction.version < 2 => false,
+            RelativeLockTime::Blocks(required) => {
+                matches!(actual, RelativeLockTime::Blocks(actual) if required <= actual)
+            }
+            RelativeLockTime::Seconds(required) => {
+                matches!(actual, RelativeLockTime::Seconds(actual) if required <= actual)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -576,7 +637,6 @@ impl Transaction {
         })
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }
@@ -596,14 +656,9 @@ impl Transaction {
     }
 
     pub(crate) fn lock_time(&self) -> LockTime {
-        match std::num::NonZeroU32::new(self.lock_time) {
-            None => LockTime::Unlocked,
-            Some(value) if value.get() < LOCK_TIME_THRESHOLD => LockTime::Height(value),
-            Some(value) => LockTime::Time(value.get()),
-        }
+        absolute_lock_time(self.lock_time)
     }
 
-    #[cfg(test)]
     pub(crate) fn lock_time_raw(&self) -> u32 {
         self.lock_time
     }
@@ -1004,7 +1059,7 @@ fn legacy_sigop_count(inputs: &[TxIn], outputs: &[TxOut]) -> usize {
         script_bytes = script_bytes.saturating_add(output.script_pubkey.len());
         count = count.saturating_add(script_sigop_count(&output.script_pubkey, SigOpMode::Legacy));
     }
-    assert!(count <= script_bytes.saturating_mul(MULTISIG_PUBKEYS_COUNT_MAX));
+    assert!(count <= script_bytes.saturating_mul(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
     count
 }
 
@@ -1024,7 +1079,7 @@ fn script_p2sh_and_witness_sigop_cost(
     } else {
         witness_v0_sigops(previous_script.as_slice(), witness)
     };
-    assert!(cost <= BLOCK_WEIGHT_MAX.saturating_mul(MULTISIG_PUBKEYS_COUNT_MAX));
+    assert!(cost <= BLOCK_WEIGHT_MAX.saturating_mul(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
     cost
 }
 
@@ -1047,7 +1102,7 @@ fn witness_v0_sigops(script: &[u8], witness: &Witness) -> usize {
         }
         _ => 0,
     };
-    assert!(sigops <= BLOCK_WEIGHT_MAX.saturating_mul(MULTISIG_PUBKEYS_COUNT_MAX));
+    assert!(sigops <= BLOCK_WEIGHT_MAX.saturating_mul(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
     sigops
 }
 
@@ -1087,7 +1142,7 @@ fn script_sigop_count(mut script: &[u8], mode: SigOpMode) -> usize {
                         SigOpMode::Accurate,
                         Some(previous_opcode @ crate::script::OP_1..=crate::script::OP_16),
                     ) => usize::from(previous_opcode - crate::script::OP_1_OFFSET),
-                    _ => MULTISIG_PUBKEYS_COUNT_MAX,
+                    _ => crate::script::MULTISIG_PUBKEYS_COUNT_MAX,
                 };
                 count = count.saturating_add(sigops);
             }
@@ -1095,7 +1150,7 @@ fn script_sigop_count(mut script: &[u8], mode: SigOpMode) -> usize {
         }
         last_opcode = Some(opcode);
     }
-    assert!(count <= initial_length.saturating_mul(MULTISIG_PUBKEYS_COUNT_MAX));
+    assert!(count <= initial_length.saturating_mul(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
     count
 }
 
@@ -2095,5 +2150,81 @@ mod tests {
         let mut push_p2wsh = vec![u8::try_from(p2wsh.len()).unwrap()];
         push_p2wsh.extend_from_slice(&p2wsh);
         assert_eq!(cost(push_p2wsh, wit, p2sh_script()), 4);
+    }
+
+    fn spending(version: u32, lock_time: u32, sequences: &[u32]) -> super::Transaction {
+        let inputs = sequences
+            .iter()
+            .enumerate()
+            .map(|(index, &sequence)| {
+                tx_in(
+                    outpoint(1, u32::try_from(index).unwrap()),
+                    Vec::new(),
+                    sequence,
+                )
+            })
+            .collect();
+        super::Transaction::new(version, inputs, vec![tx_out(0, Vec::new())], lock_time).unwrap()
+    }
+
+    #[test]
+    fn spending_input_needs_an_input_at_its_index() {
+        let transaction = spending(1, 0, &[0, 0]);
+        let second = super::SpendingInput::new(&transaction, 1).unwrap();
+        assert_eq!(second.index(), 1);
+        assert_eq!(second.input(), &transaction.inputs()[1]);
+        assert!(super::SpendingInput::new(&transaction, 2).is_none());
+    }
+
+    #[test]
+    fn check_lock_time_needs_the_same_kind_a_lower_value_and_an_open_sequence() {
+        let check = |transaction_lock_time: u32, sequence: u32, required: u32| {
+            let transaction =
+                spending(1, transaction_lock_time, &[super::SEQUENCE_FINAL, sequence]);
+            super::SpendingInput::new(&transaction, 1)
+                .unwrap()
+                .check_lock_time(super::absolute_lock_time(required))
+        };
+        let open = super::SEQUENCE_FINAL - 1;
+        let threshold = super::LOCK_TIME_THRESHOLD;
+        assert!(check(0, open, 0));
+        assert!(!check(0, open, 1));
+        assert!(!check(0, open, threshold));
+        assert!(check(100, open, 0));
+        assert!(check(100, open, 100));
+        assert!(!check(100, open, 101));
+        assert!(!check(100, super::SEQUENCE_FINAL, 100));
+        assert!(check(threshold - 1, open, threshold - 1));
+        assert!(!check(threshold - 1, open, threshold));
+        assert!(!check(threshold, open, 0));
+        assert!(!check(threshold, open, threshold - 1));
+        assert!(check(threshold, open, threshold));
+        assert!(!check(threshold, open, threshold + 1));
+        assert!(check(u32::MAX, open, u32::MAX));
+    }
+
+    #[test]
+    fn check_sequence_needs_version_2_an_enabled_sequence_the_same_kind_and_a_lower_value() {
+        let check = |version: u32, input_sequence: u32, required: u32| {
+            let transaction = spending(version, 0, &[super::SEQUENCE_FINAL, input_sequence]);
+            super::SpendingInput::new(&transaction, 1)
+                .unwrap()
+                .check_sequence(super::sequence_relative_lock_time(required))
+        };
+        let disabled = super::SEQUENCE_LOCK_TIME_DISABLE_FLAG;
+        let seconds = super::SEQUENCE_LOCK_TIME_TYPE_FLAG;
+        assert!(check(1, disabled | 10, disabled | 11));
+        assert!(check(2, 10, 0));
+        assert!(check(2, 10, 10));
+        assert!(!check(2, 10, 11));
+        assert!(!check(1, 10, 10));
+        assert!(check(u32::MAX, 10, 10));
+        assert!(!check(2, disabled | 10, 10));
+        assert!(check(2, seconds | 10, seconds | 10));
+        assert!(!check(2, seconds | 10, seconds | 11));
+        assert!(!check(2, seconds | 10, 10));
+        assert!(!check(2, 10, seconds | 10));
+        assert!(check(2, 10 | 1 << 16, 10 | 1 << 17));
+        assert!(!check(2, 10 | 1 << 17, 11));
     }
 }
