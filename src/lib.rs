@@ -12,6 +12,7 @@ pub mod net;
 mod net_processing;
 mod pow;
 mod protocol;
+mod script;
 mod serialize;
 mod transaction;
 mod transport;

@@ -77,7 +77,7 @@ const _: () = assert!(
 
 const BIP34_HEIGHT_BYTES_MAX: usize = 1 + size_of::<usize>() + 1;
 
-const _: () = assert!(crate::transaction::OP_PUSHDATA1 == 0x4c);
+const _: () = assert!(crate::script::OP_PUSHDATA1 == 0x4c);
 const _: () = assert!(BIP34_HEIGHT_BYTES_MAX <= 0x4c);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -639,10 +639,9 @@ pub(crate) fn encode_bip34_height(height: std::num::NonZeroUsize) -> Bip34Height
     let mut out = [0; BIP34_HEIGHT_BYTES_MAX];
     let value = height.get();
     if value <= 16 {
-        let opcode =
-            crate::transaction::OP_1_OFFSET + u8::try_from(value).expect("value is at most 16");
-        assert!(opcode > crate::transaction::OP_1_OFFSET);
-        assert!(opcode <= crate::transaction::OP_1_OFFSET + 16);
+        let opcode = crate::script::OP_1_OFFSET + u8::try_from(value).expect("value is at most 16");
+        assert!(opcode > crate::script::OP_1_OFFSET);
+        assert!(opcode <= crate::script::OP_1_OFFSET + 16);
         out[0] = opcode;
         return Bip34Height {
             bytes: out,
@@ -670,7 +669,7 @@ pub(crate) fn encode_bip34_height(height: std::num::NonZeroUsize) -> Bip34Height
     assert_eq!(payload[payload_length - 1] & 0x80, 0);
     assert!(payload[payload_length - 1] != 0 || payload[payload_length - 2] & 0x80 != 0);
     out[0] = u8::try_from(payload_length).expect("encoded usize fits in a direct script push");
-    assert!(out[0] < crate::transaction::OP_PUSHDATA1);
+    assert!(out[0] < crate::script::OP_PUSHDATA1);
     let total = 1 + payload_length;
     assert!(total >= 2);
     assert!(total <= BIP34_HEIGHT_BYTES_MAX);
