@@ -2199,4 +2199,70 @@ mod tests {
             }
         }
     }
+
+    fn p2wsh(witness_script: &[u8]) -> Vec<u8> {
+        let mut script_pubkey = vec![super::OP_0, 32];
+        script_pubkey
+            .extend_from_slice(&bitcoin_hashes::sha256::Hash::hash(witness_script).to_byte_array());
+        script_pubkey
+    }
+
+    #[test]
+    fn a_witness_program_has_a_version_op_and_one_push_of_2_to_40_bytes() {
+        let program = |version: u8, size: usize| {
+            let mut script = vec![version, u8::try_from(size).unwrap()];
+            script.resize(2 + size, 0xaa);
+            script
+        };
+        let witness = [vec![super::OP_1]];
+        let run = |script_pubkey: &[u8]| verify_with_witness(&witness, 0, &[], script_pubkey, ALL);
+        for (version, size) in [(super::OP_1, 2), (super::OP_1, 40), (super::OP_16, 2)] {
+            assert_eq!(run(&program(version, size)), Ok(()), "{version} {size}");
+        }
+        let unexpected = Err(super::ScriptError::WitnessUnexpected);
+        for (version, size) in [
+            (super::OP_1, 1),
+            (super::OP_1, 41),
+            (super::OP_1NEGATE, 2),
+            (super::OP_NOP, 2),
+        ] {
+            assert_eq!(run(&program(version, size)), unexpected, "{version} {size}");
+        }
+        let mut long_push = program(super::OP_1, 20);
+        long_push[1] = 21;
+        long_push.push(0xaa);
+        long_push.push(0xaa);
+        assert_eq!(run(&long_push), unexpected);
+        assert_eq!(
+            run(&program(super::OP_0, 21)),
+            Err(super::ScriptError::WitnessProgramWrongLength)
+        );
+    }
+
+    #[test]
+    fn a_witness_stack_above_1000_items_is_stack_size_only_when_the_first_op_leaves_it_above() {
+        let items = |count: usize| vec![Vec::new(); count];
+        let run = |stack: &[Vec<u8>], witness_script: Vec<u8>| {
+            let mut witness = stack.to_vec();
+            let script_pubkey = p2wsh(&witness_script);
+            witness.push(witness_script);
+            verify_with_witness(&witness, 0, &[], &script_pubkey, ALL)
+        };
+        assert_eq!(
+            run(&items(1002), vec![super::OP_2DROP]),
+            Err(super::ScriptError::CleanStack)
+        );
+        assert_eq!(
+            run(&items(1003), vec![super::OP_2DROP]),
+            Err(super::ScriptError::StackSize)
+        );
+        assert_eq!(
+            run(&items(1002), vec![super::OP_DEPTH]),
+            Err(super::ScriptError::StackSize)
+        );
+        assert_eq!(
+            run(&items(1001), Vec::new()),
+            Err(super::ScriptError::CleanStack)
+        );
+    }
 }
