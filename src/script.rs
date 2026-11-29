@@ -306,53 +306,58 @@ mod element {
     }
 }
 
+#[derive(Default)]
 struct Conditions {
-    depth: usize,
-    first_false: Option<usize>,
+    true_count: usize,
+    rest_count: usize,
 }
 
 impl Conditions {
     fn all_true(&self) -> bool {
-        assert!(self.first_false.is_none_or(|first| first < self.depth));
-        self.first_false.is_none()
+        self.rest_count == 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.true_count == 0 && self.rest_count == 0
     }
 
     fn push(&mut self, value: bool) {
-        assert!(self.depth < OPS_COUNT_MAX);
-        if self.first_false.is_none() && !value {
-            self.first_false = Some(self.depth);
+        assert!(self.true_count + self.rest_count < OPS_COUNT_MAX);
+        if self.rest_count == 0 && value {
+            self.true_count += 1;
+        } else {
+            self.rest_count += 1;
         }
-        self.depth += 1;
     }
 
     fn toggle_top(&mut self) -> Result<(), ScriptError> {
-        let top = self
-            .depth
-            .checked_sub(1)
-            .ok_or(ScriptError::UnbalancedConditional)?;
-        if let Some(first) = self.first_false {
-            assert!(first <= top);
-        }
-        match self.first_false {
-            None => self.first_false = Some(top),
-            Some(first) if first == top => self.first_false = None,
-            Some(_) => {}
+        match self.rest_count {
+            0 => {
+                self.true_count = self
+                    .true_count
+                    .checked_sub(1)
+                    .ok_or(ScriptError::UnbalancedConditional)?;
+                self.rest_count = 1;
+            }
+            1 => {
+                self.true_count += 1;
+                self.rest_count = 0;
+            }
+            _ => {}
         }
         Ok(())
     }
 
     fn pop(&mut self) -> Result<(), ScriptError> {
-        let top = self
-            .depth
-            .checked_sub(1)
-            .ok_or(ScriptError::UnbalancedConditional)?;
-        if let Some(first) = self.first_false {
-            assert!(first <= top);
+        match self.rest_count.checked_sub(1) {
+            Some(rest_count) => self.rest_count = rest_count,
+            None => {
+                self.true_count = self
+                    .true_count
+                    .checked_sub(1)
+                    .ok_or(ScriptError::UnbalancedConditional)?;
+            }
         }
-        if self.first_false == Some(top) {
-            self.first_false = None;
-        }
-        self.depth = top;
         Ok(())
     }
 }
@@ -637,10 +642,7 @@ fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(
     if script.len() > SCRIPT_SIZE_MAX {
         return Err(ScriptError::ScriptSize);
     }
-    let mut conditions = Conditions {
-        depth: 0,
-        first_false: None,
-    };
+    let mut conditions = Conditions::default();
     let mut altstack: Vec<element::Element> = Vec::new();
     let mut ops_count: usize = 0;
     while !script.is_empty() {
@@ -685,7 +687,7 @@ fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(
         }
         assert!(ops_count <= OPS_COUNT_MAX);
     }
-    if conditions.depth != 0 {
+    if !conditions.is_empty() {
         return Err(ScriptError::UnbalancedConditional);
     }
     Ok(())
