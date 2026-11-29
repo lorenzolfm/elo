@@ -206,13 +206,26 @@ fn is_unspendable_script(script_pubkey: &[u8]) -> bool {
 }
 
 impl SpendableScript {
-    #[cfg(any(test, fuzzing))]
-    pub(crate) fn new(script_pubkey: Vec<u8>) -> Option<SpendableScript> {
-        (!is_unspendable_script(&script_pubkey)).then_some(SpendableScript(script_pubkey))
+    pub(crate) fn new(script_pubkey: Vec<u8>) -> Result<SpendableScript, UnspendableScript> {
+        if is_unspendable_script(&script_pubkey) {
+            Err(UnspendableScript(script_pubkey))
+        } else {
+            Ok(SpendableScript(script_pubkey))
+        }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         assert!(!is_unspendable_script(&self.0));
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspendableScript(Vec<u8>);
+
+impl UnspendableScript {
+    fn as_slice(&self) -> &[u8] {
+        assert!(is_unspendable_script(&self.0));
         &self.0
     }
 }
@@ -244,7 +257,7 @@ impl SpendableOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspendableOutput {
     value: Amount,
-    script_pubkey: Vec<u8>,
+    script_pubkey: UnspendableScript,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,10 +270,7 @@ impl Encode for CheckedOutput {
     fn encode(&self, out: &mut Vec<u8>) {
         let (value, script_pubkey) = match self {
             CheckedOutput::Spendable(output) => (output.value, output.script_pubkey.as_slice()),
-            CheckedOutput::Unspendable(output) => {
-                assert!(is_unspendable_script(&output.script_pubkey));
-                (output.value, output.script_pubkey.as_slice())
-            }
+            CheckedOutput::Unspendable(output) => (output.value, output.script_pubkey.as_slice()),
         };
         value.encode(out);
         crate::serialize::write_string(out, script_pubkey);
@@ -969,16 +979,15 @@ fn check_outputs_and_sigops(
         total = total
             .checked_add(value)
             .ok_or(TransactionError::OutputsTotalTooLarge)?;
-        Ok(if is_unspendable_script(&output.script_pubkey) {
-            CheckedOutput::Unspendable(UnspendableOutput {
+        Ok(match SpendableScript::new(output.script_pubkey) {
+            Ok(script_pubkey) => CheckedOutput::Spendable(SpendableOutput {
                 value,
-                script_pubkey: output.script_pubkey,
-            })
-        } else {
-            CheckedOutput::Spendable(SpendableOutput {
+                script_pubkey,
+            }),
+            Err(script_pubkey) => CheckedOutput::Unspendable(UnspendableOutput {
                 value,
-                script_pubkey: SpendableScript(output.script_pubkey),
-            })
+                script_pubkey,
+            }),
         })
     };
     let mut iter = outputs.into_iter();
@@ -2017,23 +2026,23 @@ mod tests {
 
     #[test]
     fn unspendable_outputs_are_op_return_or_above_script_size_max() {
-        assert!(super::SpendableScript::new(Vec::new()).is_some());
-        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_none());
-        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_none());
+        assert!(super::SpendableScript::new(Vec::new()).is_ok());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_err());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_err());
         assert!(
             super::SpendableScript::new(vec![crate::script::OP_1, crate::script::OP_RETURN])
-                .is_some()
+                .is_ok()
         );
         assert!(
             super::SpendableScript::new(vec![crate::script::OP_1; crate::script::SCRIPT_SIZE_MAX])
-                .is_some()
+                .is_ok()
         );
         assert!(
             super::SpendableScript::new(vec![
                 crate::script::OP_1;
                 crate::script::SCRIPT_SIZE_MAX + 1
             ])
-            .is_none()
+            .is_err()
         );
         assert_eq!(super::Amount::from_satoshis(0).unwrap().satoshis(), 0);
         assert_eq!(

@@ -695,7 +695,7 @@ pub(crate) mod fuzz {
                     expected_fees = expected_fees.saturating_add(fee);
                     let txid = tx.txid();
                     for (vout, output) in tx.outputs().iter().enumerate() {
-                        if let Some(script) =
+                        if let Ok(script) =
                             crate::transaction::SpendableScript::new(output.script_pubkey.clone())
                         {
                             intra_block.push((
