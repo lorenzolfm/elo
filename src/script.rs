@@ -57,8 +57,8 @@ const _: () = assert!(SCRIPT_NUM_RESULT_MAX < 1 << (8 * SCRIPT_NUM_SIZE_MAX));
 const _: () = assert!(ELEMENT_SIZE_MAX <= SCRIPT_SIZE_MAX);
 const _: () = assert!(SCRIPT_NUM_SIZE_MAX < ELEMENT_SIZE_MAX);
 const _: () = assert!(ELEMENT_SIZE_MAX <= STACK_COUNT_MAX);
-const _: () = assert!(STACK_COUNT_MAX <= u16::MAX as usize);
 const _: () = assert!(STACK_COUNT_MAX as i64 <= SCRIPT_NUM_RESULT_MAX);
+const _: () = assert!(crate::transaction::BLOCK_WEIGHT_MAX as i64 <= SCRIPT_NUM_RESULT_MAX);
 const _: () = assert!(P2SH_SCRIPT_SIZE == 1 + 1 + P2SH_HASH_SIZE as usize + 1);
 const _: () = assert!(P2SH_SCRIPT_SIZE <= SCRIPT_SIZE_MAX);
 const _: () = assert!(LOCK_TIME_NUM_SIZE_MAX == SCRIPT_NUM_SIZE_MAX + 1);
@@ -356,11 +356,15 @@ pub(crate) fn witness_program(script: &[u8]) -> Option<WitnessProgram> {
     assert_eq!(script.len(), 2 + program.len());
     assert!(script.len() <= 2 + WITNESS_PROGRAM_SIZE_MAX);
     match version {
-        OP_0 => Some(match program.len() {
-            WITNESS_V0_KEYHASH_SIZE => WitnessProgram::KeyHash(program.try_into().ok()?),
-            WITNESS_V0_SCRIPTHASH_SIZE => WitnessProgram::ScriptHash(program.try_into().ok()?),
-            _ => WitnessProgram::WrongLength,
-        }),
+        OP_0 => Some(
+            if let Ok(hash) = <[u8; WITNESS_V0_KEYHASH_SIZE]>::try_from(program) {
+                WitnessProgram::KeyHash(hash)
+            } else if let Ok(hash) = <[u8; WITNESS_V0_SCRIPTHASH_SIZE]>::try_from(program) {
+                WitnessProgram::ScriptHash(hash)
+            } else {
+                WitnessProgram::WrongLength
+            },
+        ),
         OP_1..=OP_16 => Some(WitnessProgram::Upgradable),
         _ => None,
     }
@@ -580,7 +584,7 @@ fn script_num_of_size(element: &[u8], size_max: usize) -> Result<i64, ScriptErro
 
 fn count_element(count: usize) -> element::Element {
     assert!(count <= crate::transaction::BLOCK_WEIGHT_MAX);
-    element::Element::from_num(i64::from(u16::try_from(count).unwrap_or(u16::MAX)))
+    element::Element::from_num(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
 fn pop_element(stack: &mut Vec<element::Element>) -> Result<element::Element, ScriptError> {
