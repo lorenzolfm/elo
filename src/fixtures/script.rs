@@ -1,4 +1,4 @@
-pub(crate) const VALID: [(&str, &str); 501] = [
+pub(crate) const VALID: [(&str, &str); 494] = [
     ("", "740087"),
     ("5152", "52885187"),
     ("51", ""),
@@ -694,77 +694,6 @@ pub(crate) const VALID: [(&str, &str); 501] = [
     ("0200000000", "a57551"),
     ("0002000000", "a57551"),
     ("0000020000", "a57551"),
-    (
-        concat!(
-            "473044022003fef42ed6c7be8917441218f525a60e2431be978e28b7aca4d7a5",
-            "32cc413ae8022067a1f82c74e8d69291b90d148778405c6257bbcfc2353cc38a",
-            "3e1f22bf4425460123210279be667ef9dcbbac55a06295ce870b07029bfcdb2d",
-            "ce28d959f2815b16f81798ac"
-        ),
-        "a91423b0ad3477f2178bc0b3eed26e4e6316f4e83aa187",
-    ),
-    (
-        concat!(
-            "4730440220781ba4f59a7b207a10db87628bc2168df4d59b844b397d2dbc9a58",
-            "35fb2f2b7602206ed8fbcc1072fe2dfc5bb25909269e5dc42ffcae7ec2bc81d5",
-            "9692210ff30c2b01410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce",
-            "28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a685",
-            "54199c47d08ffb10d4b81976a91491b24bf9f5288532960ac687abb035127b1d",
-            "28a588ac"
-        ),
-        "a9147f67f0521934a57d3039f77f9f32cf313f3ac74b87",
-    ),
-    (
-        concat!(
-            "47304402204e2eb034be7b089534ac9e798cf6a2c79f38bcb34d1b179efd6f2d",
-            "e0841735db022071461beb056b5a7be1819da6a3e3ce3662831ecc298419ca10",
-            "1eb6887b5dd6a4011976a9147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
-            "88ac"
-        ),
-        "a9142df519943d5acc0ef5222091f9dfe3543f489a8287",
-    ),
-    (
-        concat!(
-            "0047304402205b7d2c2f177ae76cfbbf14d589c113b0b35db753d305d5562dd0",
-            "b61cbf366cfb02202e56f93c4f08a27f986cd424ffc48a462c3202c4902104d4",
-            "d0ff98ed28f4bf80014730440220563e5b3b1fc11662a84bc5ea2a32cc381970",
-            "3254060ba30d639a1aaf2d5068ad0220601c1f47ddc76d93284dd9ed68f7c997",
-            "4c4a0ea7cbe8a247d6bc3878567a5fca014c6952210279be667ef9dcbbac55a0",
-            "6295ce870b07029bfcdb2dce28d959f2815b16f8179821038282263212c609d9",
-            "ea2a6e3e172de238d8c39cabd5ac1ca10646e23fd5f515082103363d90d447b0",
-            "0c9c99ceac05b6262ee053441c7e55552ffe526bad8f83ff464053ae"
-        ),
-        "a914c9e4a896d149702d0d1695434feddd52e24ad78d87",
-    ),
-    (
-        concat!(
-            "473044022018a2a81a93add5cb5f5da76305718e4ea66045ec4888b28d84cb22",
-            "fae7f4645b02201e6daa5ed5d2e4b2b2027cf7ffd43d8d9844dd49f74ef86899",
-            "ec8e669dfd39aa01b7232103363d90d447b00c9c99ceac05b6262ee053441c7e",
-            "55552ffe526bad8f83ff4640ac"
-        ),
-        "a914215640c2f72f0d16b4eced26762035a42ffed39a87",
-    ),
-    (
-        concat!(
-            "5b47304402202f7505132be14872581f35d74b759212d9da40482653f1ffa311",
-            "6c3294a4a51702206adbf347a2240ca41c66522b1a22a41693610b76a8e77706",
-            "45dc721d1635854f0143410479be667ef9dcbbac55a06295ce870b07029bfcdb",
-            "2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448",
-            "a68554199c47d08ffb10d4b8ac"
-        ),
-        "a91431edc23bdafda4639e669f89ad6b2318dd79d03287",
-    ),
-    (
-        concat!(
-            "47304402202f7505132be14872581f35d74b759212d9da40482653f1ffa3116c",
-            "3294a4a51702206adbf347a2240ca41c66522b1a22a41693610b76a8e7770645",
-            "dc721d1635854f0143410479be667ef9dcbbac55a06295ce870b07029bfcdb2d",
-            "ce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a6",
-            "8554199c47d08ffb10d4b8ac"
-        ),
-        "a91431edc23bdafda4639e669f89ad6b2318dd79d03287",
-    ),
     ("52", "635168"),
     ("020100", "635168"),
     ("0100", "645168"),
@@ -790,7 +719,28 @@ pub(crate) const VALID: [(&str, &str); 501] = [
     ),
 ];
 
-pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 14] = [
+pub(crate) const VALID_WITHOUT_P2SH: [(&str, &str); 2] = [
+    (
+        concat!(
+            "47304402204e2eb034be7b089534ac9e798cf6a2c79f38bcb34d1b179efd6f2d",
+            "e0841735db022071461beb056b5a7be1819da6a3e3ce3662831ecc298419ca10",
+            "1eb6887b5dd6a4011976a9147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+            "88ac"
+        ),
+        "a9142df519943d5acc0ef5222091f9dfe3543f489a8287",
+    ),
+    (
+        concat!(
+            "473044022018a2a81a93add5cb5f5da76305718e4ea66045ec4888b28d84cb22",
+            "fae7f4645b02201e6daa5ed5d2e4b2b2027cf7ffd43d8d9844dd49f74ef86899",
+            "ec8e669dfd39aa01b7232103363d90d447b00c9c99ceac05b6262ee053441c7e",
+            "55552ffe526bad8f83ff4640ac"
+        ),
+        "a914215640c2f72f0d16b4eced26762035a42ffed39a87",
+    ),
+];
+
+pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 15] = [
     (
         crate::script::ScriptError::EvalFalse,
         &[
@@ -835,10 +785,39 @@ pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 14] = 
             ("5b51935c94", "5b87"),
             ("b0", "b9"),
             ("00", "02303087"),
+            (
+                concat!(
+                    "473044022003fef42ed6c7be8917441218f525a60e2431be978e28b7aca4d7a5",
+                    "32cc413ae8022067a1f82c74e8d69291b90d148778405c6257bbcfc2353cc38a",
+                    "3e1f22bf4425460123210279be667ef9dcbbac54a06295ce870b07029bfcdb2d",
+                    "ce28d959f2815b16f81798ac"
+                ),
+                "a91423b0ad3477f2178bc0b3eed26e4e6316f4e83aa187",
+            ),
             ("0100", "635168"),
             ("51", "645168"),
             ("52", "645168"),
             ("020100", "645168"),
+            (
+                "0003635168",
+                "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
+            ),
+            (
+                "010003635168",
+                "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387",
+            ),
+            (
+                "5103645168",
+                "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
+            ),
+            (
+                "5203645168",
+                "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
+            ),
+            (
+                "02010003645168",
+                "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087",
+            ),
         ],
     ),
     (
@@ -935,6 +914,8 @@ pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 14] = 
             ("51", "89"),
             ("51", "8a"),
             ("51", "ba"),
+            ("000150", "a914ece424a6bb6ddf4db592c0faed60685047a361b187"),
+            ("000162", "a9140f4d7845db968f2a81b530b6f3c1d6246d4c7e0187"),
         ],
     ),
     (
@@ -1061,6 +1042,8 @@ pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 14] = 
             ("61", "a851"),
             ("61", "a951"),
             ("61", "aa51"),
+            ("03635168", "a914e7309652a8e3f600f06f5d8d52d6df03d2176cc387"),
+            ("03645168", "a9140c3f8fe3d6ca266e76311ecda544c67d15fdd5b087"),
         ],
     ),
     (
@@ -1073,6 +1056,15 @@ pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 14] = 
             ("011301140115", "517a011588745287"),
             ("011301140115", "527a011688745287"),
             ("0051", "7c5188"),
+            (
+                concat!(
+                    "47304402204e2eb034be7b089534ac9e798cf6a2c79f38bcb34d1b179efd6f2d",
+                    "e0841735db022071461beb056b5a7be1819da6a3e3ce3662831ecc298419ca10",
+                    "1eb6887b5dd6a4011976a9147cf9c846cd4882efec4bf07e44ebdad495c94f4b",
+                    "88ac"
+                ),
+                "a9142df519943d5acc0ef5222091f9dfe3543f489a8287",
+            ),
         ],
     ),
     (
@@ -1236,6 +1228,22 @@ pub(crate) const INVALID: [(crate::script::ScriptError, &[(&str, &str)]); 14] = 
                     "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
                     "6f6f6f6f6f6f6f6f6f6f6f6f6f"
                 ),
+            ),
+        ],
+    ),
+    (
+        crate::script::ScriptError::SigPushOnly,
+        &[
+            ("610151", "a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87"),
+            ("b00151", "a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87"),
+            (
+                concat!(
+                    "473044022018a2a81a93add5cb5f5da76305718e4ea66045ec4888b28d84cb22",
+                    "fae7f4645b02201e6daa5ed5d2e4b2b2027cf7ffd43d8d9844dd49f74ef86899",
+                    "ec8e669dfd39aa01b7232103363d90d447b00c9c99ceac05b6262ee053441c7e",
+                    "55552ffe526bad8f83ff4640ac"
+                ),
+                "a914215640c2f72f0d16b4eced26762035a42ffed39a87",
             ),
         ],
     ),

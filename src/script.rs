@@ -255,6 +255,11 @@ pub(crate) fn next_op<'a>(script: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptFlags {
+    pub(crate) p2sh: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScriptError {
     ScriptSize,
     PushSize,
@@ -271,6 +276,7 @@ pub(crate) enum ScriptError {
     NumEqualVerify,
     OpReturn,
     EvalFalse,
+    SigPushOnly,
     NeedsTransaction,
 }
 
@@ -706,31 +712,96 @@ fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(
     Ok(())
 }
 
-fn verify_bytes(script_sig: &[u8], script_pubkey: &[u8]) -> Result<(), ScriptError> {
-    let mut stack: Vec<element::Element> = Vec::new();
-    eval_script(&mut stack, script_sig)?;
-    eval_script(&mut stack, script_pubkey)?;
+fn is_push_only(mut script: &[u8]) -> bool {
+    assert!(script.len() <= SCRIPT_SIZE_MAX);
+    while !script.is_empty() {
+        let length_before = script.len();
+        let Some((opcode, _)) = next_op(&mut script) else {
+            return false;
+        };
+        assert!(script.len() < length_before);
+        if opcode > OP_16 {
+            return false;
+        }
+    }
+    true
+}
+
+fn require_true(stack: &[element::Element]) -> Result<(), ScriptError> {
+    assert!(stack.len() <= STACK_COUNT_MAX);
     match stack.last() {
         Some(top) if cast_to_bool(top.as_slice()) => Ok(()),
         Some(_) | None => Err(ScriptError::EvalFalse),
     }
 }
 
+fn verify_bytes(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: ScriptFlags,
+) -> Result<(), ScriptError> {
+    let mut stack: Vec<element::Element> = Vec::new();
+    eval_script(&mut stack, script_sig)?;
+    let p2sh_stack = if flags.p2sh && is_p2sh(script_pubkey) {
+        stack
+            .split_last()
+            .map(|(redeem_script, rest)| (rest.to_vec(), redeem_script.clone()))
+    } else {
+        None
+    };
+    eval_script(&mut stack, script_pubkey)?;
+    require_true(&stack)?;
+    if let Some((mut stack, redeem_script)) = p2sh_stack {
+        if !is_push_only(script_sig) {
+            return Err(ScriptError::SigPushOnly);
+        }
+        assert!(stack.len() < STACK_COUNT_MAX);
+        eval_script(&mut stack, redeem_script.as_slice())?;
+        require_true(&stack)?;
+    } else {
+        assert!(!(flags.p2sh && is_p2sh(script_pubkey)));
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn verify_script(
     script_sig: &[u8],
     script_pubkey: &crate::transaction::SpendableScript,
+    flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    verify_bytes(script_sig, script_pubkey.as_slice())
+    verify_bytes(script_sig, script_pubkey.as_slice(), flags)
 }
 
 #[cfg(test)]
 mod tests {
-    fn verify(script_sig: &str, script_pubkey: &str) -> Result<(), super::ScriptError> {
+    const P2SH_ON: super::ScriptFlags = super::ScriptFlags { p2sh: true };
+    const P2SH_OFF: super::ScriptFlags = super::ScriptFlags { p2sh: false };
+
+    fn verify(
+        script_sig: &str,
+        script_pubkey: &str,
+        flags: super::ScriptFlags,
+    ) -> Result<(), super::ScriptError> {
         super::verify_bytes(
             &crate::fixtures::hex(script_sig),
             &crate::fixtures::hex(script_pubkey),
+            flags,
         )
+    }
+
+    fn p2sh_pubkey(redeem_script: &[u8]) -> crate::transaction::SpendableScript {
+        let mut script = vec![super::OP_HASH160, super::P2SH_HASH_SIZE];
+        script
+            .extend_from_slice(&bitcoin_hashes::hash160::Hash::hash(redeem_script).to_byte_array());
+        script.push(super::OP_EQUAL);
+        crate::transaction::SpendableScript::new(script).unwrap()
+    }
+
+    fn push_bytes(bytes: &[u8]) -> Vec<u8> {
+        let mut out = vec![u8::try_from(bytes.len()).unwrap()];
+        out.extend_from_slice(bytes);
+        out
     }
 
     fn script_of_size(size: usize) -> Vec<u8> {
@@ -753,13 +824,13 @@ mod tests {
         let largest = script_of_size(super::SCRIPT_SIZE_MAX);
         let too_large = script_of_size(super::SCRIPT_SIZE_MAX + 1);
         assert_eq!(largest.len(), 10_000);
-        assert_eq!(super::verify_bytes(&largest, &largest), Ok(()));
+        assert_eq!(super::verify_bytes(&largest, &largest, P2SH_ON), Ok(()));
         assert_eq!(
-            super::verify_bytes(&too_large, &largest),
+            super::verify_bytes(&too_large, &largest, P2SH_ON),
             Err(super::ScriptError::ScriptSize)
         );
         assert_eq!(
-            super::verify_bytes(&largest, &too_large),
+            super::verify_bytes(&largest, &too_large, P2SH_ON),
             Err(super::ScriptError::ScriptSize)
         );
     }
@@ -768,10 +839,10 @@ mod tests {
     fn op_16_does_not_count_toward_the_limit_of_201_opcodes() {
         let mut script = vec![super::OP_NOP; super::OPS_COUNT_MAX];
         script.push(super::OP_16);
-        assert_eq!(super::verify_bytes(&[], &script), Ok(()));
+        assert_eq!(super::verify_bytes(&[], &script, P2SH_ON), Ok(()));
         script.insert(0, super::OP_NOP);
         assert_eq!(
-            super::verify_bytes(&[], &script),
+            super::verify_bytes(&[], &script, P2SH_ON),
             Err(super::ScriptError::OpCount)
         );
     }
@@ -787,7 +858,7 @@ mod tests {
             super::OP_CHECKSEQUENCEVERIFY,
         ] {
             assert_eq!(
-                super::verify_bytes(&[super::OP_1], &[opcode]),
+                super::verify_bytes(&[super::OP_1], &[opcode], P2SH_ON),
                 Err(super::ScriptError::NeedsTransaction)
             );
             let skipped = [
@@ -797,7 +868,7 @@ mod tests {
                 super::OP_ENDIF,
                 super::OP_1,
             ];
-            assert_eq!(super::verify_bytes(&[], &skipped), Ok(()));
+            assert_eq!(super::verify_bytes(&[], &skipped, P2SH_ON), Ok(()));
         }
     }
 
@@ -805,10 +876,96 @@ mod tests {
     fn verify_script_runs_the_script_sig_and_then_the_script_of_the_spent_output() {
         let script_pubkey =
             crate::transaction::SpendableScript::new(vec![super::OP_VERIFY, super::OP_1]).unwrap();
-        assert_eq!(super::verify_script(&[super::OP_1], &script_pubkey), Ok(()));
         assert_eq!(
-            super::verify_script(&[super::OP_0], &script_pubkey),
+            super::verify_script(&[super::OP_1], &script_pubkey, P2SH_ON),
+            Ok(())
+        );
+        assert_eq!(
+            super::verify_script(&[super::OP_0], &script_pubkey, P2SH_ON),
             Err(super::ScriptError::Verify)
+        );
+    }
+
+    #[test]
+    fn p2sh_runs_the_redeem_script_when_enabled_and_skips_it_when_disabled() {
+        let op_return = [super::OP_RETURN];
+        let op_return_sig = push_bytes(&op_return);
+        let op_return_pk = p2sh_pubkey(&op_return);
+        assert_eq!(
+            super::verify_script(&op_return_sig, &op_return_pk, P2SH_ON),
+            Err(super::ScriptError::OpReturn)
+        );
+        assert_eq!(
+            super::verify_script(&op_return_sig, &op_return_pk, P2SH_OFF),
+            Ok(())
+        );
+
+        let false_redeem = [super::OP_0];
+        let false_sig = push_bytes(&false_redeem);
+        let false_pk = p2sh_pubkey(&false_redeem);
+        assert_eq!(
+            super::verify_script(&false_sig, &false_pk, P2SH_ON),
+            Err(super::ScriptError::EvalFalse)
+        );
+        assert_eq!(
+            super::verify_script(&false_sig, &false_pk, P2SH_OFF),
+            Ok(())
+        );
+
+        let checksig_redeem = [super::OP_CHECKSIG];
+        let mut checksig_sig = vec![super::OP_1];
+        checksig_sig.extend_from_slice(&push_bytes(&checksig_redeem));
+        let checksig_pk = p2sh_pubkey(&checksig_redeem);
+        assert_eq!(
+            super::verify_script(&checksig_sig, &checksig_pk, P2SH_ON),
+            Err(super::ScriptError::NeedsTransaction)
+        );
+        assert_eq!(
+            super::verify_script(&checksig_sig, &checksig_pk, P2SH_OFF),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn p2sh_edge_cases_match_core_evaluation_order_and_limits() {
+        let true_redeem = [super::OP_1];
+        let true_pk = p2sh_pubkey(&true_redeem);
+
+        let mut op_16_sig = vec![super::OP_16];
+        op_16_sig.extend_from_slice(&push_bytes(&true_redeem));
+        assert_eq!(super::verify_script(&op_16_sig, &true_pk, P2SH_ON), Ok(()));
+
+        assert_eq!(
+            super::verify_script(&[], &true_pk, P2SH_ON),
+            Err(super::ScriptError::InvalidStackOperation)
+        );
+
+        let mut wrong_hash_non_push = vec![super::OP_NOP];
+        wrong_hash_non_push.extend_from_slice(&push_bytes(&[super::OP_0]));
+        assert_eq!(
+            super::verify_script(&wrong_hash_non_push, &true_pk, P2SH_ON),
+            Err(super::ScriptError::EvalFalse)
+        );
+
+        let small_int_pk = p2sh_pubkey(&[0x01]);
+        assert_eq!(
+            super::verify_script(&[super::OP_1], &small_int_pk, P2SH_ON),
+            Err(super::ScriptError::BadOpcode)
+        );
+        assert_eq!(
+            super::verify_script(&[super::OP_1], &small_int_pk, P2SH_OFF),
+            Ok(())
+        );
+
+        let mut stack_999 = vec![super::OP_0; super::STACK_COUNT_MAX - 2];
+        stack_999.extend_from_slice(&push_bytes(&true_redeem));
+        assert_eq!(super::verify_script(&stack_999, &true_pk, P2SH_ON), Ok(()));
+
+        let mut stack_1000 = vec![super::OP_0; super::STACK_COUNT_MAX - 1];
+        stack_1000.extend_from_slice(&push_bytes(&true_redeem));
+        assert_eq!(
+            super::verify_script(&stack_1000, &true_pk, P2SH_ON),
+            Err(super::ScriptError::StackSize)
         );
     }
 
@@ -816,7 +973,19 @@ mod tests {
     fn core_scripts_that_pass_pass() {
         for (script_sig, script_pubkey) in crate::fixtures::script::VALID {
             assert_eq!(
-                verify(script_sig, script_pubkey),
+                verify(script_sig, script_pubkey, P2SH_ON),
+                Ok(()),
+                "{script_sig} {script_pubkey}"
+            );
+            assert_eq!(
+                verify(script_sig, script_pubkey, P2SH_OFF),
+                Ok(()),
+                "{script_sig} {script_pubkey}"
+            );
+        }
+        for (script_sig, script_pubkey) in crate::fixtures::script::VALID_WITHOUT_P2SH {
+            assert_eq!(
+                verify(script_sig, script_pubkey, P2SH_OFF),
                 Ok(()),
                 "{script_sig} {script_pubkey}"
             );
@@ -828,7 +997,7 @@ mod tests {
         for (error, scripts) in crate::fixtures::script::INVALID {
             for (script_sig, script_pubkey) in scripts {
                 assert_eq!(
-                    verify(script_sig, script_pubkey),
+                    verify(script_sig, script_pubkey, P2SH_ON),
                     Err(error),
                     "{script_sig} {script_pubkey}"
                 );
