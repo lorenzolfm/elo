@@ -814,33 +814,33 @@ fn legacy_signature_hash(
 ) -> [u8; 32] {
     let transaction = spending.transaction();
     let index = spending.index();
-    let inputs = transaction.inputs();
-    let outputs = transaction.outputs();
+    let inputs_len = transaction.inputs_count().get();
+    let outputs_len = transaction.outputs().len().get();
     let signed_outputs = match hash_type & LEGACY_SIGHASH_OUTPUTS_BITS {
         SIGHASH_NONE => SignedOutputs::None,
         SIGHASH_SINGLE => SignedOutputs::Single,
         _ => SignedOutputs::All,
     };
     let outputs_count = match signed_outputs {
-        SignedOutputs::All => outputs.len(),
+        SignedOutputs::All => outputs_len,
         SignedOutputs::None => 0,
-        SignedOutputs::Single if index < outputs.len() => index + 1,
+        SignedOutputs::Single if index < outputs_len => index + 1,
         SignedOutputs::Single => return SIGHASH_SINGLE_WITHOUT_OUTPUT,
     };
     let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
     let (inputs_first, inputs_count) = if anyone_can_pay {
         (index, 1)
     } else {
-        (0, inputs.len())
+        (0, inputs_len)
     };
-    assert!(inputs_first + inputs_count <= inputs.len());
-    assert!(outputs_count <= outputs.len());
+    assert!(inputs_first + inputs_count <= inputs_len);
+    assert!(outputs_count <= outputs_len);
     let mut bytes = Vec::new();
-    transaction.version.encode(&mut bytes);
+    transaction.version().encode(&mut bytes);
     crate::serialize::write_compact_size(&mut bytes, inputs_count);
     let mut inputs_written: usize = 0;
-    for (position, input) in inputs
-        .iter()
+    for (position, input) in transaction
+        .inputs()
         .enumerate()
         .skip(inputs_first)
         .take(inputs_count)
@@ -849,14 +849,14 @@ fn legacy_signature_hash(
             assert_eq!(position, index);
         }
         inputs_written += 1;
-        input.previous_output.encode(&mut bytes);
+        input.previous_output().encode(&mut bytes);
         if position == index {
             write_script_code(&mut bytes, script_code);
-            input.sequence.encode(&mut bytes);
+            input.sequence().encode(&mut bytes);
         } else {
             crate::serialize::write_compact_size(&mut bytes, 0);
             let sequence = match signed_outputs {
-                SignedOutputs::All => input.sequence,
+                SignedOutputs::All => input.sequence(),
                 SignedOutputs::None | SignedOutputs::Single => 0,
             };
             sequence.encode(&mut bytes);
@@ -864,7 +864,7 @@ fn legacy_signature_hash(
     }
     assert_eq!(inputs_written, inputs_count);
     crate::serialize::write_compact_size(&mut bytes, outputs_count);
-    for (position, output) in outputs[..outputs_count].iter().enumerate() {
+    for (position, output) in transaction.outputs().iter().take(outputs_count).enumerate() {
         if signed_outputs == SignedOutputs::Single && position != index {
             (-1_i64).encode(&mut bytes);
             crate::serialize::write_compact_size(&mut bytes, 0);
@@ -872,7 +872,7 @@ fn legacy_signature_hash(
             output.encode(&mut bytes);
         }
     }
-    transaction.lock_time_raw().encode(&mut bytes);
+    transaction.lock_time().to_u32().encode(&mut bytes);
     hash_type.encode(&mut bytes);
     bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
 }
@@ -1251,7 +1251,7 @@ fn verify_bounded(
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
     let checker = Checker { spending, flags };
-    let script_sig = bounded_script::BoundedScript::new(&spending.input().script_sig)?;
+    let script_sig = bounded_script::BoundedScript::new(spending.input().script_sig())?;
     let mut stack: Vec<element::Element> = Vec::new();
     let sig_ops = eval_script(&mut stack, script_sig, checker)?;
     let Some(expected_hash) = flags.p2sh.then(|| p2sh_hash(script_pubkey)).flatten() else {
@@ -1281,12 +1281,11 @@ fn verify_bounded(
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn verify_script(
     spending: crate::transaction::SpendingInput<'_>,
-    script_pubkey: &crate::transaction::SpendableScript,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
     verify_bounded(
         spending,
-        bounded_script::BoundedScript::from_spendable(script_pubkey),
+        bounded_script::BoundedScript::from_spendable(spending.spent_output().script_pubkey()),
         flags,
     )
 }
@@ -1348,6 +1347,21 @@ mod tests {
         set_core_flags(NONE, names, true)
     }
 
+    fn checked(
+        transaction: crate::transaction::Transaction,
+    ) -> crate::transaction::CheckedRegularTransaction {
+        crate::transaction::HashedTransaction::new(transaction)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap()
+    }
+
+    fn spent_output(script_pubkey: &[u8]) -> crate::transaction::SpendableOutput {
+        crate::transaction::SpendableOutput::new(
+            crate::transaction::Amount::ZERO,
+            crate::transaction::SpendableScript::new(script_pubkey.to_vec()).unwrap(),
+        )
+    }
+
     fn decode_transaction(raw: &str) -> crate::transaction::Transaction {
         let bytes = crate::fixtures::hex(raw);
         let mut input = bytes.as_slice();
@@ -1404,8 +1418,9 @@ mod tests {
         script_pubkey: &[u8],
         flags: super::ScriptFlags,
     ) -> Result<(), super::ScriptError> {
-        let transaction = core_spend(script_sig, script_pubkey);
-        let spending = crate::transaction::SpendingInput::new(&transaction, 0).unwrap();
+        let transaction = checked(core_spend(script_sig, script_pubkey));
+        let unused = spent_output(&[]);
+        let spending = transaction.spending_input(0, &unused).unwrap();
         super::verify_bytes(spending, script_pubkey, flags)
     }
 
@@ -1426,9 +1441,10 @@ mod tests {
         script_pubkey: &crate::transaction::SpendableScript,
         flags: super::ScriptFlags,
     ) -> Result<(), super::ScriptError> {
-        let transaction = core_spend(script_sig, script_pubkey.as_slice());
-        let spending = crate::transaction::SpendingInput::new(&transaction, 0).unwrap();
-        super::verify_script(spending, script_pubkey, flags)
+        let transaction = checked(core_spend(script_sig, script_pubkey.as_slice()));
+        let spent = spent_output(script_pubkey.as_slice());
+        let spending = transaction.spending_input(0, &spent).unwrap();
+        super::verify_script(spending, flags)
     }
 
     fn p2sh_pubkey(redeem_script: &[u8]) -> crate::transaction::SpendableScript {
@@ -1648,17 +1664,20 @@ mod tests {
             };
             let mut input = tx_in(previous_output, &[]);
             input.sequence = sequence;
-            let transaction = crate::transaction::Transaction::new(
-                version,
-                vec![input],
-                vec![crate::transaction::TxOut {
-                    value: 0,
-                    script_pubkey: Vec::new(),
-                }],
-                lock_time,
-            )
-            .unwrap();
-            let spending = crate::transaction::SpendingInput::new(&transaction, 0).unwrap();
+            let transaction = checked(
+                crate::transaction::Transaction::new(
+                    version,
+                    vec![input],
+                    vec![crate::transaction::TxOut {
+                        value: 0,
+                        script_pubkey: Vec::new(),
+                    }],
+                    lock_time,
+                )
+                .unwrap(),
+            );
+            let unused = spent_output(&[]);
+            let spending = transaction.spending_input(0, &unused).unwrap();
             let mut script_pubkey = push_bytes(&operand);
             script_pubkey.extend_from_slice(&[opcode, super::OP_DROP, super::OP_1]);
             super::verify_bytes(spending, &script_pubkey, ALL)
@@ -1709,8 +1728,9 @@ mod tests {
     #[test]
     fn signature_hashes_of_core_match() {
         for (raw, script, index, hash_type, expected) in crate::fixtures::sighash::SIGHASH {
-            let transaction = decode_transaction(raw);
-            let spending = crate::transaction::SpendingInput::new(&transaction, index).unwrap();
+            let transaction = checked(decode_transaction(raw));
+            let unused = spent_output(&[]);
+            let spending = transaction.spending_input(index, &unused).unwrap();
             let mut hash =
                 super::legacy_signature_hash(spending, &crate::fixtures::hex(script), hash_type);
             hash.reverse();
@@ -1729,10 +1749,10 @@ mod tests {
     ) -> Vec<Result<(), super::ScriptError>> {
         let transaction = decode_transaction(raw);
         assert!(!transaction.has_witness());
-        let inputs = transaction.inputs();
-        assert_eq!(inputs.len(), prevouts.len());
-        inputs
-            .iter()
+        let transaction = checked(transaction);
+        assert_eq!(transaction.inputs_count().get(), prevouts.len());
+        transaction
+            .inputs()
             .enumerate()
             .map(|(index, input)| {
                 let (_, _, script_pubkey) = prevouts
@@ -1740,12 +1760,19 @@ mod tests {
                     .find(|(txid, vout, _)| {
                         let mut txid = crate::fixtures::hex(txid);
                         txid.reverse();
-                        input.previous_output.txid.as_byte_array() == txid.as_slice()
-                            && input.previous_output.vout == *vout
+                        let previous_output = crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array(
+                                txid.try_into().unwrap(),
+                            ),
+                            vout: *vout,
+                        };
+                        crate::transaction::NonNullOutPoint::new(previous_output)
+                            == Some(input.previous_output())
                     })
                     .unwrap();
-                let spending = crate::transaction::SpendingInput::new(&transaction, index).unwrap();
-                super::verify_bytes(spending, &crate::fixtures::hex(script_pubkey), flags)
+                let spent = spent_output(&crate::fixtures::hex(script_pubkey));
+                let spending = transaction.spending_input(index, &spent).unwrap();
+                super::verify_script(spending, flags)
             })
             .collect()
     }
