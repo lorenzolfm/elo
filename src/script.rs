@@ -693,8 +693,7 @@ fn eval_script(stack: &mut Vec<element::Element>, mut script: &[u8]) -> Result<(
     Ok(())
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) fn verify_script(script_sig: &[u8], script_pubkey: &[u8]) -> Result<(), ScriptError> {
+fn verify_bytes(script_sig: &[u8], script_pubkey: &[u8]) -> Result<(), ScriptError> {
     let mut stack: Vec<element::Element> = Vec::new();
     eval_script(&mut stack, script_sig)?;
     eval_script(&mut stack, script_pubkey)?;
@@ -704,10 +703,18 @@ pub(crate) fn verify_script(script_sig: &[u8], script_pubkey: &[u8]) -> Result<(
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn verify_script(
+    script_sig: &[u8],
+    script_pubkey: &crate::transaction::SpendableScript,
+) -> Result<(), ScriptError> {
+    verify_bytes(script_sig, script_pubkey.as_slice())
+}
+
 #[cfg(test)]
 mod tests {
     fn verify(script_sig: &str, script_pubkey: &str) -> Result<(), super::ScriptError> {
-        super::verify_script(
+        super::verify_bytes(
             &crate::fixtures::hex(script_sig),
             &crate::fixtures::hex(script_pubkey),
         )
@@ -733,13 +740,13 @@ mod tests {
         let largest = script_of_size(super::SCRIPT_SIZE_MAX);
         let too_large = script_of_size(super::SCRIPT_SIZE_MAX + 1);
         assert_eq!(largest.len(), 10_000);
-        assert_eq!(super::verify_script(&largest, &largest), Ok(()));
+        assert_eq!(super::verify_bytes(&largest, &largest), Ok(()));
         assert_eq!(
-            super::verify_script(&too_large, &largest),
+            super::verify_bytes(&too_large, &largest),
             Err(super::ScriptError::ScriptSize)
         );
         assert_eq!(
-            super::verify_script(&largest, &too_large),
+            super::verify_bytes(&largest, &too_large),
             Err(super::ScriptError::ScriptSize)
         );
     }
@@ -748,10 +755,10 @@ mod tests {
     fn op_16_does_not_count_toward_the_limit_of_201_opcodes() {
         let mut script = vec![super::OP_NOP; super::OPS_COUNT_MAX];
         script.push(super::OP_16);
-        assert_eq!(super::verify_script(&[], &script), Ok(()));
+        assert_eq!(super::verify_bytes(&[], &script), Ok(()));
         script.insert(0, super::OP_NOP);
         assert_eq!(
-            super::verify_script(&[], &script),
+            super::verify_bytes(&[], &script),
             Err(super::ScriptError::OpCount)
         );
     }
@@ -767,7 +774,7 @@ mod tests {
             super::OP_CHECKSEQUENCEVERIFY,
         ] {
             assert_eq!(
-                super::verify_script(&[super::OP_1], &[opcode]),
+                super::verify_bytes(&[super::OP_1], &[opcode]),
                 Err(super::ScriptError::NeedsTransaction)
             );
             let skipped = [
@@ -777,8 +784,19 @@ mod tests {
                 super::OP_ENDIF,
                 super::OP_1,
             ];
-            assert_eq!(super::verify_script(&[], &skipped), Ok(()));
+            assert_eq!(super::verify_bytes(&[], &skipped), Ok(()));
         }
+    }
+
+    #[test]
+    fn verify_script_runs_the_script_sig_and_then_the_script_of_the_spent_output() {
+        let script_pubkey =
+            crate::transaction::SpendableScript::new(vec![super::OP_VERIFY, super::OP_1]).unwrap();
+        assert_eq!(super::verify_script(&[super::OP_1], &script_pubkey), Ok(()));
+        assert_eq!(
+            super::verify_script(&[super::OP_0], &script_pubkey),
+            Err(super::ScriptError::Verify)
+        );
     }
 
     #[test]
