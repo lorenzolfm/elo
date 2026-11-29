@@ -1,5 +1,7 @@
 use crate::serialize::{Decode, Encode};
 
+pub(crate) mod script;
+
 pub(crate) const MAINNET_BLOCK_1: &str = concat!(
     "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000",
     "982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e",

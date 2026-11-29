@@ -23,8 +23,6 @@ const COINBASE_SCRIPT_SIZE_MIN: usize = 2;
 
 const COINBASE_SCRIPT_SIZE_MAX: usize = 100;
 
-const SCRIPT_SIZE_MAX: usize = 10_000;
-
 const LOCK_TIME_THRESHOLD: u32 = 500_000_000;
 
 const SEQUENCE_FINAL: u32 = u32::MAX;
@@ -44,34 +42,6 @@ const _: () = assert!((SEQUENCE_LOCK_TIME_TYPE_FLAG & SEQUENCE_LOCK_TIME_MASK) =
 const _: () = assert!(SEQUENCE_LOCK_TIME_GRANULARITY_BITS < u32::BITS);
 
 const MULTISIG_PUBKEYS_COUNT_MAX: usize = 20;
-
-const OP_0: u8 = 0x00;
-
-pub(crate) const OP_PUSHDATA1: u8 = 0x4c;
-
-const OP_PUSHDATA2: u8 = 0x4d;
-
-const OP_PUSHDATA4: u8 = 0x4e;
-
-pub(crate) const OP_1_OFFSET: u8 = 0x50;
-
-const OP_1: u8 = 0x51;
-
-const OP_16: u8 = 0x60;
-
-const OP_RETURN: u8 = 0x6a;
-
-const OP_EQUAL: u8 = 0x87;
-
-const OP_HASH160: u8 = 0xa9;
-
-const OP_CHECKSIG: u8 = 0xac;
-
-const OP_CHECKSIGVERIFY: u8 = 0xad;
-
-const OP_CHECKMULTISIG: u8 = 0xae;
-
-const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
 
 const P2SH_SCRIPT_SIZE: usize = 23;
 
@@ -227,7 +197,8 @@ impl Amount {
 pub(crate) struct SpendableScript(Vec<u8>);
 
 fn is_unspendable_script(script_pubkey: &[u8]) -> bool {
-    script_pubkey.first() == Some(&OP_RETURN) || script_pubkey.len() > SCRIPT_SIZE_MAX
+    script_pubkey.first() == Some(&crate::script::OP_RETURN)
+        || script_pubkey.len() > crate::script::SCRIPT_SIZE_MAX
 }
 
 impl SpendableScript {
@@ -1066,22 +1037,24 @@ fn script_p2sh_and_witness_sigop_cost(
 fn is_p2sh(script: &[u8]) -> bool {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
     script.len() == P2SH_SCRIPT_SIZE
-        && script[0] == OP_HASH160
+        && script[0] == crate::script::OP_HASH160
         && script[1] == P2SH_HASH_SIZE
-        && script[P2SH_SCRIPT_SIZE - 1] == OP_EQUAL
+        && script[P2SH_SCRIPT_SIZE - 1] == crate::script::OP_EQUAL
 }
 
 fn witness_v0_sigops(script: &[u8], witness: &Witness) -> usize {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
     let sigops = match script {
-        [OP_0, WITNESS_V0_KEYHASH_SIZE, program @ ..]
+        [crate::script::OP_0, WITNESS_V0_KEYHASH_SIZE, program @ ..]
             if program.len() == usize::from(WITNESS_V0_KEYHASH_SIZE) =>
         {
             1
         }
-        [OP_0, WITNESS_V0_SCRIPTHASH_SIZE, program @ ..]
-            if program.len() == usize::from(WITNESS_V0_SCRIPTHASH_SIZE) =>
-        {
+        [
+            crate::script::OP_0,
+            WITNESS_V0_SCRIPTHASH_SIZE,
+            program @ ..,
+        ] if program.len() == usize::from(WITNESS_V0_SCRIPTHASH_SIZE) => {
             witness.last_item().map_or(0, |witness_script| {
                 script_sigop_count(witness_script, SigOpMode::Accurate)
             })
@@ -1097,41 +1070,14 @@ fn last_push_data(mut script: &[u8]) -> Option<&[u8]> {
     let mut last: &[u8] = &[];
     while !script.is_empty() {
         let length_before = script.len();
-        let (opcode, data) = next_script_op(&mut script)?;
-        if opcode > OP_16 {
+        let (opcode, data) = crate::script::next_op(&mut script)?;
+        if opcode > crate::script::OP_16 {
             return None;
         }
         assert!(script.len() < length_before);
         last = data;
     }
     Some(last)
-}
-
-fn next_script_op<'a>(script: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
-    let length_before = script.len();
-    let (&opcode, rest) = script.split_first()?;
-    let (data, rest) = match opcode {
-        0..OP_PUSHDATA1 => rest.split_at_checked(usize::from(opcode))?,
-        OP_PUSHDATA1 => {
-            let (&size, rest) = rest.split_first()?;
-            rest.split_at_checked(usize::from(size))?
-        }
-        OP_PUSHDATA2 => {
-            let (bytes, rest) = rest.split_first_chunk::<2>()?;
-            let size = usize::from(u16::from_le_bytes(*bytes));
-            rest.split_at_checked(size)?
-        }
-        OP_PUSHDATA4 => {
-            let (bytes, rest) = rest.split_first_chunk::<4>()?;
-            let size = usize::try_from(u32::from_le_bytes(*bytes)).expect("u32 fits in usize");
-            rest.split_at_checked(size)?
-        }
-        _ => (&[][..], rest),
-    };
-    assert!(rest.len() < length_before);
-    assert!(data.len() < length_before);
-    *script = rest;
-    Some((opcode, data))
 }
 
 fn script_sigop_count(mut script: &[u8], mode: SigOpMode) -> usize {
@@ -1141,19 +1087,20 @@ fn script_sigop_count(mut script: &[u8], mode: SigOpMode) -> usize {
     let mut last_opcode: Option<u8> = None;
     while !script.is_empty() {
         let length_before = script.len();
-        let Some((opcode, _)) = next_script_op(&mut script) else {
+        let Some((opcode, _)) = crate::script::next_op(&mut script) else {
             break;
         };
         assert!(script.len() < length_before);
         match opcode {
-            OP_CHECKSIG | OP_CHECKSIGVERIFY => {
+            crate::script::OP_CHECKSIG | crate::script::OP_CHECKSIGVERIFY => {
                 count = count.saturating_add(1);
             }
-            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+            crate::script::OP_CHECKMULTISIG | crate::script::OP_CHECKMULTISIGVERIFY => {
                 let sigops = match (mode, last_opcode) {
-                    (SigOpMode::Accurate, Some(previous_opcode @ OP_1..=OP_16)) => {
-                        usize::from(previous_opcode - OP_1_OFFSET)
-                    }
+                    (
+                        SigOpMode::Accurate,
+                        Some(previous_opcode @ crate::script::OP_1..=crate::script::OP_16),
+                    ) => usize::from(previous_opcode - crate::script::OP_1_OFFSET),
                     _ => MULTISIG_PUBKEYS_COUNT_MAX,
                 };
                 count = count.saturating_add(sigops);
@@ -1805,74 +1752,98 @@ mod tests {
     fn legacy_sigop_count_matches_core_inaccurate_script_scan() {
         let count = |script: &[u8]| super::script_sigop_count(script, super::SigOpMode::Legacy);
         assert_eq!(count(&[]), 0);
-        assert_eq!(count(&[super::OP_CHECKSIG]), 1);
-        assert_eq!(count(&[super::OP_CHECKSIGVERIFY]), 1);
-        assert_eq!(count(&[super::OP_CHECKMULTISIG]), 20);
-        assert_eq!(count(&[super::OP_CHECKMULTISIGVERIFY]), 20);
-        assert_eq!(count(&[0x51, super::OP_CHECKMULTISIG]), 20);
-        assert_eq!(count(&[0x6a, super::OP_CHECKSIG]), 1);
+        assert_eq!(count(&[crate::script::OP_CHECKSIG]), 1);
+        assert_eq!(count(&[crate::script::OP_CHECKSIGVERIFY]), 1);
+        assert_eq!(count(&[crate::script::OP_CHECKMULTISIG]), 20);
+        assert_eq!(count(&[crate::script::OP_CHECKMULTISIGVERIFY]), 20);
+        assert_eq!(count(&[0x51, crate::script::OP_CHECKMULTISIG]), 20);
+        assert_eq!(count(&[0x6a, crate::script::OP_CHECKSIG]), 1);
         assert_eq!(count(&[0xba]), 0);
-        assert_eq!(count(&[0x00, super::OP_CHECKSIG]), 1);
-        assert_eq!(count(&[0x01, super::OP_CHECKSIG, super::OP_CHECKSIG]), 1);
-        assert_eq!(count(&[0x02, super::OP_CHECKSIG]), 0);
+        assert_eq!(count(&[0x00, crate::script::OP_CHECKSIG]), 1);
+        assert_eq!(
+            count(&[0x01, crate::script::OP_CHECKSIG, crate::script::OP_CHECKSIG]),
+            1
+        );
+        assert_eq!(count(&[0x02, crate::script::OP_CHECKSIG]), 0);
 
         let mut push_75 = vec![0x4b];
-        push_75.resize(1 + 75, super::OP_CHECKSIG);
-        push_75.push(super::OP_CHECKSIG);
+        push_75.resize(1 + 75, crate::script::OP_CHECKSIG);
+        push_75.push(crate::script::OP_CHECKSIG);
         assert_eq!(count(&push_75), 1);
 
-        assert_eq!(count(&[super::OP_PUSHDATA1]), 0);
-        assert_eq!(count(&[super::OP_PUSHDATA1, super::OP_CHECKSIG]), 0);
-        assert_eq!(count(&[super::OP_PUSHDATA1, 2, super::OP_CHECKSIG]), 0);
+        assert_eq!(count(&[crate::script::OP_PUSHDATA1]), 0);
         assert_eq!(
-            count(&[
-                super::OP_PUSHDATA1,
-                2,
-                super::OP_CHECKSIG,
-                super::OP_CHECKMULTISIG,
-                super::OP_CHECKSIG,
-            ]),
-            1
+            count(&[crate::script::OP_PUSHDATA1, crate::script::OP_CHECKSIG]),
+            0
         );
-        let mut push_76 = vec![super::OP_PUSHDATA1, 76];
-        push_76.resize(2 + 76, super::OP_CHECKSIG);
-        push_76.push(super::OP_CHECKSIG);
-        assert_eq!(count(&push_76), 1);
-
-        assert_eq!(count(&[super::OP_PUSHDATA2, 1]), 0);
-        assert_eq!(count(&[super::OP_PUSHDATA2, 2, 0, super::OP_CHECKSIG]), 0);
         assert_eq!(
-            count(&[
-                super::OP_PUSHDATA2,
-                1,
-                0,
-                super::OP_CHECKSIG,
-                super::OP_CHECKSIG,
-            ]),
-            1
-        );
-
-        assert_eq!(count(&[super::OP_PUSHDATA4, 1, 0, 0]), 0);
-        assert_eq!(
-            count(&[super::OP_PUSHDATA4, 2, 0, 0, 0, super::OP_CHECKSIG]),
+            count(&[crate::script::OP_PUSHDATA1, 2, crate::script::OP_CHECKSIG]),
             0
         );
         assert_eq!(
             count(&[
-                super::OP_PUSHDATA4,
+                crate::script::OP_PUSHDATA1,
+                2,
+                crate::script::OP_CHECKSIG,
+                crate::script::OP_CHECKMULTISIG,
+                crate::script::OP_CHECKSIG,
+            ]),
+            1
+        );
+        let mut push_76 = vec![crate::script::OP_PUSHDATA1, 76];
+        push_76.resize(2 + 76, crate::script::OP_CHECKSIG);
+        push_76.push(crate::script::OP_CHECKSIG);
+        assert_eq!(count(&push_76), 1);
+
+        assert_eq!(count(&[crate::script::OP_PUSHDATA2, 1]), 0);
+        assert_eq!(
+            count(&[
+                crate::script::OP_PUSHDATA2,
+                2,
+                0,
+                crate::script::OP_CHECKSIG
+            ]),
+            0
+        );
+        assert_eq!(
+            count(&[
+                crate::script::OP_PUSHDATA2,
+                1,
+                0,
+                crate::script::OP_CHECKSIG,
+                crate::script::OP_CHECKSIG,
+            ]),
+            1
+        );
+
+        assert_eq!(count(&[crate::script::OP_PUSHDATA4, 1, 0, 0]), 0);
+        assert_eq!(
+            count(&[
+                crate::script::OP_PUSHDATA4,
+                2,
+                0,
+                0,
+                0,
+                crate::script::OP_CHECKSIG
+            ]),
+            0
+        );
+        assert_eq!(
+            count(&[
+                crate::script::OP_PUSHDATA4,
                 1,
                 0,
                 0,
                 0,
-                super::OP_CHECKSIG,
-                super::OP_CHECKSIG,
+                crate::script::OP_CHECKSIG,
+                crate::script::OP_CHECKSIG,
             ]),
             1
         );
 
         let tx = transaction(
-            vec![tx_in(outpoint(1, 0), vec![super::OP_CHECKSIG], 0)],
-            vec![tx_out(0, vec![super::OP_CHECKMULTISIG])],
+            vec![tx_in(outpoint(1, 0), vec![crate::script::OP_CHECKSIG], 0)],
+            vec![tx_out(0, vec![crate::script::OP_CHECKMULTISIG])],
             0,
         );
         let checked = tx.check().unwrap();
@@ -1917,12 +1888,22 @@ mod tests {
     #[test]
     fn unspendable_outputs_are_op_return_or_above_script_size_max() {
         assert!(super::SpendableScript::new(Vec::new()).is_some());
-        assert!(super::SpendableScript::new(vec![super::OP_RETURN]).is_none());
-        assert!(super::SpendableScript::new(vec![super::OP_RETURN, 0x01, 0xaa]).is_none());
-        assert!(super::SpendableScript::new(vec![super::OP_1, super::OP_RETURN]).is_some());
-        assert!(super::SpendableScript::new(vec![super::OP_1; super::SCRIPT_SIZE_MAX]).is_some());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_none());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_none());
         assert!(
-            super::SpendableScript::new(vec![super::OP_1; super::SCRIPT_SIZE_MAX + 1]).is_none()
+            super::SpendableScript::new(vec![crate::script::OP_1, crate::script::OP_RETURN])
+                .is_some()
+        );
+        assert!(
+            super::SpendableScript::new(vec![crate::script::OP_1; crate::script::SCRIPT_SIZE_MAX])
+                .is_some()
+        );
+        assert!(
+            super::SpendableScript::new(vec![
+                crate::script::OP_1;
+                crate::script::SCRIPT_SIZE_MAX + 1
+            ])
+            .is_none()
         );
         assert_eq!(super::Amount::from_satoshis(0).unwrap().satoshis(), 0);
         assert_eq!(
@@ -1953,18 +1934,27 @@ mod tests {
     fn accurate_p2sh_and_witness_sigop_cost_matches_core() {
         let accurate =
             |script: &[u8]| super::script_sigop_count(script, super::SigOpMode::Accurate);
-        assert_eq!(accurate(&[super::OP_1, super::OP_CHECKMULTISIG]), 1);
-        assert_eq!(accurate(&[super::OP_16, super::OP_CHECKMULTISIGVERIFY]), 16);
-        assert_eq!(accurate(&[0x00, super::OP_CHECKMULTISIG]), 20);
-        assert_eq!(accurate(&[0x50, super::OP_CHECKMULTISIG]), 20);
-        assert_eq!(accurate(&[0x61, super::OP_CHECKMULTISIG]), 20);
-        assert_eq!(accurate(&[super::OP_CHECKMULTISIG]), 20);
-        assert_eq!(accurate(&[0x01, super::OP_1, super::OP_CHECKMULTISIG]), 20);
+        assert_eq!(
+            accurate(&[crate::script::OP_1, crate::script::OP_CHECKMULTISIG]),
+            1
+        );
+        assert_eq!(
+            accurate(&[crate::script::OP_16, crate::script::OP_CHECKMULTISIGVERIFY]),
+            16
+        );
+        assert_eq!(accurate(&[0x00, crate::script::OP_CHECKMULTISIG]), 20);
+        assert_eq!(accurate(&[0x50, crate::script::OP_CHECKMULTISIG]), 20);
+        assert_eq!(accurate(&[0x61, crate::script::OP_CHECKMULTISIG]), 20);
+        assert_eq!(accurate(&[crate::script::OP_CHECKMULTISIG]), 20);
+        assert_eq!(
+            accurate(&[0x01, crate::script::OP_1, crate::script::OP_CHECKMULTISIG]),
+            20
+        );
 
         let p2sh_script = || {
-            let mut script = vec![super::OP_HASH160, super::P2SH_HASH_SIZE];
+            let mut script = vec![crate::script::OP_HASH160, super::P2SH_HASH_SIZE];
             script.extend_from_slice(&[0x11; 20]);
-            script.push(super::OP_EQUAL);
+            script.push(crate::script::OP_EQUAL);
             script
         };
         let witness_from = |items: &[&[u8]]| {
@@ -1987,14 +1977,21 @@ mod tests {
         };
 
         assert_eq!(
-            cost(Vec::new(), super::Witness::default(), vec![super::OP_1]),
+            cost(
+                Vec::new(),
+                super::Witness::default(),
+                vec![crate::script::OP_1]
+            ),
             0
         );
         assert_eq!(
             cost(Vec::new(), super::Witness::default(), p2sh_script()),
             0
         );
-        let redeem = [super::OP_1_OFFSET + 2, super::OP_CHECKMULTISIG];
+        let redeem = [
+            crate::script::OP_1_OFFSET + 2,
+            crate::script::OP_CHECKMULTISIG,
+        ];
         let mut push_redeem = vec![u8::try_from(redeem.len()).unwrap()];
         push_redeem.extend_from_slice(&redeem);
         assert_eq!(
@@ -2012,12 +2009,12 @@ mod tests {
             0
         );
         let mut op_16_last = push_redeem.clone();
-        op_16_last.push(super::OP_16);
+        op_16_last.push(crate::script::OP_16);
         assert_eq!(
             cost(op_16_last, super::Witness::default(), p2sh_script()),
             0
         );
-        let mut op_16_first = vec![super::OP_16];
+        let mut op_16_first = vec![crate::script::OP_16];
         op_16_first.extend_from_slice(&push_redeem);
         assert_eq!(
             cost(op_16_first, super::Witness::default(), p2sh_script()),
@@ -2025,13 +2022,13 @@ mod tests {
         );
         assert_eq!(
             cost(
-                vec![0x02, super::OP_CHECKSIG],
+                vec![0x02, crate::script::OP_CHECKSIG],
                 super::Witness::default(),
                 p2sh_script()
             ),
             0
         );
-        let mut two_pushes = vec![0x01, super::OP_CHECKSIG];
+        let mut two_pushes = vec![0x01, crate::script::OP_CHECKSIG];
         two_pushes.extend_from_slice(&push_redeem);
         assert_eq!(
             cost(two_pushes, super::Witness::default(), p2sh_script()),
@@ -2080,17 +2077,17 @@ mod tests {
             0
         );
         let witness_script = [
-            super::OP_1_OFFSET + 3,
-            super::OP_CHECKMULTISIG,
-            super::OP_CHECKSIG,
+            crate::script::OP_1_OFFSET + 3,
+            crate::script::OP_CHECKMULTISIG,
+            crate::script::OP_CHECKSIG,
         ];
-        let wit = witness_from(&[&[super::OP_CHECKSIG], &witness_script]);
+        let wit = witness_from(&[&[crate::script::OP_CHECKSIG], &witness_script]);
         assert_eq!(cost(Vec::new(), wit.clone(), p2wsh.clone()), 4);
 
-        let mut p2tr = vec![super::OP_1, 32];
+        let mut p2tr = vec![crate::script::OP_1, 32];
         p2tr.extend_from_slice(&[0x44; 32]);
         assert_eq!(cost(Vec::new(), wit.clone(), p2tr), 0);
-        let mut v16 = vec![super::OP_16, 20];
+        let mut v16 = vec![crate::script::OP_16, 20];
         v16.extend_from_slice(&[0x44; 20]);
         assert_eq!(cost(Vec::new(), wit.clone(), v16), 0);
         for bad_witness_program in [
