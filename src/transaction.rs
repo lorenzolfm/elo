@@ -35,8 +35,6 @@ const SEQUENCE_LOCK_TIME_MASK: u32 = 0x0000_ffff;
 
 const SEQUENCE_LOCK_TIME_GRANULARITY_BITS: u32 = 9;
 
-const SEQUENCE_LOCK_TIME_FIELDS: u32 = SEQUENCE_LOCK_TIME_TYPE_FLAG + SEQUENCE_LOCK_TIME_MASK;
-
 const _: () = assert!(SEQUENCE_LOCK_TIME_MASK == u16::MAX as u32);
 const _: () = assert!((SEQUENCE_LOCK_TIME_DISABLE_FLAG & SEQUENCE_LOCK_TIME_TYPE_FLAG) == 0);
 const _: () = assert!((SEQUENCE_LOCK_TIME_DISABLE_FLAG & SEQUENCE_LOCK_TIME_MASK) == 0);
@@ -375,7 +373,7 @@ pub(crate) enum RelativeLockTime {
     Seconds(u64),
 }
 
-fn sequence_relative_lock_time(sequence: u32) -> RelativeLockTime {
+pub(crate) fn sequence_relative_lock_time(sequence: u32) -> RelativeLockTime {
     if sequence & SEQUENCE_LOCK_TIME_DISABLE_FLAG != 0 {
         return RelativeLockTime::Disabled;
     }
@@ -489,6 +487,14 @@ pub(crate) enum LockTime {
     Time(u32),
 }
 
+pub(crate) fn absolute_lock_time(lock_time: u32) -> LockTime {
+    match std::num::NonZeroU32::new(lock_time) {
+        None => LockTime::Unlocked,
+        Some(value) if value.get() < LOCK_TIME_THRESHOLD => LockTime::Height(value),
+        Some(value) => LockTime::Time(value.get()),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NonEmptyInputs(Vec<TxIn>);
 
@@ -548,37 +554,30 @@ impl<'a> SpendingInput<'a> {
         &self.transaction.inputs_slice()[self.index()]
     }
 
-    pub(crate) fn check_lock_time(self, lock_time: i64) -> bool {
-        assert!(lock_time >= 0);
-        let transaction_lock_time = self.transaction.lock_time;
-        let threshold = i64::from(LOCK_TIME_THRESHOLD);
-        if (transaction_lock_time < LOCK_TIME_THRESHOLD) != (lock_time < threshold) {
-            return false;
-        }
-        if lock_time > i64::from(transaction_lock_time) {
-            return false;
-        }
-        self.input().sequence != SEQUENCE_FINAL
+    pub(crate) fn check_lock_time(self, required: LockTime) -> bool {
+        let satisfied = match (required, self.transaction.lock_time()) {
+            (LockTime::Unlocked, LockTime::Unlocked | LockTime::Height(_)) => true,
+            (LockTime::Height(required), LockTime::Height(actual)) => required <= actual,
+            (LockTime::Time(required), LockTime::Time(actual)) => required <= actual,
+            (LockTime::Height(_), LockTime::Unlocked)
+            | (LockTime::Unlocked | LockTime::Height(_), LockTime::Time(_))
+            | (LockTime::Time(_), LockTime::Unlocked | LockTime::Height(_)) => false,
+        };
+        satisfied && self.input().sequence != SEQUENCE_FINAL
     }
 
-    pub(crate) fn check_sequence(self, sequence: i64) -> bool {
-        assert!(sequence >= 0);
-        assert!(sequence & i64::from(SEQUENCE_LOCK_TIME_DISABLE_FLAG) == 0);
-        let input_sequence = self.input().sequence;
-        if self.transaction.version < 2 {
-            return false;
+    pub(crate) fn check_sequence(self, required: RelativeLockTime) -> bool {
+        let actual = sequence_relative_lock_time(self.input().sequence);
+        match required {
+            RelativeLockTime::Disabled => true,
+            _ if self.transaction.version < 2 => false,
+            RelativeLockTime::Blocks(required) => {
+                matches!(actual, RelativeLockTime::Blocks(actual) if required <= actual)
+            }
+            RelativeLockTime::Seconds(required) => {
+                matches!(actual, RelativeLockTime::Seconds(actual) if required <= actual)
+            }
         }
-        if input_sequence & SEQUENCE_LOCK_TIME_DISABLE_FLAG != 0 {
-            return false;
-        }
-        let mask = i64::from(SEQUENCE_LOCK_TIME_FIELDS);
-        let input_masked = i64::from(input_sequence) & mask;
-        let masked = sequence & mask;
-        let type_flag = i64::from(SEQUENCE_LOCK_TIME_TYPE_FLAG);
-        if (input_masked < type_flag) != (masked < type_flag) {
-            return false;
-        }
-        masked <= input_masked
     }
 }
 
@@ -657,11 +656,7 @@ impl Transaction {
     }
 
     pub(crate) fn lock_time(&self) -> LockTime {
-        match std::num::NonZeroU32::new(self.lock_time) {
-            None => LockTime::Unlocked,
-            Some(value) if value.get() < LOCK_TIME_THRESHOLD => LockTime::Height(value),
-            Some(value) => LockTime::Time(value.get()),
-        }
+        absolute_lock_time(self.lock_time)
     }
 
     pub(crate) fn lock_time_raw(&self) -> u32 {
@@ -2183,48 +2178,53 @@ mod tests {
 
     #[test]
     fn check_lock_time_needs_the_same_kind_a_lower_value_and_an_open_sequence() {
-        let check = |transaction_lock_time: u32, sequence: u32, lock_time: i64| {
+        let check = |transaction_lock_time: u32, sequence: u32, required: u32| {
             let transaction =
                 spending(1, transaction_lock_time, &[super::SEQUENCE_FINAL, sequence]);
             super::SpendingInput::new(&transaction, 1)
                 .unwrap()
-                .check_lock_time(lock_time)
+                .check_lock_time(super::absolute_lock_time(required))
         };
         let open = super::SEQUENCE_FINAL - 1;
-        let threshold = i64::from(super::LOCK_TIME_THRESHOLD);
+        let threshold = super::LOCK_TIME_THRESHOLD;
+        assert!(check(0, open, 0));
+        assert!(!check(0, open, 1));
+        assert!(!check(0, open, threshold));
         assert!(check(100, open, 0));
         assert!(check(100, open, 100));
         assert!(!check(100, open, 101));
         assert!(!check(100, super::SEQUENCE_FINAL, 100));
-        assert!(check(super::LOCK_TIME_THRESHOLD - 1, open, threshold - 1));
-        assert!(!check(super::LOCK_TIME_THRESHOLD - 1, open, threshold));
-        assert!(!check(super::LOCK_TIME_THRESHOLD, open, threshold - 1));
-        assert!(check(super::LOCK_TIME_THRESHOLD, open, threshold));
-        assert!(check(u32::MAX, open, i64::from(u32::MAX)));
-        assert!(!check(u32::MAX, open, i64::from(u32::MAX) + 1));
+        assert!(check(threshold - 1, open, threshold - 1));
+        assert!(!check(threshold - 1, open, threshold));
+        assert!(!check(threshold, open, 0));
+        assert!(!check(threshold, open, threshold - 1));
+        assert!(check(threshold, open, threshold));
+        assert!(!check(threshold, open, threshold + 1));
+        assert!(check(u32::MAX, open, u32::MAX));
     }
 
     #[test]
     fn check_sequence_needs_version_2_an_enabled_sequence_the_same_kind_and_a_lower_value() {
-        let check = |version: u32, input_sequence: u32, sequence: i64| {
+        let check = |version: u32, input_sequence: u32, required: u32| {
             let transaction = spending(version, 0, &[super::SEQUENCE_FINAL, input_sequence]);
             super::SpendingInput::new(&transaction, 1)
                 .unwrap()
-                .check_sequence(sequence)
+                .check_sequence(super::sequence_relative_lock_time(required))
         };
+        let disabled = super::SEQUENCE_LOCK_TIME_DISABLE_FLAG;
         let seconds = super::SEQUENCE_LOCK_TIME_TYPE_FLAG;
-        let seconds_operand = i64::from(seconds);
+        assert!(check(1, disabled | 10, disabled | 11));
         assert!(check(2, 10, 0));
         assert!(check(2, 10, 10));
         assert!(!check(2, 10, 11));
         assert!(!check(1, 10, 10));
         assert!(check(u32::MAX, 10, 10));
-        assert!(!check(2, super::SEQUENCE_LOCK_TIME_DISABLE_FLAG | 10, 10));
-        assert!(check(2, seconds | 10, seconds_operand | 10));
+        assert!(!check(2, disabled | 10, 10));
+        assert!(check(2, seconds | 10, seconds | 10));
+        assert!(!check(2, seconds | 10, seconds | 11));
         assert!(!check(2, seconds | 10, 10));
-        assert!(!check(2, 10, seconds_operand | 10));
+        assert!(!check(2, 10, seconds | 10));
         assert!(check(2, 10 | 1 << 16, 10 | 1 << 17));
         assert!(!check(2, 10 | 1 << 17, 11));
-        assert!(check(2, 10, 1 << 32 | 10));
     }
 }
