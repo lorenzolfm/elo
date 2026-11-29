@@ -63,12 +63,14 @@ jobs:
       - if: matrix.gate == 'elo'
         run: nix build --print-build-logs --rebuild .#elo .#elo.cargoArtifacts
 
-      - if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
+      - id: attic
+        if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 5
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
+          set -o pipefail
           if [[ -z $ATTIC_TOKEN ]]; then
             echo "No ATTIC_TOKEN secret, so nothing is pushed."
             exit 0
@@ -77,17 +79,19 @@ jobs:
           "$attic" login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
           nix path-info --all | grep -v '\.drv$' > "$RUNNER_TEMP/attic-paths"
           for attempt in 1 2 3; do
-            if "$attic" push homelab:main --stdin < "$RUNNER_TEMP/attic-paths"; then
+            if timeout 80 "$attic" push homelab:main --stdin < "$RUNNER_TEMP/attic-paths"; then
               exit 0
             fi
-            if (( attempt < 3 )); then
-              sleep 5
-            fi
+            echo "Attic push attempt $attempt failed."
+            sleep 5
           done
           exit 1
 
+      - if: ${{ !cancelled() && steps.attic.outcome == 'failure' }}
+        run: echo "::warning title=Attic push failed::The cache did not take the store paths of this job."
+
   mutants:
-    name: mutants (${{ matrix.shard }}/4)
+    name: mutants (${{ strategy.job-index }}/${{ strategy.job-total }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -106,7 +110,7 @@ jobs:
       - run: |
           git -c core.quotePath=false diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
           nix develop --command cargo mutants --in-diff "$RUNNER_TEMP/pull-request.diff" \
-            --shard "${{ matrix.shard }}/4" --jobs 2
+            --shard "${{ strategy.job-index }}/${{ strategy.job-total }}" --jobs 2
 
   fuzz-image:
     name: fuzz image
