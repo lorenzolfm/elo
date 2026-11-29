@@ -353,6 +353,8 @@ pub(crate) fn witness_program(script: &[u8]) -> Option<WitnessProgram> {
     if program.len() > WITNESS_PROGRAM_SIZE_MAX {
         return None;
     }
+    assert_eq!(script.len(), 2 + program.len());
+    assert!(script.len() <= 2 + WITNESS_PROGRAM_SIZE_MAX);
     match version {
         OP_0 => Some(match program.len() {
             WITNESS_V0_KEYHASH_SIZE => WitnessProgram::KeyHash(program.try_into().ok()?),
@@ -1310,7 +1312,7 @@ fn eval_script(
     checker: Checker<'_>,
 ) -> Result<ScriptOps, ScriptError> {
     assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
-    let stack_count_bound = stack.len().max(STACK_COUNT_MAX);
+    let stack_count_max = stack.len().max(STACK_COUNT_MAX);
     let mut script = script.as_slice();
     let mut script_code = script;
     let mut conditions = Conditions::default();
@@ -1373,7 +1375,7 @@ fn eval_script(
             OP_CHECKSEQUENCEVERIFY => check_sequence_verify(stack, checker)?,
             _ => operation(opcode, stack, &mut altstack)?,
         }
-        assert!(stack.len() + altstack.len() <= stack_count_bound + STACK_GROWTH_MAX);
+        assert!(stack.len() + altstack.len() <= stack_count_max + STACK_GROWTH_MAX);
         if stack.len() + altstack.len() > STACK_COUNT_MAX {
             return Err(ScriptError::StackSize);
         }
@@ -1449,6 +1451,7 @@ fn verify_witness_program(
                 return Err(ScriptError::WitnessProgramMismatch);
             }
             let stack = witness_stack(&items)?;
+            assert_eq!(stack.len(), items.len());
             execute_witness_script(stack, bounded_script::BoundedScript::new(script)?, checker)
         }
         WitnessProgram::KeyHash(hash) => {
@@ -1457,6 +1460,7 @@ fn verify_witness_program(
                 return Err(ScriptError::WitnessProgramMismatch);
             }
             let stack = witness_stack(&items)?;
+            assert_eq!(stack.len(), 2);
             let script_code = p2wpkh_script_code(hash);
             execute_witness_script(
                 stack,
