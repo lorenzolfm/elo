@@ -41,13 +41,6 @@ const _: () = assert!((SEQUENCE_LOCK_TIME_DISABLE_FLAG & SEQUENCE_LOCK_TIME_MASK
 const _: () = assert!((SEQUENCE_LOCK_TIME_TYPE_FLAG & SEQUENCE_LOCK_TIME_MASK) == 0);
 const _: () = assert!(SEQUENCE_LOCK_TIME_GRANULARITY_BITS < u32::BITS);
 
-const WITNESS_V0_KEYHASH_SIZE: u8 = 20;
-
-const WITNESS_V0_SCRIPTHASH_SIZE: u8 = 32;
-
-const _: () = assert!(WITNESS_V0_KEYHASH_SIZE == 20);
-const _: () = assert!(WITNESS_V0_SCRIPTHASH_SIZE == 32);
-
 const TX_INPUTS_COUNT_MAX: usize = BLOCK_BASE_SIZE_MAX / TxIn::SIZE_MIN;
 
 pub(crate) const TX_OUTPUTS_COUNT_MAX: usize = BLOCK_BASE_SIZE_MAX / TxOut::SIZE_MIN;
@@ -196,6 +189,14 @@ impl Amount {
     }
 }
 
+impl Encode for Amount {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.0 >= 0);
+        assert!(self.0 <= MONEY_MAX);
+        self.0.encode(out);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(Vec<u8>);
 
@@ -205,13 +206,26 @@ fn is_unspendable_script(script_pubkey: &[u8]) -> bool {
 }
 
 impl SpendableScript {
-    #[cfg(any(test, fuzzing))]
-    pub(crate) fn new(script_pubkey: Vec<u8>) -> Option<SpendableScript> {
-        (!is_unspendable_script(&script_pubkey)).then_some(SpendableScript(script_pubkey))
+    pub(crate) fn new(script_pubkey: Vec<u8>) -> Result<SpendableScript, UnspendableScript> {
+        if is_unspendable_script(&script_pubkey) {
+            Err(UnspendableScript(script_pubkey))
+        } else {
+            Ok(SpendableScript(script_pubkey))
+        }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         assert!(!is_unspendable_script(&self.0));
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspendableScript(Vec<u8>);
+
+impl UnspendableScript {
+    fn as_slice(&self) -> &[u8] {
+        assert!(is_unspendable_script(&self.0));
         &self.0
     }
 }
@@ -243,7 +257,7 @@ impl SpendableOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspendableOutput {
     value: Amount,
-    script_pubkey: Vec<u8>,
+    script_pubkey: UnspendableScript,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,12 +270,9 @@ impl Encode for CheckedOutput {
     fn encode(&self, out: &mut Vec<u8>) {
         let (value, script_pubkey) = match self {
             CheckedOutput::Spendable(output) => (output.value, output.script_pubkey.as_slice()),
-            CheckedOutput::Unspendable(output) => {
-                assert!(is_unspendable_script(&output.script_pubkey));
-                (output.value, output.script_pubkey.as_slice())
-            }
+            CheckedOutput::Unspendable(output) => (output.value, output.script_pubkey.as_slice()),
         };
-        value.0.encode(out);
+        value.encode(out);
         crate::serialize::write_string(out, script_pubkey);
     }
 }
@@ -328,6 +339,21 @@ impl Witness {
             },
             _ => None,
         }
+    }
+
+    pub(crate) fn items(&self) -> Vec<&[u8]> {
+        let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
+            return Vec::new();
+        };
+        assert!(bytes.len() >= count.get());
+        assert!(bytes.len() <= BLOCK_WEIGHT_MAX);
+        let mut input = bytes.as_slice();
+        let items: Vec<&[u8]> = (0..count.get())
+            .map_while(|_| crate::serialize::read_bytes(&mut input).ok())
+            .collect();
+        assert_eq!(items.len(), count.get());
+        assert!(input.is_empty());
+        items
     }
 
     fn last_item(&self) -> Option<&[u8]> {
@@ -436,6 +462,10 @@ impl RegularTxIn {
 
     pub(crate) fn sequence(&self) -> u32 {
         self.sequence
+    }
+
+    pub(crate) fn witness(&self) -> &Witness {
+        &self.witness
     }
 
     pub(crate) fn relative_lock_time(&self) -> RelativeLockTime {
@@ -949,16 +979,15 @@ fn check_outputs_and_sigops(
         total = total
             .checked_add(value)
             .ok_or(TransactionError::OutputsTotalTooLarge)?;
-        Ok(if is_unspendable_script(&output.script_pubkey) {
-            CheckedOutput::Unspendable(UnspendableOutput {
+        Ok(match SpendableScript::new(output.script_pubkey) {
+            Ok(script_pubkey) => CheckedOutput::Spendable(SpendableOutput {
                 value,
-                script_pubkey: output.script_pubkey,
-            })
-        } else {
-            CheckedOutput::Spendable(SpendableOutput {
+                script_pubkey,
+            }),
+            Err(script_pubkey) => CheckedOutput::Unspendable(UnspendableOutput {
                 value,
-                script_pubkey: SpendableScript(output.script_pubkey),
-            })
+                script_pubkey,
+            }),
         })
     };
     let mut iter = outputs.into_iter();
@@ -1159,22 +1188,17 @@ fn script_p2sh_and_witness_sigop_cost(
 
 fn witness_v0_sigops(script: &[u8], witness: &Witness) -> usize {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
-    let sigops = match script {
-        [crate::script::OP_0, WITNESS_V0_KEYHASH_SIZE, program @ ..]
-            if program.len() == usize::from(WITNESS_V0_KEYHASH_SIZE) =>
-        {
-            1
-        }
-        [
-            crate::script::OP_0,
-            WITNESS_V0_SCRIPTHASH_SIZE,
-            program @ ..,
-        ] if program.len() == usize::from(WITNESS_V0_SCRIPTHASH_SIZE) => {
+    let sigops = match crate::script::witness_program(script) {
+        Some(crate::script::WitnessProgram::KeyHash(_)) => 1,
+        Some(crate::script::WitnessProgram::ScriptHash(_)) => {
             witness.last_item().map_or(0, |witness_script| {
                 script_sigop_count(witness_script, SigOpMode::Accurate)
             })
         }
-        _ => 0,
+        Some(
+            crate::script::WitnessProgram::WrongLength | crate::script::WitnessProgram::Upgradable,
+        )
+        | None => 0,
     };
     assert!(sigops <= BLOCK_WEIGHT_MAX.saturating_mul(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
     sigops
@@ -2002,23 +2026,23 @@ mod tests {
 
     #[test]
     fn unspendable_outputs_are_op_return_or_above_script_size_max() {
-        assert!(super::SpendableScript::new(Vec::new()).is_some());
-        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_none());
-        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_none());
+        assert!(super::SpendableScript::new(Vec::new()).is_ok());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_err());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_err());
         assert!(
             super::SpendableScript::new(vec![crate::script::OP_1, crate::script::OP_RETURN])
-                .is_some()
+                .is_ok()
         );
         assert!(
             super::SpendableScript::new(vec![crate::script::OP_1; crate::script::SCRIPT_SIZE_MAX])
-                .is_some()
+                .is_ok()
         );
         assert!(
             super::SpendableScript::new(vec![
                 crate::script::OP_1;
                 crate::script::SCRIPT_SIZE_MAX + 1
             ])
-            .is_none()
+            .is_err()
         );
         assert_eq!(super::Amount::from_satoshis(0).unwrap().satoshis(), 0);
         assert_eq!(
