@@ -14,6 +14,10 @@ const SCRIPT_NUM_OPERAND_MAX: i64 = (1 << (8 * SCRIPT_NUM_SIZE_MAX - 1)) - 1;
 
 const SCRIPT_NUM_RESULT_MAX: i64 = 2 * SCRIPT_NUM_OPERAND_MAX;
 
+const P2SH_SCRIPT_SIZE: usize = 23;
+
+const P2SH_HASH_SIZE: u8 = 20;
+
 const _: () = assert!(SCRIPT_NUM_OPERAND_MAX == 2_147_483_647);
 const _: () = assert!(SCRIPT_NUM_RESULT_MAX < 1 << (8 * SCRIPT_NUM_SIZE_MAX));
 const _: () = assert!(ELEMENT_SIZE_MAX <= SCRIPT_SIZE_MAX);
@@ -21,6 +25,8 @@ const _: () = assert!(SCRIPT_NUM_SIZE_MAX < ELEMENT_SIZE_MAX);
 const _: () = assert!(ELEMENT_SIZE_MAX <= STACK_COUNT_MAX);
 const _: () = assert!(STACK_COUNT_MAX <= u16::MAX as usize);
 const _: () = assert!(STACK_COUNT_MAX as i64 <= SCRIPT_NUM_RESULT_MAX);
+const _: () = assert!(P2SH_SCRIPT_SIZE == 1 + 1 + P2SH_HASH_SIZE as usize + 1);
+const _: () = assert!(P2SH_SCRIPT_SIZE <= SCRIPT_SIZE_MAX);
 
 pub(crate) const OP_0: u8 = 0x00;
 
@@ -112,7 +118,7 @@ const OP_OR: u8 = 0x85;
 
 const OP_XOR: u8 = 0x86;
 
-pub(crate) const OP_EQUAL: u8 = 0x87;
+const OP_EQUAL: u8 = 0x87;
 
 const OP_EQUALVERIFY: u8 = 0x88;
 
@@ -176,7 +182,7 @@ const OP_SHA1: u8 = 0xa7;
 
 const OP_SHA256: u8 = 0xa8;
 
-pub(crate) const OP_HASH160: u8 = 0xa9;
+const OP_HASH160: u8 = 0xa9;
 
 const OP_HASH256: u8 = 0xaa;
 
@@ -213,6 +219,13 @@ const OP_NOP10: u8 = 0xb9;
 const _: () = assert!(OP_1 == OP_1_OFFSET + 1);
 const _: () = assert!(OP_16 == OP_1_OFFSET + 16);
 const _: () = assert!(OP_1NEGATE + 1 == OP_1_OFFSET);
+
+pub(crate) fn is_p2sh(script: &[u8]) -> bool {
+    script.len() == P2SH_SCRIPT_SIZE
+        && script[0] == OP_HASH160
+        && script[1] == P2SH_HASH_SIZE
+        && script[P2SH_SCRIPT_SIZE - 1] == OP_EQUAL
+}
 
 pub(crate) fn next_op<'a>(script: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     let length_before = script.len();

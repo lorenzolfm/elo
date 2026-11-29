@@ -43,15 +43,10 @@ const _: () = assert!(SEQUENCE_LOCK_TIME_GRANULARITY_BITS < u32::BITS);
 
 const MULTISIG_PUBKEYS_COUNT_MAX: usize = 20;
 
-const P2SH_SCRIPT_SIZE: usize = 23;
-
-const P2SH_HASH_SIZE: u8 = 20;
-
 const WITNESS_V0_KEYHASH_SIZE: u8 = 20;
 
 const WITNESS_V0_SCRIPTHASH_SIZE: u8 = 32;
 
-const _: () = assert!(P2SH_SCRIPT_SIZE == 1 + 1 + P2SH_HASH_SIZE as usize + 1);
 const _: () = assert!(WITNESS_V0_KEYHASH_SIZE == 20);
 const _: () = assert!(WITNESS_V0_SCRIPTHASH_SIZE == 32);
 
@@ -1020,7 +1015,7 @@ fn script_p2sh_and_witness_sigop_cost(
 ) -> usize {
     assert!(script_sig.len() <= BLOCK_BASE_SIZE_MAX);
     let previous_script = previous_script.as_slice();
-    let cost = if is_p2sh(previous_script) {
+    let cost = if crate::script::is_p2sh(previous_script) {
         let Some(redeem_script) = last_push_data(script_sig) else {
             return 0;
         };
@@ -1032,14 +1027,6 @@ fn script_p2sh_and_witness_sigop_cost(
     };
     assert!(cost <= BLOCK_WEIGHT_MAX.saturating_mul(MULTISIG_PUBKEYS_COUNT_MAX));
     cost
-}
-
-fn is_p2sh(script: &[u8]) -> bool {
-    assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
-    script.len() == P2SH_SCRIPT_SIZE
-        && script[0] == crate::script::OP_HASH160
-        && script[1] == P2SH_HASH_SIZE
-        && script[P2SH_SCRIPT_SIZE - 1] == crate::script::OP_EQUAL
 }
 
 fn witness_v0_sigops(script: &[u8], witness: &Witness) -> usize {
@@ -1952,9 +1939,9 @@ mod tests {
         );
 
         let p2sh_script = || {
-            let mut script = vec![crate::script::OP_HASH160, super::P2SH_HASH_SIZE];
+            let mut script = vec![0xa9, 20];
             script.extend_from_slice(&[0x11; 20]);
-            script.push(crate::script::OP_EQUAL);
+            script.push(0x87);
             script
         };
         let witness_from = |items: &[&[u8]]| {
