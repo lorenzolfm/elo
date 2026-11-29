@@ -402,13 +402,20 @@ pub(crate) fn next_op<'a>(script: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) enum Redeem {
+    Bare,
+    P2sh,
+    P2shAndWitness,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScriptFlags {
-    pub(crate) p2sh: bool,
+    pub(crate) redeem: Redeem,
     pub(crate) dersig: bool,
     pub(crate) nulldummy: bool,
     pub(crate) checklocktimeverify: bool,
     pub(crate) checksequenceverify: bool,
-    pub(crate) witness: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1419,9 +1426,14 @@ fn witness_stack(items: &[&[u8]]) -> Result<Vec<element::Element>, ScriptError> 
 fn execute_witness_script(
     mut stack: Vec<element::Element>,
     script: bounded_script::BoundedScript<'_>,
-    checker: Checker<'_>,
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    assert_eq!(checker.sig_version, SigVersion::WitnessV0);
+    let checker = Checker {
+        spending,
+        flags,
+        sig_version: SigVersion::WitnessV0,
+    };
     eval_script(&mut stack, script, checker)?;
     if stack.len() != 1 {
         return Err(ScriptError::CleanStack);
@@ -1446,12 +1458,6 @@ fn verify_witness_program(
     spending: crate::transaction::SpendingInput<'_>,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    assert!(flags.witness);
-    let checker = Checker {
-        spending,
-        flags,
-        sig_version: SigVersion::WitnessV0,
-    };
     let witness = spending.input().witness();
     match program {
         WitnessProgram::ScriptHash(expected_hash) => {
@@ -1461,7 +1467,12 @@ fn verify_witness_program(
                 return Err(ScriptError::WitnessProgramMismatch);
             }
             let stack = witness_stack(&items)?;
-            execute_witness_script(stack, bounded_script::BoundedScript::new(script)?, checker)
+            execute_witness_script(
+                stack,
+                bounded_script::BoundedScript::new(script)?,
+                spending,
+                flags,
+            )
         }
         WitnessProgram::KeyHash(hash) => {
             let items = witness.items();
@@ -1473,7 +1484,8 @@ fn verify_witness_program(
             execute_witness_script(
                 stack,
                 bounded_script::BoundedScript::from_array(&script_code),
-                checker,
+                spending,
+                flags,
             )
         }
         WitnessProgram::WrongLength => Err(ScriptError::WitnessProgramWrongLength),
@@ -1491,9 +1503,6 @@ fn verify_bounded(
     script_pubkey: bounded_script::BoundedScript<'_>,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    if flags.witness {
-        assert!(flags.p2sh);
-    }
     let checker = Checker {
         spending,
         flags,
@@ -1503,7 +1512,11 @@ fn verify_bounded(
     let script_sig = bounded_script::BoundedScript::new(script_sig_bytes)?;
     let mut stack: Vec<element::Element> = Vec::new();
     let sig_ops = eval_script(&mut stack, script_sig, checker)?;
-    let source = match flags.p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
+    let p2sh = match flags.redeem {
+        Redeem::Bare => false,
+        Redeem::P2sh | Redeem::P2shAndWitness => true,
+    };
+    let source = match p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
         None => {
             eval_script(&mut stack, script_pubkey, checker)?;
             pop_true(&mut stack)?;
@@ -1532,8 +1545,9 @@ fn verify_bounded(
             WitnessProgramSource::RedeemScript(redeem_script)
         }
     };
-    if !flags.witness {
-        return Ok(());
+    match flags.redeem {
+        Redeem::Bare | Redeem::P2sh => return Ok(()),
+        Redeem::P2shAndWitness => {}
     }
     let program_script = match &source {
         WitnessProgramSource::ScriptPubKey => script_pubkey.as_slice(),
@@ -1591,22 +1605,23 @@ mod tests {
     use crate::serialize::Decode;
 
     const NONE: super::ScriptFlags = super::ScriptFlags {
-        p2sh: false,
+        redeem: super::Redeem::Bare,
         dersig: false,
         nulldummy: false,
         checklocktimeverify: false,
         checksequenceverify: false,
-        witness: false,
     };
-    const P2SH: super::ScriptFlags = super::ScriptFlags { p2sh: true, ..NONE };
+    const P2SH: super::ScriptFlags = super::ScriptFlags {
+        redeem: super::Redeem::P2sh,
+        ..NONE
+    };
 
     const ALL: super::ScriptFlags = super::ScriptFlags {
-        p2sh: true,
+        redeem: super::Redeem::P2shAndWitness,
         dersig: true,
         nulldummy: true,
         checklocktimeverify: true,
         checksequenceverify: true,
-        witness: true,
     };
 
     fn set_core_flags(
@@ -1614,18 +1629,29 @@ mod tests {
         names: &str,
         value: bool,
     ) -> super::ScriptFlags {
+        let (mut p2sh, mut witness) = match flags.redeem {
+            super::Redeem::Bare => (false, false),
+            super::Redeem::P2sh => (true, false),
+            super::Redeem::P2shAndWitness => (true, true),
+        };
         for name in names.split(',').filter(|name| !name.is_empty()) {
             let flag = match name {
-                "P2SH" => &mut flags.p2sh,
+                "P2SH" => &mut p2sh,
                 "DERSIG" => &mut flags.dersig,
                 "NULLDUMMY" => &mut flags.nulldummy,
                 "CHECKLOCKTIMEVERIFY" => &mut flags.checklocktimeverify,
                 "CHECKSEQUENCEVERIFY" => &mut flags.checksequenceverify,
-                "WITNESS" => &mut flags.witness,
+                "WITNESS" => &mut witness,
                 _ => panic!("unknown flag {name}"),
             };
             *flag = value;
         }
+        flags.redeem = match (p2sh, witness) {
+            (false, false) => super::Redeem::Bare,
+            (true, false) => super::Redeem::P2sh,
+            (true, true) => super::Redeem::P2shAndWitness,
+            (false, true) => panic!("WITNESS without P2SH in {names}"),
+        };
         flags
     }
 
