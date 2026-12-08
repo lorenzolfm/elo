@@ -55,6 +55,10 @@ const PORT_REGTEST: std::num::NonZeroU16 = std::num::NonZeroU16::new(18444).expe
 
 const BIP34_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(227_931).expect("not 0");
+const BIP66_HEIGHT_MAINNET: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(363_725).expect("not 0");
+const BIP65_HEIGHT_MAINNET: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(388_381).expect("not 0");
 const CSV_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(419_328).expect("not 0");
 
@@ -69,6 +73,22 @@ const BIP30_REPEAT_91880_HEIGHT: usize = 91_880;
 const _: () = assert!(BIP30_REPEAT_91842_HEIGHT < BIP34_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP30_REPEAT_91880_HEIGHT < BIP34_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP30_REPEAT_91842_HEIGHT < BIP30_REPEAT_91880_HEIGHT);
+
+const BIP16_EXCEPTION_HEIGHT: usize = 170_060;
+const TAPROOT_EXCEPTION_HEIGHT: usize = 692_261;
+
+const _: () = assert!(BIP16_EXCEPTION_HEIGHT < BIP66_HEIGHT_MAINNET.get());
+const _: () = assert!(TAPROOT_EXCEPTION_HEIGHT > Network::Mainnet.segwit_height());
+
+const BIP16_EXCEPTION_HASH: [u8; 32] = [
+    0x22, 0x9c, 0x4f, 0xac, 0x88, 0xba, 0xb1, 0x94, 0xeb, 0x08, 0xf1, 0xa5, 0x28, 0xcc, 0x30, 0x8d,
+    0xed, 0x23, 0x97, 0xf4, 0xf4, 0xeb, 0x6e, 0x75, 0xdc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+const TAPROOT_EXCEPTION_HASH: [u8; 32] = [
+    0xad, 0x95, 0xe3, 0xa1, 0x5e, 0xe5, 0xff, 0xd5, 0x85, 0xc5, 0xe8, 0x1d, 0x44, 0xb5, 0x6a, 0x98,
+    0x1e, 0x84, 0x2d, 0x5b, 0xc3, 0x14, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 
 const BIP30_REPEAT_91842_HASH: [u8; 32] = [
     0xec, 0xca, 0xe0, 0x00, 0xe3, 0xc8, 0xe4, 0xe0, 0x93, 0x93, 0x63, 0x60, 0x43, 0x1f, 0x3b, 0x76,
@@ -169,6 +189,20 @@ impl Network {
         }
     }
 
+    pub(crate) const fn bip66_height(self) -> std::num::NonZeroUsize {
+        match self {
+            Network::Mainnet => BIP66_HEIGHT_MAINNET,
+            Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+        }
+    }
+
+    pub(crate) const fn bip65_height(self) -> std::num::NonZeroUsize {
+        match self {
+            Network::Mainnet => BIP65_HEIGHT_MAINNET,
+            Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+        }
+    }
+
     pub(crate) const fn csv_height(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet => CSV_HEIGHT_MAINNET,
@@ -177,13 +211,9 @@ impl Network {
     }
 
     pub(crate) const fn version_min(self, height: usize) -> i32 {
-        let [version_3_height, version_4_height] = match self {
-            Network::Mainnet => [363_725, 388_381],
-            Network::Testnet4 | Network::Signet | Network::Regtest => [1, 1],
-        };
-        if height >= version_4_height {
+        if height >= self.bip65_height().get() {
             4
-        } else if height >= version_3_height {
+        } else if height >= self.bip66_height().get() {
             3
         } else if height >= self.bip34_height().get() {
             2
@@ -227,6 +257,38 @@ impl Network {
             assert!(height < self.bip34_height());
         }
         is_repeat
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn script_flags(
+        self,
+        height: std::num::NonZeroUsize,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> crate::script::ScriptFlags {
+        let redeem = match (self, height.get()) {
+            (Network::Mainnet, BIP16_EXCEPTION_HEIGHT)
+                if *hash.as_byte_array() == BIP16_EXCEPTION_HASH =>
+            {
+                crate::script::Redeem::Bare
+            }
+            (Network::Mainnet, TAPROOT_EXCEPTION_HEIGHT)
+                if *hash.as_byte_array() == TAPROOT_EXCEPTION_HASH =>
+            {
+                crate::script::Redeem::P2shAndWitness
+            }
+            (Network::Mainnet | Network::Testnet4 | Network::Signet | Network::Regtest, _) => {
+                crate::script::Redeem::P2shWitnessAndTaproot
+            }
+        };
+        crate::script::ScriptFlags {
+            redeem,
+            eval: crate::script::EvalFlags {
+                dersig: height >= self.bip66_height(),
+                nulldummy: height.get() >= self.segwit_height(),
+                checklocktimeverify: height >= self.bip65_height(),
+                checksequenceverify: height >= self.csv_height(),
+            },
+        }
     }
 
     pub(crate) const fn genesis(self) -> crate::block::BlockHeader {
@@ -363,6 +425,110 @@ mod tests {
             assert_eq!(network.bip34_height().get(), bip34, "{network:?}");
             assert_eq!(network.csv_height().get(), csv, "{network:?}");
             assert_eq!(network.segwit_height(), segwit, "{network:?}");
+        }
+    }
+
+    #[test]
+    fn script_flags_turn_on_at_each_activation_height() {
+        let all = crate::script::ScriptFlags {
+            redeem: crate::script::Redeem::P2shWitnessAndTaproot,
+            eval: crate::script::EvalFlags {
+                dersig: true,
+                nulldummy: true,
+                checklocktimeverify: true,
+                checksequenceverify: true,
+            },
+        };
+        let none = crate::script::EvalFlags {
+            dersig: false,
+            nulldummy: false,
+            checklocktimeverify: false,
+            checksequenceverify: false,
+        };
+        let dersig = crate::script::EvalFlags {
+            dersig: true,
+            ..none
+        };
+        let cltv = crate::script::EvalFlags {
+            checklocktimeverify: true,
+            ..dersig
+        };
+        let csv = crate::script::EvalFlags {
+            checksequenceverify: true,
+            ..cltv
+        };
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x55; 32]);
+        let cases = [
+            (1, none),
+            (363_724, none),
+            (363_725, dersig),
+            (388_380, dersig),
+            (388_381, cltv),
+            (419_327, cltv),
+            (419_328, csv),
+            (481_823, csv),
+            (481_824, all.eval),
+            (usize::MAX, all.eval),
+        ];
+        for (height, eval) in cases {
+            assert_eq!(
+                super::Network::Mainnet
+                    .script_flags(std::num::NonZeroUsize::new(height).unwrap(), hash),
+                crate::script::ScriptFlags { eval, ..all },
+                "{height}"
+            );
+        }
+        for network in [
+            super::Network::Testnet4,
+            super::Network::Signet,
+            super::Network::Regtest,
+        ] {
+            assert_eq!(
+                network.script_flags(std::num::NonZeroUsize::MIN, hash),
+                all,
+                "{network:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_flag_exceptions_hold_only_for_their_mainnet_block() {
+        let block_170060 = crate::fixtures::hash_from_display_hex(
+            "00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22",
+        );
+        let block_692261 = crate::fixtures::hash_from_display_hex(
+            "0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad",
+        );
+        for (height, hash, redeem) in [
+            (170_060, block_170060, crate::script::Redeem::Bare),
+            (692_261, block_692261, crate::script::Redeem::P2shAndWitness),
+        ] {
+            let nz = std::num::NonZeroUsize::new(height).unwrap();
+            let rule = super::Network::Mainnet.script_flags(nz, hash);
+            assert_eq!(rule.redeem, redeem, "{height}");
+            let mut wrong = hash.to_byte_array();
+            wrong[0] ^= 1;
+            let wrong = bitcoin_hashes::sha256d::Hash::from_byte_array(wrong);
+            let other_block = super::Network::Mainnet.script_flags(nz, wrong);
+            assert_eq!(
+                other_block,
+                crate::script::ScriptFlags {
+                    redeem: crate::script::Redeem::P2shWitnessAndTaproot,
+                    ..rule
+                },
+                "{height}"
+            );
+            for network in [
+                super::Network::Testnet4,
+                super::Network::Signet,
+                super::Network::Regtest,
+            ] {
+                assert_eq!(
+                    network.script_flags(nz, hash).redeem,
+                    crate::script::Redeem::P2shWitnessAndTaproot,
+                    "{network:?}"
+                );
+            }
         }
     }
 

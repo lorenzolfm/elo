@@ -630,9 +630,9 @@ pub(crate) fn next_op<'a>(script: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) enum Redeem {
     Bare,
+    #[cfg(test)]
     P2sh,
     P2shAndWitness,
     P2shWitnessAndTaproot,
@@ -2414,7 +2414,9 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
         }
     };
     let witness_rules = match flags.redeem {
-        Redeem::Bare | Redeem::P2sh => return Ok(()),
+        Redeem::Bare => return Ok(()),
+        #[cfg(test)]
+        Redeem::P2sh => return Ok(()),
         Redeem::P2shAndWitness => WitnessRules::WitnessV0Only,
         Redeem::P2shWitnessAndTaproot => WitnessRules::WitnessV0AndTaproot,
     };
