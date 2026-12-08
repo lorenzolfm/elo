@@ -1053,7 +1053,7 @@ mod tests {
             transaction.version,
             inputs,
             outputs,
-            transaction.lock_time_raw(),
+            transaction.lock_time().to_u32(),
         )
         .unwrap()
     }

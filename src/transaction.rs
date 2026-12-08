@@ -41,13 +41,6 @@ const _: () = assert!((SEQUENCE_LOCK_TIME_DISABLE_FLAG & SEQUENCE_LOCK_TIME_MASK
 const _: () = assert!((SEQUENCE_LOCK_TIME_TYPE_FLAG & SEQUENCE_LOCK_TIME_MASK) == 0);
 const _: () = assert!(SEQUENCE_LOCK_TIME_GRANULARITY_BITS < u32::BITS);
 
-const WITNESS_V0_KEYHASH_SIZE: u8 = 20;
-
-const WITNESS_V0_SCRIPTHASH_SIZE: u8 = 32;
-
-const _: () = assert!(WITNESS_V0_KEYHASH_SIZE == 20);
-const _: () = assert!(WITNESS_V0_SCRIPTHASH_SIZE == 32);
-
 const TX_INPUTS_COUNT_MAX: usize = BLOCK_BASE_SIZE_MAX / TxIn::SIZE_MIN;
 
 pub(crate) const TX_OUTPUTS_COUNT_MAX: usize = BLOCK_BASE_SIZE_MAX / TxOut::SIZE_MIN;
@@ -72,6 +65,7 @@ pub enum TransactionError {
     InputsEmpty,
     OutputsEmpty,
     BaseSizeTooLarge,
+    WeightTooLarge,
     OutputNegative,
     OutputTooLarge,
     OutputsTotalTooLarge,
@@ -90,6 +84,9 @@ impl std::fmt::Display for TransactionError {
                     f,
                     "a transaction is larger than {BLOCK_BASE_SIZE_MAX} bytes without witness"
                 )
+            }
+            TransactionError::WeightTooLarge => {
+                write!(f, "a transaction weight is above {BLOCK_WEIGHT_MAX}")
             }
             TransactionError::OutputNegative => write!(f, "a transaction output value is negative"),
             TransactionError::OutputTooLarge => {
@@ -156,6 +153,15 @@ impl NonNullOutPoint {
     }
 }
 
+impl Encode for NonNullOutPoint {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(!self.0.is_null());
+        let start = out.len();
+        self.0.encode(out);
+        assert_eq!(out.len() - start, 32 + size_of::<u32>());
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Amount(i64);
 
@@ -189,21 +195,43 @@ impl Amount {
     }
 }
 
+impl Encode for Amount {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.0 >= 0);
+        assert!(self.0 <= MONEY_MAX);
+        self.0.encode(out);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(Vec<u8>);
 
-fn is_unspendable_script(script_pubkey: &[u8]) -> bool {
-    script_pubkey.first() == Some(&crate::script::OP_RETURN)
-        || script_pubkey.len() > crate::script::SCRIPT_SIZE_MAX
+fn is_spendable_script(script_pubkey: &[u8]) -> bool {
+    script_pubkey.first() != Some(&crate::script::OP_RETURN)
+        && script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX
 }
 
 impl SpendableScript {
-    pub(crate) fn new(script_pubkey: Vec<u8>) -> Option<SpendableScript> {
-        (!is_unspendable_script(&script_pubkey)).then_some(SpendableScript(script_pubkey))
+    pub(crate) fn new(script_pubkey: Vec<u8>) -> Result<SpendableScript, UnspendableScript> {
+        if is_spendable_script(&script_pubkey) {
+            Ok(SpendableScript(script_pubkey))
+        } else {
+            Err(UnspendableScript(script_pubkey))
+        }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        assert!(!is_unspendable_script(&self.0));
+        assert!(is_spendable_script(&self.0));
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspendableScript(Vec<u8>);
+
+impl UnspendableScript {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        assert!(!is_spendable_script(&self.0));
         &self.0
     }
 }
@@ -233,9 +261,34 @@ impl SpendableOutput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspendableOutput {
+    value: Amount,
+    script_pubkey: UnspendableScript,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CheckedOutput {
     Spendable(SpendableOutput),
-    Unspendable,
+    Unspendable(UnspendableOutput),
+}
+
+impl Encode for CheckedOutput {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        let (value, script_pubkey) = match self {
+            CheckedOutput::Spendable(output) => (output.value, output.script_pubkey.as_slice()),
+            CheckedOutput::Unspendable(output) => (output.value, output.script_pubkey.as_slice()),
+        };
+        assert!(script_pubkey.len() <= BLOCK_BASE_SIZE_MAX);
+        value.encode(out);
+        crate::serialize::write_string(out, script_pubkey);
+        assert_eq!(
+            out.len() - start,
+            size_of::<i64>()
+                + crate::serialize::compact_size_length(script_pubkey.len())
+                + script_pubkey.len()
+        );
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +355,48 @@ impl Witness {
         }
     }
 
+    fn encoded_size(&self) -> usize {
+        match &self.0 {
+            WitnessStack::Empty => 1,
+            WitnessStack::NonEmpty { count, bytes } => {
+                assert!(bytes.len() >= count.get());
+                crate::serialize::compact_size_length(count.get()) + bytes.len()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CheckedWitness(WitnessStack);
+
+impl CheckedWitness {
+    fn from_bounded(witness: Witness) -> CheckedWitness {
+        if let WitnessStack::NonEmpty { count, bytes } = &witness.0 {
+            assert!(bytes.len() >= count.get());
+            assert!(bytes.len() <= BLOCK_WEIGHT_MAX);
+        }
+        CheckedWitness(witness.0)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.0, WitnessStack::Empty)
+    }
+
+    pub(crate) fn items(&self) -> Vec<&[u8]> {
+        let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
+            return Vec::new();
+        };
+        assert!(bytes.len() >= count.get());
+        assert!(bytes.len() <= BLOCK_WEIGHT_MAX);
+        let mut input = bytes.as_slice();
+        let items: Vec<&[u8]> = (0..count.get())
+            .map_while(|_| crate::serialize::read_bytes(&mut input).ok())
+            .collect();
+        assert_eq!(items.len(), count.get());
+        assert!(input.is_empty());
+        items
+    }
+
     fn last_item(&self) -> Option<&[u8]> {
         let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
             return None;
@@ -315,16 +410,6 @@ impl Witness {
         }
         assert!(input.is_empty());
         Some(last)
-    }
-
-    fn encoded_size(&self) -> usize {
-        match &self.0 {
-            WitnessStack::Empty => 1,
-            WitnessStack::NonEmpty { count, bytes } => {
-                assert!(bytes.len() >= count.get());
-                crate::serialize::compact_size_length(count.get()) + bytes.len()
-            }
-        }
     }
 }
 
@@ -394,12 +479,24 @@ pub(crate) struct RegularTxIn {
     previous_output: NonNullOutPoint,
     script_sig: Vec<u8>,
     sequence: u32,
-    witness: Witness,
+    witness: CheckedWitness,
 }
 
 impl RegularTxIn {
     pub(crate) fn previous_output(&self) -> NonNullOutPoint {
         self.previous_output
+    }
+
+    pub(crate) fn script_sig(&self) -> &[u8] {
+        &self.script_sig
+    }
+
+    pub(crate) fn sequence(&self) -> u32 {
+        self.sequence
+    }
+
+    pub(crate) fn witness(&self) -> &CheckedWitness {
+        &self.witness
     }
 
     pub(crate) fn relative_lock_time(&self) -> RelativeLockTime {
@@ -480,20 +577,65 @@ impl Decode for TxOut {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LockTime {
-    Unlocked,
-    Height(std::num::NonZeroU32),
-    Time(u32),
-}
+mod lock_time {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        Unlocked,
+        Height(std::num::NonZeroU32),
+        Time(u32),
+    }
 
-pub(crate) fn absolute_lock_time(lock_time: u32) -> LockTime {
-    match std::num::NonZeroU32::new(lock_time) {
-        None => LockTime::Unlocked,
-        Some(value) if value.get() < LOCK_TIME_THRESHOLD => LockTime::Height(value),
-        Some(value) => LockTime::Time(value.get()),
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct LockTime(Kind);
+
+    impl LockTime {
+        pub(crate) fn from_u32(lock_time: u32) -> LockTime {
+            let kind = match std::num::NonZeroU32::new(lock_time) {
+                None => Kind::Unlocked,
+                Some(value) if value.get() < super::LOCK_TIME_THRESHOLD => Kind::Height(value),
+                Some(value) => Kind::Time(value.get()),
+            };
+            LockTime(kind)
+        }
+
+        pub(crate) fn to_u32(self) -> u32 {
+            match self.0 {
+                Kind::Unlocked => 0,
+                Kind::Height(height) => {
+                    assert!(height.get() < super::LOCK_TIME_THRESHOLD);
+                    height.get()
+                }
+                Kind::Time(time) => {
+                    assert!(time >= super::LOCK_TIME_THRESHOLD);
+                    time
+                }
+            }
+        }
+
+        pub(super) fn is_final(self, height: usize, time: u32) -> bool {
+            match self.0 {
+                Kind::Unlocked => true,
+                Kind::Height(lock_height) => {
+                    usize::try_from(lock_height.get()).expect("u32 fits in usize") < height
+                }
+                Kind::Time(lock_time) => lock_time < time,
+            }
+        }
+
+        pub(super) fn satisfies(self, required: LockTime) -> bool {
+            match (required.0, self.0) {
+                (Kind::Unlocked, Kind::Unlocked | Kind::Height(_)) => true,
+                (Kind::Height(required), Kind::Height(actual)) => required <= actual,
+                (Kind::Time(required), Kind::Time(actual)) => required <= actual,
+                (Kind::Height(_), Kind::Unlocked)
+                | (Kind::Unlocked | Kind::Height(_), Kind::Time(_))
+                | (Kind::Time(_), Kind::Unlocked | Kind::Height(_)) => false,
+            }
+        }
     }
 }
+
+pub(crate) use lock_time::LockTime;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NonEmptyInputs(Vec<TxIn>);
@@ -529,41 +671,54 @@ pub(crate) struct Transaction {
     lock_time: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) struct SpentOutput<'a> {
+    outpoint: NonNullOutPoint,
+    output: &'a SpendableOutput,
+}
+
+impl<'a> SpentOutput<'a> {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn new(outpoint: NonNullOutPoint, output: &'a SpendableOutput) -> SpentOutput<'a> {
+        SpentOutput { outpoint, output }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpendingInput<'a> {
-    transaction: &'a Transaction,
+    transaction: &'a CheckedRegularTransaction,
     index: usize,
+    spent_output: &'a SpendableOutput,
 }
 
 impl<'a> SpendingInput<'a> {
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(crate) fn new(transaction: &'a Transaction, index: usize) -> Option<SpendingInput<'a>> {
-        (index < transaction.inputs_slice().len()).then_some(SpendingInput { transaction, index })
-    }
-
-    pub(crate) fn transaction(self) -> &'a Transaction {
+    pub(crate) fn transaction(self) -> &'a CheckedRegularTransaction {
         self.transaction
     }
 
     pub(crate) fn index(self) -> usize {
-        assert!(self.index < self.transaction.inputs_slice().len());
+        assert!(self.index < self.transaction.inputs_count().get());
         self.index
     }
 
-    pub(crate) fn input(self) -> &'a TxIn {
-        &self.transaction.inputs_slice()[self.index()]
+    pub(crate) fn input(self) -> &'a RegularTxIn {
+        let index = self.index();
+        match index.checked_sub(1) {
+            None => &self.transaction.first_input,
+            Some(rest_index) => {
+                assert!(rest_index < self.transaction.rest_inputs.len());
+                &self.transaction.rest_inputs[rest_index]
+            }
+        }
+    }
+
+    pub(crate) fn spent_output(self) -> &'a SpendableOutput {
+        self.spent_output
     }
 
     pub(crate) fn check_lock_time(self, required: LockTime) -> bool {
-        let satisfied = match (required, self.transaction.lock_time()) {
-            (LockTime::Unlocked, LockTime::Unlocked | LockTime::Height(_)) => true,
-            (LockTime::Height(required), LockTime::Height(actual)) => required <= actual,
-            (LockTime::Time(required), LockTime::Time(actual)) => required <= actual,
-            (LockTime::Height(_), LockTime::Unlocked)
-            | (LockTime::Unlocked | LockTime::Height(_), LockTime::Time(_))
-            | (LockTime::Time(_), LockTime::Unlocked | LockTime::Height(_)) => false,
-        };
-        satisfied && self.input().sequence != SEQUENCE_FINAL
+        self.transaction.lock_time.satisfies(required) && self.input().sequence != SEQUENCE_FINAL
     }
 
     pub(crate) fn check_sequence(self, required: RelativeLockTime) -> bool {
@@ -598,6 +753,21 @@ pub(crate) struct CheckedCoinbase {
     sequence: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct WitnessV0Hashes {
+    prevouts: std::sync::OnceLock<[u8; 32]>,
+    sequences: std::sync::OnceLock<[u8; 32]>,
+    outputs: std::sync::OnceLock<[u8; 32]>,
+}
+
+impl PartialEq for WitnessV0Hashes {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WitnessV0Hashes {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedRegularTransaction {
     version: u32,
@@ -608,6 +778,7 @@ pub(crate) struct CheckedRegularTransaction {
     value_out: Amount,
     legacy_sigop_count: usize,
     lock_time: LockTime,
+    witness_v0_hashes: WitnessV0Hashes,
 }
 
 #[cfg(test)]
@@ -637,6 +808,7 @@ impl Transaction {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }
@@ -656,11 +828,7 @@ impl Transaction {
     }
 
     pub(crate) fn lock_time(&self) -> LockTime {
-        absolute_lock_time(self.lock_time)
-    }
-
-    pub(crate) fn lock_time_raw(&self) -> u32 {
-        self.lock_time
+        LockTime::from_u32(self.lock_time)
     }
 
     pub(crate) fn txid(&self) -> bitcoin_hashes::sha256d::Hash {
@@ -803,6 +971,7 @@ impl Transaction {
     ) -> Result<CheckedRegularTransaction, TransactionError> {
         assert!(self.coinbase_input().is_none());
         let size_without_witness = self.size_without_witness();
+        let witness_bytes = self.witness_bytes();
         let lock_time = self.lock_time();
         let version = self.version;
         let Transfers::NonEmpty { inputs, outputs } = self.transfers else {
@@ -810,6 +979,13 @@ impl Transaction {
         };
         let (outputs, value_out, legacy_sigop_count) =
             check_outputs_and_sigops(size_without_witness, inputs.as_slice(), outputs)?;
+        if size_without_witness
+            .saturating_mul(WITNESS_SCALE_FACTOR)
+            .saturating_add(witness_bytes)
+            > BLOCK_WEIGHT_MAX
+        {
+            return Err(TransactionError::WeightTooLarge);
+        }
 
         let inputs_slice = inputs.as_slice();
         match inputs.split_first() {
@@ -837,7 +1013,7 @@ impl Transaction {
                 previous_output,
                 script_sig: input.script_sig,
                 sequence: input.sequence,
-                witness: input.witness,
+                witness: CheckedWitness::from_bounded(input.witness),
             })
         };
         let mut inputs_iter = inputs.0.into_iter();
@@ -855,6 +1031,7 @@ impl Transaction {
             value_out,
             legacy_sigop_count,
             lock_time,
+            witness_v0_hashes: WitnessV0Hashes::default(),
         })
     }
 
@@ -897,11 +1074,14 @@ fn check_outputs_and_sigops(
             .checked_add(value)
             .ok_or(TransactionError::OutputsTotalTooLarge)?;
         Ok(match SpendableScript::new(output.script_pubkey) {
-            Some(script_pubkey) => CheckedOutput::Spendable(SpendableOutput {
+            Ok(script_pubkey) => CheckedOutput::Spendable(SpendableOutput {
                 value,
                 script_pubkey,
             }),
-            None => CheckedOutput::Unspendable,
+            Err(script_pubkey) => CheckedOutput::Unspendable(UnspendableOutput {
+                value,
+                script_pubkey,
+            }),
         })
     };
     let mut iter = outputs.into_iter();
@@ -940,16 +1120,6 @@ impl HashedTransaction {
     }
 }
 
-fn is_lock_time_final(lock_time: LockTime, height: usize, time: u32) -> bool {
-    match lock_time {
-        LockTime::Unlocked => true,
-        LockTime::Height(lock_height) => {
-            usize::try_from(lock_height.get()).expect("u32 fits in usize") < height
-        }
-        LockTime::Time(lock_time) => lock_time < time,
-    }
-}
-
 impl CheckedCoinbase {
     pub(crate) fn script_sig(&self) -> &[u8] {
         assert!(self.script_sig.len() >= COINBASE_SCRIPT_SIZE_MIN);
@@ -975,13 +1145,38 @@ impl CheckedCoinbase {
     }
 
     pub(crate) fn is_final(&self, height: usize, time: u32) -> bool {
-        is_lock_time_final(self.lock_time, height, time) || self.sequence == SEQUENCE_FINAL
+        self.lock_time.is_final(height, time) || self.sequence == SEQUENCE_FINAL
     }
 }
 
 impl CheckedRegularTransaction {
     pub(crate) fn version(&self) -> u32 {
         self.version
+    }
+
+    fn input_at(&self, index: usize) -> Option<&RegularTxIn> {
+        match index.checked_sub(1) {
+            None => Some(&self.first_input),
+            Some(rest_index) => self.rest_inputs.get(rest_index),
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn spending_input<'a>(
+        &'a self,
+        index: usize,
+        spent: SpentOutput<'a>,
+    ) -> Option<SpendingInput<'a>> {
+        let input = self.input_at(index)?;
+        (input.previous_output() == spent.outpoint).then_some(SpendingInput {
+            transaction: self,
+            index,
+            spent_output: spent.output,
+        })
+    }
+
+    pub(crate) fn lock_time(&self) -> LockTime {
+        self.lock_time
     }
 
     pub(crate) fn inputs_count(&self) -> std::num::NonZeroUsize {
@@ -1011,9 +1206,44 @@ impl CheckedRegularTransaction {
     }
 
     pub(crate) fn is_final(&self, height: usize, time: u32) -> bool {
-        is_lock_time_final(self.lock_time, height, time)
+        self.lock_time.is_final(height, time)
             || self.inputs().all(|input| input.sequence == SEQUENCE_FINAL)
     }
+
+    pub(crate) fn hash_prevouts(&self) -> [u8; 32] {
+        *self.witness_v0_hashes.prevouts.get_or_init(|| {
+            hash_each(self.inputs(), |input, out| {
+                input.previous_output().encode(out);
+            })
+        })
+    }
+
+    pub(crate) fn hash_sequence(&self) -> [u8; 32] {
+        *self.witness_v0_hashes.sequences.get_or_init(|| {
+            hash_each(self.inputs(), |input, out| {
+                input.sequence().encode(out);
+            })
+        })
+    }
+
+    pub(crate) fn hash_outputs(&self) -> [u8; 32] {
+        *self
+            .witness_v0_hashes
+            .outputs
+            .get_or_init(|| hash_each(self.outputs().iter(), CheckedOutput::encode))
+    }
+}
+
+fn hash_each<T>(items: impl Iterator<Item = T>, encode: impl Fn(T, &mut Vec<u8>)) -> [u8; 32] {
+    use bitcoin_hashes::HashEngine as _;
+    let mut engine = bitcoin_hashes::sha256d::HashEngine::new();
+    let mut bytes = Vec::new();
+    for item in items {
+        bytes.clear();
+        encode(item, &mut bytes);
+        engine.input(&bytes);
+    }
+    engine.finalize().to_byte_array()
 }
 
 #[cfg(test)]
@@ -1065,7 +1295,7 @@ fn legacy_sigop_count(inputs: &[TxIn], outputs: &[TxOut]) -> usize {
 
 fn script_p2sh_and_witness_sigop_cost(
     script_sig: &[u8],
-    witness: &Witness,
+    witness: &CheckedWitness,
     previous_script: &SpendableScript,
 ) -> usize {
     assert!(script_sig.len() <= BLOCK_BASE_SIZE_MAX);
@@ -1083,24 +1313,19 @@ fn script_p2sh_and_witness_sigop_cost(
     cost
 }
 
-fn witness_v0_sigops(script: &[u8], witness: &Witness) -> usize {
+fn witness_v0_sigops(script: &[u8], witness: &CheckedWitness) -> usize {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
-    let sigops = match script {
-        [crate::script::OP_0, WITNESS_V0_KEYHASH_SIZE, program @ ..]
-            if program.len() == usize::from(WITNESS_V0_KEYHASH_SIZE) =>
-        {
-            1
-        }
-        [
-            crate::script::OP_0,
-            WITNESS_V0_SCRIPTHASH_SIZE,
-            program @ ..,
-        ] if program.len() == usize::from(WITNESS_V0_SCRIPTHASH_SIZE) => {
+    let sigops = match crate::script::witness_program(script) {
+        Some(crate::script::WitnessProgram::KeyHash(_)) => 1,
+        Some(crate::script::WitnessProgram::ScriptHash(_)) => {
             witness.last_item().map_or(0, |witness_script| {
                 script_sigop_count(witness_script, SigOpMode::Accurate)
             })
         }
-        _ => 0,
+        Some(
+            crate::script::WitnessProgram::WrongLength | crate::script::WitnessProgram::Upgradable,
+        )
+        | None => 0,
     };
     assert!(sigops <= BLOCK_WEIGHT_MAX.saturating_mul(crate::script::MULTISIG_PUBKEYS_COUNT_MAX));
     sigops
@@ -1377,10 +1602,7 @@ mod tests {
         let transaction = decode(&bytes).unwrap();
         assert!(transaction.inputs().is_empty());
         assert!(transaction.outputs().is_empty());
-        assert_eq!(
-            transaction.lock_time(),
-            super::LockTime::Height(std::num::NonZeroU32::new(5).unwrap())
-        );
+        assert_eq!(transaction.lock_time(), super::LockTime::from_u32(5));
     }
 
     fn smallest<T>(item: T)
@@ -1570,6 +1792,37 @@ mod tests {
             Err(super::TransactionError::BaseSizeTooLarge)
         );
 
+        let with_witness_item = |length: usize| {
+            let mut raw = Vec::with_capacity(1 + 5 + length);
+            crate::serialize::write_compact_size(&mut raw, 1);
+            crate::serialize::write_compact_size(&mut raw, length);
+            raw.resize(raw.len() + length, 0xaa);
+            let mut input = tx_in(outpoint(1, 0), Vec::new(), super::SEQUENCE_FINAL);
+            input.witness = super::Witness::decode(&mut raw.as_slice()).unwrap();
+            transaction(vec![input], vec![tx_out(0, Vec::new())], 0)
+        };
+        let sample_witness = with_witness_item(0x1_0000);
+        let sample_weight = sample_witness.size_without_witness() * super::WITNESS_SCALE_FACTOR
+            + sample_witness.witness_bytes();
+        let extra_witness = super::BLOCK_WEIGHT_MAX - sample_weight;
+        let at_weight_limit = with_witness_item(0x1_0000 + extra_witness);
+        assert_eq!(
+            at_weight_limit.size_without_witness() * super::WITNESS_SCALE_FACTOR
+                + at_weight_limit.witness_bytes(),
+            super::BLOCK_WEIGHT_MAX
+        );
+        assert_eq!(check(&at_weight_limit), Ok(()));
+        let over_weight_limit = with_witness_item(0x1_0000 + extra_witness + 1);
+        assert_eq!(
+            over_weight_limit.size_without_witness() * super::WITNESS_SCALE_FACTOR
+                + over_weight_limit.witness_bytes(),
+            super::BLOCK_WEIGHT_MAX + 1
+        );
+        assert_eq!(
+            check(&over_weight_limit),
+            Err(super::TransactionError::WeightTooLarge)
+        );
+
         assert_eq!(
             check(&transaction(
                 vec![tx_in(outpoint(1, 0), Vec::new(), super::SEQUENCE_FINAL)],
@@ -1712,16 +1965,14 @@ mod tests {
                 lock_time,
             )
         };
-        assert_eq!(with(0, &[0]).lock_time(), super::LockTime::Unlocked);
+        assert_eq!(with(0, &[0]).lock_time(), super::LockTime::from_u32(0));
         assert_eq!(
             with(super::LOCK_TIME_THRESHOLD - 1, &[0]).lock_time(),
-            super::LockTime::Height(
-                std::num::NonZeroU32::new(super::LOCK_TIME_THRESHOLD - 1).unwrap()
-            )
+            super::LockTime::from_u32(super::LOCK_TIME_THRESHOLD - 1)
         );
         assert_eq!(
             with(super::LOCK_TIME_THRESHOLD, &[0]).lock_time(),
-            super::LockTime::Time(super::LOCK_TIME_THRESHOLD)
+            super::LockTime::from_u32(super::LOCK_TIME_THRESHOLD)
         );
         assert!(with(0, &[0]).check().unwrap().is_final(0, 0));
         assert!(with(99, &[0]).check().unwrap().is_final(100, 0));
@@ -1928,23 +2179,23 @@ mod tests {
 
     #[test]
     fn unspendable_outputs_are_op_return_or_above_script_size_max() {
-        assert!(super::SpendableScript::new(Vec::new()).is_some());
-        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_none());
-        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_none());
+        assert!(super::SpendableScript::new(Vec::new()).is_ok());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN]).is_err());
+        assert!(super::SpendableScript::new(vec![crate::script::OP_RETURN, 0x01, 0xaa]).is_err());
         assert!(
             super::SpendableScript::new(vec![crate::script::OP_1, crate::script::OP_RETURN])
-                .is_some()
+                .is_ok()
         );
         assert!(
             super::SpendableScript::new(vec![crate::script::OP_1; crate::script::SCRIPT_SIZE_MAX])
-                .is_some()
+                .is_ok()
         );
         assert!(
             super::SpendableScript::new(vec![
                 crate::script::OP_1;
                 crate::script::SCRIPT_SIZE_MAX + 1
             ])
-            .is_none()
+            .is_err()
         );
         assert_eq!(super::Amount::from_satoshis(0).unwrap().satoshis(), 0);
         assert_eq!(
@@ -2006,7 +2257,7 @@ mod tests {
                 previous_output: super::NonNullOutPoint::new(outpoint(1, 0)).unwrap(),
                 script_sig,
                 sequence: super::SEQUENCE_FINAL,
-                witness,
+                witness: super::CheckedWitness::from_bounded(witness),
             };
             let script = super::SpendableScript::new(script_pubkey).unwrap();
             input.p2sh_and_witness_sigop_cost(&script)
@@ -2152,7 +2403,11 @@ mod tests {
         assert_eq!(cost(push_p2wsh, wit, p2sh_script()), 4);
     }
 
-    fn spending(version: u32, lock_time: u32, sequences: &[u32]) -> super::Transaction {
+    fn spending(
+        version: u32,
+        lock_time: u32,
+        sequences: &[u32],
+    ) -> super::CheckedRegularTransaction {
         let inputs = sequences
             .iter()
             .enumerate()
@@ -2164,16 +2419,153 @@ mod tests {
                 )
             })
             .collect();
-        super::Transaction::new(version, inputs, vec![tx_out(0, Vec::new())], lock_time).unwrap()
+        let transaction =
+            super::Transaction::new(version, inputs, vec![tx_out(0, Vec::new())], lock_time)
+                .unwrap();
+        super::HashedTransaction::new(transaction)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap()
+    }
+
+    fn spent_output(value: i64) -> super::SpendableOutput {
+        super::SpendableOutput::new(
+            super::Amount::from_satoshis(value).unwrap(),
+            super::SpendableScript::new(vec![crate::script::OP_1]).unwrap(),
+        )
     }
 
     #[test]
-    fn spending_input_needs_an_input_at_its_index() {
-        let transaction = spending(1, 0, &[0, 0]);
-        let second = super::SpendingInput::new(&transaction, 1).unwrap();
-        assert_eq!(second.index(), 1);
-        assert_eq!(second.input(), &transaction.inputs()[1]);
-        assert!(super::SpendingInput::new(&transaction, 2).is_none());
+    fn spending_input_needs_an_input_at_its_index_and_keeps_the_output_it_spends() {
+        let transaction = spending(1, 0, &[10, 11, 12]);
+        let spent = spent_output(7);
+        for index in 0..3 {
+            let matched =
+                super::NonNullOutPoint::new(outpoint(1, u32::try_from(index).unwrap())).unwrap();
+            let spending = transaction
+                .spending_input(index, super::SpentOutput::new(matched, &spent))
+                .unwrap();
+            assert_eq!(spending.index(), index);
+            assert_eq!(
+                spending.input().sequence(),
+                10 + u32::try_from(index).unwrap()
+            );
+            assert_eq!(spending.input().previous_output(), matched);
+            assert_eq!(spending.spent_output(), &spent);
+            let wrong = super::NonNullOutPoint::new(outpoint(1, u32::try_from(index + 1).unwrap()))
+                .unwrap();
+            assert!(
+                transaction
+                    .spending_input(index, super::SpentOutput::new(wrong, &spent))
+                    .is_none()
+            );
+        }
+        let first = super::NonNullOutPoint::new(outpoint(1, 0)).unwrap();
+        assert!(
+            transaction
+                .spending_input(3, super::SpentOutput::new(first, &spent))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn lock_time_to_u32_gives_back_the_field_it_came_from() {
+        let threshold = super::LOCK_TIME_THRESHOLD;
+        for lock_time in [0, 1, threshold - 1, threshold, u32::MAX] {
+            assert_eq!(super::LockTime::from_u32(lock_time).to_u32(), lock_time);
+        }
+    }
+
+    #[test]
+    fn checked_outputs_encode_as_the_outputs_they_came_from() {
+        let outputs = vec![
+            tx_out(5, vec![crate::script::OP_1]),
+            tx_out(6, vec![crate::script::OP_RETURN, 1, 0xaa]),
+            tx_out(
+                7,
+                vec![crate::script::OP_1; crate::script::SCRIPT_SIZE_MAX + 1],
+            ),
+        ];
+        let transaction = super::Transaction::new(
+            1,
+            vec![tx_in(outpoint(1, 0), Vec::new(), 0)],
+            outputs.clone(),
+            0,
+        )
+        .unwrap();
+        let checked = super::HashedTransaction::new(transaction)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        let kinds: Vec<bool> = checked
+            .outputs()
+            .iter()
+            .map(|output| matches!(output, super::CheckedOutput::Spendable(_)))
+            .collect();
+        assert_eq!(kinds, [true, false, false]);
+        for (checked, output) in checked.outputs().iter().zip(&outputs) {
+            let mut expected = Vec::new();
+            output.encode(&mut expected);
+            let mut actual = Vec::new();
+            checked.encode(&mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn witness_v0_hashes_match_encoded_fields_are_cached_and_ignore_cache_state_in_equality() {
+        let inputs = vec![
+            tx_in(outpoint(1, 0), Vec::new(), 10),
+            tx_in(outpoint(2, 3), Vec::new(), 20),
+        ];
+        let outputs = vec![
+            tx_out(5, vec![crate::script::OP_1]),
+            tx_out(6, vec![crate::script::OP_RETURN, 1, 0xaa]),
+        ];
+        let transaction = super::Transaction::new(2, inputs.clone(), outputs.clone(), 0).unwrap();
+        let checked = super::HashedTransaction::new(transaction)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        let uncached = checked.clone();
+
+        assert!(checked.witness_v0_hashes.prevouts.get().is_none());
+        assert!(checked.witness_v0_hashes.sequences.get().is_none());
+        assert!(checked.witness_v0_hashes.outputs.get().is_none());
+
+        let mut prevouts_bytes = Vec::new();
+        let mut sequences_bytes = Vec::new();
+        for input in &inputs {
+            input.previous_output.encode(&mut prevouts_bytes);
+            input.sequence.encode(&mut sequences_bytes);
+        }
+        let mut outputs_bytes = Vec::new();
+        for output in &outputs {
+            output.encode(&mut outputs_bytes);
+        }
+        let expected_prevouts =
+            bitcoin_hashes::sha256d::Hash::hash(&prevouts_bytes).to_byte_array();
+        let expected_sequences =
+            bitcoin_hashes::sha256d::Hash::hash(&sequences_bytes).to_byte_array();
+        let expected_outputs = bitcoin_hashes::sha256d::Hash::hash(&outputs_bytes).to_byte_array();
+
+        assert_eq!(checked.hash_prevouts(), expected_prevouts);
+        assert_eq!(checked.hash_sequence(), expected_sequences);
+        assert_eq!(checked.hash_outputs(), expected_outputs);
+        assert_eq!(
+            checked.witness_v0_hashes.prevouts.get(),
+            Some(&expected_prevouts)
+        );
+        assert_eq!(
+            checked.witness_v0_hashes.sequences.get(),
+            Some(&expected_sequences)
+        );
+        assert_eq!(
+            checked.witness_v0_hashes.outputs.get(),
+            Some(&expected_outputs)
+        );
+        assert!(uncached.witness_v0_hashes.prevouts.get().is_none());
+        assert_eq!(checked, uncached);
+        assert_eq!(checked.hash_prevouts(), expected_prevouts);
+        assert_eq!(checked.hash_sequence(), expected_sequences);
+        assert_eq!(checked.hash_outputs(), expected_outputs);
     }
 
     #[test]
@@ -2181,9 +2573,12 @@ mod tests {
         let check = |transaction_lock_time: u32, sequence: u32, required: u32| {
             let transaction =
                 spending(1, transaction_lock_time, &[super::SEQUENCE_FINAL, sequence]);
-            super::SpendingInput::new(&transaction, 1)
+            let spent = spent_output(0);
+            let outpoint = transaction.inputs().nth(1).unwrap().previous_output();
+            transaction
+                .spending_input(1, super::SpentOutput::new(outpoint, &spent))
                 .unwrap()
-                .check_lock_time(super::absolute_lock_time(required))
+                .check_lock_time(super::LockTime::from_u32(required))
         };
         let open = super::SEQUENCE_FINAL - 1;
         let threshold = super::LOCK_TIME_THRESHOLD;
@@ -2207,7 +2602,10 @@ mod tests {
     fn check_sequence_needs_version_2_an_enabled_sequence_the_same_kind_and_a_lower_value() {
         let check = |version: u32, input_sequence: u32, required: u32| {
             let transaction = spending(version, 0, &[super::SEQUENCE_FINAL, input_sequence]);
-            super::SpendingInput::new(&transaction, 1)
+            let spent = spent_output(0);
+            let outpoint = transaction.inputs().nth(1).unwrap().previous_output();
+            transaction
+                .spending_input(1, super::SpentOutput::new(outpoint, &spent))
                 .unwrap()
                 .check_sequence(super::sequence_relative_lock_time(required))
         };
