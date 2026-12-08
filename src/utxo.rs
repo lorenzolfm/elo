@@ -99,6 +99,31 @@ impl ConnectedBlock {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UtxoSummary {
+    Genesis,
+    Connected {
+        height: std::num::NonZeroUsize,
+        coins_count: usize,
+    },
+}
+
+impl UtxoSummary {
+    pub(crate) fn height(self) -> usize {
+        match self {
+            UtxoSummary::Genesis => 0,
+            UtxoSummary::Connected { height, .. } => height.get(),
+        }
+    }
+
+    pub(crate) fn coins_count(self) -> usize {
+        match self {
+            UtxoSummary::Genesis => 0,
+            UtxoSummary::Connected { coins_count, .. } => coins_count,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisconnectTip {
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
@@ -145,11 +170,17 @@ impl UtxoSet {
         self.undo.len()
     }
 
-    pub(crate) fn coins_count(&self) -> usize {
-        if self.undo.is_empty() {
-            assert!(self.coins.is_empty());
+    pub(crate) fn summary(&self) -> UtxoSummary {
+        match std::num::NonZeroUsize::new(self.undo.len()) {
+            None => {
+                assert!(self.coins.is_empty());
+                UtxoSummary::Genesis
+            }
+            Some(height) => UtxoSummary::Connected {
+                height,
+                coins_count: self.coins.len(),
+            },
         }
-        self.coins.len()
     }
 
     pub(crate) fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
@@ -347,6 +378,9 @@ impl UtxoSet {
         }
 
         assert_eq!(self.height(), height_before - 1);
+        if self.undo.is_empty() {
+            assert!(self.coins.is_empty());
+        }
         assert_eq!(
             self.coins.len() + created_count,
             coins_len_before + spent_count

@@ -731,30 +731,25 @@ async fn run_synced_exchange<'a>(
     let (peer, received) = peer
         .receive(message, clock())
         .map_err(RunError::NetProcessing)?;
+    socket.metrics.progress(peer.progress());
     match received {
         crate::net_processing::SyncedReceived::NoReply => {
             assert_ne!(message.msg_type(), crate::protocol::PING);
-            socket.metrics.progress(peer.progress());
             Ok((peer, None))
         }
         crate::net_processing::SyncedReceived::Pong(nonce) => {
             assert_eq!(message.msg_type(), crate::protocol::PING);
-            socket.metrics.progress(peer.progress());
             let pong = crate::net_processing::PeerOutbound::Pong(nonce);
             run_send(socket, &pong).await?;
             Ok((peer, None))
         }
         crate::net_processing::SyncedReceived::Tip(tip) => {
             assert_eq!(message.msg_type(), crate::protocol::HEADERS);
-            socket.metrics.progress(peer.progress());
             socket.metrics.synced();
             Ok((peer, Some(SyncedTurnEvent::Tip(tip))))
         }
         crate::net_processing::SyncedReceived::Blocks(blocks) => {
             assert_eq!(message.msg_type(), crate::protocol::BLOCK);
-            socket
-                .metrics
-                .blocks_connected(peer.progress(), blocks.count());
             Ok((peer, Some(SyncedTurnEvent::Blocks(blocks))))
         }
     }

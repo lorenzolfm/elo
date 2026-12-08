@@ -99,9 +99,9 @@ const METRICS_FAILURES: Definition = Definition::counter(
 
 #[derive(Debug)]
 pub struct Metrics {
+    chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
-    blocks_connected: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     reconnects: std::cell::Cell<u64>,
     received: Traffic,
@@ -141,12 +141,10 @@ impl PeerState {
 impl Metrics {
     pub fn new(chain: &crate::chain::Chain) -> Metrics {
         let progress = crate::net_processing::Progress::on_chain(chain);
-        assert_eq!(progress.connected_height, 0);
-        assert_eq!(progress.utxo_coins_count, 0);
         Metrics {
-            tip: std::cell::Cell::new(progress.tip),
+            chain_id: progress.chain_id(),
+            tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
-            blocks_connected: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
@@ -159,36 +157,39 @@ impl Metrics {
     }
 
     pub(crate) fn synced(&self) {
-        let tip = self.progress.get().tip;
+        let tip = self.progress.get().tip();
         assert!(tip.work() >= self.tip.get().work());
         self.tip.set(tip);
     }
 
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
-        assert!(progress.connected_height <= progress.tip.height());
-        assert!(progress.connected_height <= self.progress.get().connected_height);
-        if progress.connected_height == 0 {
-            assert_eq!(progress.utxo_coins_count, 0);
+        let before = self.progress.get();
+        assert_eq!(progress.chain_id(), self.chain_id);
+        let before_height = before.utxo().height();
+        let next_height = progress.utxo().height();
+        match next_height.cmp(&before_height) {
+            std::cmp::Ordering::Equal => {
+                assert_eq!(progress.utxo(), before.utxo());
+                assert_eq!(progress.blocks_connected(), before.blocks_connected());
+            }
+            std::cmp::Ordering::Less => {
+                assert!(progress.tip().work() > before.tip().work());
+                assert_ne!(progress.tip().hash(), before.tip().hash());
+                assert_eq!(progress.blocks_connected(), before.blocks_connected());
+            }
+            std::cmp::Ordering::Greater => {
+                let delta = next_height - before_height;
+                assert!(delta <= crate::net_processing::BLOCKS_WINDOW_MAX);
+                assert_eq!(progress.tip(), before.tip());
+                assert_eq!(progress.low_work_download(), before.low_work_download());
+                let delta = u64::try_from(delta).expect("usize fits in u64");
+                assert_eq!(
+                    before.blocks_connected().saturating_add(delta),
+                    progress.blocks_connected()
+                );
+            }
         }
         self.progress.set(progress);
-    }
-
-    pub(crate) fn blocks_connected(
-        &self,
-        progress: crate::net_processing::Progress,
-        count: std::num::NonZeroUsize,
-    ) {
-        let count = count.get();
-        assert!(count <= crate::net_processing::BLOCKS_WINDOW_MAX);
-        assert!(progress.connected_height <= progress.tip.height());
-        assert_eq!(
-            self.progress.get().connected_height.checked_add(count),
-            Some(progress.connected_height)
-        );
-        self.progress.set(progress);
-        let count = u64::try_from(count).expect("usize fits in u64");
-        self.blocks_connected
-            .set(self.blocks_connected.get().saturating_add(count));
     }
 
     pub fn peer_dial(&self) {
@@ -208,10 +209,13 @@ impl Metrics {
 
     pub fn peer_wait(&self, chain: &crate::chain::Chain) {
         assert_ne!(self.peer.get(), PeerState::Wait);
-        assert!(chain.tip().work() >= self.progress.get().tip.work());
+        let progress = crate::net_processing::Progress::on_chain(chain);
+        assert_eq!(progress.chain_id(), self.chain_id);
+        assert!(progress.tip().work() >= self.progress.get().tip().work());
+        assert!(progress.utxo().height() <= self.progress.get().utxo().height());
         self.peer.set(PeerState::Wait);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
-        self.progress(crate::net_processing::Progress::on_chain(chain));
+        self.progress(progress);
     }
 
     pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, payload_length: usize) {
@@ -266,17 +270,9 @@ impl Metrics {
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
         let progress = self.progress.get();
-        assert!(progress.connected_height <= progress.tip.height());
-        if progress.connected_height == 0 {
-            assert_eq!(progress.utxo_coins_count, 0);
-        }
-        let blocks_connected = self.blocks_connected.get();
-        assert!(
-            blocks_connected
-                >= u64::try_from(progress.connected_height).expect("usize fits in u64")
-        );
-        text.family(CHAIN_HEIGHT).sample(progress.tip.height());
-        let (presync_height, redownload_height) = match progress.low_work_download {
+        assert_eq!(progress.chain_id(), self.chain_id);
+        text.family(CHAIN_HEIGHT).sample(progress.tip().height());
+        let (presync_height, redownload_height) = match progress.low_work_download() {
             Some(crate::net_processing::LowWorkDownload::Presync(height)) => {
                 (Some(height.get()), None)
             }
@@ -296,9 +292,11 @@ impl Metrics {
         ] {
             family.sample_labelled("download", download, u8::from(height.is_some()));
         }
-        text.family(BLOCK_HEIGHT).sample(progress.connected_height);
-        text.family(BLOCKS_CONNECTED).sample(blocks_connected);
-        text.family(UTXO_COINS).sample(progress.utxo_coins_count);
+        let utxo = progress.utxo();
+        text.family(BLOCK_HEIGHT).sample(utxo.height());
+        text.family(BLOCKS_CONNECTED)
+            .sample(progress.blocks_connected());
+        text.family(UTXO_COINS).sample(utxo.coins_count());
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -617,6 +615,13 @@ elo_utxo_coins 0
 
     fn chain_at(height: usize) -> crate::chain::Chain {
         let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        set_chain_height(&mut chain, height);
+        chain
+    }
+
+    fn set_chain_height(chain: &mut crate::chain::Chain, height: usize) {
+        let high_work = crate::pow::chain_work_min(crate::chainparams::Network::Mainnet);
+        chain.restart_if_below(high_work);
         if height > 0 {
             let headers = crate::fixtures::headers_on_genesis(height);
             let extended = chain.extend(
@@ -625,34 +630,14 @@ elo_utxo_coins 0
             );
             assert_eq!(extended, Ok(()));
         }
-        chain
     }
 
-    fn tip_at(height: usize) -> crate::chain::Tip {
-        chain_at(height).tip()
-    }
-
-    fn move_to(metrics: &super::Metrics, state: super::PeerState) {
+    fn move_to(metrics: &super::Metrics, chain: &crate::chain::Chain, state: super::PeerState) {
         match state {
             super::PeerState::Dial => metrics.peer_dial(),
             super::PeerState::Sync => metrics.peer_sync(),
             super::PeerState::Synced => metrics.peer_synced(),
-            super::PeerState::Wait => {
-                let chain = chain_at(metrics.progress.get().tip.height());
-                metrics.peer_wait(&chain);
-            }
-        }
-    }
-
-    fn progress(
-        height: usize,
-        low_work_download: Option<crate::net_processing::LowWorkDownload>,
-    ) -> crate::net_processing::Progress {
-        crate::net_processing::Progress {
-            tip: tip_at(height),
-            low_work_download,
-            connected_height: 0,
-            utxo_coins_count: 0,
+            super::PeerState::Wait => metrics.peer_wait(chain),
         }
     }
 
@@ -665,8 +650,9 @@ elo_utxo_coins 0
         Some(crate::net_processing::LowWorkDownload::Redownload(height))
     }
 
-    fn metrics_in(state: super::PeerState) -> super::Metrics {
-        let metrics = metrics();
+    fn metrics_in(state: super::PeerState) -> (super::Metrics, crate::chain::Chain) {
+        let chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
         let path: &[super::PeerState] = match state {
             super::PeerState::Dial => &[],
             super::PeerState::Sync => &[super::PeerState::Sync],
@@ -674,10 +660,92 @@ elo_utxo_coins 0
             super::PeerState::Wait => &[super::PeerState::Wait],
         };
         for state in path {
-            move_to(&metrics, *state);
+            move_to(&metrics, &chain, *state);
         }
         assert_eq!(metrics.peer.get(), state);
-        metrics
+        (metrics, chain)
+    }
+
+    fn regtest_block(
+        height: usize,
+        prev: crate::block::BlockHeader,
+        tag: u32,
+        outputs_count: usize,
+    ) -> crate::block::Block {
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let mut script_sig =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig.extend_from_slice(&tag.to_le_bytes());
+        let outputs: Vec<_> = (0..outputs_count)
+            .map(|_| crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![0x51],
+            })
+            .collect();
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            outputs,
+            0,
+        )
+        .unwrap();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: prev.hash(),
+            merkle_root: coinbase.txid().to_byte_array(),
+            time: prev.time + 1,
+            ..genesis
+        });
+        crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest: Vec::new(),
+            }),
+        }
+    }
+
+    fn checked_block(
+        chain: &crate::chain::Chain,
+        height: usize,
+        block: &crate::block::Block,
+    ) -> crate::block::CheckedBlock {
+        let position = chain
+            .block_position(std::num::NonZeroUsize::new(height).unwrap())
+            .unwrap();
+        crate::block::CheckedBlock::from_checked(
+            position,
+            crate::block::PositionedBlock::new(block.clone(), position.position())
+                .unwrap()
+                .check()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn connect_range(
+        chain: &mut crate::chain::Chain,
+        start_height: usize,
+        blocks: &[crate::block::Block],
+    ) {
+        let checked: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| checked_block(chain, start_height + offset, block))
+            .collect();
+        let (first, rest) = checked.split_first().unwrap();
+        let rest_refs: Vec<_> = rest.iter().collect();
+        chain.connect_blocks(first, &rest_refs).unwrap();
     }
 
     fn failures(accept: u8, io: u8, timeout: u8, evicted: u8) -> String {
@@ -732,8 +800,10 @@ elo_utxo_coins 0
 
     #[test]
     fn text_has_the_last_tip_the_state_and_each_wait_as_a_reconnect() {
-        let metrics = metrics();
-        metrics.progress(progress(3, None));
+        let mut chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
+        set_chain_height(&mut chain, 3);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
         metrics.synced();
         for (state, expected, reconnects) in [
             (super::PeerState::Wait, states(0, 0, 0, 1), 1),
@@ -745,7 +815,7 @@ elo_utxo_coins 0
             (super::PeerState::Synced, states(0, 0, 1, 0), 2),
             (super::PeerState::Wait, states(0, 0, 0, 1), 3),
         ] {
-            move_to(&metrics, state);
+            move_to(&metrics, &chain, state);
             let text = metrics.text();
             assert!(text.contains("elo_header_tip_height 3\n"), "{text}");
             assert!(text.contains("elo_header_tip_work 8\n"), "{text}");
@@ -758,7 +828,8 @@ elo_utxo_coins 0
     #[test]
     fn text_has_the_height_of_the_chain_and_of_each_download_of_the_last_progress_apart_from_the_tip()
      {
-        let metrics = metrics();
+        let mut chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
         for (
             chain_height,
             low_work_download,
@@ -774,7 +845,11 @@ elo_utxo_coins 0
             (5, redownload(2_050), 0, 2_050, (0, 1)),
             (7, None, 0, 0, (0, 0)),
         ] {
-            metrics.progress(progress(chain_height, low_work_download));
+            set_chain_height(&mut chain, chain_height);
+            metrics.progress(crate::net_processing::Progress::from_chain(
+                &chain,
+                low_work_download,
+            ));
             let text = metrics.text();
             for line in [
                 String::from("elo_header_tip_height 0\n"),
@@ -795,48 +870,98 @@ elo_utxo_coins 0
 
     #[test]
     fn text_has_the_connected_block_height_the_connected_blocks_count_and_the_utxo_coins() {
-        let metrics = metrics();
-        for (connected_height, utxo_coins_count, batch, expected_connected) in [
-            (1, 2, Some(1), 1),
-            (3, 5, Some(2), 3),
-            (2, 4, None, 3),
-            (3, 6, Some(1), 4),
-            (
-                3 + crate::net_processing::BLOCKS_WINDOW_MAX,
-                22,
-                Some(crate::net_processing::BLOCKS_WINDOW_MAX),
-                4 + crate::net_processing::BLOCKS_WINDOW_MAX,
+        let mut chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let branch_a = [
+            regtest_block(1, genesis, 1, 2),
+            regtest_block(2, regtest_block(1, genesis, 1, 2).header, 1, 2),
+            regtest_block(
+                3,
+                regtest_block(2, regtest_block(1, genesis, 1, 2).header, 1, 2).header,
+                1,
+                1,
             ),
-        ] {
-            let progress = crate::net_processing::Progress {
-                tip: tip_at(3 + crate::net_processing::BLOCKS_WINDOW_MAX),
-                low_work_download: None,
-                connected_height,
-                utxo_coins_count,
-            };
-            match batch {
-                Some(count) => {
-                    metrics.blocks_connected(progress, std::num::NonZeroUsize::new(count).unwrap());
-                }
-                None => metrics.progress(progress),
-            }
-            let text = metrics.text();
-            for line in [
-                format!("elo_block_height {connected_height}\n"),
-                format!("elo_blocks_connected_total {expected_connected}\n"),
-                format!("elo_utxo_coins {utxo_coins_count}\n"),
-            ] {
-                assert!(text.contains(&line), "{line}: {text}");
-            }
+        ];
+        let headers_a: Vec<_> = branch_a.iter().map(|block| block.header).collect();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers_a),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+
+        let mut branch_b = Vec::new();
+        let mut prev = branch_a[1].header;
+        for height in 3..=3 + crate::net_processing::BLOCKS_WINDOW_MAX {
+            let outputs_count = if height == 3 { 2 } else { 1 };
+            let block = regtest_block(height, prev, 2, outputs_count);
+            prev = block.header;
+            branch_b.push(block);
         }
+        let headers_b: Vec<_> = branch_b.iter().map(|block| block.header).collect();
+
+        let assert_block_metrics =
+            |metrics: &super::Metrics, height: usize, connected: usize, coins: usize| {
+                let text = metrics.text();
+                for line in [
+                    format!("elo_block_height {height}\n"),
+                    format!("elo_blocks_connected_total {connected}\n"),
+                    format!("elo_utxo_coins {coins}\n"),
+                ] {
+                    assert!(text.contains(&line), "{line}: {text}");
+                }
+            };
+
+        connect_range(&mut chain, 1, &branch_a[..1]);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        assert_block_metrics(&metrics, 1, 1, 2);
+
+        connect_range(&mut chain, 2, &branch_a[1..3]);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        assert_block_metrics(&metrics, 3, 3, 5);
+
+        let reorged = chain.extend_on_locator(
+            crate::fixtures::headers_batch(&headers_b),
+            crate::fixtures::CLOCK,
+            crate::pow::chain_work_min(crate::chainparams::Network::Regtest),
+        );
+        assert_eq!(
+            reorged,
+            Ok(Some(crate::chain::Extended::Reorged {
+                full: false,
+                fork_height: 2,
+            }))
+        );
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        assert_block_metrics(&metrics, 2, 3, 4);
+
+        connect_range(&mut chain, 3, &branch_b[..1]);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        assert_block_metrics(&metrics, 3, 4, 6);
+
+        connect_range(&mut chain, 4, &branch_b[1..]);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        assert_block_metrics(
+            &metrics,
+            3 + crate::net_processing::BLOCKS_WINDOW_MAX,
+            4 + crate::net_processing::BLOCKS_WINDOW_MAX,
+            6 + crate::net_processing::BLOCKS_WINDOW_MAX,
+        );
     }
 
     #[test]
     fn peer_wait_sets_the_height_of_each_download_to_0_and_the_chain_height_to_the_chain() {
         for low_work_download in [presync(2_000), redownload(2_000)] {
-            let metrics = metrics_in(super::PeerState::Sync);
-            metrics.progress(progress(7, low_work_download));
-            metrics.peer_wait(&chain_at(9));
+            let (metrics, mut chain) = metrics_in(super::PeerState::Sync);
+            set_chain_height(&mut chain, 7);
+            metrics.progress(crate::net_processing::Progress::from_chain(
+                &chain,
+                low_work_download,
+            ));
+            set_chain_height(&mut chain, 9);
+            metrics.peer_wait(&chain);
             let text = metrics.text();
             for line in [
                 "elo_header_chain_height 9\n",
@@ -973,9 +1098,9 @@ elo_utxo_coins 0
                         )
                         | (super::PeerState::Wait, super::PeerState::Dial)
                 );
-                let metrics = metrics_in(before);
+                let (metrics, chain) = metrics_in(before);
                 let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    move_to(&metrics, after);
+                    move_to(&metrics, &chain, after);
                 }));
                 assert_eq!(moved.is_ok(), allowed, "{before:?} -> {after:?}");
             }
@@ -983,171 +1108,278 @@ elo_utxo_coins 0
     }
 
     #[test]
-    #[should_panic(expected = "chain.tip().work() >= self.progress.get().tip.work()")]
+    #[should_panic(expected = "progress.tip().work() >= self.progress.get().tip().work()")]
     fn peer_wait_with_a_chain_of_less_work_than_the_last_progress_is_a_bug() {
-        let metrics = metrics_in(super::PeerState::Sync);
-        metrics.progress(progress(2, None));
-        metrics.peer_wait(&chain_at(1));
+        let (metrics, mut chain) = metrics_in(super::PeerState::Sync);
+        set_chain_height(&mut chain, 2);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        set_chain_height(&mut chain, 1);
+        metrics.peer_wait(&chain);
     }
 
     #[test]
     #[should_panic(expected = "tip.work() >= self.tip.get().work()")]
     fn synced_tip_with_less_work_than_the_last_is_a_bug() {
-        let metrics = metrics();
-        metrics.progress(progress(1, None));
+        let mut chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
+        set_chain_height(&mut chain, 1);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
         metrics.synced();
-        metrics.progress(progress(0, None));
+        set_chain_height(&mut chain, 0);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
         metrics.synced();
     }
 
     #[test]
-    fn metrics_new_with_connected_blocks_is_a_bug() {
-        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+    fn metrics_new_on_a_chain_with_connected_blocks_reflects_its_blocks_and_coins() {
+        let mut chain = chain_at(0);
         let genesis = crate::chainparams::Network::Regtest.genesis();
-        let coinbase = crate::transaction::Transaction::new(
-            1,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                    vout: u32::MAX,
-                },
-                script_sig: vec![0x51, 0x00],
-                sequence: u32::MAX,
-                witness: crate::transaction::Witness::default(),
-            }],
-            vec![crate::transaction::TxOut {
-                value: 0,
-                script_pubkey: Vec::new(),
-            }],
-            0,
-        )
-        .unwrap();
-        let block_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-            version: crate::fixtures::HEADER_VERSION,
-            prev: genesis.hash(),
-            merkle_root: coinbase.txid().to_byte_array(),
-            time: genesis.time + 1,
-            ..genesis
-        });
-        let raw_block = crate::block::Block {
-            header: block_header,
-            transactions: Some(crate::block::Transactions {
-                first: coinbase,
-                rest: Vec::new(),
-            }),
-        };
-        let mut block_bytes = Vec::new();
-        crate::serialize::Encode::encode(&raw_block, &mut block_bytes);
+        let block_1 = regtest_block(1, genesis, 1, 2);
         chain
             .extend(
-                crate::fixtures::headers_batch(&[block_header]),
+                crate::fixtures::headers_batch(&[block_1.header]),
                 crate::fixtures::CLOCK,
             )
             .unwrap();
-        let mut block_input = block_bytes.as_slice();
-        let decoded_header: crate::block::BlockHeader =
-            crate::serialize::Decode::decode(&mut block_input).unwrap();
-        let block_position = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
-        let checked = crate::block::MatchedHeader::new(block_position, decoded_header)
-            .unwrap()
-            .decode_body(&mut block_input)
-            .unwrap()
-            .check()
+        connect_range(&mut chain, 1, &[block_1]);
+        let metrics = super::Metrics::new(&chain);
+        let text = metrics.text();
+        for line in [
+            "elo_block_height 1\n",
+            "elo_blocks_connected_total 1\n",
+            "elo_utxo_coins 2\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+    }
+
+    #[test]
+    fn peer_wait_and_progress_with_a_different_chain_is_a_bug() {
+        let mut chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let block_1 = regtest_block(1, genesis, 1, 1);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
             .unwrap();
-        chain.connect_block(&checked).unwrap();
-        let created = std::panic::catch_unwind(|| super::Metrics::new(&chain));
-        assert!(created.is_err());
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        connect_range(&mut chain, 1, &[block_1]);
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+
+        let mainnet_chain = crate::chain::Chain::new(crate::chainparams::Network::Mainnet);
+        let wait_other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.peer_wait(&mainnet_chain);
+        }));
+        assert!(wait_other.is_err());
+
+        let progress_other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.progress(crate::net_processing::Progress::on_chain(&mainnet_chain));
+        }));
+        assert!(progress_other.is_err());
     }
 
     #[test]
-    fn progress_with_invalid_connected_height_or_utxo_coins_is_a_bug() {
-        for (initial_height, invalid) in [
-            (
-                0,
-                crate::net_processing::Progress {
-                    tip: tip_at(0),
-                    low_work_download: None,
-                    connected_height: 0,
-                    utxo_coins_count: 1,
-                },
-            ),
-            (
-                0,
-                crate::net_processing::Progress {
-                    tip: tip_at(1),
-                    low_work_download: None,
-                    connected_height: 1,
-                    utxo_coins_count: 1,
-                },
-            ),
-            (
-                2,
-                crate::net_processing::Progress {
-                    tip: tip_at(1),
-                    low_work_download: None,
-                    connected_height: 2,
-                    utxo_coins_count: 2,
-                },
-            ),
-        ] {
-            let metrics = metrics();
-            if initial_height > 0 {
-                metrics.blocks_connected(
-                    crate::net_processing::Progress {
-                        tip: tip_at(initial_height),
-                        low_work_download: None,
-                        connected_height: initial_height,
-                        utxo_coins_count: initial_height,
-                    },
-                    std::num::NonZeroUsize::new(initial_height).unwrap(),
-                );
-            }
-            let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                metrics.progress(invalid);
-            }));
-            assert!(updated.is_err(), "{initial_height}, {invalid:?}");
-        }
+    fn peer_wait_with_unobserved_connected_blocks_is_a_bug() {
+        let (metrics, mut chain) = metrics_in(super::PeerState::Synced);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let block_1 = regtest_block(1, genesis, 1, 1);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        connect_range(&mut chain, 1, &[block_1]);
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.peer_wait(&chain);
+        }));
+        assert!(waited.is_err());
     }
 
     #[test]
-    fn blocks_connected_with_invalid_count_or_height_delta_is_a_bug() {
-        let window_over = crate::net_processing::BLOCKS_WINDOW_MAX + 1;
-        for (initial_height, next_tip, next_height, count) in [
-            (0, window_over, window_over, window_over),
-            (0, 0, 1, 1),
-            (0, 2, 0, 1),
-            (0, 2, 2, 1),
-            (2, 3, 1, 1),
-            (2, 3, 3, 2),
-        ] {
-            let metrics = metrics();
-            if initial_height > 0 {
-                metrics.blocks_connected(
-                    crate::net_processing::Progress {
-                        tip: tip_at(next_tip),
-                        low_work_download: None,
-                        connected_height: initial_height,
-                        utxo_coins_count: initial_height,
-                    },
-                    std::num::NonZeroUsize::new(initial_height).unwrap(),
-                );
-            }
-            let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                metrics.blocks_connected(
-                    crate::net_processing::Progress {
-                        tip: tip_at(next_tip),
-                        low_work_download: None,
-                        connected_height: next_height,
-                        utxo_coins_count: next_height,
-                    },
-                    std::num::NonZeroUsize::new(count).unwrap(),
-                );
-            }));
-            assert!(
-                updated.is_err(),
-                "initial={initial_height} tip={next_tip} next={next_height} count={count}"
-            );
+    fn progress_with_skipped_or_inconsistent_block_transitions_is_a_bug() {
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+
+        let mut over_window_chain = chain_at(0);
+        let mut over_window_blocks = Vec::new();
+        let mut prev = genesis;
+        for height in 1..=crate::net_processing::BLOCKS_WINDOW_MAX + 1 {
+            let block = regtest_block(height, prev, 1, 1);
+            prev = block.header;
+            over_window_blocks.push(block);
         }
+        let over_window_headers: Vec<_> = over_window_blocks
+            .iter()
+            .map(|block| block.header)
+            .collect();
+        over_window_chain
+            .extend(
+                crate::fixtures::headers_batch(&over_window_headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let over_window_metrics = super::Metrics::new(&over_window_chain);
+        connect_range(&mut over_window_chain, 1, &over_window_blocks);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                over_window_metrics.progress(crate::net_processing::Progress::on_chain(
+                    &over_window_chain,
+                ));
+            }))
+            .is_err()
+        );
+
+        let mut tip_drift_chain = chain_at(0);
+        let tip_drift_metrics = super::Metrics::new(&tip_drift_chain);
+        let block_1 = regtest_block(1, genesis, 1, 1);
+        tip_drift_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        connect_range(&mut tip_drift_chain, 1, std::slice::from_ref(&block_1));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tip_drift_metrics
+                    .progress(crate::net_processing::Progress::on_chain(&tip_drift_chain));
+            }))
+            .is_err()
+        );
+
+        let mut download_drift_chain = chain_at(0);
+        download_drift_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let download_drift_metrics = super::Metrics::new(&download_drift_chain);
+        connect_range(&mut download_drift_chain, 1, std::slice::from_ref(&block_1));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                download_drift_metrics.progress(crate::net_processing::Progress::from_chain(
+                    &download_drift_chain,
+                    presync(2_000),
+                ));
+            }))
+            .is_err()
+        );
+
+        let mut missed_reorg_same_height_chain = chain_at(0);
+        missed_reorg_same_height_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let missed_reorg_same_height_metrics = super::Metrics::new(&missed_reorg_same_height_chain);
+        connect_range(
+            &mut missed_reorg_same_height_chain,
+            1,
+            std::slice::from_ref(&block_1),
+        );
+        missed_reorg_same_height_metrics.progress(crate::net_processing::Progress::on_chain(
+            &missed_reorg_same_height_chain,
+        ));
+        let alt_1 = regtest_block(1, genesis, 2, 1);
+        let alt_2 = regtest_block(2, alt_1.header, 2, 1);
+        missed_reorg_same_height_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&[alt_1.header, alt_2.header]),
+                crate::fixtures::CLOCK,
+                work_min,
+            )
+            .unwrap();
+        connect_range(
+            &mut missed_reorg_same_height_chain,
+            1,
+            std::slice::from_ref(&alt_1),
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                missed_reorg_same_height_metrics.progress(
+                    crate::net_processing::Progress::on_chain(&missed_reorg_same_height_chain),
+                );
+            }))
+            .is_err()
+        );
+
+        let mut missed_reorg_higher_chain = chain_at(0);
+        missed_reorg_higher_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let missed_reorg_higher_metrics = super::Metrics::new(&missed_reorg_higher_chain);
+        connect_range(
+            &mut missed_reorg_higher_chain,
+            1,
+            std::slice::from_ref(&block_1),
+        );
+        missed_reorg_higher_metrics.progress(crate::net_processing::Progress::on_chain(
+            &missed_reorg_higher_chain,
+        ));
+        missed_reorg_higher_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&[alt_1.header, alt_2.header]),
+                crate::fixtures::CLOCK,
+                work_min,
+            )
+            .unwrap();
+        connect_range(&mut missed_reorg_higher_chain, 1, &[alt_1, alt_2]);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                missed_reorg_higher_metrics.progress(crate::net_processing::Progress::on_chain(
+                    &missed_reorg_higher_chain,
+                ));
+            }))
+            .is_err()
+        );
+
+        let mut missed_reorg_lower_chain = chain_at(0);
+        let block_2 = regtest_block(2, block_1.header, 1, 1);
+        let block_3 = regtest_block(3, block_2.header, 1, 1);
+        missed_reorg_lower_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header, block_2.header, block_3.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let missed_reorg_lower_metrics = super::Metrics::new(&missed_reorg_lower_chain);
+        connect_range(
+            &mut missed_reorg_lower_chain,
+            1,
+            &[block_1.clone(), block_2, block_3],
+        );
+        missed_reorg_lower_metrics.progress(crate::net_processing::Progress::on_chain(
+            &missed_reorg_lower_chain,
+        ));
+        let fork_2 = regtest_block(2, block_1.header, 3, 1);
+        let fork_3 = regtest_block(3, fork_2.header, 3, 1);
+        let fork_4 = regtest_block(4, fork_3.header, 3, 1);
+        missed_reorg_lower_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&[fork_2.header, fork_3.header, fork_4.header]),
+                crate::fixtures::CLOCK,
+                work_min,
+            )
+            .unwrap();
+        connect_range(&mut missed_reorg_lower_chain, 2, &[fork_2]);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                missed_reorg_lower_metrics.progress(crate::net_processing::Progress::on_chain(
+                    &missed_reorg_lower_chain,
+                ));
+            }))
+            .is_err()
+        );
     }
 
     #[test]
