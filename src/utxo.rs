@@ -213,7 +213,7 @@ impl UtxoSet {
         let rest = block.rest();
         let coinbase_txid = coinbase.txid();
 
-        let bip30_repeat = self.network.is_bip30_repeat(height, position.hash());
+        let bip30_repeat = crate::chainparams::is_bip30_repeat(position);
         if bip30_repeat {
             assert_eq!(self.network, crate::chainparams::Network::Mainnet);
         } else if has_unspent_output(&self.coins, coinbase_txid, coinbase.outputs().len()) {
@@ -226,7 +226,7 @@ impl UtxoSet {
         }
 
         let enforce_bip68 = height >= self.network.csv_height();
-        let script_flags = self.network.script_flags(height, position.hash());
+        let script_flags = crate::chainparams::script_flags(position);
         let mut sigops_cost = coinbase
             .legacy_sigop_count()
             .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
