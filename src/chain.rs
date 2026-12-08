@@ -4,12 +4,26 @@ const _: () = assert!(!MEDIAN_TIME_HEADERS_COUNT_MAX.is_multiple_of(2));
 
 pub(crate) const TIME_AHEAD_SECONDS_MAX: u64 = 2 * 60 * 60;
 
+static NEXT_CHAIN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainId(std::num::NonZeroU64);
+
+impl ChainId {
+    fn next() -> ChainId {
+        let id = NEXT_CHAIN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ChainId(std::num::NonZeroU64::new(id).expect("chain id does not wrap to zero"))
+    }
+}
+
 #[derive(Debug)]
 pub struct Chain {
+    id: ChainId,
     below_tip: Vec<crate::block::BlockHeader>,
     tip: crate::block::BlockHeader,
     work: crate::pow::Work,
     utxo: crate::utxo::UtxoSet,
+    blocks_connected: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,22 +149,29 @@ pub(crate) struct Ancestors<'a> {
 
 impl Chain {
     pub fn new(network: crate::chainparams::Network) -> Chain {
+        Chain::from_id(ChainId::next(), network)
+    }
+
+    fn from_id(id: ChainId, network: crate::chainparams::Network) -> Chain {
         let genesis = network.genesis();
         let Some((_, work)) = crate::pow::proven(&genesis, network) else {
             panic!("the genesis of {network:?} has no proof of work");
         };
         Chain {
+            id,
             below_tip: Vec::new(),
             tip: genesis,
             work,
             utxo: crate::utxo::UtxoSet::new(network),
+            blocks_connected: 0,
         }
     }
 
     pub(crate) fn restart_if_below(&mut self, work_min: crate::pow::Work) {
         if self.work < work_min {
             assert_eq!(self.utxo.height(), 0);
-            *self = Chain::new(self.network());
+            assert_eq!(self.blocks_connected, 0);
+            *self = Chain::from_id(self.id, self.network());
         }
     }
 
@@ -654,6 +675,10 @@ impl Chain {
         }
     }
 
+    pub(crate) fn id(&self) -> ChainId {
+        self.id
+    }
+
     pub(crate) fn connected_height(&self) -> usize {
         let height = self.utxo.height();
         assert!(height <= self.below_tip.len());
@@ -661,12 +686,57 @@ impl Chain {
         height
     }
 
-    pub(crate) fn connect_block(
+    pub(crate) fn utxo_summary(&self) -> crate::utxo::UtxoSummary {
+        let summary = self.utxo.summary();
+        assert!(summary.height() <= self.below_tip.len());
+        summary
+    }
+
+    pub(crate) fn blocks_connected(&self) -> u64 {
+        assert!(
+            self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
+        );
+        self.blocks_connected
+    }
+
+    pub(crate) fn connect_blocks(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        crate::utxo::ConnectError,
+    > {
+        let connected_before = self.utxo.height();
+        let first_connected = self.connect_one(first)?;
+        let mut rest_connected = Vec::with_capacity(rest.len());
+        for next in rest {
+            match self.connect_one(next) {
+                Ok(connected) => rest_connected.push(connected),
+                Err(error) => {
+                    self.disconnect_to(connected_before);
+                    assert_eq!(self.utxo.height(), connected_before);
+                    return Err(error);
+                }
+            }
+        }
+        let count = u64::try_from(1 + rest_connected.len()).expect("usize fits in u64");
+        self.blocks_connected = self.blocks_connected.saturating_add(count);
+        assert!(
+            self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
+        );
+        Ok((first_connected, rest_connected))
+    }
+
+    fn connect_one(
         &mut self,
         block: &crate::block::CheckedBlock,
     ) -> Result<crate::utxo::ConnectedBlock, crate::utxo::ConnectError> {
         let position = block.position();
-        let height = position.height();
+        let height = block.height();
         assert_eq!(height.get(), self.utxo.height() + 1);
         assert_eq!(self.block_position(height), Some(position));
         assert_eq!(block.header().prev, self.utxo.best_block());
@@ -680,7 +750,7 @@ impl Chain {
         Ok(connected)
     }
 
-    pub(crate) fn disconnect_to(&mut self, target_height: usize) {
+    fn disconnect_to(&mut self, target_height: usize) {
         assert!(target_height <= self.below_tip.len());
         let height_before = self.utxo.height();
         let disconnect_count = height_before.saturating_sub(target_height);
@@ -1374,10 +1444,12 @@ mod tests {
             below_tip[*height] = *header;
         }
         super::Chain {
+            id: super::ChainId::next(),
             below_tip,
             tip,
             work: super::Chain::new(network).work,
             utxo: crate::utxo::UtxoSet::new(network),
+            blocks_connected: 0,
         }
     }
 
@@ -2516,10 +2588,12 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            let connected = chain.connect_block(&checked).unwrap();
+            let (connected, rest) = chain.connect_blocks(&checked, &[]).unwrap();
+            assert!(rest.is_empty());
             assert_eq!(connected.height().get(), index + 1);
         }
         assert_eq!(chain.connected_height(), 101);
+        assert_eq!(chain.blocks_connected(), 101);
         let old_block_2_cb = branch_a[1].transactions.as_ref().unwrap().first.txid();
 
         let mut branch_b = Vec::new();
@@ -2581,6 +2655,7 @@ mod tests {
             })
         );
         assert_eq!(chain.connected_height(), 1);
+        assert_eq!(chain.blocks_connected(), 101);
         for (offset, block) in branch_b.iter().enumerate() {
             let position = chain
                 .block_position(std::num::NonZeroUsize::new(offset + 2).unwrap())
@@ -2593,9 +2668,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            chain.connect_block(&checked).unwrap();
+            chain.connect_blocks(&checked, &[]).unwrap();
         }
         assert_eq!(chain.connected_height(), 102);
+        assert_eq!(chain.blocks_connected(), 202);
 
         let pos_bad = chain
             .block_position(std::num::NonZeroUsize::new(103).unwrap())
@@ -2609,10 +2685,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            chain.connect_block(&checked_bad),
+            chain.connect_blocks(&checked_bad, &[]),
             Err(crate::utxo::ConnectError::MissingInputs)
         );
         assert_eq!(chain.connected_height(), 102);
+        assert_eq!(chain.blocks_connected(), 202);
 
         let block_104_good = make_block(104, block_103_good.header, 23, Vec::new());
         assert_eq!(
@@ -2633,7 +2710,124 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        chain.connect_block(&checked_good).unwrap();
-        assert_eq!(chain.connected_height(), 103);
+        let pos_104 = chain
+            .block_position(std::num::NonZeroUsize::new(104).unwrap())
+            .unwrap();
+        let checked_104 = crate::block::CheckedBlock::from_checked(
+            pos_104,
+            crate::block::PositionedBlock::new(block_104_good, pos_104.position())
+                .unwrap()
+                .check()
+                .unwrap(),
+        )
+        .unwrap();
+        let (connected_103, connected_rest) = chain
+            .connect_blocks(&checked_good, &[&checked_104])
+            .unwrap();
+        assert_eq!(connected_103.height().get(), 103);
+        assert_eq!(connected_rest.len(), 1);
+        assert_eq!(connected_rest[0].height().get(), 104);
+        assert_eq!(chain.connected_height(), 104);
+        assert_eq!(chain.blocks_connected(), 204);
+    }
+
+    #[test]
+    fn connect_blocks_rolls_back_and_keeps_blocks_connected_when_a_later_block_fails() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          rest: Vec<crate::transaction::Transaction>| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let txids = std::iter::once(coinbase.txid().to_byte_array())
+                .chain(rest.iter().map(|tx| tx.txid().to_byte_array()))
+                .collect();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest,
+                }),
+            }
+        };
+
+        let block_1 = make_block(1, genesis, Vec::new());
+        let missing_spend = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([7; 32]),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let block_2_bad = make_block(2, block_1.header, vec![missing_spend]);
+        let mut chain = regtest_with(&[block_1.header, block_2_bad.header]);
+        let pos_1 = chain
+            .block_position(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let checked_1 = crate::block::CheckedBlock::from_checked(
+            pos_1,
+            crate::block::PositionedBlock::new(block_1, pos_1.position())
+                .unwrap()
+                .check()
+                .unwrap(),
+        )
+        .unwrap();
+        let pos_2 = chain
+            .block_position(std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        let checked_2 = crate::block::CheckedBlock::from_checked(
+            pos_2,
+            crate::block::PositionedBlock::new(block_2_bad, pos_2.position())
+                .unwrap()
+                .check()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            chain.connect_blocks(&checked_1, &[&checked_2]),
+            Err(crate::utxo::ConnectError::MissingInputs)
+        );
+        assert_eq!(chain.utxo_summary(), crate::utxo::UtxoSummary::Genesis);
+        assert_eq!(chain.blocks_connected(), 0);
     }
 }

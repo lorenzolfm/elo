@@ -662,8 +662,22 @@ fn announcement_before_the_answer_to_our_getheaders_keeps_the_connection() {
 #[test]
 fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_of_each_command() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2001", "raw(51)"]);
+    bitcoind.cli(&["generatetodescriptor", "2000", "raw(51)"]);
+    let block_1_hash = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", block_1_hash.trim_end(), "1"]);
+    let coinbase_1_txid_little_endian = reverse_hex(array_string(&block_1, "tx", 0));
+    let spend_two = format!(
+        "0200000001{coinbase_1_txid_little_endian}0000000000ffffffff\
+         02\
+         00943577000000000151\
+         00943577000000000151\
+         00000000"
+    );
+    let block_2001_json =
+        bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{spend_two}\"]")]);
+    let block_2001_hash = string_field(&block_2001_json, "hash");
     let best = bitcoind.cli(&["getbestblockhash"]);
+    assert_eq!(best.trim_end(), block_2001_hash);
     let chain_work = bitcoind.cli(&["getblockheader", best.trim_end()]);
     let chain_work = u128::from_str_radix(string_field(&chain_work, "chainwork"), 16).unwrap();
     let peer = bitcoind.peer.to_string();
@@ -713,6 +727,9 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
         }
     }
     for line in [
+        "elo_block_height 2001\n",
+        "elo_blocks_connected_total 2001\n",
+        "elo_utxo_coins 2002\n",
         "elo_peer_received_messages_total{command=\"version\"} 1\n",
         "elo_peer_received_messages_total{command=\"verack\"} 1\n",
         "elo_peer_sent_messages_total{command=\"version\"} 1\n",
@@ -722,14 +739,44 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
         assert!(metrics.contains(line), "{line}: {metrics}");
     }
 
+    bitcoind.cli(&["invalidateblock", block_2001_hash]);
+    let block_2_hash = bitcoind.cli(&["getblockhash", "2"]);
+    let block_2 = bitcoind.cli(&["getblock", block_2_hash.trim_end(), "1"]);
+    let coinbase_2_txid_little_endian = reverse_hex(array_string(&block_2, "tx", 0));
+    let spend_three = format!(
+        "0200000001{coinbase_2_txid_little_endian}0000000000ffffffff\
+         03\
+         002f6859000000000151\
+         002f6859000000000151\
+         002f6859000000000151\
+         00000000"
+    );
+    bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{spend_three}\"]")]);
+    bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
+    let reorg_tip = elo.event("tip", SYNC_TIMEOUT);
+    assert!(reorg_tip.contains(" height=2002 "), "{reorg_tip}");
+    settle(&bitcoind, &elo, 0);
+    let metrics = scrape(address);
+    for line in [
+        "elo_block_height 2002\n",
+        "elo_blocks_connected_total 2003\n",
+        "elo_utxo_coins 2004\n",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
+
     bitcoind.cli(&["-named", "disconnectnode", "nodeid=0"]);
     elo.event("end", END_TIMEOUT);
     let metrics = scrape(address);
-    assert!(
-        metrics.contains("elo_peer_state{state=\"wait\"} 1\n"),
-        "{metrics}"
-    );
-    assert!(metrics.contains("elo_reconnects_total 1\n"), "{metrics}");
+    for line in [
+        "elo_block_height 2002\n",
+        "elo_blocks_connected_total 2003\n",
+        "elo_utxo_coins 2004\n",
+        "elo_peer_state{state=\"wait\"} 1\n",
+        "elo_reconnects_total 1\n",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
 }
 
 #[test]

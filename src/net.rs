@@ -2213,5 +2213,13 @@ mod tests {
                 (3, headers[2].hash()),
             ]
         );
+        let text = scrape(&metrics);
+        for line in [
+            "elo_block_height 3\n",
+            "elo_blocks_connected_total 3\n",
+            "elo_utxo_coins 3\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
     }
 }

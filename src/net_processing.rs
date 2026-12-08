@@ -310,10 +310,7 @@ impl<'a> Handshake<'a> {
     }
 
     pub(crate) fn progress(&self) -> Progress {
-        Progress {
-            tip: self.chain.tip(),
-            low_work_download: None,
-        }
+        Progress::on_chain(self.chain)
     }
 
     pub(crate) fn receive(
@@ -555,8 +552,56 @@ enum PostSyncDownload {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Progress {
-    pub(crate) tip: crate::chain::Tip,
-    pub(crate) low_work_download: Option<LowWorkDownload>,
+    chain_id: crate::chain::ChainId,
+    tip: crate::chain::Tip,
+    low_work_download: Option<LowWorkDownload>,
+    utxo: crate::utxo::UtxoSummary,
+    blocks_connected: u64,
+}
+
+impl Progress {
+    pub(crate) fn on_chain(chain: &crate::chain::Chain) -> Progress {
+        Progress::from_chain(chain, None)
+    }
+
+    pub(crate) fn from_chain(
+        chain: &crate::chain::Chain,
+        low_work_download: Option<LowWorkDownload>,
+    ) -> Progress {
+        let chain_id = chain.id();
+        let tip = chain.tip();
+        let utxo = chain.utxo_summary();
+        let blocks_connected = chain.blocks_connected();
+        assert!(utxo.height() <= tip.height());
+        assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
+        Progress {
+            chain_id,
+            tip,
+            low_work_download,
+            utxo,
+            blocks_connected,
+        }
+    }
+
+    pub(crate) fn chain_id(self) -> crate::chain::ChainId {
+        self.chain_id
+    }
+
+    pub(crate) fn tip(self) -> crate::chain::Tip {
+        self.tip
+    }
+
+    pub(crate) fn low_work_download(self) -> Option<LowWorkDownload> {
+        self.low_work_download
+    }
+
+    pub(crate) fn utxo(self) -> crate::utxo::UtxoSummary {
+        self.utxo
+    }
+
+    pub(crate) fn blocks_connected(self) -> u64 {
+        self.blocks_connected
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,20 +761,8 @@ impl<'a> SyncedChain<'a> {
             return Ok(None);
         }
         assert_eq!(height, expected);
-        let first = self.chain.connect_block(&block)?;
-        let mut rest = Vec::with_capacity(self.blocks.contiguous_buffered(position).count());
-        for next in self.blocks.contiguous_buffered(position) {
-            assert_eq!(next.height().get(), self.chain.connected_height() + 1);
-            match self.chain.connect_block(next) {
-                Ok(connected) => rest.push(connected),
-                Err(error) => {
-                    self.chain.disconnect_to(connected_before);
-                    assert_eq!(self.chain.connected_height(), connected_before);
-                    self.blocks.assert_window(connected_before);
-                    return Err(error);
-                }
-            }
-        }
+        let buffered: Vec<_> = self.blocks.contiguous_buffered(position).collect();
+        let (first, rest) = self.chain.connect_blocks(&block, &buffered)?;
         assert!(rest.len() < BLOCKS_WINDOW_MAX);
         self.blocks.commit_oldest(position, rest.len());
         self.blocks.assert_window(self.chain.connected_height());
@@ -886,10 +919,7 @@ impl<'a> SyncingPeer<'a> {
                 download.low_work_download(self.chain)
             }
         };
-        Progress {
-            tip: self.chain.tip(),
-            low_work_download,
-        }
+        Progress::from_chain(self.chain, low_work_download)
     }
 
     pub(crate) fn receive(
@@ -1067,10 +1097,7 @@ impl<'a> SyncedPeer<'a> {
             }
             PostSyncState::Synced => None,
         };
-        Progress {
-            tip: self.chain.chain().tip(),
-            low_work_download,
-        }
+        Progress::from_chain(self.chain.chain(), low_work_download)
     }
 
     pub(crate) fn receive(
