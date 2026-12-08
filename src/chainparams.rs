@@ -62,6 +62,11 @@ const BIP65_HEIGHT_MAINNET: std::num::NonZeroUsize =
 const CSV_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(419_328).expect("not 0");
 
+const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP66_HEIGHT_MAINNET.get());
+const _: () = assert!(BIP66_HEIGHT_MAINNET.get() < BIP65_HEIGHT_MAINNET.get());
+const _: () = assert!(BIP65_HEIGHT_MAINNET.get() < CSV_HEIGHT_MAINNET.get());
+const _: () = assert!(CSV_HEIGHT_MAINNET.get() < Network::Mainnet.segwit_height());
+
 const SUBSIDY_HALVING_INTERVAL_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(210_000).expect("not 0");
 const SUBSIDY_HALVING_INTERVAL_REGTEST: std::num::NonZeroUsize =
