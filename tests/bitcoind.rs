@@ -665,12 +665,9 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
     bitcoind.cli(&["generatetodescriptor", "2000", "raw(51)"]);
     let block_1_hash = bitcoind.cli(&["getblockhash", "1"]);
     let block_1 = bitcoind.cli(&["getblock", block_1_hash.trim_end(), "1"]);
-    let cb_1_txid_le = reverse_hex(array_string(&block_1, "tx", 0));
-    let block_2_hash = bitcoind.cli(&["getblockhash", "2"]);
-    let block_2 = bitcoind.cli(&["getblock", block_2_hash.trim_end(), "1"]);
-    let cb_2_txid_le = reverse_hex(array_string(&block_2, "tx", 0));
+    let coinbase_1_txid_little_endian = reverse_hex(array_string(&block_1, "tx", 0));
     let spend_two = format!(
-        "0200000001{cb_1_txid_le}0000000000ffffffff\
+        "0200000001{coinbase_1_txid_little_endian}0000000000ffffffff\
          02\
          00943577000000000151\
          00943577000000000151\
@@ -743,8 +740,11 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
     }
 
     bitcoind.cli(&["invalidateblock", block_2001_hash]);
+    let block_2_hash = bitcoind.cli(&["getblockhash", "2"]);
+    let block_2 = bitcoind.cli(&["getblock", block_2_hash.trim_end(), "1"]);
+    let coinbase_2_txid_little_endian = reverse_hex(array_string(&block_2, "tx", 0));
     let spend_three = format!(
-        "0200000001{cb_2_txid_le}0000000000ffffffff\
+        "0200000001{coinbase_2_txid_little_endian}0000000000ffffffff\
          03\
          002f6859000000000151\
          002f6859000000000151\

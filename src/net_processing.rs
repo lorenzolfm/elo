@@ -562,7 +562,7 @@ pub(crate) struct Progress {
     pub(crate) tip: crate::chain::Tip,
     pub(crate) low_work_download: Option<LowWorkDownload>,
     pub(crate) connected_height: usize,
-    pub(crate) utxo_coins: usize,
+    pub(crate) utxo_coins_count: usize,
 }
 
 impl Progress {
@@ -576,14 +576,16 @@ impl Progress {
     ) -> Progress {
         let tip = chain.tip();
         let connected_height = chain.connected_height();
-        let utxo_coins = chain.utxo_coins();
+        let utxo_coins_count = chain.utxo_coins_count();
         assert!(connected_height <= tip.height());
-        assert!(connected_height > 0 || utxo_coins == 0);
+        if connected_height == 0 {
+            assert_eq!(utxo_coins_count, 0);
+        }
         Progress {
             tip,
             low_work_download,
             connected_height,
-            utxo_coins,
+            utxo_coins_count,
         }
     }
 }

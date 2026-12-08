@@ -661,11 +661,14 @@ impl Chain {
         height
     }
 
-    pub(crate) fn utxo_coins(&self) -> usize {
-        let coins = self.utxo.coins_count();
-        assert!(self.utxo.height() <= self.below_tip.len());
-        assert!(self.utxo.height() > 0 || coins == 0);
-        coins
+    pub(crate) fn utxo_coins_count(&self) -> usize {
+        let height = self.utxo.height();
+        let coins_count = self.utxo.coins_count();
+        assert!(height <= self.below_tip.len());
+        if height == 0 {
+            assert_eq!(coins_count, 0);
+        }
+        coins_count
     }
 
     pub(crate) fn connect_block(

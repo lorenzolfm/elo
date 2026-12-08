@@ -141,6 +141,8 @@ impl PeerState {
 impl Metrics {
     pub fn new(chain: &crate::chain::Chain) -> Metrics {
         let progress = crate::net_processing::Progress::on_chain(chain);
+        assert_eq!(progress.connected_height, 0);
+        assert_eq!(progress.utxo_coins_count, 0);
         Metrics {
             tip: std::cell::Cell::new(progress.tip),
             progress: std::cell::Cell::new(progress),
@@ -164,16 +166,29 @@ impl Metrics {
 
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         assert!(progress.connected_height <= progress.tip.height());
-        assert!(progress.connected_height > 0 || progress.utxo_coins == 0);
+        assert!(progress.connected_height <= self.progress.get().connected_height);
+        if progress.connected_height == 0 {
+            assert_eq!(progress.utxo_coins_count, 0);
+        }
         self.progress.set(progress);
     }
 
-    pub(crate) fn blocks_connected(&self, count: std::num::NonZeroUsize) {
+    pub(crate) fn blocks_connected(
+        &self,
+        progress: crate::net_processing::Progress,
+        count: std::num::NonZeroUsize,
+    ) {
         let count = count.get();
         assert!(count <= crate::net_processing::BLOCKS_WINDOW_MAX);
-        assert!(self.progress.get().connected_height >= count);
+        assert!(progress.connected_height <= progress.tip.height());
+        assert_eq!(
+            self.progress.get().connected_height.checked_add(count),
+            Some(progress.connected_height)
+        );
+        self.progress.set(progress);
+        let count = u64::try_from(count).expect("usize fits in u64");
         self.blocks_connected
-            .set(self.blocks_connected.get().saturating_add(count as u64));
+            .set(self.blocks_connected.get().saturating_add(count));
     }
 
     pub fn peer_dial(&self) {
@@ -251,6 +266,15 @@ impl Metrics {
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
         let progress = self.progress.get();
+        assert!(progress.connected_height <= progress.tip.height());
+        if progress.connected_height == 0 {
+            assert_eq!(progress.utxo_coins_count, 0);
+        }
+        let blocks_connected = self.blocks_connected.get();
+        assert!(
+            blocks_connected
+                >= u64::try_from(progress.connected_height).expect("usize fits in u64")
+        );
         text.family(CHAIN_HEIGHT).sample(progress.tip.height());
         let (presync_height, redownload_height) = match progress.low_work_download {
             Some(crate::net_processing::LowWorkDownload::Presync(height)) => {
@@ -273,9 +297,8 @@ impl Metrics {
             family.sample_labelled("download", download, u8::from(height.is_some()));
         }
         text.family(BLOCK_HEIGHT).sample(progress.connected_height);
-        text.family(BLOCKS_CONNECTED)
-            .sample(self.blocks_connected.get());
-        text.family(UTXO_COINS).sample(progress.utxo_coins);
+        text.family(BLOCKS_CONNECTED).sample(blocks_connected);
+        text.family(UTXO_COINS).sample(progress.utxo_coins_count);
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -629,7 +652,7 @@ elo_utxo_coins 0
             tip: tip_at(height),
             low_work_download,
             connected_height: 0,
-            utxo_coins: 0,
+            utxo_coins_count: 0,
         }
     }
 
@@ -773,26 +796,35 @@ elo_utxo_coins 0
     #[test]
     fn text_has_the_connected_block_height_the_connected_blocks_count_and_the_utxo_coins() {
         let metrics = metrics();
-        for (connected_height, utxo_coins, batch, expected_connected) in [
+        for (connected_height, utxo_coins_count, batch, expected_connected) in [
             (1, 2, Some(1), 1),
             (3, 5, Some(2), 3),
             (2, 4, None, 3),
             (3, 6, Some(1), 4),
+            (
+                3 + crate::net_processing::BLOCKS_WINDOW_MAX,
+                22,
+                Some(crate::net_processing::BLOCKS_WINDOW_MAX),
+                4 + crate::net_processing::BLOCKS_WINDOW_MAX,
+            ),
         ] {
-            metrics.progress(crate::net_processing::Progress {
-                tip: tip_at(3),
+            let progress = crate::net_processing::Progress {
+                tip: tip_at(3 + crate::net_processing::BLOCKS_WINDOW_MAX),
                 low_work_download: None,
                 connected_height,
-                utxo_coins,
-            });
-            if let Some(count) = batch {
-                metrics.blocks_connected(std::num::NonZeroUsize::new(count).unwrap());
+                utxo_coins_count,
+            };
+            match batch {
+                Some(count) => {
+                    metrics.blocks_connected(progress, std::num::NonZeroUsize::new(count).unwrap());
+                }
+                None => metrics.progress(progress),
             }
             let text = metrics.text();
             for line in [
                 format!("elo_block_height {connected_height}\n"),
                 format!("elo_blocks_connected_total {expected_connected}\n"),
-                format!("elo_utxo_coins {utxo_coins}\n"),
+                format!("elo_utxo_coins {utxo_coins_count}\n"),
             ] {
                 assert!(text.contains(&line), "{line}: {text}");
             }
@@ -966,6 +998,156 @@ elo_utxo_coins 0
         metrics.synced();
         metrics.progress(progress(0, None));
         metrics.synced();
+    }
+
+    #[test]
+    fn metrics_new_with_connected_blocks_is_a_bug() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: vec![0x51, 0x00],
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: Vec::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        let block_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: coinbase.txid().to_byte_array(),
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let raw_block = crate::block::Block {
+            header: block_header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest: Vec::new(),
+            }),
+        };
+        let mut block_bytes = Vec::new();
+        crate::serialize::Encode::encode(&raw_block, &mut block_bytes);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let mut block_input = block_bytes.as_slice();
+        let decoded_header: crate::block::BlockHeader =
+            crate::serialize::Decode::decode(&mut block_input).unwrap();
+        let block_position = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
+        let checked = crate::block::MatchedHeader::new(block_position, decoded_header)
+            .unwrap()
+            .decode_body(&mut block_input)
+            .unwrap()
+            .check()
+            .unwrap();
+        chain.connect_block(&checked).unwrap();
+        let created = std::panic::catch_unwind(|| super::Metrics::new(&chain));
+        assert!(created.is_err());
+    }
+
+    #[test]
+    fn progress_with_invalid_connected_height_or_utxo_coins_is_a_bug() {
+        for (initial_height, invalid) in [
+            (
+                0,
+                crate::net_processing::Progress {
+                    tip: tip_at(0),
+                    low_work_download: None,
+                    connected_height: 0,
+                    utxo_coins_count: 1,
+                },
+            ),
+            (
+                0,
+                crate::net_processing::Progress {
+                    tip: tip_at(1),
+                    low_work_download: None,
+                    connected_height: 1,
+                    utxo_coins_count: 1,
+                },
+            ),
+            (
+                2,
+                crate::net_processing::Progress {
+                    tip: tip_at(1),
+                    low_work_download: None,
+                    connected_height: 2,
+                    utxo_coins_count: 2,
+                },
+            ),
+        ] {
+            let metrics = metrics();
+            if initial_height > 0 {
+                metrics.blocks_connected(
+                    crate::net_processing::Progress {
+                        tip: tip_at(initial_height),
+                        low_work_download: None,
+                        connected_height: initial_height,
+                        utxo_coins_count: initial_height,
+                    },
+                    std::num::NonZeroUsize::new(initial_height).unwrap(),
+                );
+            }
+            let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                metrics.progress(invalid);
+            }));
+            assert!(updated.is_err(), "{initial_height}, {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_connected_with_invalid_count_or_height_delta_is_a_bug() {
+        let window_over = crate::net_processing::BLOCKS_WINDOW_MAX + 1;
+        for (initial_height, next_tip, next_height, count) in [
+            (0, window_over, window_over, window_over),
+            (0, 0, 1, 1),
+            (0, 2, 0, 1),
+            (0, 2, 2, 1),
+            (2, 3, 1, 1),
+            (2, 3, 3, 2),
+        ] {
+            let metrics = metrics();
+            if initial_height > 0 {
+                metrics.blocks_connected(
+                    crate::net_processing::Progress {
+                        tip: tip_at(next_tip),
+                        low_work_download: None,
+                        connected_height: initial_height,
+                        utxo_coins_count: initial_height,
+                    },
+                    std::num::NonZeroUsize::new(initial_height).unwrap(),
+                );
+            }
+            let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                metrics.blocks_connected(
+                    crate::net_processing::Progress {
+                        tip: tip_at(next_tip),
+                        low_work_download: None,
+                        connected_height: next_height,
+                        utxo_coins_count: next_height,
+                    },
+                    std::num::NonZeroUsize::new(count).unwrap(),
+                );
+            }));
+            assert!(
+                updated.is_err(),
+                "initial={initial_height} tip={next_tip} next={next_height} count={count}"
+            );
+        }
     }
 
     #[test]

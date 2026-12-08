@@ -146,7 +146,9 @@ impl UtxoSet {
     }
 
     pub(crate) fn coins_count(&self) -> usize {
-        assert!(!self.undo.is_empty() || self.coins.is_empty());
+        if self.undo.is_empty() {
+            assert!(self.coins.is_empty());
+        }
         self.coins.len()
     }
 
