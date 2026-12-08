@@ -259,7 +259,6 @@ impl Network {
         is_repeat
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn script_flags(
         self,
         height: std::num::NonZeroUsize,

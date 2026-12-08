@@ -699,13 +699,11 @@ pub(crate) struct Transaction {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct SpentOutput<'a> {
     outpoint: NonNullOutPoint,
     output: &'a SpendableOutput,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<'a> SpentOutput<'a> {
     pub(crate) fn new(outpoint: NonNullOutPoint, output: &'a SpendableOutput) -> SpentOutput<'a> {
         SpentOutput { outpoint, output }
@@ -713,7 +711,6 @@ impl<'a> SpentOutput<'a> {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct PrecomputedTransactionData<'a> {
     transaction: &'a CheckedRegularTransaction,
     spent_outputs: &'a [SpentOutput<'a>],
@@ -724,8 +721,19 @@ pub(crate) struct PrecomputedTransactionData<'a> {
     spent_scripts_sha256: [u8; 32],
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<'a> PrecomputedTransactionData<'a> {
+    pub(crate) fn spending_inputs(&self) -> impl Iterator<Item = SpendingInput<'_>> {
+        assert_eq!(
+            self.spent_outputs.len(),
+            self.transaction.inputs_count().get()
+        );
+        (0..self.spent_outputs.len()).map(|index| SpendingInput {
+            precomputed: self,
+            index,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn spending_input<'b>(&'b self, index: usize) -> Option<SpendingInput<'b>> {
         assert_eq!(
             self.spent_outputs.len(),
@@ -1232,7 +1240,6 @@ impl CheckedRegularTransaction {
         self.version
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn precompute<'a>(
         &'a self,
         spent_outputs: &'a [SpentOutput<'a>],

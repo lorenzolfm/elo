@@ -659,7 +659,7 @@ enum WitnessRules {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScriptError {
+pub enum ScriptError {
     ScriptSize,
     PushSize,
     OpCount,
@@ -2448,7 +2448,6 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
     verify_witness_program(program, placement, witness_rules, spending, flags.eval)
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn verify_script(
     spending: crate::transaction::SpendingInput<'_>,
     flags: ScriptFlags,
