@@ -4,6 +4,8 @@ pub(crate) mod script;
 
 pub(crate) mod sighash;
 
+pub(crate) mod taproot;
+
 pub(crate) mod tx_invalid;
 
 pub(crate) mod tx_valid;

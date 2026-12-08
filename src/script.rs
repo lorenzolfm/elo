@@ -1,4 +1,5 @@
 use crate::serialize::Encode;
+use bitcoin_hashes::HashEngine;
 
 pub(crate) const SCRIPT_SIZE_MAX: usize = 10_000;
 
@@ -24,11 +25,25 @@ const DER_SEQUENCE: u8 = 0x30;
 
 const DER_INTEGER: u8 = 0x02;
 
-const SIGHASH_NONE: u32 = 2;
+const SIGHASH_DEFAULT: u8 = 0;
 
-const SIGHASH_SINGLE: u32 = 3;
+const SIGHASH_ALL: u8 = 1;
 
-const SIGHASH_ANYONECANPAY: u32 = 0x80;
+const SIGHASH_NONE: u8 = 2;
+
+const SIGHASH_SINGLE: u8 = 3;
+
+const SIGHASH_ANYONECANPAY: u8 = 0x80;
+
+const SIGHASH_ALL_ANYONECANPAY: u8 = SIGHASH_ALL | SIGHASH_ANYONECANPAY;
+
+const SIGHASH_NONE_ANYONECANPAY: u8 = SIGHASH_NONE | SIGHASH_ANYONECANPAY;
+
+const SIGHASH_SINGLE_ANYONECANPAY: u8 = SIGHASH_SINGLE | SIGHASH_ANYONECANPAY;
+
+const SIGHASH_OUTPUT_MASK: u8 = 3;
+
+const SCHNORR_SIGHASH_BITS: u8 = 0x83;
 
 const ECDSA_SIGHASH_OUTPUTS_BITS: u32 = 0x1f;
 
@@ -44,6 +59,8 @@ const WITNESS_V0_KEYHASH_SIZE: usize = 20;
 
 const WITNESS_V0_SCRIPTHASH_SIZE: usize = 32;
 
+const WITNESS_V1_TAPROOT_SIZE: usize = 32;
+
 const WITNESS_PROGRAM_SIZE_MIN: usize = 2;
 
 const WITNESS_PROGRAM_SIZE_MAX: usize = 40;
@@ -53,6 +70,47 @@ const WITNESS_V0_KEYHASH_PUSH: u8 = 20;
 const P2WPKH_SCRIPT_CODE_SIZE: usize = 25;
 
 const WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED: usize = 156;
+
+const ANNEX_TAG: u8 = 0x50;
+
+const TAPROOT_LEAF_MASK: u8 = 0xfe;
+
+const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
+
+const TAPROOT_CONTROL_BASE_SIZE: usize = 33;
+
+const TAPROOT_CONTROL_NODE_SIZE: usize = 32;
+
+const TAPROOT_CONTROL_NODE_COUNT_MAX: usize = 128;
+
+const TAPROOT_CONTROL_SIZE_MAX: usize =
+    TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * TAPROOT_CONTROL_NODE_COUNT_MAX;
+
+const VALIDATION_WEIGHT_PER_SIGOP_PASSED: usize = 50;
+
+const VALIDATION_WEIGHT_OFFSET: usize = 50;
+
+const SCHNORR_SIGNATURE_SIZE: usize = 64;
+
+const SCHNORR_PUBLIC_KEY_SIZE: usize = 32;
+
+const TAPSCRIPT_KEY_VERSION: u8 = 0;
+
+const TAPROOT_SIGHASH_EPOCH: u8 = 0;
+
+const CODESEPARATOR_POSITION_NONE: u32 = u32::MAX;
+
+const TAP_SIGHASH_MIDSTATE: bitcoin_hashes::sha256::Midstate =
+    bitcoin_hashes::sha256::Midstate::hash_tag(b"TapSighash");
+
+const TAP_LEAF_MIDSTATE: bitcoin_hashes::sha256::Midstate =
+    bitcoin_hashes::sha256::Midstate::hash_tag(b"TapLeaf");
+
+const TAP_BRANCH_MIDSTATE: bitcoin_hashes::sha256::Midstate =
+    bitcoin_hashes::sha256::Midstate::hash_tag(b"TapBranch");
+
+const TAP_TWEAK_MIDSTATE: bitcoin_hashes::sha256::Midstate =
+    bitcoin_hashes::sha256::Midstate::hash_tag(b"TapTweak");
 
 const _: () = assert!(SCRIPT_NUM_OPERAND_MAX == 2_147_483_647);
 const _: () = assert!(SCRIPT_NUM_RESULT_MAX < 1 << (8 * SCRIPT_NUM_SIZE_MAX));
@@ -67,7 +125,13 @@ const _: () = assert!(LOCK_TIME_NUM_SIZE_MAX == SCRIPT_NUM_SIZE_MAX + 1);
 const _: () = assert!(LOCK_TIME_NUM_SIZE_MAX < size_of::<i64>());
 const _: () = assert!(MULTISIG_PUBKEYS_COUNT_MAX < OPS_COUNT_MAX);
 const _: () = assert!(SIGNATURE_DER_SIZE_MAX < ELEMENT_SIZE_MAX);
-const _: () = assert!(SIGHASH_ANYONECANPAY & ECDSA_SIGHASH_OUTPUTS_BITS == 0);
+const _: () = assert!((SIGHASH_ANYONECANPAY as u32) & ECDSA_SIGHASH_OUTPUTS_BITS == 0);
+const _: () = assert!(SIGHASH_DEFAULT == 0);
+const _: () = assert!(SIGHASH_ALL & SIGHASH_OUTPUT_MASK == SIGHASH_ALL);
+const _: () = assert!(SIGHASH_NONE & SIGHASH_OUTPUT_MASK == SIGHASH_NONE);
+const _: () = assert!(SIGHASH_SINGLE & SIGHASH_OUTPUT_MASK == SIGHASH_SINGLE);
+const _: () = assert!(SIGHASH_ANYONECANPAY & SIGHASH_OUTPUT_MASK == 0);
+const _: () = assert!(SCHNORR_SIGHASH_BITS == SIGHASH_ANYONECANPAY | SIGHASH_OUTPUT_MASK);
 const _: () = assert!(WITNESS_PROGRAM_SIZE_MIN <= WITNESS_V0_KEYHASH_SIZE);
 const _: () = assert!(WITNESS_V0_KEYHASH_PUSH as usize == WITNESS_V0_KEYHASH_SIZE);
 const _: () = assert!(WITNESS_V0_KEYHASH_SIZE < WITNESS_V0_SCRIPTHASH_SIZE);
@@ -76,6 +140,13 @@ const _: () = assert!(WITNESS_PROGRAM_SIZE_MAX < OP_PUSHDATA1 as usize);
 const _: () = assert!(P2WPKH_SCRIPT_CODE_SIZE == 1 + 1 + 1 + WITNESS_V0_KEYHASH_SIZE + 1 + 1);
 const _: () =
     assert!(WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED == 4 + 32 + 32 + 36 + 8 + 4 + 32 + 4 + 4);
+const _: () = assert!(WITNESS_V1_TAPROOT_SIZE == SCHNORR_PUBLIC_KEY_SIZE);
+const _: () = assert!(WITNESS_PROGRAM_SIZE_MIN <= WITNESS_V1_TAPROOT_SIZE);
+const _: () = assert!(WITNESS_V1_TAPROOT_SIZE <= WITNESS_PROGRAM_SIZE_MAX);
+const _: () = assert!(TAPROOT_CONTROL_BASE_SIZE == 1 + SCHNORR_PUBLIC_KEY_SIZE);
+const _: () = assert!(TAPROOT_CONTROL_SIZE_MAX == 4129);
+const _: () = assert!(TAPROOT_LEAF_TAPSCRIPT & TAPROOT_LEAF_MASK == TAPROOT_LEAF_TAPSCRIPT);
+const _: () = assert!(crate::transaction::BLOCK_WEIGHT_MAX < u32::MAX as usize);
 
 pub(crate) const OP_0: u8 = 0x00;
 
@@ -90,6 +161,8 @@ const OP_1NEGATE: u8 = 0x4f;
 pub(crate) const OP_1_OFFSET: u8 = 0x50;
 
 pub(crate) const OP_1: u8 = 0x51;
+
+const OP_2: u8 = 0x52;
 
 pub(crate) const OP_16: u8 = 0x60;
 
@@ -265,7 +338,10 @@ const OP_NOP9: u8 = 0xb8;
 
 const OP_NOP10: u8 = 0xb9;
 
+const OP_CHECKSIGADD: u8 = 0xba;
+
 const _: () = assert!(OP_1 == OP_1_OFFSET + 1);
+const _: () = assert!(OP_2 == OP_1 + 1);
 const _: () = assert!(OP_16 == OP_1_OFFSET + 16);
 const _: () = assert!(OP_1NEGATE + 1 == OP_1_OFFSET);
 const _: () = assert!(P2SH_HASH_SIZE < OP_PUSHDATA1);
@@ -273,9 +349,6 @@ const _: () = assert!(P2SH_HASH_SIZE < OP_PUSHDATA1);
 mod bounded_script {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct BoundedScript<'a>(&'a [u8]);
-
-    #[derive(Clone, Debug)]
-    pub(super) struct OwnedBoundedScript(Vec<u8>);
 
     impl<'a> BoundedScript<'a> {
         pub(super) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
@@ -303,16 +376,10 @@ mod bounded_script {
             BoundedScript(element.as_slice())
         }
 
-        pub(super) fn is_empty(self) -> bool {
-            self.0.is_empty()
-        }
-
-        pub(super) fn next_op(&mut self) -> Option<(u8, &'a [u8])> {
-            let mut slice = self.0;
-            let op = super::next_op(&mut slice)?;
-            assert!(slice.len() < self.0.len());
-            self.0 = slice;
-            Some(op)
+        pub(super) fn suffix(self, tail: &'a [u8]) -> BoundedScript<'a> {
+            assert!(tail.len() <= self.0.len());
+            assert!(tail.len() <= super::SCRIPT_SIZE_MAX);
+            BoundedScript(tail)
         }
 
         pub(super) fn as_slice(self) -> &'a [u8] {
@@ -321,14 +388,12 @@ mod bounded_script {
         }
     }
 
+    pub(super) struct OwnedBoundedScript(Vec<u8>);
+
     impl OwnedBoundedScript {
-        pub(super) fn new(bytes: Vec<u8>) -> OwnedBoundedScript {
+        pub(super) fn from_bounded_vec(bytes: Vec<u8>) -> OwnedBoundedScript {
             assert!(bytes.len() <= super::SCRIPT_SIZE_MAX);
             OwnedBoundedScript(bytes)
-        }
-
-        pub(super) fn from_bounded(script: BoundedScript<'_>) -> OwnedBoundedScript {
-            OwnedBoundedScript::new(script.as_slice().to_vec())
         }
 
         pub(super) fn as_bounded(&self) -> BoundedScript<'_> {
@@ -340,6 +405,124 @@ mod bounded_script {
         pub(super) fn as_slice(&self) -> &[u8] {
             assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
             &self.0
+        }
+    }
+}
+
+mod tapscript {
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ScannedTapscript<'a>(&'a [u8]);
+
+    pub(super) enum TapscriptScan<'a> {
+        OpSuccess,
+        Executable(ScannedTapscript<'a>),
+    }
+
+    impl<'a> ScannedTapscript<'a> {
+        pub(super) fn scan(script: &'a [u8]) -> Result<TapscriptScan<'a>, super::ScriptError> {
+            assert!(script.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+            let mut rest = script;
+            while !rest.is_empty() {
+                let length_before = rest.len();
+                let (opcode, _) = super::next_op(&mut rest).ok_or(super::ScriptError::BadOpcode)?;
+                assert!(rest.len() < length_before);
+                if super::is_op_success(opcode) {
+                    return Ok(TapscriptScan::OpSuccess);
+                }
+            }
+            Ok(TapscriptScan::Executable(ScannedTapscript(script)))
+        }
+
+        pub(super) fn as_slice(self) -> &'a [u8] {
+            assert!(self.0.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+            self.0
+        }
+    }
+}
+
+mod control_block {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct TapLeafVersion(u8);
+
+    impl TapLeafVersion {
+        fn from_control_byte(byte: u8) -> (TapLeafVersion, secp256k1::Parity) {
+            let version = byte & super::TAPROOT_LEAF_MASK;
+            let parity = if byte & 1 == 0 {
+                secp256k1::Parity::Even
+            } else {
+                secp256k1::Parity::Odd
+            };
+            assert_eq!(version & 1, 0);
+            (TapLeafVersion(version), parity)
+        }
+
+        #[cfg(test)]
+        pub(super) fn from_even(byte: u8) -> TapLeafVersion {
+            assert_eq!(byte & super::TAPROOT_LEAF_MASK, byte);
+            TapLeafVersion(byte)
+        }
+
+        pub(super) fn raw(self) -> u8 {
+            assert_eq!(self.0 & super::TAPROOT_LEAF_MASK, self.0);
+            self.0
+        }
+
+        pub(super) fn is_tapscript(self) -> bool {
+            self.0 == super::TAPROOT_LEAF_TAPSCRIPT
+        }
+    }
+
+    pub(super) struct ControlBlock<'a> {
+        leaf_version: TapLeafVersion,
+        parity: secp256k1::Parity,
+        internal_key: [u8; super::SCHNORR_PUBLIC_KEY_SIZE],
+        path: &'a [[u8; super::TAPROOT_CONTROL_NODE_SIZE]],
+    }
+
+    impl<'a> ControlBlock<'a> {
+        pub(super) fn parse(bytes: &'a [u8]) -> Result<ControlBlock<'a>, super::ScriptError> {
+            let Some((header, rest)) =
+                bytes.split_first_chunk::<{ super::TAPROOT_CONTROL_BASE_SIZE }>()
+            else {
+                return Err(super::ScriptError::TaprootWrongControlSize);
+            };
+            let (path, remainder) = rest.as_chunks::<{ super::TAPROOT_CONTROL_NODE_SIZE }>();
+            if !remainder.is_empty() {
+                return Err(super::ScriptError::TaprootWrongControlSize);
+            }
+            if path.len() > super::TAPROOT_CONTROL_NODE_COUNT_MAX {
+                return Err(super::ScriptError::TaprootWrongControlSize);
+            }
+            let &[control_byte, ref internal_key @ ..] = header;
+            let (leaf_version, parity) = TapLeafVersion::from_control_byte(control_byte);
+            assert!(bytes.len() <= super::TAPROOT_CONTROL_SIZE_MAX);
+            assert_eq!(
+                bytes.len(),
+                super::TAPROOT_CONTROL_BASE_SIZE + path.len() * super::TAPROOT_CONTROL_NODE_SIZE
+            );
+            Ok(ControlBlock {
+                leaf_version,
+                parity,
+                internal_key: *internal_key,
+                path,
+            })
+        }
+
+        pub(super) fn leaf_version(&self) -> TapLeafVersion {
+            self.leaf_version
+        }
+
+        pub(super) fn parity(&self) -> secp256k1::Parity {
+            self.parity
+        }
+
+        pub(super) fn internal_key(&self) -> [u8; super::SCHNORR_PUBLIC_KEY_SIZE] {
+            self.internal_key
+        }
+
+        pub(super) fn path(&self) -> &'a [[u8; super::TAPROOT_CONTROL_NODE_SIZE]] {
+            assert!(self.path.len() <= super::TAPROOT_CONTROL_NODE_COUNT_MAX);
+            self.path
         }
     }
 }
@@ -378,6 +561,7 @@ pub(crate) enum WitnessProgram {
     KeyHash([u8; WITNESS_V0_KEYHASH_SIZE]),
     ScriptHash([u8; WITNESS_V0_SCRIPTHASH_SIZE]),
     WrongLength,
+    Taproot([u8; WITNESS_V1_TAPROOT_SIZE]),
     Upgradable,
 }
 
@@ -406,7 +590,14 @@ pub(crate) fn witness_program(script: &[u8]) -> Option<WitnessProgram> {
                 WitnessProgram::WrongLength
             },
         ),
-        OP_1..=OP_16 => Some(WitnessProgram::Upgradable),
+        OP_1 => Some(
+            if let Ok(output_key) = <[u8; WITNESS_V1_TAPROOT_SIZE]>::try_from(program) {
+                WitnessProgram::Taproot(output_key)
+            } else {
+                WitnessProgram::Upgradable
+            },
+        ),
+        OP_2..=OP_16 => Some(WitnessProgram::Upgradable),
         _ => None,
     }
 }
@@ -444,6 +635,7 @@ pub(crate) enum Redeem {
     Bare,
     P2sh,
     P2shAndWitness,
+    P2shWitnessAndTaproot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,6 +650,12 @@ pub(crate) struct EvalFlags {
 pub(crate) struct ScriptFlags {
     pub(crate) redeem: Redeem,
     pub(crate) eval: EvalFlags,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WitnessRules {
+    WitnessV0Only,
+    WitnessV0AndTaproot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,6 +691,14 @@ pub(crate) enum ScriptError {
     WitnessMalleated,
     WitnessMalleatedP2sh,
     WitnessUnexpected,
+    SchnorrSigSize,
+    SchnorrSigHashType,
+    SchnorrSig,
+    TaprootWrongControlSize,
+    TapscriptEmptyPubkey,
+    TapscriptCheckMultiSig,
+    TapscriptMinimalIf,
+    TapscriptValidationWeight,
 }
 
 mod element {
@@ -556,7 +762,7 @@ impl Conditions {
     }
 
     fn push(&mut self, value: bool) {
-        assert!(self.true_count + self.rest_count < OPS_COUNT_MAX);
+        assert!(self.true_count + self.rest_count < crate::transaction::BLOCK_WEIGHT_MAX);
         if self.rest_count == 0 && value {
             self.true_count += 1;
         } else {
@@ -637,7 +843,7 @@ fn script_num_of_size(element: &[u8], size_max: usize) -> Result<i64, ScriptErro
 
 fn count_element(count: usize) -> element::Element {
     assert!(count <= crate::transaction::BLOCK_WEIGHT_MAX);
-    element::Element::from_num(i64::try_from(count).unwrap_or(i64::MAX))
+    element::Element::from_num(i64::try_from(count).expect("count fits in i64"))
 }
 
 fn pop_element(stack: &mut Vec<element::Element>) -> Result<element::Element, ScriptError> {
@@ -687,7 +893,7 @@ fn hash<const N: usize>(
     Ok(())
 }
 
-fn is_disabled(opcode: u8) -> bool {
+const fn is_disabled(opcode: u8) -> bool {
     matches!(
         opcode,
         OP_CAT
@@ -707,6 +913,31 @@ fn is_disabled(opcode: u8) -> bool {
             | OP_RSHIFT
     )
 }
+
+const fn is_op_success(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        0x50 | 0x62
+            | 0x7e..=0x81
+            | 0x83..=0x86
+            | 0x89..=0x8a
+            | 0x8d..=0x8e
+            | 0x95..=0x99
+            | 0xbb..=0xfe
+    )
+}
+
+const _: () = assert!({
+    let mut opcode: usize = 0;
+    while opcode <= u8::MAX as usize {
+        let byte = opcode as u8;
+        if is_disabled(byte) {
+            assert!(is_op_success(byte));
+        }
+        opcode += 1;
+    }
+    opcode == u8::MAX as usize + 1
+});
 
 fn stack_operation(
     opcode: u8,
@@ -937,10 +1168,13 @@ fn write_script_code(out: &mut Vec<u8>, script_code: bounded_script::BoundedScri
 }
 
 fn signed_outputs(hash_type: u32) -> SignedOutputs {
-    match hash_type & ECDSA_SIGHASH_OUTPUTS_BITS {
-        SIGHASH_NONE => SignedOutputs::None,
-        SIGHASH_SINGLE => SignedOutputs::Single,
-        _ => SignedOutputs::All,
+    let outputs_bits = hash_type & ECDSA_SIGHASH_OUTPUTS_BITS;
+    if outputs_bits == u32::from(SIGHASH_NONE) {
+        SignedOutputs::None
+    } else if outputs_bits == u32::from(SIGHASH_SINGLE) {
+        SignedOutputs::Single
+    } else {
+        SignedOutputs::All
     }
 }
 
@@ -950,22 +1184,23 @@ fn witness_v0_signature_hash(
     hash_type: u32,
 ) -> [u8; 32] {
     let script_code = script_code.as_slice();
+    let precomputed = spending.precomputed();
     let transaction = spending.transaction();
     let index = spending.index();
     let input = spending.input();
-    let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
+    let anyone_can_pay = hash_type & u32::from(SIGHASH_ANYONECANPAY) != 0;
     let signed_outputs = signed_outputs(hash_type);
     let hash_prevouts = if anyone_can_pay {
         [0; 32]
     } else {
-        transaction.hash_prevouts()
+        precomputed.prevouts_sha256d()
     };
     let hash_sequence = match (anyone_can_pay, signed_outputs) {
-        (false, SignedOutputs::All) => transaction.hash_sequence(),
+        (false, SignedOutputs::All) => precomputed.sequences_sha256d(),
         (true, _) | (false, SignedOutputs::None | SignedOutputs::Single) => [0; 32],
     };
     let hash_outputs = match signed_outputs {
-        SignedOutputs::All => transaction.hash_outputs(),
+        SignedOutputs::All => precomputed.outputs_sha256d(),
         SignedOutputs::Single => {
             transaction
                 .outputs()
@@ -997,6 +1232,284 @@ fn witness_v0_signature_hash(
     bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchnorrHashType {
+    Default,
+    Explicit {
+        outputs: SignedOutputs,
+        anyone_can_pay: bool,
+    },
+}
+
+impl SchnorrHashType {
+    fn from_explicit_byte(byte: u8) -> Option<SchnorrHashType> {
+        if byte & !SCHNORR_SIGHASH_BITS != 0 {
+            return None;
+        }
+        let outputs = match byte & SIGHASH_OUTPUT_MASK {
+            SIGHASH_ALL => SignedOutputs::All,
+            SIGHASH_NONE => SignedOutputs::None,
+            SIGHASH_SINGLE => SignedOutputs::Single,
+            _ => return None,
+        };
+        let anyone_can_pay = byte & SIGHASH_ANYONECANPAY != 0;
+        Some(SchnorrHashType::Explicit {
+            outputs,
+            anyone_can_pay,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_byte(byte: u8) -> Option<SchnorrHashType> {
+        if byte == SIGHASH_DEFAULT {
+            Some(SchnorrHashType::Default)
+        } else {
+            SchnorrHashType::from_explicit_byte(byte)
+        }
+    }
+
+    fn from_suffix(suffix: &[u8]) -> Result<SchnorrHashType, ScriptError> {
+        match *suffix {
+            [] => Ok(SchnorrHashType::Default),
+            [byte] => {
+                SchnorrHashType::from_explicit_byte(byte).ok_or(ScriptError::SchnorrSigHashType)
+            }
+            _ => Err(ScriptError::SchnorrSigSize),
+        }
+    }
+
+    fn raw(self) -> u8 {
+        match self {
+            SchnorrHashType::Default => SIGHASH_DEFAULT,
+            SchnorrHashType::Explicit {
+                outputs: SignedOutputs::All,
+                anyone_can_pay: false,
+            } => SIGHASH_ALL,
+            SchnorrHashType::Explicit {
+                outputs: SignedOutputs::None,
+                anyone_can_pay: false,
+            } => SIGHASH_NONE,
+            SchnorrHashType::Explicit {
+                outputs: SignedOutputs::Single,
+                anyone_can_pay: false,
+            } => SIGHASH_SINGLE,
+            SchnorrHashType::Explicit {
+                outputs: SignedOutputs::All,
+                anyone_can_pay: true,
+            } => SIGHASH_ALL_ANYONECANPAY,
+            SchnorrHashType::Explicit {
+                outputs: SignedOutputs::None,
+                anyone_can_pay: true,
+            } => SIGHASH_NONE_ANYONECANPAY,
+            SchnorrHashType::Explicit {
+                outputs: SignedOutputs::Single,
+                anyone_can_pay: true,
+            } => SIGHASH_SINGLE_ANYONECANPAY,
+        }
+    }
+
+    fn signed_outputs(self) -> SignedOutputs {
+        match self {
+            SchnorrHashType::Default => SignedOutputs::All,
+            SchnorrHashType::Explicit { outputs, .. } => outputs,
+        }
+    }
+
+    fn anyone_can_pay(self) -> bool {
+        matches!(
+            self,
+            SchnorrHashType::Explicit {
+                anyone_can_pay: true,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SchnorrSignature {
+    signature: secp256k1::schnorr::Signature,
+    hash_type: SchnorrHashType,
+}
+
+impl SchnorrSignature {
+    fn parse(bytes: &[u8]) -> Result<SchnorrSignature, ScriptError> {
+        let Some((&signature_bytes, suffix)) = bytes.split_first_chunk::<SCHNORR_SIGNATURE_SIZE>()
+        else {
+            return Err(ScriptError::SchnorrSigSize);
+        };
+        let hash_type = SchnorrHashType::from_suffix(suffix)?;
+        Ok(SchnorrSignature {
+            signature: secp256k1::schnorr::Signature::from_byte_array(signature_bytes),
+            hash_type,
+        })
+    }
+}
+
+enum SchnorrSpend<'a> {
+    KeyPath,
+    Tapscript {
+        tapleaf_hash: [u8; 32],
+        codeseparator_position: u32,
+        output_hash: &'a mut Option<[u8; 32]>,
+    },
+}
+
+fn schnorr_signature_hash(
+    spending: crate::transaction::SpendingInput<'_>,
+    hash_type: SchnorrHashType,
+    mut spend: SchnorrSpend<'_>,
+    annex_hash: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    let raw_hash_type = hash_type.raw();
+    let signed_outputs = hash_type.signed_outputs();
+    let sign_all_inputs = !hash_type.anyone_can_pay();
+    let precomputed = spending.precomputed();
+    let transaction = spending.transaction();
+    let index = spending.index();
+    let input = spending.input();
+
+    let mut engine = TAP_SIGHASH_MIDSTATE.to_engine();
+    engine.input(&[TAPROOT_SIGHASH_EPOCH, raw_hash_type]);
+    engine.input(&transaction.version().to_le_bytes());
+    engine.input(&transaction.lock_time().to_u32().to_le_bytes());
+    if sign_all_inputs {
+        engine.input(&precomputed.prevouts_sha256());
+        engine.input(&precomputed.spent_amounts_sha256());
+        engine.input(&precomputed.spent_scripts_sha256());
+        engine.input(&precomputed.sequences_sha256());
+    }
+    match signed_outputs {
+        SignedOutputs::All => engine.input(&precomputed.outputs_sha256()),
+        SignedOutputs::None | SignedOutputs::Single => {}
+    }
+    let spend_type: u8 = match (&spend, annex_hash.is_some()) {
+        (SchnorrSpend::KeyPath, false) => 0,
+        (SchnorrSpend::KeyPath, true) => 1,
+        (SchnorrSpend::Tapscript { .. }, false) => 2,
+        (SchnorrSpend::Tapscript { .. }, true) => 3,
+    };
+    assert!(spend_type <= 3);
+    engine.input(&[spend_type]);
+    if sign_all_inputs {
+        let input_index = u32::try_from(index).expect("input index fits in u32");
+        engine.input(&input_index.to_le_bytes());
+    } else {
+        let mut encoded = Vec::new();
+        input.previous_output().encode(&mut encoded);
+        spending.spent_output().encode(&mut encoded);
+        input.sequence().encode(&mut encoded);
+        engine.input(&encoded);
+    }
+    if let Some(hash) = annex_hash {
+        engine.input(&hash);
+    }
+    match signed_outputs {
+        SignedOutputs::Single => {
+            let output = transaction.outputs().iter().nth(index)?;
+            let hash_output = || {
+                let mut encoded = Vec::new();
+                output.encode(&mut encoded);
+                bitcoin_hashes::sha256::Hash::hash(&encoded).to_byte_array()
+            };
+            let hash = match &mut spend {
+                SchnorrSpend::KeyPath => hash_output(),
+                SchnorrSpend::Tapscript { output_hash, .. } => {
+                    *output_hash.get_or_insert_with(hash_output)
+                }
+            };
+            engine.input(&hash);
+        }
+        SignedOutputs::All | SignedOutputs::None => {}
+    }
+    if let SchnorrSpend::Tapscript {
+        tapleaf_hash,
+        codeseparator_position,
+        ..
+    } = spend
+    {
+        engine.input(&tapleaf_hash);
+        engine.input(&[TAPSCRIPT_KEY_VERSION]);
+        engine.input(&codeseparator_position.to_le_bytes());
+    }
+    Some(bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array())
+}
+
+fn check_schnorr_signature(
+    signature: SchnorrSignature,
+    public_key: [u8; SCHNORR_PUBLIC_KEY_SIZE],
+    spending: crate::transaction::SpendingInput<'_>,
+    spend: SchnorrSpend<'_>,
+    annex_hash: Option<[u8; 32]>,
+) -> Result<(), ScriptError> {
+    let sighash = schnorr_signature_hash(spending, signature.hash_type, spend, annex_hash)
+        .ok_or(ScriptError::SchnorrSigHashType)?;
+    let public_key = secp256k1::XOnlyPublicKey::from_byte_array(public_key)
+        .map_err(|_| ScriptError::SchnorrSig)?;
+    secp256k1::schnorr::verify(&signature.signature, &sighash, &public_key)
+        .map_err(|_| ScriptError::SchnorrSig)
+}
+
+fn compute_tapleaf_hash(leaf_version: control_block::TapLeafVersion, script: &[u8]) -> [u8; 32] {
+    assert!(script.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+    let mut engine = TAP_LEAF_MIDSTATE.to_engine();
+    engine.input(&[leaf_version.raw()]);
+    let encoded_size = crate::serialize::encode_compact_size(script.len());
+    engine.input(encoded_size.as_slice());
+    engine.input(script);
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn compute_tapbranch_hash(first: [u8; 32], second: [u8; 32]) -> [u8; 32] {
+    let mut pair = [first, second];
+    pair.sort();
+    assert!(pair[0] <= pair[1]);
+    let mut engine = TAP_BRANCH_MIDSTATE.to_engine();
+    engine.input(&pair[0]);
+    engine.input(&pair[1]);
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn compute_taproot_merkle_root(
+    path: &[[u8; TAPROOT_CONTROL_NODE_SIZE]],
+    tapleaf_hash: [u8; 32],
+) -> [u8; 32] {
+    assert!(path.len() <= TAPROOT_CONTROL_NODE_COUNT_MAX);
+    path.iter().fold(tapleaf_hash, |current, &node| {
+        compute_tapbranch_hash(current, node)
+    })
+}
+
+fn compute_taptweak_hash(
+    internal_key: [u8; SCHNORR_PUBLIC_KEY_SIZE],
+    merkle_root: [u8; 32],
+) -> [u8; 32] {
+    let mut engine = TAP_TWEAK_MIDSTATE.to_engine();
+    engine.input(&internal_key);
+    engine.input(&merkle_root);
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn verify_taproot_commitment(
+    control: &control_block::ControlBlock<'_>,
+    output_key: [u8; WITNESS_V1_TAPROOT_SIZE],
+    tapleaf_hash: [u8; 32],
+) -> bool {
+    let internal_key_bytes = control.internal_key();
+    let Ok(internal_key) = secp256k1::XOnlyPublicKey::from_byte_array(internal_key_bytes) else {
+        return false;
+    };
+    let Ok(output_key) = secp256k1::XOnlyPublicKey::from_byte_array(output_key) else {
+        return false;
+    };
+    let merkle_root = compute_taproot_merkle_root(control.path(), tapleaf_hash);
+    let tweak_bytes = compute_taptweak_hash(internal_key_bytes, merkle_root);
+    let Ok(tweak) = secp256k1::Scalar::from_be_bytes(tweak_bytes) else {
+        return false;
+    };
+    internal_key.tweak_add_check(&output_key, control.parity(), tweak)
+}
+
 fn legacy_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     script_code: bounded_script::BoundedScript<'_>,
@@ -1013,7 +1526,7 @@ fn legacy_signature_hash(
         SignedOutputs::Single if index < outputs_count_all => index + 1,
         SignedOutputs::Single => return SIGHASH_SINGLE_WITHOUT_OUTPUT,
     };
-    let anyone_can_pay = hash_type & SIGHASH_ANYONECANPAY != 0;
+    let anyone_can_pay = hash_type & u32::from(SIGHASH_ANYONECANPAY) != 0;
     let (inputs_first, inputs_count) = if anyone_can_pay {
         (index, 1)
     } else {
@@ -1105,7 +1618,7 @@ fn find_and_delete(
         result.extend_from_slice(&before[..before.len() - rest.len()]);
     }
     assert!(result.len() <= script.len());
-    bounded_script::OwnedBoundedScript::new(result)
+    bounded_script::OwnedBoundedScript::from_bounded_vec(result)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1171,11 +1684,11 @@ fn check_signature_encoding(signature: Signature<'_>, flags: EvalFlags) -> Resul
 
 fn check_ecdsa_signature(
     signature: Signature<'_>,
-    public_key: &[u8],
+    public_key: &element::Element,
     script_code: bounded_script::BoundedScript<'_>,
     checker: Checker<'_>,
 ) -> bool {
-    let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key) else {
+    let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key.as_slice()) else {
         return false;
     };
     let Signature::Encoded { der, hash_type } = signature else {
@@ -1221,28 +1734,152 @@ fn give_result(
     }
 }
 
-fn check_sig(
+#[derive(Clone, Copy, Debug)]
+struct TapscriptState {
+    annex_hash: Option<[u8; 32]>,
+    tapleaf_hash: [u8; 32],
+    codeseparator_position: u32,
+    validation_weight_left: usize,
+    output_hash: Option<[u8; 32]>,
+}
+
+enum EvalTarget<'a> {
+    Base(bounded_script::BoundedScript<'a>),
+    WitnessV0(bounded_script::BoundedScript<'a>),
+    Tapscript {
+        script: tapscript::ScannedTapscript<'a>,
+        state: &'a mut TapscriptState,
+    },
+}
+
+enum EvalVersion<'a> {
+    Base {
+        script_code: bounded_script::BoundedScript<'a>,
+    },
+    WitnessV0 {
+        script_code: bounded_script::BoundedScript<'a>,
+    },
+    Tapscript(&'a mut TapscriptState),
+}
+
+enum ScriptCode<'a> {
+    Borrowed(bounded_script::BoundedScript<'a>),
+    Owned(bounded_script::OwnedBoundedScript),
+}
+
+impl<'a> ScriptCode<'a> {
+    fn as_bounded(&self) -> bounded_script::BoundedScript<'_> {
+        match self {
+            ScriptCode::Borrowed(script) => *script,
+            ScriptCode::Owned(script) => script.as_bounded(),
+        }
+    }
+}
+
+fn eval_checksig_tapscript(
+    signature: &element::Element,
+    public_key: &element::Element,
+    spending: crate::transaction::SpendingInput<'_>,
+    state: &mut TapscriptState,
+) -> Result<bool, ScriptError> {
+    let signature_bytes = signature.as_slice();
+    let public_key_bytes = public_key.as_slice();
+    let success = !signature_bytes.is_empty();
+    if success {
+        let weight_before = state.validation_weight_left;
+        state.validation_weight_left = weight_before
+            .checked_sub(VALIDATION_WEIGHT_PER_SIGOP_PASSED)
+            .ok_or(ScriptError::TapscriptValidationWeight)?;
+        assert_eq!(
+            state.validation_weight_left + VALIDATION_WEIGHT_PER_SIGOP_PASSED,
+            weight_before
+        );
+    }
+    if public_key_bytes.is_empty() {
+        return Err(ScriptError::TapscriptEmptyPubkey);
+    }
+    if success {
+        if let Ok(public_key) = <[u8; SCHNORR_PUBLIC_KEY_SIZE]>::try_from(public_key_bytes) {
+            let parsed_signature = SchnorrSignature::parse(signature_bytes)?;
+            let spend = SchnorrSpend::Tapscript {
+                tapleaf_hash: state.tapleaf_hash,
+                codeseparator_position: state.codeseparator_position,
+                output_hash: &mut state.output_hash,
+            };
+            check_schnorr_signature(
+                parsed_signature,
+                public_key,
+                spending,
+                spend,
+                state.annex_hash,
+            )?;
+        }
+    } else {
+        assert!(signature_bytes.is_empty());
+    }
+    Ok(success)
+}
+
+fn check_sig_op(
     result: CheckResult,
     stack: &mut Vec<element::Element>,
-    script_code: bounded_script::BoundedScript<'_>,
-    checker: Checker<'_>,
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: EvalFlags,
+    version: &mut EvalVersion<'_>,
 ) -> Result<(), ScriptError> {
     let start = index_from_top(stack, 2)?;
-    let signature = &stack[start];
-    let public_key = stack[start + 1].as_slice();
-    let deleted;
-    let script_code = match checker.sig_version {
-        SigVersion::Base => {
-            deleted = find_and_delete(script_code, signature);
-            deleted.as_bounded()
+    assert_eq!(stack.len(), start + 2);
+    let success = match version {
+        EvalVersion::Base { script_code } => {
+            let checker = Checker {
+                spending,
+                flags,
+                sig_version: SigVersion::Base,
+            };
+            let signature = &stack[start];
+            let public_key = &stack[start + 1];
+            let script_code = find_and_delete(*script_code, signature);
+            let signature = Signature::new(signature);
+            check_signature_encoding(signature, flags)?;
+            check_ecdsa_signature(signature, public_key, script_code.as_bounded(), checker)
         }
-        SigVersion::WitnessV0 => script_code,
+        EvalVersion::WitnessV0 { script_code } => {
+            let checker = Checker {
+                spending,
+                flags,
+                sig_version: SigVersion::WitnessV0,
+            };
+            let signature = Signature::new(&stack[start]);
+            let public_key = &stack[start + 1];
+            check_signature_encoding(signature, flags)?;
+            check_ecdsa_signature(signature, public_key, *script_code, checker)
+        }
+        EvalVersion::Tapscript(state) => {
+            eval_checksig_tapscript(&stack[start], &stack[start + 1], spending, state)?
+        }
     };
-    let signature = Signature::new(signature);
-    check_signature_encoding(signature, checker.flags)?;
-    let success = check_ecdsa_signature(signature, public_key, script_code, checker);
     stack.truncate(start);
-    give_result(stack, success, result)
+    give_result(stack, success, result)?;
+    assert_eq!(
+        stack.len(),
+        start + usize::from(result == CheckResult::Push)
+    );
+    Ok(())
+}
+
+fn check_sig_add(
+    stack: &mut Vec<element::Element>,
+    spending: crate::transaction::SpendingInput<'_>,
+    state: &mut TapscriptState,
+) -> Result<(), ScriptError> {
+    let start = index_from_top(stack, 3)?;
+    assert_eq!(stack.len(), start + 3);
+    let count = script_num(stack[start + 1].as_slice())?;
+    let success = eval_checksig_tapscript(&stack[start], &stack[start + 2], spending, state)?;
+    stack.truncate(start);
+    stack.push(element::Element::from_num(count + i64::from(success)));
+    assert_eq!(stack.len(), start + 1);
+    Ok(())
 }
 
 fn multisig_count(
@@ -1284,16 +1921,17 @@ fn check_multisig(
     let signatures = &stack[dummy_index + 1..signatures_count_index];
     assert_eq!(keys.len(), keys_count);
     assert_eq!(signatures.len(), signatures_count);
-    let deleted;
     let script_code = match checker.sig_version {
         SigVersion::Base => {
-            deleted = signatures.iter().rev().fold(
-                bounded_script::OwnedBoundedScript::from_bounded(script_code),
-                |script_code, signature| find_and_delete(script_code.as_bounded(), signature),
+            let mut filtered = bounded_script::OwnedBoundedScript::from_bounded_vec(
+                script_code.as_slice().to_vec(),
             );
-            deleted.as_bounded()
+            for signature in signatures.iter().rev() {
+                filtered = find_and_delete(filtered.as_bounded(), signature);
+            }
+            ScriptCode::Owned(filtered)
         }
-        SigVersion::WitnessV0 => script_code,
+        SigVersion::WitnessV0 => ScriptCode::Borrowed(script_code),
     };
     let mut signatures_left = signatures_count;
     let mut keys_left = keys_count;
@@ -1301,9 +1939,9 @@ fn check_multisig(
     while success && signatures_left > 0 {
         assert!(signatures_left <= keys_left);
         let signature = Signature::new(&signatures[signatures_left - 1]);
-        let public_key = keys[keys_left - 1].as_slice();
+        let public_key = &keys[keys_left - 1];
         check_signature_encoding(signature, checker.flags)?;
-        if check_ecdsa_signature(signature, public_key, script_code, checker) {
+        if check_ecdsa_signature(signature, public_key, script_code.as_bounded(), checker) {
             signatures_left -= 1;
         }
         keys_left -= 1;
@@ -1318,18 +1956,16 @@ fn check_multisig(
 
 fn check_lock_time_verify(
     stack: &[element::Element],
-    checker: Checker<'_>,
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: EvalFlags,
 ) -> Result<(), ScriptError> {
-    if !checker.flags.checklocktimeverify {
+    if !flags.checklocktimeverify {
         return Ok(());
     }
     let top = stack.last().ok_or(ScriptError::InvalidStackOperation)?;
     let operand = lock_time_operand(top.as_slice())?;
     let required = u32::try_from(operand).map_err(|_| ScriptError::UnsatisfiedLockTime)?;
-    if checker
-        .spending
-        .check_lock_time(crate::transaction::LockTime::from_u32(required))
-    {
+    if spending.check_lock_time(crate::transaction::LockTime::from_u32(required)) {
         Ok(())
     } else {
         Err(ScriptError::UnsatisfiedLockTime)
@@ -1338,61 +1974,100 @@ fn check_lock_time_verify(
 
 fn check_sequence_verify(
     stack: &[element::Element],
-    checker: Checker<'_>,
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: EvalFlags,
 ) -> Result<(), ScriptError> {
-    if !checker.flags.checksequenceverify {
+    if !flags.checksequenceverify {
         return Ok(());
     }
     let top = stack.last().ok_or(ScriptError::InvalidStackOperation)?;
     let [b0, b1, b2, b3, ..] = lock_time_operand(top.as_slice())?.to_le_bytes();
     let required =
         crate::transaction::sequence_relative_lock_time(u32::from_le_bytes([b0, b1, b2, b3]));
-    if checker.spending.check_sequence(required) {
+    if spending.check_sequence(required) {
         Ok(())
     } else {
         Err(ScriptError::UnsatisfiedLockTime)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScriptOps {
-    PushOnly,
-    HasNonPush,
-}
-
 fn eval_script(
     stack: &mut Vec<element::Element>,
-    mut script: bounded_script::BoundedScript<'_>,
-    checker: Checker<'_>,
-) -> Result<ScriptOps, ScriptError> {
-    assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+    target: EvalTarget<'_>,
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: EvalFlags,
+) -> Result<(), ScriptError> {
+    let (mut script, mut version) = match target {
+        EvalTarget::Base(bounded) => {
+            assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+            (
+                bounded.as_slice(),
+                EvalVersion::Base {
+                    script_code: bounded,
+                },
+            )
+        }
+        EvalTarget::WitnessV0(bounded) => {
+            assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+            (
+                bounded.as_slice(),
+                EvalVersion::WitnessV0 {
+                    script_code: bounded,
+                },
+            )
+        }
+        EvalTarget::Tapscript { script, state } => {
+            assert!(stack.len() <= STACK_COUNT_MAX);
+            (script.as_slice(), EvalVersion::Tapscript(state))
+        }
+    };
     let stack_count_unchecked_max = stack.len().max(STACK_COUNT_MAX);
-    let mut script_code = script;
     let mut conditions = Conditions::default();
     let mut altstack: Vec<element::Element> = Vec::new();
     let mut ops_count: usize = 0;
+    let mut opcode_position: u32 = 0;
     while !script.is_empty() {
         let executing = conditions.all_true();
-        let (opcode, data) = script.next_op().ok_or(ScriptError::BadOpcode)?;
-        if opcode > OP_16 {
-            ops_count += 1;
-            if ops_count > OPS_COUNT_MAX {
-                return Err(ScriptError::OpCount);
+        let (opcode, data) = next_op(&mut script).ok_or(ScriptError::BadOpcode)?;
+        match &version {
+            EvalVersion::Base { .. } | EvalVersion::WitnessV0 { .. } => {
+                if opcode > OP_16 {
+                    ops_count += 1;
+                    if ops_count > OPS_COUNT_MAX {
+                        return Err(ScriptError::OpCount);
+                    }
+                }
+                if is_disabled(opcode) {
+                    return Err(ScriptError::DisabledOpcode);
+                }
             }
-        }
-        if is_disabled(opcode) {
-            return Err(ScriptError::DisabledOpcode);
+            EvalVersion::Tapscript(_) => {
+                assert!(!is_op_success(opcode));
+            }
         }
         match opcode {
             OP_0..=OP_PUSHDATA4 => {
-                let element = element::Element::new(data)?;
+                if data.len() > ELEMENT_SIZE_MAX {
+                    return Err(ScriptError::PushSize);
+                }
                 if executing {
-                    stack.push(element);
+                    stack.push(element::Element::new(data)?);
                 }
             }
             OP_IF | OP_NOTIF => {
                 let value = if executing {
-                    cast_to_bool(pop_element(stack)?.as_slice()) == (opcode == OP_IF)
+                    let element = pop_element(stack)?;
+                    let flag = match &version {
+                        EvalVersion::Base { .. } | EvalVersion::WitnessV0 { .. } => {
+                            cast_to_bool(element.as_slice())
+                        }
+                        EvalVersion::Tapscript(_) => match element.as_slice() {
+                            [] => false,
+                            [1] => true,
+                            _ => return Err(ScriptError::TapscriptMinimalIf),
+                        },
+                    };
+                    flag == (opcode == OP_IF)
                 } else {
                     false
                 };
@@ -1402,32 +2077,57 @@ fn eval_script(
             OP_ELSE => conditions.toggle_top()?,
             OP_ENDIF => conditions.pop()?,
             _ if !executing => {}
-            OP_CODESEPARATOR => script_code = script,
-            OP_CHECKSIG => check_sig(CheckResult::Push, stack, script_code, checker)?,
-            OP_CHECKSIGVERIFY => check_sig(
+            OP_CODESEPARATOR => match &mut version {
+                EvalVersion::Base { script_code } | EvalVersion::WitnessV0 { script_code } => {
+                    *script_code = script_code.suffix(script);
+                }
+                EvalVersion::Tapscript(state) => state.codeseparator_position = opcode_position,
+            },
+            OP_CHECKSIG => {
+                check_sig_op(CheckResult::Push, stack, spending, flags, &mut version)?;
+            }
+            OP_CHECKSIGVERIFY => check_sig_op(
                 CheckResult::Verify(ScriptError::CheckSigVerify),
                 stack,
-                script_code,
-                checker,
+                spending,
+                flags,
+                &mut version,
             )?,
-            OP_CHECKMULTISIG => check_multisig(
-                CheckResult::Push,
-                stack,
-                script_code,
-                checker,
-                &mut ops_count,
-            )?,
-            OP_CHECKMULTISIGVERIFY => check_multisig(
-                CheckResult::Verify(ScriptError::CheckMultiSigVerify),
-                stack,
-                script_code,
-                checker,
-                &mut ops_count,
-            )?,
-            OP_CHECKLOCKTIMEVERIFY => check_lock_time_verify(stack, checker)?,
-            OP_CHECKSEQUENCEVERIFY => check_sequence_verify(stack, checker)?,
+            OP_CHECKSIGADD => match &mut version {
+                EvalVersion::Base { .. } | EvalVersion::WitnessV0 { .. } => {
+                    return Err(ScriptError::BadOpcode);
+                }
+                EvalVersion::Tapscript(state) => check_sig_add(stack, spending, state)?,
+            },
+            OP_CHECKMULTISIG | OP_CHECKMULTISIGVERIFY => {
+                let result = if opcode == OP_CHECKMULTISIG {
+                    CheckResult::Push
+                } else {
+                    CheckResult::Verify(ScriptError::CheckMultiSigVerify)
+                };
+                let (sig_version, script_code) = match &version {
+                    EvalVersion::Base { script_code } => (SigVersion::Base, *script_code),
+                    EvalVersion::WitnessV0 { script_code } => (SigVersion::WitnessV0, *script_code),
+                    EvalVersion::Tapscript(_) => return Err(ScriptError::TapscriptCheckMultiSig),
+                };
+                check_multisig(
+                    result,
+                    stack,
+                    script_code,
+                    Checker {
+                        spending,
+                        flags,
+                        sig_version,
+                    },
+                    &mut ops_count,
+                )?;
+            }
+            OP_CHECKLOCKTIMEVERIFY => check_lock_time_verify(stack, spending, flags)?,
+            OP_CHECKSEQUENCEVERIFY => check_sequence_verify(stack, spending, flags)?,
             _ => operation(opcode, stack, &mut altstack)?,
         }
+        assert!(opcode_position < u32::MAX);
+        opcode_position += 1;
         assert!(stack.len() + altstack.len() <= stack_count_unchecked_max + STACK_GROWTH_MAX);
         if stack.len() + altstack.len() > STACK_COUNT_MAX {
             return Err(ScriptError::StackSize);
@@ -1437,11 +2137,20 @@ fn eval_script(
     if !conditions.is_empty() {
         return Err(ScriptError::UnbalancedConditional);
     }
-    if ops_count == 0 {
-        Ok(ScriptOps::PushOnly)
-    } else {
-        Ok(ScriptOps::HasNonPush)
+    Ok(())
+}
+
+fn is_push_only(script: bounded_script::BoundedScript<'_>) -> bool {
+    let mut script = script.as_slice();
+    while !script.is_empty() {
+        let length_before = script.len();
+        let (opcode, _) = next_op(&mut script).expect("evaluated script has valid opcodes");
+        assert!(script.len() < length_before);
+        if opcode > OP_16 {
+            return false;
+        }
     }
+    true
 }
 
 fn pop_true(stack: &mut Vec<element::Element>) -> Result<(), ScriptError> {
@@ -1453,6 +2162,7 @@ fn pop_true(stack: &mut Vec<element::Element>) -> Result<(), ScriptError> {
 }
 
 fn witness_stack(items: &[&[u8]]) -> Result<Vec<element::Element>, ScriptError> {
+    assert!(items.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
     let stack: Vec<element::Element> = items
         .iter()
         .map(|item| element::Element::new(item))
@@ -1461,22 +2171,104 @@ fn witness_stack(items: &[&[u8]]) -> Result<Vec<element::Element>, ScriptError> 
     Ok(stack)
 }
 
-fn execute_witness_script(
+fn execute_witness_v0_script(
     mut stack: Vec<element::Element>,
     script: bounded_script::BoundedScript<'_>,
     spending: crate::transaction::SpendingInput<'_>,
     flags: EvalFlags,
 ) -> Result<(), ScriptError> {
-    let checker = Checker {
-        spending,
-        flags,
-        sig_version: SigVersion::WitnessV0,
-    };
-    eval_script(&mut stack, script, checker)?;
+    assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+    eval_script(&mut stack, EvalTarget::WitnessV0(script), spending, flags)?;
     if stack.len() != 1 {
         return Err(ScriptError::CleanStack);
     }
     pop_true(&mut stack)
+}
+
+fn execute_tapscript(
+    items: &[&[u8]],
+    script: &[u8],
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: EvalFlags,
+    state: &mut TapscriptState,
+) -> Result<(), ScriptError> {
+    let scanned = match tapscript::ScannedTapscript::scan(script)? {
+        tapscript::TapscriptScan::OpSuccess => return Ok(()),
+        tapscript::TapscriptScan::Executable(scanned) => scanned,
+    };
+    if items.len() > STACK_COUNT_MAX {
+        return Err(ScriptError::StackSize);
+    }
+    let mut stack = witness_stack(items)?;
+    eval_script(
+        &mut stack,
+        EvalTarget::Tapscript {
+            script: scanned,
+            state,
+        },
+        spending,
+        flags,
+    )?;
+    if stack.len() != 1 {
+        return Err(ScriptError::CleanStack);
+    }
+    pop_true(&mut stack)
+}
+
+fn verify_taproot(
+    output_key: [u8; WITNESS_V1_TAPROOT_SIZE],
+    spending: crate::transaction::SpendingInput<'_>,
+    flags: EvalFlags,
+) -> Result<(), ScriptError> {
+    let witness = spending.input().witness();
+    let items = witness.items();
+    let Some((&last, rest)) = items.split_last() else {
+        return Err(ScriptError::WitnessProgramWitnessEmpty);
+    };
+    let has_annex = if rest.is_empty() {
+        false
+    } else {
+        last.first() == Some(&ANNEX_TAG)
+    };
+    let (annex_hash, stack_items) = if has_annex {
+        let mut engine = bitcoin_hashes::sha256::HashEngine::new();
+        let encoded_size = crate::serialize::encode_compact_size(last.len());
+        engine.input(encoded_size.as_slice());
+        engine.input(last);
+        (
+            Some(bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()),
+            rest,
+        )
+    } else {
+        (None, items.as_slice())
+    };
+    let [stack_items @ .., script, control] = stack_items else {
+        assert_eq!(stack_items.len(), 1);
+        let signature = SchnorrSignature::parse(stack_items[0])?;
+        return check_schnorr_signature(
+            signature,
+            output_key,
+            spending,
+            SchnorrSpend::KeyPath,
+            annex_hash,
+        );
+    };
+    let control = control_block::ControlBlock::parse(control)?;
+    let tapleaf_hash = compute_tapleaf_hash(control.leaf_version(), script);
+    if !verify_taproot_commitment(&control, output_key, tapleaf_hash) {
+        return Err(ScriptError::WitnessProgramMismatch);
+    }
+    if !control.leaf_version().is_tapscript() {
+        return Ok(());
+    }
+    let mut state = TapscriptState {
+        annex_hash,
+        tapleaf_hash,
+        codeseparator_position: CODESEPARATOR_POSITION_NONE,
+        validation_weight_left: witness.encoded_size() + VALIDATION_WEIGHT_OFFSET,
+        output_hash: None,
+    };
+    execute_tapscript(stack_items, script, spending, flags, &mut state)
 }
 
 fn p2wpkh_script_code(hash: [u8; WITNESS_V0_KEYHASH_SIZE]) -> [u8; P2WPKH_SCRIPT_CODE_SIZE] {
@@ -1491,8 +2283,16 @@ fn p2wpkh_script_code(hash: [u8; WITNESS_V0_KEYHASH_SIZE]) -> [u8; P2WPKH_SCRIPT
     script
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WitnessProgramPlacement {
+    Bare,
+    P2sh,
+}
+
 fn verify_witness_program(
     program: WitnessProgram,
+    placement: WitnessProgramPlacement,
+    witness_rules: WitnessRules,
     spending: crate::transaction::SpendingInput<'_>,
     flags: EvalFlags,
 ) -> Result<(), ScriptError> {
@@ -1505,7 +2305,7 @@ fn verify_witness_program(
                 return Err(ScriptError::WitnessProgramMismatch);
             }
             let stack = witness_stack(&items)?;
-            execute_witness_script(
+            execute_witness_v0_script(
                 stack,
                 bounded_script::BoundedScript::new(script)?,
                 spending,
@@ -1519,13 +2319,20 @@ fn verify_witness_program(
             }
             let stack = witness_stack(&items)?;
             let script_code = p2wpkh_script_code(hash);
-            execute_witness_script(
+            execute_witness_v0_script(
                 stack,
                 bounded_script::BoundedScript::from_array(&script_code),
                 spending,
                 flags,
             )
         }
+        WitnessProgram::Taproot(output_key) => match (placement, witness_rules) {
+            (WitnessProgramPlacement::Bare, WitnessRules::WitnessV0AndTaproot) => {
+                verify_taproot(output_key, spending, flags)
+            }
+            (WitnessProgramPlacement::P2sh, _)
+            | (WitnessProgramPlacement::Bare, WitnessRules::WitnessV0Only) => Ok(()),
+        },
         WitnessProgram::WrongLength => Err(ScriptError::WitnessProgramWrongLength),
         WitnessProgram::Upgradable => Ok(()),
     }
@@ -1541,7 +2348,7 @@ enum ScriptToVerify<'a> {
     #[cfg(test)]
     Unspendable {
         spending: crate::transaction::SpendingInput<'a>,
-        script_pubkey: bounded_script::BoundedScript<'a>,
+        script_pubkey: &'a crate::transaction::UnspendableScript,
     },
 }
 
@@ -1555,25 +2362,30 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
         ScriptToVerify::Unspendable {
             spending,
             script_pubkey,
-        } => (spending, script_pubkey),
-    };
-    let checker = Checker {
-        spending,
-        flags: flags.eval,
-        sig_version: SigVersion::Base,
+        } => (
+            spending,
+            bounded_script::BoundedScript::new(script_pubkey.as_slice())?,
+        ),
     };
     let script_sig_bytes = spending.input().script_sig();
     let script_sig = bounded_script::BoundedScript::new(script_sig_bytes)?;
     let mut stack: Vec<element::Element> = Vec::new();
-    let sig_ops = eval_script(&mut stack, script_sig, checker)?;
+    eval_script(
+        &mut stack,
+        EvalTarget::Base(script_sig),
+        spending,
+        flags.eval,
+    )?;
     assert!(stack.len() <= STACK_COUNT_MAX);
-    let p2sh = match flags.redeem {
-        Redeem::Bare => false,
-        Redeem::P2sh | Redeem::P2shAndWitness => true,
-    };
+    let p2sh = !matches!(flags.redeem, Redeem::Bare);
     let source = match p2sh.then(|| p2sh_hash(script_pubkey)).flatten() {
         None => {
-            eval_script(&mut stack, script_pubkey, checker)?;
+            eval_script(
+                &mut stack,
+                EvalTarget::Base(script_pubkey),
+                spending,
+                flags.eval,
+            )?;
             pop_true(&mut stack)?;
             WitnessProgramSource::ScriptPubKey
         }
@@ -1582,28 +2394,30 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
                 return Err(ScriptError::StackSize);
             }
             let redeem_script = pop_element(&mut stack)?;
+            assert!(stack.len() < STACK_COUNT_MAX);
             let actual_hash =
                 bitcoin_hashes::hash160::Hash::hash(redeem_script.as_slice()).to_byte_array();
             if actual_hash != expected_hash {
                 return Err(ScriptError::EvalFalse);
             }
-            match sig_ops {
-                ScriptOps::PushOnly => {}
-                ScriptOps::HasNonPush => return Err(ScriptError::SigPushOnly),
+            if !is_push_only(script_sig) {
+                return Err(ScriptError::SigPushOnly);
             }
             eval_script(
                 &mut stack,
-                bounded_script::BoundedScript::from_element(&redeem_script),
-                checker,
+                EvalTarget::Base(bounded_script::BoundedScript::from_element(&redeem_script)),
+                spending,
+                flags.eval,
             )?;
             pop_true(&mut stack)?;
             WitnessProgramSource::RedeemScript(redeem_script)
         }
     };
-    match flags.redeem {
+    let witness_rules = match flags.redeem {
         Redeem::Bare | Redeem::P2sh => return Ok(()),
-        Redeem::P2shAndWitness => {}
-    }
+        Redeem::P2shAndWitness => WitnessRules::WitnessV0Only,
+        Redeem::P2shWitnessAndTaproot => WitnessRules::WitnessV0AndTaproot,
+    };
     let program_script = match &source {
         WitnessProgramSource::ScriptPubKey => script_pubkey.as_slice(),
         WitnessProgramSource::RedeemScript(redeem_script) => redeem_script.as_slice(),
@@ -1615,19 +2429,21 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
             Err(ScriptError::WitnessUnexpected)
         };
     };
-    match source {
+    let placement = match source {
         WitnessProgramSource::ScriptPubKey => {
             if !script_sig_bytes.is_empty() {
                 return Err(ScriptError::WitnessMalleated);
             }
+            WitnessProgramPlacement::Bare
         }
         WitnessProgramSource::RedeemScript(redeem_script) => {
             if script_sig_bytes != push_encoding(&redeem_script) {
                 return Err(ScriptError::WitnessMalleatedP2sh);
             }
+            WitnessProgramPlacement::P2sh
         }
-    }
-    verify_witness_program(program, spending, flags.eval)
+    };
+    verify_witness_program(program, placement, witness_rules, spending, flags.eval)
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -1644,8 +2460,6 @@ fn verify_unspendable(
     script_pubkey: &crate::transaction::UnspendableScript,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    let script_pubkey = bounded_script::BoundedScript::new(script_pubkey.as_slice())?;
-    assert_eq!(script_pubkey.as_slice().first(), Some(&OP_RETURN));
     verify_bounded(
         ScriptToVerify::Unspendable {
             spending,
@@ -1658,6 +2472,7 @@ fn verify_unspendable(
 #[cfg(test)]
 mod tests {
     use crate::serialize::Decode;
+    use bitcoin_hashes::HashEngine;
 
     const NONE: super::ScriptFlags = super::ScriptFlags {
         redeem: super::Redeem::Bare,
@@ -1674,7 +2489,7 @@ mod tests {
     };
 
     const ALL: super::ScriptFlags = super::ScriptFlags {
-        redeem: super::Redeem::P2shAndWitness,
+        redeem: super::Redeem::P2shWitnessAndTaproot,
         eval: super::EvalFlags {
             dersig: true,
             nulldummy: true,
@@ -1688,10 +2503,11 @@ mod tests {
         names: &str,
         value: bool,
     ) -> super::ScriptFlags {
-        let (mut p2sh, mut witness) = match flags.redeem {
-            super::Redeem::Bare => (false, false),
-            super::Redeem::P2sh => (true, false),
-            super::Redeem::P2shAndWitness => (true, true),
+        let (mut p2sh, mut witness, mut taproot) = match flags.redeem {
+            super::Redeem::Bare => (false, false, false),
+            super::Redeem::P2sh => (true, false, false),
+            super::Redeem::P2shAndWitness => (true, true, false),
+            super::Redeem::P2shWitnessAndTaproot => (true, true, true),
         };
         for name in names.split(',').filter(|name| !name.is_empty()) {
             let flag = match name {
@@ -1701,15 +2517,17 @@ mod tests {
                 "CHECKLOCKTIMEVERIFY" => &mut flags.eval.checklocktimeverify,
                 "CHECKSEQUENCEVERIFY" => &mut flags.eval.checksequenceverify,
                 "WITNESS" => &mut witness,
+                "TAPROOT" => &mut taproot,
                 _ => panic!("unknown flag {name}"),
             };
             *flag = value;
         }
-        flags.redeem = match (p2sh, witness) {
-            (false, false) => super::Redeem::Bare,
-            (true, false) => super::Redeem::P2sh,
-            (true, true) => super::Redeem::P2shAndWitness,
-            (false, true) => panic!("WITNESS without P2SH in {names}"),
+        flags.redeem = match (p2sh, witness, taproot) {
+            (false, false, false) => super::Redeem::Bare,
+            (true, false, false) => super::Redeem::P2sh,
+            (true, true, false) => super::Redeem::P2shAndWitness,
+            (true, true, true) => super::Redeem::P2shWitnessAndTaproot,
+            _ => panic!("invalid redeem flags in {names}"),
         };
         flags
     }
@@ -1803,6 +2621,19 @@ mod tests {
         .unwrap()
     }
 
+    fn spent_outputs<'a>(
+        transaction: &crate::transaction::CheckedRegularTransaction,
+        outputs: &'a [crate::transaction::SpendableOutput],
+    ) -> Vec<crate::transaction::SpentOutput<'a>> {
+        transaction
+            .inputs()
+            .zip(outputs)
+            .map(|(input, output)| {
+                crate::transaction::SpentOutput::new(input.previous_output(), output)
+            })
+            .collect()
+    }
+
     fn verify_with_witness(
         witness_items: &[Vec<u8>],
         amount: i64,
@@ -1812,23 +2643,22 @@ mod tests {
     ) -> Result<(), super::ScriptError> {
         let spend = core_spend(witness(witness_items), amount, script_sig, script_pubkey);
         let transaction = checked(spend);
-        let outpoint = transaction.inputs().next().unwrap().previous_output();
         match crate::transaction::SpendableScript::new(script_pubkey.to_vec()) {
             Ok(spendable) => {
-                let spent = crate::transaction::SpendableOutput::new(
+                let outputs = [crate::transaction::SpendableOutput::new(
                     crate::transaction::Amount::from_satoshis(amount).unwrap(),
                     spendable,
-                );
-                let spending = transaction
-                    .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
-                    .unwrap();
+                )];
+                let spent = spent_outputs(&transaction, &outputs);
+                let precomputed = transaction.precompute(&spent).unwrap();
+                let spending = precomputed.spending_input(0).unwrap();
                 super::verify_script(spending, flags)
             }
             Err(unspendable) => {
-                let spent = spent_output(amount, &[]);
-                let spending = transaction
-                    .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
-                    .unwrap();
+                let outputs = [spent_output(amount, &[])];
+                let spent = spent_outputs(&transaction, &outputs);
+                let precomputed = transaction.precompute(&spent).unwrap();
+                let spending = precomputed.spending_input(0).unwrap();
                 super::verify_unspendable(spending, &unspendable, flags)
             }
         }
@@ -1885,11 +2715,10 @@ mod tests {
             script_sig,
             script_pubkey.as_slice(),
         ));
-        let outpoint = transaction.inputs().next().unwrap().previous_output();
-        let spent = spent_output(0, script_pubkey.as_slice());
-        let spending = transaction
-            .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
-            .unwrap();
+        let outputs = [spent_output(0, script_pubkey.as_slice())];
+        let spent = spent_outputs(&transaction, &outputs);
+        let precomputed = transaction.precompute(&spent).unwrap();
+        let spending = precomputed.spending_input(0).unwrap();
         super::verify_script(spending, flags)
     }
 
@@ -2030,10 +2859,8 @@ mod tests {
     fn script_code_drops_each_separator_and_ends_where_the_read_of_a_bad_op_ends() {
         let written = |script_code: &[u8]| {
             let mut out = Vec::new();
-            super::write_script_code(
-                &mut out,
-                super::bounded_script::BoundedScript::new(script_code).unwrap(),
-            );
+            let bounded = super::bounded_script::BoundedScript::new(script_code).unwrap();
+            super::write_script_code(&mut out, bounded);
             out
         };
         let separator = super::OP_CODESEPARATOR;
@@ -2102,7 +2929,7 @@ mod tests {
                     &element
                 )
                 .as_slice(),
-                longer.as_slice(),
+                longer,
                 "{size}"
             );
         }
@@ -2150,11 +2977,10 @@ mod tests {
             );
             let mut script_pubkey = push_bytes(&operand);
             script_pubkey.extend_from_slice(&[opcode, super::OP_DROP, super::OP_1]);
-            let outpoint = transaction.inputs().next().unwrap().previous_output();
-            let spent = spent_output(0, &script_pubkey);
-            let spending = transaction
-                .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
-                .unwrap();
+            let outputs = [spent_output(0, &script_pubkey)];
+            let spent = spent_outputs(&transaction, &outputs);
+            let precomputed = transaction.precompute(&spent).unwrap();
+            let spending = precomputed.spending_input(0).unwrap();
             super::verify_script(spending, ALL)
         };
         let cltv = super::OP_CHECKLOCKTIMEVERIFY;
@@ -2204,14 +3030,10 @@ mod tests {
     fn signature_hashes_of_core_match() {
         for (raw, script, index, hash_type, expected) in crate::fixtures::sighash::SIGHASH {
             let transaction = checked(decode_transaction(raw));
-            let outpoint = transaction.inputs().nth(index).unwrap().previous_output();
-            let unused = spent_output(0, &[]);
-            let spending = transaction
-                .spending_input(
-                    index,
-                    crate::transaction::SpentOutput::new(outpoint, &unused),
-                )
-                .unwrap();
+            let outputs = vec![spent_output(0, &[]); transaction.inputs_count().get()];
+            let spent = spent_outputs(&transaction, &outputs);
+            let precomputed = transaction.precompute(&spent).unwrap();
+            let spending = precomputed.spending_input(index).unwrap();
             let script_bytes = crate::fixtures::hex(script);
             let mut hash = super::legacy_signature_hash(
                 spending,
@@ -2233,18 +3055,15 @@ mod tests {
             crate::fixtures::sighash::WITNESS_V0_SIGHASH
         {
             let transaction = checked(decode_transaction(raw));
-            let outpoint = transaction.inputs().nth(index).unwrap().previous_output();
-            let spent = spent_output(amount, &[]);
-            let spending = transaction
-                .spending_input(
-                    index,
-                    crate::transaction::SpentOutput::new(outpoint, &spent),
-                )
-                .unwrap();
-            let script_bytes = crate::fixtures::hex(script_code);
+            let mut outputs = vec![spent_output(0, &[]); transaction.inputs_count().get()];
+            outputs[index] = spent_output(amount, &[]);
+            let spent = spent_outputs(&transaction, &outputs);
+            let precomputed = transaction.precompute(&spent).unwrap();
+            let spending = precomputed.spending_input(index).unwrap();
+            let script_code_bytes = crate::fixtures::hex(script_code);
             let hash = super::witness_v0_signature_hash(
                 spending,
-                super::bounded_script::BoundedScript::new(&script_bytes).unwrap(),
+                super::bounded_script::BoundedScript::new(&script_code_bytes).unwrap(),
                 hash_type,
             );
             assert_eq!(
@@ -2262,13 +3081,12 @@ mod tests {
     ) -> Vec<Result<(), super::ScriptError>> {
         let transaction = checked(decode_transaction(raw));
         assert_eq!(transaction.inputs_count().get(), prevouts.len());
-        transaction
+        let outputs: Vec<crate::transaction::SpendableOutput> = transaction
             .inputs()
-            .enumerate()
-            .map(|(index, input)| {
-                let (outpoint, script_pubkey, amount) = prevouts
+            .map(|input| {
+                let (_, _, script_pubkey, amount) = prevouts
                     .iter()
-                    .find_map(|(txid, vout, script_pubkey, amount)| {
+                    .find(|(txid, vout, _, _)| {
                         let mut txid = crate::fixtures::hex(txid);
                         txid.reverse();
                         let previous_output = crate::transaction::OutPoint {
@@ -2277,23 +3095,17 @@ mod tests {
                             ),
                             vout: *vout,
                         };
-                        let outpoint = crate::transaction::NonNullOutPoint::new(previous_output)?;
-                        (outpoint == input.previous_output()).then_some((
-                            outpoint,
-                            *script_pubkey,
-                            *amount,
-                        ))
+                        crate::transaction::NonNullOutPoint::new(previous_output)
+                            == Some(input.previous_output())
                     })
                     .unwrap();
-                let spent = spent_output(amount, &crate::fixtures::hex(script_pubkey));
-                let spending = transaction
-                    .spending_input(
-                        index,
-                        crate::transaction::SpentOutput::new(outpoint, &spent),
-                    )
-                    .unwrap();
-                super::verify_script(spending, flags)
+                spent_output(*amount, &crate::fixtures::hex(script_pubkey))
             })
+            .collect();
+        let spent = spent_outputs(&transaction, &outputs);
+        let precomputed = transaction.precompute(&spent).unwrap();
+        (0..spent.len())
+            .map(|index| super::verify_script(precomputed.spending_input(index).unwrap(), flags))
             .collect()
     }
 
@@ -2448,6 +3260,967 @@ mod tests {
         assert_eq!(
             run(&items(1001), Vec::new()),
             Err(super::ScriptError::CleanStack)
+        );
+    }
+
+    fn taproot_script_pubkey(output_key: [u8; 32]) -> Vec<u8> {
+        let mut script = vec![super::OP_1, 32];
+        script.extend_from_slice(&output_key);
+        script
+    }
+
+    fn taproot_keypair(seed: u8) -> (secp256k1::Keypair, [u8; 32]) {
+        let keypair = secp256k1::Keypair::from_secret_bytes([seed; 32]).unwrap();
+        let (xonly, _) = keypair.x_only_public_key();
+        (keypair, xonly.to_byte_array())
+    }
+
+    fn taptweak_hash(internal_key: [u8; 32], merkle_root: Option<[u8; 32]>) -> [u8; 32] {
+        match merkle_root {
+            Some(root) => super::compute_taptweak_hash(internal_key, root),
+            None => {
+                let mut engine = super::TAP_TWEAK_MIDSTATE.to_engine();
+                engine.input(&internal_key);
+                bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+            }
+        }
+    }
+
+    fn taproot_leaf_output(
+        internal_key: [u8; 32],
+        leaf_version: u8,
+        script: &[u8],
+        path: &[[u8; 32]],
+    ) -> (Vec<u8>, Vec<u8>, [u8; 32]) {
+        let leaf_hash = super::compute_tapleaf_hash(
+            super::control_block::TapLeafVersion::from_even(leaf_version),
+            script,
+        );
+        let merkle_root = super::compute_taproot_merkle_root(path, leaf_hash);
+        let tweak_bytes = super::compute_taptweak_hash(internal_key, merkle_root);
+        let tweak = secp256k1::Scalar::from_be_bytes(tweak_bytes).unwrap();
+        let internal = secp256k1::XOnlyPublicKey::from_byte_array(internal_key).unwrap();
+        let (output_key, parity) = internal.add_tweak(&tweak).unwrap();
+        let mut control = vec![leaf_version | parity.to_u8()];
+        control.extend_from_slice(&internal_key);
+        for node in path {
+            control.extend_from_slice(node);
+        }
+        (
+            taproot_script_pubkey(output_key.to_byte_array()),
+            control,
+            leaf_hash,
+        )
+    }
+
+    fn annex_hash(annex: &[u8]) -> [u8; 32] {
+        let mut encoded = Vec::new();
+        crate::serialize::write_string(&mut encoded, annex);
+        bitcoin_hashes::sha256::Hash::hash(&encoded).to_byte_array()
+    }
+
+    fn sign_schnorr(keypair: &secp256k1::Keypair, sighash: [u8; 32], hash_type: u8) -> Vec<u8> {
+        let mut signature = secp256k1::schnorr::sign_no_aux_rand(&sighash, keypair)
+            .to_byte_array()
+            .to_vec();
+        if hash_type != super::SIGHASH_DEFAULT {
+            signature.push(hash_type);
+        }
+        signature
+    }
+
+    #[test]
+    fn bip341_script_pubkey_and_control_block_vectors_match() {
+        for &(internal_hex, merkle_root_hex, tweak_hex, tweaked_hex, leaves) in
+            &crate::fixtures::taproot::SCRIPT_PUBKEY
+        {
+            let internal_bytes: [u8; 32] = crate::fixtures::hex(internal_hex).try_into().unwrap();
+            let merkle_root: Option<[u8; 32]> =
+                merkle_root_hex.map(|hex| crate::fixtures::hex(hex).try_into().unwrap());
+            let expected_tweak: [u8; 32] = crate::fixtures::hex(tweak_hex).try_into().unwrap();
+            let expected_tweaked: [u8; 32] = crate::fixtures::hex(tweaked_hex).try_into().unwrap();
+
+            let tweak_bytes = taptweak_hash(internal_bytes, merkle_root);
+            assert_eq!(tweak_bytes, expected_tweak, "{internal_hex}");
+
+            let internal = secp256k1::XOnlyPublicKey::from_byte_array(internal_bytes).unwrap();
+            let tweak = secp256k1::Scalar::from_be_bytes(tweak_bytes).unwrap();
+            let (output_key, _) = internal.add_tweak(&tweak).unwrap();
+            assert_eq!(
+                output_key.to_byte_array(),
+                expected_tweaked,
+                "{internal_hex}"
+            );
+
+            for &(leaf_version, script_hex, leaf_hash_hex, control_hex) in leaves {
+                let script = crate::fixtures::hex(script_hex);
+                let expected_leaf: [u8; 32] =
+                    crate::fixtures::hex(leaf_hash_hex).try_into().unwrap();
+                let leaf_hash = super::compute_tapleaf_hash(
+                    super::control_block::TapLeafVersion::from_even(leaf_version),
+                    &script,
+                );
+                assert_eq!(leaf_hash, expected_leaf, "{leaf_hash_hex}");
+
+                let control_bytes = crate::fixtures::hex(control_hex);
+                let control = super::control_block::ControlBlock::parse(&control_bytes).unwrap();
+                assert_eq!(control.leaf_version().raw(), leaf_version);
+                assert_eq!(
+                    super::compute_taproot_merkle_root(control.path(), leaf_hash),
+                    merkle_root.unwrap()
+                );
+                assert!(super::verify_taproot_commitment(
+                    &control,
+                    expected_tweaked,
+                    leaf_hash
+                ));
+                let mut flipped = control_bytes.clone();
+                flipped[0] ^= 1;
+                let wrong_parity = super::control_block::ControlBlock::parse(&flipped).unwrap();
+                assert!(!super::verify_taproot_commitment(
+                    &wrong_parity,
+                    expected_tweaked,
+                    leaf_hash
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn bip341_key_path_sighash_and_signed_transaction_vectors_match() {
+        let outputs: Vec<crate::transaction::SpendableOutput> =
+            crate::fixtures::taproot::UTXOS_SPENT
+                .iter()
+                .map(|&(script_hex, amount)| {
+                    spent_output(amount, &crate::fixtures::hex(script_hex))
+                })
+                .collect();
+        let unsigned = checked(decode_transaction(
+            crate::fixtures::taproot::RAW_UNSIGNED_TX,
+        ));
+        let unsigned_spent = spent_outputs(&unsigned, &outputs);
+        let precomputed = unsigned.precompute(&unsigned_spent).unwrap();
+        assert_eq!(
+            precomputed.prevouts_sha256(),
+            crate::fixtures::hex(crate::fixtures::taproot::HASH_PREVOUTS).as_slice()
+        );
+        assert_eq!(
+            precomputed.spent_amounts_sha256(),
+            crate::fixtures::hex(crate::fixtures::taproot::HASH_AMOUNTS).as_slice()
+        );
+        assert_eq!(
+            precomputed.spent_scripts_sha256(),
+            crate::fixtures::hex(crate::fixtures::taproot::HASH_SCRIPT_PUBKEYS).as_slice()
+        );
+        assert_eq!(
+            precomputed.sequences_sha256(),
+            crate::fixtures::hex(crate::fixtures::taproot::HASH_SEQUENCES).as_slice()
+        );
+        assert_eq!(
+            precomputed.outputs_sha256(),
+            crate::fixtures::hex(crate::fixtures::taproot::HASH_OUTPUTS).as_slice()
+        );
+        for &(index, hash_type, internal_hex, merkle_root_hex, tweak_hex, sighash_hex, sig_hex) in
+            &crate::fixtures::taproot::KEY_PATH_INPUTS
+        {
+            let internal: [u8; 32] = crate::fixtures::hex(internal_hex).try_into().unwrap();
+            let merkle_root: Option<[u8; 32]> =
+                merkle_root_hex.map(|hex| crate::fixtures::hex(hex).try_into().unwrap());
+            assert_eq!(
+                taptweak_hash(internal, merkle_root),
+                crate::fixtures::hex(tweak_hex).as_slice()
+            );
+            let spending = precomputed.spending_input(index).unwrap();
+            let sighash = super::schnorr_signature_hash(
+                spending,
+                super::SchnorrHashType::from_byte(hash_type).unwrap(),
+                super::SchnorrSpend::KeyPath,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                sighash,
+                crate::fixtures::hex(sighash_hex).as_slice(),
+                "{index} {hash_type}"
+            );
+            let output_key: [u8; 32] = outputs[index].script_pubkey().as_slice()[2..]
+                .try_into()
+                .unwrap();
+            let parsed_sig =
+                super::SchnorrSignature::parse(&crate::fixtures::hex(sig_hex)).unwrap();
+            assert_eq!(
+                super::check_schnorr_signature(
+                    parsed_sig,
+                    output_key,
+                    spending,
+                    super::SchnorrSpend::KeyPath,
+                    None,
+                ),
+                Ok(()),
+                "{index} {hash_type}"
+            );
+        }
+
+        let signed = checked(decode_transaction(
+            crate::fixtures::taproot::FULLY_SIGNED_TX,
+        ));
+        let signed_spent = spent_outputs(&signed, &outputs);
+        let signed_precomputed = signed.precompute(&signed_spent).unwrap();
+        for index in 0..outputs.len() {
+            let spending = signed_precomputed.spending_input(index).unwrap();
+            assert_eq!(super::verify_script(spending, ALL), Ok(()), "{index}");
+        }
+    }
+
+    #[test]
+    fn taproot_flag_and_p2sh_wrapping_gate_witness_v1_32_byte_programs() {
+        let (_, output_key) = taproot_keypair(1);
+        let script_pubkey = taproot_script_pubkey(output_key);
+        let no_taproot = super::ScriptFlags {
+            redeem: super::Redeem::P2shAndWitness,
+            ..ALL
+        };
+        assert_eq!(
+            verify_with_witness(&[], 0, &[], &script_pubkey, ALL),
+            Err(super::ScriptError::WitnessProgramWitnessEmpty)
+        );
+        assert_eq!(
+            verify_with_witness(&[], 0, &[], &script_pubkey, no_taproot),
+            Ok(())
+        );
+        assert_eq!(
+            verify_with_witness(&[vec![0xaa]], 0, &[], &script_pubkey, no_taproot),
+            Ok(())
+        );
+        let p2sh_pubkey = p2sh_pubkey(&script_pubkey);
+        let p2sh_sig = push_bytes(&script_pubkey);
+        assert_eq!(
+            verify_with_witness(&[], 0, &p2sh_sig, p2sh_pubkey.as_slice(), ALL),
+            Ok(())
+        );
+        assert_eq!(
+            verify_with_witness(&[vec![0xaa]], 0, &p2sh_sig, p2sh_pubkey.as_slice(), ALL),
+            Ok(())
+        );
+        let mut witness_v2 = vec![super::OP_2, 32];
+        witness_v2.extend_from_slice(&output_key);
+        assert_eq!(verify_with_witness(&[], 0, &[], &witness_v2, ALL), Ok(()));
+    }
+
+    #[test]
+    fn key_path_checks_signature_size_hash_type_annex_and_schnorr_signature() {
+        let (keypair, output_key) = taproot_keypair(2);
+        let script_pubkey = taproot_script_pubkey(output_key);
+        let sign_key_path = |hash_type: u8, annex: Option<&[u8]>, extra_inputs: usize| {
+            let mut inputs = vec![tx_in(
+                crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                &[],
+            )];
+            for extra in 0..extra_inputs {
+                inputs.push(tx_in(
+                    crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
+                        vout: u32::try_from(extra).unwrap(),
+                    },
+                    &[],
+                ));
+            }
+            let tx = checked(
+                crate::transaction::Transaction::new(
+                    2,
+                    inputs,
+                    vec![crate::transaction::TxOut {
+                        value: 100,
+                        script_pubkey: Vec::new(),
+                    }],
+                    0,
+                )
+                .unwrap(),
+            );
+            let outputs = vec![spent_output(200, &script_pubkey); tx.inputs_count().get()];
+            let spent = spent_outputs(&tx, &outputs);
+            let precomputed = tx.precompute(&spent).unwrap();
+            let spending = precomputed.spending_input(extra_inputs).unwrap();
+            let sighash = super::schnorr_signature_hash(
+                spending,
+                super::SchnorrHashType::from_byte(hash_type).unwrap(),
+                super::SchnorrSpend::KeyPath,
+                annex.map(annex_hash),
+            );
+            (tx, outputs, sighash)
+        };
+
+        let (_, _, sighash) = sign_key_path(super::SIGHASH_DEFAULT, None, 0);
+        let sig_default = sign_schnorr(&keypair, sighash.unwrap(), super::SIGHASH_DEFAULT);
+        assert_eq!(sig_default.len(), 64);
+
+        let verify_sig = |items: &[Vec<u8>]| {
+            let tx = checked(
+                crate::transaction::Transaction::new(
+                    2,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                            vout: 0,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: witness(items),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 100,
+                        script_pubkey: Vec::new(),
+                    }],
+                    0,
+                )
+                .unwrap(),
+            );
+            let outputs = [spent_output(200, &script_pubkey)];
+            let spent = spent_outputs(&tx, &outputs);
+            let precomputed = tx.precompute(&spent).unwrap();
+            super::verify_script(precomputed.spending_input(0).unwrap(), ALL)
+        };
+
+        assert_eq!(verify_sig(std::slice::from_ref(&sig_default)), Ok(()));
+
+        for bad_len in [0, 63, 66, super::ELEMENT_SIZE_MAX + 1] {
+            assert_eq!(
+                verify_sig(&[vec![0x50; bad_len]]),
+                Err(super::ScriptError::SchnorrSigSize),
+                "{bad_len}"
+            );
+        }
+
+        for bad_type in [0x00, 0x04, 0x80, 0x84, 0xff] {
+            let mut bad_sig = sig_default.clone();
+            bad_sig.push(bad_type);
+            assert_eq!(
+                verify_sig(&[bad_sig]),
+                Err(super::ScriptError::SchnorrSigHashType),
+                "{bad_type:#04x}"
+            );
+        }
+
+        let mut flipped = sig_default.clone();
+        flipped[0] ^= 1;
+        assert_eq!(verify_sig(&[flipped]), Err(super::ScriptError::SchnorrSig));
+
+        let invalid_pubkey_script = taproot_script_pubkey([0xff; 32]);
+        assert_eq!(
+            verify_with_witness(
+                std::slice::from_ref(&sig_default),
+                0,
+                &[],
+                &invalid_pubkey_script,
+                ALL
+            ),
+            Err(super::ScriptError::SchnorrSig)
+        );
+        let mut sig_bad_type = sig_default.clone();
+        sig_bad_type.push(0x80);
+        assert_eq!(
+            verify_with_witness(&[sig_bad_type], 0, &[], &invalid_pubkey_script, ALL),
+            Err(super::ScriptError::SchnorrSigHashType)
+        );
+
+        let annex = vec![super::ANNEX_TAG, 0x01, 0x02];
+        let (_, _, annex_sighash) = sign_key_path(super::SIGHASH_DEFAULT, Some(&annex), 0);
+        let sig_with_annex = sign_schnorr(&keypair, annex_sighash.unwrap(), super::SIGHASH_DEFAULT);
+        assert_eq!(verify_sig(&[sig_with_annex.clone(), annex.clone()]), Ok(()));
+        assert_eq!(
+            verify_sig(&[sig_default.clone(), annex]),
+            Err(super::ScriptError::SchnorrSig)
+        );
+        assert_eq!(
+            verify_sig(&[sig_with_annex, vec![super::ANNEX_TAG, 0x01, 0x03]]),
+            Err(super::ScriptError::SchnorrSig)
+        );
+
+        let (_, _, out_of_bounds_single) = sign_key_path(super::SIGHASH_SINGLE, None, 1);
+        assert_eq!(out_of_bounds_single, None);
+        let (_, _, out_of_bounds_single_acp) =
+            sign_key_path(super::SIGHASH_SINGLE | super::SIGHASH_ANYONECANPAY, None, 1);
+        assert_eq!(out_of_bounds_single_acp, None);
+    }
+
+    #[test]
+    fn script_path_checks_control_block_size_commitment_and_leaf_version() {
+        let (_, internal_pubkey) = taproot_keypair(3);
+        let script = [super::OP_1];
+        let (script_pubkey, control, _) =
+            taproot_leaf_output(internal_pubkey, super::TAPROOT_LEAF_TAPSCRIPT, &script, &[]);
+        assert_eq!(
+            verify_with_witness(
+                &[script.to_vec(), control.clone()],
+                0,
+                &[],
+                &script_pubkey,
+                ALL
+            ),
+            Ok(())
+        );
+        for bad_size in [0, 32, 34, 64, super::TAPROOT_CONTROL_SIZE_MAX + 32] {
+            assert_eq!(
+                verify_with_witness(
+                    &[script.to_vec(), vec![0xc0; bad_size]],
+                    0,
+                    &[],
+                    &script_pubkey,
+                    ALL
+                ),
+                Err(super::ScriptError::TaprootWrongControlSize),
+                "{bad_size}"
+            );
+        }
+        let max_path = [[0x42; 32]; super::TAPROOT_CONTROL_NODE_COUNT_MAX];
+        let (max_spk, max_control, _) = taproot_leaf_output(
+            internal_pubkey,
+            super::TAPROOT_LEAF_TAPSCRIPT,
+            &script,
+            &max_path,
+        );
+        assert_eq!(max_control.len(), super::TAPROOT_CONTROL_SIZE_MAX);
+        assert_eq!(
+            verify_with_witness(&[script.to_vec(), max_control], 0, &[], &max_spk, ALL),
+            Ok(())
+        );
+
+        let mut wrong_parity = control.clone();
+        wrong_parity[0] ^= 1;
+        assert_eq!(
+            verify_with_witness(
+                &[script.to_vec(), wrong_parity],
+                0,
+                &[],
+                &script_pubkey,
+                ALL
+            ),
+            Err(super::ScriptError::WitnessProgramMismatch)
+        );
+        let mut invalid_internal = control.clone();
+        invalid_internal[1..33].fill(0xff);
+        assert_eq!(
+            verify_with_witness(
+                &[script.to_vec(), invalid_internal],
+                0,
+                &[],
+                &script_pubkey,
+                ALL
+            ),
+            Err(super::ScriptError::WitnessProgramMismatch)
+        );
+        let invalid_output = taproot_script_pubkey([0xff; 32]);
+        assert_eq!(
+            verify_with_witness(&[script.to_vec(), control], 0, &[], &invalid_output, ALL),
+            Err(super::ScriptError::WitnessProgramMismatch)
+        );
+
+        let unknown_version = 0xc2;
+        let bad_script = [super::OP_RETURN];
+        let (unknown_spk, unknown_control, _) =
+            taproot_leaf_output(internal_pubkey, unknown_version, &bad_script, &[]);
+        assert_eq!(
+            verify_with_witness(
+                &[bad_script.to_vec(), unknown_control],
+                0,
+                &[],
+                &unknown_spk,
+                ALL
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn tapscript_op_success_overrides_stack_push_and_trailing_malformed_ops() {
+        let (_, internal_pubkey) = taproot_keypair(4);
+        let run_tapscript = |stack: &[Vec<u8>], script: &[u8]| {
+            let (script_pubkey, control, _) =
+                taproot_leaf_output(internal_pubkey, super::TAPROOT_LEAF_TAPSCRIPT, script, &[]);
+            let mut witness = stack.to_vec();
+            witness.push(script.to_vec());
+            witness.push(control);
+            verify_with_witness(&witness, 0, &[], &script_pubkey, ALL)
+        };
+
+        for opcode in 0..=u8::MAX {
+            let expected_success = matches!(
+                opcode,
+                0x50 | 0x62
+                    | 0x7e..=0x81
+                    | 0x83..=0x86
+                    | 0x89..=0x8a
+                    | 0x8d..=0x8e
+                    | 0x95..=0x99
+                    | 0xbb..=0xfe
+            );
+            assert_eq!(
+                super::is_op_success(opcode),
+                expected_success,
+                "{opcode:#04x}"
+            );
+        }
+
+        let op_success_with_overlimits = [super::OP_0, super::OP_IF, 0x50, super::OP_PUSHDATA1];
+        let mut oversized_stack = vec![Vec::new(); super::STACK_COUNT_MAX + 1];
+        oversized_stack[0] = vec![0xaa; super::ELEMENT_SIZE_MAX + 1];
+        assert_eq!(
+            run_tapscript(&oversized_stack, &op_success_with_overlimits),
+            Ok(())
+        );
+
+        let malformed_before_success = [super::OP_PUSHDATA1, 5, 0x50];
+        assert_eq!(
+            run_tapscript(&[], &malformed_before_success),
+            Err(super::ScriptError::BadOpcode)
+        );
+        assert_eq!(
+            run_tapscript(&[], &[super::OP_VERIF]),
+            Err(super::ScriptError::BadOpcode)
+        );
+        assert_eq!(
+            run_tapscript(&[], &[0xff]),
+            Err(super::ScriptError::BadOpcode)
+        );
+        assert_eq!(
+            run_tapscript(
+                &[],
+                &[
+                    super::OP_0,
+                    super::OP_IF,
+                    0xff,
+                    super::OP_ENDIF,
+                    super::OP_1
+                ]
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn tapscript_removes_script_size_and_op_count_limits_and_enforces_initial_stack_minimalif_and_no_multisig()
+     {
+        let (_, internal_pubkey) = taproot_keypair(5);
+        let run_tapscript = |stack: &[Vec<u8>], script: &[u8]| {
+            let (script_pubkey, control, _) =
+                taproot_leaf_output(internal_pubkey, super::TAPROOT_LEAF_TAPSCRIPT, script, &[]);
+            let mut witness = stack.to_vec();
+            witness.push(script.to_vec());
+            witness.push(control);
+            verify_with_witness(&witness, 0, &[], &script_pubkey, ALL)
+        };
+
+        let mut large_script = vec![super::OP_NOP; super::SCRIPT_SIZE_MAX + 10];
+        for _ in 0..205 {
+            large_script.push(super::OP_1);
+            large_script.push(super::OP_IF);
+        }
+        large_script.extend(std::iter::repeat_n(super::OP_ENDIF, 205));
+        large_script.push(super::OP_1);
+        assert_eq!(run_tapscript(&[], &large_script), Ok(()));
+
+        let mut stack_1000 = vec![Vec::new(); super::STACK_COUNT_MAX];
+        stack_1000[0] = vec![1];
+        let drop_999 = vec![super::OP_DROP; super::STACK_COUNT_MAX - 1];
+        assert_eq!(run_tapscript(&stack_1000, &drop_999), Ok(()));
+
+        let mut stack_1001_with_big_item = vec![Vec::new(); super::STACK_COUNT_MAX + 1];
+        stack_1001_with_big_item[0] = vec![0xaa; super::ELEMENT_SIZE_MAX + 1];
+        assert_eq!(
+            run_tapscript(&stack_1001_with_big_item, &[super::OP_2DROP]),
+            Err(super::ScriptError::StackSize)
+        );
+        assert_eq!(
+            run_tapscript(&[vec![0xaa; super::ELEMENT_SIZE_MAX + 1]], &[super::OP_1]),
+            Err(super::ScriptError::PushSize)
+        );
+        assert_eq!(
+            run_tapscript(&[vec![1], vec![1]], &[]),
+            Err(super::ScriptError::CleanStack)
+        );
+
+        let if_script = [
+            super::OP_IF,
+            super::OP_1,
+            super::OP_ELSE,
+            super::OP_1,
+            super::OP_ENDIF,
+        ];
+        assert_eq!(run_tapscript(&[vec![]], &if_script), Ok(()));
+        assert_eq!(run_tapscript(&[vec![1]], &if_script), Ok(()));
+        for non_minimal in [vec![0], vec![2], vec![0x80], vec![1, 0]] {
+            assert_eq!(
+                run_tapscript(std::slice::from_ref(&non_minimal), &if_script),
+                Err(super::ScriptError::TapscriptMinimalIf),
+                "{non_minimal:?}"
+            );
+        }
+        let notif_script = [
+            super::OP_NOTIF,
+            super::OP_1,
+            super::OP_ELSE,
+            super::OP_0,
+            super::OP_ENDIF,
+        ];
+        assert_eq!(run_tapscript(&[vec![]], &notif_script), Ok(()));
+        assert_eq!(
+            run_tapscript(&[vec![1]], &notif_script),
+            Err(super::ScriptError::EvalFalse)
+        );
+        assert_eq!(
+            run_tapscript(&[vec![2]], &notif_script),
+            Err(super::ScriptError::TapscriptMinimalIf)
+        );
+
+        assert_eq!(
+            run_tapscript(&[], &[super::OP_CHECKMULTISIG]),
+            Err(super::ScriptError::TapscriptCheckMultiSig)
+        );
+        assert_eq!(
+            run_tapscript(&[], &[super::OP_CHECKMULTISIGVERIFY]),
+            Err(super::ScriptError::TapscriptCheckMultiSig)
+        );
+        assert_eq!(
+            run_tapscript(
+                &[],
+                &[
+                    super::OP_0,
+                    super::OP_IF,
+                    super::OP_CHECKMULTISIG,
+                    super::OP_CHECKMULTISIGVERIFY,
+                    super::OP_ENDIF,
+                    super::OP_1,
+                ]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify(&[], &[super::OP_CHECKSIGADD], ALL),
+            Err(super::ScriptError::BadOpcode)
+        );
+        let p2wsh_csa = p2wsh(&[super::OP_CHECKSIGADD]);
+        assert_eq!(
+            verify_with_witness(&[vec![super::OP_CHECKSIGADD]], 0, &[], &p2wsh_csa, ALL),
+            Err(super::ScriptError::BadOpcode)
+        );
+    }
+
+    #[test]
+    fn tapscript_checksig_checksigadd_codeseparator_annex_and_validation_weight_match_bip342() {
+        let (_, internal_pubkey) = taproot_keypair(6);
+        let (signer_kp, signer_pubkey) = taproot_keypair(7);
+
+        let mut script = vec![
+            super::OP_0,
+            super::OP_IF,
+            super::OP_CODESEPARATOR,
+            super::OP_ENDIF,
+        ];
+        script.extend_from_slice(&push_bytes(&signer_pubkey));
+        script.push(super::OP_CHECKSIGVERIFY);
+        script.push(super::OP_CODESEPARATOR);
+        script.push(super::OP_0);
+        script.extend_from_slice(&push_bytes(&signer_pubkey));
+        script.push(super::OP_CHECKSIGADD);
+        script.extend_from_slice(&push_bytes(&signer_pubkey));
+        script.push(super::OP_CHECKSIGADD);
+        script.push(super::OP_1);
+        script.push(super::OP_EQUAL);
+
+        let (script_pubkey, control, tapleaf_hash) =
+            taproot_leaf_output(internal_pubkey, super::TAPROOT_LEAF_TAPSCRIPT, &script, &[]);
+        let mut annex = vec![super::ANNEX_TAG];
+        annex.resize(super::ELEMENT_SIZE_MAX + 1, 0xaa);
+
+        let run = |sig1: Vec<u8>, sig2: Vec<u8>, sig3: Vec<u8>, with_annex: bool| {
+            let mut witness_items = vec![sig3, sig2, sig1, script.clone(), control.clone()];
+            if with_annex {
+                witness_items.push(annex.clone());
+            }
+            verify_with_witness(&witness_items, 1000, &[], &script_pubkey, ALL)
+        };
+
+        let make_sighash = |hash_type: u8, codeseparator_position: u32, annex: Option<&[u8]>| {
+            let spend = core_spend(
+                crate::transaction::Witness::default(),
+                1000,
+                &[],
+                &script_pubkey,
+            );
+            let tx = checked(spend);
+            let outputs = [spent_output(1000, &script_pubkey)];
+            let spent = spent_outputs(&tx, &outputs);
+            let precomputed = tx.precompute(&spent).unwrap();
+            let spending = precomputed.spending_input(0).unwrap();
+            let mut output_hash = None;
+            super::schnorr_signature_hash(
+                spending,
+                super::SchnorrHashType::from_byte(hash_type).unwrap(),
+                super::SchnorrSpend::Tapscript {
+                    tapleaf_hash,
+                    codeseparator_position,
+                    output_hash: &mut output_hash,
+                },
+                annex.map(annex_hash),
+            )
+            .unwrap()
+        };
+
+        let sig_before_sep = sign_schnorr(
+            &signer_kp,
+            make_sighash(
+                super::SIGHASH_DEFAULT,
+                super::CODESEPARATOR_POSITION_NONE,
+                Some(&annex),
+            ),
+            super::SIGHASH_DEFAULT,
+        );
+        let sig_after_sep = sign_schnorr(
+            &signer_kp,
+            make_sighash(super::SIGHASH_SINGLE, 6, Some(&annex)),
+            super::SIGHASH_SINGLE,
+        );
+        assert_eq!(
+            run(
+                sig_before_sep.clone(),
+                sig_after_sep.clone(),
+                Vec::new(),
+                true
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            run(
+                sig_before_sep.clone(),
+                sig_after_sep.clone(),
+                Vec::new(),
+                false
+            ),
+            Err(super::ScriptError::SchnorrSig)
+        );
+
+        let wrong_sep_sig = sign_schnorr(
+            &signer_kp,
+            make_sighash(super::SIGHASH_SINGLE, 5, Some(&annex)),
+            super::SIGHASH_SINGLE,
+        );
+        assert_eq!(
+            run(sig_before_sep.clone(), wrong_sep_sig, Vec::new(), true),
+            Err(super::ScriptError::SchnorrSig)
+        );
+        assert_eq!(
+            run(Vec::new(), sig_after_sep.clone(), Vec::new(), true),
+            Err(super::ScriptError::CheckSigVerify)
+        );
+        assert_eq!(
+            run(sig_before_sep, sig_after_sep, vec![0xaa], true),
+            Err(super::ScriptError::SchnorrSigSize)
+        );
+
+        let bad_num_script = [super::OP_CHECKSIGADD];
+        let (bad_num_spk, bad_num_control, _) = taproot_leaf_output(
+            internal_pubkey,
+            super::TAPROOT_LEAF_TAPSCRIPT,
+            &bad_num_script,
+            &[],
+        );
+        assert_eq!(
+            verify_with_witness(
+                &[
+                    Vec::new(),
+                    vec![1; 5],
+                    signer_pubkey.to_vec(),
+                    bad_num_script.to_vec(),
+                    bad_num_control,
+                ],
+                0,
+                &[],
+                &bad_num_spk,
+                ALL
+            ),
+            Err(super::ScriptError::ScriptNum)
+        );
+
+        let two_sig_script = vec![
+            super::OP_1,
+            super::OP_CHECKSIGVERIFY,
+            super::OP_1,
+            super::OP_CHECKSIGVERIFY,
+            super::OP_1,
+        ];
+        let (budget_spk, budget_control, _) = taproot_leaf_output(
+            internal_pubkey,
+            super::TAPROOT_LEAF_TAPSCRIPT,
+            &two_sig_script,
+            &[],
+        );
+        let witness_with_pad = |sig_len: usize, extra_annex: Option<&[u8]>| {
+            let mut items = vec![
+                vec![1; sig_len],
+                vec![1],
+                two_sig_script.clone(),
+                budget_control.clone(),
+            ];
+            if let Some(annex_bytes) = extra_annex {
+                items.push(annex_bytes.to_vec());
+            }
+            items
+        };
+        let witness_49 = witness_with_pad(5, None);
+        assert_eq!(witness(&witness_49).encoded_size(), 49);
+        assert_eq!(
+            verify_with_witness(&witness_49, 0, &[], &budget_spk, ALL),
+            Err(super::ScriptError::TapscriptValidationWeight)
+        );
+        let witness_50 = witness_with_pad(6, None);
+        assert_eq!(witness(&witness_50).encoded_size(), 50);
+        assert_eq!(
+            verify_with_witness(&witness_50, 0, &[], &budget_spk, ALL),
+            Ok(())
+        );
+        let witness_annex_49 = witness_with_pad(1, Some(&[super::ANNEX_TAG, 0, 0]));
+        assert_eq!(witness(&witness_annex_49).encoded_size(), 49);
+        assert_eq!(
+            verify_with_witness(&witness_annex_49, 0, &[], &budget_spk, ALL),
+            Err(super::ScriptError::TapscriptValidationWeight)
+        );
+        let witness_annex_50 = witness_with_pad(1, Some(&[super::ANNEX_TAG, 0, 0, 0]));
+        assert_eq!(witness(&witness_annex_50).encoded_size(), 50);
+        assert_eq!(
+            verify_with_witness(&witness_annex_50, 0, &[], &budget_spk, ALL),
+            Ok(())
+        );
+
+        let weight_before_empty_pubkey = vec![
+            super::OP_1,
+            super::OP_CHECKSIGVERIFY,
+            super::OP_0,
+            super::OP_CHECKSIG,
+        ];
+        let (empty_pk_spk, empty_pk_control, _) = taproot_leaf_output(
+            internal_pubkey,
+            super::TAPROOT_LEAF_TAPSCRIPT,
+            &weight_before_empty_pubkey,
+            &[],
+        );
+        let exhausted_empty_pk = vec![
+            vec![1],
+            vec![1],
+            weight_before_empty_pubkey,
+            empty_pk_control,
+        ];
+        assert_eq!(
+            verify_with_witness(&exhausted_empty_pk, 0, &[], &empty_pk_spk, ALL),
+            Err(super::ScriptError::TapscriptValidationWeight)
+        );
+
+        let empty_sig_script = vec![
+            super::OP_0,
+            super::OP_1,
+            super::OP_CHECKSIG,
+            super::OP_DROP,
+            super::OP_0,
+            super::OP_1,
+            super::OP_CHECKSIG,
+            super::OP_DROP,
+            super::OP_0,
+            super::OP_1,
+            super::OP_CHECKSIG,
+            super::OP_DROP,
+            super::OP_1,
+        ];
+        let (empty_spk, empty_control, _) = taproot_leaf_output(
+            internal_pubkey,
+            super::TAPROOT_LEAF_TAPSCRIPT,
+            &empty_sig_script,
+            &[],
+        );
+        assert_eq!(
+            verify_with_witness(&[empty_sig_script, empty_control], 0, &[], &empty_spk, ALL),
+            Ok(())
+        );
+
+        let spend = core_spend(
+            crate::transaction::Witness::default(),
+            1000,
+            &[],
+            &script_pubkey,
+        );
+        let tx = checked(spend);
+        let outputs = [spent_output(1000, &script_pubkey)];
+        let spent = spent_outputs(&tx, &outputs);
+        let precomputed = tx.precompute(&spent).unwrap();
+        let spending = precomputed.spending_input(0).unwrap();
+        let expected_tap_sighash =
+            |spend_type: u8, annex_bytes: Option<&[u8]>, tapscript_ext: Option<([u8; 32], u32)>| {
+                let tag_hash = bitcoin_hashes::sha256::Hash::hash(b"TapSighash").to_byte_array();
+                let mut preimage = Vec::new();
+                preimage.extend_from_slice(&tag_hash);
+                preimage.extend_from_slice(&tag_hash);
+                preimage.push(0);
+                preimage.push(0);
+                preimage.extend_from_slice(&tx.version().to_le_bytes());
+                preimage.extend_from_slice(&tx.lock_time().to_u32().to_le_bytes());
+                preimage.extend_from_slice(&precomputed.prevouts_sha256());
+                preimage.extend_from_slice(&precomputed.spent_amounts_sha256());
+                preimage.extend_from_slice(&precomputed.spent_scripts_sha256());
+                preimage.extend_from_slice(&precomputed.sequences_sha256());
+                preimage.extend_from_slice(&precomputed.outputs_sha256());
+                preimage.push(spend_type);
+                preimage.extend_from_slice(&0_u32.to_le_bytes());
+                if let Some(annex_bytes) = annex_bytes {
+                    preimage.extend_from_slice(&annex_hash(annex_bytes));
+                }
+                if let Some((leaf, codesep)) = tapscript_ext {
+                    preimage.extend_from_slice(&leaf);
+                    preimage.push(0);
+                    preimage.extend_from_slice(&codesep.to_le_bytes());
+                }
+                bitcoin_hashes::sha256::Hash::hash(&preimage).to_byte_array()
+            };
+        let default_hash_type = super::SchnorrHashType::from_byte(super::SIGHASH_DEFAULT).unwrap();
+        let mut cached_output_hash = None;
+        assert_eq!(
+            super::schnorr_signature_hash(
+                spending,
+                default_hash_type,
+                super::SchnorrSpend::KeyPath,
+                Some(annex_hash(&annex)),
+            ),
+            Some(expected_tap_sighash(1, Some(&annex), None))
+        );
+        assert_eq!(
+            super::schnorr_signature_hash(
+                spending,
+                default_hash_type,
+                super::SchnorrSpend::Tapscript {
+                    tapleaf_hash,
+                    codeseparator_position: 6,
+                    output_hash: &mut cached_output_hash,
+                },
+                None,
+            ),
+            Some(expected_tap_sighash(2, None, Some((tapleaf_hash, 6))))
+        );
+        assert_eq!(
+            super::schnorr_signature_hash(
+                spending,
+                default_hash_type,
+                super::SchnorrSpend::Tapscript {
+                    tapleaf_hash,
+                    codeseparator_position: 6,
+                    output_hash: &mut cached_output_hash,
+                },
+                Some(annex_hash(&annex)),
+            ),
+            Some(expected_tap_sighash(
+                3,
+                Some(&annex),
+                Some((tapleaf_hash, 6))
+            ))
         );
     }
 }

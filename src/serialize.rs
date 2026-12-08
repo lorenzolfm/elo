@@ -110,28 +110,48 @@ pub(crate) fn compact_size_length(value: usize) -> usize {
     length
 }
 
-pub(crate) fn write_compact_size(out: &mut Vec<u8>, value: usize) {
-    assert!(u32::try_from(value).is_ok_and(|narrow| narrow <= COMPACT_SIZE_MAX));
-    let start = out.len();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactSizeBytes {
+    One([u8; 1]),
+    Three([u8; 3]),
+    Five([u8; 5]),
+}
 
-    match value {
-        0..0xfd => {
-            let byte = u8::try_from(value).expect("the value is below 0xfd");
-            byte.encode(out);
-        }
-        0xfd..=0xffff => {
-            out.push(0xfd);
-            u16::try_from(value)
-                .expect("the value fits in two bytes")
-                .encode(out);
-        }
-        _ => {
-            out.push(0xfe);
-            u32::try_from(value)
-                .expect("COMPACT_SIZE_MAX fits in four bytes")
-                .encode(out);
+impl CompactSizeBytes {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            CompactSizeBytes::One(bytes) => bytes,
+            CompactSizeBytes::Three(bytes) => bytes,
+            CompactSizeBytes::Five(bytes) => bytes,
         }
     }
+}
+
+pub(crate) fn encode_compact_size(value: usize) -> CompactSizeBytes {
+    assert!(u32::try_from(value).is_ok_and(|narrow| narrow <= COMPACT_SIZE_MAX));
+    let encoded = match value {
+        0..0xfd => CompactSizeBytes::One([u8::try_from(value).expect("the value is below 0xfd")]),
+        0xfd..=0xffff => {
+            let [b0, b1] = u16::try_from(value)
+                .expect("the value fits in two bytes")
+                .to_le_bytes();
+            CompactSizeBytes::Three([0xfd, b0, b1])
+        }
+        _ => {
+            let [b0, b1, b2, b3] = u32::try_from(value)
+                .expect("COMPACT_SIZE_MAX fits in four bytes")
+                .to_le_bytes();
+            CompactSizeBytes::Five([0xfe, b0, b1, b2, b3])
+        }
+    };
+    assert_eq!(encoded.as_slice().len(), compact_size_length(value));
+    encoded
+}
+
+pub(crate) fn write_compact_size(out: &mut Vec<u8>, value: usize) {
+    let start = out.len();
+    let encoded = encode_compact_size(value);
+    out.extend_from_slice(encoded.as_slice());
     assert_eq!(out.len() - start, compact_size_length(value));
 }
 

@@ -1,4 +1,5 @@
 use crate::serialize::{Decode, Encode};
+use bitcoin_hashes::HashEngine;
 
 const WITNESS_MARKER: u8 = 0x00;
 
@@ -226,6 +227,12 @@ impl SpendableScript {
     }
 }
 
+impl Encode for SpendableScript {
+    fn encode(&self, out: &mut Vec<u8>) {
+        crate::serialize::write_string(out, self.as_slice());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspendableScript(Vec<u8>);
 
@@ -260,6 +267,13 @@ impl SpendableOutput {
     }
 }
 
+impl Encode for SpendableOutput {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.value.encode(out);
+        self.script_pubkey.encode(out);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnspendableOutput {
     value: Amount,
@@ -275,18 +289,22 @@ pub(crate) enum CheckedOutput {
 impl Encode for CheckedOutput {
     fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        let (value, script_pubkey) = match self {
-            CheckedOutput::Spendable(output) => (output.value, output.script_pubkey.as_slice()),
-            CheckedOutput::Unspendable(output) => (output.value, output.script_pubkey.as_slice()),
+        let script_len = match self {
+            CheckedOutput::Spendable(output) => {
+                output.encode(out);
+                output.script_pubkey.as_slice().len()
+            }
+            CheckedOutput::Unspendable(output) => {
+                let script_pubkey = output.script_pubkey.as_slice();
+                assert!(script_pubkey.len() <= BLOCK_BASE_SIZE_MAX);
+                output.value.encode(out);
+                crate::serialize::write_string(out, script_pubkey);
+                script_pubkey.len()
+            }
         };
-        assert!(script_pubkey.len() <= BLOCK_BASE_SIZE_MAX);
-        value.encode(out);
-        crate::serialize::write_string(out, script_pubkey);
         assert_eq!(
             out.len() - start,
-            size_of::<i64>()
-                + crate::serialize::compact_size_length(script_pubkey.len())
-                + script_pubkey.len()
+            size_of::<i64>() + crate::serialize::compact_size_length(script_len) + script_len
         );
     }
 }
@@ -334,6 +352,18 @@ enum WitnessStack {
     },
 }
 
+impl WitnessStack {
+    fn encoded_size(&self) -> usize {
+        match self {
+            WitnessStack::Empty => 1,
+            WitnessStack::NonEmpty { count, bytes } => {
+                assert!(bytes.len() >= count.get());
+                crate::serialize::compact_size_length(count.get()) + bytes.len()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Witness(WitnessStack);
 
@@ -355,14 +385,8 @@ impl Witness {
         }
     }
 
-    fn encoded_size(&self) -> usize {
-        match &self.0 {
-            WitnessStack::Empty => 1,
-            WitnessStack::NonEmpty { count, bytes } => {
-                assert!(bytes.len() >= count.get());
-                crate::serialize::compact_size_length(count.get()) + bytes.len()
-            }
-        }
+    pub(crate) fn encoded_size(&self) -> usize {
+        self.0.encoded_size()
     }
 }
 
@@ -390,7 +414,7 @@ impl CheckedWitness {
         assert!(bytes.len() <= BLOCK_WEIGHT_MAX);
         let mut input = bytes.as_slice();
         let items: Vec<&[u8]> = (0..count.get())
-            .map_while(|_| crate::serialize::read_bytes(&mut input).ok())
+            .map(|_| crate::serialize::read_bytes(&mut input).expect("validated witness stack"))
             .collect();
         assert_eq!(items.len(), count.get());
         assert!(input.is_empty());
@@ -410,6 +434,10 @@ impl CheckedWitness {
         }
         assert!(input.is_empty());
         Some(last)
+    }
+
+    pub(crate) fn encoded_size(&self) -> usize {
+        self.0.encoded_size()
     }
 }
 
@@ -590,12 +618,11 @@ mod lock_time {
 
     impl LockTime {
         pub(crate) fn from_u32(lock_time: u32) -> LockTime {
-            let kind = match std::num::NonZeroU32::new(lock_time) {
+            LockTime(match std::num::NonZeroU32::new(lock_time) {
                 None => Kind::Unlocked,
                 Some(value) if value.get() < super::LOCK_TIME_THRESHOLD => Kind::Height(value),
                 Some(value) => Kind::Time(value.get()),
-            };
-            LockTime(kind)
+            })
         }
 
         pub(crate) fn to_u32(self) -> u32 {
@@ -671,61 +698,129 @@ pub(crate) struct Transaction {
     lock_time: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct SpentOutput<'a> {
     outpoint: NonNullOutPoint,
     output: &'a SpendableOutput,
 }
 
+#[cfg_attr(not(test), expect(dead_code))]
 impl<'a> SpentOutput<'a> {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn new(outpoint: NonNullOutPoint, output: &'a SpendableOutput) -> SpentOutput<'a> {
         SpentOutput { outpoint, output }
     }
 }
 
+#[derive(Clone, Debug)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) struct PrecomputedTransactionData<'a> {
+    transaction: &'a CheckedRegularTransaction,
+    spent_outputs: &'a [SpentOutput<'a>],
+    prevouts_sha256: [u8; 32],
+    sequences_sha256: [u8; 32],
+    outputs_sha256: [u8; 32],
+    spent_amounts_sha256: [u8; 32],
+    spent_scripts_sha256: [u8; 32],
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl<'a> PrecomputedTransactionData<'a> {
+    pub(crate) fn spending_input<'b>(&'b self, index: usize) -> Option<SpendingInput<'b>> {
+        assert_eq!(
+            self.spent_outputs.len(),
+            self.transaction.inputs_count().get()
+        );
+        (index < self.spent_outputs.len()).then_some(SpendingInput {
+            precomputed: self,
+            index,
+        })
+    }
+
+    pub(crate) fn prevouts_sha256(&self) -> [u8; 32] {
+        self.prevouts_sha256
+    }
+
+    pub(crate) fn sequences_sha256(&self) -> [u8; 32] {
+        self.sequences_sha256
+    }
+
+    pub(crate) fn outputs_sha256(&self) -> [u8; 32] {
+        self.outputs_sha256
+    }
+
+    pub(crate) fn spent_amounts_sha256(&self) -> [u8; 32] {
+        self.spent_amounts_sha256
+    }
+
+    pub(crate) fn spent_scripts_sha256(&self) -> [u8; 32] {
+        self.spent_scripts_sha256
+    }
+
+    pub(crate) fn prevouts_sha256d(&self) -> [u8; 32] {
+        bitcoin_hashes::sha256::Hash::hash(&self.prevouts_sha256).to_byte_array()
+    }
+
+    pub(crate) fn sequences_sha256d(&self) -> [u8; 32] {
+        bitcoin_hashes::sha256::Hash::hash(&self.sequences_sha256).to_byte_array()
+    }
+
+    pub(crate) fn outputs_sha256d(&self) -> [u8; 32] {
+        bitcoin_hashes::sha256::Hash::hash(&self.outputs_sha256).to_byte_array()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpendingInput<'a> {
-    transaction: &'a CheckedRegularTransaction,
+    precomputed: &'a PrecomputedTransactionData<'a>,
     index: usize,
-    spent_output: &'a SpendableOutput,
 }
 
 impl<'a> SpendingInput<'a> {
+    pub(crate) fn precomputed(self) -> &'a PrecomputedTransactionData<'a> {
+        self.precomputed
+    }
+
     pub(crate) fn transaction(self) -> &'a CheckedRegularTransaction {
-        self.transaction
+        self.precomputed.transaction
     }
 
     pub(crate) fn index(self) -> usize {
-        assert!(self.index < self.transaction.inputs_count().get());
+        assert_eq!(
+            self.precomputed.spent_outputs.len(),
+            self.precomputed.transaction.inputs_count().get()
+        );
+        assert!(self.index < self.precomputed.spent_outputs.len());
         self.index
     }
 
     pub(crate) fn input(self) -> &'a RegularTxIn {
         let index = self.index();
         match index.checked_sub(1) {
-            None => &self.transaction.first_input,
+            None => &self.precomputed.transaction.first_input,
             Some(rest_index) => {
-                assert!(rest_index < self.transaction.rest_inputs.len());
-                &self.transaction.rest_inputs[rest_index]
+                assert!(rest_index < self.precomputed.transaction.rest_inputs.len());
+                &self.precomputed.transaction.rest_inputs[rest_index]
             }
         }
     }
 
     pub(crate) fn spent_output(self) -> &'a SpendableOutput {
-        self.spent_output
+        let spent = self.precomputed.spent_outputs[self.index()];
+        assert_eq!(spent.outpoint, self.input().previous_output());
+        spent.output
     }
 
     pub(crate) fn check_lock_time(self, required: LockTime) -> bool {
-        self.transaction.lock_time.satisfies(required) && self.input().sequence != SEQUENCE_FINAL
+        self.precomputed.transaction.lock_time.satisfies(required)
+            && self.input().sequence != SEQUENCE_FINAL
     }
 
     pub(crate) fn check_sequence(self, required: RelativeLockTime) -> bool {
         let actual = sequence_relative_lock_time(self.input().sequence);
         match required {
             RelativeLockTime::Disabled => true,
-            _ if self.transaction.version < 2 => false,
+            _ if self.precomputed.transaction.version < 2 => false,
             RelativeLockTime::Blocks(required) => {
                 matches!(actual, RelativeLockTime::Blocks(actual) if required <= actual)
             }
@@ -753,21 +848,6 @@ pub(crate) struct CheckedCoinbase {
     sequence: u32,
 }
 
-#[derive(Clone, Debug, Default)]
-struct WitnessV0Hashes {
-    prevouts: std::sync::OnceLock<[u8; 32]>,
-    sequences: std::sync::OnceLock<[u8; 32]>,
-    outputs: std::sync::OnceLock<[u8; 32]>,
-}
-
-impl PartialEq for WitnessV0Hashes {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for WitnessV0Hashes {}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedRegularTransaction {
     version: u32,
@@ -778,7 +858,6 @@ pub(crate) struct CheckedRegularTransaction {
     value_out: Amount,
     legacy_sigop_count: usize,
     lock_time: LockTime,
-    witness_v0_hashes: WitnessV0Hashes,
 }
 
 #[cfg(test)]
@@ -1031,7 +1110,6 @@ impl Transaction {
             value_out,
             legacy_sigop_count,
             lock_time,
-            witness_v0_hashes: WitnessV0Hashes::default(),
         })
     }
 
@@ -1154,24 +1232,52 @@ impl CheckedRegularTransaction {
         self.version
     }
 
-    fn input_at(&self, index: usize) -> Option<&RegularTxIn> {
-        match index.checked_sub(1) {
-            None => Some(&self.first_input),
-            Some(rest_index) => self.rest_inputs.get(rest_index),
-        }
-    }
-
     #[cfg_attr(not(test), expect(dead_code))]
-    pub(crate) fn spending_input<'a>(
+    pub(crate) fn precompute<'a>(
         &'a self,
-        index: usize,
-        spent: SpentOutput<'a>,
-    ) -> Option<SpendingInput<'a>> {
-        let input = self.input_at(index)?;
-        (input.previous_output() == spent.outpoint).then_some(SpendingInput {
+        spent_outputs: &'a [SpentOutput<'a>],
+    ) -> Option<PrecomputedTransactionData<'a>> {
+        if spent_outputs.len() != self.inputs_count().get() {
+            return None;
+        }
+        assert!(spent_outputs.len() <= TX_INPUTS_COUNT_MAX);
+        assert!(self.outputs().len().get() <= TX_OUTPUTS_COUNT_MAX);
+        let mut prevouts = bitcoin_hashes::sha256::HashEngine::new();
+        let mut sequences = bitcoin_hashes::sha256::HashEngine::new();
+        let mut spent_amounts = bitcoin_hashes::sha256::HashEngine::new();
+        let mut spent_scripts = bitcoin_hashes::sha256::HashEngine::new();
+        let mut buffer = Vec::new();
+        for (input, spent) in self.inputs().zip(spent_outputs) {
+            if input.previous_output() != spent.outpoint {
+                return None;
+            }
+            buffer.clear();
+            input.previous_output().encode(&mut buffer);
+            prevouts.input(&buffer);
+            sequences.input(&input.sequence().to_le_bytes());
+            buffer.clear();
+            spent.output.value().encode(&mut buffer);
+            spent_amounts.input(&buffer);
+            buffer.clear();
+            spent.output.script_pubkey().encode(&mut buffer);
+            spent_scripts.input(&buffer);
+        }
+        let mut outputs = bitcoin_hashes::sha256::HashEngine::new();
+        for output in self.outputs().iter() {
+            buffer.clear();
+            output.encode(&mut buffer);
+            outputs.input(&buffer);
+        }
+        Some(PrecomputedTransactionData {
             transaction: self,
-            index,
-            spent_output: spent.output,
+            spent_outputs,
+            prevouts_sha256: bitcoin_hashes::sha256::Hash::from_engine(prevouts).to_byte_array(),
+            sequences_sha256: bitcoin_hashes::sha256::Hash::from_engine(sequences).to_byte_array(),
+            outputs_sha256: bitcoin_hashes::sha256::Hash::from_engine(outputs).to_byte_array(),
+            spent_amounts_sha256: bitcoin_hashes::sha256::Hash::from_engine(spent_amounts)
+                .to_byte_array(),
+            spent_scripts_sha256: bitcoin_hashes::sha256::Hash::from_engine(spent_scripts)
+                .to_byte_array(),
         })
     }
 
@@ -1209,41 +1315,6 @@ impl CheckedRegularTransaction {
         self.lock_time.is_final(height, time)
             || self.inputs().all(|input| input.sequence == SEQUENCE_FINAL)
     }
-
-    pub(crate) fn hash_prevouts(&self) -> [u8; 32] {
-        *self.witness_v0_hashes.prevouts.get_or_init(|| {
-            hash_each(self.inputs(), |input, out| {
-                input.previous_output().encode(out);
-            })
-        })
-    }
-
-    pub(crate) fn hash_sequence(&self) -> [u8; 32] {
-        *self.witness_v0_hashes.sequences.get_or_init(|| {
-            hash_each(self.inputs(), |input, out| {
-                input.sequence().encode(out);
-            })
-        })
-    }
-
-    pub(crate) fn hash_outputs(&self) -> [u8; 32] {
-        *self
-            .witness_v0_hashes
-            .outputs
-            .get_or_init(|| hash_each(self.outputs().iter(), CheckedOutput::encode))
-    }
-}
-
-fn hash_each<T>(items: impl Iterator<Item = T>, encode: impl Fn(T, &mut Vec<u8>)) -> [u8; 32] {
-    use bitcoin_hashes::HashEngine as _;
-    let mut engine = bitcoin_hashes::sha256d::HashEngine::new();
-    let mut bytes = Vec::new();
-    for item in items {
-        bytes.clear();
-        encode(item, &mut bytes);
-        engine.input(&bytes);
-    }
-    engine.finalize().to_byte_array()
 }
 
 #[cfg(test)]
@@ -1323,7 +1394,9 @@ fn witness_v0_sigops(script: &[u8], witness: &CheckedWitness) -> usize {
             })
         }
         Some(
-            crate::script::WitnessProgram::WrongLength | crate::script::WitnessProgram::Upgradable,
+            crate::script::WitnessProgram::WrongLength
+            | crate::script::WitnessProgram::Taproot(_)
+            | crate::script::WitnessProgram::Upgradable,
         )
         | None => 0,
     };
@@ -1790,37 +1863,6 @@ mod tests {
         assert_eq!(
             check(&oversize),
             Err(super::TransactionError::BaseSizeTooLarge)
-        );
-
-        let with_witness_item = |length: usize| {
-            let mut raw = Vec::with_capacity(1 + 5 + length);
-            crate::serialize::write_compact_size(&mut raw, 1);
-            crate::serialize::write_compact_size(&mut raw, length);
-            raw.resize(raw.len() + length, 0xaa);
-            let mut input = tx_in(outpoint(1, 0), Vec::new(), super::SEQUENCE_FINAL);
-            input.witness = super::Witness::decode(&mut raw.as_slice()).unwrap();
-            transaction(vec![input], vec![tx_out(0, Vec::new())], 0)
-        };
-        let sample_witness = with_witness_item(0x1_0000);
-        let sample_weight = sample_witness.size_without_witness() * super::WITNESS_SCALE_FACTOR
-            + sample_witness.witness_bytes();
-        let extra_witness = super::BLOCK_WEIGHT_MAX - sample_weight;
-        let at_weight_limit = with_witness_item(0x1_0000 + extra_witness);
-        assert_eq!(
-            at_weight_limit.size_without_witness() * super::WITNESS_SCALE_FACTOR
-                + at_weight_limit.witness_bytes(),
-            super::BLOCK_WEIGHT_MAX
-        );
-        assert_eq!(check(&at_weight_limit), Ok(()));
-        let over_weight_limit = with_witness_item(0x1_0000 + extra_witness + 1);
-        assert_eq!(
-            over_weight_limit.size_without_witness() * super::WITNESS_SCALE_FACTOR
-                + over_weight_limit.witness_bytes(),
-            super::BLOCK_WEIGHT_MAX + 1
-        );
-        assert_eq!(
-            check(&over_weight_limit),
-            Err(super::TransactionError::WeightTooLarge)
         );
 
         assert_eq!(
@@ -2434,37 +2476,70 @@ mod tests {
         )
     }
 
+    fn spent_outputs<'a>(
+        transaction: &super::CheckedRegularTransaction,
+        outputs: &'a [super::SpendableOutput],
+    ) -> Vec<super::SpentOutput<'a>> {
+        transaction
+            .inputs()
+            .zip(outputs)
+            .map(|(input, output)| super::SpentOutput::new(input.previous_output(), output))
+            .collect()
+    }
+
     #[test]
-    fn spending_input_needs_an_input_at_its_index_and_keeps_the_output_it_spends() {
+    fn regular_transaction_refuses_weight_above_block_weight_max() {
+        let make = |witness_item_size: usize| {
+            let mut witness_bytes = Vec::new();
+            crate::serialize::write_compact_size(&mut witness_bytes, 1);
+            crate::serialize::write_compact_size(&mut witness_bytes, witness_item_size);
+            witness_bytes.resize(witness_bytes.len() + witness_item_size, 0xaa);
+            let mut input = tx_in(outpoint(1, 0), Vec::new(), 0);
+            input.witness = super::Witness::decode(&mut witness_bytes.as_slice()).unwrap();
+            transaction(vec![input], vec![tx_out(0, vec![0x51; 999_000])], 0)
+        };
+        let sample = make(1_000);
+        let weight =
+            sample.size_without_witness() * super::WITNESS_SCALE_FACTOR + sample.witness_bytes();
+        let extra = super::BLOCK_WEIGHT_MAX - weight;
+        assert!(make(1_000 + extra).check().is_ok());
+        assert_eq!(
+            make(1_000 + extra + 1).check(),
+            Err(super::TransactionError::WeightTooLarge)
+        );
+    }
+
+    #[test]
+    fn spending_input_needs_a_matching_spent_output_for_every_input_and_an_index_in_range() {
         let transaction = spending(1, 0, &[10, 11, 12]);
-        let spent = spent_output(7);
-        for index in 0..3 {
-            let matched =
-                super::NonNullOutPoint::new(outpoint(1, u32::try_from(index).unwrap())).unwrap();
-            let spending = transaction
-                .spending_input(index, super::SpentOutput::new(matched, &spent))
-                .unwrap();
+        let outputs = [spent_output(7), spent_output(8), spent_output(9)];
+        let spent = spent_outputs(&transaction, &outputs);
+        assert!(transaction.precompute(&spent[..2]).is_none());
+        let extra_output = spent_output(10);
+        let mut extra = spent.clone();
+        extra.push(super::SpentOutput::new(
+            super::NonNullOutPoint::new(outpoint(1, 3)).unwrap(),
+            &extra_output,
+        ));
+        assert!(transaction.precompute(&extra).is_none());
+        let mut swapped = spent.clone();
+        swapped.swap(0, 1);
+        assert!(transaction.precompute(&swapped).is_none());
+        let precomputed = transaction.precompute(&spent).unwrap();
+        for (index, expected_spent) in outputs.iter().enumerate() {
+            let spending = precomputed.spending_input(index).unwrap();
             assert_eq!(spending.index(), index);
             assert_eq!(
                 spending.input().sequence(),
                 10 + u32::try_from(index).unwrap()
             );
-            assert_eq!(spending.input().previous_output(), matched);
-            assert_eq!(spending.spent_output(), &spent);
-            let wrong = super::NonNullOutPoint::new(outpoint(1, u32::try_from(index + 1).unwrap()))
-                .unwrap();
-            assert!(
-                transaction
-                    .spending_input(index, super::SpentOutput::new(wrong, &spent))
-                    .is_none()
+            assert_eq!(
+                spending.input().previous_output(),
+                super::NonNullOutPoint::new(outpoint(1, u32::try_from(index).unwrap())).unwrap()
             );
+            assert_eq!(spending.spent_output(), expected_spent);
         }
-        let first = super::NonNullOutPoint::new(outpoint(1, 0)).unwrap();
-        assert!(
-            transaction
-                .spending_input(3, super::SpentOutput::new(first, &spent))
-                .is_none()
-        );
+        assert!(precomputed.spending_input(3).is_none());
     }
 
     #[test]
@@ -2511,72 +2586,16 @@ mod tests {
     }
 
     #[test]
-    fn witness_v0_hashes_match_encoded_fields_are_cached_and_ignore_cache_state_in_equality() {
-        let inputs = vec![
-            tx_in(outpoint(1, 0), Vec::new(), 10),
-            tx_in(outpoint(2, 3), Vec::new(), 20),
-        ];
-        let outputs = vec![
-            tx_out(5, vec![crate::script::OP_1]),
-            tx_out(6, vec![crate::script::OP_RETURN, 1, 0xaa]),
-        ];
-        let transaction = super::Transaction::new(2, inputs.clone(), outputs.clone(), 0).unwrap();
-        let checked = super::HashedTransaction::new(transaction)
-            .into_checked_regular(&mut std::collections::HashSet::new())
-            .unwrap();
-        let uncached = checked.clone();
-
-        assert!(checked.witness_v0_hashes.prevouts.get().is_none());
-        assert!(checked.witness_v0_hashes.sequences.get().is_none());
-        assert!(checked.witness_v0_hashes.outputs.get().is_none());
-
-        let mut prevouts_bytes = Vec::new();
-        let mut sequences_bytes = Vec::new();
-        for input in &inputs {
-            input.previous_output.encode(&mut prevouts_bytes);
-            input.sequence.encode(&mut sequences_bytes);
-        }
-        let mut outputs_bytes = Vec::new();
-        for output in &outputs {
-            output.encode(&mut outputs_bytes);
-        }
-        let expected_prevouts =
-            bitcoin_hashes::sha256d::Hash::hash(&prevouts_bytes).to_byte_array();
-        let expected_sequences =
-            bitcoin_hashes::sha256d::Hash::hash(&sequences_bytes).to_byte_array();
-        let expected_outputs = bitcoin_hashes::sha256d::Hash::hash(&outputs_bytes).to_byte_array();
-
-        assert_eq!(checked.hash_prevouts(), expected_prevouts);
-        assert_eq!(checked.hash_sequence(), expected_sequences);
-        assert_eq!(checked.hash_outputs(), expected_outputs);
-        assert_eq!(
-            checked.witness_v0_hashes.prevouts.get(),
-            Some(&expected_prevouts)
-        );
-        assert_eq!(
-            checked.witness_v0_hashes.sequences.get(),
-            Some(&expected_sequences)
-        );
-        assert_eq!(
-            checked.witness_v0_hashes.outputs.get(),
-            Some(&expected_outputs)
-        );
-        assert!(uncached.witness_v0_hashes.prevouts.get().is_none());
-        assert_eq!(checked, uncached);
-        assert_eq!(checked.hash_prevouts(), expected_prevouts);
-        assert_eq!(checked.hash_sequence(), expected_sequences);
-        assert_eq!(checked.hash_outputs(), expected_outputs);
-    }
-
-    #[test]
     fn check_lock_time_needs_the_same_kind_a_lower_value_and_an_open_sequence() {
         let check = |transaction_lock_time: u32, sequence: u32, required: u32| {
             let transaction =
                 spending(1, transaction_lock_time, &[super::SEQUENCE_FINAL, sequence]);
-            let spent = spent_output(0);
-            let outpoint = transaction.inputs().nth(1).unwrap().previous_output();
+            let outputs = [spent_output(0), spent_output(0)];
+            let spent = spent_outputs(&transaction, &outputs);
             transaction
-                .spending_input(1, super::SpentOutput::new(outpoint, &spent))
+                .precompute(&spent)
+                .unwrap()
+                .spending_input(1)
                 .unwrap()
                 .check_lock_time(super::LockTime::from_u32(required))
         };
@@ -2602,10 +2621,12 @@ mod tests {
     fn check_sequence_needs_version_2_an_enabled_sequence_the_same_kind_and_a_lower_value() {
         let check = |version: u32, input_sequence: u32, required: u32| {
             let transaction = spending(version, 0, &[super::SEQUENCE_FINAL, input_sequence]);
-            let spent = spent_output(0);
-            let outpoint = transaction.inputs().nth(1).unwrap().previous_output();
+            let outputs = [spent_output(0), spent_output(0)];
+            let spent = spent_outputs(&transaction, &outputs);
             transaction
-                .spending_input(1, super::SpentOutput::new(outpoint, &spent))
+                .precompute(&spent)
+                .unwrap()
+                .spending_input(1)
                 .unwrap()
                 .check_sequence(super::sequence_relative_lock_time(required))
         };
