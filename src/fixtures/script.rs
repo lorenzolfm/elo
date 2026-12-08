@@ -2863,7 +2863,7 @@ pub(crate) static INVALID: [(crate::script::ScriptError, &[Vector]); 22] = [
     ),
 ];
 
-pub(crate) static WITNESS_VALID: [WitnessVector; 36] = [
+pub(crate) static WITNESS_VALID: [WitnessVector; 39] = [
     (
         "",
         &["00"],
@@ -3486,12 +3486,83 @@ pub(crate) static WITNESS_VALID: [WitnessVector; 36] = [
         ),
         "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
     ),
+    (
+        "P2SH,WITNESS,TAPROOT",
+        &[
+            "1ffe1234567890",
+            "00",
+            "aa76a77576756baa76756b6c",
+            concat!(
+                "c179be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "51207af8597d10f0ca32faef355ccd08485054adb8825055199e808d3d9b0526",
+            "a5c4",
+        ),
+    ),
+    (
+        "P2SH,WITNESS,TAPROOT",
+        &[
+            "abcdef",
+            "5163a868827c75012087",
+            concat!(
+                "c079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "512033e83c7ab9e7f0cfce53ea65031caca12ea29b5d112e00ab4ff95ac8cc6d",
+            "aa04",
+        ),
+    ),
+    (
+        "P2SH,WITNESS,TAPROOT",
+        &[
+            "aa",
+            "bb",
+            "cc",
+            "8763757568",
+            concat!(
+                "c079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                "98",
+            ),
+        ],
+        1,
+        "",
+        concat!(
+            "5120e6051eaa084349a0ada21a34d01831b21892b59e130bdfafee533d9463d1",
+            "0ef4",
+        ),
+    ),
 ];
 
-pub(crate) static WITNESS_INVALID: [(crate::script::ScriptError, &[WitnessVector]); 8] = [
+pub(crate) static WITNESS_INVALID: [(crate::script::ScriptError, &[WitnessVector]); 9] = [
     (
         crate::script::ScriptError::EvalFalse,
         &[
+            (
+                "P2SH,WITNESS,TAPROOT",
+                &[
+                    "abcdef",
+                    "0063a868827c75012087",
+                    concat!(
+                        "c079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                        "98",
+                    ),
+                ],
+                1,
+                "",
+                concat!(
+                    "512040614251f29c7fc6ec4a3c82076ffc824907c63d40e947ea54d5b35b2be0",
+                    "aa97",
+                ),
+            ),
             (
                 "P2SH,WITNESS",
                 &["00"],
@@ -3956,5 +4027,25 @@ pub(crate) static WITNESS_INVALID: [(crate::script::ScriptError, &[WitnessVector
                 "a914dbb7d1c0a56b7a9c423300c8cca6e6e065baf1dc87",
             ),
         ],
+    ),
+    (
+        crate::script::ScriptError::TapscriptEmptyPubkey,
+        &[(
+            "P2SH,WITNESS,TAPROOT",
+            &[
+                "aa",
+                "00ac",
+                concat!(
+                    "c079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817",
+                    "98",
+                ),
+            ],
+            1,
+            "",
+            concat!(
+                "5120af8791aa8578c9060e92962b7e87b553589548e13d4bb389ddbede42b75f",
+                "5ab4",
+            ),
+        )],
     ),
 ];
