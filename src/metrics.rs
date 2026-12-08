@@ -47,6 +47,21 @@ const LOW_WORK_DOWNLOAD: Definition = Definition::gauge(
     "The download of a low-work sync that runs: 1 for it, 0 for each other.",
 );
 
+const BLOCK_HEIGHT: Definition = Definition::gauge(
+    "elo_block_height",
+    "The height of the highest block connected to the UTXO set, or 0 at genesis.",
+);
+
+const BLOCKS_CONNECTED: Definition = Definition::counter(
+    "elo_blocks_connected_total",
+    "The blocks that passed all non-script checks and connected to the UTXO set.",
+);
+
+const UTXO_COINS: Definition = Definition::gauge(
+    "elo_utxo_coins",
+    "The unspent transaction outputs in the UTXO set.",
+);
+
 const PEER_STATE: Definition = Definition::gauge(
     "elo_peer_state",
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
@@ -86,6 +101,7 @@ const METRICS_FAILURES: Definition = Definition::counter(
 pub struct Metrics {
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
+    blocks_connected: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     reconnects: std::cell::Cell<u64>,
     received: Traffic,
@@ -124,12 +140,11 @@ impl PeerState {
 
 impl Metrics {
     pub fn new(chain: &crate::chain::Chain) -> Metrics {
+        let progress = crate::net_processing::Progress::on_chain(chain);
         Metrics {
-            tip: std::cell::Cell::new(chain.tip()),
-            progress: std::cell::Cell::new(crate::net_processing::Progress {
-                tip: chain.tip(),
-                low_work_download: None,
-            }),
+            tip: std::cell::Cell::new(progress.tip),
+            progress: std::cell::Cell::new(progress),
+            blocks_connected: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
@@ -148,7 +163,17 @@ impl Metrics {
     }
 
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
+        assert!(progress.connected_height <= progress.tip.height());
+        assert!(progress.connected_height > 0 || progress.utxo_coins == 0);
         self.progress.set(progress);
+    }
+
+    pub(crate) fn blocks_connected(&self, count: std::num::NonZeroUsize) {
+        let count = count.get();
+        assert!(count <= crate::net_processing::BLOCKS_WINDOW_MAX);
+        assert!(self.progress.get().connected_height >= count);
+        self.blocks_connected
+            .set(self.blocks_connected.get().saturating_add(count as u64));
     }
 
     pub fn peer_dial(&self) {
@@ -171,10 +196,7 @@ impl Metrics {
         assert!(chain.tip().work() >= self.progress.get().tip.work());
         self.peer.set(PeerState::Wait);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
-        self.progress.set(crate::net_processing::Progress {
-            tip: chain.tip(),
-            low_work_download: None,
-        });
+        self.progress(crate::net_processing::Progress::on_chain(chain));
     }
 
     pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, payload_length: usize) {
@@ -250,6 +272,10 @@ impl Metrics {
         ] {
             family.sample_labelled("download", download, u8::from(height.is_some()));
         }
+        text.family(BLOCK_HEIGHT).sample(progress.connected_height);
+        text.family(BLOCKS_CONNECTED)
+            .sample(self.blocks_connected.get());
+        text.family(UTXO_COINS).sample(progress.utxo_coins);
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -504,6 +530,15 @@ elo_header_redownload_height 0
 # TYPE elo_header_low_work_download gauge
 elo_header_low_work_download{download=\"presync\"} 0
 elo_header_low_work_download{download=\"redownload\"} 0
+# HELP elo_block_height The height of the highest block connected to the UTXO set, or 0 at genesis.
+# TYPE elo_block_height gauge
+elo_block_height 0
+# HELP elo_blocks_connected_total The blocks that passed all non-script checks and connected to the UTXO set.
+# TYPE elo_blocks_connected_total counter
+elo_blocks_connected_total 0
+# HELP elo_utxo_coins The unspent transaction outputs in the UTXO set.
+# TYPE elo_utxo_coins gauge
+elo_utxo_coins 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
@@ -593,6 +628,8 @@ elo_header_low_work_download{download=\"redownload\"} 0
         crate::net_processing::Progress {
             tip: tip_at(height),
             low_work_download,
+            connected_height: 0,
+            utxo_coins: 0,
         }
     }
 
@@ -727,6 +764,35 @@ elo_header_low_work_download{download=\"redownload\"} 0
                 format!(
                     "elo_header_low_work_download{{download=\"redownload\"}} {expected_redownload}\n"
                 ),
+            ] {
+                assert!(text.contains(&line), "{line}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_has_the_connected_block_height_the_connected_blocks_count_and_the_utxo_coins() {
+        let metrics = metrics();
+        for (connected_height, utxo_coins, batch, expected_connected) in [
+            (1, 2, Some(1), 1),
+            (3, 5, Some(2), 3),
+            (2, 4, None, 3),
+            (3, 6, Some(1), 4),
+        ] {
+            metrics.progress(crate::net_processing::Progress {
+                tip: tip_at(3),
+                low_work_download: None,
+                connected_height,
+                utxo_coins,
+            });
+            if let Some(count) = batch {
+                metrics.blocks_connected(std::num::NonZeroUsize::new(count).unwrap());
+            }
+            let text = metrics.text();
+            for line in [
+                format!("elo_block_height {connected_height}\n"),
+                format!("elo_blocks_connected_total {expected_connected}\n"),
+                format!("elo_utxo_coins {utxo_coins}\n"),
             ] {
                 assert!(text.contains(&line), "{line}: {text}");
             }

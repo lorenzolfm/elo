@@ -750,6 +750,7 @@ async fn run_synced_exchange<'a>(
         }
         crate::net_processing::SyncedReceived::Blocks(blocks) => {
             assert_eq!(message.msg_type(), crate::protocol::BLOCK);
+            socket.metrics.blocks_connected(blocks.count());
             Ok((peer, Some(SyncedTurnEvent::Blocks(blocks))))
         }
     }
@@ -2213,5 +2214,13 @@ mod tests {
                 (3, headers[2].hash()),
             ]
         );
+        let text = scrape(&metrics);
+        for line in [
+            "elo_block_height 3\n",
+            "elo_blocks_connected_total 3\n",
+            "elo_utxo_coins 3\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
     }
 }

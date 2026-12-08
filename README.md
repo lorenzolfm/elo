@@ -146,6 +146,9 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_header_presync_height` | gauge | The height of the last header that the first download of a low-work sync checked. These headers are not in the chain yet. 0 when no such download runs |
 | `elo_header_redownload_height` | gauge | The height of the last header that the second download of a low-work sync checked, or the height where the sync starts before its first header. 0 when no such download runs, and `elo_header_low_work_download` tells that 0 from a start at height 0 |
 | `elo_header_low_work_download` | gauge | 1 for the download of a low-work sync that runs, and 0 for each other. The `download` label is `presync` or `redownload`. Both are 0 when no such download runs |
+| `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
+| `elo_blocks_connected_total` | counter | The blocks that passed all non-script checks and connected to the UTXO set |
+| `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
 | `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, or `other` for each other command |
@@ -177,6 +180,14 @@ heights of the two downloads go to 0, because each download ends with the connec
 stays, and the chain height takes its height: this includes the headers that the chain took from a
 message that then failed. At the start of the next handshake, elo starts the chain again from
 genesis if it is below the minimum work, and then the chain height goes to 0.
+
+`elo_block_height` and `elo_utxo_coins` move whenever a `block` message connects one or more blocks
+to the UTXO set, or a reorg disconnects blocks back to the fork. A single `block` message can also
+connect buffered blocks above it, and `elo_blocks_connected_total` adds each block that connected.
+On a reorg, `elo_block_height` goes down to the fork if it was above it, `elo_utxo_coins` reflects
+the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go down. The counter
+does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay in memory with the
+chain.
 
 ## Build
 

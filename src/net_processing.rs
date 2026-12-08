@@ -239,6 +239,13 @@ pub(crate) struct ConnectedBlocks {
 }
 
 impl ConnectedBlocks {
+    pub(crate) fn count(&self) -> std::num::NonZeroUsize {
+        assert!(self.rest.len() < BLOCKS_WINDOW_MAX);
+        let count = std::num::NonZeroUsize::MIN.saturating_add(self.rest.len());
+        assert_eq!(count.get(), self.rest.len() + 1);
+        count
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -310,10 +317,7 @@ impl<'a> Handshake<'a> {
     }
 
     pub(crate) fn progress(&self) -> Progress {
-        Progress {
-            tip: self.chain.tip(),
-            low_work_download: None,
-        }
+        Progress::on_chain(self.chain)
     }
 
     pub(crate) fn receive(
@@ -557,6 +561,31 @@ enum PostSyncDownload {
 pub(crate) struct Progress {
     pub(crate) tip: crate::chain::Tip,
     pub(crate) low_work_download: Option<LowWorkDownload>,
+    pub(crate) connected_height: usize,
+    pub(crate) utxo_coins: usize,
+}
+
+impl Progress {
+    pub(crate) fn on_chain(chain: &crate::chain::Chain) -> Progress {
+        Progress::from_chain(chain, None)
+    }
+
+    fn from_chain(
+        chain: &crate::chain::Chain,
+        low_work_download: Option<LowWorkDownload>,
+    ) -> Progress {
+        let tip = chain.tip();
+        let connected_height = chain.connected_height();
+        let utxo_coins = chain.utxo_coins();
+        assert!(connected_height <= tip.height());
+        assert!(connected_height > 0 || utxo_coins == 0);
+        Progress {
+            tip,
+            low_work_download,
+            connected_height,
+            utxo_coins,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -886,10 +915,7 @@ impl<'a> SyncingPeer<'a> {
                 download.low_work_download(self.chain)
             }
         };
-        Progress {
-            tip: self.chain.tip(),
-            low_work_download,
-        }
+        Progress::from_chain(self.chain, low_work_download)
     }
 
     pub(crate) fn receive(
@@ -1067,10 +1093,7 @@ impl<'a> SyncedPeer<'a> {
             }
             PostSyncState::Synced => None,
         };
-        Progress {
-            tip: self.chain.chain().tip(),
-            low_work_download,
-        }
+        Progress::from_chain(self.chain.chain(), low_work_download)
     }
 
     pub(crate) fn receive(

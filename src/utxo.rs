@@ -145,6 +145,11 @@ impl UtxoSet {
         self.undo.len()
     }
 
+    pub(crate) fn coins_count(&self) -> usize {
+        assert!(!self.undo.is_empty() || self.coins.is_empty());
+        self.coins.len()
+    }
+
     pub(crate) fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
         self.undo
             .last()
