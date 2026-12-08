@@ -33,6 +33,7 @@ pub enum ConnectError {
     NonFinalSequence,
     SigOpsTooMany,
     CoinbaseAmount,
+    Script(crate::script::ScriptError),
 }
 
 impl std::fmt::Display for ConnectError {
@@ -65,6 +66,9 @@ impl std::fmt::Display for ConnectError {
             }
             ConnectError::CoinbaseAmount => {
                 write!(f, "the coinbase pays more than the subsidy plus fees")
+            }
+            ConnectError::Script(error) => {
+                write!(f, "a transaction input script fails with {error:?}")
             }
         }
     }
@@ -209,7 +213,7 @@ impl UtxoSet {
         let rest = block.rest();
         let coinbase_txid = coinbase.txid();
 
-        let bip30_repeat = self.network.is_bip30_repeat(height, position.hash());
+        let bip30_repeat = crate::chainparams::is_bip30_repeat(position);
         if bip30_repeat {
             assert_eq!(self.network, crate::chainparams::Network::Mainnet);
         } else if has_unspent_output(&self.coins, coinbase_txid, coinbase.outputs().len()) {
@@ -222,6 +226,7 @@ impl UtxoSet {
         }
 
         let enforce_bip68 = height >= self.network.csv_height();
+        let script_flags = crate::chainparams::script_flags(position);
         let mut sigops_cost = coinbase
             .legacy_sigop_count()
             .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
@@ -232,17 +237,12 @@ impl UtxoSet {
 
         let mut fees = crate::transaction::Amount::ZERO;
         for transaction in rest {
-            let mut spent_coins = Vec::with_capacity(transaction.inputs_count().get());
-            for input in transaction.inputs() {
-                let coin = overlay
-                    .get(input.previous_output())
-                    .ok_or(ConnectError::MissingInputs)?;
-                spent_coins.push(coin);
-            }
+            let resolved = transaction
+                .resolve_inputs(|previous_output| overlay.get(previous_output))
+                .ok_or(ConnectError::MissingInputs)?;
 
             let mut value_in = crate::transaction::Amount::ZERO;
-            for resolved in &spent_coins {
-                let coin = resolved.coin;
+            for (_, coin) in resolved.pairs() {
                 assert!(coin.height <= height);
                 if coin.is_coinbase {
                     let age_blocks = height.get() - coin.height.get();
@@ -264,8 +264,7 @@ impl UtxoSet {
 
             if enforce_bip68 {
                 check_sequence_locks(
-                    transaction,
-                    &spent_coins,
+                    &resolved,
                     height,
                     position.prev_median_time_past(),
                     &ancestor_median_time_past,
@@ -277,17 +276,16 @@ impl UtxoSet {
                     .legacy_sigop_count()
                     .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
             );
-            for (input, resolved) in transaction.inputs().zip(&spent_coins) {
-                assert_eq!(resolved.outpoint, input.previous_output());
-                sigops_cost = sigops_cost.saturating_add(
-                    input.p2sh_and_witness_sigop_cost(resolved.coin.output.script_pubkey()),
-                );
+            for (input, coin) in resolved.pairs() {
+                sigops_cost = sigops_cost
+                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.output.script_pubkey()));
             }
             if sigops_cost > crate::block::SIGOPS_COST_MAX {
                 return Err(ConnectError::SigOpsTooMany);
             }
 
-            drop(spent_coins);
+            check_scripts(resolved, script_flags)?;
+
             for input in transaction.inputs() {
                 overlay.spend(input.previous_output());
             }
@@ -392,11 +390,6 @@ impl UtxoSet {
     }
 }
 
-struct ResolvedCoin<'a> {
-    outpoint: crate::transaction::NonNullOutPoint,
-    coin: &'a Coin,
-}
-
 enum OverlayEntry {
     Added(Coin),
     Spent,
@@ -418,13 +411,12 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<ResolvedCoin<'_>> {
-        let coin = match self.changes.get(&outpoint) {
+    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<&Coin> {
+        match self.changes.get(&outpoint) {
             Some(OverlayEntry::Added(coin) | OverlayEntry::Overwritten(coin)) => Some(coin),
             Some(OverlayEntry::Spent) => None,
             None => self.base.get(&outpoint),
-        }?;
-        Some(ResolvedCoin { outpoint, coin })
+        }
     }
 
     fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
@@ -524,22 +516,30 @@ fn block_subsidy(
     crate::transaction::Amount::from_satoshis(satoshis).expect("block subsidy fits in MONEY_MAX")
 }
 
+fn check_scripts(
+    resolved: crate::transaction::ResolvedInputs<'_, &Coin>,
+    flags: crate::script::ScriptFlags,
+) -> Result<(), ConnectError> {
+    let precomputed = resolved.precompute(|coin| &coin.output);
+    for spending in precomputed.spending_inputs() {
+        crate::script::verify_script(spending, flags).map_err(ConnectError::Script)?;
+    }
+    Ok(())
+}
+
 fn check_sequence_locks(
-    transaction: &crate::transaction::CheckedRegularTransaction,
-    spent_coins: &[ResolvedCoin<'_>],
+    resolved: &crate::transaction::ResolvedInputs<'_, &Coin>,
     block_height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     ancestor_median_time_past: &impl Fn(usize) -> u32,
 ) -> Result<(), ConnectError> {
-    assert_eq!(transaction.inputs_count().get(), spent_coins.len());
-    if transaction.version() < 2 {
+    if resolved.transaction().version() < 2 {
         return Ok(());
     }
     let block_height_value = block_height.get();
     let prev_median_time_past_seconds = u64::from(prev_median_time_past);
-    for (input, resolved) in transaction.inputs().zip(spent_coins) {
-        assert_eq!(resolved.outpoint, input.previous_output());
-        let coin_height = resolved.coin.height.get();
+    for (input, coin) in resolved.pairs() {
+        let coin_height = coin.height.get();
         assert!(coin_height <= block_height_value);
         match input.relative_lock_time() {
             crate::transaction::RelativeLockTime::Disabled => {}
@@ -684,11 +684,8 @@ pub(crate) mod fuzz {
                     4 => 0x0001_0000 | u32::from(next_byte(&mut cursor) % 4),
                     _ => 0,
                 };
-                let (script_sig, witness) = spending_witness_for(
-                    &prev_script,
-                    height_usize >= network.segwit_height(),
-                    next_byte(&mut cursor),
-                );
+                let (script_sig, witness) =
+                    spending_witness_for(&prev_script, height_usize >= network.segwit_height());
                 let value_mode = next_byte(&mut cursor);
                 let (out_value, fee) = match value_mode % 4 {
                     0 => (coin_value, 0),
@@ -905,63 +902,68 @@ pub(crate) mod fuzz {
         times[times.len() / 2]
     }
 
+    const WITNESS_SCRIPT: [u8; 6] = [0x00, 0x63, 0x52, 0xae, 0x68, 0x51];
+
+    fn p2sh(redeem: &[u8]) -> Vec<u8> {
+        let mut script = vec![0xa9, 20];
+        script.extend_from_slice(&bitcoin_hashes::hash160::Hash::hash(redeem).to_byte_array());
+        script.push(0x87);
+        script
+    }
+
+    fn p2wsh(witness_script: &[u8]) -> Vec<u8> {
+        let mut script = vec![0x00, 32];
+        script
+            .extend_from_slice(&bitcoin_hashes::sha256::Hash::hash(witness_script).to_byte_array());
+        script
+    }
+
+    fn push(data: &[u8]) -> Vec<u8> {
+        let mut script = vec![u8::try_from(data.len()).expect("push fits in one byte")];
+        script.extend_from_slice(data);
+        script
+    }
+
     fn output_script(selector: u8) -> Vec<u8> {
-        match selector % 5 {
+        match selector % 6 {
             0 => vec![0x51],
-            1 => {
-                let mut script = vec![0xa9, 20];
-                script.extend_from_slice(&[0x11; 20]);
-                script.push(0x87);
-                script
-            }
+            1 => p2sh(&WITNESS_SCRIPT),
             2 => {
                 let mut script = vec![0x00, 20];
                 script.extend_from_slice(&[0x22; 20]);
                 script
             }
-            3 => {
-                let mut script = vec![0x00, 32];
-                script.extend_from_slice(&[0x33; 32]);
-                script
-            }
-            _ => vec![0x6a, 0x02, 0xaa, 0xbb],
+            3 => p2wsh(&WITNESS_SCRIPT),
+            4 => vec![0x6a, 0x02, 0xaa, 0xbb],
+            _ => p2sh(&p2wsh(&WITNESS_SCRIPT)),
         }
     }
 
     fn spending_witness_for(
         prev_script: &[u8],
         allow_witness: bool,
-        selector: u8,
     ) -> (Vec<u8>, crate::transaction::Witness) {
-        if prev_script.len() == 23 && prev_script[0] == 0xa9 {
-            if selector.is_multiple_of(2) {
-                return (
-                    vec![0x02, 0x52, 0xae],
-                    crate::transaction::Witness::default(),
-                );
-            }
-            let mut redeem = vec![0x00, 32];
-            redeem.extend_from_slice(&[0x33; 32]);
-            let mut script_sig = vec![u8::try_from(redeem.len()).expect("redeem fits in u8")];
-            script_sig.extend_from_slice(&redeem);
-            let witness = if allow_witness {
-                crate::transaction::Witness::decode(&mut &[0x01, 0x02, 0x53, 0xae][..])
-                    .expect("valid witness")
+        let witness_script = || {
+            if allow_witness {
+                let mut raw = vec![0x01];
+                raw.extend_from_slice(&push(&WITNESS_SCRIPT));
+                crate::transaction::Witness::decode(&mut raw.as_slice()).expect("valid witness")
             } else {
                 crate::transaction::Witness::default()
-            };
-            return (script_sig, witness);
+            }
+        };
+        if prev_script == p2sh(&WITNESS_SCRIPT) {
+            (
+                push(&WITNESS_SCRIPT),
+                crate::transaction::Witness::default(),
+            )
+        } else if prev_script == p2sh(&p2wsh(&WITNESS_SCRIPT)) {
+            (push(&p2wsh(&WITNESS_SCRIPT)), witness_script())
+        } else if prev_script == p2wsh(&WITNESS_SCRIPT) {
+            (Vec::new(), witness_script())
+        } else {
+            (Vec::new(), crate::transaction::Witness::default())
         }
-        if prev_script.len() == 34
-            && prev_script[0] == 0x00
-            && prev_script[1] == 32
-            && allow_witness
-        {
-            let witness = crate::transaction::Witness::decode(&mut &[0x01, 0x02, 0x52, 0xae][..])
-                .expect("valid witness");
-            return (Vec::new(), witness);
-        }
-        (Vec::new(), crate::transaction::Witness::default())
     }
 }
 
@@ -2649,7 +2651,12 @@ mod tests {
         };
 
         let mut utxo = make_utxo();
-        utxo.connect_block(&make_block(3), |_| prev_mtp).unwrap();
+        assert_eq!(
+            utxo.connect_block(&make_block(3), |_| prev_mtp),
+            Err(super::ConnectError::Script(
+                crate::script::ScriptError::EvalFalse
+            ))
+        );
 
         let mut utxo = make_utxo();
         let before = utxo.clone();
@@ -2658,6 +2665,155 @@ mod tests {
             Err(super::ConnectError::SigOpsTooMany)
         );
         assert_eq!(utxo, before);
+    }
+
+    #[test]
+    fn block_with_a_bad_signature_fails_to_connect_and_rolls_back() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let prev_mtp = genesis.time;
+        let secret = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let mut pay_to_key = vec![u8::try_from(public_key.len()).unwrap()];
+        pay_to_key.extend_from_slice(&public_key);
+        pay_to_key.push(0xac);
+        let mut signature =
+            secp256k1::ecdsa::sign(secp256k1::Message::from_digest([7; 32]), &secret)
+                .serialize_der()
+                .to_vec();
+        signature.push(0x01);
+        let mut bad_script_sig = vec![u8::try_from(signature.len()).unwrap()];
+        bad_script_sig.extend_from_slice(&signature);
+
+        let out_true = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x91; 32]),
+            vout: 0,
+        };
+        let out_key = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x92; 32]),
+            vout: 0,
+        };
+        let utxo = utxo_at(
+            regtest,
+            1,
+            genesis.hash(),
+            vec![
+                (out_true, coin(100, vec![0x51], 1, false)),
+                (out_key, coin(100, pay_to_key, 1, false)),
+            ],
+        );
+        let spend = |previous_output, script_sig| {
+            crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output,
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 100,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+        let coinbase = || {
+            coinbase_tx(
+                regtest,
+                2,
+                1,
+                vec![crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51],
+                }],
+            )
+        };
+
+        let valid = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase(),
+            vec![spend(out_true, Vec::new())],
+        );
+        utxo.clone().connect_block(&valid, |_| prev_mtp).unwrap();
+
+        let bad = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase(),
+            vec![spend(out_true, Vec::new()), spend(out_key, bad_script_sig)],
+        );
+        let mut after_bad = utxo.clone();
+        assert_eq!(
+            after_bad.connect_block(&bad, |_| prev_mtp),
+            Err(super::ConnectError::Script(
+                crate::script::ScriptError::EvalFalse
+            ))
+        );
+        assert_eq!(after_bad, utxo);
+    }
+
+    #[test]
+    fn checklocktimeverify_fails_a_spend_from_the_bip65_height() {
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let bip65_height = mainnet.bip65_height().get();
+        let prev_mtp = 1_000_000;
+        let prev_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x93; 32]);
+        let out_cltv = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x94; 32]),
+            vout: 0,
+        };
+        let block_at = |height| {
+            let spend = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: out_cltv,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 100,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let coinbase = coinbase_tx(
+                mainnet,
+                height,
+                1,
+                vec![crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            build_checked_block(mainnet, height, prev_hash, prev_mtp, coinbase, vec![spend])
+        };
+        let utxo_below = |height| {
+            utxo_at(
+                mainnet,
+                height - 1,
+                prev_hash,
+                vec![(out_cltv, coin(100, vec![0x51, 0xb1], 1, false))],
+            )
+        };
+
+        utxo_below(bip65_height - 1)
+            .connect_block(&block_at(bip65_height - 1), |_| prev_mtp)
+            .unwrap();
+        assert_eq!(
+            utxo_below(bip65_height).connect_block(&block_at(bip65_height), |_| prev_mtp),
+            Err(super::ConnectError::Script(
+                crate::script::ScriptError::UnsatisfiedLockTime
+            ))
+        );
     }
 
     #[test]
