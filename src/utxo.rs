@@ -197,13 +197,14 @@ impl UtxoSet {
             let mut spent_coins = Vec::with_capacity(transaction.inputs_count().get());
             for input in transaction.inputs() {
                 let coin = overlay
-                    .get(&input.previous_output())
+                    .get(input.previous_output())
                     .ok_or(ConnectError::MissingInputs)?;
                 spent_coins.push(coin);
             }
 
             let mut value_in = crate::transaction::Amount::ZERO;
-            for coin in &spent_coins {
+            for resolved in &spent_coins {
+                let coin = resolved.coin;
                 assert!(coin.height <= height);
                 if coin.is_coinbase {
                     let age_blocks = height.get() - coin.height.get();
@@ -238,9 +239,11 @@ impl UtxoSet {
                     .legacy_sigop_count()
                     .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
             );
-            for (input, coin) in transaction.inputs().zip(&spent_coins) {
-                sigops_cost = sigops_cost
-                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.output.script_pubkey()));
+            for (input, resolved) in transaction.inputs().zip(&spent_coins) {
+                assert_eq!(resolved.outpoint, input.previous_output());
+                sigops_cost = sigops_cost.saturating_add(
+                    input.p2sh_and_witness_sigop_cost(resolved.coin.output.script_pubkey()),
+                );
             }
             if sigops_cost > crate::block::SIGOPS_COST_MAX {
                 return Err(ConnectError::SigOpsTooMany);
@@ -348,6 +351,11 @@ impl UtxoSet {
     }
 }
 
+struct ResolvedCoin<'a> {
+    outpoint: crate::transaction::NonNullOutPoint,
+    coin: &'a Coin,
+}
+
 enum OverlayEntry {
     Added(Coin),
     Spent,
@@ -369,12 +377,13 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    fn get(&self, outpoint: &crate::transaction::NonNullOutPoint) -> Option<&Coin> {
-        match self.changes.get(outpoint) {
+    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<ResolvedCoin<'_>> {
+        let coin = match self.changes.get(&outpoint) {
             Some(OverlayEntry::Added(coin) | OverlayEntry::Overwritten(coin)) => Some(coin),
             Some(OverlayEntry::Spent) => None,
-            None => self.base.get(outpoint),
-        }
+            None => self.base.get(&outpoint),
+        }?;
+        Some(ResolvedCoin { outpoint, coin })
     }
 
     fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
@@ -476,7 +485,7 @@ fn block_subsidy(
 
 fn check_sequence_locks(
     transaction: &crate::transaction::CheckedRegularTransaction,
-    spent_coins: &[&Coin],
+    spent_coins: &[ResolvedCoin<'_>],
     block_height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     ancestor_median_time_past: &impl Fn(usize) -> u32,
@@ -487,8 +496,9 @@ fn check_sequence_locks(
     }
     let block_height_value = block_height.get();
     let prev_median_time_past_seconds = u64::from(prev_median_time_past);
-    for (input, coin) in transaction.inputs().zip(spent_coins) {
-        let coin_height = coin.height.get();
+    for (input, resolved) in transaction.inputs().zip(spent_coins) {
+        assert_eq!(resolved.outpoint, input.previous_output());
+        let coin_height = resolved.coin.height.get();
         assert!(coin_height <= block_height_value);
         match input.relative_lock_time() {
             crate::transaction::RelativeLockTime::Disabled => {}

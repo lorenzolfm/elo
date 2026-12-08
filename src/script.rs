@@ -274,6 +274,9 @@ mod bounded_script {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct BoundedScript<'a>(&'a [u8]);
 
+    #[derive(Clone, Debug)]
+    pub(super) struct OwnedBoundedScript(Vec<u8>);
+
     impl<'a> BoundedScript<'a> {
         pub(super) fn new(bytes: &'a [u8]) -> Result<BoundedScript<'a>, super::ScriptError> {
             if bytes.len() > super::SCRIPT_SIZE_MAX {
@@ -300,9 +303,43 @@ mod bounded_script {
             BoundedScript(element.as_slice())
         }
 
+        pub(super) fn is_empty(self) -> bool {
+            self.0.is_empty()
+        }
+
+        pub(super) fn next_op(&mut self) -> Option<(u8, &'a [u8])> {
+            let mut slice = self.0;
+            let op = super::next_op(&mut slice)?;
+            assert!(slice.len() < self.0.len());
+            self.0 = slice;
+            Some(op)
+        }
+
         pub(super) fn as_slice(self) -> &'a [u8] {
             assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
             self.0
+        }
+    }
+
+    impl OwnedBoundedScript {
+        pub(super) fn new(bytes: Vec<u8>) -> OwnedBoundedScript {
+            assert!(bytes.len() <= super::SCRIPT_SIZE_MAX);
+            OwnedBoundedScript(bytes)
+        }
+
+        pub(super) fn from_bounded(script: BoundedScript<'_>) -> OwnedBoundedScript {
+            OwnedBoundedScript::new(script.as_slice().to_vec())
+        }
+
+        pub(super) fn as_bounded(&self) -> BoundedScript<'_> {
+            assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
+            BoundedScript(&self.0)
+        }
+
+        #[cfg(test)]
+        pub(super) fn as_slice(&self) -> &[u8] {
+            assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
+            &self.0
         }
     }
 }
@@ -410,12 +447,17 @@ pub(crate) enum Redeem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScriptFlags {
-    pub(crate) redeem: Redeem,
+pub(crate) struct EvalFlags {
     pub(crate) dersig: bool,
     pub(crate) nulldummy: bool,
     pub(crate) checklocktimeverify: bool,
     pub(crate) checksequenceverify: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptFlags {
+    pub(crate) redeem: Redeem,
+    pub(crate) eval: EvalFlags,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -845,7 +887,7 @@ enum SigVersion {
 #[derive(Clone, Copy, Debug)]
 struct Checker<'a> {
     spending: crate::transaction::SpendingInput<'a>,
-    flags: ScriptFlags,
+    flags: EvalFlags,
     sig_version: SigVersion,
 }
 
@@ -872,8 +914,8 @@ fn malformed_op_size(script: &[u8]) -> usize {
     }
 }
 
-fn write_script_code(out: &mut Vec<u8>, script_code: &[u8]) {
-    assert!(script_code.len() <= SCRIPT_SIZE_MAX);
+fn write_script_code(out: &mut Vec<u8>, script_code: bounded_script::BoundedScript<'_>) {
+    let script_code = script_code.as_slice();
     let mut kept = Vec::with_capacity(script_code.len());
     let mut separators: usize = 0;
     let mut rest = script_code;
@@ -912,10 +954,10 @@ fn hash_of_each<'a, T: Encode + 'a>(items: impl Iterator<Item = &'a T>) -> [u8; 
 
 fn witness_v0_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
-    script_code: &[u8],
+    script_code: bounded_script::BoundedScript<'_>,
     hash_type: u32,
 ) -> [u8; 32] {
-    assert!(script_code.len() <= SCRIPT_SIZE_MAX);
+    let script_code = script_code.as_slice();
     let transaction = spending.transaction();
     let index = spending.index();
     let input = spending.input();
@@ -969,7 +1011,7 @@ fn witness_v0_signature_hash(
 
 fn legacy_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
-    script_code: &[u8],
+    script_code: bounded_script::BoundedScript<'_>,
     hash_type: u32,
 ) -> [u8; 32] {
     let transaction = spending.transaction();
@@ -1053,8 +1095,11 @@ fn push_encoding(data: &element::Element) -> Vec<u8> {
     script
 }
 
-fn find_and_delete(script: &[u8], data: &element::Element) -> Vec<u8> {
-    assert!(script.len() <= SCRIPT_SIZE_MAX);
+fn find_and_delete(
+    script: bounded_script::BoundedScript<'_>,
+    data: &element::Element,
+) -> bounded_script::OwnedBoundedScript {
+    let script = script.as_slice();
     let pattern = push_encoding(data);
     assert!(!pattern.is_empty());
     let mut result = Vec::with_capacity(script.len());
@@ -1072,7 +1117,7 @@ fn find_and_delete(script: &[u8], data: &element::Element) -> Vec<u8> {
         result.extend_from_slice(&before[..before.len() - rest.len()]);
     }
     assert!(result.len() <= script.len());
-    result
+    bounded_script::OwnedBoundedScript::new(result)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1125,10 +1170,7 @@ fn is_valid_der(der: &[u8]) -> bool {
     is_der_integer(r) && is_der_integer(s)
 }
 
-fn check_signature_encoding(
-    signature: Signature<'_>,
-    flags: ScriptFlags,
-) -> Result<(), ScriptError> {
+fn check_signature_encoding(signature: Signature<'_>, flags: EvalFlags) -> Result<(), ScriptError> {
     if !flags.dersig {
         return Ok(());
     }
@@ -1142,7 +1184,7 @@ fn check_signature_encoding(
 fn check_ecdsa_signature(
     signature: Signature<'_>,
     public_key: &[u8],
-    script_code: &[u8],
+    script_code: bounded_script::BoundedScript<'_>,
     checker: Checker<'_>,
 ) -> bool {
     let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key) else {
@@ -1194,19 +1236,23 @@ fn give_result(
 fn check_sig(
     result: CheckResult,
     stack: &mut Vec<element::Element>,
-    script_code: &[u8],
+    script_code: bounded_script::BoundedScript<'_>,
     checker: Checker<'_>,
 ) -> Result<(), ScriptError> {
     let start = index_from_top(stack, 2)?;
     let signature = &stack[start];
     let public_key = stack[start + 1].as_slice();
+    let deleted;
     let script_code = match checker.sig_version {
-        SigVersion::Base => find_and_delete(script_code, signature),
-        SigVersion::WitnessV0 => script_code.to_vec(),
+        SigVersion::Base => {
+            deleted = find_and_delete(script_code, signature);
+            deleted.as_bounded()
+        }
+        SigVersion::WitnessV0 => script_code,
     };
     let signature = Signature::new(signature);
     check_signature_encoding(signature, checker.flags)?;
-    let success = check_ecdsa_signature(signature, public_key, &script_code, checker);
+    let success = check_ecdsa_signature(signature, public_key, script_code, checker);
     stack.truncate(start);
     give_result(stack, success, result)
 }
@@ -1225,7 +1271,7 @@ fn multisig_count(
 fn check_multisig(
     result: CheckResult,
     stack: &mut Vec<element::Element>,
-    script_code: &[u8],
+    script_code: bounded_script::BoundedScript<'_>,
     checker: Checker<'_>,
     ops_count: &mut usize,
 ) -> Result<(), ScriptError> {
@@ -1250,14 +1296,16 @@ fn check_multisig(
     let signatures = &stack[dummy_index + 1..signatures_count_index];
     assert_eq!(keys.len(), keys_count);
     assert_eq!(signatures.len(), signatures_count);
+    let deleted;
     let script_code = match checker.sig_version {
-        SigVersion::Base => signatures
-            .iter()
-            .rev()
-            .fold(script_code.to_vec(), |script_code, signature| {
-                find_and_delete(&script_code, signature)
-            }),
-        SigVersion::WitnessV0 => script_code.to_vec(),
+        SigVersion::Base => {
+            deleted = signatures.iter().rev().fold(
+                bounded_script::OwnedBoundedScript::from_bounded(script_code),
+                |script_code, signature| find_and_delete(script_code.as_bounded(), signature),
+            );
+            deleted.as_bounded()
+        }
+        SigVersion::WitnessV0 => script_code,
     };
     let mut signatures_left = signatures_count;
     let mut keys_left = keys_count;
@@ -1267,7 +1315,7 @@ fn check_multisig(
         let signature = Signature::new(&signatures[signatures_left - 1]);
         let public_key = keys[keys_left - 1].as_slice();
         check_signature_encoding(signature, checker.flags)?;
-        if check_ecdsa_signature(signature, public_key, &script_code, checker) {
+        if check_ecdsa_signature(signature, public_key, script_code, checker) {
             signatures_left -= 1;
         }
         keys_left -= 1;
@@ -1292,7 +1340,7 @@ fn check_lock_time_verify(
     let required = u32::try_from(operand).map_err(|_| ScriptError::UnsatisfiedLockTime)?;
     if checker
         .spending
-        .check_lock_time(crate::transaction::absolute_lock_time(required))
+        .check_lock_time(crate::transaction::LockTime::from_u32(required))
     {
         Ok(())
     } else {
@@ -1326,19 +1374,18 @@ enum ScriptOps {
 
 fn eval_script(
     stack: &mut Vec<element::Element>,
-    script: bounded_script::BoundedScript<'_>,
+    mut script: bounded_script::BoundedScript<'_>,
     checker: Checker<'_>,
 ) -> Result<ScriptOps, ScriptError> {
     assert!(stack.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
     let stack_count_unchecked_max = stack.len().max(STACK_COUNT_MAX);
-    let mut script = script.as_slice();
     let mut script_code = script;
     let mut conditions = Conditions::default();
     let mut altstack: Vec<element::Element> = Vec::new();
     let mut ops_count: usize = 0;
     while !script.is_empty() {
         let executing = conditions.all_true();
-        let (opcode, data) = next_op(&mut script).ok_or(ScriptError::BadOpcode)?;
+        let (opcode, data) = script.next_op().ok_or(ScriptError::BadOpcode)?;
         if opcode > OP_16 {
             ops_count += 1;
             if ops_count > OPS_COUNT_MAX {
@@ -1430,7 +1477,7 @@ fn execute_witness_script(
     mut stack: Vec<element::Element>,
     script: bounded_script::BoundedScript<'_>,
     spending: crate::transaction::SpendingInput<'_>,
-    flags: ScriptFlags,
+    flags: EvalFlags,
 ) -> Result<(), ScriptError> {
     let checker = Checker {
         spending,
@@ -1459,7 +1506,7 @@ fn p2wpkh_script_code(hash: [u8; WITNESS_V0_KEYHASH_SIZE]) -> [u8; P2WPKH_SCRIPT
 fn verify_witness_program(
     program: WitnessProgram,
     spending: crate::transaction::SpendingInput<'_>,
-    flags: ScriptFlags,
+    flags: EvalFlags,
 ) -> Result<(), ScriptError> {
     let witness = spending.input().witness();
     match program {
@@ -1501,20 +1548,30 @@ enum WitnessProgramSource {
     RedeemScript(element::Element),
 }
 
-fn verify_bounded(
-    spending: crate::transaction::SpendingInput<'_>,
-    script_pubkey: bounded_script::BoundedScript<'_>,
-    flags: ScriptFlags,
-) -> Result<(), ScriptError> {
-    if script_pubkey.as_slice().first() != Some(&OP_RETURN) {
-        assert_eq!(
-            script_pubkey.as_slice(),
-            spending.spent_output().script_pubkey().as_slice()
-        );
-    }
+enum ScriptToVerify<'a> {
+    SpentOutput(crate::transaction::SpendingInput<'a>),
+    #[cfg(test)]
+    Unspendable {
+        spending: crate::transaction::SpendingInput<'a>,
+        script_pubkey: bounded_script::BoundedScript<'a>,
+    },
+}
+
+fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), ScriptError> {
+    let (spending, script_pubkey) = match target {
+        ScriptToVerify::SpentOutput(spending) => (
+            spending,
+            bounded_script::BoundedScript::from_spendable(spending.spent_output().script_pubkey()),
+        ),
+        #[cfg(test)]
+        ScriptToVerify::Unspendable {
+            spending,
+            script_pubkey,
+        } => (spending, script_pubkey),
+    };
     let checker = Checker {
         spending,
-        flags,
+        flags: flags.eval,
         sig_version: SigVersion::Base,
     };
     let script_sig_bytes = spending.input().script_sig();
@@ -1582,7 +1639,7 @@ fn verify_bounded(
             }
         }
     }
-    verify_witness_program(program, spending, flags)
+    verify_witness_program(program, spending, flags.eval)
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -1590,23 +1647,22 @@ pub(crate) fn verify_script(
     spending: crate::transaction::SpendingInput<'_>,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    verify_bounded(
-        spending,
-        bounded_script::BoundedScript::from_spendable(spending.spent_output().script_pubkey()),
-        flags,
-    )
+    verify_bounded(ScriptToVerify::SpentOutput(spending), flags)
 }
 
 #[cfg(test)]
-fn verify_bytes(
+fn verify_unspendable(
     spending: crate::transaction::SpendingInput<'_>,
-    script_pubkey: &[u8],
+    script_pubkey: &crate::transaction::UnspendableScript,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
-    assert!(crate::transaction::SpendableScript::new(script_pubkey.to_vec()).is_err());
+    let script_pubkey = bounded_script::BoundedScript::new(script_pubkey.as_slice())?;
+    assert_eq!(script_pubkey.as_slice().first(), Some(&OP_RETURN));
     verify_bounded(
-        spending,
-        bounded_script::BoundedScript::new(script_pubkey)?,
+        ScriptToVerify::Unspendable {
+            spending,
+            script_pubkey,
+        },
         flags,
     )
 }
@@ -1617,10 +1673,12 @@ mod tests {
 
     const NONE: super::ScriptFlags = super::ScriptFlags {
         redeem: super::Redeem::Bare,
-        dersig: false,
-        nulldummy: false,
-        checklocktimeverify: false,
-        checksequenceverify: false,
+        eval: super::EvalFlags {
+            dersig: false,
+            nulldummy: false,
+            checklocktimeverify: false,
+            checksequenceverify: false,
+        },
     };
     const P2SH: super::ScriptFlags = super::ScriptFlags {
         redeem: super::Redeem::P2sh,
@@ -1629,10 +1687,12 @@ mod tests {
 
     const ALL: super::ScriptFlags = super::ScriptFlags {
         redeem: super::Redeem::P2shAndWitness,
-        dersig: true,
-        nulldummy: true,
-        checklocktimeverify: true,
-        checksequenceverify: true,
+        eval: super::EvalFlags {
+            dersig: true,
+            nulldummy: true,
+            checklocktimeverify: true,
+            checksequenceverify: true,
+        },
     };
 
     fn set_core_flags(
@@ -1648,10 +1708,10 @@ mod tests {
         for name in names.split(',').filter(|name| !name.is_empty()) {
             let flag = match name {
                 "P2SH" => &mut p2sh,
-                "DERSIG" => &mut flags.dersig,
-                "NULLDUMMY" => &mut flags.nulldummy,
-                "CHECKLOCKTIMEVERIFY" => &mut flags.checklocktimeverify,
-                "CHECKSEQUENCEVERIFY" => &mut flags.checksequenceverify,
+                "DERSIG" => &mut flags.eval.dersig,
+                "NULLDUMMY" => &mut flags.eval.nulldummy,
+                "CHECKLOCKTIMEVERIFY" => &mut flags.eval.checklocktimeverify,
+                "CHECKSEQUENCEVERIFY" => &mut flags.eval.checksequenceverify,
                 "WITNESS" => &mut witness,
                 _ => panic!("unknown flag {name}"),
             };
@@ -1764,19 +1824,24 @@ mod tests {
     ) -> Result<(), super::ScriptError> {
         let spend = core_spend(witness(witness_items), amount, script_sig, script_pubkey);
         let transaction = checked(spend);
+        let outpoint = transaction.inputs().next().unwrap().previous_output();
         match crate::transaction::SpendableScript::new(script_pubkey.to_vec()) {
             Ok(spendable) => {
                 let spent = crate::transaction::SpendableOutput::new(
                     crate::transaction::Amount::from_satoshis(amount).unwrap(),
                     spendable,
                 );
-                let spending = transaction.spending_input(0, &spent).unwrap();
+                let spending = transaction
+                    .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
+                    .unwrap();
                 super::verify_script(spending, flags)
             }
-            Err(_) => {
+            Err(unspendable) => {
                 let spent = spent_output(amount, &[]);
-                let spending = transaction.spending_input(0, &spent).unwrap();
-                super::verify_bytes(spending, script_pubkey, flags)
+                let spending = transaction
+                    .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
+                    .unwrap();
+                super::verify_unspendable(spending, &unspendable, flags)
             }
         }
     }
@@ -1832,8 +1897,11 @@ mod tests {
             script_sig,
             script_pubkey.as_slice(),
         ));
+        let outpoint = transaction.inputs().next().unwrap().previous_output();
         let spent = spent_output(0, script_pubkey.as_slice());
-        let spending = transaction.spending_input(0, &spent).unwrap();
+        let spending = transaction
+            .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
+            .unwrap();
         super::verify_script(spending, flags)
     }
 
@@ -1974,7 +2042,10 @@ mod tests {
     fn script_code_drops_each_separator_and_ends_where_the_read_of_a_bad_op_ends() {
         let written = |script_code: &[u8]| {
             let mut out = Vec::new();
-            super::write_script_code(&mut out, script_code);
+            super::write_script_code(
+                &mut out,
+                super::bounded_script::BoundedScript::new(script_code).unwrap(),
+            );
             out
         };
         let separator = super::OP_CODESEPARATOR;
@@ -2026,21 +2097,44 @@ mod tests {
             script.push(super::OP_16);
             script.extend_from_slice(&push);
             assert_eq!(
-                super::find_and_delete(&script, &element),
+                super::find_and_delete(
+                    super::bounded_script::BoundedScript::new(&script).unwrap(),
+                    &element
+                )
+                .as_slice(),
                 [super::OP_1, super::OP_16],
                 "{size}"
             );
             let mut longer = vec![super::OP_PUSHDATA4];
             longer.extend_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
             longer.extend_from_slice(&data);
-            assert_eq!(super::find_and_delete(&longer, &element), longer, "{size}");
+            assert_eq!(
+                super::find_and_delete(
+                    super::bounded_script::BoundedScript::new(&longer).unwrap(),
+                    &element
+                )
+                .as_slice(),
+                longer.as_slice(),
+                "{size}"
+            );
         }
         let byte = super::element::Element::from_array([0xab]);
         let inside = [super::OP_PUSHDATA1, 2, 1, 0xab];
-        assert_eq!(super::find_and_delete(&inside, &byte), inside);
+        assert_eq!(
+            super::find_and_delete(
+                super::bounded_script::BoundedScript::new(&inside).unwrap(),
+                &byte
+            )
+            .as_slice(),
+            inside
+        );
         let unparsed = [super::OP_1, 1, 0xab, super::OP_PUSHDATA1];
         assert_eq!(
-            super::find_and_delete(&unparsed, &byte),
+            super::find_and_delete(
+                super::bounded_script::BoundedScript::new(&unparsed).unwrap(),
+                &byte
+            )
+            .as_slice(),
             [super::OP_1, super::OP_PUSHDATA1]
         );
     }
@@ -2068,8 +2162,11 @@ mod tests {
             );
             let mut script_pubkey = push_bytes(&operand);
             script_pubkey.extend_from_slice(&[opcode, super::OP_DROP, super::OP_1]);
+            let outpoint = transaction.inputs().next().unwrap().previous_output();
             let spent = spent_output(0, &script_pubkey);
-            let spending = transaction.spending_input(0, &spent).unwrap();
+            let spending = transaction
+                .spending_input(0, crate::transaction::SpentOutput::new(outpoint, &spent))
+                .unwrap();
             super::verify_script(spending, ALL)
         };
         let cltv = super::OP_CHECKLOCKTIMEVERIFY;
@@ -2119,10 +2216,20 @@ mod tests {
     fn signature_hashes_of_core_match() {
         for (raw, script, index, hash_type, expected) in crate::fixtures::sighash::SIGHASH {
             let transaction = checked(decode_transaction(raw));
+            let outpoint = transaction.inputs().nth(index).unwrap().previous_output();
             let unused = spent_output(0, &[]);
-            let spending = transaction.spending_input(index, &unused).unwrap();
-            let mut hash =
-                super::legacy_signature_hash(spending, &crate::fixtures::hex(script), hash_type);
+            let spending = transaction
+                .spending_input(
+                    index,
+                    crate::transaction::SpentOutput::new(outpoint, &unused),
+                )
+                .unwrap();
+            let script_bytes = crate::fixtures::hex(script);
+            let mut hash = super::legacy_signature_hash(
+                spending,
+                super::bounded_script::BoundedScript::new(&script_bytes).unwrap(),
+                hash_type,
+            );
             hash.reverse();
             assert_eq!(
                 crate::fixtures::hex(expected),
@@ -2138,11 +2245,18 @@ mod tests {
             crate::fixtures::sighash::WITNESS_V0_SIGHASH
         {
             let transaction = checked(decode_transaction(raw));
+            let outpoint = transaction.inputs().nth(index).unwrap().previous_output();
             let spent = spent_output(amount, &[]);
-            let spending = transaction.spending_input(index, &spent).unwrap();
+            let spending = transaction
+                .spending_input(
+                    index,
+                    crate::transaction::SpentOutput::new(outpoint, &spent),
+                )
+                .unwrap();
+            let script_bytes = crate::fixtures::hex(script_code);
             let hash = super::witness_v0_signature_hash(
                 spending,
-                &crate::fixtures::hex(script_code),
+                super::bounded_script::BoundedScript::new(&script_bytes).unwrap(),
                 hash_type,
             );
             assert_eq!(
@@ -2164,9 +2278,9 @@ mod tests {
             .inputs()
             .enumerate()
             .map(|(index, input)| {
-                let (_, _, script_pubkey, amount) = prevouts
+                let (outpoint, script_pubkey, amount) = prevouts
                     .iter()
-                    .find(|(txid, vout, _, _)| {
+                    .find_map(|(txid, vout, script_pubkey, amount)| {
                         let mut txid = crate::fixtures::hex(txid);
                         txid.reverse();
                         let previous_output = crate::transaction::OutPoint {
@@ -2175,12 +2289,21 @@ mod tests {
                             ),
                             vout: *vout,
                         };
-                        crate::transaction::NonNullOutPoint::new(previous_output)
-                            == Some(input.previous_output())
+                        let outpoint = crate::transaction::NonNullOutPoint::new(previous_output)?;
+                        (outpoint == input.previous_output()).then_some((
+                            outpoint,
+                            *script_pubkey,
+                            *amount,
+                        ))
                     })
                     .unwrap();
-                let spent = spent_output(*amount, &crate::fixtures::hex(script_pubkey));
-                let spending = transaction.spending_input(index, &spent).unwrap();
+                let spent = spent_output(amount, &crate::fixtures::hex(script_pubkey));
+                let spending = transaction
+                    .spending_input(
+                        index,
+                        crate::transaction::SpentOutput::new(outpoint, &spent),
+                    )
+                    .unwrap();
                 super::verify_script(spending, flags)
             })
             .collect()
