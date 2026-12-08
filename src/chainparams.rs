@@ -507,18 +507,18 @@ mod tests {
             (170_060, block_170060, crate::script::Redeem::Bare),
             (692_261, block_692261, crate::script::Redeem::P2shAndWitness),
         ] {
-            let nz = std::num::NonZeroUsize::new(height).unwrap();
-            let rule = super::Network::Mainnet.script_flags(nz, hash);
-            assert_eq!(rule.redeem, redeem, "{height}");
+            let height = std::num::NonZeroUsize::new(height).unwrap();
+            let flags = super::Network::Mainnet.script_flags(height, hash);
+            assert_eq!(flags.redeem, redeem, "{height}");
             let mut wrong = hash.to_byte_array();
             wrong[0] ^= 1;
             let wrong = bitcoin_hashes::sha256d::Hash::from_byte_array(wrong);
-            let other_block = super::Network::Mainnet.script_flags(nz, wrong);
+            let other_block = super::Network::Mainnet.script_flags(height, wrong);
             assert_eq!(
                 other_block,
                 crate::script::ScriptFlags {
                     redeem: crate::script::Redeem::P2shWitnessAndTaproot,
-                    ..rule
+                    ..flags
                 },
                 "{height}"
             );
@@ -528,7 +528,7 @@ mod tests {
                 super::Network::Regtest,
             ] {
                 assert_eq!(
-                    network.script_flags(nz, hash).redeem,
+                    network.script_flags(height, hash).redeem,
                     crate::script::Redeem::P2shWitnessAndTaproot,
                     "{network:?}"
                 );
