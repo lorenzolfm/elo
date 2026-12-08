@@ -237,17 +237,12 @@ impl UtxoSet {
 
         let mut fees = crate::transaction::Amount::ZERO;
         for transaction in rest {
-            let mut spent_coins = Vec::with_capacity(transaction.inputs_count().get());
-            for input in transaction.inputs() {
-                let coin = overlay
-                    .get(input.previous_output())
-                    .ok_or(ConnectError::MissingInputs)?;
-                spent_coins.push(coin);
-            }
+            let resolved = transaction
+                .resolve_inputs(|previous_output| overlay.get(previous_output))
+                .ok_or(ConnectError::MissingInputs)?;
 
             let mut value_in = crate::transaction::Amount::ZERO;
-            for resolved in &spent_coins {
-                let coin = resolved.coin;
+            for (_, coin) in resolved.pairs() {
                 assert!(coin.height <= height);
                 if coin.is_coinbase {
                     let age_blocks = height.get() - coin.height.get();
@@ -269,8 +264,7 @@ impl UtxoSet {
 
             if enforce_bip68 {
                 check_sequence_locks(
-                    transaction,
-                    &spent_coins,
+                    &resolved,
                     height,
                     position.prev_median_time_past(),
                     &ancestor_median_time_past,
@@ -282,19 +276,16 @@ impl UtxoSet {
                     .legacy_sigop_count()
                     .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
             );
-            for (input, resolved) in transaction.inputs().zip(&spent_coins) {
-                assert_eq!(resolved.outpoint, input.previous_output());
-                sigops_cost = sigops_cost.saturating_add(
-                    input.p2sh_and_witness_sigop_cost(resolved.coin.output.script_pubkey()),
-                );
+            for (input, coin) in resolved.pairs() {
+                sigops_cost = sigops_cost
+                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.output.script_pubkey()));
             }
             if sigops_cost > crate::block::SIGOPS_COST_MAX {
                 return Err(ConnectError::SigOpsTooMany);
             }
 
-            check_scripts(transaction, &spent_coins, script_flags)?;
+            check_scripts(resolved, script_flags)?;
 
-            drop(spent_coins);
             for input in transaction.inputs() {
                 overlay.spend(input.previous_output());
             }
@@ -399,11 +390,6 @@ impl UtxoSet {
     }
 }
 
-struct ResolvedCoin<'a> {
-    outpoint: crate::transaction::NonNullOutPoint,
-    coin: &'a Coin,
-}
-
 enum OverlayEntry {
     Added(Coin),
     Spent,
@@ -425,13 +411,12 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<ResolvedCoin<'_>> {
-        let coin = match self.changes.get(&outpoint) {
+    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<&Coin> {
+        match self.changes.get(&outpoint) {
             Some(OverlayEntry::Added(coin) | OverlayEntry::Overwritten(coin)) => Some(coin),
             Some(OverlayEntry::Spent) => None,
             None => self.base.get(&outpoint),
-        }?;
-        Some(ResolvedCoin { outpoint, coin })
+        }
     }
 
     fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
@@ -532,19 +517,10 @@ fn block_subsidy(
 }
 
 fn check_scripts(
-    transaction: &crate::transaction::CheckedRegularTransaction,
-    spent_coins: &[ResolvedCoin<'_>],
+    resolved: crate::transaction::ResolvedInputs<'_, &Coin>,
     flags: crate::script::ScriptFlags,
 ) -> Result<(), ConnectError> {
-    let spent_outputs: Vec<crate::transaction::SpentOutput<'_>> = spent_coins
-        .iter()
-        .map(|resolved| {
-            crate::transaction::SpentOutput::new(resolved.outpoint, &resolved.coin.output)
-        })
-        .collect();
-    let Some(precomputed) = transaction.precompute(&spent_outputs) else {
-        unreachable!("each spent coin pairs with the input that spends it");
-    };
+    let precomputed = resolved.precompute(|coin| &coin.output);
     for spending in precomputed.spending_inputs() {
         crate::script::verify_script(spending, flags).map_err(ConnectError::Script)?;
     }
@@ -552,21 +528,18 @@ fn check_scripts(
 }
 
 fn check_sequence_locks(
-    transaction: &crate::transaction::CheckedRegularTransaction,
-    spent_coins: &[ResolvedCoin<'_>],
+    resolved: &crate::transaction::ResolvedInputs<'_, &Coin>,
     block_height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     ancestor_median_time_past: &impl Fn(usize) -> u32,
 ) -> Result<(), ConnectError> {
-    assert_eq!(transaction.inputs_count().get(), spent_coins.len());
-    if transaction.version() < 2 {
+    if resolved.transaction().version() < 2 {
         return Ok(());
     }
     let block_height_value = block_height.get();
     let prev_median_time_past_seconds = u64::from(prev_median_time_past);
-    for (input, resolved) in transaction.inputs().zip(spent_coins) {
-        assert_eq!(resolved.outpoint, input.previous_output());
-        let coin_height = resolved.coin.height.get();
+    for (input, coin) in resolved.pairs() {
+        let coin_height = coin.height.get();
         assert!(coin_height <= block_height_value);
         match input.relative_lock_time() {
             crate::transaction::RelativeLockTime::Disabled => {}

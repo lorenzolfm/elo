@@ -698,22 +698,70 @@ pub(crate) struct Transaction {
     lock_time: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SpentOutput<'a> {
-    outpoint: NonNullOutPoint,
-    output: &'a SpendableOutput,
+#[derive(Debug)]
+pub(crate) struct ResolvedInputs<'a, C> {
+    transaction: &'a CheckedRegularTransaction,
+    coins: Vec<C>,
 }
 
-impl<'a> SpentOutput<'a> {
-    pub(crate) fn new(outpoint: NonNullOutPoint, output: &'a SpendableOutput) -> SpentOutput<'a> {
-        SpentOutput { outpoint, output }
+impl<'a, C> ResolvedInputs<'a, C> {
+    pub(crate) fn transaction(&self) -> &'a CheckedRegularTransaction {
+        self.transaction
+    }
+
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&'a RegularTxIn, &C)> {
+        self.transaction.inputs().zip(&self.coins)
+    }
+
+    pub(crate) fn precompute(
+        self,
+        spent_output: impl Fn(C) -> &'a SpendableOutput,
+    ) -> PrecomputedTransactionData<'a> {
+        let transaction = self.transaction;
+        assert!(transaction.outputs().len().get() <= TX_OUTPUTS_COUNT_MAX);
+        let spent_outputs: Vec<&'a SpendableOutput> =
+            self.coins.into_iter().map(spent_output).collect();
+        let mut prevouts = bitcoin_hashes::sha256::HashEngine::new();
+        let mut sequences = bitcoin_hashes::sha256::HashEngine::new();
+        let mut spent_amounts = bitcoin_hashes::sha256::HashEngine::new();
+        let mut spent_scripts = bitcoin_hashes::sha256::HashEngine::new();
+        let mut buffer = Vec::new();
+        for (input, spent) in transaction.inputs().zip(&spent_outputs) {
+            buffer.clear();
+            input.previous_output().encode(&mut buffer);
+            prevouts.input(&buffer);
+            sequences.input(&input.sequence().to_le_bytes());
+            buffer.clear();
+            spent.value().encode(&mut buffer);
+            spent_amounts.input(&buffer);
+            buffer.clear();
+            spent.script_pubkey().encode(&mut buffer);
+            spent_scripts.input(&buffer);
+        }
+        let mut outputs = bitcoin_hashes::sha256::HashEngine::new();
+        for output in transaction.outputs().iter() {
+            buffer.clear();
+            output.encode(&mut buffer);
+            outputs.input(&buffer);
+        }
+        PrecomputedTransactionData {
+            transaction,
+            spent_outputs,
+            prevouts_sha256: bitcoin_hashes::sha256::Hash::from_engine(prevouts).to_byte_array(),
+            sequences_sha256: bitcoin_hashes::sha256::Hash::from_engine(sequences).to_byte_array(),
+            outputs_sha256: bitcoin_hashes::sha256::Hash::from_engine(outputs).to_byte_array(),
+            spent_amounts_sha256: bitcoin_hashes::sha256::Hash::from_engine(spent_amounts)
+                .to_byte_array(),
+            spent_scripts_sha256: bitcoin_hashes::sha256::Hash::from_engine(spent_scripts)
+                .to_byte_array(),
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PrecomputedTransactionData<'a> {
     transaction: &'a CheckedRegularTransaction,
-    spent_outputs: &'a [SpentOutput<'a>],
+    spent_outputs: Vec<&'a SpendableOutput>,
     prevouts_sha256: [u8; 32],
     sequences_sha256: [u8; 32],
     outputs_sha256: [u8; 32],
@@ -723,10 +771,6 @@ pub(crate) struct PrecomputedTransactionData<'a> {
 
 impl<'a> PrecomputedTransactionData<'a> {
     pub(crate) fn spending_inputs(&self) -> impl Iterator<Item = SpendingInput<'_>> {
-        assert_eq!(
-            self.spent_outputs.len(),
-            self.transaction.inputs_count().get()
-        );
         (0..self.spent_outputs.len()).map(|index| SpendingInput {
             precomputed: self,
             index,
@@ -735,10 +779,6 @@ impl<'a> PrecomputedTransactionData<'a> {
 
     #[cfg(test)]
     pub(crate) fn spending_input<'b>(&'b self, index: usize) -> Option<SpendingInput<'b>> {
-        assert_eq!(
-            self.spent_outputs.len(),
-            self.transaction.inputs_count().get()
-        );
         (index < self.spent_outputs.len()).then_some(SpendingInput {
             precomputed: self,
             index,
@@ -794,10 +834,6 @@ impl<'a> SpendingInput<'a> {
     }
 
     pub(crate) fn index(self) -> usize {
-        assert_eq!(
-            self.precomputed.spent_outputs.len(),
-            self.precomputed.transaction.inputs_count().get()
-        );
         assert!(self.index < self.precomputed.spent_outputs.len());
         self.index
     }
@@ -814,9 +850,7 @@ impl<'a> SpendingInput<'a> {
     }
 
     pub(crate) fn spent_output(self) -> &'a SpendableOutput {
-        let spent = self.precomputed.spent_outputs[self.index()];
-        assert_eq!(spent.outpoint, self.input().previous_output());
-        spent.output
+        self.precomputed.spent_outputs[self.index()]
     }
 
     pub(crate) fn check_lock_time(self, required: LockTime) -> bool {
@@ -1240,51 +1274,20 @@ impl CheckedRegularTransaction {
         self.version
     }
 
-    pub(crate) fn precompute<'a>(
-        &'a self,
-        spent_outputs: &'a [SpentOutput<'a>],
-    ) -> Option<PrecomputedTransactionData<'a>> {
-        if spent_outputs.len() != self.inputs_count().get() {
-            return None;
-        }
-        assert!(spent_outputs.len() <= TX_INPUTS_COUNT_MAX);
-        assert!(self.outputs().len().get() <= TX_OUTPUTS_COUNT_MAX);
-        let mut prevouts = bitcoin_hashes::sha256::HashEngine::new();
-        let mut sequences = bitcoin_hashes::sha256::HashEngine::new();
-        let mut spent_amounts = bitcoin_hashes::sha256::HashEngine::new();
-        let mut spent_scripts = bitcoin_hashes::sha256::HashEngine::new();
-        let mut buffer = Vec::new();
-        for (input, spent) in self.inputs().zip(spent_outputs) {
-            if input.previous_output() != spent.outpoint {
-                return None;
-            }
-            buffer.clear();
-            input.previous_output().encode(&mut buffer);
-            prevouts.input(&buffer);
-            sequences.input(&input.sequence().to_le_bytes());
-            buffer.clear();
-            spent.output.value().encode(&mut buffer);
-            spent_amounts.input(&buffer);
-            buffer.clear();
-            spent.output.script_pubkey().encode(&mut buffer);
-            spent_scripts.input(&buffer);
-        }
-        let mut outputs = bitcoin_hashes::sha256::HashEngine::new();
-        for output in self.outputs().iter() {
-            buffer.clear();
-            output.encode(&mut buffer);
-            outputs.input(&buffer);
-        }
-        Some(PrecomputedTransactionData {
+    pub(crate) fn resolve_inputs<C>(
+        &self,
+        lookup: impl FnMut(NonNullOutPoint) -> Option<C>,
+    ) -> Option<ResolvedInputs<'_, C>> {
+        let coins: Vec<C> = self
+            .inputs()
+            .map(RegularTxIn::previous_output)
+            .map(lookup)
+            .collect::<Option<Vec<C>>>()?;
+        assert_eq!(coins.len(), self.inputs_count().get());
+        assert!(coins.len() <= TX_INPUTS_COUNT_MAX);
+        Some(ResolvedInputs {
             transaction: self,
-            spent_outputs,
-            prevouts_sha256: bitcoin_hashes::sha256::Hash::from_engine(prevouts).to_byte_array(),
-            sequences_sha256: bitcoin_hashes::sha256::Hash::from_engine(sequences).to_byte_array(),
-            outputs_sha256: bitcoin_hashes::sha256::Hash::from_engine(outputs).to_byte_array(),
-            spent_amounts_sha256: bitcoin_hashes::sha256::Hash::from_engine(spent_amounts)
-                .to_byte_array(),
-            spent_scripts_sha256: bitcoin_hashes::sha256::Hash::from_engine(spent_scripts)
-                .to_byte_array(),
+            coins,
         })
     }
 
@@ -2483,15 +2486,15 @@ mod tests {
         )
     }
 
-    fn spent_outputs<'a>(
-        transaction: &super::CheckedRegularTransaction,
+    fn precompute<'a>(
+        transaction: &'a super::CheckedRegularTransaction,
         outputs: &'a [super::SpendableOutput],
-    ) -> Vec<super::SpentOutput<'a>> {
+    ) -> super::PrecomputedTransactionData<'a> {
+        let mut outputs = outputs.iter();
         transaction
-            .inputs()
-            .zip(outputs)
-            .map(|(input, output)| super::SpentOutput::new(input.previous_output(), output))
-            .collect()
+            .resolve_inputs(|_| outputs.next())
+            .unwrap()
+            .precompute(|output| output)
     }
 
     #[test]
@@ -2517,22 +2520,43 @@ mod tests {
     }
 
     #[test]
-    fn spending_input_needs_a_matching_spent_output_for_every_input_and_an_index_in_range() {
+    fn resolve_inputs_looks_up_each_previous_output_in_order_and_fails_on_a_missing_one() {
+        let transaction = spending(1, 0, &[10, 11, 12]);
+        let previous_outputs: Vec<super::NonNullOutPoint> = (0..3)
+            .map(|vout| super::NonNullOutPoint::new(outpoint(1, vout)).unwrap())
+            .collect();
+        let mut looked_up = Vec::new();
+        let resolved = transaction
+            .resolve_inputs(|previous_output| {
+                looked_up.push(previous_output);
+                Some(previous_output)
+            })
+            .unwrap();
+        assert_eq!(looked_up, previous_outputs);
+        let pairs: Vec<super::NonNullOutPoint> = resolved
+            .pairs()
+            .map(|(input, coin)| {
+                assert_eq!(input.previous_output(), *coin);
+                *coin
+            })
+            .collect();
+        assert_eq!(pairs, previous_outputs);
+        for missing in &previous_outputs {
+            assert!(
+                transaction
+                    .resolve_inputs(
+                        |previous_output| (previous_output != *missing).then_some(previous_output)
+                    )
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn spending_input_gives_each_input_with_its_spent_output_and_an_index_in_range() {
         let transaction = spending(1, 0, &[10, 11, 12]);
         let outputs = [spent_output(7), spent_output(8), spent_output(9)];
-        let spent = spent_outputs(&transaction, &outputs);
-        assert!(transaction.precompute(&spent[..2]).is_none());
-        let extra_output = spent_output(10);
-        let mut extra = spent.clone();
-        extra.push(super::SpentOutput::new(
-            super::NonNullOutPoint::new(outpoint(1, 3)).unwrap(),
-            &extra_output,
-        ));
-        assert!(transaction.precompute(&extra).is_none());
-        let mut swapped = spent.clone();
-        swapped.swap(0, 1);
-        assert!(transaction.precompute(&swapped).is_none());
-        let precomputed = transaction.precompute(&spent).unwrap();
+        let precomputed = precompute(&transaction, &outputs);
         for (index, expected_spent) in outputs.iter().enumerate() {
             let spending = precomputed.spending_input(index).unwrap();
             assert_eq!(spending.index(), index);
@@ -2598,10 +2622,7 @@ mod tests {
             let transaction =
                 spending(1, transaction_lock_time, &[super::SEQUENCE_FINAL, sequence]);
             let outputs = [spent_output(0), spent_output(0)];
-            let spent = spent_outputs(&transaction, &outputs);
-            transaction
-                .precompute(&spent)
-                .unwrap()
+            precompute(&transaction, &outputs)
                 .spending_input(1)
                 .unwrap()
                 .check_lock_time(super::LockTime::from_u32(required))
@@ -2629,10 +2650,7 @@ mod tests {
         let check = |version: u32, input_sequence: u32, required: u32| {
             let transaction = spending(version, 0, &[super::SEQUENCE_FINAL, input_sequence]);
             let outputs = [spent_output(0), spent_output(0)];
-            let spent = spent_outputs(&transaction, &outputs);
-            transaction
-                .precompute(&spent)
-                .unwrap()
+            precompute(&transaction, &outputs)
                 .spending_input(1)
                 .unwrap()
                 .check_sequence(super::sequence_relative_lock_time(required))

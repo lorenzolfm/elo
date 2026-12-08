@@ -2622,17 +2622,15 @@ mod tests {
         .unwrap()
     }
 
-    fn spent_outputs<'a>(
-        transaction: &crate::transaction::CheckedRegularTransaction,
+    fn precompute<'a>(
+        transaction: &'a crate::transaction::CheckedRegularTransaction,
         outputs: &'a [crate::transaction::SpendableOutput],
-    ) -> Vec<crate::transaction::SpentOutput<'a>> {
+    ) -> crate::transaction::PrecomputedTransactionData<'a> {
+        let mut outputs = outputs.iter();
         transaction
-            .inputs()
-            .zip(outputs)
-            .map(|(input, output)| {
-                crate::transaction::SpentOutput::new(input.previous_output(), output)
-            })
-            .collect()
+            .resolve_inputs(|_| outputs.next())
+            .unwrap()
+            .precompute(|output| output)
     }
 
     fn verify_with_witness(
@@ -2650,15 +2648,13 @@ mod tests {
                     crate::transaction::Amount::from_satoshis(amount).unwrap(),
                     spendable,
                 )];
-                let spent = spent_outputs(&transaction, &outputs);
-                let precomputed = transaction.precompute(&spent).unwrap();
+                let precomputed = precompute(&transaction, &outputs);
                 let spending = precomputed.spending_input(0).unwrap();
                 super::verify_script(spending, flags)
             }
             Err(unspendable) => {
                 let outputs = [spent_output(amount, &[])];
-                let spent = spent_outputs(&transaction, &outputs);
-                let precomputed = transaction.precompute(&spent).unwrap();
+                let precomputed = precompute(&transaction, &outputs);
                 let spending = precomputed.spending_input(0).unwrap();
                 super::verify_unspendable(spending, &unspendable, flags)
             }
@@ -2717,8 +2713,7 @@ mod tests {
             script_pubkey.as_slice(),
         ));
         let outputs = [spent_output(0, script_pubkey.as_slice())];
-        let spent = spent_outputs(&transaction, &outputs);
-        let precomputed = transaction.precompute(&spent).unwrap();
+        let precomputed = precompute(&transaction, &outputs);
         let spending = precomputed.spending_input(0).unwrap();
         super::verify_script(spending, flags)
     }
@@ -2979,8 +2974,7 @@ mod tests {
             let mut script_pubkey = push_bytes(&operand);
             script_pubkey.extend_from_slice(&[opcode, super::OP_DROP, super::OP_1]);
             let outputs = [spent_output(0, &script_pubkey)];
-            let spent = spent_outputs(&transaction, &outputs);
-            let precomputed = transaction.precompute(&spent).unwrap();
+            let precomputed = precompute(&transaction, &outputs);
             let spending = precomputed.spending_input(0).unwrap();
             super::verify_script(spending, ALL)
         };
@@ -3032,8 +3026,7 @@ mod tests {
         for (raw, script, index, hash_type, expected) in crate::fixtures::sighash::SIGHASH {
             let transaction = checked(decode_transaction(raw));
             let outputs = vec![spent_output(0, &[]); transaction.inputs_count().get()];
-            let spent = spent_outputs(&transaction, &outputs);
-            let precomputed = transaction.precompute(&spent).unwrap();
+            let precomputed = precompute(&transaction, &outputs);
             let spending = precomputed.spending_input(index).unwrap();
             let script_bytes = crate::fixtures::hex(script);
             let mut hash = super::legacy_signature_hash(
@@ -3058,8 +3051,7 @@ mod tests {
             let transaction = checked(decode_transaction(raw));
             let mut outputs = vec![spent_output(0, &[]); transaction.inputs_count().get()];
             outputs[index] = spent_output(amount, &[]);
-            let spent = spent_outputs(&transaction, &outputs);
-            let precomputed = transaction.precompute(&spent).unwrap();
+            let precomputed = precompute(&transaction, &outputs);
             let spending = precomputed.spending_input(index).unwrap();
             let script_code_bytes = crate::fixtures::hex(script_code);
             let hash = super::witness_v0_signature_hash(
@@ -3103,10 +3095,10 @@ mod tests {
                 spent_output(*amount, &crate::fixtures::hex(script_pubkey))
             })
             .collect();
-        let spent = spent_outputs(&transaction, &outputs);
-        let precomputed = transaction.precompute(&spent).unwrap();
-        (0..spent.len())
-            .map(|index| super::verify_script(precomputed.spending_input(index).unwrap(), flags))
+        let precomputed = precompute(&transaction, &outputs);
+        precomputed
+            .spending_inputs()
+            .map(|spending| super::verify_script(spending, flags))
             .collect()
     }
 
@@ -3399,8 +3391,7 @@ mod tests {
         let unsigned = checked(decode_transaction(
             crate::fixtures::taproot::RAW_UNSIGNED_TX,
         ));
-        let unsigned_spent = spent_outputs(&unsigned, &outputs);
-        let precomputed = unsigned.precompute(&unsigned_spent).unwrap();
+        let precomputed = precompute(&unsigned, &outputs);
         assert_eq!(
             precomputed.prevouts_sha256(),
             crate::fixtures::hex(crate::fixtures::taproot::HASH_PREVOUTS).as_slice()
@@ -3465,8 +3456,7 @@ mod tests {
         let signed = checked(decode_transaction(
             crate::fixtures::taproot::FULLY_SIGNED_TX,
         ));
-        let signed_spent = spent_outputs(&signed, &outputs);
-        let signed_precomputed = signed.precompute(&signed_spent).unwrap();
+        let signed_precomputed = precompute(&signed, &outputs);
         for index in 0..outputs.len() {
             let spending = signed_precomputed.spending_input(index).unwrap();
             assert_eq!(super::verify_script(spending, ALL), Ok(()), "{index}");
@@ -3542,8 +3532,7 @@ mod tests {
                 .unwrap(),
             );
             let outputs = vec![spent_output(200, &script_pubkey); tx.inputs_count().get()];
-            let spent = spent_outputs(&tx, &outputs);
-            let precomputed = tx.precompute(&spent).unwrap();
+            let precomputed = precompute(&tx, &outputs);
             let spending = precomputed.spending_input(extra_inputs).unwrap();
             let sighash = super::schnorr_signature_hash(
                 spending,
@@ -3580,8 +3569,7 @@ mod tests {
                 .unwrap(),
             );
             let outputs = [spent_output(200, &script_pubkey)];
-            let spent = spent_outputs(&tx, &outputs);
-            let precomputed = tx.precompute(&spent).unwrap();
+            let precomputed = precompute(&tx, &outputs);
             super::verify_script(precomputed.spending_input(0).unwrap(), ALL)
         };
 
@@ -3953,8 +3941,7 @@ mod tests {
             );
             let tx = checked(spend);
             let outputs = [spent_output(1000, &script_pubkey)];
-            let spent = spent_outputs(&tx, &outputs);
-            let precomputed = tx.precompute(&spent).unwrap();
+            let precomputed = precompute(&tx, &outputs);
             let spending = precomputed.spending_input(0).unwrap();
             let mut output_hash = None;
             super::schnorr_signature_hash(
@@ -4152,8 +4139,7 @@ mod tests {
         );
         let tx = checked(spend);
         let outputs = [spent_output(1000, &script_pubkey)];
-        let spent = spent_outputs(&tx, &outputs);
-        let precomputed = tx.precompute(&spent).unwrap();
+        let precomputed = precompute(&tx, &outputs);
         let spending = precomputed.spending_input(0).unwrap();
         let expected_tap_sighash =
             |spend_type: u8, annex_bytes: Option<&[u8]>, tapscript_ext: Option<([u8; 32], u32)>| {
