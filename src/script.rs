@@ -944,14 +944,6 @@ fn signed_outputs(hash_type: u32) -> SignedOutputs {
     }
 }
 
-fn hash_of_each<'a, T: Encode + 'a>(items: impl Iterator<Item = &'a T>) -> [u8; 32] {
-    let mut bytes = Vec::new();
-    for item in items {
-        item.encode(&mut bytes);
-    }
-    bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
-}
-
 fn witness_v0_signature_hash(
     spending: crate::transaction::SpendingInput<'_>,
     script_code: bounded_script::BoundedScript<'_>,
@@ -966,29 +958,25 @@ fn witness_v0_signature_hash(
     let hash_prevouts = if anyone_can_pay {
         [0; 32]
     } else {
-        let prevouts: Vec<crate::transaction::NonNullOutPoint> = transaction
-            .inputs()
-            .map(crate::transaction::RegularTxIn::previous_output)
-            .collect();
-        hash_of_each(prevouts.iter())
+        transaction.hash_prevouts()
     };
     let hash_sequence = match (anyone_can_pay, signed_outputs) {
-        (false, SignedOutputs::All) => {
-            let sequences: Vec<u32> = transaction
-                .inputs()
-                .map(crate::transaction::RegularTxIn::sequence)
-                .collect();
-            hash_of_each(sequences.iter())
-        }
+        (false, SignedOutputs::All) => transaction.hash_sequence(),
         (true, _) | (false, SignedOutputs::None | SignedOutputs::Single) => [0; 32],
     };
     let hash_outputs = match signed_outputs {
-        SignedOutputs::All => hash_of_each(transaction.outputs().iter()),
-        SignedOutputs::Single => transaction
-            .outputs()
-            .iter()
-            .nth(index)
-            .map_or([0; 32], |output| hash_of_each(std::iter::once(output))),
+        SignedOutputs::All => transaction.hash_outputs(),
+        SignedOutputs::Single => {
+            transaction
+                .outputs()
+                .iter()
+                .nth(index)
+                .map_or([0; 32], |output| {
+                    let mut bytes = Vec::new();
+                    output.encode(&mut bytes);
+                    bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
+                })
+        }
         SignedOutputs::None => [0; 32],
     };
     let size = WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED

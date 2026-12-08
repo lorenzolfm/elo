@@ -753,6 +753,21 @@ pub(crate) struct CheckedCoinbase {
     sequence: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct WitnessV0Hashes {
+    prevouts: std::sync::OnceLock<[u8; 32]>,
+    sequences: std::sync::OnceLock<[u8; 32]>,
+    outputs: std::sync::OnceLock<[u8; 32]>,
+}
+
+impl PartialEq for WitnessV0Hashes {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WitnessV0Hashes {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CheckedRegularTransaction {
     version: u32,
@@ -763,6 +778,7 @@ pub(crate) struct CheckedRegularTransaction {
     value_out: Amount,
     legacy_sigop_count: usize,
     lock_time: LockTime,
+    witness_v0_hashes: WitnessV0Hashes,
 }
 
 #[cfg(test)]
@@ -1015,6 +1031,7 @@ impl Transaction {
             value_out,
             legacy_sigop_count,
             lock_time,
+            witness_v0_hashes: WitnessV0Hashes::default(),
         })
     }
 
@@ -1192,6 +1209,41 @@ impl CheckedRegularTransaction {
         self.lock_time.is_final(height, time)
             || self.inputs().all(|input| input.sequence == SEQUENCE_FINAL)
     }
+
+    pub(crate) fn hash_prevouts(&self) -> [u8; 32] {
+        *self.witness_v0_hashes.prevouts.get_or_init(|| {
+            hash_each(self.inputs(), |input, out| {
+                input.previous_output().encode(out);
+            })
+        })
+    }
+
+    pub(crate) fn hash_sequence(&self) -> [u8; 32] {
+        *self.witness_v0_hashes.sequences.get_or_init(|| {
+            hash_each(self.inputs(), |input, out| {
+                input.sequence().encode(out);
+            })
+        })
+    }
+
+    pub(crate) fn hash_outputs(&self) -> [u8; 32] {
+        *self
+            .witness_v0_hashes
+            .outputs
+            .get_or_init(|| hash_each(self.outputs().iter(), CheckedOutput::encode))
+    }
+}
+
+fn hash_each<T>(items: impl Iterator<Item = T>, encode: impl Fn(T, &mut Vec<u8>)) -> [u8; 32] {
+    use bitcoin_hashes::HashEngine as _;
+    let mut engine = bitcoin_hashes::sha256d::HashEngine::new();
+    let mut bytes = Vec::new();
+    for item in items {
+        bytes.clear();
+        encode(item, &mut bytes);
+        engine.input(&bytes);
+    }
+    engine.finalize().to_byte_array()
 }
 
 #[cfg(test)]
@@ -2456,6 +2508,64 @@ mod tests {
             checked.encode(&mut actual);
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn witness_v0_hashes_match_encoded_fields_are_cached_and_ignore_cache_state_in_equality() {
+        let inputs = vec![
+            tx_in(outpoint(1, 0), Vec::new(), 10),
+            tx_in(outpoint(2, 3), Vec::new(), 20),
+        ];
+        let outputs = vec![
+            tx_out(5, vec![crate::script::OP_1]),
+            tx_out(6, vec![crate::script::OP_RETURN, 1, 0xaa]),
+        ];
+        let transaction = super::Transaction::new(2, inputs.clone(), outputs.clone(), 0).unwrap();
+        let checked = super::HashedTransaction::new(transaction)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        let uncached = checked.clone();
+
+        assert!(checked.witness_v0_hashes.prevouts.get().is_none());
+        assert!(checked.witness_v0_hashes.sequences.get().is_none());
+        assert!(checked.witness_v0_hashes.outputs.get().is_none());
+
+        let mut prevouts_bytes = Vec::new();
+        let mut sequences_bytes = Vec::new();
+        for input in &inputs {
+            input.previous_output.encode(&mut prevouts_bytes);
+            input.sequence.encode(&mut sequences_bytes);
+        }
+        let mut outputs_bytes = Vec::new();
+        for output in &outputs {
+            output.encode(&mut outputs_bytes);
+        }
+        let expected_prevouts =
+            bitcoin_hashes::sha256d::Hash::hash(&prevouts_bytes).to_byte_array();
+        let expected_sequences =
+            bitcoin_hashes::sha256d::Hash::hash(&sequences_bytes).to_byte_array();
+        let expected_outputs = bitcoin_hashes::sha256d::Hash::hash(&outputs_bytes).to_byte_array();
+
+        assert_eq!(checked.hash_prevouts(), expected_prevouts);
+        assert_eq!(checked.hash_sequence(), expected_sequences);
+        assert_eq!(checked.hash_outputs(), expected_outputs);
+        assert_eq!(
+            checked.witness_v0_hashes.prevouts.get(),
+            Some(&expected_prevouts)
+        );
+        assert_eq!(
+            checked.witness_v0_hashes.sequences.get(),
+            Some(&expected_sequences)
+        );
+        assert_eq!(
+            checked.witness_v0_hashes.outputs.get(),
+            Some(&expected_outputs)
+        );
+        assert!(uncached.witness_v0_hashes.prevouts.get().is_none());
+        assert_eq!(checked, uncached);
+        assert_eq!(checked.hash_prevouts(), expected_prevouts);
+        assert_eq!(checked.hash_sequence(), expected_sequences);
+        assert_eq!(checked.hash_outputs(), expected_outputs);
     }
 
     #[test]
