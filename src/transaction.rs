@@ -152,7 +152,9 @@ impl NonNullOutPoint {
 impl Encode for NonNullOutPoint {
     fn encode(&self, out: &mut Vec<u8>) {
         assert!(!self.0.is_null());
+        let start = out.len();
         self.0.encode(out);
+        assert_eq!(out.len() - start, 32 + size_of::<u32>());
     }
 }
 
@@ -200,22 +202,22 @@ impl Encode for Amount {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(Vec<u8>);
 
-fn is_unspendable_script(script_pubkey: &[u8]) -> bool {
-    script_pubkey.first() == Some(&crate::script::OP_RETURN)
-        || script_pubkey.len() > crate::script::SCRIPT_SIZE_MAX
+fn is_spendable_script(script_pubkey: &[u8]) -> bool {
+    script_pubkey.first() != Some(&crate::script::OP_RETURN)
+        && script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX
 }
 
 impl SpendableScript {
     pub(crate) fn new(script_pubkey: Vec<u8>) -> Result<SpendableScript, UnspendableScript> {
-        if is_unspendable_script(&script_pubkey) {
-            Err(UnspendableScript(script_pubkey))
-        } else {
+        if is_spendable_script(&script_pubkey) {
             Ok(SpendableScript(script_pubkey))
+        } else {
+            Err(UnspendableScript(script_pubkey))
         }
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        assert!(!is_unspendable_script(&self.0));
+        assert!(is_spendable_script(&self.0));
         &self.0
     }
 }
@@ -225,7 +227,7 @@ pub(crate) struct UnspendableScript(Vec<u8>);
 
 impl UnspendableScript {
     fn as_slice(&self) -> &[u8] {
-        assert!(is_unspendable_script(&self.0));
+        assert!(!is_spendable_script(&self.0));
         &self.0
     }
 }
@@ -268,12 +270,20 @@ pub(crate) enum CheckedOutput {
 
 impl Encode for CheckedOutput {
     fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
         let (value, script_pubkey) = match self {
             CheckedOutput::Spendable(output) => (output.value, output.script_pubkey.as_slice()),
             CheckedOutput::Unspendable(output) => (output.value, output.script_pubkey.as_slice()),
         };
+        assert!(script_pubkey.len() <= BLOCK_BASE_SIZE_MAX);
         value.encode(out);
         crate::serialize::write_string(out, script_pubkey);
+        assert_eq!(
+            out.len() - start,
+            size_of::<i64>()
+                + crate::serialize::compact_size_length(script_pubkey.len())
+                + script_pubkey.len()
+        );
     }
 }
 
@@ -632,7 +642,10 @@ impl<'a> SpendingInput<'a> {
         let index = self.index();
         match index.checked_sub(1) {
             None => &self.transaction.first_input,
-            Some(rest_index) => &self.transaction.rest_inputs[rest_index],
+            Some(rest_index) => {
+                assert!(rest_index < self.transaction.rest_inputs.len());
+                &self.transaction.rest_inputs[rest_index]
+            }
         }
     }
 

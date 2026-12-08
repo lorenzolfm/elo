@@ -1020,7 +1020,9 @@ fn legacy_signature_hash(
     }
     assert_eq!(inputs_written, inputs_count);
     crate::serialize::write_compact_size(&mut bytes, outputs_count);
+    let mut outputs_written: usize = 0;
     for (position, output) in transaction.outputs().iter().take(outputs_count).enumerate() {
+        outputs_written += 1;
         if signed_outputs == SignedOutputs::Single && position != index {
             (-1_i64).encode(&mut bytes);
             crate::serialize::write_compact_size(&mut bytes, 0);
@@ -1028,6 +1030,7 @@ fn legacy_signature_hash(
             output.encode(&mut bytes);
         }
     }
+    assert_eq!(outputs_written, outputs_count);
     transaction.lock_time().to_u32().encode(&mut bytes);
     hash_type.encode(&mut bytes);
     bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
@@ -1503,6 +1506,12 @@ fn verify_bounded(
     script_pubkey: bounded_script::BoundedScript<'_>,
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
+    if script_pubkey.as_slice().first() != Some(&OP_RETURN) {
+        assert_eq!(
+            script_pubkey.as_slice(),
+            spending.spent_output().script_pubkey().as_slice()
+        );
+    }
     let checker = Checker {
         spending,
         flags,
@@ -1512,6 +1521,7 @@ fn verify_bounded(
     let script_sig = bounded_script::BoundedScript::new(script_sig_bytes)?;
     let mut stack: Vec<element::Element> = Vec::new();
     let sig_ops = eval_script(&mut stack, script_sig, checker)?;
+    assert!(stack.len() <= STACK_COUNT_MAX);
     let p2sh = match flags.redeem {
         Redeem::Bare => false,
         Redeem::P2sh | Redeem::P2shAndWitness => true,
@@ -1593,6 +1603,7 @@ fn verify_bytes(
     script_pubkey: &[u8],
     flags: ScriptFlags,
 ) -> Result<(), ScriptError> {
+    assert!(crate::transaction::SpendableScript::new(script_pubkey.to_vec()).is_err());
     verify_bounded(
         spending,
         bounded_script::BoundedScript::new(script_pubkey)?,
@@ -1753,9 +1764,21 @@ mod tests {
     ) -> Result<(), super::ScriptError> {
         let spend = core_spend(witness(witness_items), amount, script_sig, script_pubkey);
         let transaction = checked(spend);
-        let spent = spent_output(amount, &[]);
-        let spending = transaction.spending_input(0, &spent).unwrap();
-        super::verify_bytes(spending, script_pubkey, flags)
+        match crate::transaction::SpendableScript::new(script_pubkey.to_vec()) {
+            Ok(spendable) => {
+                let spent = crate::transaction::SpendableOutput::new(
+                    crate::transaction::Amount::from_satoshis(amount).unwrap(),
+                    spendable,
+                );
+                let spending = transaction.spending_input(0, &spent).unwrap();
+                super::verify_script(spending, flags)
+            }
+            Err(_) => {
+                let spent = spent_output(amount, &[]);
+                let spending = transaction.spending_input(0, &spent).unwrap();
+                super::verify_bytes(spending, script_pubkey, flags)
+            }
+        }
     }
 
     fn verify(
@@ -2043,11 +2066,11 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let unused = spent_output(0, &[]);
-            let spending = transaction.spending_input(0, &unused).unwrap();
             let mut script_pubkey = push_bytes(&operand);
             script_pubkey.extend_from_slice(&[opcode, super::OP_DROP, super::OP_1]);
-            super::verify_bytes(spending, &script_pubkey, ALL)
+            let spent = spent_output(0, &script_pubkey);
+            let spending = transaction.spending_input(0, &spent).unwrap();
+            super::verify_script(spending, ALL)
         };
         let cltv = super::OP_CHECKLOCKTIMEVERIFY;
         let csv = super::OP_CHECKSEQUENCEVERIFY;
