@@ -148,30 +148,51 @@ impl std::fmt::Display for Name {
 fn is_reserved(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => {
-            let [first, second, _, _] = ip.octets();
+            let [first, second, third, _] = ip.octets();
             let is_this_network = first == 0;
             let is_shared = first == 100 && (64..=127).contains(&second);
+            let is_ietf_protocol = first == 192 && second == 0 && third == 0;
+            let is_6to4_relay = first == 192 && second == 88 && third == 99;
             let is_benchmarking = first == 198 && (18..=19).contains(&second);
+            let is_reserved_future = first >= 240;
             is_this_network
                 || ip.is_loopback()
                 || ip.is_private()
                 || ip.is_link_local()
                 || is_shared
+                || is_ietf_protocol
+                || is_6to4_relay
                 || is_benchmarking
                 || ip.is_documentation()
-                || ip.is_broadcast()
+                || ip.is_multicast()
+                || is_reserved_future
         }
         std::net::IpAddr::V6(ip) => {
-            let [first, second, ..] = ip.segments();
-            let is_documentation = first == 0x2001 && second == 0x0db8;
+            let segments = ip.segments();
+            let [first, second, ..] = segments;
+            let is_ipv4_compatible = segments[..6] == [0; 6];
+            let is_ipv4_translated = segments[..6] == [0, 0, 0, 0, 0xffff, 0];
+            let is_nat64_well_known = segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+            let is_nat64_local = segments[..3] == [0x0064, 0xff9b, 0x0001];
+            let is_discard = segments[..4] == [0x0100, 0, 0, 0];
+            let is_benchmarking = segments[..3] == [0x2001, 0x0002, 0];
+            let is_documentation =
+                (first == 0x2001 && second == 0x0db8) || (first == 0x3fff && second <= 0x0fff);
             let is_orchid =
                 first == 0x2001 && (second & 0xfff0 == 0x0010 || second & 0xfff0 == 0x0020);
-            ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
+            let is_site_local = first & 0xffc0 == 0xfec0;
+            is_ipv4_compatible
+                || is_ipv4_translated
+                || is_nat64_well_known
+                || is_nat64_local
+                || is_discard
+                || is_benchmarking
                 || is_documentation
                 || is_orchid
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || is_site_local
+                || ip.is_multicast()
         }
     }
 }
@@ -2004,10 +2025,21 @@ mod tests {
             (v4(172, 16, 0, 0), false),
             (v4(172, 31, 255, 255), false),
             (v4(172, 32, 0, 0), true),
+            (v4(191, 88, 99, 0), true),
+            (v4(191, 255, 255, 255), true),
+            (v4(192, 0, 0, 0), false),
+            (v4(192, 0, 0, 255), false),
+            (v4(192, 0, 1, 0), true),
             (v4(192, 0, 1, 255), true),
             (v4(192, 0, 2, 0), false),
             (v4(192, 0, 2, 255), false),
             (v4(192, 0, 3, 0), true),
+            (v4(192, 1, 0, 0), true),
+            (v4(192, 87, 99, 0), true),
+            (v4(192, 88, 98, 255), true),
+            (v4(192, 88, 99, 0), false),
+            (v4(192, 88, 99, 255), false),
+            (v4(192, 88, 100, 0), true),
             (v4(192, 167, 255, 255), true),
             (v4(192, 168, 0, 0), false),
             (v4(192, 168, 255, 255), false),
@@ -2024,14 +2056,48 @@ mod tests {
             (v4(203, 0, 113, 0), false),
             (v4(203, 0, 113, 255), false),
             (v4(203, 0, 114, 0), true),
-            (v4(255, 255, 255, 254), true),
+            (v4(223, 255, 255, 255), true),
+            (v4(224, 0, 0, 0), false),
+            (v4(224, 0, 0, 1), false),
+            (v4(239, 255, 255, 255), false),
+            (v4(240, 0, 0, 0), false),
+            (v4(240, 0, 0, 1), false),
+            (v4(241, 0, 0, 0), false),
+            (v4(255, 255, 255, 254), false),
             (v4(255, 255, 255, 255), false),
             (v6("::"), false),
             (v6("::1"), false),
-            (v6("::2"), true),
+            (v6("::2"), false),
+            (v6("::ffff:ffff"), false),
+            (v6("::1:0:0"), true),
+            (v6("::fffe:ffff:ffff:ffff"), true),
+            (v6("::ffff:0:0:0"), false),
+            (v6("::ffff:0:127.0.0.1"), false),
+            (v6("::ffff:0:ffff:ffff"), false),
+            (v6("::ffff:1:0:0"), true),
             (v6("::ffff:127.0.0.1"), false),
             (v6("::ffff:10.0.0.1"), false),
+            (v6("::ffff:224.0.0.1"), false),
+            (v6("::ffff:240.0.0.1"), false),
             (v6("::ffff:1.1.1.1"), true),
+            (v6("64:ff9a:ffff:ffff:ffff:ffff:ffff:ffff"), true),
+            (v6("64:ff9b::"), false),
+            (v6("64:ff9b::10.0.0.1"), false),
+            (v6("64:ff9b::ffff:ffff"), false),
+            (v6("64:ff9b:0:0:0:1:0:0"), true),
+            (v6("64:ff9b:0:ffff:ffff:ffff:ffff:ffff"), true),
+            (v6("64:ff9b:1::"), false),
+            (v6("64:ff9b:1::10.0.0.1"), false),
+            (v6("64:ff9b:1:ffff:ffff:ffff:ffff:ffff"), false),
+            (v6("64:ff9b:2::"), true),
+            (v6("ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true),
+            (v6("100::"), false),
+            (v6("100::ffff:ffff:ffff:ffff"), false),
+            (v6("100:0:0:1::"), true),
+            (v6("2001:1:ffff:ffff:ffff:ffff:ffff:ffff"), true),
+            (v6("2001:2::"), false),
+            (v6("2001:2:0:ffff:ffff:ffff:ffff:ffff"), false),
+            (v6("2001:2:1::"), true),
             (v6("2001:f::"), true),
             (v6("2001:10::"), false),
             (v6("2001:2f:ffff:ffff:ffff:ffff:ffff:ffff"), false),
@@ -2040,7 +2106,12 @@ mod tests {
             (v6("2001:db8::"), false),
             (v6("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"), false),
             (v6("2001:db9::"), true),
+            (v6("2002:db8::"), true),
             (v6("2a01::1"), true),
+            (v6("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true),
+            (v6("3fff::"), false),
+            (v6("3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"), false),
+            (v6("3fff:1000::"), true),
             (v6("fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true),
             (v6("fc00::"), false),
             (v6("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), false),
@@ -2048,7 +2119,12 @@ mod tests {
             (v6("fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true),
             (v6("fe80::"), false),
             (v6("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), false),
-            (v6("fec0::"), true),
+            (v6("fec0::"), false),
+            (v6("fec0::1"), false),
+            (v6("feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), false),
+            (v6("ff00::"), false),
+            (v6("ff02::1"), false),
+            (v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), false),
         ] {
             assert_eq!(super::is_reserved(ip), !routable, "{ip}");
         }
