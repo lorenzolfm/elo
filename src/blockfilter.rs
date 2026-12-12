@@ -1520,7 +1520,8 @@ mod tests {
                 .unwrap();
             let checked_block =
                 crate::block::CheckedBlock::from_checked(position, checked).unwrap();
-            utxo.connect_block(&checked_block, |_| mtp).unwrap();
+            utxo.connect_block(&checked_block, crate::utxo::ScriptCheck::Verify, |_| mtp)
+                .unwrap();
             let undo = utxo.encode_tip_undo();
             (block, undo)
         };
