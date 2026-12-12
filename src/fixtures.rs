@@ -2,6 +2,8 @@ use crate::serialize::{Decode, Encode};
 
 pub(crate) mod script;
 
+pub(crate) mod script_assets;
+
 pub(crate) mod sighash;
 
 pub(crate) mod taproot;
