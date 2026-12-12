@@ -248,7 +248,7 @@ pub(crate) struct SpendableOutput {
 }
 
 impl SpendableOutput {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn new(value: Amount, script_pubkey: SpendableScript) -> SpendableOutput {
         SpendableOutput {
             value,
@@ -927,7 +927,7 @@ impl Transaction {
         })
     }
 
-    #[cfg(any(test, fuzzing))]
+    #[cfg(test)]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }
