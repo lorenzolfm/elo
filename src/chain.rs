@@ -163,7 +163,7 @@ impl Chain {
         Chain::open_with_storage(network, Box::new(storage), clock)
     }
 
-    pub(crate) fn open_with_storage(
+    fn open_with_storage(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
