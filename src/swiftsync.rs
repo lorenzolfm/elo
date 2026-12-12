@@ -1474,19 +1474,13 @@ pub(crate) fn encode_snapshot(
         prev_key = Some(key);
     }
     header.encode(out);
-    let mut index = 0usize;
-    while index < coins.len() {
-        let txid = coins[index].txid;
-        let mut group_end = index;
-        while group_end < coins.len() && coins[group_end].txid == txid {
-            group_end += 1;
-        }
-        assert!(group_end > index);
-        let group = &coins[index..group_end];
+    for group in coins.chunk_by(|lhs, rhs| lhs.txid == rhs.txid) {
         assert!(!group.is_empty());
+        let txid = group[0].txid;
         txid.encode(out);
         write_compact_size_u64(out, u64::try_from(group.len()).expect("usize fits in u64"));
         for coin in group {
+            assert_eq!(coin.txid, txid);
             assert!(coin.height.get() <= COIN_HEIGHT_MAX);
             write_compact_size_u64(out, u64::from(coin.vout));
             let code = (coin.height.get() << 1) + u32::from(coin.is_coinbase);
@@ -1497,9 +1491,7 @@ pub(crate) fn encode_snapshot(
             compress_script(coin.script_pubkey.as_slice(), out)
                 .expect("SnapshotCoin enforces script_pubkey <= SCRIPT_SIZE_MAX");
         }
-        index = group_end;
     }
-    assert_eq!(index, coins.len());
     Ok(())
 }
 
@@ -2008,31 +2000,6 @@ mod tests {
             ))
         );
 
-        let at_max_values = vec![0u64; super::ELIAS_FANO_COUNT_MAX];
-        let at_max = super::EliasFano::from_sorted(&at_max_values).unwrap();
-        assert_eq!(at_max.len(), super::ELIAS_FANO_COUNT_MAX);
-        let mut at_max_encoded = Vec::new();
-        at_max.encode(&mut at_max_encoded);
-        let mut at_max_cursor = at_max_encoded.as_slice();
-        let at_max_decoded = super::EliasFano::decode(&mut at_max_cursor).unwrap();
-        assert!(at_max_cursor.is_empty());
-        assert_eq!(at_max_decoded.len(), super::ELIAS_FANO_COUNT_MAX);
-
-        let over_max_one = vec![0u64; super::ELIAS_FANO_COUNT_MAX + 1];
-        assert_eq!(
-            super::EliasFano::from_sorted(&over_max_one),
-            Err(super::EliasFanoError::CountTooLarge(
-                (super::ELIAS_FANO_COUNT_MAX as u64) + 1
-            ))
-        );
-        let over_max_two = vec![0u64; super::ELIAS_FANO_COUNT_MAX + 2];
-        assert_eq!(
-            super::EliasFano::from_sorted(&over_max_two),
-            Err(super::EliasFanoError::CountTooLarge(
-                (super::ELIAS_FANO_COUNT_MAX as u64) + 2
-            ))
-        );
-
         let mut bad_low_pad = valid_bytes.clone();
         bad_low_pad[2] |= 0x80;
         assert_eq!(
@@ -2086,6 +2053,31 @@ mod tests {
         assert_eq!(
             super::EliasFano::decode(&mut wrong_max_high.as_slice()),
             Err(super::EliasFanoError::MaxValueMismatch)
+        );
+
+        let at_max_values = vec![0u64; super::ELIAS_FANO_COUNT_MAX];
+        let at_max = super::EliasFano::from_sorted(&at_max_values).unwrap();
+        assert_eq!(at_max.len(), super::ELIAS_FANO_COUNT_MAX);
+        let mut at_max_encoded = Vec::new();
+        at_max.encode(&mut at_max_encoded);
+        let mut at_max_cursor = at_max_encoded.as_slice();
+        let at_max_decoded = super::EliasFano::decode(&mut at_max_cursor).unwrap();
+        assert!(at_max_cursor.is_empty());
+        assert_eq!(at_max_decoded.len(), super::ELIAS_FANO_COUNT_MAX);
+
+        let over_max_one = vec![0u64; super::ELIAS_FANO_COUNT_MAX + 1];
+        assert_eq!(
+            super::EliasFano::from_sorted(&over_max_one),
+            Err(super::EliasFanoError::CountTooLarge(
+                (super::ELIAS_FANO_COUNT_MAX as u64) + 1
+            ))
+        );
+        let over_max_two = vec![0u64; super::ELIAS_FANO_COUNT_MAX + 2];
+        assert_eq!(
+            super::EliasFano::from_sorted(&over_max_two),
+            Err(super::EliasFanoError::CountTooLarge(
+                (super::ELIAS_FANO_COUNT_MAX as u64) + 2
+            ))
         );
     }
 
@@ -2167,36 +2159,6 @@ mod tests {
             ))
         );
 
-        let mut at_max_hints = Vec::with_capacity(
-            super::HINTSFILE_HEADER_SIZE + (super::HINTSFILE_HEIGHT_MAX as usize),
-        );
-        at_max_hints.extend_from_slice(b"UTXO\x00");
-        super::HINTSFILE_HEIGHT_MAX.encode(&mut at_max_hints);
-        at_max_hints.resize(
-            super::HINTSFILE_HEADER_SIZE + (super::HINTSFILE_HEIGHT_MAX as usize),
-            0x00,
-        );
-        let decoded_max_hints = super::Hintsfile::decode(&at_max_hints).unwrap();
-        assert_eq!(decoded_max_hints.stop_height(), super::HINTSFILE_HEIGHT_MAX);
-        assert_eq!(
-            super::Hintsfile::new(vec![
-                super::EliasFano::empty();
-                (super::HINTSFILE_HEIGHT_MAX as usize) + 1
-            ]),
-            Err(super::HintsfileError::HeightTooLarge(
-                u64::from(super::HINTSFILE_HEIGHT_MAX) + 1
-            ))
-        );
-        assert_eq!(
-            super::Hintsfile::new(vec![
-                super::EliasFano::empty();
-                (super::HINTSFILE_HEIGHT_MAX as usize) + 2
-            ]),
-            Err(super::HintsfileError::HeightTooLarge(
-                u64::from(super::HINTSFILE_HEIGHT_MAX) + 2
-            ))
-        );
-
         let mut short_body = b"UTXO\x00".to_vec();
         3u32.encode(&mut short_body);
         short_body.extend_from_slice(&[0, 0]);
@@ -2222,6 +2184,38 @@ mod tests {
                 height: 2,
                 error: super::EliasFanoError::NonCanonicalCompactSize,
             })
+        );
+
+        let mut at_max_hints = Vec::with_capacity(
+            super::HINTSFILE_HEADER_SIZE + (super::HINTSFILE_HEIGHT_MAX as usize),
+        );
+        at_max_hints.extend_from_slice(b"UTXO\x00");
+        super::HINTSFILE_HEIGHT_MAX.encode(&mut at_max_hints);
+        at_max_hints.resize(
+            super::HINTSFILE_HEADER_SIZE + (super::HINTSFILE_HEIGHT_MAX as usize),
+            0x00,
+        );
+        let decoded_max_hints = super::Hintsfile::decode(&at_max_hints).unwrap();
+        assert_eq!(decoded_max_hints.stop_height(), super::HINTSFILE_HEIGHT_MAX);
+        drop(decoded_max_hints);
+        drop(at_max_hints);
+        assert_eq!(
+            super::Hintsfile::new(vec![
+                super::EliasFano::empty();
+                (super::HINTSFILE_HEIGHT_MAX as usize) + 1
+            ]),
+            Err(super::HintsfileError::HeightTooLarge(
+                u64::from(super::HINTSFILE_HEIGHT_MAX) + 1
+            ))
+        );
+        assert_eq!(
+            super::Hintsfile::new(vec![
+                super::EliasFano::empty();
+                (super::HINTSFILE_HEIGHT_MAX as usize) + 2
+            ]),
+            Err(super::HintsfileError::HeightTooLarge(
+                u64::from(super::HINTSFILE_HEIGHT_MAX) + 2
+            ))
         );
     }
 
