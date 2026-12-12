@@ -605,12 +605,15 @@ pub(crate) mod fuzz {
 
     const TRANSACTIONS_PER_BLOCK_MAX: usize = 4;
 
+    const INPUTS_PER_TX_MAX: usize = 2;
+
     const LEGACY_SIGOPS_MAX: usize =
         crate::block::SIGOPS_COST_MAX / crate::transaction::WITNESS_SCALE_FACTOR;
 
     const _: () = assert!(
         crate::block::SIGOPS_COST_MAX.is_multiple_of(crate::transaction::WITNESS_SCALE_FACTOR)
     );
+    const _: () = assert!(super::COINBASE_MATURITY_BLOCKS >= 2);
 
     const WITNESS_SCRIPT: [u8; 6] = [0x00, 0x63, 0x52, 0xae, 0x68, 0x51];
 
@@ -653,7 +656,9 @@ pub(crate) mod fuzz {
     }
 
     impl ScriptKind {
-        const ALL: [ScriptKind; 7] = [
+        const COUNT: usize = 7;
+
+        const ALL: [ScriptKind; ScriptKind::COUNT] = [
             ScriptKind::OpTrue,
             ScriptKind::P2pkh,
             ScriptKind::P2shMultisig,
@@ -664,7 +669,7 @@ pub(crate) mod fuzz {
         ];
 
         fn index(self) -> usize {
-            match self {
+            let index = match self {
                 ScriptKind::OpTrue => 0,
                 ScriptKind::P2pkh => 1,
                 ScriptKind::P2shMultisig => 2,
@@ -672,20 +677,9 @@ pub(crate) mod fuzz {
                 ScriptKind::P2wshMultisig => 4,
                 ScriptKind::P2shP2wshMultisig => 5,
                 ScriptKind::P2tr => 6,
-            }
-        }
-
-        fn from_selector(selector: u8) -> Option<ScriptKind> {
-            match selector % 8 {
-                0 => Some(ScriptKind::OpTrue),
-                1 => Some(ScriptKind::P2pkh),
-                2 => Some(ScriptKind::P2shMultisig),
-                3 => Some(ScriptKind::P2wpkh),
-                4 => Some(ScriptKind::P2wshMultisig),
-                5 => Some(ScriptKind::P2shP2wshMultisig),
-                6 => Some(ScriptKind::P2tr),
-                _ => None,
-            }
+            };
+            assert_eq!(ScriptKind::ALL[index], self);
+            index
         }
 
         fn script_pubkey(self) -> Vec<u8> {
@@ -795,9 +789,68 @@ pub(crate) mod fuzz {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OutputScript {
+        Spendable(ScriptKind),
+        OpReturn,
+    }
+
+    impl OutputScript {
+        fn from_selector(selector: u8) -> OutputScript {
+            match selector % 8 {
+                0 => OutputScript::Spendable(ScriptKind::OpTrue),
+                1 => OutputScript::Spendable(ScriptKind::P2pkh),
+                2 => OutputScript::Spendable(ScriptKind::P2shMultisig),
+                3 => OutputScript::Spendable(ScriptKind::P2wpkh),
+                4 => OutputScript::Spendable(ScriptKind::P2wshMultisig),
+                5 => OutputScript::Spendable(ScriptKind::P2shP2wshMultisig),
+                6 => OutputScript::Spendable(ScriptKind::P2tr),
+                _ => OutputScript::OpReturn,
+            }
+        }
+
+        fn script_pubkey(self) -> Vec<u8> {
+            match self {
+                OutputScript::Spendable(kind) => kind.script_pubkey(),
+                OutputScript::OpReturn => vec![0x6a, 0x02, 0xaa, 0xbb],
+            }
+        }
+
+        fn legacy_sigop_count(self) -> usize {
+            match self {
+                OutputScript::Spendable(kind) => kind.legacy_sigop_count(),
+                OutputScript::OpReturn => 0,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PlannedOutput {
+        value: crate::transaction::Amount,
+        script: OutputScript,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum InputSource {
+        IntraBlock { allow_double_spend: bool },
+        Missing,
+        Existing { allow_double_spend: bool },
+    }
+
+    impl InputSource {
+        fn from_byte(byte: u8) -> InputSource {
+            let allow_double_spend = byte & 0xf0 == 0xf0;
+            match byte % 8 {
+                0 | 4 => InputSource::IntraBlock { allow_double_spend },
+                7 => InputSource::Missing,
+                _ => InputSource::Existing { allow_double_spend },
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct ModelCoin {
-        value: i64,
-        height: usize,
+        value: crate::transaction::Amount,
+        height: std::num::NonZeroUsize,
         is_coinbase: bool,
         script_kind: ScriptKind,
     }
@@ -808,32 +861,38 @@ pub(crate) mod fuzz {
     struct PredictedConnect {
         next_model: ModelCoins,
         spent_coinbase_count: usize,
-        spent_by_kind: [usize; 7],
+        spent_by_kind: [usize; ScriptKind::COUNT],
     }
 
     #[derive(Clone, Copy, Debug)]
     struct InputPlan {
-        outpoint: crate::transaction::OutPoint,
-        coin_value: i64,
+        outpoint: crate::transaction::NonNullOutPoint,
+        coin_value: crate::transaction::Amount,
         script_kind: ScriptKind,
         sequence: u32,
         bad_script: bool,
-        allow_witness: bool,
     }
 
     struct PlannedTx {
         txid: bitcoin_hashes::sha256d::Hash,
         version: u32,
         inputs: Vec<InputPlan>,
-        outputs: Vec<(i64, Option<ScriptKind>)>,
+        outputs: Vec<PlannedOutput>,
         legacy_sigops: usize,
+    }
+
+    struct PlannedBlock<'a> {
+        coinbase_txid: bitcoin_hashes::sha256d::Hash,
+        coinbase_outputs: &'a [PlannedOutput],
+        coinbase_legacy_sigops: usize,
+        rest: &'a [PlannedTx],
     }
 
     #[derive(Default)]
     struct RunStats {
         valid_spends: usize,
         mature_coinbase_spends: usize,
-        valid_spends_by_kind: [usize; 7],
+        valid_spends_by_kind: [usize; ScriptKind::COUNT],
         bad_signature_errors: usize,
         script_errors: usize,
         inputs_below_outputs_errors: usize,
@@ -845,6 +904,48 @@ pub(crate) mod fuzz {
         missing_inputs_errors: usize,
         duplicate_txid_errors: usize,
         disconnects: usize,
+    }
+
+    impl RunStats {
+        #[cfg(test)]
+        fn accumulate(&mut self, other: RunStats) {
+            let RunStats {
+                valid_spends,
+                mature_coinbase_spends,
+                valid_spends_by_kind,
+                bad_signature_errors,
+                script_errors,
+                inputs_below_outputs_errors,
+                coinbase_amount_errors,
+                coinbase_amount_with_fees_errors,
+                sigops_too_many_errors,
+                non_final_sequence_errors,
+                premature_coinbase_errors,
+                missing_inputs_errors,
+                duplicate_txid_errors,
+                disconnects,
+            } = other;
+            self.valid_spends += valid_spends;
+            self.mature_coinbase_spends += mature_coinbase_spends;
+            for (slot, count) in self
+                .valid_spends_by_kind
+                .iter_mut()
+                .zip(valid_spends_by_kind)
+            {
+                *slot += count;
+            }
+            self.bad_signature_errors += bad_signature_errors;
+            self.script_errors += script_errors;
+            self.inputs_below_outputs_errors += inputs_below_outputs_errors;
+            self.coinbase_amount_errors += coinbase_amount_errors;
+            self.coinbase_amount_with_fees_errors += coinbase_amount_with_fees_errors;
+            self.sigops_too_many_errors += sigops_too_many_errors;
+            self.non_final_sequence_errors += non_final_sequence_errors;
+            self.premature_coinbase_errors += premature_coinbase_errors;
+            self.missing_inputs_errors += missing_inputs_errors;
+            self.duplicate_txid_errors += duplicate_txid_errors;
+            self.disconnects += disconnects;
+        }
     }
 
     pub fn utxo(data: &[u8]) {
@@ -908,9 +1009,13 @@ pub(crate) mod fuzz {
             let tx_count = usize::from(next_byte(&mut cursor)) % (TRANSACTIONS_PER_BLOCK_MAX + 1);
             let mut rest = Vec::with_capacity(tx_count);
             let mut planned_txs = Vec::with_capacity(tx_count);
-            let mut spent_in_block: std::collections::HashSet<crate::transaction::OutPoint> =
+            let mut spent_in_block: std::collections::HashSet<crate::transaction::NonNullOutPoint> =
                 std::collections::HashSet::new();
-            let mut intra_block: Vec<(crate::transaction::OutPoint, i64, ScriptKind)> = Vec::new();
+            let mut intra_block: Vec<(
+                crate::transaction::NonNullOutPoint,
+                crate::transaction::Amount,
+                ScriptKind,
+            )> = Vec::new();
             let mut expected_fees: i64 = 0;
 
             for _ in 0..tx_count {
@@ -921,57 +1026,83 @@ pub(crate) mod fuzz {
                     _ => u32::MAX,
                 };
                 let inputs_target = if next_byte(&mut cursor).is_multiple_of(4) {
-                    2
+                    INPUTS_PER_TX_MAX
                 } else {
                     1
                 };
                 let mut tx_inputs = Vec::with_capacity(inputs_target);
                 let mut total_in: i64 = 0;
                 for _ in 0..inputs_target {
-                    let source = next_byte(&mut cursor);
-                    let chosen = if source.is_multiple_of(4) && !intra_block.is_empty() {
-                        let index = usize::from(next_byte(&mut cursor)) % intra_block.len();
-                        Some(intra_block[index])
-                    } else if source % 8 == 7 {
-                        let byte = next_byte(&mut cursor);
-                        let vout = u32::from(next_byte(&mut cursor) % 4);
-                        let mut txid_bytes = [byte; 32];
-                        txid_bytes[0] = 0xde;
-                        txid_bytes[1] = 0xad;
-                        let outpoint = crate::transaction::OutPoint {
-                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes),
-                            vout,
-                        };
-                        let non_null = crate::transaction::NonNullOutPoint::new(outpoint);
-                        if non_null.is_some_and(|key| model_coins.contains_key(&key))
-                            || intra_block
-                                .iter()
-                                .any(|&(intra_outpoint, _, _)| intra_outpoint == outpoint)
-                        {
-                            None
-                        } else {
-                            Some((outpoint, crate::transaction::COIN, ScriptKind::OpTrue))
+                    let source = InputSource::from_byte(next_byte(&mut cursor));
+                    let (chosen, allow_double_spend) = match source {
+                        InputSource::IntraBlock { allow_double_spend } => {
+                            if !intra_block.is_empty() {
+                                let index = usize::from(next_byte(&mut cursor)) % intra_block.len();
+                                (Some(intra_block[index]), allow_double_spend)
+                            } else if !existing.is_empty() {
+                                let index = usize::from(next_byte(&mut cursor)) % existing.len();
+                                let (outpoint, coin) = existing[index];
+                                (
+                                    Some((outpoint, coin.value, coin.script_kind)),
+                                    allow_double_spend,
+                                )
+                            } else {
+                                (None, allow_double_spend)
+                            }
                         }
-                    } else if !existing.is_empty() {
-                        let index = usize::from(next_byte(&mut cursor)) % existing.len();
-                        let (outpoint, coin) = existing[index];
-                        Some((outpoint.outpoint(), coin.value, coin.script_kind))
-                    } else {
-                        None
+                        InputSource::Missing => {
+                            let byte = next_byte(&mut cursor);
+                            let vout = u32::from(next_byte(&mut cursor) % 4);
+                            let mut txid_bytes = [byte; 32];
+                            txid_bytes[0] = 0xde;
+                            txid_bytes[1] = 0xad;
+                            let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(
+                                bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes),
+                                vout,
+                            );
+                            if model_coins.contains_key(&outpoint)
+                                || intra_block
+                                    .iter()
+                                    .any(|&(intra_outpoint, _, _)| intra_outpoint == outpoint)
+                            {
+                                (None, false)
+                            } else {
+                                (
+                                    Some((
+                                        outpoint,
+                                        crate::transaction::Amount::from_satoshis(
+                                            crate::transaction::COIN,
+                                        )
+                                        .expect("1 BTC fits in MONEY_MAX"),
+                                        ScriptKind::OpTrue,
+                                    )),
+                                    false,
+                                )
+                            }
+                        }
+                        InputSource::Existing { allow_double_spend } => {
+                            if !existing.is_empty() {
+                                let index = usize::from(next_byte(&mut cursor)) % existing.len();
+                                let (outpoint, coin) = existing[index];
+                                (
+                                    Some((outpoint, coin.value, coin.script_kind)),
+                                    allow_double_spend,
+                                )
+                            } else {
+                                (None, allow_double_spend)
+                            }
+                        }
                     };
                     let Some((outpoint, coin_value, script_kind)) = chosen else {
                         continue;
                     };
-                    if outpoint.txid.as_byte_array() == &[0; 32] && outpoint.vout == u32::MAX {
-                        continue;
-                    }
                     if tx_inputs
                         .iter()
                         .any(|input: &InputPlan| input.outpoint == outpoint)
                     {
                         continue;
                     }
-                    if source % 16 != 15 && spent_in_block.contains(&outpoint) {
+                    if !allow_double_spend && spent_in_block.contains(&outpoint) {
                         continue;
                     }
                     let sequence_mode = next_byte(&mut cursor);
@@ -988,14 +1119,13 @@ pub(crate) mod fuzz {
                         _ => 0,
                     };
                     let bad_script = next_byte(&mut cursor).is_multiple_of(5);
-                    total_in = total_in.saturating_add(coin_value);
+                    total_in = total_in.saturating_add(coin_value.satoshis());
                     tx_inputs.push(InputPlan {
                         outpoint,
                         coin_value,
                         script_kind,
                         sequence,
                         bad_script,
-                        allow_witness,
                     });
                 }
                 if tx_inputs.is_empty() {
@@ -1003,7 +1133,7 @@ pub(crate) mod fuzz {
                 }
 
                 let value_mode = next_byte(&mut cursor);
-                let (out_value, fee) = match value_mode % 8 {
+                let (out_value_satoshis, fee) = match value_mode % 8 {
                     0 | 1 => (total_in, 0),
                     2..=4 => {
                         let fee = total_in.min(i64::from(next_byte(&mut cursor)) * 1_000 + 1);
@@ -1015,30 +1145,37 @@ pub(crate) mod fuzz {
                         (over, 0)
                     }
                 };
-                let out_kind = ScriptKind::from_selector(next_byte(&mut cursor));
-                let out_script = match out_kind {
-                    Some(kind) => kind.script_pubkey(),
-                    None => vec![0x6a, 0x02, 0xaa, 0xbb],
-                };
+                let out_value = crate::transaction::Amount::from_satoshis(out_value_satoshis)
+                    .expect("output value fits in MONEY_MAX");
+                let out_script_kind = OutputScript::from_selector(next_byte(&mut cursor));
                 let mut outputs = vec![crate::transaction::TxOut {
-                    value: out_value,
-                    script_pubkey: out_script,
+                    value: out_value.satoshis(),
+                    script_pubkey: out_script_kind.script_pubkey(),
                 }];
-                let mut planned_outputs = vec![(out_value, out_kind)];
+                let mut planned_outputs = vec![PlannedOutput {
+                    value: out_value,
+                    script: out_script_kind,
+                }];
                 if next_byte(&mut cursor).is_multiple_of(4) {
                     outputs.push(crate::transaction::TxOut {
                         value: 0,
                         script_pubkey: vec![0x6a, 0x01, 0xaa],
                     });
-                    planned_outputs.push((0, None));
+                    planned_outputs.push(PlannedOutput {
+                        value: crate::transaction::Amount::ZERO,
+                        script: OutputScript::OpReturn,
+                    });
                 }
 
-                if predicted_base_size(version, &tx_inputs, &outputs) == Some(64) {
+                if predicted_base_size(&tx_inputs, &outputs) == Some(64) {
                     outputs.push(crate::transaction::TxOut {
                         value: 0,
                         script_pubkey: vec![0x6a, 0x01, 0x00],
                     });
-                    planned_outputs.push((0, None));
+                    planned_outputs.push(PlannedOutput {
+                        value: crate::transaction::Amount::ZERO,
+                        script: OutputScript::OpReturn,
+                    });
                 }
 
                 let signed_inputs: Vec<crate::transaction::TxIn> = tx_inputs
@@ -1046,24 +1183,27 @@ pub(crate) mod fuzz {
                     .enumerate()
                     .map(|(index, input)| {
                         let (script_sig, witness) =
-                            sign_input(version, &tx_inputs, &outputs, index);
+                            sign_input(version, &tx_inputs, &outputs, index, allow_witness);
                         crate::transaction::TxIn {
-                            previous_output: input.outpoint,
+                            previous_output: input.outpoint.outpoint(),
                             script_sig,
                             sequence: input.sequence,
                             witness,
                         }
                     })
                     .collect();
+                let predicted_size = predicted_base_size(&tx_inputs, &outputs);
                 let tx = crate::transaction::Transaction::new(version, signed_inputs, outputs, 0)
                     .expect("non-empty inputs and outputs");
+                if let Some(predicted) = predicted_size {
+                    assert_eq!(tx.size_without_witness(), predicted);
+                }
                 assert_ne!(tx.size_without_witness(), 64);
 
                 let txid = tx.txid();
                 let legacy_sigops = planned_outputs
                     .iter()
-                    .filter_map(|&(_, kind)| kind)
-                    .map(ScriptKind::legacy_sigop_count)
+                    .map(|output| output.script.legacy_sigop_count())
                     .sum();
                 if tx_inputs
                     .iter()
@@ -1073,14 +1213,14 @@ pub(crate) mod fuzz {
                         spent_in_block.insert(input.outpoint);
                     }
                     expected_fees = expected_fees.saturating_add(fee);
-                    for (vout, &(value, kind)) in planned_outputs.iter().enumerate() {
-                        if let Some(script_kind) = kind {
+                    for (vout, output) in planned_outputs.iter().enumerate() {
+                        if let OutputScript::Spendable(script_kind) = output.script {
                             intra_block.push((
-                                crate::transaction::OutPoint {
+                                crate::transaction::NonNullOutPoint::from_txid_vout(
                                     txid,
-                                    vout: u32::try_from(vout).expect("vout fits in u32"),
-                                },
-                                value,
+                                    u32::try_from(vout).expect("vout fits in u32"),
+                                ),
+                                output.value,
                                 script_kind,
                             ));
                         }
@@ -1101,12 +1241,14 @@ pub(crate) mod fuzz {
                 .saturating_add(expected_fees)
                 .min(crate::transaction::MONEY_MAX);
             let coinbase_mode = next_byte(&mut cursor);
-            let coinbase_value = match coinbase_mode % 6 {
+            let coinbase_value_satoshis = match coinbase_mode % 6 {
                 0 | 3 | 4 => reward_limit,
                 1 => 0,
                 2 => reward_limit / 2,
                 _ => (reward_limit + 1).min(crate::transaction::MONEY_MAX),
             };
+            let coinbase_value = crate::transaction::Amount::from_satoshis(coinbase_value_satoshis)
+                .expect("coinbase value fits in MONEY_MAX");
             let coinbase_script_sig =
                 if height < network.bip34_height() && coinbase_mode & 0x80 != 0 {
                     vec![0x51, 0x51]
@@ -1119,18 +1261,16 @@ pub(crate) mod fuzz {
                     script_sig.extend_from_slice(&tag.to_le_bytes());
                     script_sig
                 };
-            let coinbase_out_kind = ScriptKind::from_selector(next_byte(&mut cursor));
-            let coinbase_out_script = match coinbase_out_kind {
-                Some(kind) => kind.script_pubkey(),
-                None => vec![0x6a, 0x02, 0xaa, 0xbb],
-            };
+            let coinbase_out_script = OutputScript::from_selector(next_byte(&mut cursor));
             let mut coinbase_outputs = vec![crate::transaction::TxOut {
-                value: coinbase_value,
-                script_pubkey: coinbase_out_script,
+                value: coinbase_value.satoshis(),
+                script_pubkey: coinbase_out_script.script_pubkey(),
             }];
-            let mut planned_coinbase_outputs = vec![(coinbase_value, coinbase_out_kind)];
-            let mut coinbase_legacy_sigops =
-                coinbase_out_kind.map_or(0, ScriptKind::legacy_sigop_count);
+            let mut planned_coinbase_outputs = vec![PlannedOutput {
+                value: coinbase_value,
+                script: coinbase_out_script,
+            }];
+            let mut coinbase_legacy_sigops = coinbase_out_script.legacy_sigop_count();
 
             let sigop_pad_mode = next_byte(&mut cursor);
             let rest_legacy_sigops: usize = planned_txs.iter().map(|tx| tx.legacy_sigops).sum();
@@ -1154,7 +1294,10 @@ pub(crate) mod fuzz {
                         value: 0,
                         script_pubkey: pad,
                     });
-                    planned_coinbase_outputs.push((0, None));
+                    planned_coinbase_outputs.push(PlannedOutput {
+                        value: crate::transaction::Amount::ZERO,
+                        script: OutputScript::OpReturn,
+                    });
                     coinbase_legacy_sigops += needed;
                 }
             }
@@ -1176,7 +1319,10 @@ pub(crate) mod fuzz {
                     value: 0,
                     script_pubkey: script,
                 });
-                planned_coinbase_outputs.push((0, None));
+                planned_coinbase_outputs.push(PlannedOutput {
+                    value: crate::transaction::Amount::ZERO,
+                    script: OutputScript::OpReturn,
+                });
                 encode_witness(&[&reserved])
             } else {
                 crate::transaction::Witness::default()
@@ -1240,16 +1386,14 @@ pub(crate) mod fuzz {
                 assert_eq!(checked_tx.legacy_sigop_count(), planned_tx.legacy_sigops);
             }
 
-            let expected = predict_connect(
-                network,
-                position,
-                &median_times_past,
-                &model_coins,
+            let planned_block = PlannedBlock {
                 coinbase_txid,
-                &planned_coinbase_outputs,
+                coinbase_outputs: &planned_coinbase_outputs,
                 coinbase_legacy_sigops,
-                &planned_txs,
-            );
+                rest: &planned_txs,
+            };
+            let expected =
+                predict_connect(position, &median_times_past, &model_coins, &planned_block);
             let before = utxo.clone();
             let actual = utxo.connect_block(&checked_block, |h| median_times_past[h]);
             match (actual, expected) {
@@ -1271,7 +1415,7 @@ pub(crate) mod fuzz {
                         super::ConnectError::SigOpsTooMany => stats.sigops_too_many_errors += 1,
                         super::ConnectError::CoinbaseAmount => {
                             stats.coinbase_amount_errors += 1;
-                            if block_fees > 0 {
+                            if block_fees > crate::transaction::Amount::ZERO {
                                 stats.coinbase_amount_with_fees_errors += 1;
                             }
                         }
@@ -1369,9 +1513,9 @@ pub(crate) mod fuzz {
         let mut coins = std::collections::HashMap::new();
         let mut model_coins = std::collections::BTreeMap::new();
         let mut insert_seed = |tag_byte: u8,
-                               height: usize,
+                               height: std::num::NonZeroUsize,
                                is_coinbase: bool,
-                               value: i64,
+                               value: crate::transaction::Amount,
                                script_kind: ScriptKind| {
             let mut txid_bytes = [0u8; 32];
             txid_bytes[0] = 0xe1;
@@ -1379,13 +1523,13 @@ pub(crate) mod fuzz {
             let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, 0);
             let output = crate::transaction::SpendableOutput::new(
-                crate::transaction::Amount::from_satoshis(value).expect("valid seed amount"),
+                value,
                 crate::transaction::SpendableScript::new(script_kind.script_pubkey())
                     .expect("valid seed script"),
             );
             let coin = super::Coin {
                 output,
-                height: std::num::NonZeroUsize::new(height).expect("nonzero seed height"),
+                height,
                 is_coinbase,
             };
             assert!(coins.insert(outpoint, coin).is_none());
@@ -1402,26 +1546,35 @@ pub(crate) mod fuzz {
                     )
                     .is_none()
             );
-            undo[height - 1].created.push(outpoint);
+            undo[height.get() - 1].created.push(outpoint);
         };
+
+        let height_one = std::num::NonZeroUsize::MIN;
+        let height_two = std::num::NonZeroUsize::new(2).expect("2 is nonzero");
+        let seed_coinbase_value =
+            crate::transaction::Amount::from_satoshis(50 * crate::transaction::COIN)
+                .expect("50 BTC fits in MONEY_MAX");
+        let seed_regular_value =
+            crate::transaction::Amount::from_satoshis(10 * crate::transaction::COIN)
+                .expect("10 BTC fits in MONEY_MAX");
 
         insert_seed(
             0xa0,
-            1,
+            height_one,
             true,
-            50 * crate::transaction::COIN,
+            seed_coinbase_value,
             ScriptKind::OpTrue,
         );
         insert_seed(
             0xa1,
-            2,
+            height_two,
             true,
-            50 * crate::transaction::COIN,
+            seed_coinbase_value,
             ScriptKind::OpTrue,
         );
         for (index, kind) in ScriptKind::ALL.into_iter().enumerate() {
             let tag_byte = 0xb0 + u8::try_from(index).expect("script kind index fits in u8");
-            insert_seed(tag_byte, 1, false, 10 * crate::transaction::COIN, kind);
+            insert_seed(tag_byte, height_one, false, seed_regular_value, kind);
         }
         undo[0].created.sort_unstable();
         undo[1].created.sort_unstable();
@@ -1431,6 +1584,9 @@ pub(crate) mod fuzz {
             coins,
             undo,
         };
+        assert_eq!(utxo.height(), super::COINBASE_MATURITY_BLOCKS);
+        assert_eq!(headers.len(), utxo.height() + 1);
+        assert_eq!(median_times_past.len(), headers.len());
         (utxo, model_coins, headers, median_times_past)
     }
 
@@ -1438,8 +1594,8 @@ pub(crate) mod fuzz {
         assert_eq!(utxo.coins.len(), model_coins.len());
         for (outpoint, expected) in model_coins {
             let actual = utxo.coins.get(outpoint).expect("model coin exists in utxo");
-            assert_eq!(actual.output.value().satoshis(), expected.value);
-            assert_eq!(actual.height.get(), expected.height);
+            assert_eq!(actual.output.value(), expected.value);
+            assert_eq!(actual.height, expected.height);
             assert_eq!(actual.is_coinbase, expected.is_coinbase);
             assert_eq!(
                 actual.output.script_pubkey().as_slice(),
@@ -1448,85 +1604,108 @@ pub(crate) mod fuzz {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn predict_connect(
-        network: crate::chainparams::Network,
         position: crate::chain::BlockPosition,
         median_times_past: &[u32],
         model_coins: &ModelCoins,
-        coinbase_txid: bitcoin_hashes::sha256d::Hash,
-        coinbase_outputs: &[(i64, Option<ScriptKind>)],
-        coinbase_legacy_sigops: usize,
-        planned_txs: &[PlannedTx],
-    ) -> Result<PredictedConnect, (super::ConnectError, i64)> {
-        let height = position.height().get();
+        planned_block: &PlannedBlock<'_>,
+    ) -> Result<PredictedConnect, (super::ConnectError, crate::transaction::Amount)> {
+        let network = position.network();
+        let height_nonzero = position.height();
+        let height = height_nonzero.get();
+        assert!(height <= median_times_past.len());
+        assert_eq!(
+            median_times_past[height - 1],
+            position.prev_median_time_past()
+        );
+        assert!(!planned_block.coinbase_outputs.is_empty());
+
         let bip30_repeat = crate::chainparams::is_bip30_repeat(position);
         if !bip30_repeat
-            && has_unspent_model_output(model_coins, coinbase_txid, coinbase_outputs.len())
+            && has_unspent_model_output(
+                model_coins,
+                planned_block.coinbase_txid,
+                planned_block.coinbase_outputs.len(),
+            )
         {
-            return Err((super::ConnectError::DuplicateTxId, 0));
+            return Err((
+                super::ConnectError::DuplicateTxId,
+                crate::transaction::Amount::ZERO,
+            ));
         }
-        for tx in planned_txs {
+        for tx in planned_block.rest {
             if has_unspent_model_output(model_coins, tx.txid, tx.outputs.len()) {
-                return Err((super::ConnectError::DuplicateTxId, 0));
+                return Err((
+                    super::ConnectError::DuplicateTxId,
+                    crate::transaction::Amount::ZERO,
+                ));
             }
         }
 
         let mut overlay = model_coins.clone();
-        for (vout, &(value, kind)) in coinbase_outputs.iter().enumerate() {
-            let Some(script_kind) = kind else {
+        for (vout, output) in planned_block.coinbase_outputs.iter().enumerate() {
+            let OutputScript::Spendable(script_kind) = output.script else {
                 continue;
             };
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(
-                coinbase_txid,
+                planned_block.coinbase_txid,
                 u32::try_from(vout).expect("vout fits in u32"),
             );
             overlay.insert(
                 outpoint,
                 ModelCoin {
-                    value,
-                    height,
+                    value: output.value,
+                    height: height_nonzero,
                     is_coinbase: true,
                     script_kind,
                 },
             );
         }
 
-        let enforce_bip68 = height >= network.csv_height().get();
+        let allow_witness = height >= network.segwit_height();
+        let enforce_bip68 = height_nonzero >= network.csv_height();
         let prev_mtp = u64::from(position.prev_median_time_past());
-        let mut sigops_cost =
-            coinbase_legacy_sigops.saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
-        let mut fees: i64 = 0;
+        let mut sigops_cost = planned_block
+            .coinbase_legacy_sigops
+            .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
+        let mut fees = crate::transaction::Amount::ZERO;
         let mut spent_coinbase_count: usize = 0;
-        let mut spent_by_kind = [0usize; 7];
+        let mut spent_by_kind = [0usize; ScriptKind::COUNT];
 
-        for tx in planned_txs {
+        for tx in planned_block.rest {
             let mut resolved = Vec::with_capacity(tx.inputs.len());
             for input in &tx.inputs {
-                let non_null = crate::transaction::NonNullOutPoint::new(input.outpoint)
-                    .expect("non-null input outpoint");
-                let Some(&coin) = overlay.get(&non_null) else {
+                let Some(&coin) = overlay.get(&input.outpoint) else {
                     return Err((super::ConnectError::MissingInputs, fees));
                 };
-                resolved.push((non_null, input, coin));
+                resolved.push((input, coin));
             }
 
-            let mut value_in: i64 = 0;
-            for &(_, _, coin) in &resolved {
-                if coin.is_coinbase && height - coin.height < super::COINBASE_MATURITY_BLOCKS {
+            let mut value_in = crate::transaction::Amount::ZERO;
+            for &(_, coin) in &resolved {
+                assert!(coin.height <= height_nonzero);
+                if coin.is_coinbase && height - coin.height.get() < super::COINBASE_MATURITY_BLOCKS
+                {
                     return Err((super::ConnectError::PrematureCoinbaseSpend, fees));
                 }
-                value_in = value_in.checked_add(coin.value).expect("value_in fits");
+                value_in = value_in
+                    .checked_add(coin.value)
+                    .expect("value_in fits in MONEY_MAX");
             }
 
-            let value_out: i64 = tx.outputs.iter().map(|&(value, _)| value).sum();
-            let Some(tx_fee) = value_in.checked_sub(value_out).filter(|&fee| fee >= 0) else {
+            let mut value_out = crate::transaction::Amount::ZERO;
+            for output in &tx.outputs {
+                value_out = value_out
+                    .checked_add(output.value)
+                    .expect("value_out fits in MONEY_MAX");
+            }
+            let Some(tx_fee) = value_in.checked_sub(value_out) else {
                 return Err((super::ConnectError::InputsBelowOutputs, fees));
             };
-            fees = fees.checked_add(tx_fee).expect("fees fit");
+            fees = fees.checked_add(tx_fee).expect("fees fit in MONEY_MAX");
 
             if enforce_bip68 && tx.version >= 2 {
-                for &(_, input, coin) in &resolved {
+                for &(input, coin) in &resolved {
                     if input.sequence & crate::transaction::SEQUENCE_LOCK_TIME_DISABLE_FLAG != 0 {
                         continue;
                     }
@@ -1534,12 +1713,12 @@ pub(crate) mod fuzz {
                     if input.sequence & crate::transaction::SEQUENCE_LOCK_TIME_TYPE_FLAG == 0 {
                         let required_blocks =
                             usize::try_from(masked).expect("sequence blocks fit in usize");
-                        if height - coin.height < required_blocks {
+                        if height - coin.height.get() < required_blocks {
                             return Err((super::ConnectError::NonFinalSequence, fees));
                         }
                     } else {
                         let required_seconds = u64::from(masked) * 512;
-                        let coin_mtp = u64::from(median_times_past[coin.height - 1]);
+                        let coin_mtp = u64::from(median_times_past[coin.height.get() - 1]);
                         if prev_mtp < coin_mtp + required_seconds {
                             return Err((super::ConnectError::NonFinalSequence, fees));
                         }
@@ -1551,35 +1730,35 @@ pub(crate) mod fuzz {
                 tx.legacy_sigops
                     .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR),
             );
-            for &(_, input, coin) in &resolved {
+            for &(input, coin) in &resolved {
                 sigops_cost = sigops_cost.saturating_add(
                     coin.script_kind
-                        .spend_sigop_cost(input.allow_witness, input.bad_script),
+                        .spend_sigop_cost(allow_witness, input.bad_script),
                 );
             }
             if sigops_cost > crate::block::SIGOPS_COST_MAX {
                 return Err((super::ConnectError::SigOpsTooMany, fees));
             }
 
-            for &(_, input, coin) in &resolved {
+            for &(input, coin) in &resolved {
                 if let Err(script_error) = coin
                     .script_kind
-                    .expected_script_result(input.allow_witness, input.bad_script)
+                    .expected_script_result(allow_witness, input.bad_script)
                 {
                     return Err((super::ConnectError::Script(script_error), fees));
                 }
             }
 
-            for &(non_null, _, coin) in &resolved {
-                let removed = overlay.remove(&non_null);
+            for &(input, coin) in &resolved {
+                let removed = overlay.remove(&input.outpoint);
                 assert!(removed.is_some());
                 if coin.is_coinbase {
                     spent_coinbase_count += 1;
                 }
                 spent_by_kind[coin.script_kind.index()] += 1;
             }
-            for (vout, &(value, kind)) in tx.outputs.iter().enumerate() {
-                let Some(script_kind) = kind else {
+            for (vout, output) in tx.outputs.iter().enumerate() {
+                let OutputScript::Spendable(script_kind) = output.script else {
                     continue;
                 };
                 let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(
@@ -1589,8 +1768,8 @@ pub(crate) mod fuzz {
                 overlay.insert(
                     outpoint,
                     ModelCoin {
-                        value,
-                        height,
+                        value: output.value,
+                        height: height_nonzero,
                         is_coinbase: false,
                         script_kind,
                     },
@@ -1598,9 +1777,16 @@ pub(crate) mod fuzz {
             }
         }
 
-        let coinbase_value_out: i64 = coinbase_outputs.iter().map(|&(value, _)| value).sum();
-        let subsidy = super::block_subsidy(network, position.height()).satoshis();
-        let reward_limit = subsidy.checked_add(fees).expect("reward limit fits");
+        let mut coinbase_value_out = crate::transaction::Amount::ZERO;
+        for output in planned_block.coinbase_outputs {
+            coinbase_value_out = coinbase_value_out
+                .checked_add(output.value)
+                .expect("coinbase_value_out fits in MONEY_MAX");
+        }
+        let subsidy = super::block_subsidy(network, height_nonzero);
+        let reward_limit = subsidy
+            .checked_add(fees)
+            .expect("reward limit fits in MONEY_MAX");
         if coinbase_value_out > reward_limit {
             return Err((super::ConnectError::CoinbaseAmount, fees));
         }
@@ -1617,6 +1803,7 @@ pub(crate) mod fuzz {
         txid: bitcoin_hashes::sha256d::Hash,
         outputs_count: usize,
     ) -> bool {
+        assert!(outputs_count <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
         (0..outputs_count).any(|index| {
             let vout = u32::try_from(index).expect("vout fits in u32");
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
@@ -1625,10 +1812,11 @@ pub(crate) mod fuzz {
     }
 
     fn predicted_base_size(
-        _version: u32,
         inputs: &[InputPlan],
         outputs: &[crate::transaction::TxOut],
     ) -> Option<usize> {
+        assert!(!inputs.is_empty());
+        assert!(!outputs.is_empty());
         let mut size = size_of::<u32>()
             + crate::serialize::compact_size_length(inputs.len())
             + crate::serialize::compact_size_length(outputs.len())
@@ -1665,7 +1853,10 @@ pub(crate) mod fuzz {
         inputs: &[InputPlan],
         outputs: &[crate::transaction::TxOut],
         index: usize,
+        allow_witness: bool,
     ) -> (Vec<u8>, crate::transaction::Witness) {
+        assert!(index < inputs.len());
+        assert!(!outputs.is_empty());
         let keys = keys();
         let input = inputs[index];
         match input.script_kind {
@@ -1701,7 +1892,7 @@ pub(crate) mod fuzz {
                 (redeem, crate::transaction::Witness::default())
             }
             ScriptKind::P2wpkh => {
-                if !input.allow_witness {
+                if !allow_witness {
                     return (Vec::new(), crate::transaction::Witness::default());
                 }
                 let script_code = ScriptKind::P2pkh.script_pubkey();
@@ -1718,7 +1909,7 @@ pub(crate) mod fuzz {
                 (Vec::new(), encode_witness(&[&signature, &keys.public_key]))
             }
             ScriptKind::P2wshMultisig => {
-                let witness = if !input.allow_witness {
+                let witness = if !allow_witness {
                     crate::transaction::Witness::default()
                 } else if input.bad_script {
                     encode_witness(&[&[0x00]])
@@ -1729,7 +1920,7 @@ pub(crate) mod fuzz {
             }
             ScriptKind::P2shP2wshMultisig => {
                 let script_sig = push(&p2wsh(&WITNESS_SCRIPT));
-                let witness = if !input.allow_witness {
+                let witness = if !allow_witness {
                     crate::transaction::Witness::default()
                 } else if input.bad_script {
                     encode_witness(&[&[0x00]])
@@ -1739,7 +1930,7 @@ pub(crate) mod fuzz {
                 (script_sig, witness)
             }
             ScriptKind::P2tr => {
-                if !input.allow_witness {
+                if !allow_witness {
                     return (Vec::new(), crate::transaction::Witness::default());
                 }
                 let digest = taproot_keypath_sighash_default(version, inputs, outputs, index);
@@ -1761,6 +1952,9 @@ pub(crate) mod fuzz {
         index: usize,
         script_code: &[u8],
     ) -> [u8; 32] {
+        assert!(index < inputs.len());
+        assert!(!outputs.is_empty());
+        assert!(!script_code.is_empty());
         let mut bytes = Vec::new();
         version.encode(&mut bytes);
         crate::serialize::write_compact_size(&mut bytes, inputs.len());
@@ -1789,6 +1983,9 @@ pub(crate) mod fuzz {
         index: usize,
         script_code: &[u8],
     ) -> [u8; 32] {
+        assert!(index < inputs.len());
+        assert!(!outputs.is_empty());
+        assert!(!script_code.is_empty());
         let mut prevouts = Vec::new();
         let mut sequences = Vec::new();
         for input in inputs {
@@ -1823,6 +2020,8 @@ pub(crate) mod fuzz {
         outputs: &[crate::transaction::TxOut],
         index: usize,
     ) -> [u8; 32] {
+        assert!(index < inputs.len());
+        assert!(!outputs.is_empty());
         let mut prevouts = Vec::new();
         let mut amounts = Vec::new();
         let mut script_pubkeys = Vec::new();
@@ -1875,6 +2074,7 @@ pub(crate) mod fuzz {
     }
 
     fn median_time_past(headers: &[crate::block::BlockHeader]) -> u32 {
+        assert!(!headers.is_empty());
         let start = headers.len().saturating_sub(11);
         let mut times: Vec<u32> = headers[start..].iter().map(|header| header.time).collect();
         times.sort_unstable();
@@ -1885,6 +2085,7 @@ pub(crate) mod fuzz {
         let mut script = vec![0xa9, 20];
         script.extend_from_slice(&bitcoin_hashes::hash160::Hash::hash(redeem).to_byte_array());
         script.push(0x87);
+        assert_eq!(script.len(), 23);
         script
     }
 
@@ -1892,12 +2093,16 @@ pub(crate) mod fuzz {
         let mut script = vec![0x00, 32];
         script
             .extend_from_slice(&bitcoin_hashes::sha256::Hash::hash(witness_script).to_byte_array());
+        assert_eq!(script.len(), 34);
         script
     }
 
     fn push(data: &[u8]) -> Vec<u8> {
+        assert!(!data.is_empty());
+        assert!(data.len() < usize::from(crate::script::OP_PUSHDATA1));
         let mut script = vec![u8::try_from(data.len()).expect("push fits in one byte")];
         script.extend_from_slice(data);
+        assert_eq!(script.len(), data.len() + 1);
         script
     }
 
@@ -1916,27 +2121,7 @@ pub(crate) mod fuzz {
             let mut total = super::RunStats::default();
             for path in entries {
                 let data = std::fs::read(&path).unwrap();
-                let stats = super::run(&data);
-                total.valid_spends += stats.valid_spends;
-                total.mature_coinbase_spends += stats.mature_coinbase_spends;
-                for (slot, count) in total
-                    .valid_spends_by_kind
-                    .iter_mut()
-                    .zip(stats.valid_spends_by_kind)
-                {
-                    *slot += count;
-                }
-                total.bad_signature_errors += stats.bad_signature_errors;
-                total.script_errors += stats.script_errors;
-                total.inputs_below_outputs_errors += stats.inputs_below_outputs_errors;
-                total.coinbase_amount_errors += stats.coinbase_amount_errors;
-                total.coinbase_amount_with_fees_errors += stats.coinbase_amount_with_fees_errors;
-                total.sigops_too_many_errors += stats.sigops_too_many_errors;
-                total.non_final_sequence_errors += stats.non_final_sequence_errors;
-                total.premature_coinbase_errors += stats.premature_coinbase_errors;
-                total.missing_inputs_errors += stats.missing_inputs_errors;
-                total.duplicate_txid_errors += stats.duplicate_txid_errors;
-                total.disconnects += stats.disconnects;
+                total.accumulate(super::run(&data));
             }
 
             assert!(total.valid_spends > 0);
@@ -1955,6 +2140,17 @@ pub(crate) mod fuzz {
             assert!(total.missing_inputs_errors > 0);
             assert!(total.duplicate_txid_errors > 0);
             assert!(total.disconnects > 0);
+        }
+
+        #[test]
+        fn intra_block_double_spend_is_reachable_and_matches_model() {
+            let data = [
+                0x00, 0x01, 0x01, 0x02, 0x02, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01,
+                0x01, 0xf1, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            ];
+            let stats = super::run(&data);
+            assert_eq!(stats.missing_inputs_errors, 1);
+            assert_eq!(stats.valid_spends, 0);
         }
     }
 }
