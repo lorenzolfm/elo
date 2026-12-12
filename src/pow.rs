@@ -412,7 +412,10 @@ pub(crate) fn target_bytes(bits: u32, network: crate::chainparams::Network) -> O
 pub(crate) fn difficulty(bits: u32) -> f64 {
     let shift = (bits >> 24) & 0xff;
     let mantissa = bits & 0x00ff_ffff;
+    assert!(shift >= 1);
+    assert!(shift <= 34);
     assert_ne!(mantissa, 0);
+    assert_eq!(mantissa & 0x0080_0000, 0);
     let mut value = f64::from(0x0000_ffff_u32) / f64::from(mantissa);
     for _ in shift..29 {
         value *= 256.0;
@@ -420,6 +423,8 @@ pub(crate) fn difficulty(bits: u32) -> f64 {
     for _ in 29..shift {
         value /= 256.0;
     }
+    assert!(value.is_finite());
+    assert!(value > 0.0);
     value
 }
 
@@ -1299,5 +1304,7 @@ mod tests {
         assert_eq!(super::difficulty(0x1e00_ffff), 1.0 / 256.0);
         let regtest_diff = super::difficulty(0x207f_ffff);
         assert!((regtest_diff - 4.656542373906925e-10).abs() < 1e-24);
+        assert!(super::difficulty(0x0100_0001).is_finite());
+        assert!(super::difficulty(0x2200_0001) > 0.0);
     }
 }

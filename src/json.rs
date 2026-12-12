@@ -3,13 +3,59 @@ use std::fmt::Write;
 pub(crate) const DEPTH_MAX: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Number(String);
+
+impl Number {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Null,
     Bool(bool),
-    Number(String),
+    Number(Number),
     String(String),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Value::Array(items) => stack.append(items),
+            Value::Object(entries) => {
+                for (_, value) in entries.drain(..) {
+                    stack.push(value);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return,
+        }
+        while let Some(mut value) = stack.pop() {
+            match &mut value {
+                Value::Array(items) => stack.append(items),
+                Value::Object(entries) => {
+                    for (_, child) in entries.drain(..) {
+                        stack.push(child);
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+    }
+}
+
+enum WriteFrame<'a> {
+    Array {
+        items: &'a [Value],
+        next: usize,
+    },
+    Object {
+        entries: &'a [(String, Value)],
+        next: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,16 +67,16 @@ pub(crate) enum ParseError {
 
 impl Value {
     pub(crate) fn integer(value: i64) -> Value {
-        Value::Number(value.to_string())
+        Value::Number(Number(value.to_string()))
     }
 
     pub(crate) fn unsigned(value: u64) -> Value {
-        Value::Number(value.to_string())
+        Value::Number(Number(value.to_string()))
     }
 
     pub(crate) fn float(value: f64) -> Value {
         assert!(value.is_finite(), "{value}");
-        Value::Number(value.to_string())
+        Value::Number(Number(value.to_string()))
     }
 
     pub(crate) fn is_null(&self) -> bool {
@@ -46,7 +92,8 @@ impl Value {
 
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
-            Value::Number(text) => {
+            Value::Number(number) => {
+                let text = number.as_str();
                 if text.contains(['.', 'e', 'E']) {
                     return None;
                 }
@@ -70,33 +117,57 @@ impl Value {
     }
 
     fn write_to(&self, out: &mut String) {
-        match self {
-            Value::Null => out.push_str("null"),
-            Value::Bool(true) => out.push_str("true"),
-            Value::Bool(false) => out.push_str("false"),
-            Value::Number(number) => out.push_str(number),
-            Value::String(text) => write_escaped_string(text, out),
-            Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
+        let mut stack: Vec<WriteFrame<'_>> = Vec::new();
+        let mut current = Some(self);
+        loop {
+            if let Some(value) = current.take() {
+                match value {
+                    Value::Null => out.push_str("null"),
+                    Value::Bool(true) => out.push_str("true"),
+                    Value::Bool(false) => out.push_str("false"),
+                    Value::Number(number) => out.push_str(number.as_str()),
+                    Value::String(text) => write_escaped_string(text, out),
+                    Value::Array(items) => {
+                        out.push('[');
+                        stack.push(WriteFrame::Array { items, next: 0 });
                     }
-                    item.write_to(out);
-                }
-                out.push(']');
-            }
-            Value::Object(entries) => {
-                out.push('{');
-                for (index, (key, value)) in entries.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
+                    Value::Object(entries) => {
+                        out.push('{');
+                        stack.push(WriteFrame::Object { entries, next: 0 });
                     }
-                    write_escaped_string(key, out);
-                    out.push(':');
-                    value.write_to(out);
                 }
-                out.push('}');
+            } else {
+                let Some(frame) = stack.last_mut() else {
+                    break;
+                };
+                match frame {
+                    WriteFrame::Array { items, next } => {
+                        if let Some(item) = items.get(*next) {
+                            if *next > 0 {
+                                out.push(',');
+                            }
+                            *next += 1;
+                            current = Some(item);
+                        } else {
+                            out.push(']');
+                            stack.pop();
+                        }
+                    }
+                    WriteFrame::Object { entries, next } => {
+                        if let Some((key, value)) = entries.get(*next) {
+                            if *next > 0 {
+                                out.push(',');
+                            }
+                            *next += 1;
+                            write_escaped_string(key, out);
+                            out.push(':');
+                            current = Some(value);
+                        } else {
+                            out.push('}');
+                            stack.pop();
+                        }
+                    }
+                }
             }
         }
     }
@@ -332,7 +403,11 @@ impl<'a> Parser<'a> {
                 } else {
                     u32::from(first)
                 };
-                let ch = char::from_u32(code_point).ok_or(ParseError::Syntax)?;
+                let ch = {
+                    assert!(code_point <= 0x10_ffff);
+                    char::from_u32(code_point)
+                        .expect("surrogate-checked BMP or astral code point is a valid char")
+                };
                 out.push(ch);
             }
             _ => return Err(ParseError::Syntax),
@@ -355,7 +430,7 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn parse_number(&mut self) -> Result<String, ParseError> {
+    fn parse_number(&mut self) -> Result<Number, ParseError> {
         let start = self.rest;
         if let Some(after_minus) = self.rest.strip_prefix('-') {
             self.rest = after_minus;
@@ -383,7 +458,8 @@ impl<'a> Parser<'a> {
             self.consume_digits();
         }
         let consumed = start.len() - self.rest.len();
-        Ok(start[..consumed].to_owned())
+        assert!(consumed > 0);
+        Ok(Number(start[..consumed].to_owned()))
     }
 }
 
@@ -618,11 +694,11 @@ mod tests {
         assert_eq!(super::Value::Bool(true).as_bool(), Some(true));
         assert_eq!(super::Value::Null.as_bool(), None);
         assert_eq!(super::Value::integer(-7).as_i64(), Some(-7));
-        assert_eq!(super::Value::Number(String::from("1.0")).as_i64(), None);
-        assert_eq!(super::Value::Number(String::from("1e2")).as_i64(), None);
-        assert_eq!(super::Value::Number(String::from("1E2")).as_i64(), None);
+        assert_eq!(super::parse(b"1.0").unwrap().as_i64(), None);
+        assert_eq!(super::parse(b"1e2").unwrap().as_i64(), None);
+        assert_eq!(super::parse(b"1E2").unwrap().as_i64(), None);
         assert_eq!(
-            super::Value::Number(String::from("99999999999999999999999")).as_i64(),
+            super::parse(b"99999999999999999999999").unwrap().as_i64(),
             None
         );
         assert_eq!(super::Value::String(String::from("7")).as_i64(), None);
@@ -631,5 +707,26 @@ mod tests {
             Some("hi")
         );
         assert_eq!(super::Value::Null.as_str(), None);
+    }
+
+    #[test]
+    fn deep_structures_roundtrip_and_drop_without_recursion() {
+        let deep_array = format!(
+            "{}1{}",
+            "[".repeat(super::DEPTH_MAX),
+            "]".repeat(super::DEPTH_MAX)
+        );
+        let parsed_array = super::parse(deep_array.as_bytes()).unwrap();
+        assert_eq!(parsed_array.to_json(), deep_array);
+        drop(parsed_array);
+
+        let deep_object = format!(
+            "{}1{}",
+            "{\"a\":".repeat(super::DEPTH_MAX),
+            "}".repeat(super::DEPTH_MAX)
+        );
+        let parsed_object = super::parse(deep_object.as_bytes()).unwrap();
+        assert_eq!(parsed_object.to_json(), deep_object);
+        drop(parsed_object);
     }
 }

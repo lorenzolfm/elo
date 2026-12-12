@@ -64,10 +64,16 @@ pub(crate) enum Failure {
 }
 
 #[derive(Debug)]
-enum ReadError {
+enum HeadError {
     Io(std::io::Error),
     Closed,
     TooLong,
+}
+
+#[derive(Debug)]
+enum BodyError {
+    Io(std::io::Error),
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,11 +123,11 @@ pub(crate) async fn serve_until(
     should_stop: impl Fn() -> bool,
 ) {
     let answer = &answer;
-    let should_stop = &should_stop;
     let mut exchanges: [Option<_>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
     let mut next: usize = 0;
     let mut accept_wait = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
     let mut accept_waits = false;
+    let mut stop_slot: Option<usize> = None;
     std::future::poll_fn(|context| {
         if !should_stop() {
             loop {
@@ -139,7 +145,7 @@ pub(crate) async fn serve_until(
                         }
                         *slot = Some(Box::pin(tokio::time::timeout(
                             config.exchange_timeout,
-                            async move { exchange(&mut stream, config, answer, should_stop).await },
+                            async move { exchange(&mut stream, config, answer).await },
                         )));
                         next = (next + 1) % EXCHANGES_MAX;
                     }
@@ -152,31 +158,33 @@ pub(crate) async fn serve_until(
                 }
             }
         }
-        let mut stopped = false;
-        for slot in &mut exchanges {
+        let mut stop_finished = false;
+        for (index, slot) in exchanges.iter_mut().enumerate() {
             let Some(exchange) = slot else {
                 continue;
             };
-            let std::task::Poll::Ready(exchanged) = exchange.as_mut().poll(context) else {
+            let was_stopped = should_stop();
+            let polled = exchange.as_mut().poll(context);
+            if !was_stopped && should_stop() {
+                assert!(stop_slot.is_none());
+                stop_slot = Some(index);
+            }
+            let std::task::Poll::Ready(exchanged) = polled else {
                 continue;
             };
             match exchanged {
-                Ok((Ok(()), slot_stopped)) => {
-                    if slot_stopped {
-                        stopped = true;
-                    }
-                }
-                Ok((Err(_), slot_stopped)) => {
-                    failed(Failure::Io);
-                    if slot_stopped {
-                        stopped = true;
-                    }
-                }
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => failed(Failure::Io),
                 Err(_) => failed(Failure::Timeout),
             }
             *slot = None;
+            if stop_slot == Some(index) {
+                stop_finished = true;
+            }
         }
-        if stopped || (should_stop() && exchanges.iter().all(Option::is_none)) {
+        if stop_finished
+            || (stop_slot.is_none() && should_stop() && exchanges.iter().all(Option::is_none))
+        {
             return std::task::Poll::Ready(());
         }
         std::task::Poll::Pending
@@ -188,14 +196,14 @@ async fn exchange(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     answer: impl Fn(Request<'_>) -> Response,
-    should_stop: impl Fn() -> bool,
-) -> (Result<(), std::io::Error>, bool) {
+) -> Result<(), std::io::Error> {
     let response = match read_head(stream).await {
         Ok((head, leftover)) => match parse_head(&head) {
             Ok(parsed) => {
                 if parsed.content_length > config.body_length_max {
                     Response::PayloadTooLarge
                 } else {
+                    assert!(parsed.content_length <= config.body_length_max);
                     match read_body(stream, &leftover, parsed.content_length).await {
                         Ok(body) => answer(Request {
                             method: parsed.method,
@@ -203,22 +211,19 @@ async fn exchange(
                             authorization: parsed.authorization,
                             body: &body,
                         }),
-                        Err(ReadError::Closed) => return (Ok(()), false),
-                        Err(ReadError::Io(error)) => return (Err(error), false),
-                        Err(ReadError::TooLong) => Response::PayloadTooLarge,
+                        Err(BodyError::Closed) => return Ok(()),
+                        Err(BodyError::Io(error)) => return Err(error),
                     }
                 }
             }
             Err(HeadParseError::BadRequest) => Response::BadRequest,
             Err(HeadParseError::PayloadTooLarge) => Response::PayloadTooLarge,
         },
-        Err(ReadError::TooLong) => Response::BadRequest,
-        Err(ReadError::Closed) => return (Ok(()), false),
-        Err(ReadError::Io(error)) => return (Err(error), false),
+        Err(HeadError::TooLong) => Response::BadRequest,
+        Err(HeadError::Closed) => return Ok(()),
+        Err(HeadError::Io(error)) => return Err(error),
     };
-    let stopped = should_stop();
-    let result = write_response(stream, &response).await;
-    (result, stopped)
+    write_response(stream, &response).await
 }
 
 async fn write_response(
@@ -231,16 +236,16 @@ async fn write_response(
 
 async fn read_head(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(Vec<u8>, Vec<u8>), ReadError> {
+) -> Result<(Vec<u8>, Vec<u8>), HeadError> {
     let mut buffer = vec![0; HEAD_LENGTH_MAX];
     let mut filled: usize = 0;
     loop {
         let read = stream
             .read(&mut buffer[filled..])
             .await
-            .map_err(ReadError::Io)?;
+            .map_err(HeadError::Io)?;
         if read == 0 {
-            return Err(ReadError::Closed);
+            return Err(HeadError::Closed);
         }
         let search_start = filled.saturating_sub(HEAD_END.len());
         filled += read;
@@ -255,7 +260,7 @@ async fn read_head(
             return Ok((buffer, leftover));
         }
         if filled == HEAD_LENGTH_MAX {
-            return Err(ReadError::TooLong);
+            return Err(HeadError::TooLong);
         }
     }
 }
@@ -264,7 +269,7 @@ async fn read_body(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     leftover: &[u8],
     content_length: usize,
-) -> Result<Vec<u8>, ReadError> {
+) -> Result<Vec<u8>, BodyError> {
     if content_length == 0 {
         return Ok(Vec::new());
     }
@@ -276,13 +281,14 @@ async fn read_body(
         let read = stream
             .read(&mut body[filled..])
             .await
-            .map_err(ReadError::Io)?;
+            .map_err(BodyError::Io)?;
         if read == 0 {
-            return Err(ReadError::Closed);
+            return Err(BodyError::Closed);
         }
         filled += read;
         assert!(filled <= content_length);
     }
+    assert_eq!(body.len(), content_length);
     Ok(body)
 }
 
@@ -375,7 +381,9 @@ impl Response {
                     body.as_str(),
                 )
             }
-            Response::NoContent => ("204 No Content", String::new(), ""),
+            Response::NoContent => {
+                return b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+            }
             Response::BadRequest => ("400 Bad Request", String::new(), ""),
             Response::Unauthorized { authenticate } => {
                 assert!(!authenticate.contains(['\r', '\n']), "{authenticate:?}");
@@ -450,7 +458,7 @@ mod tests {
         client.write_all(sent).await.unwrap();
         client.shutdown().await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let (result, _) = super::exchange(&mut server, config, handler, || false).await;
+        let result = super::exchange(&mut server, config, handler).await;
         result.unwrap();
         drop(server);
         let mut received = Vec::new();
@@ -547,7 +555,7 @@ mod tests {
             ),
             (
                 super::Response::NoContent,
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
             ),
             (
                 super::Response::BadRequest,
@@ -832,6 +840,83 @@ mod tests {
             .await;
             assert!(stopped.get());
             assert!(reply.unwrap().ends_with("\r\n\r\nbye"));
+        });
+    }
+
+    #[test]
+    fn serve_until_does_not_abort_stop_reply_when_another_connection_finishes_first() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stopped = std::cell::Cell::new(false);
+            let large_reply = "x".repeat(4 * 1024 * 1024);
+            let config = super::Config {
+                body_length_max: 64,
+                exchange_timeout: std::time::Duration::from_secs(5),
+            };
+            let serve = super::serve_until(
+                listener,
+                config,
+                |request| {
+                    if request.target == "/stop" {
+                        stopped.set(true);
+                        return super::Response::Ok {
+                            content_type: "text/plain",
+                            body: large_reply.clone(),
+                        };
+                    }
+                    super::Response::Ok {
+                        content_type: "text/plain",
+                        body: String::from("ok"),
+                    }
+                },
+                |_| {},
+                || stopped.get(),
+            );
+            let client = async {
+                let mut stop_stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let mut other_stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                stop_stream
+                    .write_all(b"POST /stop HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                other_stream
+                    .write_all(b"POST /other HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut other_reply = String::new();
+                other_stream.read_to_string(&mut other_reply).await.unwrap();
+                let mut stop_reply = String::new();
+                stop_stream.read_to_string(&mut stop_reply).await.unwrap();
+                (other_reply, stop_reply)
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut client = std::pin::pin!(client);
+            let mut serve_done = false;
+            let mut replies = None;
+            std::future::poll_fn(|context| {
+                if replies.is_none()
+                    && let std::task::Poll::Ready(pair) = client.as_mut().poll(context)
+                {
+                    replies = Some(pair);
+                }
+                if !serve_done && serve.as_mut().poll(context).is_ready() {
+                    serve_done = true;
+                }
+                if serve_done && replies.is_some() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            let (other_reply, stop_reply) = replies.unwrap();
+            assert!(other_reply.ends_with("\r\n\r\nok"), "{other_reply}");
+            assert!(stop_reply.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert_eq!(
+                stop_reply.split_once("\r\n\r\n").unwrap().1.len(),
+                4 * 1024 * 1024
+            );
         });
     }
 

@@ -41,12 +41,20 @@ impl CookieFile {
         let mut random = std::fs::File::open(RANDOM_SOURCE)?;
         random.read_exact(&mut secret)?;
         let credentials = format!("{COOKIE_USER}:{}", hex_lower(&secret));
+        assert_eq!(
+            credentials.len(),
+            COOKIE_USER.len() + 1 + COOKIE_SECRET_BYTES * 2
+        );
 
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = std::path::PathBuf::from(tmp_os);
 
-        let _ = std::fs::remove_file(&tmp_path);
+        match std::fs::remove_file(&tmp_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
 
         let write_result = (|| -> Result<(), std::io::Error> {
             let mut file = std::fs::OpenOptions::new()
@@ -121,9 +129,12 @@ impl Server {
         let Some(header) = header else {
             return false;
         };
-        let Some(encoded) = header.strip_prefix("Basic ") else {
+        let Some((scheme, encoded)) = header.split_once(' ') else {
             return false;
         };
+        if !scheme.eq_ignore_ascii_case("Basic") {
+            return false;
+        }
         let Some(decoded) = decode_base64(encoded.trim_matches([' ', '\t'])) else {
             return false;
         };
@@ -143,22 +154,22 @@ impl Server {
             };
         }
 
-        let value = match crate::json::parse(request.body) {
+        let mut value = match crate::json::parse(request.body) {
             Ok(value) => value,
             Err(_) => {
                 return legacy_error_response(
                     RpcError::new(RPC_PARSE_ERROR, "Parse error"),
-                    Some(crate::json::Value::Null),
+                    crate::json::Value::Null,
                 );
             }
         };
 
-        match value {
-            crate::json::Value::Object(entries) => self.handle_singleton(entries),
-            crate::json::Value::Array(items) => self.handle_batch(items),
+        match &mut value {
+            crate::json::Value::Object(entries) => self.handle_singleton(std::mem::take(entries)),
+            crate::json::Value::Array(items) => self.handle_batch(std::mem::take(items)),
             _ => legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Top-level object parse error"),
-                Some(crate::json::Value::Null),
+                crate::json::Value::Null,
             ),
         }
     }
@@ -173,40 +184,32 @@ impl Server {
                 return match version {
                     JsonRpcVersion::V2 => crate::http::Response::Ok {
                         content_type: CONTENT_TYPE_JSON,
-                        body: format!(
-                            "{}\n",
-                            reply_error(version, error, id.or(Some(crate::json::Value::Null)))
-                                .to_json()
-                        ),
+                        body: format!("{}\n", reply_error(version, error, id).to_json()),
                     },
                     JsonRpcVersion::V1 => legacy_error_response(error, id),
                 };
             }
         };
 
-        let notification = request.is_notification();
         let result = self.dispatch(&request.method, request.params);
-        if notification {
-            return crate::http::Response::NoContent;
-        }
-
-        match result {
-            Ok(value) => crate::http::Response::Ok {
-                content_type: CONTENT_TYPE_JSON,
-                body: format!(
-                    "{}\n",
-                    reply_ok(request.version, value, request.id).to_json()
-                ),
-            },
-            Err(error) => match request.version {
-                JsonRpcVersion::V2 => crate::http::Response::Ok {
+        match request.reply {
+            ReplyMode::V2Notification => crate::http::Response::NoContent,
+            ReplyMode::V2 { id } => {
+                let body = match result {
+                    Ok(value) => reply_ok(JsonRpcVersion::V2, value, id),
+                    Err(error) => reply_error(JsonRpcVersion::V2, error, id),
+                };
+                crate::http::Response::Ok {
                     content_type: CONTENT_TYPE_JSON,
-                    body: format!(
-                        "{}\n",
-                        reply_error(request.version, error, request.id).to_json()
-                    ),
+                    body: format!("{}\n", body.to_json()),
+                }
+            }
+            ReplyMode::V1 { id } => match result {
+                Ok(value) => crate::http::Response::Ok {
+                    content_type: CONTENT_TYPE_JSON,
+                    body: format!("{}\n", reply_ok(JsonRpcVersion::V1, value, id).to_json()),
                 },
-                JsonRpcVersion::V1 => legacy_error_response(error, request.id),
+                Err(error) => legacy_error_response(error, id),
             },
         }
     }
@@ -215,7 +218,7 @@ impl Server {
         if items.len() > BATCH_REQUESTS_MAX {
             return legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
-                Some(crate::json::Value::Null),
+                crate::json::Value::Null,
             );
         }
         if items.is_empty() {
@@ -226,14 +229,14 @@ impl Server {
         }
 
         let mut replies = Vec::with_capacity(items.len());
-        for item in items {
-            let entries = match item {
-                crate::json::Value::Object(entries) => entries,
+        for mut item in items {
+            let entries = match &mut item {
+                crate::json::Value::Object(entries) => std::mem::take(entries),
                 _ => {
                     replies.push(reply_error(
                         JsonRpcVersion::V1,
                         RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
-                        Some(crate::json::Value::Null),
+                        crate::json::Value::Null,
                     ));
                     continue;
                 }
@@ -241,22 +244,19 @@ impl Server {
             let request = match parse_rpc_request(entries) {
                 Ok(request) => request,
                 Err((version, id, error)) => {
-                    replies.push(reply_error(
-                        version,
-                        error,
-                        id.or(Some(crate::json::Value::Null)),
-                    ));
+                    replies.push(reply_error(version, error, id));
                     continue;
                 }
             };
-            let notification = request.is_notification();
             let result = self.dispatch(&request.method, request.params);
-            if notification {
-                continue;
-            }
+            let (version, id) = match request.reply {
+                ReplyMode::V2Notification => continue,
+                ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+                ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
+            };
             let reply = match result {
-                Ok(value) => reply_ok(request.version, value, request.id),
-                Err(error) => reply_error(request.version, error, request.id),
+                Ok(value) => reply_ok(version, value, id),
+                Err(error) => reply_error(version, error, id),
             };
             replies.push(reply);
         }
@@ -274,7 +274,7 @@ impl Server {
         match method {
             "getblockcount" => {
                 require_no_params(params)?;
-                let count = u64::try_from(self.chain.block_count()).unwrap_or(u64::MAX);
+                let count = u64::try_from(self.chain.block_count()).expect("usize fits in u64");
                 Ok(crate::json::Value::unsigned(count))
             }
             "getbestblockhash" => {
@@ -345,18 +345,28 @@ impl Server {
             return Ok(crate::json::Value::String(hex_lower(&raw)));
         }
 
+        let (confirmations, tx_count, next_hash) = match info.status {
+            crate::chain::HeaderStatus::Connected {
+                confirmations,
+                tx_count,
+                next_hash,
+            } => (
+                crate::json::Value::unsigned(confirmations.get()),
+                tx_count.get(),
+                next_hash,
+            ),
+            crate::chain::HeaderStatus::Unconnected => (crate::json::Value::integer(-1), 0, None),
+        };
+
         let mut fields = Vec::with_capacity(16);
         fields.push((
             String::from("hash"),
             crate::json::Value::String(crate::chain::hash_display(info.hash).to_string()),
         ));
-        fields.push((
-            String::from("confirmations"),
-            crate::json::Value::integer(info.confirmations),
-        ));
+        fields.push((String::from("confirmations"), confirmations));
         fields.push((
             String::from("height"),
-            crate::json::Value::unsigned(u64::try_from(info.height).unwrap_or(u64::MAX)),
+            crate::json::Value::unsigned(u64::try_from(info.height).expect("usize fits in u64")),
         ));
         fields.push((
             String::from("version"),
@@ -403,7 +413,7 @@ impl Server {
         ));
         fields.push((
             String::from("nTx"),
-            crate::json::Value::unsigned(u64::from(info.tx_count)),
+            crate::json::Value::unsigned(u64::from(tx_count)),
         ));
         if let Some(prev) = info.prev_hash {
             fields.push((
@@ -411,7 +421,7 @@ impl Server {
                 crate::json::Value::String(crate::chain::hash_display(prev).to_string()),
             ));
         }
-        if let Some(next) = info.next_hash {
+        if let Some(next) = next_hash {
             fields.push((
                 String::from("nextblockhash"),
                 crate::json::Value::String(crate::chain::hash_display(next).to_string()),
@@ -429,11 +439,15 @@ impl Server {
             ),
             (
                 String::from("blocks"),
-                crate::json::Value::unsigned(u64::try_from(info.blocks).unwrap_or(u64::MAX)),
+                crate::json::Value::unsigned(
+                    u64::try_from(info.blocks).expect("usize fits in u64"),
+                ),
             ),
             (
                 String::from("headers"),
-                crate::json::Value::unsigned(u64::try_from(info.headers).unwrap_or(u64::MAX)),
+                crate::json::Value::unsigned(
+                    u64::try_from(info.headers).expect("usize fits in u64"),
+                ),
             ),
             (
                 String::from("bestblockhash"),
@@ -481,17 +495,17 @@ enum JsonRpcVersion {
 }
 
 #[derive(Debug)]
-struct RpcRequest {
-    version: JsonRpcVersion,
-    id: Option<crate::json::Value>,
-    method: String,
-    params: Params,
+enum ReplyMode {
+    V1 { id: crate::json::Value },
+    V2 { id: crate::json::Value },
+    V2Notification,
 }
 
-impl RpcRequest {
-    fn is_notification(&self) -> bool {
-        self.version == JsonRpcVersion::V2 && self.id.is_none()
-    }
+#[derive(Debug)]
+struct RpcRequest {
+    reply: ReplyMode,
+    method: String,
+    params: Params,
 }
 
 #[derive(Debug)]
@@ -517,7 +531,7 @@ impl RpcError {
 
 fn parse_rpc_request(
     entries: Vec<(String, crate::json::Value)>,
-) -> Result<RpcRequest, (JsonRpcVersion, Option<crate::json::Value>, RpcError)> {
+) -> Result<RpcRequest, (JsonRpcVersion, crate::json::Value, RpcError)> {
     let mut id_entry = None;
     let mut jsonrpc_entry = None;
     let mut method_entry = None;
@@ -533,60 +547,86 @@ fn parse_rpc_request(
         }
     }
 
-    let version = match jsonrpc_entry {
+    let version = match jsonrpc_entry.as_ref() {
         None | Some(crate::json::Value::Null) => JsonRpcVersion::V1,
         Some(crate::json::Value::String(text)) if text == "1.0" => JsonRpcVersion::V1,
         Some(crate::json::Value::String(text)) if text == "2.0" => JsonRpcVersion::V2,
         Some(crate::json::Value::String(_)) => {
             return Err((
                 JsonRpcVersion::V1,
-                id_entry,
+                id_entry.unwrap_or(crate::json::Value::Null),
                 RpcError::new(RPC_INVALID_REQUEST, "JSON-RPC version not supported"),
             ));
         }
         Some(_) => {
             return Err((
                 JsonRpcVersion::V1,
-                id_entry,
+                id_entry.unwrap_or(crate::json::Value::Null),
                 RpcError::new(RPC_INVALID_REQUEST, "jsonrpc field must be a string"),
             ));
         }
     };
 
-    let method = match method_entry {
+    if version == JsonRpcVersion::V2
+        && let Some(id) = &id_entry
+        && !matches!(
+            id,
+            crate::json::Value::Null
+                | crate::json::Value::Number(_)
+                | crate::json::Value::String(_)
+        )
+    {
+        return Err((
+            JsonRpcVersion::V2,
+            crate::json::Value::Null,
+            RpcError::new(
+                RPC_INVALID_REQUEST,
+                "JSON-RPC 2.0 id must be a string, number, or null",
+            ),
+        ));
+    }
+
+    let method = match &mut method_entry {
         None | Some(crate::json::Value::Null) => {
             return Err((
                 version,
-                id_entry,
+                id_entry.unwrap_or(crate::json::Value::Null),
                 RpcError::new(RPC_INVALID_REQUEST, "Missing method"),
             ));
         }
-        Some(crate::json::Value::String(method)) => method,
+        Some(crate::json::Value::String(method)) => std::mem::take(method),
         Some(_) => {
             return Err((
                 version,
-                id_entry,
+                id_entry.unwrap_or(crate::json::Value::Null),
                 RpcError::new(RPC_INVALID_REQUEST, "Method must be a string"),
             ));
         }
     };
 
-    let params = match params_entry {
+    let params = match &mut params_entry {
         None | Some(crate::json::Value::Null) => Params::Positional(Vec::new()),
-        Some(crate::json::Value::Array(values)) => Params::Positional(values),
-        Some(crate::json::Value::Object(entries)) => Params::Named(entries),
+        Some(crate::json::Value::Array(values)) => Params::Positional(std::mem::take(values)),
+        Some(crate::json::Value::Object(entries)) => Params::Named(std::mem::take(entries)),
         Some(_) => {
             return Err((
                 version,
-                id_entry,
+                id_entry.unwrap_or(crate::json::Value::Null),
                 RpcError::new(RPC_INVALID_REQUEST, "Params must be an array or object"),
             ));
         }
     };
 
+    let reply = match (version, id_entry) {
+        (JsonRpcVersion::V1, id) => ReplyMode::V1 {
+            id: id.unwrap_or(crate::json::Value::Null),
+        },
+        (JsonRpcVersion::V2, Some(id)) => ReplyMode::V2 { id },
+        (JsonRpcVersion::V2, None) => ReplyMode::V2Notification,
+    };
+
     Ok(RpcRequest {
-        version,
-        id: id_entry,
+        reply,
         method,
         params,
     })
@@ -642,7 +682,7 @@ fn take_params<const N: usize>(
 fn reply_ok(
     version: JsonRpcVersion,
     result: crate::json::Value,
-    id: Option<crate::json::Value>,
+    id: crate::json::Value,
 ) -> crate::json::Value {
     let mut fields = Vec::with_capacity(4);
     if version == JsonRpcVersion::V2 {
@@ -655,16 +695,14 @@ fn reply_ok(
     if version == JsonRpcVersion::V1 {
         fields.push((String::from("error"), crate::json::Value::Null));
     }
-    if let Some(id) = id {
-        fields.push((String::from("id"), id));
-    }
+    fields.push((String::from("id"), id));
     crate::json::Value::Object(fields)
 }
 
 fn reply_error(
     version: JsonRpcVersion,
     error: RpcError,
-    id: Option<crate::json::Value>,
+    id: crate::json::Value,
 ) -> crate::json::Value {
     let error_obj = crate::json::Value::Object(vec![
         (
@@ -687,13 +725,11 @@ fn reply_error(
         fields.push((String::from("result"), crate::json::Value::Null));
     }
     fields.push((String::from("error"), error_obj));
-    if let Some(id) = id {
-        fields.push((String::from("id"), id));
-    }
+    fields.push((String::from("id"), id));
     crate::json::Value::Object(fields)
 }
 
-fn legacy_error_response(error: RpcError, id: Option<crate::json::Value>) -> crate::http::Response {
+fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http::Response {
     let status = match error.code {
         RPC_INVALID_REQUEST => crate::http::ErrorStatus::BadRequest,
         RPC_METHOD_NOT_FOUND => crate::http::ErrorStatus::NotFound,
@@ -712,16 +748,18 @@ fn parse_display_hash(text: &str) -> Result<bitcoin_hashes::sha256d::Hash, RpcEr
             format!("blockhash must be of length 64 (not {})", text.len()),
         ));
     }
-    let bytes = text.as_bytes();
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    assert_eq!(remainder.len(), 0);
+    assert_eq!(pairs.len(), 32);
     let mut out = [0_u8; 32];
-    for (index, slot) in out.iter_mut().rev().enumerate() {
-        let high = hex_nibble(bytes[index * 2]).ok_or_else(|| {
+    for (&[high_byte, low_byte], slot) in pairs.iter().zip(out.iter_mut().rev()) {
+        let high = hex_nibble(high_byte).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
                 "blockhash must be hexadecimal string",
             )
         })?;
-        let low = hex_nibble(bytes[index * 2 + 1]).ok_or_else(|| {
+        let low = hex_nibble(low_byte).ok_or_else(|| {
             RpcError::new(
                 RPC_INVALID_PARAMETER,
                 "blockhash must be hexadecimal string",
@@ -764,6 +802,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if !remainder.is_empty() {
         return None;
     }
+    assert_eq!(remainder.len(), 0);
     let mut out = Vec::with_capacity(chunks.len() * 3);
     let chunks_count = chunks.len();
     for (chunk_index, &[a, b, c, d]) in chunks.iter().enumerate() {
@@ -794,6 +833,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             }
         }
     }
+    assert!(out.len() <= chunks_count * 3);
     Some(out)
 }
 
@@ -814,9 +854,9 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     }
     let mut diff = 0_u8;
     for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
+        diff |= std::hint::black_box(a ^ b);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]
@@ -1063,16 +1103,18 @@ mod tests {
             );
         }
 
-        let good_auth = format!(
-            "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
-        );
-        let reply = ok_json(post(
-            &server,
-            Some(&good_auth),
-            r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#,
-        ));
-        assert_eq!(field(&reply, "result").as_i64(), Some(0));
+        for scheme in ["Basic", "basic", "BASIC"] {
+            let good_auth = format!(
+                "{scheme} {}",
+                encode_base64(server.cookie.credentials.as_bytes())
+            );
+            let reply = ok_json(post(
+                &server,
+                Some(&good_auth),
+                r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#,
+            ));
+            assert_eq!(field(&reply, "result").as_i64(), Some(0));
+        }
     }
 
     #[test]
@@ -1272,7 +1314,7 @@ mod tests {
             Some(&auth),
             r#"[{"jsonrpc":"2.0","id":1,"method":"getblockcount"},{"jsonrpc":"2.0","method":"getblockcount"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#,
         ));
-        let crate::json::Value::Array(items) = batch else {
+        let crate::json::Value::Array(ref items) = batch else {
             panic!("expected array");
         };
         assert_eq!(items.len(), 2);
@@ -1387,7 +1429,7 @@ mod tests {
             Some("7fffff0000000000000000000000000000000000000000000000000000000000")
         );
         let diff: f64 = match field(hdr, "difficulty") {
-            crate::json::Value::Number(text) => text.parse().unwrap(),
+            crate::json::Value::Number(number) => number.as_str().parse().unwrap(),
             other => panic!("{other:?}"),
         };
         assert!((diff - crate::pow::difficulty(block_1.header.bits)).abs() < 1e-24);
@@ -1457,6 +1499,56 @@ mod tests {
         );
         assert!(field(&bad_v2, "id").is_null());
 
+        for bad_v2_id in [
+            r#"{"jsonrpc":"2.0","id":true,"method":"getblockcount"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"getblockcount"}"#,
+            r#"{"jsonrpc":"2.0","id":{"a":1},"method":"getblockcount"}"#,
+        ] {
+            let reply = call(bad_v2_id);
+            assert_eq!(
+                field(&reply, "jsonrpc").as_str(),
+                Some("2.0"),
+                "{bad_v2_id}"
+            );
+            assert_eq!(
+                field(field(&reply, "error"), "code").as_i64(),
+                Some(-32600),
+                "{bad_v2_id}"
+            );
+            assert!(field(&reply, "id").is_null(), "{bad_v2_id}");
+        }
+
+        let v2_null_id = call(r#"{"jsonrpc":"2.0","id":null,"method":"getblockcount"}"#);
+        assert_eq!(field(&v2_null_id, "result").as_i64(), Some(1));
+        assert!(field(&v2_null_id, "id").is_null());
+
+        let v2_unknown_notif = post(
+            &server,
+            Some(&auth),
+            r#"{"jsonrpc":"2.0","method":"doesnotexist"}"#,
+        );
+        assert_eq!(v2_unknown_notif, crate::http::Response::NoContent);
+
+        let v1_no_id = ok_json(post(
+            &server,
+            Some(&auth),
+            r#"{"method":"getblockcount","params":[]}"#,
+        ));
+        assert_eq!(field(&v1_no_id, "result").as_i64(), Some(1));
+        assert!(field(&v1_no_id, "error").is_null());
+        assert!(field(&v1_no_id, "id").is_null());
+
+        let v1_err_no_id = post(&server, Some(&auth), r#"{}"#);
+        match v1_err_no_id {
+            crate::http::Response::JsonError { status, body } => {
+                assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                let val = crate::json::parse(body.as_bytes()).unwrap();
+                assert_eq!(field(field(&val, "error"), "code").as_i64(), Some(-32600));
+                assert!(field(&val, "id").is_null());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
         let dup_keys = call(
             r#"{"jsonrpc":"2.0","jsonrpc":"1.0","id":1,"id":2,"method":"getblockcount","method":"stop","params":[],"params":[1]}"#,
         );
@@ -1466,7 +1558,7 @@ mod tests {
         assert!(!server.stop.get());
 
         let batch_errors = call(r#"[42,{"jsonrpc":"2.0"}]"#);
-        let crate::json::Value::Array(items) = batch_errors else {
+        let crate::json::Value::Array(ref items) = batch_errors else {
             panic!("expected array");
         };
         assert_eq!(items.len(), 2);
@@ -1486,7 +1578,7 @@ mod tests {
                 .join(",")
         );
         let ok_batch = call(&at_limit);
-        let crate::json::Value::Array(ok_items) = ok_batch else {
+        let crate::json::Value::Array(ref ok_items) = ok_batch else {
             panic!("expected array");
         };
         assert_eq!(ok_items.len(), super::BATCH_REQUESTS_MAX);

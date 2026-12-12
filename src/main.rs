@@ -98,27 +98,27 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let (rpc_server, rpc_listener) = match rpc {
-        Some((server, listener)) => (Some(server), Some(listener)),
-        None => (None, None),
+    let rpc_serve = async {
+        match rpc {
+            Some((server, listener)) => server.serve(listener).await,
+            None => std::future::pending().await,
+        }
     };
-    let done = {
-        let rpc_serve = async {
-            match (&rpc_server, rpc_listener) {
-                (Some(server), Some(listener)) => server.serve(listener).await,
-                _ => std::future::pending().await,
-            }
-        };
-        let node = node(&options.source, &mut chain, &metrics, &mut signals);
-        beside(serve, either(rpc_serve, node)).await
-    };
-    drop(rpc_server);
+    let done = beside(
+        serve,
+        either(
+            rpc_serve,
+            node(&options.source, &mut chain, &metrics, &mut signals),
+        ),
+    )
+    .await;
     match done {
         Either::First(()) => {
             last(&elo::logging::Last::StopRpc);
             std::process::ExitCode::SUCCESS
         }
-        Either::Second(code) => code,
+        Either::Second(NodeEnd::Stop(signal)) => stop(signal),
+        Either::Second(NodeEnd::Exit(code)) => code,
     }
 }
 
@@ -185,21 +185,26 @@ async fn beside<T>(
     .await
 }
 
+enum NodeEnd {
+    Stop(Signal),
+    Exit(std::process::ExitCode),
+}
+
 async fn node(
     source: &elo::net::Source,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
     signals: &mut Signals,
-) -> std::process::ExitCode {
+) -> NodeEnd {
     loop {
         let destination = source.destination();
         let end = match signals.unless(dial(&destination, chain, metrics)).await {
             Ok(Ok(end)) => end,
-            Ok(Err(error)) => return exit_stdout(error),
-            Err(signal) => return stop(signal),
+            Ok(Err(error)) => return NodeEnd::Exit(exit_stdout(error)),
+            Err(signal) => return NodeEnd::Stop(signal),
         };
         if !end.retries() {
-            return exit(&end);
+            return NodeEnd::Exit(exit(&end));
         }
         metrics.peer_wait(chain);
         let logged = log(&elo::logging::Event::End {
@@ -208,10 +213,10 @@ async fn node(
             wait: RECONNECT_WAIT,
         });
         if let Err(error) = logged {
-            return exit_stdout(error);
+            return NodeEnd::Exit(exit_stdout(error));
         }
         if let Err(signal) = signals.unless(tokio::time::sleep(RECONNECT_WAIT)).await {
-            return stop(signal);
+            return NodeEnd::Stop(signal);
         }
         metrics.peer_dial();
     }
