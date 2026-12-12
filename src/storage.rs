@@ -109,6 +109,11 @@ const O_DIRECT: i32 = 0o40000;
 const O_DIRECT: i32 = 0o200000;
 
 const IO_CHUNK_SECTORS: usize = 64;
+const IO_CHUNK_SECTORS_U64: u64 = 64;
+const _: () = {
+    assert!(usize::BITS <= u64::BITS);
+    assert!(IO_CHUNK_SECTORS as u64 == IO_CHUNK_SECTORS_U64);
+};
 
 #[repr(align(4096))]
 struct AlignedChunk([[u8; SECTOR_SIZE]; IO_CHUNK_SECTORS]);
@@ -654,26 +659,51 @@ fn parse_segment_file_name(kind: SegmentKind, name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+fn chunk_byte_offset(
+    start_sector: u64,
+    chunk_index: usize,
+    chunk_len: usize,
+    file: FileId,
+    operation: Operation,
+) -> Result<u64, StorageError> {
+    const { assert!(usize::BITS <= u64::BITS) };
+    let invalid = || {
+        let error = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        StorageError::from_io(file, operation, &error)
+    };
+    let sector_offset = chunk_index
+        .checked_mul(IO_CHUNK_SECTORS)
+        .ok_or_else(invalid)?;
+    let sector_index = start_sector
+        .checked_add(sector_offset as u64)
+        .ok_or_else(invalid)?;
+    let base_offset = sector_index
+        .checked_mul(SECTOR_SIZE as u64)
+        .ok_or_else(invalid)?;
+    let chunk_bytes = chunk_len.checked_mul(SECTOR_SIZE).ok_or_else(invalid)?;
+    base_offset
+        .checked_add(chunk_bytes as u64)
+        .ok_or_else(invalid)?;
+    Ok(base_offset)
+}
+
 fn read_sectors_from_handle(
     handle: &std::fs::File,
     file: FileId,
     start_sector: u64,
     out: &mut [Sector],
 ) -> Result<(), StorageError> {
+    const { assert!(usize::BITS <= u64::BITS) };
     assert!(!out.is_empty());
     let mut chunk_buf = Box::new(AlignedChunk([[0; SECTOR_SIZE]; IO_CHUNK_SECTORS]));
     for (chunk_index, out_chunk) in out.chunks_mut(IO_CHUNK_SECTORS).enumerate() {
-        let sector_index = start_sector
-            .checked_add((chunk_index * IO_CHUNK_SECTORS) as u64)
-            .expect("sector index fits in u64");
-        let base_offset = sector_byte_offset(sector_index);
         let chunk_len = out_chunk.len();
+        let base_offset =
+            chunk_byte_offset(start_sector, chunk_index, chunk_len, file, Operation::Read)?;
         let buf = chunk_buf.0[..chunk_len].as_flattened_mut();
         let mut filled = 0;
         while filled < buf.len() {
-            let offset = base_offset
-                .checked_add(filled as u64)
-                .expect("read byte offset fits in u64");
+            let offset = base_offset.saturating_add(filled as u64);
             let read = handle
                 .read_at(&mut buf[filled..], offset)
                 .map_err(|error| StorageError::from_io(file, Operation::Read, &error))?;
@@ -736,10 +766,13 @@ impl Storage for PosixStorage {
         };
         let mut chunk_buf = Box::new(AlignedChunk([[0; SECTOR_SIZE]; IO_CHUNK_SECTORS]));
         for (chunk_index, data_chunk) in data.chunks(IO_CHUNK_SECTORS).enumerate() {
-            let sector_index = start_sector
-                .checked_add((chunk_index * IO_CHUNK_SECTORS) as u64)
-                .expect("sector index fits in u64");
-            let offset = sector_byte_offset(sector_index);
+            let offset = chunk_byte_offset(
+                start_sector,
+                chunk_index,
+                data_chunk.len(),
+                file,
+                Operation::Write,
+            )?;
             for (dst, src) in chunk_buf.0[..data_chunk.len()].iter_mut().zip(data_chunk) {
                 dst.copy_from_slice(src.as_bytes());
             }
@@ -1680,14 +1713,16 @@ fn for_each_sector_chunk(
     total_sectors: u64,
     mut visit: impl FnMut(u64, &Sector) -> Result<(), OpenError>,
 ) -> Result<(), OpenError> {
-    let buf_len = usize::try_from(total_sectors.min(IO_CHUNK_SECTORS as u64))
-        .expect("chunk length fits in usize");
+    const { assert!(usize::BITS <= u64::BITS) };
+    const { assert!(IO_CHUNK_SECTORS as u64 == IO_CHUNK_SECTORS_U64) };
+    let buf_len =
+        usize::try_from(total_sectors.min(IO_CHUNK_SECTORS_U64)).unwrap_or(IO_CHUNK_SECTORS);
     let mut sector_buf = vec![Sector::ZERO; buf_len];
     let mut sector_index = 0u64;
     while sector_index < total_sectors {
+        let remaining = total_sectors - sector_index;
         let chunk_len =
-            usize::try_from((total_sectors - sector_index).min(IO_CHUNK_SECTORS as u64))
-                .expect("chunk length fits in usize");
+            usize::try_from(remaining.min(IO_CHUNK_SECTORS_U64)).unwrap_or(IO_CHUNK_SECTORS);
         storage.read_sectors(file, sector_index, &mut sector_buf[..chunk_len])?;
         for (offset, sector) in sector_buf[..chunk_len].iter().enumerate() {
             visit(sector_index + offset as u64, sector)?;
@@ -3191,6 +3226,126 @@ pub(crate) mod test_support {
                 }
             }
             disk
+        }
+
+        pub(super) fn apply_recorded_barriers(
+            base: &SimDisk,
+            ops: &[RecordedOp],
+            stop_op: usize,
+        ) -> SimDisk {
+            let mut disk = base.reboot();
+            for op in ops.iter().take(stop_op + 1) {
+                match op {
+                    RecordedOp::Write {
+                        file,
+                        start_sector,
+                        data,
+                    } => {
+                        let sim_file = disk.file_mut(*file);
+                        for (index, sector) in data.iter().enumerate() {
+                            let offset = ((*start_sector as usize) + index) * super::SECTOR_SIZE;
+                            sim_file.pending.push(PendingWrite::Write {
+                                offset,
+                                bytes: sector.as_bytes().to_vec(),
+                            });
+                        }
+                    }
+                    RecordedOp::Truncate { file, sector_count } => {
+                        let byte_len = (*sector_count as usize) * super::SECTOR_SIZE;
+                        disk.file_mut(*file)
+                            .pending
+                            .push(PendingWrite::Truncate { byte_len });
+                    }
+                    RecordedOp::Sync { file } => {
+                        disk.file_mut(*file).sync();
+                    }
+                    RecordedOp::RemoveAbove { kind, max_segment } => {
+                        disk.remove_above_durable(*kind, *max_segment);
+                    }
+                }
+            }
+            disk
+        }
+
+        pub(super) fn crash_variants(&self, torn_offsets: &[usize]) -> Vec<SimDisk> {
+            let pending_keys: Vec<(FileKey, usize)> = self
+                .files
+                .iter()
+                .flat_map(|(&key, sim)| (0..sim.pending.len()).map(move |idx| (key, idx)))
+                .collect();
+
+            let build = |predicate: &dyn Fn(FileKey, usize, usize) -> bool,
+                         torn: Option<(FileKey, usize, usize)>|
+             -> SimDisk {
+                let mut files = std::collections::BTreeMap::new();
+                for (&key, sim) in &self.files {
+                    let mut durable = sim.durable.clone();
+                    let len = sim.pending.len();
+                    for (idx, op) in sim.pending.iter().enumerate() {
+                        if let Some((t_key, t_idx, limit)) = torn
+                            && key == t_key
+                            && idx == t_idx
+                        {
+                            if let PendingWrite::Write { offset, bytes } = op {
+                                let written = limit.min(bytes.len());
+                                let end = offset + written;
+                                if durable.len() < end {
+                                    durable.resize(end, 0);
+                                }
+                                durable[*offset..end].copy_from_slice(&bytes[..written]);
+                            }
+                            continue;
+                        }
+                        if predicate(key, idx, len) {
+                            apply_op(&mut durable, op);
+                        }
+                    }
+                    if !durable.is_empty() {
+                        files.insert(
+                            key,
+                            SimFile {
+                                durable,
+                                pending: Vec::new(),
+                            },
+                        );
+                    }
+                }
+                SimDisk {
+                    files,
+                    ops: Vec::new(),
+                    fail_at: None,
+                    op_count: 0,
+                }
+            };
+
+            let mut states = Vec::new();
+            states.push(build(&|_, _, _| false, None));
+            if pending_keys.is_empty() {
+                return states;
+            }
+            states.push(build(&|_, _, _| true, None));
+            states.push(build(&|_, idx, len| idx + 1 == len, None));
+            states.push(build(&|_, idx, _| idx == 0, None));
+            states.push(build(&|_, idx, _| idx % 2 == 0, None));
+            states.push(build(&|_, idx, _| idx % 2 == 1, None));
+            if pending_keys.len() <= 16 {
+                for &(only_key, only_idx) in &pending_keys {
+                    states.push(build(
+                        &|key, idx, _| key == only_key && idx == only_idx,
+                        None,
+                    ));
+                }
+            }
+            if let Some(&(last_key, last_idx)) = pending_keys.last() {
+                for &limit in torn_offsets {
+                    states.push(build(&|_, _, _| false, Some((last_key, last_idx, limit))));
+                    states.push(build(
+                        &|key, idx, _| !(key == last_key && idx == last_idx),
+                        Some((last_key, last_idx, limit)),
+                    ));
+                }
+            }
+            states
         }
 
         fn remove_above_durable(&mut self, kind: super::SegmentKind, max_segment: u32) {
@@ -5914,6 +6069,25 @@ mod tests {
                 .read_sectors(super::FileId::Reorg, 0, &mut too_many)
                 .unwrap_err();
             assert_eq!(short_chunk_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+            let max_sector = u64::MAX / super::SECTOR_SIZE as u64;
+            let mut two = [super::Sector::ZERO; 2];
+            let read_overflow = storage
+                .read_sectors(super::FileId::Headers, u64::MAX, &mut single)
+                .unwrap_err();
+            assert_eq!(read_overflow.kind(), std::io::ErrorKind::InvalidInput);
+            let read_end_overflow = storage
+                .read_sectors(super::FileId::Headers, max_sector, &mut two)
+                .unwrap_err();
+            assert_eq!(read_end_overflow.kind(), std::io::ErrorKind::InvalidInput);
+            let write_overflow = storage
+                .write_sectors(super::FileId::Headers, u64::MAX, &single)
+                .unwrap_err();
+            assert_eq!(write_overflow.kind(), std::io::ErrorKind::InvalidInput);
+            let write_end_overflow = storage
+                .write_sectors(super::FileId::Headers, max_sector, &two)
+                .unwrap_err();
+            assert_eq!(write_end_overflow.kind(), std::io::ErrorKind::InvalidInput);
         }
 
         let reorg_path = dir.join(super::FileId::Reorg.name());
@@ -5998,5 +6172,469 @@ mod tests {
 
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn out_of_order_flushes_between_sync_barriers_preserve_atomicity_across_all_commit_points() {
+        let network = crate::chainparams::Network::Regtest;
+        let torn_offsets = [0usize, 1, 64, 4064, 4095];
+
+        let base_headers = regtest_chain_headers(120);
+        let base_work = work_of_chain(network, &base_headers);
+
+        let (_, _, fresh_shared) = open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        let fresh_ops = fresh_shared.disk().ops().to_vec();
+        assert!(!fresh_ops.is_empty());
+        for stop_op in 0..fresh_ops.len() {
+            let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                &super::test_support::SimDisk::new(),
+                &fresh_ops,
+                stop_op,
+            );
+            for crashed in staged.crash_variants(&torn_offsets) {
+                match open_sim(crashed, network) {
+                    Ok((_, loaded, _)) => assert_eq!(loaded.headers, vec![base_headers[0]]),
+                    Err(super::OpenError::Corrupt(super::CorruptReason::Superblock)) => {}
+                    Err(other) => panic!("unexpected fresh-store crash error: {other:?}"),
+                }
+            }
+        }
+
+        let (mut store, _, shared) =
+            open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        let first_work = work_of_chain(network, &base_headers[..=30]);
+        store
+            .commit(
+                0,
+                &[],
+                &base_headers[0],
+                &base_headers[1..=30],
+                base_headers[30].hash(),
+                first_work,
+            )
+            .unwrap();
+        let before_append = shared.disk().reboot();
+        shared.disk().clear_trace();
+        store
+            .commit(
+                30,
+                &base_headers[..30],
+                &base_headers[30],
+                &base_headers[31..=120],
+                base_headers[120].hash(),
+                base_work,
+            )
+            .unwrap();
+        let append_ops = shared.disk().ops().to_vec();
+        for stop_op in 0..append_ops.len() {
+            let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                &before_append,
+                &append_ops,
+                stop_op,
+            );
+            for crashed in staged.crash_variants(&torn_offsets) {
+                let (_, loaded, reopened) = open_sim(crashed, network).unwrap();
+                assert!(
+                    loaded.headers == base_headers[..=30] || loaded.headers == base_headers[..=120]
+                );
+                assert_eq!(
+                    reopened.disk().durable_bytes(super::FileId::Headers).len(),
+                    (loaded.headers.len() / super::HEADERS_PER_SECTOR) * super::SECTOR_SIZE
+                );
+            }
+        }
+
+        let append_without_headers_sync: Vec<_> = append_ops
+            .iter()
+            .filter(|op| {
+                !matches!(
+                    op,
+                    super::test_support::RecordedOp::Sync {
+                        file: super::FileId::Headers
+                    }
+                )
+            })
+            .cloned()
+            .collect();
+        let unsynced_headers_disk = super::test_support::SimDisk::apply_recorded_barriers(
+            &before_append,
+            &append_without_headers_sync,
+            append_without_headers_sync.len() - 1,
+        )
+        .reboot();
+        assert_eq!(
+            open_sim(unsynced_headers_disk, network).unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::HeadersTruncated)
+        );
+
+        let deep_fork = {
+            let mut branch = base_headers[..=10].to_vec();
+            branch.extend(crate::fixtures::branch_on(&base_headers[10], 115));
+            branch
+        };
+        let shorter_fork = {
+            let mut branch = base_headers[..=60].to_vec();
+            branch.extend(crate::fixtures::branch_on(&base_headers[60], 20));
+            branch
+        };
+        let shallow_fork = {
+            let mut branch = base_headers[..=105].to_vec();
+            branch.extend(crate::fixtures::branch_on(&base_headers[105], 20));
+            branch
+        };
+        let reset_fork = vec![base_headers[0]];
+
+        for (fork_height, new_chain) in [
+            (10usize, deep_fork.clone()),
+            (60, shorter_fork),
+            (105, shallow_fork),
+            (0, reset_fork),
+        ] {
+            let (mut reorg_store, _, reorg_shared) =
+                open_sim(super::test_support::SimDisk::new(), network).unwrap();
+            reorg_store
+                .commit(
+                    0,
+                    &[],
+                    &base_headers[0],
+                    &base_headers[1..],
+                    base_headers[120].hash(),
+                    base_work,
+                )
+                .unwrap();
+            let before_reorg = reorg_shared.disk().reboot();
+            reorg_shared.disk().clear_trace();
+            let new_work = work_of_chain(network, &new_chain);
+            reorg_store
+                .commit(
+                    fork_height,
+                    &base_headers[..120],
+                    &base_headers[120],
+                    &new_chain[fork_height + 1..],
+                    new_chain.last().unwrap().hash(),
+                    new_work,
+                )
+                .unwrap();
+            let reorg_ops = reorg_shared.disk().ops().to_vec();
+            for stop_op in 0..reorg_ops.len() {
+                let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                    &before_reorg,
+                    &reorg_ops,
+                    stop_op,
+                );
+                for crashed in staged.crash_variants(&torn_offsets) {
+                    let (_, loaded, reopened) = open_sim(crashed, network).unwrap();
+                    assert!(loaded.headers == base_headers || loaded.headers == new_chain);
+                    assert!(
+                        reopened
+                            .disk()
+                            .durable_bytes(super::FileId::Reorg)
+                            .is_empty()
+                    );
+                }
+            }
+
+            if fork_height == 10 {
+                let pending_stop = reorg_ops
+                    .iter()
+                    .position(|op| {
+                        matches!(
+                            op,
+                            super::test_support::RecordedOp::Write {
+                                file: super::FileId::Headers,
+                                ..
+                            }
+                        )
+                    })
+                    .unwrap()
+                    - 1;
+                let pending_disk = super::test_support::SimDisk::apply_recorded_barriers(
+                    &before_reorg,
+                    &reorg_ops,
+                    pending_stop,
+                )
+                .reboot();
+                let (_, loaded_replay, replay_shared) =
+                    open_sim(pending_disk.clone(), network).unwrap();
+                assert_eq!(loaded_replay.headers, new_chain);
+                let replay_ops = replay_shared.disk().ops().to_vec();
+                for stop_op in 0..replay_ops.len() {
+                    let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                        &pending_disk,
+                        &replay_ops,
+                        stop_op,
+                    );
+                    for crashed in staged.crash_variants(&torn_offsets) {
+                        let (_, loaded, reopened) = open_sim(crashed, network).unwrap();
+                        assert_eq!(loaded.headers, new_chain);
+                        assert!(
+                            reopened
+                                .disk()
+                                .durable_bytes(super::FileId::Reorg)
+                                .is_empty()
+                        );
+                    }
+                }
+
+                let without_reorg_sync: Vec<_> = reorg_ops[..=pending_stop]
+                    .iter()
+                    .filter(|op| {
+                        !matches!(
+                            op,
+                            super::test_support::RecordedOp::Sync {
+                                file: super::FileId::Reorg
+                            }
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let unsynced_reorg_disk = super::test_support::SimDisk::apply_recorded_barriers(
+                    &before_reorg,
+                    &without_reorg_sync,
+                    without_reorg_sync.len() - 1,
+                )
+                .reboot();
+                assert_eq!(
+                    open_sim(unsynced_reorg_disk, network).unwrap_err(),
+                    super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+                );
+            }
+        }
+
+        let block_headers = regtest_chain_headers(45);
+        let (mut blk_store, _, blk_shared) =
+            open_sim_limit(super::test_support::SimDisk::new(), network, 4).unwrap();
+        blk_store
+            .commit(
+                0,
+                &[],
+                &block_headers[0],
+                &block_headers[1..],
+                block_headers[45].hash(),
+                work_of_chain(network, &block_headers),
+            )
+            .unwrap();
+        let payloads: Vec<(Vec<u8>, Vec<u8>, u32, u32)> = (1..=40)
+            .map(|height| {
+                let blk_len = if height % 3 == 0 {
+                    4_500
+                } else {
+                    400 + height * 11
+                };
+                let undo_len = if height % 5 == 0 {
+                    4_300
+                } else {
+                    90 + height * 3
+                };
+                (
+                    synthetic_payload(height as u8, blk_len),
+                    synthetic_payload((height as u8).wrapping_add(77), undo_len),
+                    (height % 4 + 1) as u32,
+                    (height % 5 + 1) as u32,
+                )
+            })
+            .collect();
+        let batch1: Vec<_> = payloads[..29]
+            .iter()
+            .map(|(b, u, t, o)| super::BlockRecord {
+                raw_block: b,
+                raw_undo: u,
+                tx_count: *t,
+                out_count: *o,
+            })
+            .collect();
+        blk_store.append_blocks(&batch1).unwrap();
+
+        let before_blk_batch2 = blk_shared.disk().reboot();
+        blk_shared.disk().clear_trace();
+        let batch2: Vec<_> = payloads[29..40]
+            .iter()
+            .map(|(b, u, t, o)| super::BlockRecord {
+                raw_block: b,
+                raw_undo: u,
+                tx_count: *t,
+                out_count: *o,
+            })
+            .collect();
+        blk_store.append_blocks(&batch2).unwrap();
+        let blk_ops = blk_shared.disk().ops().to_vec();
+        for stop_op in 0..blk_ops.len() {
+            let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                &before_blk_batch2,
+                &blk_ops,
+                stop_op,
+            );
+            for crashed in staged.crash_variants(&torn_offsets) {
+                let (recovered, _, _) = open_sim_limit(crashed, network, 4).unwrap();
+                let height = recovered.blocks_height();
+                assert!(height == 29 || height == 40);
+                let tip_nz = std::num::NonZeroUsize::new(height).unwrap();
+                assert_eq!(
+                    recovered.read_block(tip_nz).unwrap(),
+                    payloads[height - 1].0
+                );
+                assert_eq!(recovered.read_undo(tip_nz).unwrap(), payloads[height - 1].1);
+            }
+        }
+
+        let without_meta_sync: Vec<_> = blk_ops
+            .iter()
+            .filter(|op| {
+                !matches!(
+                    op,
+                    super::test_support::RecordedOp::Sync {
+                        file: super::FileId::BlockMeta
+                    }
+                )
+            })
+            .cloned()
+            .collect();
+        let unsynced_meta_disk = super::test_support::SimDisk::apply_recorded_barriers(
+            &before_blk_batch2,
+            &without_meta_sync,
+            without_meta_sync.len() - 1,
+        )
+        .reboot();
+        assert_eq!(
+            open_sim_limit(unsynced_meta_disk, network, 4).unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::BlockMetaTruncated)
+        );
+
+        let without_blk_seg_sync: Vec<_> = blk_ops
+            .iter()
+            .filter(|op| {
+                !matches!(
+                    op,
+                    super::test_support::RecordedOp::Sync {
+                        file: super::FileId::BlockSegment(_)
+                    }
+                )
+            })
+            .cloned()
+            .collect();
+        let unsynced_blk_seg_disk = super::test_support::SimDisk::apply_recorded_barriers(
+            &before_blk_batch2,
+            &without_blk_seg_sync,
+            without_blk_seg_sync.len() - 1,
+        )
+        .reboot();
+        let (corrupt_blk_store, _, _) = open_sim_limit(unsynced_blk_seg_disk, network, 4).unwrap();
+        assert_eq!(corrupt_blk_store.blocks_height(), 40);
+        assert_eq!(
+            corrupt_blk_store
+                .read_block(std::num::NonZeroUsize::new(40).unwrap())
+                .unwrap_err(),
+            super::ReadBlockError::Corrupt
+        );
+
+        let before_truncate = blk_shared.disk().reboot();
+        blk_shared.disk().clear_trace();
+        blk_store.truncate_blocks_to(20).unwrap();
+        let trunc_ops = blk_shared.disk().ops().to_vec();
+        for stop_op in 0..trunc_ops.len() {
+            let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                &before_truncate,
+                &trunc_ops,
+                stop_op,
+            );
+            for crashed in staged.crash_variants(&torn_offsets) {
+                let (recovered, _, _) = open_sim_limit(crashed, network, 4).unwrap();
+                let height = recovered.blocks_height();
+                assert!(height == 40 || height == 20);
+                let tip_nz = std::num::NonZeroUsize::new(height).unwrap();
+                assert_eq!(
+                    recovered.read_block(tip_nz).unwrap(),
+                    payloads[height - 1].0
+                );
+            }
+        }
+
+        let grid_file = super::FileId::Reorg;
+        let grid_cap = 16u64;
+        let grid_shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let mut grid = crate::grid::Grid::open(grid_shared.clone(), grid_file, grid_cap).unwrap();
+        let p1 = grid
+            .write_block(crate::grid::UserBlockKind::Manifest, b"gen-1")
+            .unwrap();
+        grid.checkpoint(Some(p1)).unwrap();
+
+        let before_grid_ckpt = grid_shared.disk().reboot();
+        grid_shared.disk().clear_trace();
+        let p2 = grid
+            .write_block(crate::grid::UserBlockKind::TableData, &[0x55; 9000])
+            .unwrap();
+        let p3 = grid
+            .write_block(crate::grid::UserBlockKind::Filter, &[0x66; 5000])
+            .unwrap();
+        grid.checkpoint(Some(p2)).unwrap();
+        let grid_ops = grid_shared.disk().ops().to_vec();
+        for stop_op in 0..grid_ops.len() {
+            let staged = super::test_support::SimDisk::apply_recorded_barriers(
+                &before_grid_ckpt,
+                &grid_ops,
+                stop_op,
+            );
+            for crashed in staged.crash_variants(&torn_offsets) {
+                let reopened = crate::grid::Grid::open(
+                    super::test_support::SharedSimStorage::new(crashed),
+                    grid_file,
+                    grid_cap,
+                )
+                .unwrap();
+                assert!(reopened.sequence() == 2 || reopened.sequence() == 3);
+                if reopened.sequence() == 2 {
+                    assert_eq!(reopened.user_root(), Some(p1));
+                    assert_eq!(
+                        reopened
+                            .read_block(p1, crate::grid::UserBlockKind::Manifest)
+                            .unwrap(),
+                        b"gen-1"
+                    );
+                } else {
+                    assert_eq!(reopened.user_root(), Some(p2));
+                    assert_eq!(
+                        reopened
+                            .read_block(p2, crate::grid::UserBlockKind::TableData)
+                            .unwrap(),
+                        vec![0x55; 9000]
+                    );
+                    assert_eq!(
+                        reopened
+                            .read_block(p3, crate::grid::UserBlockKind::Filter)
+                            .unwrap(),
+                        vec![0x66; 5000]
+                    );
+                }
+            }
+        }
+
+        let first_grid_sync = grid_ops
+            .iter()
+            .position(|op| matches!(op, super::test_support::RecordedOp::Sync { .. }))
+            .unwrap();
+        let mut grid_without_data_sync = grid_ops.clone();
+        grid_without_data_sync.remove(first_grid_sync);
+        let grid_first_sb_sync = grid_without_data_sync
+            .iter()
+            .position(|op| matches!(op, super::test_support::RecordedOp::Sync { .. }))
+            .unwrap();
+        let unsynced_grid_disk = super::test_support::SimDisk::apply_recorded_barriers(
+            &before_grid_ckpt,
+            &grid_without_data_sync,
+            grid_first_sb_sync - 1,
+        );
+        let sb_only = unsynced_grid_disk
+            .crash_variants(&[])
+            .into_iter()
+            .find(|candidate| {
+                crate::grid::Grid::open(
+                    super::test_support::SharedSimStorage::new(candidate.clone()),
+                    grid_file,
+                    grid_cap,
+                )
+                .is_err()
+            });
+        assert!(sb_only.is_some());
     }
 }
