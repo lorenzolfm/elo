@@ -54,7 +54,7 @@ const BLOCK_HEIGHT: Definition = Definition::gauge(
 
 const BLOCKS_CONNECTED: Definition = Definition::counter(
     "elo_blocks_connected_total",
-    "The blocks that passed all non-script checks and connected to the UTXO set.",
+    "The blocks that passed all checks and connected to the UTXO set.",
 );
 
 const UTXO_COINS: Definition = Definition::gauge(
@@ -554,7 +554,7 @@ elo_header_low_work_download{download=\"redownload\"} 0
 # HELP elo_block_height The height of the highest block connected to the UTXO set, or 0 at genesis.
 # TYPE elo_block_height gauge
 elo_block_height 0
-# HELP elo_blocks_connected_total The blocks that passed all non-script checks and connected to the UTXO set.
+# HELP elo_blocks_connected_total The blocks that passed all checks and connected to the UTXO set.
 # TYPE elo_blocks_connected_total counter
 elo_blocks_connected_total 0
 # HELP elo_utxo_coins The unspent transaction outputs in the UTXO set.
