@@ -3218,6 +3218,7 @@ mod tests {
             );
         }
 
+        chain.flush().unwrap();
         storage
             .disk()
             .corrupt_bit(crate::storage::FileId::BlockSegment(0), 0, 0);

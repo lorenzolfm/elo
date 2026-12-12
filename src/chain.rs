@@ -4,6 +4,16 @@ const _: () = assert!(!MEDIAN_TIME_HEADERS_COUNT_MAX.is_multiple_of(2));
 
 pub(crate) const TIME_AHEAD_SECONDS_MAX: u64 = 2 * 60 * 60;
 
+pub const DEFAULT_NURSERY_BYTES_BUDGET: usize = crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET;
+
+const UTXO_GRID_BLOCKS_MAX: u64 = 2 * crate::grid::FREE_SET_CHUNK_BITS_MAX;
+
+const COMPACTION_STEPS_PER_CHECKPOINT_MAX: usize = 16;
+
+const _: () = assert!(UTXO_GRID_BLOCKS_MAX >= crate::grid::GRID_BLOCKS_MIN);
+const _: () = assert!(UTXO_GRID_BLOCKS_MAX <= crate::grid::GRID_BLOCKS_MAX);
+const _: () = assert!(COMPACTION_STEPS_PER_CHECKPOINT_MAX >= 1);
+
 static NEXT_CHAIN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +156,22 @@ enum StoreState {
 }
 
 impl StoreState {
+    fn as_ref(&self) -> Option<&crate::storage::HeaderStore> {
+        match self {
+            StoreState::Persistent(store) => Some(store),
+            StoreState::Memory => None,
+            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut crate::storage::HeaderStore> {
+        match self {
+            StoreState::Persistent(store) => Some(store),
+            StoreState::Memory => None,
+            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
+        }
+    }
+
     fn take_for_commit(&mut self) -> Box<crate::storage::HeaderStore> {
         match std::mem::replace(self, StoreState::CommitInFlight) {
             StoreState::Persistent(store) => store,
@@ -153,6 +179,14 @@ impl StoreState {
             StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
         }
     }
+}
+
+struct DisconnectStep {
+    decoded: crate::utxo::DecodedBlockDisconnect,
+    prev_hash: bitcoin_hashes::sha256d::Hash,
+    first_out_num: u64,
+    out_count: u32,
+    block_work: crate::pow::Work,
 }
 
 #[derive(Debug)]
@@ -374,6 +408,57 @@ struct ValidatedTip {
     expected_len: usize,
 }
 
+enum ReorgAction {
+    Memory,
+    None,
+    Staged {
+        steps: Vec<DisconnectStep>,
+        clear_nursery: bool,
+    },
+    ResetToGenesis {
+        prepared_reset: Option<crate::utxo_forest::PreparedForestReset>,
+    },
+    FlushBelowCommitted {
+        prepared_flush: Option<crate::utxo_forest::PreparedForestFlush>,
+        new_coins_count: u64,
+        new_next_out_num: u64,
+        disconnected_work: crate::pow::Work,
+    },
+}
+
+impl std::fmt::Debug for ReorgAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReorgAction::Memory => write!(f, "ReorgAction::Memory"),
+            ReorgAction::None => write!(f, "ReorgAction::None"),
+            ReorgAction::Staged {
+                steps,
+                clear_nursery,
+            } => f
+                .debug_struct("Staged")
+                .field("steps_len", &steps.len())
+                .field("clear_nursery", clear_nursery)
+                .finish(),
+            ReorgAction::ResetToGenesis { prepared_reset } => f
+                .debug_struct("ResetToGenesis")
+                .field("has_reset", &prepared_reset.is_some())
+                .finish(),
+            ReorgAction::FlushBelowCommitted {
+                prepared_flush,
+                new_coins_count,
+                new_next_out_num,
+                disconnected_work,
+            } => f
+                .debug_struct("FlushBelowCommitted")
+                .field("has_flush", &prepared_flush.is_some())
+                .field("new_coins_count", new_coins_count)
+                .field("new_next_out_num", new_next_out_num)
+                .field("disconnected_work", disconnected_work)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ValidatedReorg {
     fork_height: usize,
@@ -383,6 +468,7 @@ struct ValidatedReorg {
     new_work: crate::pow::Work,
     last_hash: bitcoin_hashes::sha256d::Hash,
     expected_len: usize,
+    action: ReorgAction,
 }
 
 #[derive(Debug)]
@@ -441,9 +527,43 @@ impl Chain {
     }
 
     pub fn new(network: crate::chainparams::Network) -> Chain {
-        Chain::with_assume_valid(network, network.default_assume_valid())
+        Chain::with_config(
+            network,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
     }
 
+    pub fn with_config(
+        network: crate::chainparams::Network,
+        assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Chain {
+        Chain::new_with_nursery_bytes(
+            network,
+            assume_valid,
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            script_pool,
+        )
+    }
+
+    pub fn new_with_nursery_bytes(
+        network: crate::chainparams::Network,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: usize,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Chain {
+        Chain::wrap(ChainInner::from_id_with_nursery_bytes(
+            ChainId::next(),
+            network,
+            AssumeValidState::from_config(assume_valid),
+            crate::pow::chain_work_min(network),
+            nursery_bytes_budget,
+            script_pool,
+        ))
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_assume_valid(
         network: crate::chainparams::Network,
         assume_valid: crate::chainparams::AssumeValid,
@@ -455,31 +575,18 @@ impl Chain {
         )
     }
 
-    pub fn with_config(
-        network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
-        script_pool: crate::script_pool::ScriptPool,
-    ) -> Chain {
-        Chain::wrap(ChainInner::from_id(
-            ChainId::next(),
-            network,
-            AssumeValidState::from_config(assume_valid),
-            crate::pow::chain_work_min(network),
-            script_pool,
-        ))
-    }
-
     #[cfg(test)]
     pub(crate) fn with_assume_valid_work_min(
         network: crate::chainparams::Network,
         assume_valid: crate::chainparams::AssumeValid,
         work_min: crate::pow::Work,
     ) -> Chain {
-        Chain::wrap(ChainInner::from_id(
+        Chain::wrap(ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
             AssumeValidState::from_config(assume_valid),
             work_min,
+            DEFAULT_NURSERY_BYTES_BUDGET,
             crate::script_pool::ScriptPool::single_thread(),
         ))
     }
@@ -491,13 +598,32 @@ impl Chain {
         assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
+        Chain::open_with_nursery_bytes(
+            network,
+            dir,
+            clock,
+            assume_valid,
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            script_pool,
+        )
+    }
+
+    pub fn open_with_nursery_bytes(
+        network: crate::chainparams::Network,
+        dir: &std::path::Path,
+        clock: u64,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: usize,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Result<Chain, crate::storage::OpenError> {
         let storage = crate::storage::PosixStorage::open(dir)?;
-        Chain::open_with_storage_work_min(
+        Chain::open_with_storage_work_min_and_nursery(
             network,
             Box::new(storage),
             clock,
             crate::pow::chain_work_min(network),
             assume_valid,
+            nursery_bytes_budget,
             script_pool,
         )
     }
@@ -509,14 +635,34 @@ impl Chain {
         assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
+        Chain::open_async_with_nursery_bytes(
+            network,
+            dir,
+            clock,
+            assume_valid,
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            script_pool,
+        )
+        .await
+    }
+
+    pub async fn open_async_with_nursery_bytes(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: usize,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Result<Chain, crate::storage::OpenError> {
         let inner = tokio::task::spawn_blocking(move || {
             let storage = crate::storage::PosixStorage::open(&dir)?;
-            ChainInner::open_with_storage_work_min(
+            ChainInner::open_with_storage_work_min_and_nursery(
                 network,
                 Box::new(storage),
                 clock,
                 crate::pow::chain_work_min(network),
                 assume_valid,
+                nursery_bytes_budget,
                 script_pool,
             )
         })
@@ -525,10 +671,36 @@ impl Chain {
         Ok(Chain::wrap(inner))
     }
 
+    pub fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
+        self.inner.borrow_mut().flush()
+    }
+
+    pub fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
+        self.inner.borrow().utxo_stats()
+    }
+
     pub fn view(&self) -> ChainView {
         ChainView {
             inner: std::rc::Rc::clone(&self.inner),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_storage_and_nursery_bytes(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+        nursery_bytes_budget: usize,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        Chain::open_with_storage_work_min_and_nursery(
+            network,
+            storage,
+            clock,
+            crate::pow::chain_work_min(network),
+            network.default_assume_valid(),
+            nursery_bytes_budget,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
     }
 
     #[cfg(test)]
@@ -563,6 +735,7 @@ impl Chain {
         self.inner.borrow().read_block_filter(height)
     }
 
+    #[cfg(test)]
     pub(crate) fn open_with_storage_work_min(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -571,12 +744,33 @@ impl Chain {
         assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
-        ChainInner::open_with_storage_work_min(
+        Chain::open_with_storage_work_min_and_nursery(
             network,
             storage,
             clock,
             work_min,
             assume_valid,
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            script_pool,
+        )
+    }
+
+    fn open_with_storage_work_min_and_nursery(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+        work_min: crate::pow::Work,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: usize,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        ChainInner::open_with_storage_work_min_and_nursery(
+            network,
+            storage,
+            clock,
+            work_min,
+            assume_valid,
+            nursery_bytes_budget,
             script_pool,
         )
         .map(Chain::wrap)
@@ -782,6 +976,10 @@ impl Chain {
         self.inner.borrow().utxo_summary()
     }
 
+    pub(crate) fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics {
+        self.inner.borrow().forest_metrics()
+    }
+
     #[cfg(test)]
     fn next_out_num(&self) -> u64 {
         self.inner.borrow().next_out_num()
@@ -860,7 +1058,7 @@ impl ChainView {
 
     pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
         match &self.inner.borrow().store {
-            StoreState::Persistent(store) => Some(store.blocks_height()),
+            StoreState::Persistent(store) => Some(store.staged_blocks_height()),
             StoreState::Memory | StoreState::CommitInFlight => None,
         }
     }
@@ -873,7 +1071,7 @@ impl ChainView {
         let StoreState::Persistent(store) = &inner.store else {
             return None;
         };
-        (height <= store.blocks_height()).then(|| inner.header_at(height).hash())
+        (height <= store.staged_blocks_height()).then(|| inner.header_at(height).hash())
     }
 
     pub(crate) fn is_commit_in_flight(&self) -> bool {
@@ -928,20 +1126,22 @@ impl ChainView {
 }
 
 impl ChainInner {
-    fn open_with_storage_work_min(
+    fn open_with_storage_work_min_and_nursery(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
         work_min: crate::pow::Work,
         assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: usize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<ChainInner, crate::storage::OpenError> {
         let (mut store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
-        let mut chain = ChainInner::from_id(
+        let mut chain = ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
             AssumeValidState::from_config(assume_valid),
             work_min,
+            nursery_bytes_budget,
             script_pool,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
@@ -977,21 +1177,90 @@ impl ChainInner {
 
         let stored_blocks = store.blocks_height();
         assert!(stored_blocks <= chain.below_tip.len());
+        let forest_config = crate::utxo_forest::ForestConfig::for_chain(nursery_bytes_budget);
+        let mut forest = match store.utxo_checkpoint().grid.clone() {
+            Some(grid_cp) => crate::utxo_forest::ExternalCoinForest::open(
+                store.storage(),
+                crate::storage::FileId::UtxoGrid,
+                &grid_cp,
+                forest_config,
+            )
+            .map_err(|error| match error {
+                crate::utxo_forest::ForestError::Grid(crate::grid::GridError::Io(io)) => {
+                    crate::storage::OpenError::Io(io)
+                }
+                _ => crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::UtxoGrid),
+            })?,
+            None => {
+                assert_eq!(store.utxo_checkpoint().coins_count, 0);
+                if stored_blocks != 0 {
+                    return Err(crate::storage::OpenError::Corrupt(
+                        crate::storage::CorruptReason::UtxoGrid,
+                    ));
+                }
+                crate::utxo_forest::ExternalCoinForest::new_empty(
+                    crate::storage::FileId::UtxoGrid,
+                    UTXO_GRID_BLOCKS_MAX,
+                    forest_config,
+                )
+                .map_err(|_| {
+                    crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::UtxoGrid)
+                })?
+            }
+        };
+
         if chain.work < work_min {
-            store.truncate_blocks_to(0)?;
-        } else {
-            for height in 1..=stored_blocks {
-                let height_nz = std::num::NonZeroUsize::new(height).expect("height is nonzero");
-                let Some(connected) = chain.replay_stored_block(&store, height_nz)? else {
-                    store.truncate_blocks_to(height - 1)?;
-                    break;
+            if stored_blocks > 0 {
+                let prepared = forest
+                    .prepare_reset_empty(store.storage_mut())
+                    .map_err(|error| crate::storage::OpenError::Io(error.to_storage_error()))?;
+                let reset_utxo = crate::storage::UtxoCheckpoint {
+                    coins_count: 0,
+                    grid: prepared
+                        .as_ref()
+                        .map(|reset| reset.grid_checkpoint().clone()),
                 };
-                chain.blocks_connected += 1;
-                match connected.script_check() {
-                    crate::utxo::ScriptCheck::Verify => {}
-                    crate::utxo::ScriptCheck::Skip => chain.blocks_scripts_skipped += 1,
+                if let Err(error) = store.reset_blocks_and_utxo(reset_utxo) {
+                    if prepared.is_some() {
+                        forest.mark_needs_recovery();
+                    }
+                    return Err(crate::storage::OpenError::Io(error));
+                }
+                if let Some(reset) = prepared {
+                    forest.finish_reset_empty(reset);
                 }
             }
+            chain.utxo = crate::utxo::UtxoSet::from_forest(
+                network,
+                0,
+                network.genesis().hash(),
+                0,
+                0,
+                forest,
+            );
+        } else {
+            let mut connected_work = chain.connected_work;
+            for height in 1..=stored_blocks {
+                let block_work = chain.stored_work(chain.header_at(height));
+                connected_work = connected_work.saturating_add(block_work);
+            }
+            assert!(connected_work <= chain.work);
+            assert_eq!(loaded.block_tx_counts.len(), stored_blocks);
+            chain.connected_work = connected_work;
+            chain
+                .connected_tx_counts
+                .extend_from_slice(&loaded.block_tx_counts);
+            const { assert!(usize::BITS <= u64::BITS) };
+            chain.blocks_connected = stored_blocks as u64;
+            let best_block = chain.header_at(stored_blocks).hash();
+            chain.utxo = crate::utxo::UtxoSet::from_forest(
+                network,
+                stored_blocks,
+                best_block,
+                store.utxo_checkpoint().coins_count,
+                store.next_out_num(),
+                forest,
+            );
         }
         assert!(chain.blocks_scripts_skipped <= chain.blocks_connected);
         assert_eq!(chain.utxo.height(), store.blocks_height());
@@ -1000,55 +1269,12 @@ impl ChainInner {
         Ok(chain)
     }
 
-    fn replay_stored_block(
-        &mut self,
-        store: &crate::storage::HeaderStore,
-        height: std::num::NonZeroUsize,
-    ) -> Result<Option<crate::utxo::ConnectedBlock>, crate::storage::OpenError> {
-        assert_eq!(height.get(), self.utxo.height() + 1);
-        let (meta, raw, stored_undo) = match store.read_block_and_undo(height) {
-            Ok(data) => data,
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(crate::storage::OpenError::Io(error));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => return Ok(None),
-        };
-        let Some(position) = self.block_position(height) else {
-            panic!("stored block height {height} exceeds loaded headers");
-        };
-        let Some(checked) = crate::block::CheckedBlock::decode_raw(position, &raw) else {
-            return Ok(None);
-        };
-        if meta.tx_count as usize != checked.transactions_count().get()
-            || meta.out_count != checked.outputs_count()
-        {
-            return Ok(None);
-        }
-        assert_eq!(meta.first_out_num, self.utxo.next_out_num());
-        let connected = match self.connect_one(&checked) {
-            Ok(connected) => connected,
-            Err(error) => {
-                assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
-                return Ok(None);
-            }
-        };
-        assert_eq!(
-            self.utxo.next_out_num(),
-            meta.first_out_num + u64::from(meta.out_count)
-        );
-        if stored_undo != self.utxo.encode_tip_undo() {
-            self.disconnect_to(height.get() - 1);
-            return Ok(None);
-        }
-        assert_eq!(self.utxo.height(), height.get());
-        Ok(Some(connected))
-    }
-
-    fn from_id(
+    fn from_id_with_nursery_bytes(
         id: ChainId,
         network: crate::chainparams::Network,
         assume_valid: AssumeValidState,
         work_min: crate::pow::Work,
+        nursery_bytes_budget: usize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> ChainInner {
         assert!(!matches!(assume_valid, AssumeValidState::Matched { .. }));
@@ -1061,7 +1287,7 @@ impl ChainInner {
             below_tip: Vec::new(),
             tip: genesis,
             work,
-            utxo: crate::utxo::UtxoSet::new(network),
+            utxo: crate::utxo::UtxoSet::new_with_nursery_bytes(network, nursery_bytes_budget),
             script_pool,
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
@@ -1151,15 +1377,13 @@ impl ChainInner {
             assert_eq!(self.blocks_scripts_skipped, 0);
             let network = self.network();
             let assume_valid = self.assume_valid.reset();
-            let stored_work_min = self.work_min;
+            let genesis = network.genesis();
+            let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network) else {
+                panic!("the genesis of {network:?} has no proof of work");
+            };
             if !self.below_tip.is_empty()
                 && let StoreState::Persistent(header_store) = &self.store
             {
-                let genesis = network.genesis();
-                let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network)
-                else {
-                    panic!("the genesis of {network:?} has no proof of work");
-                };
                 let plan = header_store.prepare_commit(
                     0,
                     &self.below_tip,
@@ -1176,18 +1400,14 @@ impl ChainInner {
                     plan,
                 )));
             }
-            let store = std::mem::replace(&mut self.store, StoreState::Memory);
-            let script_pool = std::mem::replace(
-                &mut self.script_pool,
-                crate::script_pool::ScriptPool::single_thread(),
-            );
-            let change_generation = self.change_generation;
-            let change_wakers = std::mem::take(&mut self.change_wakers);
-            *self =
-                ChainInner::from_id(self.id, network, assume_valid, stored_work_min, script_pool);
-            self.store = store;
-            self.change_generation = change_generation;
-            self.change_wakers = change_wakers;
+            self.below_tip.clear();
+            self.tip = genesis;
+            self.work = genesis_work;
+            self.connected_work = genesis_work;
+            self.connected_tx_counts.truncate(1);
+            self.blocks_connected = 0;
+            self.blocks_scripts_skipped = 0;
+            self.assume_valid = assume_valid;
             self.notify_change();
         }
         Ok(None)
@@ -1208,23 +1428,19 @@ impl ChainInner {
                 assert_eq!(completed.store.blocks_height(), 0);
                 let network = self.network();
                 let assume_valid = self.assume_valid.reset();
-                let stored_work_min = self.work_min;
-                let script_pool = std::mem::replace(
-                    &mut self.script_pool,
-                    crate::script_pool::ScriptPool::single_thread(),
-                );
-                let change_generation = self.change_generation;
-                let change_wakers = std::mem::take(&mut self.change_wakers);
-                *self = ChainInner::from_id(
-                    self.id,
-                    network,
-                    assume_valid,
-                    stored_work_min,
-                    script_pool,
-                );
+                let genesis = network.genesis();
+                let Some((_, genesis_work)) = crate::pow::proven(&genesis, network) else {
+                    panic!("the genesis of {network:?} has no proof of work");
+                };
+                self.below_tip.clear();
+                self.tip = genesis;
+                self.work = genesis_work;
+                self.connected_work = genesis_work;
+                self.connected_tx_counts.truncate(1);
+                self.blocks_connected = 0;
+                self.blocks_scripts_skipped = 0;
+                self.assume_valid = assume_valid;
                 self.store = StoreState::Persistent(completed.store);
-                self.change_generation = change_generation;
-                self.change_wakers = change_wakers;
                 self.notify_change();
                 assert!(self.below_tip.is_empty());
                 Ok(())
@@ -1469,6 +1685,163 @@ impl ChainInner {
 
         let new_work = work_at_fork.saturating_add(work_branch);
         let count = headers.len();
+        let expected_len = fork_height + count;
+        if let Some(committed_height) = self
+            .store
+            .as_ref()
+            .map(crate::storage::HeaderStore::blocks_height)
+        {
+            let current_height = self.utxo.height();
+            let (action, new_utxo) = if fork_height >= current_height {
+                (ReorgAction::None, None)
+            } else if fork_height >= committed_height {
+                let steps = self
+                    .read_disconnect_steps(current_height, fork_height)
+                    .map_err(ExtendError::Storage)?;
+                (
+                    ReorgAction::Staged {
+                        steps,
+                        clear_nursery: fork_height == committed_height,
+                    },
+                    None,
+                )
+            } else if fork_height == 0 {
+                let prepared_reset = match (self.store.as_mut(), self.utxo.forest_mut()) {
+                    (Some(store), Some(forest)) => forest
+                        .prepare_reset_empty(store.storage_mut())
+                        .map_err(|error| ExtendError::Storage(error.to_storage_error()))?,
+                    _ => {
+                        assert!(self.store.as_ref().is_some() && self.utxo.forest().is_some());
+                        None
+                    }
+                };
+                let new_utxo = crate::storage::UtxoCheckpoint {
+                    coins_count: 0,
+                    grid: prepared_reset
+                        .as_ref()
+                        .map(|reset| reset.grid_checkpoint().clone()),
+                };
+                (
+                    ReorgAction::ResetToGenesis { prepared_reset },
+                    Some(new_utxo),
+                )
+            } else {
+                let steps = self
+                    .read_disconnect_steps(current_height, fork_height)
+                    .map_err(ExtendError::Storage)?;
+                let mut temp_nursery = self.utxo.nursery().clone();
+                let mut new_coins_count = self.utxo.coins_count();
+                let mut new_next_out_num = self.utxo.next_out_num();
+                let mut disconnected_work = crate::pow::Work::ZERO;
+                for step in &steps {
+                    assert_eq!(
+                        new_next_out_num,
+                        step.first_out_num + u64::from(step.out_count)
+                    );
+                    const { assert!(usize::BITS <= u64::BITS) };
+                    let created_count = step.decoded.created.len() as u64;
+                    let spent_count = step.decoded.spent.len() as u64;
+                    let Some(updated) = new_coins_count
+                        .checked_add(spent_count)
+                        .and_then(|total| total.checked_sub(created_count))
+                    else {
+                        let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                        return Err(ExtendError::Storage(crate::storage::StorageError::from_io(
+                            crate::storage::FileId::UtxoGrid,
+                            crate::storage::Operation::Write,
+                            &io,
+                        )));
+                    };
+                    new_coins_count = updated;
+                    new_next_out_num = step.first_out_num;
+                    disconnected_work = disconnected_work.saturating_add(step.block_work);
+                    temp_nursery.disconnect_undo_delta(
+                        &step.decoded.created,
+                        &step.decoded.spent,
+                        &step.decoded.overwritten,
+                    );
+                }
+                let prepared_flush = match (self.store.as_mut(), self.utxo.forest_mut()) {
+                    (Some(store), Some(forest)) => forest
+                        .prepare_flush_with_nursery(store.storage_mut(), &temp_nursery, true)
+                        .map_err(|error| ExtendError::Storage(error.to_storage_error()))?,
+                    _ => {
+                        assert!(self.store.as_ref().is_some() && self.utxo.forest().is_some());
+                        None
+                    }
+                };
+                let new_utxo = crate::storage::UtxoCheckpoint {
+                    coins_count: new_coins_count,
+                    grid: prepared_flush
+                        .as_ref()
+                        .map(|flush| flush.grid_checkpoint().clone())
+                        .or_else(|| {
+                            self.store
+                                .as_ref()
+                                .and_then(|store| store.utxo_checkpoint().grid.clone())
+                        }),
+                };
+                (
+                    ReorgAction::FlushBelowCommitted {
+                        prepared_flush,
+                        new_coins_count,
+                        new_next_out_num,
+                        disconnected_work,
+                    },
+                    Some(new_utxo),
+                )
+            };
+
+            let validated = ValidatedReorg {
+                fork_height,
+                work_at_fork,
+                headers,
+                time_max,
+                new_work,
+                last_hash,
+                expected_len,
+                action,
+            };
+            let StoreState::Persistent(store) = &self.store else {
+                unreachable!("committed_height implies persistent store");
+            };
+            let plan = match store.prepare_commit_with_utxo(
+                fork_height,
+                &self.below_tip,
+                &self.tip,
+                &validated.headers,
+                last_hash,
+                new_work,
+                new_utxo,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    if matches!(
+                        validated.action,
+                        ReorgAction::ResetToGenesis {
+                            prepared_reset: Some(_)
+                        } | ReorgAction::FlushBelowCommitted {
+                            prepared_flush: Some(_),
+                            ..
+                        }
+                    ) && let Some(forest) = self.utxo.forest_mut()
+                    {
+                        forest.mark_needs_recovery();
+                    }
+                    return Err(ExtendError::Storage(error));
+                }
+            };
+            let store = self.store.take_for_commit();
+            return Ok(ExtendStep::Pending(
+                PendingCommitToken {
+                    chain_id: self.id,
+                    update: Box::new(ValidatedUpdate::Reorg(validated)),
+                    outcome: CommittedExtended::Reorged { full, fork_height },
+                },
+                StoreCommit::new(self.id, CommitKind::Headers, store, plan),
+            ));
+        }
+
         let validated = ValidatedReorg {
             fork_height,
             work_at_fork,
@@ -1476,38 +1849,12 @@ impl ChainInner {
             time_max,
             new_work,
             last_hash,
-            expected_len: fork_height + count,
+            expected_len,
+            action: ReorgAction::Memory,
         };
-        match &self.store {
-            StoreState::Persistent(store) => {
-                let plan = store
-                    .prepare_commit(
-                        fork_height,
-                        &self.below_tip,
-                        &self.tip,
-                        &validated.headers,
-                        last_hash,
-                        new_work,
-                    )
-                    .map_err(ExtendError::Storage)?;
-                let store = self.store.take_for_commit();
-                Ok(ExtendStep::Pending(
-                    PendingCommitToken {
-                        chain_id: self.id,
-                        update: Box::new(ValidatedUpdate::Reorg(validated)),
-                        outcome: CommittedExtended::Reorged { full, fork_height },
-                    },
-                    StoreCommit::new(self.id, CommitKind::Headers, store, plan),
-                ))
-            }
-            StoreState::Memory => {
-                self.apply_validated(ValidatedUpdate::Reorg(validated));
-                Ok(ExtendStep::Done(Extended::Reorged { full, fork_height }))
-            }
-            StoreState::CommitInFlight => {
-                unreachable!("storage commit state checked at entry")
-            }
-        }
+        let compact = self.apply_validated(ValidatedUpdate::Reorg(validated));
+        assert!(!compact);
+        Ok(ExtendStep::Done(Extended::Reorged { full, fork_height }))
     }
 
     fn prepare_extend_tip(
@@ -1569,29 +1916,100 @@ impl ChainInner {
         assert_eq!(completed.kind, CommitKind::Headers);
         self.store = StoreState::Persistent(completed.store);
         if let Err(error) = completed.result {
+            if matches!(
+                *token.update,
+                ValidatedUpdate::Reorg(ValidatedReorg {
+                    action: ReorgAction::ResetToGenesis {
+                        prepared_reset: Some(_)
+                    } | ReorgAction::FlushBelowCommitted {
+                        prepared_flush: Some(_),
+                        ..
+                    },
+                    ..
+                })
+            ) && let Some(forest) = self.utxo.forest_mut()
+            {
+                forest.mark_needs_recovery();
+            }
             self.notify_change();
             return Err(ExtendError::Storage(error));
         }
         let is_tip = matches!(*token.update, ValidatedUpdate::Tip(_));
-        self.apply_validated(*token.update);
+        let compacted_after_reorg = self.apply_validated(*token.update);
         if is_tip {
             self.notify_change();
+        }
+        if compacted_after_reorg {
+            self.maybe_compact().map_err(ExtendError::Storage)?;
         }
         Ok(token.outcome)
     }
 
-    fn apply_validated(&mut self, update: ValidatedUpdate) {
+    fn apply_validated(&mut self, update: ValidatedUpdate) -> bool {
         match update {
             ValidatedUpdate::Tip(validated) => {
                 self.extend_store(validated.headers, validated.time_max, validated.new_work);
                 assert_eq!(self.tip.hash(), validated.last_hash);
                 assert_eq!(self.below_tip.len(), validated.expected_len);
+                false
             }
             ValidatedUpdate::Reorg(validated) => {
-                self.disconnect_to(validated.fork_height);
+                let mut compacted_after_reorg = false;
+                match validated.action {
+                    ReorgAction::Memory => {
+                        self.disconnect_to(validated.fork_height);
+                    }
+                    ReorgAction::None => {}
+                    ReorgAction::Staged {
+                        steps,
+                        clear_nursery,
+                    } => {
+                        if let StoreState::Persistent(store) = &mut self.store {
+                            store.discard_staged_blocks_to(validated.fork_height);
+                        }
+                        self.apply_staged_disconnects(&steps);
+                        if clear_nursery {
+                            self.utxo.clear_forest_nursery();
+                        }
+                    }
+                    ReorgAction::ResetToGenesis { prepared_reset } => {
+                        if let Some(reset) = prepared_reset
+                            && let Some(forest) = self.utxo.forest_mut()
+                        {
+                            forest.finish_reset_empty(reset);
+                        }
+                        let genesis_hash = self.network().genesis().hash();
+                        self.utxo.set_tip_after_reorg(0, genesis_hash, 0, 0);
+                        self.connected_work = self.work_at(0);
+                        self.connected_tx_counts.truncate(1);
+                    }
+                    ReorgAction::FlushBelowCommitted {
+                        prepared_flush,
+                        new_coins_count,
+                        new_next_out_num,
+                        disconnected_work,
+                    } => {
+                        if let Some(flush) = prepared_flush
+                            && let Some(forest) = self.utxo.forest_mut()
+                        {
+                            let (flushes, flush_bytes) = forest.finish_flush(flush);
+                            self.utxo.record_flush(flushes, flush_bytes);
+                        }
+                        let fork_hash = self.header_at(validated.fork_height).hash();
+                        self.utxo.set_tip_after_reorg(
+                            validated.fork_height,
+                            fork_hash,
+                            new_coins_count,
+                            new_next_out_num,
+                        );
+                        self.connected_work = self.connected_work.minus(disconnected_work);
+                        self.connected_tx_counts.truncate(validated.fork_height + 1);
+                        compacted_after_reorg = true;
+                    }
+                }
                 match &self.store {
                     StoreState::Persistent(store) => {
-                        assert_eq!(self.utxo.next_out_num(), store.next_out_num());
+                        assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
                     }
                     StoreState::Memory => {}
                     StoreState::CommitInFlight => {
@@ -1614,6 +2032,7 @@ impl ChainInner {
                     self.header_at(self.utxo.height()).hash()
                 );
                 self.notify_change();
+                compacted_after_reorg
             }
         }
     }
@@ -1892,6 +2311,18 @@ impl ChainInner {
         summary
     }
 
+    pub(crate) fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics {
+        self.utxo.forest_metrics()
+    }
+
+    fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
+        let storage = self
+            .store
+            .as_ref()
+            .map(crate::storage::HeaderStore::storage);
+        self.utxo.stats(storage)
+    }
+
     #[cfg(test)]
     fn next_out_num(&self) -> u64 {
         self.utxo.next_out_num()
@@ -1902,7 +2333,11 @@ impl ChainInner {
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<crate::utxo_forest::OutNum> {
-        self.utxo.coin_out_num(outpoint)
+        let storage = self
+            .store
+            .as_ref()
+            .map(crate::storage::HeaderStore::storage);
+        self.utxo.coin_out_num_with_storage(storage, outpoint)
     }
 
     pub(crate) fn blocks_connected(&self) -> u64 {
@@ -1956,6 +2391,91 @@ impl ChainInner {
         crate::utxo::ScriptCheck::Skip
     }
 
+    fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
+        self.checkpoint_utxo()
+    }
+
+    fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &mut self.store else {
+            return Ok(());
+        };
+        if store.staged_blocks_height() == store.blocks_height() {
+            assert!(self.utxo.nursery().is_empty());
+            return Ok(());
+        }
+        assert!(store.staged_blocks_height() > store.blocks_height());
+        let prepared_blocks = store.prepare_staged_blocks_for_commit()?;
+        let prepared_forest = match self.utxo.forest_mut() {
+            Some(forest) => forest
+                .prepare_flush_all(store.storage_mut(), true)
+                .map_err(crate::utxo_forest::ForestError::to_storage_error)?,
+            None => {
+                assert!(self.utxo.forest().is_some());
+                None
+            }
+        };
+        let utxo_cp = crate::storage::UtxoCheckpoint {
+            coins_count: self.utxo.coins_count(),
+            grid: prepared_forest
+                .as_ref()
+                .map(|flush| flush.grid_checkpoint().clone())
+                .or_else(|| store.utxo_checkpoint().grid.clone()),
+        };
+        if let Err(error) = store.commit_prepared_blocks_and_utxo(prepared_blocks, utxo_cp) {
+            if prepared_forest.is_some()
+                && let Some(forest) = self.utxo.forest_mut()
+            {
+                forest.mark_needs_recovery();
+            }
+            return Err(error);
+        }
+        if let Some(flush) = prepared_forest
+            && let Some(forest) = self.utxo.forest_mut()
+        {
+            let (flushes, flush_bytes) = forest.finish_flush(flush);
+            self.utxo.record_flush(flushes, flush_bytes);
+        }
+        self.notify_change();
+        Ok(())
+    }
+
+    fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &mut self.store else {
+            return Ok(());
+        };
+        for _ in 0..COMPACTION_STEPS_PER_CHECKPOINT_MAX {
+            let prepared = {
+                let Some(forest) = self.utxo.forest_mut() else {
+                    break;
+                };
+                if forest.needs_compaction().is_none() {
+                    break;
+                }
+                forest
+                    .prepare_compact_step(store.storage_mut())
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error)?
+            };
+            let Some(prepared) = prepared else {
+                break;
+            };
+            let utxo_cp = crate::storage::UtxoCheckpoint {
+                coins_count: self.utxo.coins_count(),
+                grid: Some(prepared.grid_checkpoint().clone()),
+            };
+            if let Err(error) = store.commit_utxo_only(utxo_cp) {
+                if let Some(forest) = self.utxo.forest_mut() {
+                    forest.mark_needs_recovery();
+                }
+                return Err(error);
+            }
+            if let Some(forest) = self.utxo.forest_mut() {
+                let report = forest.finish_compact_step(prepared);
+                self.utxo.record_compaction(report.output_bytes);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1969,29 +2489,32 @@ impl ChainInner {
     > {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         let connected_before = self.utxo.height();
-        let first_connected = self.connect_one(first)?;
+        let (first_connected, first_undo, first_rollback, first_work) = self.connect_one(first)?;
         let has_store = matches!(self.store, StoreState::Persistent(_));
         let mut undos = if has_store {
             let mut list = Vec::with_capacity(1 + rest.len());
-            list.push(self.utxo.encode_tip_undo());
+            list.push(first_undo);
             list
         } else {
             Vec::new()
         };
+        let mut rollbacks = Vec::with_capacity(1 + rest.len());
+        rollbacks.push((first_rollback, first_work));
         let mut rest_connected = Vec::with_capacity(rest.len());
         for next in rest {
             match self.connect_one(next) {
-                Ok(connected) => {
+                Ok((connected, raw_undo, batch_rollback, block_work)) => {
                     if has_store {
-                        undos.push(self.utxo.encode_tip_undo());
+                        undos.push(raw_undo);
                     }
+                    rollbacks.push((batch_rollback, block_work));
                     rest_connected.push(connected);
                 }
                 Err(error) => {
-                    self.disconnect_to(connected_before);
+                    self.rollback_batch(rollbacks);
                     assert_eq!(self.utxo.height(), connected_before);
                     if let StoreState::Persistent(store) = &self.store {
-                        assert_eq!(self.utxo.next_out_num(), store.next_out_num());
+                        assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
                     }
                     return Err(error);
                 }
@@ -2004,24 +2527,46 @@ impl ChainInner {
                 .chain(rest.iter().copied())
                 .zip(&undos)
             {
+                let Ok(tx_count) = u32::try_from(block.transactions_count().get()) else {
+                    self.rollback_batch(rollbacks);
+                    return Err(crate::utxo::ConnectError::OutNumOverflow);
+                };
                 records.push(crate::storage::BlockRecord {
                     raw_block: block.raw(),
                     raw_undo: undo,
-                    tx_count: u32::try_from(block.transactions_count().get())
-                        .expect("block transactions count fits in u32"),
+                    tx_count,
                     out_count: block.outputs_count(),
                 });
             }
-            if let Err(error) = store.append_blocks(&records) {
-                let expected_next_out_num = store.next_out_num();
-                self.disconnect_to(connected_before);
+            if let Err(error) = store.stage_blocks(&records) {
+                let expected_next_out_num = store.staged_next_out_num();
+                self.rollback_batch(rollbacks);
                 assert_eq!(self.utxo.height(), connected_before);
                 assert_eq!(self.utxo.next_out_num(), expected_next_out_num);
                 return Err(crate::utxo::ConnectError::Storage(error));
             }
-            assert_eq!(self.utxo.next_out_num(), store.next_out_num());
+            assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
         }
-        let count = u64::try_from(1 + rest_connected.len()).expect("usize fits in u64");
+        let mut flushed = false;
+        if self.utxo.needs_flush() {
+            if let Err(error) = self.checkpoint_utxo() {
+                let needs_recovery = self
+                    .utxo
+                    .forest()
+                    .is_some_and(crate::utxo_forest::ExternalCoinForest::needs_recovery);
+                if !needs_recovery {
+                    if let StoreState::Persistent(store) = &mut self.store {
+                        store.discard_staged_blocks_to(connected_before);
+                    }
+                    self.rollback_batch(rollbacks);
+                    assert_eq!(self.utxo.height(), connected_before);
+                }
+                return Err(crate::utxo::ConnectError::Storage(error));
+            }
+            flushed = true;
+        }
+        const { assert!(usize::BITS <= u64::BITS) };
+        let count = (1 + rest_connected.len()) as u64;
         let skipped = std::iter::once(&first_connected)
             .chain(&rest_connected)
             .fold(0_u64, |total, connected| match connected.script_check() {
@@ -2035,13 +2580,25 @@ impl ChainInner {
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
         );
         self.notify_change();
+        if flushed {
+            self.maybe_compact()
+                .map_err(crate::utxo::ConnectError::Storage)?;
+        }
         Ok((first_connected, rest_connected))
     }
 
     fn connect_one(
         &mut self,
         block: &crate::block::CheckedBlock,
-    ) -> Result<crate::utxo::ConnectedBlock, crate::utxo::ConnectError> {
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<u8>,
+            crate::utxo::BatchBlockRollback,
+            crate::pow::Work,
+        ),
+        crate::utxo::ConnectError,
+    > {
         let position = block.position();
         let height = block.height();
         assert_eq!(height.get(), self.utxo.height() + 1);
@@ -2053,7 +2610,12 @@ impl ChainInner {
         let script_check = self.script_check(height, block_chain_work);
         let below_tip = &self.below_tip;
         let tip = &self.tip;
-        let connected = self.utxo.connect_block_with_pool(
+        let storage = self
+            .store
+            .as_ref()
+            .map(crate::storage::HeaderStore::storage);
+        let outcome = self.utxo.connect_block_with_storage(
+            storage,
             block,
             script_check,
             |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
@@ -2062,11 +2624,110 @@ impl ChainInner {
         assert_eq!(self.utxo.height(), height.get());
         assert_eq!(self.utxo.best_block(), position.hash());
         self.connected_work = block_chain_work;
-        let tx_count = std::num::NonZeroU32::try_from(block.transactions_count())
-            .expect("block transactions count fits in u32");
+        let Ok(tx_count) = std::num::NonZeroU32::try_from(block.transactions_count()) else {
+            self.utxo.rollback_batch_block(outcome.batch_rollback);
+            self.connected_work = self.connected_work.minus(block_work);
+            return Err(crate::utxo::ConnectError::OutNumOverflow);
+        };
         self.connected_tx_counts.push(tx_count);
         assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
-        Ok(connected)
+        Ok((
+            outcome.connected,
+            outcome.raw_undo,
+            outcome.batch_rollback,
+            block_work,
+        ))
+    }
+
+    fn rollback_batch(
+        &mut self,
+        rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
+    ) {
+        for (rollback, block_work) in rollbacks.into_iter().rev() {
+            self.utxo.rollback_batch_block(rollback);
+            self.connected_work = self.connected_work.minus(block_work);
+        }
+        self.connected_tx_counts.truncate(self.utxo.height() + 1);
+        assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
+        assert!(self.connected_work <= self.work);
+    }
+
+    fn read_disconnect_steps(
+        &self,
+        from_height: usize,
+        to_height: usize,
+    ) -> Result<Vec<DisconnectStep>, crate::storage::StorageError> {
+        assert!(to_height < from_height);
+        let StoreState::Persistent(store) = &self.store else {
+            assert!(matches!(self.store, StoreState::Persistent(_)));
+            return Ok(Vec::new());
+        };
+        let mut steps = Vec::with_capacity(from_height - to_height);
+        for prev_height in (to_height..from_height).rev() {
+            let height_nz = std::num::NonZeroUsize::MIN.saturating_add(prev_height);
+            let height = height_nz.get();
+            let (meta, raw_block, raw_undo) = match store.read_block_and_undo(height_nz) {
+                Ok(data) => data,
+                Err(crate::storage::ReadBlockError::Io(error)) => return Err(error),
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                    return Err(crate::storage::StorageError::from_io(
+                        crate::storage::FileId::BlockMeta,
+                        crate::storage::Operation::Read,
+                        &io,
+                    ));
+                }
+            };
+            let Some(position) = self.block_position(height_nz) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                return Err(crate::storage::StorageError::from_io(
+                    crate::storage::FileId::Headers,
+                    crate::storage::Operation::Read,
+                    &io,
+                ));
+            };
+            let Some(checked) = crate::block::CheckedBlock::decode_raw(position, &raw_block) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                return Err(crate::storage::StorageError::from_io(
+                    crate::storage::FileId::BlockSegment(meta.blk_segment),
+                    crate::storage::Operation::Read,
+                    &io,
+                ));
+            };
+            let Some(decoded) = crate::utxo::decode_block_disconnect(&checked, &raw_undo) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                return Err(crate::storage::StorageError::from_io(
+                    crate::storage::FileId::UndoSegment(meta.undo_segment),
+                    crate::storage::Operation::Read,
+                    &io,
+                ));
+            };
+            let prev_hash = self.header_at(height - 1).hash();
+            let block_work = self.stored_work(self.header_at(height));
+            steps.push(DisconnectStep {
+                decoded,
+                prev_hash,
+                first_out_num: meta.first_out_num,
+                out_count: meta.out_count,
+                block_work,
+            });
+        }
+        Ok(steps)
+    }
+
+    fn apply_staged_disconnects(&mut self, steps: &[DisconnectStep]) {
+        for step in steps {
+            self.utxo.disconnect_decoded_in_nursery(
+                &step.decoded,
+                step.prev_hash,
+                step.first_out_num,
+                step.out_count,
+            );
+            self.connected_work = self.connected_work.minus(step.block_work);
+        }
+        self.connected_tx_counts.truncate(self.utxo.height() + 1);
+        assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
+        assert!(self.connected_work <= self.work);
     }
 
     fn disconnect_to(&mut self, target_height: usize) {
@@ -2234,7 +2895,7 @@ impl ChainInner {
             StoreState::CommitInFlight => return Err(ReadStoredBlockError::ReadFailed),
             StoreState::Memory => unreachable!("checked above"),
         };
-        assert_eq!(store.blocks_height(), self.connected_height());
+        assert_eq!(store.staged_blocks_height(), self.connected_height());
         assert!(matches!(info.status, HeaderStatus::Connected { .. }));
         let raw = match store.read_block(height) {
             Ok(raw) => raw,
@@ -4675,6 +5336,19 @@ mod tests {
         assert_eq!(chain.blocks_connected(), 3);
         let summary_at_3 = chain.utxo_summary();
 
+        let uncommitted_reboot = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(uncommitted_reboot.connected_height(), 0);
+        assert_eq!(uncommitted_reboot.blocks_connected(), 0);
+
+        chain.flush().unwrap();
+
         shared
             .disk()
             .set_fail_at(0, std::io::ErrorKind::StorageFull);
@@ -4685,7 +5359,7 @@ mod tests {
         assert_eq!(chain.connected_height(), 3);
         assert_eq!(chain.utxo_summary(), summary_at_3);
 
-        let replayed = super::Chain::open_with_storage(
+        let reopened = super::Chain::open_with_storage(
             network,
             Box::new(crate::storage::test_support::SharedSimStorage::new(
                 shared.disk().reboot(),
@@ -4693,214 +5367,44 @@ mod tests {
             crate::fixtures::CLOCK,
         )
         .unwrap();
-        assert_eq!(replayed.connected_height(), 3);
-        assert_eq!(replayed.blocks_connected(), 3);
-        assert_eq!(replayed.utxo_summary(), summary_at_3);
+        assert_eq!(reopened.connected_height(), 3);
+        assert_eq!(reopened.blocks_connected(), 3);
+        assert_eq!(reopened.utxo_summary(), summary_at_3);
 
-        let mut bitrot_disk = shared.disk().reboot();
-        bitrot_disk.corrupt_bit(crate::storage::FileId::BlockSegment(0), 4096 + 10, 0);
-        let repaired = super::Chain::open_with_storage(
+        let mut grid_bitrot_disk = shared.disk().reboot();
+        grid_bitrot_disk.corrupt_bit(
+            crate::storage::FileId::UtxoGrid,
+            3 * crate::grid::BLOCK_SIZE + 10,
+            0,
+        );
+        let grid_err = super::Chain::open_with_storage(
             network,
             Box::new(crate::storage::test_support::SharedSimStorage::new(
-                bitrot_disk,
+                grid_bitrot_disk,
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap_err();
+        assert_eq!(
+            grid_err,
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::UtxoGrid)
+        );
+
+        let mut table_bitrot_disk = shared.disk().reboot();
+        table_bitrot_disk.corrupt_bit(
+            crate::storage::FileId::UtxoGrid,
+            crate::grid::BLOCK_SIZE + 10,
+            0,
+        );
+        let table_bitrot_chain = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                table_bitrot_disk,
             )),
             crate::fixtures::CLOCK,
         )
         .unwrap();
-        assert_eq!(repaired.connected_height(), 1);
-        assert_eq!(repaired.blocks_connected(), 1);
-
-        let mut undo_bitrot_disk = shared.disk().reboot();
-        undo_bitrot_disk.corrupt_bit(crate::storage::FileId::UndoSegment(0), 4096 + 10, 0);
-        let undo_repaired = super::Chain::open_with_storage(
-            network,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                undo_bitrot_disk,
-            )),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap();
-        assert_eq!(undo_repaired.connected_height(), 1);
-        assert_eq!(undo_repaired.blocks_connected(), 1);
-
-        let unparseable_shared =
-            crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
-        {
-            let (mut raw_store, _) =
-                crate::storage::HeaderStore::open(Box::new(unparseable_shared.clone()), network)
-                    .unwrap();
-            raw_store.truncate_blocks_to(1).unwrap();
-            let bogus_block = vec![0xAB; 120];
-            let bogus_undo = vec![0xCD; 40];
-            raw_store
-                .append_blocks(&[crate::storage::BlockRecord {
-                    raw_block: &bogus_block,
-                    raw_undo: &bogus_undo,
-                    tx_count: 1,
-                    out_count: 1,
-                }])
-                .unwrap();
-        }
-        let unparseable_repaired = super::Chain::open_with_storage(
-            network,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                unparseable_shared.disk().reboot(),
-            )),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap();
-        assert_eq!(unparseable_repaired.connected_height(), 1);
-        assert_eq!(unparseable_repaired.blocks_connected(), 1);
-
-        let bad_subsidy_shared =
-            crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
-        {
-            let mut bad_script_sig =
-                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(2).unwrap())
-                    .as_slice()
-                    .to_vec();
-            bad_script_sig.extend_from_slice(&99u32.to_le_bytes());
-            let bad_coinbase = crate::transaction::Transaction::new(
-                1,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                        vout: u32::MAX,
-                    },
-                    script_sig: bad_script_sig,
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_001,
-                    script_pubkey: vec![0x51],
-                }],
-                0,
-            )
-            .unwrap();
-            let bad_txids = vec![bad_coinbase.txid().to_byte_array()];
-            let bad_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: blocks[0].header.hash(),
-                merkle_root: crate::merkle::root(bad_txids).hash,
-                time: blocks[0].header.time + 1,
-                ..network.genesis()
-            });
-            let bad_block = crate::block::Block {
-                header: bad_header,
-                transactions: Some(crate::block::Transactions {
-                    first: bad_coinbase,
-                    rest: Vec::new(),
-                }),
-            };
-            let mut bad_raw = Vec::new();
-            crate::serialize::Encode::encode(&bad_block, &mut bad_raw);
-            let bad_undo = vec![0u8; 40];
-            let (mut raw_store, _) =
-                crate::storage::HeaderStore::open(Box::new(bad_subsidy_shared.clone()), network)
-                    .unwrap();
-            let genesis_header = network.genesis();
-            let bad_chain_headers = [genesis_header, blocks[0].header, bad_header];
-            let bad_work = bad_chain_headers
-                .iter()
-                .fold(crate::pow::Work::ZERO, |acc, header| {
-                    acc.saturating_add(crate::pow::proven(header, network).unwrap().1)
-                });
-            raw_store
-                .commit(
-                    1,
-                    &[genesis_header, blocks[0].header],
-                    &blocks[1].header,
-                    &[bad_header],
-                    bad_header.hash(),
-                    bad_work,
-                )
-                .unwrap();
-            raw_store
-                .append_blocks(&[crate::storage::BlockRecord {
-                    raw_block: &bad_raw,
-                    raw_undo: &bad_undo,
-                    tx_count: 1,
-                    out_count: 1,
-                }])
-                .unwrap();
-        }
-        let bad_subsidy_repaired = super::Chain::open_with_storage(
-            network,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                bad_subsidy_shared.disk().reboot(),
-            )),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap();
-        assert_eq!(bad_subsidy_repaired.connected_height(), 1);
-        assert_eq!(bad_subsidy_repaired.blocks_connected(), 1);
-
-        let wrong_undo_shared =
-            crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
-        {
-            let (mut raw_store, _) =
-                crate::storage::HeaderStore::open(Box::new(wrong_undo_shared.clone()), network)
-                    .unwrap();
-            let raw_block_2 = raw_store
-                .read_block(std::num::NonZeroUsize::new(2).unwrap())
-                .unwrap();
-            raw_store.truncate_blocks_to(1).unwrap();
-            let wrong_undo = vec![0xEE; 40];
-            raw_store
-                .append_blocks(&[crate::storage::BlockRecord {
-                    raw_block: &raw_block_2,
-                    raw_undo: &wrong_undo,
-                    tx_count: 1,
-                    out_count: 1,
-                }])
-                .unwrap();
-        }
-        let wrong_undo_repaired = super::Chain::open_with_storage(
-            network,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                wrong_undo_shared.disk().reboot(),
-            )),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap();
-        assert_eq!(wrong_undo_repaired.connected_height(), 1);
-        assert_eq!(wrong_undo_repaired.blocks_connected(), 1);
-
-        for (bad_tx_count, bad_out_count) in [(2u32, 1u32), (1u32, 2u32)] {
-            let bad_meta_shared =
-                crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
-            {
-                let (mut raw_store, _) =
-                    crate::storage::HeaderStore::open(Box::new(bad_meta_shared.clone()), network)
-                        .unwrap();
-                let raw_block_2 = raw_store
-                    .read_block(std::num::NonZeroUsize::new(2).unwrap())
-                    .unwrap();
-                let raw_undo_2 = raw_store
-                    .read_undo(std::num::NonZeroUsize::new(2).unwrap())
-                    .unwrap();
-                raw_store.truncate_blocks_to(1).unwrap();
-                raw_store
-                    .append_blocks(&[crate::storage::BlockRecord {
-                        raw_block: &raw_block_2,
-                        raw_undo: &raw_undo_2,
-                        tx_count: bad_tx_count,
-                        out_count: bad_out_count,
-                    }])
-                    .unwrap();
-            }
-            let bad_meta_repaired = super::Chain::open_with_storage(
-                network,
-                Box::new(crate::storage::test_support::SharedSimStorage::new(
-                    bad_meta_shared.disk().reboot(),
-                )),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-            assert_eq!(bad_meta_repaired.connected_height(), 1);
-            assert_eq!(bad_meta_repaired.blocks_connected(), 1);
-        }
+        assert!(table_bitrot_chain.utxo_stats().is_err());
 
         let at_exact_work_min = super::Chain::open_with_storage_work_min(
             network,
@@ -4934,36 +5438,27 @@ mod tests {
             crate::storage::test_support::SimDisk::new(),
         );
         {
-            let genesis = mainnet.genesis();
-            let work = [genesis, mainnet_block_1.header]
-                .iter()
-                .fold(crate::pow::Work::ZERO, |acc, header| {
-                    acc.saturating_add(crate::pow::proven(header, mainnet).unwrap().1)
-                });
-            let (mut raw_store, _) =
-                crate::storage::HeaderStore::open(Box::new(mainnet_shared.clone()), mainnet)
-                    .unwrap();
-            raw_store
-                .commit(
-                    0,
-                    &[],
-                    &genesis,
-                    &[mainnet_block_1.header],
-                    mainnet_block_1.header.hash(),
-                    work,
+            let mut mainnet_writer = super::Chain::open_with_storage_work_min(
+                mainnet,
+                Box::new(mainnet_shared.clone()),
+                u64::from(mainnet_block_1.header.time),
+                crate::pow::Work::ZERO,
+                mainnet.default_assume_valid(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            mainnet_writer
+                .extend(
+                    crate::fixtures::headers_batch(&[mainnet_block_1.header]),
+                    u64::from(mainnet_block_1.header.time),
                 )
                 .unwrap();
-            let mut undo_1 = crate::utxo::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
-            undo_1.extend_from_slice(mainnet_block_1.header.hash().as_byte_array());
-            undo_1.extend_from_slice(&[0, 0]);
-            raw_store
-                .append_blocks(&[crate::storage::BlockRecord {
-                    raw_block: &mainnet_raw_1,
-                    raw_undo: &undo_1,
-                    tx_count: 1,
-                    out_count: 1,
-                }])
+            let pos = mainnet_writer
+                .block_position(std::num::NonZeroUsize::new(1).unwrap())
                 .unwrap();
+            let checked = crate::block::CheckedBlock::decode_raw(pos, &mainnet_raw_1).unwrap();
+            mainnet_writer.connect_blocks(&checked, &[]).unwrap();
+            mainnet_writer.flush().unwrap();
         }
         let mainnet_at_work = super::Chain::open_with_storage_work_min(
             mainnet,
@@ -4989,6 +5484,10 @@ mod tests {
         .unwrap();
         assert_eq!(mainnet_chain.connected_height(), 0);
         assert_eq!(mainnet_chain.blocks_connected(), 0);
+        assert_eq!(
+            mainnet_chain.utxo_summary(),
+            crate::utxo::UtxoSummary::Genesis
+        );
         mainnet_chain
             .restart_if_below(crate::pow::chain_work_min(mainnet))
             .unwrap();
@@ -5229,6 +5728,7 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(107).unwrap())
         );
 
+        chain.flush().unwrap();
         let restarted_shared =
             crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
         let mut restarted = super::Chain::open_with_storage(
@@ -5377,6 +5877,7 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(106).unwrap())
         );
 
+        restarted.flush().unwrap();
         let post_reorg_disk = restarted_shared.disk().reboot();
         let after_reorg = super::Chain::open_with_storage(
             network,
@@ -5405,44 +5906,46 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(106).unwrap())
         );
 
-        let mut old_disk = post_reorg_disk;
-        let sb_bytes = old_disk.durable_bytes_mut(crate::storage::FileId::Superblock);
-        let body_end = crate::storage::SECTOR_SIZE - 32;
-        for copy in 0..4usize {
-            let offset = copy
-                * (crate::storage::SUPERBLOCK_COPY_SECTORS as usize)
-                * crate::storage::SECTOR_SIZE;
-            if sb_bytes.len() >= offset + crate::storage::SECTOR_SIZE {
-                let sector = &mut sb_bytes[offset..offset + crate::storage::SECTOR_SIZE];
-                if &sector[0..4] == b"ELOS" {
-                    sector[4..8].copy_from_slice(&1u32.to_le_bytes());
-                    let digest = bitcoin_hashes::sha256::Hash::hash(&sector[..body_end]);
-                    sector[body_end..].copy_from_slice(digest.as_byte_array());
+        for found in [1u32, 2u32, 3u32] {
+            let mut old_disk = post_reorg_disk.clone();
+            let sb_bytes = old_disk.durable_bytes_mut(crate::storage::FileId::Superblock);
+            let body_end = crate::storage::SECTOR_SIZE - 32;
+            for copy in 0..4usize {
+                let offset = copy
+                    * (crate::storage::SUPERBLOCK_COPY_SECTORS as usize)
+                    * crate::storage::SECTOR_SIZE;
+                if sb_bytes.len() >= offset + crate::storage::SECTOR_SIZE {
+                    let sector = &mut sb_bytes[offset..offset + crate::storage::SECTOR_SIZE];
+                    if &sector[0..4] == b"ELOS" {
+                        sector[4..8].copy_from_slice(&found.to_le_bytes());
+                        let digest = bitcoin_hashes::sha256::Hash::hash(&sector[..body_end]);
+                        sector[body_end..].copy_from_slice(digest.as_byte_array());
+                    }
                 }
             }
-        }
-        let open_err = super::Chain::open_with_storage(
-            network,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                old_disk,
-            )),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap_err();
-        assert_eq!(
-            open_err,
-            crate::storage::OpenError::UnsupportedFormatVersion {
-                expected: crate::storage::FORMAT_VERSION,
-                found: 1,
-            }
-        );
-        assert_eq!(
-            open_err.to_string(),
-            format!(
-                "data directory has format version 1, expected {}",
-                crate::storage::FORMAT_VERSION
+            let open_err = super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    old_disk,
+                )),
+                crate::fixtures::CLOCK,
             )
-        );
+            .unwrap_err();
+            assert_eq!(
+                open_err,
+                crate::storage::OpenError::UnsupportedFormatVersion {
+                    expected: crate::storage::FORMAT_VERSION,
+                    found,
+                }
+            );
+            assert_eq!(
+                open_err.to_string(),
+                format!(
+                    "data directory has format version {found}, expected {}",
+                    crate::storage::FORMAT_VERSION
+                )
+            );
+        }
     }
 
     #[test]
@@ -6003,9 +6506,10 @@ mod tests {
         assert_eq!(c103_list[0].script_check(), crate::utxo::ScriptCheck::Skip);
         assert_eq!(stored.blocks_connected(), 103);
         assert_eq!(stored.blocks_scripts_skipped(), 103);
+        stored.flush().unwrap();
         drop(stored);
 
-        let replayed = super::Chain::open_with_storage_work_min(
+        let reopened = super::Chain::open_with_storage_work_min(
             regtest,
             Box::new(crate::storage::test_support::SharedSimStorage::new(
                 shared.disk().reboot(),
@@ -6016,11 +6520,11 @@ mod tests {
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
-        assert_eq!(replayed.connected_height(), 103);
-        assert_eq!(replayed.blocks_connected(), 103);
-        assert_eq!(replayed.blocks_scripts_skipped(), 103);
+        assert_eq!(reopened.connected_height(), 103);
+        assert_eq!(reopened.blocks_connected(), 103);
+        assert_eq!(reopened.blocks_scripts_skipped(), 0);
 
-        let replayed_disabled = super::Chain::open_with_storage_work_min(
+        let reopened_disabled = super::Chain::open_with_storage_work_min(
             regtest,
             Box::new(crate::storage::test_support::SharedSimStorage::new(
                 shared.disk().reboot(),
@@ -6031,9 +6535,9 @@ mod tests {
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
-        assert_eq!(replayed_disabled.connected_height(), 101);
-        assert_eq!(replayed_disabled.blocks_connected(), 101);
-        assert_eq!(replayed_disabled.blocks_scripts_skipped(), 0);
+        assert_eq!(reopened_disabled.connected_height(), 103);
+        assert_eq!(reopened_disabled.blocks_connected(), 103);
+        assert_eq!(reopened_disabled.blocks_scripts_skipped(), 0);
 
         let mut reorg_at_assume = super::Chain::with_assume_valid(regtest, assume_103);
         extend_all(&mut reorg_at_assume, &headers[..104]);
@@ -6412,5 +6916,1029 @@ mod tests {
         chain.finish_header_commit(token, completed).unwrap();
         let (info, _raw) = view.read_block(block_1.header.hash()).unwrap();
         assert_eq!(info.height, 1);
+    }
+
+    #[test]
+    fn forest_auto_flush_compaction_and_reorg_match_reference_chain() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          tag: u32,
+                          coinbase_outputs: Vec<crate::transaction::TxOut>,
+                          rest: Vec<crate::transaction::Transaction>| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&tag.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                coinbase_outputs,
+                0,
+            )
+            .unwrap();
+            let txids = std::iter::once(coinbase.txid().to_byte_array())
+                .chain(rest.iter().map(|tx| tx.txid().to_byte_array()))
+                .collect();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..network.genesis()
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest,
+                }),
+            }
+        };
+        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+        };
+
+        let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+            256,
+        )
+        .unwrap();
+        let mut reference = super::Chain::new(network);
+
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        let mut coinbase_txids = Vec::new();
+        for height in 1..=108usize {
+            let mut rest = Vec::new();
+            if height >= 101 {
+                let mature_txid = coinbase_txids[height - 101];
+                let tx = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: mature_txid,
+                            vout: 0,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![
+                        crate::transaction::TxOut {
+                            value: 2_000_000_000,
+                            script_pubkey: vec![0x51],
+                        },
+                        crate::transaction::TxOut {
+                            value: 1_500_000_000,
+                            script_pubkey: vec![0x51, 0x51],
+                        },
+                        crate::transaction::TxOut {
+                            value: 0,
+                            script_pubkey: vec![0x6a, 0x02, 0xca, 0xfe],
+                        },
+                    ],
+                    0,
+                )
+                .unwrap();
+                rest.push(tx);
+            }
+            let block = make_block(
+                height,
+                prev,
+                height as u32,
+                vec![
+                    crate::transaction::TxOut {
+                        value: 3_500_000_000,
+                        script_pubkey: vec![0x51],
+                    },
+                    crate::transaction::TxOut {
+                        value: 1_500_000_000,
+                        script_pubkey: vec![0x51, 0x52],
+                    },
+                ],
+                rest,
+            );
+            coinbase_txids.push(block.transactions.as_ref().unwrap().first.txid());
+            prev = block.header;
+            blocks.push(block);
+        }
+
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        reference
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        for (index, block) in blocks.iter().enumerate() {
+            let height = index + 1;
+            let c_disk = decode_checked(&chain, height, block);
+            let c_ref = decode_checked(&reference, height, block);
+            chain.connect_blocks(&c_disk, &[]).unwrap();
+            reference.connect_blocks(&c_ref, &[]).unwrap();
+        }
+        assert_eq!(chain.utxo_stats().unwrap(), reference.utxo_stats().unwrap());
+        let metrics = chain.forest_metrics();
+        assert!(metrics.flushes_total > 10);
+        assert!(metrics.flush_bytes_total > 0);
+        assert!(metrics.compaction_bytes_total > 0);
+
+        let fork_height = 102usize;
+        let mut alt_prev = blocks[fork_height - 1].header;
+        let mut alt_blocks = Vec::new();
+        for offset in 0..8usize {
+            let h = fork_height + 1 + offset;
+            let mut rest = Vec::new();
+            if offset == 0 {
+                let spend_tx = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: coinbase_txids[2],
+                            vout: 1,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 1_400_000_000,
+                        script_pubkey: vec![0x51],
+                    }],
+                    0,
+                )
+                .unwrap();
+                rest.push(spend_tx);
+            }
+            let block = make_block(
+                h,
+                alt_prev,
+                7000 + h as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                rest,
+            );
+            alt_prev = block.header;
+            alt_blocks.push(block);
+        }
+        let alt_headers: Vec<_> = alt_blocks.iter().map(|b| b.header).collect();
+        assert_eq!(
+            chain
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&alt_headers),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap(),
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height,
+            })
+        );
+        assert_eq!(
+            reference
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&alt_headers),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap(),
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height,
+            })
+        );
+        assert_eq!(chain.connected_height(), fork_height);
+        assert_eq!(chain.utxo_stats().unwrap(), reference.utxo_stats().unwrap());
+
+        for (index, block) in alt_blocks.iter().enumerate() {
+            let h = fork_height + 1 + index;
+            let c_disk = decode_checked(&chain, h, block);
+            let c_ref = decode_checked(&reference, h, block);
+            chain.connect_blocks(&c_disk, &[]).unwrap();
+            reference.connect_blocks(&c_ref, &[]).unwrap();
+        }
+        chain.flush().unwrap();
+        assert_eq!(chain.utxo_stats().unwrap(), reference.utxo_stats().unwrap());
+
+        let reopened = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            256,
+        )
+        .unwrap();
+        assert_eq!(reopened.connected_height(), 110);
+        assert_eq!(
+            reopened.utxo_stats().unwrap(),
+            reference.utxo_stats().unwrap()
+        );
+
+        let mut genesis_alt_prev = network.genesis();
+        let mut genesis_alt_headers = Vec::new();
+        for h in 1..=112usize {
+            let b = make_block(
+                h,
+                genesis_alt_prev,
+                9000 + h as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                Vec::new(),
+            );
+            genesis_alt_prev = b.header;
+            genesis_alt_headers.push(b.header);
+        }
+        assert_eq!(
+            chain
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&genesis_alt_headers),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap(),
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height: 0,
+            })
+        );
+        assert_eq!(chain.connected_height(), 0);
+        assert_eq!(chain.utxo_stats().unwrap().txouts(), 0);
+        let after_zero_reorg = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            256,
+        )
+        .unwrap();
+        assert_eq!(after_zero_reorg.connected_height(), 0);
+        assert_eq!(after_zero_reorg.utxo_stats().unwrap().txouts(), 0);
+    }
+
+    #[test]
+    fn crash_at_every_write_step_preserves_consistent_headers_blocks_and_utxo() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let make_block = |height: usize, prev: crate::block::BlockHeader, tag: u32| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&tag.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![
+                    crate::transaction::TxOut {
+                        value: 3_000_000_000,
+                        script_pubkey: vec![0x51],
+                    },
+                    crate::transaction::TxOut {
+                        value: 2_000_000_000,
+                        script_pubkey: vec![0x51, 0x51],
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+            let txids = vec![coinbase.txid().to_byte_array()];
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..network.genesis()
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+        };
+
+        let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+            512,
+        )
+        .unwrap();
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=5usize {
+            let b = make_block(height, prev, height as u32);
+            prev = b.header;
+            blocks.push(b);
+        }
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        let mut valid_states: Vec<crate::utxo::UtxoSetStats> = vec![chain.utxo_stats().unwrap()];
+
+        let base_disk = shared.disk().reboot();
+        shared.disk().clear_trace();
+
+        for (index, block) in blocks.iter().enumerate() {
+            let h = index + 1;
+            let checked = decode_checked(&chain, h, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+            valid_states.push(chain.utxo_stats().unwrap());
+        }
+        chain.flush().unwrap();
+        valid_states.push(chain.utxo_stats().unwrap());
+
+        let mut alt_prev = blocks[1].header;
+        let mut alt_blocks = Vec::new();
+        for offset in 0..4usize {
+            let h = 3 + offset;
+            let b = make_block(h, alt_prev, 500 + h as u32);
+            alt_prev = b.header;
+            alt_blocks.push(b);
+        }
+        let alt_headers: Vec<_> = alt_blocks.iter().map(|b| b.header).collect();
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&alt_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        valid_states.push(chain.utxo_stats().unwrap());
+        for (index, block) in alt_blocks[..2].iter().enumerate() {
+            let h = 3 + index;
+            let checked = decode_checked(&chain, h, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+            valid_states.push(chain.utxo_stats().unwrap());
+        }
+        chain.flush().unwrap();
+        valid_states.push(chain.utxo_stats().unwrap());
+
+        let ops = shared.disk().ops().to_vec();
+        assert!(ops.len() > 20);
+        for (op_index, op) in ops.iter().enumerate() {
+            let crashed = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                &base_disk, &ops, op_index, None,
+            );
+            let recovered = super::Chain::open_with_storage_and_nursery_bytes(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(crashed)),
+                crate::fixtures::CLOCK,
+                512,
+            )
+            .unwrap();
+            let stats = recovered.utxo_stats().unwrap();
+            assert_eq!(recovered.connected_height(), stats.height());
+            assert!(
+                valid_states.contains(&stats),
+                "unexpected state at op {op_index}: {stats:?}"
+            );
+            if matches!(op, crate::storage::test_support::RecordedOp::Write { .. }) {
+                for limit in [0usize, 2048] {
+                    let torn = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                        &base_disk,
+                        &ops,
+                        op_index,
+                        Some(limit),
+                    );
+                    let recovered = super::Chain::open_with_storage_and_nursery_bytes(
+                        network,
+                        Box::new(crate::storage::test_support::SharedSimStorage::new(torn)),
+                        crate::fixtures::CLOCK,
+                        512,
+                    )
+                    .unwrap();
+                    let stats = recovered.utxo_stats().unwrap();
+                    assert_eq!(recovered.connected_height(), stats.height());
+                    assert!(
+                        valid_states.contains(&stats),
+                        "unexpected state at torn op {op_index} limit {limit}: {stats:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn utxo_open_io_corrupt_work_min_clean_flush_and_auto_flush_error_paths() {
+        assert_eq!(
+            super::UTXO_GRID_BLOCKS_MAX,
+            crate::grid::FREE_SET_CHUNK_BITS_MAX + crate::grid::FREE_SET_CHUNK_BITS_MAX
+        );
+
+        #[derive(Clone, Debug)]
+        struct ToggleFailStorage {
+            inner: crate::storage::test_support::SharedSimStorage,
+            fail: std::sync::Arc<
+                std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
+            >,
+        }
+
+        impl ToggleFailStorage {
+            fn new(
+                inner: crate::storage::test_support::SharedSimStorage,
+                fail: std::sync::Arc<
+                    std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
+                >,
+            ) -> ToggleFailStorage {
+                ToggleFailStorage { inner, fail }
+            }
+
+            fn maybe_fail(
+                &self,
+                file: crate::storage::FileId,
+                op: crate::storage::Operation,
+            ) -> Result<(), crate::storage::StorageError> {
+                if *self.fail.lock().unwrap() == Some((file, op)) {
+                    let io = std::io::Error::other("injected");
+                    return Err(crate::storage::StorageError::from_io(file, op, &io));
+                }
+                Ok(())
+            }
+        }
+
+        impl crate::storage::Storage for ToggleFailStorage {
+            fn read_sectors(
+                &self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                out: &mut [crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Read)?;
+                crate::storage::Storage::read_sectors(&self.inner, file, start_sector, out)
+            }
+
+            fn write_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                data: &[crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Write)?;
+                crate::storage::Storage::write_sectors(&mut self.inner, file, start_sector, data)
+            }
+
+            fn sync(
+                &mut self,
+                file: crate::storage::FileId,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Sync)?;
+                crate::storage::Storage::sync(&mut self.inner, file)
+            }
+
+            fn truncate_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                sector_count: u64,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Truncate)?;
+                crate::storage::Storage::truncate_sectors(&mut self.inner, file, sector_count)
+            }
+
+            fn file_bytes(
+                &self,
+                file: crate::storage::FileId,
+            ) -> Result<u64, crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Metadata)?;
+                crate::storage::Storage::file_bytes(&self.inner, file)
+            }
+
+            fn remove_segments_above(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                max_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
+            }
+        }
+
+        let network = crate::chainparams::Network::Regtest;
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          tag: u32,
+                          op_return_only: bool|
+         -> crate::block::Block {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&tag.to_le_bytes());
+            let script_pubkey = if op_return_only {
+                vec![0x6a]
+            } else {
+                vec![0x51]
+            };
+            let coinbase = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey,
+                }],
+                0,
+            )
+            .unwrap();
+            let txids = vec![coinbase.txid().to_byte_array()];
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..network.genesis()
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+        };
+
+        let corrupt_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let genesis = network.genesis();
+        let genesis_work = crate::pow::proven(&genesis, network).unwrap().1;
+        let block1_op_return = make_block(1, genesis, 10, true);
+        let block1_work = genesis_work.saturating_add(
+            crate::pow::proven(&block1_op_return.header, network)
+                .unwrap()
+                .1,
+        );
+        let mut raw_b1 = Vec::new();
+        crate::serialize::Encode::encode(&block1_op_return, &mut raw_b1);
+        {
+            let (mut store, _) =
+                crate::storage::HeaderStore::open(Box::new(corrupt_shared.clone()), network)
+                    .unwrap();
+            store
+                .commit(
+                    0,
+                    &[],
+                    &genesis,
+                    &[block1_op_return.header],
+                    block1_op_return.header.hash(),
+                    block1_work,
+                )
+                .unwrap();
+            let mut dummy_undo = 1_u32.to_le_bytes().to_vec();
+            dummy_undo.extend_from_slice(block1_op_return.header.hash().as_byte_array());
+            dummy_undo.push(0);
+            dummy_undo.push(0);
+            store
+                .stage_blocks(&[crate::storage::BlockRecord {
+                    raw_block: &raw_b1,
+                    raw_undo: &dummy_undo,
+                    tx_count: 1,
+                    out_count: 1,
+                }])
+                .unwrap();
+            let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+            store
+                .commit_prepared_blocks_and_utxo(
+                    prepared,
+                    crate::storage::UtxoCheckpoint {
+                        coins_count: 0,
+                        grid: None,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    corrupt_shared.disk().reboot()
+                )),
+                crate::fixtures::CLOCK,
+            ),
+            Err(crate::storage::OpenError::Corrupt(
+                crate::storage::CorruptReason::UtxoGrid
+            ))
+        ));
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = super::Chain::open_with_storage(
+            network,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        shared.disk().clear_trace();
+        chain.flush().unwrap();
+        assert!(shared.disk().ops().is_empty());
+
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block1_op_return.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        let headers_only_disk = shared.disk().reboot();
+        let headers_only_shared =
+            crate::storage::test_support::SharedSimStorage::new(headers_only_disk);
+        let work_above = block1_work.saturating_add(genesis_work);
+        let below_min = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(headers_only_shared.clone()),
+            crate::fixtures::CLOCK,
+            work_above,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(below_min.connected_height(), 0);
+        assert!(!headers_only_shared.disk().ops().iter().any(|op| matches!(
+            op,
+            crate::storage::test_support::RecordedOp::Write {
+                file: crate::storage::FileId::Superblock,
+                ..
+            }
+        )));
+
+        let checked_b1 = decode_checked(&chain, 1, &block1_op_return);
+        chain.connect_blocks(&checked_b1, &[]).unwrap();
+        assert_eq!(chain.forest_metrics().nursery_bytes, 0);
+        chain.flush().unwrap();
+        shared.disk().clear_trace();
+        chain.flush().unwrap();
+        assert!(shared.disk().ops().is_empty());
+
+        let flushed_disk = shared.disk().reboot();
+        let reopened = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                flushed_disk.reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(reopened.connected_height(), 1);
+        assert_eq!(reopened.utxo_stats().unwrap().txouts(), 0);
+
+        let fail_read = std::sync::Arc::new(std::sync::Mutex::new(Some((
+            crate::storage::FileId::UtxoGrid,
+            crate::storage::Operation::Read,
+        ))));
+        let io_err = super::Chain::open_with_storage(
+            network,
+            Box::new(ToggleFailStorage::new(
+                crate::storage::test_support::SharedSimStorage::new(flushed_disk.reboot()),
+                fail_read,
+            )),
+            crate::fixtures::CLOCK,
+        );
+        assert!(matches!(io_err, Err(crate::storage::OpenError::Io(_))));
+
+        let reset_shared =
+            crate::storage::test_support::SharedSimStorage::new(flushed_disk.reboot());
+        let reset_chain = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(reset_shared.clone()),
+            crate::fixtures::CLOCK,
+            work_above,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reset_chain.connected_height(), 0);
+        let after_reset = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                reset_shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(after_reset.connected_height(), 0);
+
+        let auto_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let auto_fail = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut auto_chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(ToggleFailStorage::new(
+                auto_shared.clone(),
+                std::sync::Arc::clone(&auto_fail),
+            )),
+            crate::fixtures::CLOCK,
+            64,
+        )
+        .unwrap();
+        let b1 = make_block(1, genesis, 100, false);
+        let b2 = make_block(2, b1.header, 200, false);
+        auto_chain
+            .extend(
+                crate::fixtures::headers_batch(&[b1.header, b2.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let c1 = decode_checked(&auto_chain, 1, &b1);
+        *auto_fail.lock().unwrap() = Some((
+            crate::storage::FileId::UtxoGrid,
+            crate::storage::Operation::Write,
+        ));
+        assert!(matches!(
+            auto_chain.connect_blocks(&c1, &[]),
+            Err(crate::utxo::ConnectError::Storage(_))
+        ));
+        assert_eq!(auto_chain.connected_height(), 0);
+
+        *auto_fail.lock().unwrap() = None;
+        auto_chain.connect_blocks(&c1, &[]).unwrap();
+        assert_eq!(auto_chain.connected_height(), 1);
+
+        let c2 = decode_checked(&auto_chain, 2, &b2);
+        *auto_fail.lock().unwrap() = Some((
+            crate::storage::FileId::Superblock,
+            crate::storage::Operation::Write,
+        ));
+        assert!(matches!(
+            auto_chain.connect_blocks(&c2, &[]),
+            Err(crate::utxo::ConnectError::Storage(_))
+        ));
+        assert_eq!(auto_chain.connected_height(), 2);
+        *auto_fail.lock().unwrap() = None;
+        assert!(auto_chain.flush().is_err());
+    }
+
+    #[test]
+    fn staged_reorg_disconnects_nursery_and_clears_at_committed_height() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          tag: u32,
+                          extra_txs: Vec<crate::transaction::Transaction>|
+         -> crate::block::Block {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&tag.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let mut txids = Vec::with_capacity(1 + extra_txs.len());
+            txids.push(coinbase.txid().to_byte_array());
+            for tx in &extra_txs {
+                txids.push(tx.txid().to_byte_array());
+            }
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..network.genesis()
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: extra_txs,
+                }),
+            }
+        };
+        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+        };
+
+        let mut chain = super::Chain::open_with_storage(
+            network,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+
+        let mut prev = network.genesis();
+        let mut initial_blocks = Vec::new();
+        for height in 1..=3usize {
+            let block = make_block(height, prev, height as u32, Vec::new());
+            prev = block.header;
+            initial_blocks.push(block);
+        }
+        let initial_headers: Vec<_> = initial_blocks.iter().map(|b| b.header).collect();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&initial_headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        let c1 = decode_checked(&chain, 1, &initial_blocks[0]);
+        chain.connect_blocks(&c1, &[]).unwrap();
+        let stats_at_1 = chain.utxo_stats().unwrap();
+        for (index, block) in initial_blocks[1..].iter().enumerate() {
+            let checked = decode_checked(&chain, index + 2, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        assert_eq!(chain.connected_height(), 3);
+
+        let mut fork_prev = initial_blocks[0].header;
+        let mut fork_blocks = Vec::new();
+        for height in 2..=101usize {
+            let block = make_block(height, fork_prev, 1000 + height as u32, Vec::new());
+            fork_prev = block.header;
+            fork_blocks.push(block);
+        }
+        let fork_headers: Vec<_> = fork_blocks.iter().map(|b| b.header).collect();
+        let reorg_result = chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            reorg_result,
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height: 1,
+            })
+        );
+        assert_eq!(chain.connected_height(), 1);
+        assert_eq!(chain.utxo_stats().unwrap(), stats_at_1);
+        assert!(chain.forest_metrics().nursery_bytes > 0);
+
+        for (index, block) in fork_blocks[..99].iter().enumerate() {
+            let height = index + 2;
+            let checked = decode_checked(&chain, height, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        assert_eq!(chain.connected_height(), 100);
+        chain.flush().unwrap();
+        let stats_at_100 = chain.utxo_stats().unwrap();
+        assert_eq!(chain.forest_metrics().nursery_bytes, 0);
+
+        let block1_txid = initial_blocks[0]
+            .transactions
+            .as_ref()
+            .unwrap()
+            .first
+            .txid();
+        let spend_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: block1_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 4_999_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let block101_spend = make_block(101, fork_blocks[98].header, 5000, vec![spend_tx]);
+        let mut alt_101_pair = Vec::new();
+        let b101_a = make_block(101, fork_blocks[98].header, 6001, Vec::new());
+        let b102_a = make_block(102, b101_a.header, 6002, Vec::new());
+        alt_101_pair.push(b101_a.header);
+        alt_101_pair.push(b102_a.header);
+
+        let mut tail_reorg = vec![block101_spend.header];
+        let b102_spend = make_block(102, block101_spend.header, 5002, Vec::new());
+        tail_reorg.push(b102_spend.header);
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&tail_reorg),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let checked_101 = decode_checked(&chain, 101, &block101_spend);
+        chain.connect_blocks(&checked_101, &[]).unwrap();
+        assert_eq!(chain.connected_height(), 101);
+        assert!(chain.forest_metrics().nursery_bytes > 0);
+
+        let mut longer_alt = alt_101_pair;
+        let b103_a = make_block(103, b102_a.header, 6003, Vec::new());
+        longer_alt.push(b103_a.header);
+        let reorg_to_committed = chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&longer_alt),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            reorg_to_committed,
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height: 100,
+            })
+        );
+        assert_eq!(chain.connected_height(), 100);
+        assert_eq!(chain.forest_metrics().nursery_bytes, 0);
+        assert_eq!(chain.utxo_stats().unwrap(), stats_at_100);
+        shared.disk().clear_trace();
+        chain.flush().unwrap();
+        assert!(shared.disk().ops().is_empty());
     }
 }

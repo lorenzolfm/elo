@@ -1,4 +1,4 @@
-use crate::serialize::Encode;
+use crate::serialize::{Decode, Encode};
 
 const COINBASE_MATURITY_BLOCKS: usize = 100;
 
@@ -133,7 +133,7 @@ pub(crate) enum UtxoSummary {
     Genesis,
     Connected {
         height: std::num::NonZeroUsize,
-        coins_count: usize,
+        coins_count: u64,
     },
 }
 
@@ -145,11 +145,60 @@ impl UtxoSummary {
         }
     }
 
-    pub(crate) fn coins_count(self) -> usize {
+    pub(crate) fn coins_count(self) -> u64 {
         match self {
             UtxoSummary::Genesis => 0,
             UtxoSummary::Connected { coins_count, .. } => coins_count,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UtxoForestMetrics {
+    pub(crate) nursery_bytes: usize,
+    pub(crate) flushes_total: u64,
+    pub(crate) flush_bytes_total: u64,
+    pub(crate) compaction_bytes_total: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtxoSetStats {
+    height: usize,
+    best_block: bitcoin_hashes::sha256d::Hash,
+    transactions: u64,
+    txouts: u64,
+    bogosize: u64,
+    total_amount: i64,
+    hash_serialized_3: bitcoin_hashes::sha256d::Hash,
+}
+
+impl UtxoSetStats {
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.best_block
+    }
+
+    pub fn transactions(&self) -> u64 {
+        self.transactions
+    }
+
+    pub fn txouts(&self) -> u64 {
+        self.txouts
+    }
+
+    pub fn bogosize(&self) -> u64 {
+        self.bogosize
+    }
+
+    pub fn total_amount(&self) -> i64 {
+        self.total_amount
+    }
+
+    pub fn hash_serialized_3(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.hash_serialized_3
     }
 }
 
@@ -159,56 +208,314 @@ pub(crate) struct DisconnectTip {
     pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+enum CoinBackend {
+    NurseryOnly {
+        nursery: crate::utxo_forest::Nursery,
+        undo: Vec<BlockUndo>,
+    },
+    Forest {
+        forest: Box<crate::utxo_forest::ExternalCoinForest>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct UtxoSet {
     network: crate::chainparams::Network,
-    coins: std::collections::HashMap<crate::transaction::NonNullOutPoint, Coin>,
-    undo: Vec<BlockUndo>,
+    height: usize,
+    best_block: bitcoin_hashes::sha256d::Hash,
+    coins_count: u64,
     next_out_num: u64,
+    metrics: UtxoForestMetrics,
+    backend: CoinBackend,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Coin {
-    output: crate::transaction::SpendableOutput,
-    height: std::num::NonZeroUsize,
-    is_coinbase: bool,
-    out_num: crate::utxo_forest::OutNum,
-}
-
-const _: () = assert!(size_of::<Coin>() <= 56);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BlockUndo {
     block_hash: bitcoin_hashes::sha256d::Hash,
+    prev_hash: bitcoin_hashes::sha256d::Hash,
     first_out_num: crate::utxo_forest::OutNum,
     out_count: std::num::NonZeroU32,
+    nursery_undo: crate::utxo_forest::NurseryBlockUndo,
     created: Vec<crate::transaction::NonNullOutPoint>,
-    spent: Vec<(crate::transaction::NonNullOutPoint, Coin)>,
-    overwritten: Vec<(crate::transaction::NonNullOutPoint, Coin)>,
+    spent: Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )>,
+    overwritten: Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )>,
 }
 
-fn encode_undo_coins(out: &mut Vec<u8>, coins: &[(crate::transaction::NonNullOutPoint, Coin)]) {
+pub(crate) struct ConnectedBlockUndo {
+    pub(crate) connected: ConnectedBlock,
+    pub(crate) raw_undo: Vec<u8>,
+    pub(crate) batch_rollback: BatchBlockRollback,
+}
+
+pub(crate) struct BatchBlockRollback {
+    prev_hash: bitcoin_hashes::sha256d::Hash,
+    prev_coins_count: u64,
+    prev_next_out_num: u64,
+    nursery_undo: crate::utxo_forest::NurseryBlockUndo,
+}
+
+pub(crate) struct DecodedBlockDisconnect {
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) created: Vec<crate::transaction::NonNullOutPoint>,
+    pub(crate) spent: Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )>,
+    pub(crate) overwritten: Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )>,
+}
+
+fn encode_undo_coins(
+    out: &mut Vec<u8>,
+    coins: &[(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )],
+) {
     let len_before = out.len();
     assert!(coins.len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
     crate::serialize::write_compact_size(out, coins.len());
     for (outpoint, coin) in coins {
         outpoint.encode(out);
-        let height = u32::try_from(coin.height.get()).expect("coin height fits in u32");
-        height.encode(out);
-        u8::from(coin.is_coinbase).encode(out);
-        coin.out_num.to_le_bytes().encode(out);
-        coin.output.encode(out);
+        coin.height().get().encode(out);
+        u8::from(coin.is_coinbase()).encode(out);
+        coin.out_num().to_le_bytes().encode(out);
+        coin.output().encode(out);
     }
     assert!(out.len() > len_before);
 }
 
+fn encode_undo_bytes(
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    spent: &[(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )],
+    overwritten: &[(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    UNDO_FORMAT_VERSION.encode(&mut out);
+    block_hash.encode(&mut out);
+    encode_undo_coins(&mut out, spent);
+    encode_undo_coins(&mut out, overwritten);
+    assert!(out.len() >= UNDO_RAW_SIZE_MIN as usize);
+    assert_eq!(&out[..4], &UNDO_FORMAT_VERSION.to_le_bytes());
+    assert_eq!(&out[4..36], block_hash.as_byte_array());
+    out
+}
+
+fn decode_undo_coins(
+    input: &mut &[u8],
+) -> Option<
+    Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )>,
+> {
+    let count = crate::serialize::read_compact_size(input).ok()?;
+    let mut coins = Vec::with_capacity(count.min(input.len() / 55));
+    for _ in 0..count {
+        let raw_outpoint = crate::transaction::OutPoint::decode(input).ok()?;
+        let outpoint = crate::transaction::NonNullOutPoint::new(raw_outpoint)?;
+        let height_raw = u32::decode(input).ok()?;
+        let height = std::num::NonZeroU32::new(height_raw)?;
+        let is_coinbase = match u8::decode(input).ok()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let out_num_bytes: [u8; crate::utxo_forest::OUT_NUM_BYTES] = Decode::decode(input).ok()?;
+        let out_num = crate::utxo_forest::OutNum::from_le_bytes(out_num_bytes);
+        let value_raw = i64::decode(input).ok()?;
+        let value = crate::transaction::Amount::from_satoshis(value_raw).ok()?;
+        let script_bytes =
+            crate::serialize::read_limited_string(input, crate::script::SCRIPT_SIZE_MAX).ok()?;
+        let script_pubkey = crate::transaction::SpendableScript::new(script_bytes).ok()?;
+        let output = crate::transaction::SpendableOutput::new(value, script_pubkey);
+        coins.push((
+            outpoint,
+            crate::utxo_forest::ForestCoin::from_output(output, height, is_coinbase, out_num),
+        ));
+    }
+    Some(coins)
+}
+
+pub(crate) fn decode_block_disconnect(
+    block: &crate::block::CheckedBlock,
+    raw_undo: &[u8],
+) -> Option<DecodedBlockDisconnect> {
+    let mut input = raw_undo;
+    let version = u32::decode(&mut input).ok()?;
+    if version != UNDO_FORMAT_VERSION {
+        return None;
+    }
+    let block_hash = bitcoin_hashes::sha256d::Hash::decode(&mut input).ok()?;
+    if block_hash != block.position().hash() {
+        return None;
+    }
+    let spent = decode_undo_coins(&mut input)?;
+    let overwritten = decode_undo_coins(&mut input)?;
+    if !input.is_empty() {
+        return None;
+    }
+    let overwritten_keys: std::collections::BTreeSet<crate::transaction::NonNullOutPoint> =
+        overwritten.iter().map(|(outpoint, _)| *outpoint).collect();
+    let mut created = std::collections::BTreeSet::new();
+    let coinbase_txid = block.coinbase().txid();
+    for (vout, output) in (0u32..).zip(block.coinbase().outputs().iter()) {
+        if matches!(output, crate::transaction::CheckedOutput::Spendable(_)) {
+            let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
+            if !overwritten_keys.contains(&outpoint) {
+                let inserted = created.insert(outpoint);
+                assert!(inserted);
+            }
+        }
+    }
+    for transaction in block.rest() {
+        for tx_in in transaction.inputs() {
+            created.remove(&tx_in.previous_output());
+        }
+        let txid = transaction.txid();
+        for (vout, output) in (0u32..).zip(transaction.outputs().iter()) {
+            if matches!(output, crate::transaction::CheckedOutput::Spendable(_)) {
+                let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
+                let inserted = created.insert(outpoint);
+                assert!(inserted);
+            }
+        }
+    }
+    Some(DecodedBlockDisconnect {
+        block_hash,
+        created: created.into_iter().collect(),
+        spent,
+        overwritten,
+    })
+}
+
+fn collect_prefetch_outpoints(
+    block: &crate::block::CheckedBlock,
+    forest: &crate::utxo_forest::ExternalCoinForest,
+) -> Vec<crate::transaction::NonNullOutPoint> {
+    let mut keys = Vec::new();
+    let coinbase = block.coinbase();
+    let coinbase_txid = coinbase.txid();
+    let mut created_in_block = std::collections::BTreeSet::new();
+    for (vout, output) in (0u32..).zip(coinbase.outputs().iter()) {
+        let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
+        if matches!(
+            forest.nursery().get(outpoint),
+            crate::utxo_forest::NurseryLookup::Miss
+        ) && forest.might_exist_on_disk(outpoint)
+        {
+            keys.push(outpoint);
+        }
+        if matches!(output, crate::transaction::CheckedOutput::Spendable(_)) {
+            created_in_block.insert(outpoint);
+        }
+    }
+    for transaction in block.rest() {
+        let txid = transaction.txid();
+        for (vout, _) in (0u32..).zip(transaction.outputs().iter()) {
+            let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
+            if matches!(
+                forest.nursery().get(outpoint),
+                crate::utxo_forest::NurseryLookup::Miss
+            ) && forest.might_exist_on_disk(outpoint)
+            {
+                keys.push(outpoint);
+            }
+        }
+    }
+    for transaction in block.rest() {
+        for tx_in in transaction.inputs() {
+            let prev = tx_in.previous_output();
+            if !created_in_block.contains(&prev)
+                && matches!(
+                    forest.nursery().get(prev),
+                    crate::utxo_forest::NurseryLookup::Miss
+                )
+            {
+                keys.push(prev);
+            }
+        }
+        let txid = transaction.txid();
+        for (vout, output) in (0u32..).zip(transaction.outputs().iter()) {
+            if matches!(output, crate::transaction::CheckedOutput::Spendable(_)) {
+                created_in_block.insert(crate::transaction::NonNullOutPoint::from_txid_vout(
+                    txid, vout,
+                ));
+            }
+        }
+    }
+    keys
+}
+
 impl UtxoSet {
+    #[cfg(test)]
     pub(crate) fn new(network: crate::chainparams::Network) -> UtxoSet {
+        UtxoSet::new_with_nursery_bytes(network, crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET)
+    }
+
+    pub(crate) fn new_with_nursery_bytes(
+        network: crate::chainparams::Network,
+        nursery_bytes_budget: usize,
+    ) -> UtxoSet {
         UtxoSet {
             network,
-            coins: std::collections::HashMap::new(),
-            undo: Vec::new(),
+            height: 0,
+            best_block: network.genesis().hash(),
+            coins_count: 0,
             next_out_num: 0,
+            metrics: UtxoForestMetrics::default(),
+            backend: CoinBackend::NurseryOnly {
+                nursery: crate::utxo_forest::Nursery::new(nursery_bytes_budget),
+                undo: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn from_forest(
+        network: crate::chainparams::Network,
+        height: usize,
+        best_block: bitcoin_hashes::sha256d::Hash,
+        coins_count: u64,
+        next_out_num: u64,
+        forest: crate::utxo_forest::ExternalCoinForest,
+    ) -> UtxoSet {
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        if height == 0 {
+            assert_eq!(best_block, network.genesis().hash());
+            assert_eq!(coins_count, 0);
+            assert_eq!(next_out_num, 0);
+        }
+        let nursery_bytes = forest.nursery().bytes_used();
+        UtxoSet {
+            network,
+            height,
+            best_block,
+            coins_count,
+            next_out_num,
+            metrics: UtxoForestMetrics {
+                nursery_bytes,
+                flushes_total: 0,
+                flush_bytes_total: 0,
+                compaction_bytes_total: 0,
+            },
+            backend: CoinBackend::Forest {
+                forest: Box::new(forest),
+            },
         }
     }
 
@@ -217,7 +524,11 @@ impl UtxoSet {
     }
 
     pub(crate) fn height(&self) -> usize {
-        self.undo.len()
+        self.height
+    }
+
+    pub(crate) fn coins_count(&self) -> u64 {
+        self.coins_count
     }
 
     pub(crate) fn next_out_num(&self) -> u64 {
@@ -225,31 +536,219 @@ impl UtxoSet {
         self.next_out_num
     }
 
+    pub(crate) fn forest_metrics(&self) -> UtxoForestMetrics {
+        assert_eq!(self.metrics.nursery_bytes, self.nursery().bytes_used());
+        self.metrics
+    }
+
+    pub(crate) fn nursery(&self) -> &crate::utxo_forest::Nursery {
+        match &self.backend {
+            CoinBackend::NurseryOnly { nursery, .. } => nursery,
+            CoinBackend::Forest { forest } => forest.nursery(),
+        }
+    }
+
+    pub(crate) fn forest(&self) -> Option<&crate::utxo_forest::ExternalCoinForest> {
+        match &self.backend {
+            CoinBackend::NurseryOnly { .. } => None,
+            CoinBackend::Forest { forest } => Some(forest),
+        }
+    }
+
+    pub(crate) fn forest_mut(&mut self) -> Option<&mut crate::utxo_forest::ExternalCoinForest> {
+        match &mut self.backend {
+            CoinBackend::NurseryOnly { .. } => None,
+            CoinBackend::Forest { forest } => Some(forest),
+        }
+    }
+
+    pub(crate) fn clear_forest_nursery(&mut self) {
+        if let CoinBackend::Forest { forest } = &mut self.backend {
+            let budget = forest.nursery().bytes_budget();
+            *forest.nursery_mut() = crate::utxo_forest::Nursery::new(budget);
+        }
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+    }
+
+    pub(crate) fn needs_flush(&self) -> bool {
+        match &self.backend {
+            CoinBackend::NurseryOnly { .. } => false,
+            CoinBackend::Forest { forest } => forest.needs_flush(),
+        }
+    }
+
+    pub(crate) fn record_flush(&mut self, flushes: u64, flush_bytes: u64) {
+        self.metrics.flushes_total = self.metrics.flushes_total.saturating_add(flushes);
+        self.metrics.flush_bytes_total = self.metrics.flush_bytes_total.saturating_add(flush_bytes);
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+    }
+
+    pub(crate) fn record_compaction(&mut self, compaction_bytes: u64) {
+        self.metrics.compaction_bytes_total = self
+            .metrics
+            .compaction_bytes_total
+            .saturating_add(compaction_bytes);
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+    }
+
+    pub(crate) fn set_tip_after_reorg(
+        &mut self,
+        height: usize,
+        best_block: bitcoin_hashes::sha256d::Hash,
+        coins_count: u64,
+        next_out_num: u64,
+    ) {
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        if height == 0 {
+            assert_eq!(best_block, self.network.genesis().hash());
+            assert_eq!(coins_count, 0);
+            assert_eq!(next_out_num, 0);
+        }
+        self.height = height;
+        self.best_block = best_block;
+        self.coins_count = coins_count;
+        self.next_out_num = next_out_num;
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+    }
+
     #[cfg(test)]
     pub(crate) fn coin_out_num(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<crate::utxo_forest::OutNum> {
-        self.coins.get(&outpoint).map(|coin| coin.out_num)
+        match self.nursery().get(outpoint) {
+            crate::utxo_forest::NurseryLookup::Coin(coin) => Some(coin.out_num()),
+            crate::utxo_forest::NurseryLookup::Spent | crate::utxo_forest::NurseryLookup::Miss => {
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn coin_out_num_with_storage(
+        &self,
+        storage: Option<&dyn crate::storage::Storage>,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> Option<crate::utxo_forest::OutNum> {
+        match &self.backend {
+            CoinBackend::NurseryOnly { .. } => self.coin_out_num(outpoint),
+            CoinBackend::Forest { forest } => forest
+                .get(storage.expect("forest lookup requires storage"), outpoint)
+                .unwrap()
+                .map(|coin| coin.out_num()),
+        }
+    }
+
+    #[cfg(any(test, fuzzing))]
+    fn nursery_coin(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> Option<&crate::utxo_forest::ForestCoin> {
+        match self.nursery().get(outpoint) {
+            crate::utxo_forest::NurseryLookup::Coin(coin) => Some(coin),
+            crate::utxo_forest::NurseryLookup::Spent | crate::utxo_forest::NurseryLookup::Miss => {
+                None
+            }
+        }
+    }
+
+    #[cfg(any(test, fuzzing))]
+    fn nursery_live_coins(
+        &self,
+    ) -> Vec<(
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    )> {
+        self.nursery()
+            .sorted_entries()
+            .into_iter()
+            .filter_map(|entry| match entry.value() {
+                crate::utxo_forest::TableValue::Coin(coin) => {
+                    Some((entry.outpoint(), coin.clone()))
+                }
+                crate::utxo_forest::TableValue::Tombstone => None,
+            })
+            .collect()
     }
 
     pub(crate) fn summary(&self) -> UtxoSummary {
-        match std::num::NonZeroUsize::new(self.undo.len()) {
+        match std::num::NonZeroUsize::new(self.height) {
             None => {
-                assert!(self.coins.is_empty());
+                assert_eq!(self.coins_count, 0);
                 UtxoSummary::Genesis
             }
             Some(height) => UtxoSummary::Connected {
                 height,
-                coins_count: self.coins.len(),
+                coins_count: self.coins_count,
             },
         }
     }
 
     pub(crate) fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.undo
-            .last()
-            .map_or_else(|| self.network.genesis().hash(), |undo| undo.block_hash)
+        self.best_block
+    }
+
+    pub(crate) fn stats(
+        &self,
+        storage: Option<&dyn crate::storage::Storage>,
+    ) -> Result<UtxoSetStats, crate::storage::StorageError> {
+        let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+        let mut prev_txid: Option<bitcoin_hashes::sha256d::Hash> = None;
+        let mut transactions: u64 = 0;
+        let mut txouts: u64 = 0;
+        let mut bogosize: u64 = 0;
+        let mut total_amount: i64 = 0;
+        let mut visit = |outpoint: crate::transaction::NonNullOutPoint,
+                         coin: &crate::utxo_forest::ForestCoin| {
+            let raw = outpoint.outpoint();
+            if prev_txid != Some(raw.txid) {
+                prev_txid = Some(raw.txid);
+                transactions = transactions.saturating_add(1);
+            }
+            txouts = txouts.saturating_add(1);
+            total_amount = total_amount.saturating_add(coin.value().satoshis());
+            let script_len = coin.script_pubkey().as_slice().len();
+            const { assert!(usize::BITS <= u64::BITS) };
+            bogosize = bogosize.saturating_add(50 + script_len as u64);
+            let mut buf = Vec::with_capacity(64 + script_len);
+            raw.encode(&mut buf);
+            let height_code = (coin.height().get() << 1) + u32::from(coin.is_coinbase());
+            height_code.encode(&mut buf);
+            coin.output().encode(&mut buf);
+            bitcoin_hashes::HashEngine::input(&mut engine, &buf);
+        };
+        match &self.backend {
+            CoinBackend::NurseryOnly { nursery, .. } => {
+                for entry in nursery.sorted_entries() {
+                    if let crate::utxo_forest::TableValue::Coin(coin) = entry.value() {
+                        visit(entry.outpoint(), coin);
+                    }
+                }
+            }
+            CoinBackend::Forest { forest } => {
+                let Some(storage) = storage else {
+                    let io = std::io::Error::other("missing storage for forest stats");
+                    return Err(crate::storage::StorageError::from_io(
+                        crate::storage::FileId::UtxoGrid,
+                        crate::storage::Operation::Read,
+                        &io,
+                    ));
+                };
+                forest
+                    .for_each_coin(storage, visit)
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+            }
+        }
+        assert_eq!(txouts, self.coins_count);
+        Ok(UtxoSetStats {
+            height: self.height,
+            best_block: self.best_block,
+            transactions,
+            txouts,
+            bogosize,
+            total_amount,
+            hash_serialized_3: bitcoin_hashes::sha256d::Hash::from_engine(engine),
+        })
     }
 
     #[cfg(any(test, fuzzing))]
@@ -263,6 +762,7 @@ impl UtxoSet {
         self.connect_block_with_pool(block, script_check, ancestor_median_time_past, &mut pool)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_block_with_pool(
         &mut self,
         block: &crate::block::CheckedBlock,
@@ -270,6 +770,24 @@ impl UtxoSet {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlock, ConnectError> {
+        let outcome = self.connect_block_with_storage(
+            None,
+            block,
+            script_check,
+            ancestor_median_time_past,
+            script_pool,
+        )?;
+        Ok(outcome.connected)
+    }
+
+    pub(crate) fn connect_block_with_storage(
+        &mut self,
+        storage: Option<&dyn crate::storage::Storage>,
+        block: &crate::block::CheckedBlock,
+        script_check: ScriptCheck,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
+    ) -> Result<ConnectedBlockUndo, ConnectError> {
         let position = block.position();
         assert_eq!(position.network(), self.network);
         let height = position.height();
@@ -280,19 +798,53 @@ impl UtxoSet {
             ancestor_median_time_past(height.get() - 1),
             position.prev_median_time_past()
         );
+        let height_u32 = std::num::NonZeroU32::try_from(height).map_err(|_| {
+            let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            ConnectError::Storage(crate::storage::StorageError::from_io(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Write,
+                &io,
+            ))
+        })?;
 
         let coinbase = block.coinbase();
         let rest = block.rest();
         let coinbase_txid = coinbase.txid();
-
         let bip30_repeat = crate::chainparams::is_bip30_repeat(position);
         if bip30_repeat {
             assert_eq!(self.network, crate::chainparams::Network::Mainnet);
-        } else if has_unspent_output(&self.coins, coinbase_txid, coinbase.outputs().len()) {
+        }
+
+        let prefetched = match (&self.backend, storage) {
+            (CoinBackend::Forest { forest }, Some(storage)) => {
+                let keys = collect_prefetch_outpoints(block, forest);
+                forest
+                    .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
+                    .map_err(|error| ConnectError::Storage(error.to_storage_error()))?
+            }
+            (CoinBackend::NurseryOnly { .. }, _) => crate::utxo_forest::PrefetchedCoins::default(),
+            (CoinBackend::Forest { .. }, None) => {
+                let io = std::io::Error::other("missing storage for forest lookup");
+                return Err(ConnectError::Storage(
+                    crate::storage::StorageError::from_io(
+                        crate::storage::FileId::UtxoGrid,
+                        crate::storage::Operation::Read,
+                        &io,
+                    ),
+                ));
+            }
+        };
+
+        let base = OverlayBase {
+            nursery: self.nursery(),
+            prefetched: &prefetched,
+        };
+
+        if !bip30_repeat && has_unspent_output(&base, coinbase_txid, coinbase.outputs().len()) {
             return Err(ConnectError::DuplicateTxId);
         }
         for transaction in rest {
-            if has_unspent_output(&self.coins, transaction.txid(), transaction.outputs().len()) {
+            if has_unspent_output(&base, transaction.txid(), transaction.outputs().len()) {
                 return Err(ConnectError::DuplicateTxId);
             }
         }
@@ -308,26 +860,19 @@ impl UtxoSet {
         assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
 
         assert!(self.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        let out_count = std::num::NonZeroU32::new(block.outputs_count())
-            .expect("block has at least one output");
-        let Some(end_out_num) = self
-            .next_out_num
-            .checked_add(u64::from(out_count.get()))
-            .filter(|&end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
-        else {
-            return Err(ConnectError::OutNumOverflow);
-        };
+        let out_count =
+            std::num::NonZeroU32::new(block.outputs_count()).ok_or(ConnectError::OutNumOverflow)?;
         let first_out_num = crate::utxo_forest::OutNum::new(self.next_out_num)
-            .expect("block first_out_num fits in OutNum");
+            .ok_or(ConnectError::OutNumOverflow)?;
         let mut next_out_num = first_out_num.get();
-        let mut overlay = Overlay::new(&self.coins);
+        let mut overlay = Overlay::new(base);
         overlay.add_coinbase(
             coinbase_txid,
             coinbase.outputs(),
-            height,
+            height_u32,
             bip30_repeat,
             &mut next_out_num,
-        );
+        )?;
 
         let mut fees = crate::transaction::Amount::ZERO;
         let mut script_batch =
@@ -339,16 +884,18 @@ impl UtxoSet {
 
             let mut value_in = crate::transaction::Amount::ZERO;
             for (_, coin) in resolved.pairs() {
-                assert!(coin.height <= height);
-                if coin.is_coinbase {
-                    let age_blocks = height.get() - coin.height.get();
+                const { assert!(usize::BITS >= u32::BITS) };
+                let coin_height = coin.height().get() as usize;
+                assert!(coin_height <= height.get());
+                if coin.is_coinbase() {
+                    let age_blocks = height.get() - coin_height;
                     if age_blocks < COINBASE_MATURITY_BLOCKS {
                         return Err(ConnectError::PrematureCoinbaseSpend);
                     }
                 }
                 value_in = value_in
-                    .checked_add(coin.output.value())
-                    .expect("spent input values fit in MONEY_MAX");
+                    .checked_add(coin.value())
+                    .ok_or(ConnectError::InputsBelowOutputs)?;
             }
 
             let transaction_fee = value_in
@@ -356,7 +903,7 @@ impl UtxoSet {
                 .ok_or(ConnectError::InputsBelowOutputs)?;
             fees = fees
                 .checked_add(transaction_fee)
-                .expect("block fees fit in MONEY_MAX");
+                .ok_or(ConnectError::CoinbaseAmount)?;
 
             if enforce_bip68 {
                 check_sequence_locks(
@@ -374,14 +921,14 @@ impl UtxoSet {
             );
             for (input, coin) in resolved.pairs() {
                 sigops_cost = sigops_cost
-                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.output.script_pubkey()));
+                    .saturating_add(input.p2sh_and_witness_sigop_cost(coin.script_pubkey()));
             }
             if sigops_cost > crate::block::SIGOPS_COST_MAX {
                 return Err(ConnectError::SigOpsTooMany);
             }
 
             if let Some(script_batch) = &mut script_batch {
-                script_batch.enqueue(tx_index, resolved, |coin| &coin.output);
+                script_batch.enqueue(tx_index, resolved, |coin| coin.output());
             }
 
             for input in transaction.inputs() {
@@ -390,17 +937,20 @@ impl UtxoSet {
             overlay.add_regular(
                 transaction.txid(),
                 transaction.outputs(),
-                height,
+                height_u32,
                 &mut next_out_num,
-            );
+            )?;
         }
 
-        assert_eq!(next_out_num, end_out_num);
+        assert_eq!(
+            next_out_num,
+            first_out_num.get() + u64::from(out_count.get())
+        );
         assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
         let block_reward = block_subsidy(self.network, height)
             .checked_add(fees)
-            .expect("block reward fits in MONEY_MAX");
+            .ok_or(ConnectError::CoinbaseAmount)?;
         if coinbase.value_out() > block_reward {
             return Err(ConnectError::CoinbaseAmount);
         }
@@ -409,159 +959,324 @@ impl UtxoSet {
         }
 
         let block_hash = position.hash();
-        let coins_len_before = self.coins.len();
+        let coins_count_before = self.coins_count;
         let changes = overlay.into_changes();
         let changes_len = changes.len();
-        let mut created = Vec::new();
+        let mut created_pairs = Vec::new();
+        let mut created_keys = Vec::new();
         let mut spent = Vec::new();
         let mut overwritten = Vec::new();
+        let mut overwritten_changes = Vec::new();
         for (outpoint, entry) in changes {
             match entry {
                 OverlayEntry::Added(coin) => {
-                    let previous = self.coins.insert(outpoint, coin);
-                    assert!(previous.is_none());
-                    created.push(outpoint);
+                    created_keys.push(outpoint);
+                    created_pairs.push((outpoint, coin));
                 }
-                OverlayEntry::Spent => {
-                    let previous = self
-                        .coins
-                        .remove(&outpoint)
-                        .expect("spent coin exists in base");
+                OverlayEntry::Spent(previous) => {
                     spent.push((outpoint, previous));
                 }
-                OverlayEntry::Overwritten(coin) => {
-                    let previous = self
-                        .coins
-                        .insert(outpoint, coin)
-                        .expect("overwritten coin exists in base");
-                    overwritten.push((outpoint, previous));
+                OverlayEntry::Overwritten {
+                    previous,
+                    replacement,
+                } => {
+                    overwritten.push((outpoint, previous.clone()));
+                    overwritten_changes.push(crate::utxo_forest::OverwrittenCoin {
+                        outpoint,
+                        previous,
+                        replacement,
+                    });
                 }
             }
         }
-        assert_eq!(created.len() + spent.len() + overwritten.len(), changes_len);
+        assert_eq!(
+            created_pairs.len() + spent.len() + overwritten.len(),
+            changes_len
+        );
         if !bip30_repeat {
             assert!(overwritten.is_empty());
         }
-        assert_eq!(
-            self.coins.len() + spent.len(),
-            coins_len_before + created.len()
-        );
-        created.sort_unstable();
+        created_keys.sort_unstable();
         spent.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         overwritten.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+        let raw_undo = encode_undo_bytes(block_hash, &spent, &overwritten);
+
+        const { assert!(usize::BITS <= u64::BITS) };
+        let created_len = created_pairs.len() as u64;
+        let spent_len = spent.len() as u64;
+        let next_coins_count = coins_count_before
+            .checked_add(created_len)
+            .and_then(|total| total.checked_sub(spent_len))
+            .ok_or(ConnectError::OutNumOverflow)?;
+
+        let block_changes = crate::utxo_forest::BlockChanges {
+            created: created_pairs,
+            spent: spent.clone(),
+            overwritten: overwritten_changes,
+        };
+        let nursery_undo = match &mut self.backend {
+            CoinBackend::NurseryOnly { nursery, undo } => {
+                let nursery_undo = nursery.apply_block(block_changes);
+                undo.push(BlockUndo {
+                    block_hash,
+                    prev_hash,
+                    first_out_num,
+                    out_count,
+                    nursery_undo: nursery_undo.clone(),
+                    created: created_keys,
+                    spent,
+                    overwritten,
+                });
+                nursery_undo
+            }
+            CoinBackend::Forest { forest } => forest.nursery_mut().apply_block(block_changes),
+        };
+
+        let prev_next_out_num = self.next_out_num;
+        self.height = height.get();
+        self.best_block = block_hash;
+        self.coins_count = next_coins_count;
         self.next_out_num = next_out_num;
-        self.undo.push(BlockUndo {
-            block_hash,
-            first_out_num,
-            out_count,
-            created,
-            spent,
-            overwritten,
-        });
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+
         assert_eq!(self.height(), height.get());
         assert_eq!(self.best_block(), block_hash);
 
-        Ok(ConnectedBlock {
-            position,
-            transactions_count: block.transactions_count(),
-            script_check,
+        Ok(ConnectedBlockUndo {
+            connected: ConnectedBlock {
+                position,
+                transactions_count: block.transactions_count(),
+                script_check,
+            },
+            raw_undo,
+            batch_rollback: BatchBlockRollback {
+                prev_hash,
+                prev_coins_count: coins_count_before,
+                prev_next_out_num,
+                nursery_undo,
+            },
         })
     }
 
+    pub(crate) fn rollback_batch_block(&mut self, rollback: BatchBlockRollback) {
+        let height_before = self.height;
+        assert!(height_before >= 1);
+        match &mut self.backend {
+            CoinBackend::NurseryOnly { nursery, undo } => {
+                let popped = undo.pop();
+                assert!(popped.is_some());
+                nursery.disconnect_block(rollback.nursery_undo);
+            }
+            CoinBackend::Forest { forest } => {
+                forest.nursery_mut().disconnect_block(rollback.nursery_undo);
+            }
+        }
+        self.height = height_before - 1;
+        self.best_block = rollback.prev_hash;
+        self.coins_count = rollback.prev_coins_count;
+        self.next_out_num = rollback.prev_next_out_num;
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+    }
+
+    pub(crate) fn disconnect_decoded_in_nursery(
+        &mut self,
+        decoded: &DecodedBlockDisconnect,
+        prev_hash: bitcoin_hashes::sha256d::Hash,
+        first_out_num: u64,
+        out_count: u32,
+    ) {
+        let height_before = self.height;
+        assert!(height_before >= 1);
+        assert_eq!(self.best_block, decoded.block_hash);
+        assert_eq!(self.next_out_num, first_out_num + u64::from(out_count));
+        const { assert!(usize::BITS <= u64::BITS) };
+        let created_count = decoded.created.len() as u64;
+        let spent_count = decoded.spent.len() as u64;
+        let next_coins_count = self
+            .coins_count
+            .checked_add(spent_count)
+            .and_then(|total| total.checked_sub(created_count));
+        assert!(next_coins_count.is_some());
+        let next_coins_count = next_coins_count.unwrap_or(0);
+        match &mut self.backend {
+            CoinBackend::NurseryOnly { nursery, undo } => {
+                let _ = undo.pop();
+                nursery.disconnect_undo_delta(
+                    &decoded.created,
+                    &decoded.spent,
+                    &decoded.overwritten,
+                );
+            }
+            CoinBackend::Forest { forest } => {
+                forest.nursery_mut().disconnect_undo_delta(
+                    &decoded.created,
+                    &decoded.spent,
+                    &decoded.overwritten,
+                );
+            }
+        }
+        self.height = height_before - 1;
+        self.best_block = prev_hash;
+        self.coins_count = next_coins_count;
+        self.next_out_num = first_out_num;
+        self.metrics.nursery_bytes = self.nursery().bytes_used();
+        if self.height == 0 {
+            assert_eq!(self.coins_count, 0);
+            assert_eq!(self.next_out_num, 0);
+        }
+    }
+
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode_tip_undo(&self) -> Vec<u8> {
-        let Some(undo) = self.undo.last() else {
+        let CoinBackend::NurseryOnly { undo, .. } = &self.backend else {
+            panic!("encode_tip_undo is only for NurseryOnly sets");
+        };
+        let Some(undo) = undo.last() else {
             panic!("cannot encode undo at genesis");
         };
-        let mut out = Vec::new();
-        UNDO_FORMAT_VERSION.encode(&mut out);
-        undo.block_hash.encode(&mut out);
-        encode_undo_coins(&mut out, &undo.spent);
-        encode_undo_coins(&mut out, &undo.overwritten);
-        assert!(out.len() >= UNDO_RAW_SIZE_MIN as usize);
-        assert_eq!(&out[..4], &UNDO_FORMAT_VERSION.to_le_bytes());
-        assert_eq!(&out[4..36], undo.block_hash.as_byte_array());
-        out
+        encode_undo_bytes(undo.block_hash, &undo.spent, &undo.overwritten)
     }
 
     pub(crate) fn disconnect_tip(&mut self, expected: DisconnectTip) {
         let height_before = self.height();
-        let coins_len_before = self.coins.len();
-        let undo = self.undo.pop().expect("connected block has undo");
-        assert_eq!(undo.block_hash, expected.block_hash);
-        assert_eq!(self.best_block(), expected.prev_hash);
+        let coins_count_before = self.coins_count;
+        assert!(matches!(self.backend, CoinBackend::NurseryOnly { .. }));
+        let CoinBackend::NurseryOnly { nursery, undo } = &mut self.backend else {
+            return;
+        };
+        let block_undo = undo.pop();
+        assert!(block_undo.is_some());
+        let Some(block_undo) = block_undo else {
+            return;
+        };
+        assert_eq!(block_undo.block_hash, expected.block_hash);
+        assert_eq!(block_undo.prev_hash, expected.prev_hash);
         assert_eq!(
             self.next_out_num,
-            undo.first_out_num.get() + u64::from(undo.out_count.get())
+            block_undo.first_out_num.get() + u64::from(block_undo.out_count.get())
         );
 
-        let created_count = undo.created.len();
-        let spent_count = undo.spent.len();
-        let restored_height_max = self.height();
-        for outpoint in undo.created {
-            let removed = self
-                .coins
-                .remove(&outpoint)
-                .expect("created coin exists in utxo");
-            assert!(removed.out_num >= undo.first_out_num);
-            assert!(removed.out_num.get() < self.next_out_num);
+        const { assert!(usize::BITS <= u64::BITS) };
+        let created_count = block_undo.created.len() as u64;
+        let spent_count = block_undo.spent.len() as u64;
+        let restored_height_max = height_before - 1;
+        for (_, coin) in &block_undo.spent {
+            assert!((coin.height().get() as usize) <= restored_height_max);
+            assert!(coin.out_num() < block_undo.first_out_num);
         }
-        for (outpoint, coin) in undo.spent {
-            assert!(coin.height.get() <= restored_height_max);
-            assert!(coin.out_num < undo.first_out_num);
-            let previous = self.coins.insert(outpoint, coin);
-            assert!(previous.is_none());
+        for (_, coin) in &block_undo.overwritten {
+            assert!((coin.height().get() as usize) <= restored_height_max);
+            assert!(coin.out_num() < block_undo.first_out_num);
         }
-        for (outpoint, coin) in undo.overwritten {
-            assert!(coin.height.get() <= restored_height_max);
-            assert!(coin.out_num < undo.first_out_num);
-            let replaced = self
-                .coins
-                .insert(outpoint, coin)
-                .expect("overwritten coin exists in utxo");
-            assert!(replaced.out_num >= undo.first_out_num);
-            assert!(replaced.out_num.get() < self.next_out_num);
-        }
-        self.next_out_num = undo.first_out_num.get();
+        nursery.disconnect_block(block_undo.nursery_undo);
+
+        self.height = restored_height_max;
+        self.best_block = block_undo.prev_hash;
+        self.next_out_num = block_undo.first_out_num.get();
+        let next_coins_count = coins_count_before
+            .saturating_add(spent_count)
+            .saturating_sub(created_count);
+        self.coins_count = next_coins_count;
+        self.metrics.nursery_bytes = nursery.bytes_used();
 
         assert_eq!(self.height(), height_before - 1);
-        if self.undo.is_empty() {
-            assert!(self.coins.is_empty());
+        if self.height == 0 {
+            assert_eq!(self.coins_count, 0);
             assert_eq!(self.next_out_num, 0);
         }
         assert_eq!(
-            self.coins.len() + created_count,
-            coins_len_before + spent_count
+            self.coins_count + created_count,
+            coins_count_before + spent_count
         );
         assert_eq!(self.best_block(), expected.prev_hash);
     }
 }
 
+#[cfg(any(test, fuzzing))]
+impl PartialEq for UtxoSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.network == other.network
+            && self.height == other.height
+            && self.best_block == other.best_block
+            && self.coins_count == other.coins_count
+            && self.next_out_num == other.next_out_num
+            && self.metrics == other.metrics
+            && match (&self.backend, &other.backend) {
+                (
+                    CoinBackend::NurseryOnly {
+                        nursery: a_n,
+                        undo: a_u,
+                    },
+                    CoinBackend::NurseryOnly {
+                        nursery: b_n,
+                        undo: b_u,
+                    },
+                ) => a_n == b_n && a_u == b_u,
+                _ => false,
+            }
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+impl Eq for UtxoSet {}
+
+struct OverlayBase<'a> {
+    nursery: &'a crate::utxo_forest::Nursery,
+    prefetched: &'a crate::utxo_forest::PrefetchedCoins,
+}
+
+impl<'a> OverlayBase<'a> {
+    fn get(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> Option<&'a crate::utxo_forest::ForestCoin> {
+        match self.nursery.get(outpoint) {
+            crate::utxo_forest::NurseryLookup::Coin(coin) => Some(coin),
+            crate::utxo_forest::NurseryLookup::Spent => None,
+            crate::utxo_forest::NurseryLookup::Miss => self.prefetched.get(outpoint).flatten(),
+        }
+    }
+
+    fn contains_key(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
+        self.get(outpoint).is_some()
+    }
+}
+
 enum OverlayEntry {
-    Added(Coin),
-    Spent,
-    Overwritten(Coin),
+    Added(crate::utxo_forest::ForestCoin),
+    Spent(crate::utxo_forest::ForestCoin),
+    Overwritten {
+        previous: crate::utxo_forest::ForestCoin,
+        replacement: crate::utxo_forest::ForestCoin,
+    },
 }
 
 struct Overlay<'a> {
-    base: &'a std::collections::HashMap<crate::transaction::NonNullOutPoint, Coin>,
+    base: OverlayBase<'a>,
     changes: std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry>,
 }
 
 impl<'a> Overlay<'a> {
-    fn new(
-        base: &'a std::collections::HashMap<crate::transaction::NonNullOutPoint, Coin>,
-    ) -> Overlay<'a> {
+    fn new(base: OverlayBase<'a>) -> Overlay<'a> {
         Overlay {
             base,
             changes: std::collections::HashMap::new(),
         }
     }
 
-    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<&Coin> {
+    fn get(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> Option<&crate::utxo_forest::ForestCoin> {
         match self.changes.get(&outpoint) {
-            Some(OverlayEntry::Added(coin) | OverlayEntry::Overwritten(coin)) => Some(coin),
-            Some(OverlayEntry::Spent) => None,
-            None => self.base.get(&outpoint),
+            Some(
+                OverlayEntry::Added(coin)
+                | OverlayEntry::Overwritten {
+                    replacement: coin, ..
+                },
+            ) => Some(coin),
+            Some(OverlayEntry::Spent(_)) => None,
+            None => self.base.get(outpoint),
         }
     }
 
@@ -571,8 +1286,11 @@ impl<'a> Overlay<'a> {
                 assert!(matches!(entry.remove(), OverlayEntry::Added(_)));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                assert!(self.base.contains_key(&outpoint));
-                entry.insert(OverlayEntry::Spent);
+                let previous = self.base.get(outpoint);
+                assert!(previous.is_some());
+                if let Some(coin) = previous {
+                    entry.insert(OverlayEntry::Spent(coin.clone()));
+                }
             }
         }
     }
@@ -581,56 +1299,60 @@ impl<'a> Overlay<'a> {
         &mut self,
         txid: bitcoin_hashes::sha256d::Hash,
         outputs: &crate::transaction::CheckedOutputs,
-        height: std::num::NonZeroUsize,
+        height: std::num::NonZeroU32,
         allow_overwrite: bool,
         next_out_num: &mut u64,
-    ) {
-        self.add_outputs(txid, outputs, height, true, allow_overwrite, next_out_num);
+    ) -> Result<(), ConnectError> {
+        self.add_outputs(txid, outputs, height, true, allow_overwrite, next_out_num)
     }
 
     fn add_regular(
         &mut self,
         txid: bitcoin_hashes::sha256d::Hash,
         outputs: &crate::transaction::CheckedOutputs,
-        height: std::num::NonZeroUsize,
+        height: std::num::NonZeroU32,
         next_out_num: &mut u64,
-    ) {
-        self.add_outputs(txid, outputs, height, false, false, next_out_num);
+    ) -> Result<(), ConnectError> {
+        self.add_outputs(txid, outputs, height, false, false, next_out_num)
     }
 
     fn add_outputs(
         &mut self,
         txid: bitcoin_hashes::sha256d::Hash,
         outputs: &crate::transaction::CheckedOutputs,
-        height: std::num::NonZeroUsize,
+        height: std::num::NonZeroU32,
         is_coinbase: bool,
         allow_overwrite: bool,
         next_out_num: &mut u64,
-    ) {
-        for (index, output) in outputs.iter().enumerate() {
+    ) -> Result<(), ConnectError> {
+        for (vout, output) in (0u32..).zip(outputs.iter()) {
             let out_num = crate::utxo_forest::OutNum::new(*next_out_num)
-                .expect("checked block output range fits in OutNum");
+                .ok_or(ConnectError::OutNumOverflow)?;
             *next_out_num += 1;
             let crate::transaction::CheckedOutput::Spendable(output) = output else {
                 continue;
             };
-            let vout = u32::try_from(index).expect("outputs count fits in u32");
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-            let coin = Coin {
-                output: output.clone(),
+            let coin = crate::utxo_forest::ForestCoin::from_output(
+                output.clone(),
                 height,
                 is_coinbase,
                 out_num,
-            };
-            let entry = if self.base.contains_key(&outpoint) {
-                assert!(allow_overwrite);
-                OverlayEntry::Overwritten(coin)
-            } else {
-                OverlayEntry::Added(coin)
+            );
+            let entry = match self.base.get(outpoint) {
+                Some(previous) => {
+                    assert!(allow_overwrite);
+                    OverlayEntry::Overwritten {
+                        previous: previous.clone(),
+                        replacement: coin,
+                    }
+                }
+                None => OverlayEntry::Added(coin),
             };
             let previous = self.changes.insert(outpoint, entry);
             assert!(previous.is_none());
         }
+        Ok(())
     }
 
     fn into_changes(
@@ -641,15 +1363,14 @@ impl<'a> Overlay<'a> {
 }
 
 fn has_unspent_output(
-    coins: &std::collections::HashMap<crate::transaction::NonNullOutPoint, Coin>,
+    base: &OverlayBase<'_>,
     txid: bitcoin_hashes::sha256d::Hash,
     outputs_count: std::num::NonZeroUsize,
 ) -> bool {
     assert!(outputs_count.get() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-    (0..outputs_count.get()).any(|index| {
-        let vout = u32::try_from(index).expect("outputs count fits in u32");
+    (0u32..).take(outputs_count.get()).any(|vout| {
         let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-        coins.contains_key(&outpoint)
+        base.contains_key(outpoint)
     })
 }
 
@@ -664,11 +1385,11 @@ fn block_subsidy(
         Ok(halvings) if halvings < SUBSIDY_HALVINGS_MAX => BLOCK_SUBSIDY_INITIAL >> halvings,
         _ => 0,
     };
-    crate::transaction::Amount::from_satoshis(satoshis).expect("block subsidy fits in MONEY_MAX")
+    crate::transaction::Amount::from_satoshis(satoshis).unwrap_or(crate::transaction::Amount::ZERO)
 }
 
 fn check_sequence_locks(
-    resolved: &crate::transaction::ResolvedInputs<'_, &Coin>,
+    resolved: &crate::transaction::ResolvedInputs<'_, &crate::utxo_forest::ForestCoin>,
     block_height: std::num::NonZeroUsize,
     prev_median_time_past: u32,
     ancestor_median_time_past: &impl Fn(usize) -> u32,
@@ -679,7 +1400,8 @@ fn check_sequence_locks(
     let block_height_value = block_height.get();
     let prev_median_time_past_seconds = u64::from(prev_median_time_past);
     for (input, coin) in resolved.pairs() {
-        let coin_height = coin.height.get();
+        const { assert!(usize::BITS >= u32::BITS) };
+        let coin_height = coin.height().get() as usize;
         assert!(coin_height <= block_height_value);
         match input.relative_lock_time() {
             crate::transaction::RelativeLockTime::Disabled => {}
@@ -704,8 +1426,7 @@ fn check_sequence_locks(
 #[cfg(fuzzing)]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
-    use crate::serialize::Decode;
-    use crate::serialize::Encode;
+    use crate::serialize::{Decode, Encode};
     use bitcoin_hashes::HashEngine;
 
     const STEPS_MAX: usize = 64;
@@ -1557,9 +2278,10 @@ pub(crate) mod fuzz {
                         before.next_out_num() + u64::from(checked_block.outputs_count())
                     );
                     let mut seen_out_nums = std::collections::HashSet::new();
-                    for coin in utxo.coins.values() {
-                        assert!(coin.out_num.get() < utxo.next_out_num());
-                        assert!(seen_out_nums.insert(coin.out_num));
+                    let live_coins = utxo.nursery_live_coins();
+                    for (_, coin) in &live_coins {
+                        assert!(coin.out_num().get() < utxo.next_out_num());
+                        assert!(seen_out_nums.insert(coin.out_num()));
                     }
                     let encoded_undo = utxo.encode_tip_undo();
                     assert_eq!(
@@ -1572,10 +2294,9 @@ pub(crate) mod fuzz {
                         prev_hash: prev.hash(),
                     });
                     assert_eq!(roundtrip, before);
-                    let total: i64 = utxo
-                        .coins
-                        .values()
-                        .map(|coin| coin.output.value().satoshis())
+                    let total: i64 = live_coins
+                        .iter()
+                        .map(|(_, coin)| coin.value().satoshis())
                         .sum();
                     assert!(total >= 0);
                     assert!(total < crate::transaction::MONEY_MAX);
@@ -1612,7 +2333,6 @@ pub(crate) mod fuzz {
         let genesis = network.genesis();
         let mut headers = Vec::with_capacity(super::COINBASE_MATURITY_BLOCKS + 1);
         let mut median_times_past = Vec::with_capacity(super::COINBASE_MATURITY_BLOCKS + 1);
-        let mut undo = Vec::with_capacity(super::COINBASE_MATURITY_BLOCKS);
         headers.push(genesis);
         median_times_past.push(genesis.time);
         for height in 1..=super::COINBASE_MATURITY_BLOCKS {
@@ -1628,18 +2348,13 @@ pub(crate) mod fuzz {
             };
             headers.push(header);
             median_times_past.push(median_time_past(&headers));
-            undo.push(super::BlockUndo {
-                block_hash: header.hash(),
-                first_out_num: crate::utxo_forest::OutNum::new(0).expect("zero fits in OutNum"),
-                out_count: std::num::NonZeroU32::MIN,
-                created: Vec::new(),
-                spent: Vec::new(),
-                overwritten: Vec::new(),
-            });
         }
 
         let mut next_out_num: u64 = 0;
-        let mut coins = std::collections::HashMap::new();
+        let mut seed_created_per_block: [Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>; 2] = [Vec::new(), Vec::new()];
         let mut model_coins = std::collections::BTreeMap::new();
         let mut insert_seed = |tag_byte: u8,
                                height: std::num::NonZeroUsize,
@@ -1659,13 +2374,13 @@ pub(crate) mod fuzz {
                 crate::transaction::SpendableScript::new(script_kind.script_pubkey())
                     .expect("valid seed script"),
             );
-            let coin = super::Coin {
+            let coin = crate::utxo_forest::ForestCoin::from_output(
                 output,
-                height,
+                std::num::NonZeroU32::try_from(height).expect("seed height fits in u32"),
                 is_coinbase,
                 out_num,
-            };
-            assert!(coins.insert(outpoint, coin).is_none());
+            );
+            seed_created_per_block[height.get() - 1].push((outpoint, coin));
             assert!(
                 model_coins
                     .insert(
@@ -1679,7 +2394,6 @@ pub(crate) mod fuzz {
                     )
                     .is_none()
             );
-            undo[height.get() - 1].created.push(outpoint);
         };
 
         let height_one = std::num::NonZeroUsize::MIN;
@@ -1709,11 +2423,11 @@ pub(crate) mod fuzz {
             seed_coinbase_value,
             ScriptKind::OpTrue,
         );
-        let height_one_out_count = u32::try_from(undo[0].created.len())
+        let height_one_out_count = u32::try_from(seed_created_per_block[0].len())
             .ok()
             .and_then(std::num::NonZeroU32::new)
             .expect("height one seed count is nonzero u32");
-        let height_two_out_count = u32::try_from(undo[1].created.len())
+        let height_two_out_count = u32::try_from(seed_created_per_block[1].len())
             .ok()
             .and_then(std::num::NonZeroU32::new)
             .expect("height two seed count is nonzero u32");
@@ -1721,26 +2435,65 @@ pub(crate) mod fuzz {
             u64::from(height_one_out_count.get()) + u64::from(height_two_out_count.get()),
             next_out_num
         );
-        undo[0].first_out_num = crate::utxo_forest::OutNum::new(0).expect("zero fits in OutNum");
-        undo[0].out_count = height_one_out_count;
-        undo[1].first_out_num =
-            crate::utxo_forest::OutNum::new(u64::from(height_one_out_count.get()))
-                .expect("height two first_out_num fits in OutNum");
-        undo[1].out_count = height_two_out_count;
-        for entry in &mut undo[2..] {
-            entry.first_out_num = crate::utxo_forest::OutNum::new(next_out_num)
-                .expect("seed block first_out_num fits in OutNum");
-            entry.out_count = std::num::NonZeroU32::MIN;
-            next_out_num += 1;
-        }
-        undo[0].created.sort_unstable();
-        undo[1].created.sort_unstable();
 
+        let mut nursery =
+            crate::utxo_forest::Nursery::new(crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET);
+        let mut undo = Vec::with_capacity(super::COINBASE_MATURITY_BLOCKS);
+        let mut cur_out_num: u64 = 0;
+        for height in 1..=super::COINBASE_MATURITY_BLOCKS {
+            let prev_hash = headers[height - 1].hash();
+            let block_hash = headers[height].hash();
+            let (created_pairs, out_count) = if height == 1 {
+                (
+                    std::mem::take(&mut seed_created_per_block[0]),
+                    height_one_out_count,
+                )
+            } else if height == 2 {
+                (
+                    std::mem::take(&mut seed_created_per_block[1]),
+                    height_two_out_count,
+                )
+            } else {
+                (Vec::new(), std::num::NonZeroU32::MIN)
+            };
+            let first_out_num =
+                crate::utxo_forest::OutNum::new(cur_out_num).expect("seed out_num fits");
+            cur_out_num += u64::from(out_count.get());
+            let mut created_keys: Vec<_> = created_pairs
+                .iter()
+                .map(|(outpoint, _)| *outpoint)
+                .collect();
+            created_keys.sort_unstable();
+            let nursery_undo = nursery.apply_block(crate::utxo_forest::BlockChanges {
+                created: created_pairs,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            undo.push(super::BlockUndo {
+                block_hash,
+                prev_hash,
+                first_out_num,
+                out_count,
+                nursery_undo,
+                created: created_keys,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        }
+        next_out_num = cur_out_num;
+
+        let nursery_bytes = nursery.bytes_used();
         let utxo = super::UtxoSet {
             network,
-            coins,
-            undo,
+            height: super::COINBASE_MATURITY_BLOCKS,
+            best_block: headers[super::COINBASE_MATURITY_BLOCKS].hash(),
+            coins_count: u64::try_from(model_coins.len()).expect("model coins count fits"),
             next_out_num,
+            metrics: super::UtxoForestMetrics {
+                nursery_bytes,
+                ..super::UtxoForestMetrics::default()
+            },
+            backend: super::CoinBackend::NurseryOnly { nursery, undo },
         };
         assert_eq!(utxo.height(), super::COINBASE_MATURITY_BLOCKS);
         assert_eq!(headers.len(), utxo.height() + 1);
@@ -1749,14 +2502,16 @@ pub(crate) mod fuzz {
     }
 
     fn assert_model_matches(utxo: &super::UtxoSet, model_coins: &ModelCoins) {
-        assert_eq!(utxo.coins.len(), model_coins.len());
+        assert_eq!(utxo.coins_count() as usize, model_coins.len());
         for (outpoint, expected) in model_coins {
-            let actual = utxo.coins.get(outpoint).expect("model coin exists in utxo");
-            assert_eq!(actual.output.value(), expected.value);
-            assert_eq!(actual.height, expected.height);
-            assert_eq!(actual.is_coinbase, expected.is_coinbase);
+            let actual = utxo
+                .nursery_coin(*outpoint)
+                .expect("model coin exists in utxo");
+            assert_eq!(actual.value(), expected.value);
+            assert_eq!(actual.height().get() as usize, expected.height.get());
+            assert_eq!(actual.is_coinbase(), expected.is_coinbase);
             assert_eq!(
-                actual.output.script_pubkey().as_slice(),
+                actual.script_pubkey().as_slice(),
                 expected.script_kind.script_pubkey().as_slice()
             );
         }
@@ -2449,16 +3204,21 @@ mod tests {
         crate::block::CheckedBlock::from_checked(position, checked).unwrap()
     }
 
-    fn coin(value: i64, script_pubkey: Vec<u8>, height: usize, is_coinbase: bool) -> super::Coin {
-        super::Coin {
-            output: crate::transaction::SpendableOutput::new(
+    fn coin(
+        value: i64,
+        script_pubkey: Vec<u8>,
+        height: usize,
+        is_coinbase: bool,
+    ) -> crate::utxo_forest::ForestCoin {
+        crate::utxo_forest::ForestCoin::from_output(
+            crate::transaction::SpendableOutput::new(
                 crate::transaction::Amount::from_satoshis(value).unwrap(),
                 crate::transaction::SpendableScript::new(script_pubkey).unwrap(),
             ),
-            height: nonzero(height),
+            std::num::NonZeroU32::new(u32::try_from(height).unwrap()).unwrap(),
             is_coinbase,
-            out_num: crate::utxo_forest::OutNum::new(0).unwrap(),
-        }
+            crate::utxo_forest::OutNum::new(0).unwrap(),
+        )
     }
 
     fn key(outpoint: crate::transaction::OutPoint) -> crate::transaction::NonNullOutPoint {
@@ -2469,38 +3229,71 @@ mod tests {
         network: crate::chainparams::Network,
         height: usize,
         best_block: bitcoin_hashes::sha256d::Hash,
-        coins: Vec<(crate::transaction::OutPoint, super::Coin)>,
+        coins: Vec<(crate::transaction::OutPoint, crate::utxo_forest::ForestCoin)>,
     ) -> super::UtxoSet {
-        let next_out_num = (coins.len() as u64).max(height as u64);
-        let undo = (0..height)
-            .map(|index| {
-                let block_hash = if index + 1 == height {
-                    best_block
-                } else {
-                    bitcoin_hashes::sha256d::Hash::hash(&index.to_le_bytes())
-                };
-                super::BlockUndo {
-                    block_hash,
-                    first_out_num: crate::utxo_forest::OutNum::new(index as u64).unwrap(),
-                    out_count: std::num::NonZeroU32::MIN,
-                    created: Vec::new(),
-                    spent: Vec::new(),
-                    overwritten: Vec::new(),
-                }
+        let coins_count = coins.len() as u64;
+        let next_out_num = coins_count.max(height as u64);
+        let mut nursery =
+            crate::utxo_forest::Nursery::new(crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET);
+        let created_seed: Vec<_> = coins
+            .into_iter()
+            .enumerate()
+            .map(|(index, (outpoint, coin))| {
+                let renumbered = crate::utxo_forest::ForestCoin::from_output(
+                    coin.output().clone(),
+                    coin.height(),
+                    coin.is_coinbase(),
+                    crate::utxo_forest::OutNum::new(index as u64).unwrap(),
+                );
+                (key(outpoint), renumbered)
             })
             .collect();
+        let mut prev_hash = network.genesis().hash();
+        let mut undo = Vec::with_capacity(height);
+        for index in 0..height {
+            let block_hash = if index + 1 == height {
+                best_block
+            } else {
+                bitcoin_hashes::sha256d::Hash::hash(&index.to_le_bytes())
+            };
+            let created = if index == 0 {
+                created_seed.clone()
+            } else {
+                Vec::new()
+            };
+            let nursery_undo = nursery.apply_block(crate::utxo_forest::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            undo.push(super::BlockUndo {
+                block_hash,
+                prev_hash,
+                first_out_num: crate::utxo_forest::OutNum::new(index as u64).unwrap(),
+                out_count: std::num::NonZeroU32::MIN,
+                nursery_undo,
+                created: Vec::new(),
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            prev_hash = block_hash;
+        }
+        let nursery_bytes = nursery.bytes_used();
         super::UtxoSet {
             network,
-            coins: coins
-                .into_iter()
-                .enumerate()
-                .map(|(index, (outpoint, mut coin))| {
-                    coin.out_num = crate::utxo_forest::OutNum::new(index as u64).unwrap();
-                    (key(outpoint), coin)
-                })
-                .collect(),
-            undo,
+            height,
+            best_block: if height == 0 {
+                network.genesis().hash()
+            } else {
+                best_block
+            },
+            coins_count,
             next_out_num,
+            metrics: super::UtxoForestMetrics {
+                nursery_bytes,
+                ..super::UtxoForestMetrics::default()
+            },
+            backend: super::CoinBackend::NurseryOnly { nursery, undo },
         }
     }
 
@@ -2845,19 +3638,28 @@ mod tests {
         let before = utxo.clone();
         utxo.connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp)
             .unwrap();
-        assert_eq!(utxo.coins.len(), 1);
-        assert!(!utxo.coins.contains_key(&key(crate::transaction::OutPoint {
-            txid: coinbase_txid,
-            vout: 0,
-        })));
-        assert!(!utxo.coins.contains_key(&key(crate::transaction::OutPoint {
-            txid: coinbase_txid,
-            vout: 1,
-        })));
-        assert!(utxo.coins.contains_key(&key(crate::transaction::OutPoint {
-            txid: coinbase_txid,
-            vout: 2,
-        })));
+        assert_eq!(utxo.coins_count(), 1);
+        assert!(
+            utxo.nursery_coin(key(crate::transaction::OutPoint {
+                txid: coinbase_txid,
+                vout: 0,
+            }))
+            .is_none()
+        );
+        assert!(
+            utxo.nursery_coin(key(crate::transaction::OutPoint {
+                txid: coinbase_txid,
+                vout: 1,
+            }))
+            .is_none()
+        );
+        assert!(
+            utxo.nursery_coin(key(crate::transaction::OutPoint {
+                txid: coinbase_txid,
+                vout: 2,
+            }))
+            .is_some()
+        );
         utxo.disconnect_tip(super::DisconnectTip {
             block_hash,
             prev_hash: genesis.hash(),
@@ -3039,15 +3841,21 @@ mod tests {
         let valid_hash = valid.header().hash();
         utxo.connect_block(&valid, super::ScriptCheck::Verify, |_| prev_mtp)
             .unwrap();
-        assert!(!utxo.coins.contains_key(&key(seed_out)));
-        assert!(!utxo.coins.contains_key(&key(crate::transaction::OutPoint {
-            txid: parent.txid(),
-            vout: 0,
-        })));
-        assert!(utxo.coins.contains_key(&key(crate::transaction::OutPoint {
-            txid: child.txid(),
-            vout: 0,
-        })));
+        assert!(utxo.nursery_coin(key(seed_out)).is_none());
+        assert!(
+            utxo.nursery_coin(key(crate::transaction::OutPoint {
+                txid: parent.txid(),
+                vout: 0,
+            }))
+            .is_none()
+        );
+        assert!(
+            utxo.nursery_coin(key(crate::transaction::OutPoint {
+                txid: child.txid(),
+                vout: 0,
+            }))
+            .is_some()
+        );
         utxo.disconnect_tip(super::DisconnectTip {
             block_hash: valid_hash,
             prev_hash: genesis.hash(),
@@ -3557,8 +4365,12 @@ mod tests {
             .connect_block(&checked_91842, super::ScriptCheck::Verify, |_| mtp_91841)
             .unwrap();
         assert_eq!(
-            utxo_91842.coins[&key(cb_91842_outpoint)].height,
-            nonzero(91_842)
+            utxo_91842
+                .nursery_coin(key(cb_91842_outpoint))
+                .unwrap()
+                .height()
+                .get() as usize,
+            nonzero(91_842).get()
         );
         utxo_91842.disconnect_tip(super::DisconnectTip {
             block_hash: block_91842.header.hash(),
@@ -3636,10 +4448,14 @@ mod tests {
             .connect_block(&checked_91880, super::ScriptCheck::Verify, |_| mtp_91879)
             .unwrap();
         assert_eq!(
-            utxo_91880.coins[&key(cb_91880_outpoint)].height,
-            nonzero(91_880)
+            utxo_91880
+                .nursery_coin(key(cb_91880_outpoint))
+                .unwrap()
+                .height()
+                .get() as usize,
+            nonzero(91_880).get()
         );
-        assert!(!utxo_91880.coins.contains_key(&key(spend_input)));
+        assert!(utxo_91880.nursery_coin(key(spend_input)).is_none());
         utxo_91880.disconnect_tip(super::DisconnectTip {
             block_hash: block_91880.header.hash(),
             prev_hash: block_91880.header.prev,
@@ -4335,7 +5151,10 @@ mod tests {
         first
             .connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp)
             .unwrap();
-        let undo = first.undo.last().unwrap();
+        let super::CoinBackend::NurseryOnly { undo, .. } = &first.backend else {
+            panic!("expected NurseryOnly");
+        };
+        let undo = undo.last().unwrap();
         assert!(undo.created.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(undo.spent.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for _ in 0..8 {
@@ -4810,14 +5629,27 @@ mod tests {
         )
         .unwrap();
 
-        let mut utxo = utxo_at(
-            mainnet,
-            91841,
-            block_91842.header.prev,
-            vec![(cb_outpoint, coin(5_000_000_000, vec![0x51], 91722, true))],
-        );
         let old_out_num = crate::utxo_forest::OutNum::new(77).unwrap();
-        utxo.coins.get_mut(&cb_key).unwrap().out_num = old_out_num;
+        let seed_coin = crate::utxo_forest::ForestCoin::from_output(
+            crate::transaction::SpendableOutput::new(
+                crate::transaction::Amount::from_satoshis(5_000_000_000).unwrap(),
+                crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+            ),
+            std::num::NonZeroU32::new(91722).unwrap(),
+            true,
+            old_out_num,
+        );
+        let mut utxo = utxo_at(mainnet, 91841, block_91842.header.prev, Vec::new());
+        let super::CoinBackend::NurseryOnly { nursery, .. } = &mut utxo.backend else {
+            panic!("expected NurseryOnly");
+        };
+        let _ = nursery.apply_block(crate::utxo_forest::BlockChanges {
+            created: vec![(cb_key, seed_coin)],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        utxo.coins_count = 1;
+        utxo.metrics.nursery_bytes = utxo.nursery().bytes_used();
         utxo.next_out_num = 100_000;
         let before = utxo.clone();
 
@@ -5600,5 +6432,277 @@ mod tests {
             assert_eq!(utxo_bad, single_valid);
             assert_eq!(utxo_bad.encode_tip_undo(), expected_undo);
         }
+    }
+
+    #[test]
+    fn decode_block_disconnect_and_stats_cover_spends_overwrites_and_corrupt_undo() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let cb1 = coinbase_tx(
+            regtest,
+            1,
+            10,
+            vec![
+                crate::transaction::TxOut {
+                    value: 3_000_000_000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::transaction::TxOut {
+                    value: 2_000_000_000,
+                    script_pubkey: vec![0x6a, 0x01, 0x42],
+                },
+            ],
+        );
+        let cb1_txid = cb1.txid();
+        let b1 = build_checked_block(regtest, 1, genesis.hash(), genesis.time, cb1, Vec::new());
+
+        let mut utxo = super::UtxoSet::new(regtest);
+        let stats_genesis = utxo.stats(None).unwrap();
+        assert_eq!(stats_genesis.height(), 0);
+        assert_eq!(stats_genesis.best_block(), genesis.hash());
+        assert_eq!(stats_genesis.transactions(), 0);
+        assert_eq!(stats_genesis.txouts(), 0);
+        assert_eq!(stats_genesis.bogosize(), 0);
+        assert_eq!(stats_genesis.total_amount(), 0);
+
+        utxo.connect_block(&b1, super::ScriptCheck::Verify, |_| genesis.time)
+            .unwrap();
+        let undo_1 = utxo.encode_tip_undo();
+        let decoded_1 = super::decode_block_disconnect(&b1, &undo_1).unwrap();
+        assert_eq!(decoded_1.block_hash, b1.position().hash());
+        assert_eq!(decoded_1.created.len(), 1);
+        assert!(decoded_1.spent.is_empty());
+        assert!(decoded_1.overwritten.is_empty());
+
+        let stats_1 = utxo.stats(None).unwrap();
+        assert_eq!(stats_1.height(), 1);
+        assert_eq!(stats_1.best_block(), b1.position().hash());
+        assert_eq!(stats_1.transactions(), 1);
+        assert_eq!(stats_1.txouts(), 1);
+        assert_eq!(stats_1.bogosize(), 51);
+        assert_eq!(stats_1.total_amount(), 3_000_000_000);
+        assert_ne!(
+            stats_1.hash_serialized_3(),
+            stats_genesis.hash_serialized_3()
+        );
+        let mut expected_bytes = Vec::new();
+        crate::serialize::Encode::encode(
+            &crate::transaction::OutPoint {
+                txid: cb1_txid,
+                vout: 0,
+            },
+            &mut expected_bytes,
+        );
+        crate::serialize::Encode::encode(&3u32, &mut expected_bytes);
+        crate::serialize::Encode::encode(&3_000_000_000i64, &mut expected_bytes);
+        crate::serialize::write_compact_size(&mut expected_bytes, 1);
+        expected_bytes.push(0x51);
+        assert_eq!(
+            stats_1.hash_serialized_3(),
+            bitcoin_hashes::sha256d::Hash::hash(&expected_bytes)
+        );
+
+        let mut bad_version = undo_1.clone();
+        bad_version[0] ^= 0xFF;
+        assert!(super::decode_block_disconnect(&b1, &bad_version).is_none());
+
+        let mut bad_hash = undo_1.clone();
+        bad_hash[4] ^= 0x01;
+        assert!(super::decode_block_disconnect(&b1, &bad_hash).is_none());
+
+        let mut trailing = undo_1.clone();
+        trailing.push(0x00);
+        assert!(super::decode_block_disconnect(&b1, &trailing).is_none());
+
+        assert!(super::decode_block_disconnect(&b1, &undo_1[..10]).is_none());
+
+        let seed_op = crate::transaction::OutPoint {
+            txid: cb1_txid,
+            vout: 0,
+        };
+        let mut utxo_spend = utxo_at(
+            regtest,
+            101,
+            b1.position().hash(),
+            vec![(seed_op, coin(3_000_000_000, vec![0x51], 1, true))],
+        );
+        let tx_a = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: seed_op,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 1_000_000_000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::transaction::TxOut {
+                    value: 2_000_000_000,
+                    script_pubkey: vec![0x51, 0x51],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let tx_a_id = tx_a.txid();
+        let tx_b = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: tx_a_id,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 900_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let cb102 = coinbase_tx(
+            regtest,
+            102,
+            20,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let b102 = build_checked_block(
+            regtest,
+            102,
+            b1.position().hash(),
+            genesis.time + 100,
+            cb102,
+            vec![tx_a, tx_b],
+        );
+        let stats_before_102 = utxo_spend.stats(None).unwrap();
+        utxo_spend
+            .connect_block(&b102, super::ScriptCheck::Verify, |_| genesis.time + 100)
+            .unwrap();
+        let undo_102 = utxo_spend.encode_tip_undo();
+        let decoded_102 = super::decode_block_disconnect(&b102, &undo_102).unwrap();
+        assert_eq!(decoded_102.spent.len(), 1);
+        assert_eq!(decoded_102.created.len(), 3);
+        let stats_102 = utxo_spend.stats(None).unwrap();
+        assert_eq!(stats_102.transactions(), 3);
+        assert_eq!(stats_102.txouts(), 3);
+        assert_eq!(stats_102.total_amount(), 7_900_000_000);
+        assert_eq!(stats_102.bogosize(), 51 + 52 + 51);
+
+        let first_out_num_102 = utxo_spend.next_out_num() - u64::from(b102.outputs_count());
+        utxo_spend.disconnect_decoded_in_nursery(
+            &decoded_102,
+            b1.position().hash(),
+            first_out_num_102,
+            b102.outputs_count(),
+        );
+        assert_eq!(utxo_spend.stats(None).unwrap(), stats_before_102);
+
+        let mut utxo_regular_spend = utxo_at(
+            regtest,
+            101,
+            b1.position().hash(),
+            vec![(seed_op, coin(3_000_000_000, vec![0x51], 1, false))],
+        );
+        utxo_regular_spend
+            .connect_block(&b102, super::ScriptCheck::Verify, |_| genesis.time + 100)
+            .unwrap();
+        let undo_reg = utxo_regular_spend.encode_tip_undo();
+        let decoded_reg = super::decode_block_disconnect(&b102, &undo_reg).unwrap();
+        assert_eq!(decoded_reg.spent.len(), 1);
+        assert!(!decoded_reg.spent[0].1.is_coinbase());
+
+        let mut over_max_undo = super::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
+        over_max_undo.extend_from_slice(b102.position().hash().as_byte_array());
+        crate::serialize::write_compact_size(
+            &mut over_max_undo,
+            crate::transaction::TX_OUTPUTS_COUNT_MAX + 1,
+        );
+        assert!(super::decode_block_disconnect(&b102, &over_max_undo).is_none());
+
+        let mut exact_max_undo = super::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
+        exact_max_undo.extend_from_slice(b102.position().hash().as_byte_array());
+        crate::serialize::write_compact_size(
+            &mut exact_max_undo,
+            crate::transaction::TX_OUTPUTS_COUNT_MAX,
+        );
+        assert!(super::decode_block_disconnect(&b102, &exact_max_undo).is_none());
+
+        let mut forest_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            64,
+            crate::utxo_forest::ForestConfig::for_chain(256),
+        )
+        .unwrap();
+        let seed_nn = crate::transaction::NonNullOutPoint::new(seed_op).unwrap();
+        let _ = forest
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: vec![(
+                    seed_nn,
+                    crate::utxo_forest::ForestCoin::new(
+                        crate::transaction::Amount::from_satoshis(3_000_000_000).unwrap(),
+                        crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                        std::num::NonZeroU32::new(1).unwrap(),
+                        true,
+                        crate::utxo_forest::OutNum::new(0).unwrap(),
+                    ),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let keys_in_nursery = super::collect_prefetch_outpoints(&b102, &forest);
+        assert!(keys_in_nursery.is_empty());
+
+        let prep = forest
+            .prepare_flush_all(&mut forest_storage, true)
+            .unwrap()
+            .unwrap();
+        forest.finish_flush(prep);
+        let keys_on_disk = super::collect_prefetch_outpoints(&b102, &forest);
+        assert_eq!(keys_on_disk, vec![seed_nn]);
+
+        let live_coins = utxo.nursery_live_coins();
+        assert_eq!(live_coins.len() as u64, utxo.coins_count());
+        assert!(
+            live_coins
+                .iter()
+                .all(|(_, coin)| coin.value().satoshis() > 0)
+        );
+
+        let mut other_net = utxo.clone();
+        other_net.network = crate::chainparams::Network::Mainnet;
+        assert_ne!(utxo, other_net);
+        let mut other_height = utxo.clone();
+        other_height.height = 99;
+        assert_ne!(utxo, other_height);
+        let mut other_best = utxo.clone();
+        other_best.best_block = genesis.hash();
+        assert_ne!(utxo, other_best);
+        let mut other_coins = utxo.clone();
+        other_coins.coins_count = 99;
+        assert_ne!(utxo, other_coins);
+        let mut other_out = utxo.clone();
+        other_out.next_out_num = 99;
+        assert_ne!(utxo, other_out);
+        let mut other_metrics = utxo.clone();
+        other_metrics.metrics.flushes_total = 1;
+        assert_ne!(utxo, other_metrics);
+        let mut other_undo = utxo.clone();
+        if let super::CoinBackend::NurseryOnly { undo, .. } = &mut other_undo.backend {
+            undo.clear();
+        }
+        assert_ne!(utxo, other_undo);
     }
 }

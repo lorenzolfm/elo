@@ -186,7 +186,6 @@ impl Amount {
         (self.0 >= other.0).then_some(Amount(self.0 - other.0))
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn satoshis(self) -> i64 {
         assert!(self.0 >= 0);
         assert!(self.0 <= MONEY_MAX);
@@ -248,7 +247,6 @@ pub(crate) struct SpendableOutput {
 }
 
 impl SpendableOutput {
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn new(value: Amount, script_pubkey: SpendableScript) -> SpendableOutput {
         SpendableOutput {
             value,

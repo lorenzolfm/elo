@@ -1,5 +1,5 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--blockfilterindex] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+    "usage: elo [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
 regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie; --blockfilterindex needs --datadir";
 
 const EXIT_USAGE: u8 = 2;
@@ -57,6 +57,7 @@ struct Options {
     source: elo::net::Source,
     transport: elo::net::Transport,
     storage: Option<StorageOptions>,
+    nursery_bytes: usize,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
@@ -94,11 +95,12 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let chain = match signals
-                .unless(elo::chain::Chain::open_async(
+                .unless(elo::chain::Chain::open_async_with_nursery_bytes(
                     options.network,
                     network_dir,
                     clock(),
                     options.assume_valid,
+                    options.nursery_bytes,
                     script_pool,
                 ))
                 .await
@@ -118,7 +120,12 @@ async fn run(options: Options) -> std::process::ExitCode {
             (chain, runner)
         }
         None => (
-            elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
+            elo::chain::Chain::new_with_nursery_bytes(
+                options.network,
+                options.assume_valid,
+                options.nursery_bytes,
+                script_pool,
+            ),
             None,
         ),
     };
@@ -203,10 +210,18 @@ async fn run(options: Options) -> std::process::ExitCode {
         Either::First(Err(elo::index::RunError::Stdout(error))) => exit_stdout(error),
         Either::First(Ok(never)) => match never {},
         Either::Second(Either::First(())) => {
+            if let Err(error) = chain.flush() {
+                return exit(&format_args!("storage: {error}"));
+            }
             last(&elo::logging::Last::StopRpc);
             std::process::ExitCode::SUCCESS
         }
-        Either::Second(Either::Second(NodeEnd::Stop(signal))) => stop(signal),
+        Either::Second(Either::Second(NodeEnd::Stop(signal))) => {
+            if let Err(error) = chain.flush() {
+                return exit(&format_args!("storage: {error}"));
+            }
+            stop(signal)
+        }
         Either::Second(Either::Second(NodeEnd::Exit(code))) => code,
     }
 }
@@ -563,6 +578,7 @@ async fn dial(
 fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut datadir = None;
     let mut blockfilterindex = false;
+    let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
@@ -570,7 +586,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut force_v1 = false;
     let mut script_threads = None;
     let mut asmap = None;
-    for _ in 0..9 {
+    for _ in 0..10 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
@@ -584,6 +600,14 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                     return None;
                 }
                 blockfilterindex = true;
+                args = rest;
+            }
+            [flag, value, rest @ ..] if flag == "--nursery-bytes" => {
+                if nursery_bytes.is_some() {
+                    return None;
+                }
+                let parsed: std::num::NonZeroUsize = value.to_str()?.parse().ok()?;
+                nursery_bytes = Some(parsed);
                 args = rest;
             }
             [flag, address, rest @ ..] if flag == "--metrics" => {
@@ -698,6 +722,10 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         source,
         transport,
         storage,
+        nursery_bytes: nursery_bytes.map_or(
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            std::num::NonZeroUsize::get,
+        ),
         metrics,
         rpc,
         assume_valid,
@@ -754,6 +782,11 @@ mod tests {
             "{args:?}"
         );
         assert_eq!(options.storage, None, "{args:?}");
+        assert_eq!(
+            options.nursery_bytes,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            "{args:?}"
+        );
         assert_eq!(options.metrics, None, "{args:?}");
         assert_eq!(options.rpc, None, "{args:?}");
         assert_eq!(
@@ -1191,9 +1224,11 @@ mod tests {
         let regtest_hash = parse_options(&[&flag, "regtest", "127.0.0.1"]).unwrap();
         assert_eq!(regtest_hash.assume_valid, expected_hash);
 
-        let all_five = parse_options(&[
+        let all_six = parse_options(&[
             "--datadir",
             "/tmp/elo",
+            "--nursery-bytes",
+            "1048576",
             "--metrics",
             "9332",
             "--rpc",
@@ -1205,9 +1240,10 @@ mod tests {
             "127.0.0.1",
         ])
         .unwrap();
-        assert_eq!(all_five.assume_valid, expected_hash);
+        assert_eq!(all_six.assume_valid, expected_hash);
+        assert_eq!(all_six.nursery_bytes, 1_048_576);
         assert_eq!(
-            all_five.storage,
+            all_six.storage,
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
@@ -1234,6 +1270,8 @@ mod tests {
         let all_flags = parse_options(&[
             "--datadir",
             "/tmp/elo",
+            "--nursery-bytes",
+            "1048576",
             "--metrics",
             "9332",
             "--rpc",
@@ -1247,6 +1285,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(all_flags.transport, elo::net::Transport::V1Only);
+        assert_eq!(all_flags.nursery_bytes, 1_048_576);
 
         for args in [
             &["--v1"][..],
@@ -1283,9 +1322,11 @@ mod tests {
             );
         }
 
-        let all_seven = parse_options(&[
+        let all_eight = parse_options(&[
             "--datadir",
             "/tmp/elo",
+            "--nursery-bytes",
+            "1048576",
             "--metrics",
             "9332",
             "--rpc",
@@ -1301,10 +1342,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            all_seven.script_threads,
+            all_eight.script_threads,
             elo::script_pool::ScriptThreads::new(4).unwrap()
         );
-        assert_eq!(all_seven.transport, elo::net::Transport::V1Only);
+        assert_eq!(all_eight.transport, elo::net::Transport::V1Only);
+        assert_eq!(all_eight.nursery_bytes, 1_048_576);
 
         for args in [
             &["--script-threads"][..],
@@ -1493,6 +1535,63 @@ mod tests {
                 "--blockfilterindex",
             ],
             &["--blockfilterindex"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn nursery_bytes_flag_sets_budget_and_rejects_invalid_values() {
+        let default_opts = parse_options(&["regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(
+            default_opts.nursery_bytes,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET
+        );
+
+        let custom = parse_options(&[
+            "--nursery-bytes",
+            "1048576",
+            "--datadir",
+            "/tmp/elo",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(custom.nursery_bytes, 1_048_576);
+        assert_eq!(
+            custom.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: false,
+            })
+        );
+
+        let reordered = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--nursery-bytes",
+            "1048576",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(custom, reordered);
+
+        for args in [
+            &["--nursery-bytes"][..],
+            &["--nursery-bytes", "", "regtest", "127.0.0.1"],
+            &["--nursery-bytes", "0", "regtest", "127.0.0.1"],
+            &["--nursery-bytes", "-1", "regtest", "127.0.0.1"],
+            &["--nursery-bytes", "64MiB", "regtest", "127.0.0.1"],
+            &[
+                "--nursery-bytes",
+                "1024",
+                "--nursery-bytes",
+                "2048",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &["regtest", "127.0.0.1", "--nursery-bytes", "1024"],
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }
