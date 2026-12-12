@@ -423,11 +423,8 @@ impl PosixStorage {
         };
         if !already_open {
             let path = self.segment_path(kind, segment);
-            let existed = path.exists();
-            let opened = open_data_file(&path, kind.file_id(segment))?;
-            if !existed {
-                sync_dir(&self.dir.join(kind.dir_name()))?;
-            }
+            let dir_path = self.dir.join(kind.dir_name());
+            let opened = open_segment_file(&path, &dir_path, kind.file_id(segment))?;
             match kind {
                 SegmentKind::Block => self.active_block = Some((segment, opened)),
                 SegmentKind::Undo => self.active_undo = Some((segment, opened)),
@@ -460,6 +457,71 @@ impl PosixStorage {
             }
         }
     }
+
+    fn read_segment_sectors(
+        &self,
+        kind: SegmentKind,
+        segment: u32,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        let file = kind.file_id(segment);
+        let active = match kind {
+            SegmentKind::Block => self.active_block.as_ref(),
+            SegmentKind::Undo => self.active_undo.as_ref(),
+        };
+        if let Some((id, handle)) = active
+            && *id == segment
+        {
+            return read_sectors_from_handle(handle, file, start_sector, out);
+        }
+        let path = self.segment_path(kind, segment);
+        let handle = match open_read_only_file(&path, file) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                return Err(StorageError::from_io(file, Operation::Read, &eof));
+            }
+            Err(error) => return Err(error),
+        };
+        read_sectors_from_handle(&handle, file, start_sector, out)
+    }
+
+    fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
+        let file = kind.file_id(segment);
+        let active = match kind {
+            SegmentKind::Block => self.active_block.as_ref(),
+            SegmentKind::Undo => self.active_undo.as_ref(),
+        };
+        if let Some((id, handle)) = active
+            && *id == segment
+        {
+            let metadata = handle
+                .metadata()
+                .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+            return Ok(metadata.len());
+        }
+        let path = self.segment_path(kind, segment);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+        }
+    }
+}
+
+#[cfg_attr(false, mutants::skip)]
+fn open_segment_file(
+    path: &std::path::Path,
+    dir: &std::path::Path,
+    file: FileId,
+) -> Result<std::fs::File, StorageError> {
+    let existed = path.exists();
+    let opened = open_data_file(path, file)?;
+    if !existed {
+        sync_dir(dir)?;
+    }
+    Ok(opened)
 }
 
 #[cfg_attr(false, mutants::skip)]
@@ -590,38 +652,10 @@ impl Storage for PosixStorage {
         assert!(!out.is_empty());
         match file {
             FileId::BlockSegment(segment) => {
-                if let Some((id, handle)) = &self.active_block
-                    && *id == segment
-                {
-                    return read_sectors_from_handle(handle, file, start_sector, out);
-                }
-                let path = self.segment_path(SegmentKind::Block, segment);
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
-                read_sectors_from_handle(&handle, file, start_sector, out)
+                self.read_segment_sectors(SegmentKind::Block, segment, start_sector, out)
             }
             FileId::UndoSegment(segment) => {
-                if let Some((id, handle)) = &self.active_undo
-                    && *id == segment
-                {
-                    return read_sectors_from_handle(handle, file, start_sector, out);
-                }
-                let path = self.segment_path(SegmentKind::Undo, segment);
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
-                read_sectors_from_handle(&handle, file, start_sector, out)
+                self.read_segment_sectors(SegmentKind::Undo, segment, start_sector, out)
             }
             other => read_sectors_from_handle(self.fixed_file(other), other, start_sector, out),
         }
@@ -680,38 +714,8 @@ impl Storage for PosixStorage {
 
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
         match file {
-            FileId::BlockSegment(segment) => {
-                if let Some((id, handle)) = &self.active_block
-                    && *id == segment
-                {
-                    let metadata = handle.metadata().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    return Ok(metadata.len());
-                }
-                let path = self.segment_path(SegmentKind::Block, segment);
-                match std::fs::metadata(&path) {
-                    Ok(metadata) => Ok(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-                }
-            }
-            FileId::UndoSegment(segment) => {
-                if let Some((id, handle)) = &self.active_undo
-                    && *id == segment
-                {
-                    let metadata = handle.metadata().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    return Ok(metadata.len());
-                }
-                let path = self.segment_path(SegmentKind::Undo, segment);
-                match std::fs::metadata(&path) {
-                    Ok(metadata) => Ok(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-                }
-            }
+            FileId::BlockSegment(segment) => self.segment_file_bytes(SegmentKind::Block, segment),
+            FileId::UndoSegment(segment) => self.segment_file_bytes(SegmentKind::Undo, segment),
             other => {
                 let metadata = self
                     .fixed_file(other)
@@ -1938,12 +1942,12 @@ impl HeaderStore {
 
             let blk_sectors = pad_bytes_to_sectors(record.raw_block);
             let blk_sector_count = blk_sectors.len() as u32;
-            if blk_sectors_used > 0
-                && blk_sectors_used.saturating_add(blk_sector_count) > self.segment_sectors_max
-            {
-                blk_segment += 1;
-                blk_sectors_used = 0;
-            }
+            (blk_segment, blk_sectors_used) = next_segment_slot(
+                blk_segment,
+                blk_sectors_used,
+                blk_sector_count,
+                self.segment_sectors_max,
+            );
             let blk_start = blk_sectors_used;
             self.storage.write_sectors(
                 FileId::BlockSegment(blk_segment),
@@ -1957,12 +1961,12 @@ impl HeaderStore {
 
             let undo_sectors = pad_bytes_to_sectors(record.raw_undo);
             let undo_sector_count = undo_sectors.len() as u32;
-            if undo_sectors_used > 0
-                && undo_sectors_used.saturating_add(undo_sector_count) > self.segment_sectors_max
-            {
-                undo_segment += 1;
-                undo_sectors_used = 0;
-            }
+            (undo_segment, undo_sectors_used) = next_segment_slot(
+                undo_segment,
+                undo_sectors_used,
+                undo_sector_count,
+                self.segment_sectors_max,
+            );
             let undo_start = undo_sectors_used;
             self.storage.write_sectors(
                 FileId::UndoSegment(undo_segment),
@@ -2346,7 +2350,7 @@ fn read_payload_verified(
     for sector in &sectors {
         let take = remaining.min(SECTOR_SIZE);
         payload.extend_from_slice(&sector.0[..take]);
-        if take < SECTOR_SIZE && !sector.0[take..].iter().all(|&byte| byte == 0) {
+        if !sector.0[take..].iter().all(|&byte| byte == 0) {
             return Err(ReadBlockError::Corrupt);
         }
         remaining -= take;
@@ -2356,6 +2360,14 @@ fn read_payload_verified(
         return Err(ReadBlockError::Corrupt);
     }
     Ok(payload)
+}
+
+fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: u32) -> (u32, u32) {
+    if sectors_used > 0 && sectors_used.saturating_add(needed) > max_sectors {
+        (segment + 1, 0)
+    } else {
+        (segment, sectors_used)
+    }
 }
 
 fn truncate_segment_tail_if_ahead(
@@ -3668,6 +3680,52 @@ mod tests {
                 None
             );
         }
+
+        let min_meta = super::BlockMeta {
+            blk_segment: 0,
+            blk_sector: 0,
+            blk_len: super::BLOCK_RAW_SIZE_MIN,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: super::UNDO_RAW_SIZE_MIN,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0x11; 32],
+            undo_digest: [0x22; 32],
+        };
+        let mut row = [0u8; super::BLOCK_META_ROW_SIZE];
+        min_meta.encode_into(&mut row);
+        assert_eq!(super::BlockMeta::decode(&row), Some(min_meta));
+
+        let max_meta = super::BlockMeta {
+            blk_len: crate::transaction::BLOCK_WEIGHT_MAX as u32,
+            ..min_meta
+        };
+        max_meta.encode_into(&mut row);
+        assert_eq!(super::BlockMeta::decode(&row), Some(max_meta));
+
+        assert_eq!(super::next_segment_slot(0, 0, 5, 4), (0, 0));
+        assert_eq!(super::next_segment_slot(0, 2, 1, 4), (0, 2));
+        assert_eq!(super::next_segment_slot(0, 2, 2, 4), (0, 2));
+        assert_eq!(super::next_segment_slot(0, 3, 2, 4), (1, 0));
+        assert_eq!(super::next_segment_slot(2, 3, 2, 4), (3, 0));
+
+        for orphan in [
+            super::FileId::Superblock,
+            super::FileId::Headers,
+            super::FileId::Reorg,
+            super::FileId::BlockMeta,
+        ] {
+            let mut disk = super::test_support::SimDisk::new();
+            disk.durable_bytes_mut(orphan)
+                .resize(super::SECTOR_SIZE, 0xAA);
+            assert_eq!(
+                open_sim(disk, network).unwrap_err(),
+                super::OpenError::Corrupt(super::CorruptReason::Superblock)
+            );
+        }
     }
 
     #[test]
@@ -3832,23 +3890,238 @@ mod tests {
             super::OpenError::Corrupt(super::CorruptReason::BlockMetaSector)
         );
 
+        let mut truncated_blk_disk = shared.disk().reboot();
+        truncated_blk_disk
+            .durable_bytes_mut(super::FileId::BlockSegment(0))
+            .clear();
+        let (truncated_blk_store, _, _) = open_sim_limit(truncated_blk_disk, network, 4).unwrap();
+        assert_eq!(
+            truncated_blk_store.read_block(std::num::NonZeroUsize::new(1).unwrap()),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            truncated_blk_store.read_block_part(std::num::NonZeroUsize::new(1).unwrap(), 0, 80),
+            Err(super::ReadBlockError::Corrupt)
+        );
+
+        let (io_err_store, _, io_err_shared) =
+            open_sim_limit(shared.disk().reboot(), network, 4).unwrap();
+        io_err_shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            io_err_store.block_meta(std::num::NonZeroUsize::new(1).unwrap()),
+            Err(super::ReadBlockError::Io(_))
+        ));
+        io_err_shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            io_err_store.read_block(std::num::NonZeroUsize::new(36).unwrap()),
+            Err(super::ReadBlockError::Io(_))
+        ));
+        io_err_shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            io_err_store.read_block_part(std::num::NonZeroUsize::new(36).unwrap(), 0, 80),
+            Err(super::ReadBlockError::Io(_))
+        ));
+        io_err_shared.disk().clear_fail();
+        io_err_shared
+            .disk()
+            .durable_bytes_mut(super::FileId::BlockMeta)
+            .clear();
+        assert_eq!(
+            io_err_store.block_meta(std::num::NonZeroUsize::new(1).unwrap()),
+            Err(super::ReadBlockError::Corrupt)
+        );
+
+        let last_before_tail = store
+            .block_meta(std::num::NonZeroUsize::new(36).unwrap())
+            .unwrap();
+        let mut torn_tail_disk = shared.disk().reboot();
+        let meta_committed_len = torn_tail_disk.durable_bytes(super::FileId::BlockMeta).len();
+        let blk_committed_len = torn_tail_disk
+            .durable_bytes(super::FileId::BlockSegment(last_before_tail.blk_segment))
+            .len();
+        let undo_committed_len = torn_tail_disk
+            .durable_bytes(super::FileId::UndoSegment(last_before_tail.undo_segment))
+            .len();
+        torn_tail_disk
+            .durable_bytes_mut(super::FileId::BlockMeta)
+            .extend_from_slice(&[0xEE; super::SECTOR_SIZE]);
+        torn_tail_disk
+            .durable_bytes_mut(super::FileId::BlockSegment(last_before_tail.blk_segment))
+            .extend_from_slice(&[0xEE; super::SECTOR_SIZE]);
+        torn_tail_disk
+            .durable_bytes_mut(super::FileId::UndoSegment(last_before_tail.undo_segment))
+            .extend_from_slice(&[0xEE; super::SECTOR_SIZE]);
+        let (_, _, healed_tail_shared) = open_sim_limit(torn_tail_disk, network, 4).unwrap();
+        assert_eq!(
+            healed_tail_shared
+                .disk()
+                .durable_bytes(super::FileId::BlockMeta)
+                .len(),
+            meta_committed_len
+        );
+        assert_eq!(
+            healed_tail_shared
+                .disk()
+                .durable_bytes(super::FileId::BlockSegment(last_before_tail.blk_segment))
+                .len(),
+            blk_committed_len
+        );
+        assert_eq!(
+            healed_tail_shared
+                .disk()
+                .durable_bytes(super::FileId::UndoSegment(last_before_tail.undo_segment))
+                .len(),
+            undo_committed_len
+        );
+
+        let (mut part_store, _, _) = open_sim_limit(shared.disk().reboot(), network, 4).unwrap();
+        let exact_sector_block = synthetic_payload(0x71, super::SECTOR_SIZE);
+        let two_sector_block = synthetic_payload(0x72, super::SECTOR_SIZE + 1_200);
+        let small_undo = synthetic_payload(0x73, 64);
+        part_store
+            .append_blocks(&[super::BlockRecord {
+                raw_block: &exact_sector_block,
+                raw_undo: &small_undo,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap();
+        let exact_h = std::num::NonZeroUsize::new(37).unwrap();
+        assert_eq!(
+            part_store
+                .read_block_part(exact_h, 0, super::SECTOR_SIZE as u32)
+                .unwrap(),
+            exact_sector_block
+        );
+        part_store
+            .append_blocks(&[super::BlockRecord {
+                raw_block: &two_sector_block,
+                raw_undo: &small_undo,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap();
+        let two_h = std::num::NonZeroUsize::new(38).unwrap();
+        assert_eq!(
+            part_store
+                .read_block_part(two_h, (super::SECTOR_SIZE + 100) as u32, 300)
+                .unwrap(),
+            two_sector_block[super::SECTOR_SIZE + 100..super::SECTOR_SIZE + 400].to_vec()
+        );
+
         store.truncate_blocks_to(36).unwrap();
+        shared.disk().clear_trace();
         store.truncate_blocks_to(33).unwrap();
         assert_eq!(store.blocks_height(), 33);
+        assert!(!shared.disk().ops().iter().any(|op| matches!(
+            op,
+            super::test_support::RecordedOp::Truncate {
+                file: super::FileId::BlockMeta,
+                ..
+            }
+        )));
+
+        store.truncate_blocks_to(21).unwrap();
+        assert_eq!(
+            shared.disk().durable_bytes(super::FileId::BlockMeta).len(),
+            0
+        );
+        let meta_21 = store
+            .block_meta(std::num::NonZeroUsize::new(21).unwrap())
+            .unwrap();
+        assert!(meta_21.blk_end_sector() >= 3);
+        assert_eq!(
+            shared
+                .disk()
+                .durable_bytes(super::FileId::BlockSegment(meta_21.blk_segment))
+                .len(),
+            (meta_21.blk_end_sector() as usize) * super::SECTOR_SIZE
+        );
+        assert_eq!(
+            store
+                .read_block(std::num::NonZeroUsize::new(21).unwrap())
+                .unwrap(),
+            payloads[20].0
+        );
+
         store.truncate_blocks_to(20).unwrap();
         assert_eq!(store.blocks_height(), 20);
-        let (after_trunc, _, trunc_shared) =
+        let (mut after_trunc, _, trunc_shared) =
             open_sim_limit(shared.disk().reboot(), network, 4).unwrap();
         assert_eq!(after_trunc.blocks_height(), 20);
         let last_kept_meta = after_trunc
             .block_meta(std::num::NonZeroUsize::new(20).unwrap())
             .unwrap();
+        assert!(last_kept_meta.undo_end_sector() >= 2);
+        assert_eq!(
+            trunc_shared
+                .disk()
+                .durable_bytes(super::FileId::BlockSegment(last_kept_meta.blk_segment))
+                .len(),
+            (last_kept_meta.blk_end_sector() as usize) * super::SECTOR_SIZE
+        );
+        assert_eq!(
+            trunc_shared
+                .disk()
+                .durable_bytes(super::FileId::UndoSegment(last_kept_meta.undo_segment))
+                .len(),
+            (last_kept_meta.undo_end_sector() as usize) * super::SECTOR_SIZE
+        );
+        assert_eq!(
+            after_trunc
+                .read_block(std::num::NonZeroUsize::new(20).unwrap())
+                .unwrap(),
+            payloads[19].0
+        );
+        assert_eq!(
+            after_trunc
+                .read_undo(std::num::NonZeroUsize::new(20).unwrap())
+                .unwrap(),
+            payloads[19].1
+        );
         assert!(
             trunc_shared
                 .disk()
                 .segment_ids(super::SegmentKind::Block)
                 .into_iter()
                 .all(|id| id <= last_kept_meta.blk_segment)
+        );
+        after_trunc
+            .append_blocks(&[super::BlockRecord {
+                raw_block: &payloads[20].0,
+                raw_undo: &payloads[20].1,
+                tx_count: payloads[20].2,
+                out_count: payloads[20].3,
+            }])
+            .unwrap();
+        assert_eq!(
+            after_trunc
+                .read_block(std::num::NonZeroUsize::new(20).unwrap())
+                .unwrap(),
+            payloads[19].0
+        );
+        let meta_21_after = after_trunc
+            .block_meta(std::num::NonZeroUsize::new(21).unwrap())
+            .unwrap();
+        assert_eq!(
+            meta_21_after.first_tx_num,
+            last_kept_meta.first_tx_num + u64::from(last_kept_meta.tx_count)
+        );
+        assert_eq!(
+            meta_21_after.first_out_num,
+            last_kept_meta.first_out_num + u64::from(last_kept_meta.out_count)
+        );
+        assert_eq!(
+            after_trunc
+                .read_block(std::num::NonZeroUsize::new(21).unwrap())
+                .unwrap(),
+            payloads[20].0
         );
 
         let mut branch = headers[..=10].to_vec();
@@ -3869,6 +4142,61 @@ mod tests {
         assert_eq!(store.blocks_height(), 0);
         let (after_zero, _, _) = open_sim_limit(shared.disk().reboot(), network, 4).unwrap();
         assert_eq!(after_zero.blocks_height(), 0);
+
+        let multi_headers = regtest_chain_headers(100);
+        let (mut multi_store, _, multi_shared) =
+            open_sim_limit(super::test_support::SimDisk::new(), network, 64).unwrap();
+        multi_store
+            .commit(
+                0,
+                &[],
+                &multi_headers[0],
+                &multi_headers[1..],
+                multi_headers[100].hash(),
+                work_of_chain(network, &multi_headers),
+            )
+            .unwrap();
+        let multi_payloads: Vec<(Vec<u8>, Vec<u8>, u32, u32)> = (1..=93usize)
+            .map(|height| {
+                (
+                    synthetic_payload(height as u8, 200 + height),
+                    synthetic_payload((height as u8).wrapping_add(50), 50 + height),
+                    (height % 5 + 1) as u32,
+                    (height % 7 + 1) as u32,
+                )
+            })
+            .collect();
+        let first_31: Vec<_> = multi_payloads[..31]
+            .iter()
+            .map(|(b, u, t, o)| super::BlockRecord {
+                raw_block: b,
+                raw_undo: u,
+                tx_count: *t,
+                out_count: *o,
+            })
+            .collect();
+        multi_store.append_blocks(&first_31).unwrap();
+        let next_62: Vec<_> = multi_payloads[31..93]
+            .iter()
+            .map(|(b, u, t, o)| super::BlockRecord {
+                raw_block: b,
+                raw_undo: u,
+                tx_count: *t,
+                out_count: *o,
+            })
+            .collect();
+        multi_store.append_blocks(&next_62).unwrap();
+        let (reopened_multi, _, _) =
+            open_sim_limit(multi_shared.disk().reboot(), network, 64).unwrap();
+        assert_eq!(reopened_multi.blocks_height(), 93);
+        for (index, (raw_blk, raw_undo, tx_count, out_count)) in multi_payloads.iter().enumerate() {
+            let h = std::num::NonZeroUsize::new(index + 1).unwrap();
+            let meta = reopened_multi.block_meta(h).unwrap();
+            assert_eq!(meta.tx_count, *tx_count);
+            assert_eq!(meta.out_count, *out_count);
+            assert_eq!(meta.blk_len, raw_blk.len() as u32);
+            assert_eq!(meta.undo_len, raw_undo.len() as u32);
+        }
     }
 
     #[test]
@@ -4222,6 +4550,8 @@ mod tests {
             assert_eq!(std::fs::metadata(&headers_path).unwrap().len(), before_len);
 
             store.truncate_blocks_to(2).unwrap();
+            assert!(dir.join("blocks").join("blk00000.dat").exists());
+            assert!(!dir.join("blocks").join("blk00001.dat").exists());
             assert!(!dir.join("blocks").join("blk00004.dat").exists());
 
             let mut branch = headers[..=10].to_vec();
@@ -4262,6 +4592,63 @@ mod tests {
                     .len(),
                 6 * super::SECTOR_SIZE as u64
             );
+        }
+
+        {
+            use super::Storage;
+
+            let mut storage = super::PosixStorage::open(&dir).unwrap();
+            let mut one = [super::Sector::ZERO; 1];
+            let three = [super::Sector::ZERO; 3];
+            for kind in [super::SegmentKind::Block, super::SegmentKind::Undo] {
+                let seg0 = kind.file_id(0);
+                let seg1 = kind.file_id(1);
+                let seg2 = kind.file_id(2);
+                let missing = kind.file_id(98);
+                let loop_seg = kind.file_id(99);
+
+                storage.truncate_sectors(seg0, 0).unwrap();
+                storage.write_sectors(seg0, 0, &three).unwrap();
+                storage.write_sectors(seg1, 0, &one).unwrap();
+                storage.write_sectors(seg2, 0, &one).unwrap();
+
+                assert_eq!(
+                    storage.file_bytes(seg0).unwrap(),
+                    3 * super::SECTOR_SIZE as u64
+                );
+                assert_eq!(storage.file_bytes(seg1).unwrap(), super::SECTOR_SIZE as u64);
+                assert_eq!(storage.file_bytes(missing).unwrap(), 0);
+
+                let missing_err = storage.read_sectors(missing, 0, &mut one).unwrap_err();
+                assert_eq!(missing_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+                let loop_path = dir
+                    .join(kind.dir_name())
+                    .join(format!("{}00099.dat", kind.file_prefix()));
+                std::os::unix::fs::symlink(loop_path.file_name().unwrap(), &loop_path).unwrap();
+                let loop_read_err = storage.read_sectors(loop_seg, 0, &mut one).unwrap_err();
+                assert_ne!(loop_read_err.kind(), std::io::ErrorKind::UnexpectedEof);
+                let loop_meta_err = storage.file_bytes(loop_seg).unwrap_err();
+                assert_ne!(loop_meta_err.kind(), std::io::ErrorKind::NotFound);
+                std::fs::remove_file(&loop_path).unwrap();
+
+                storage.remove_segments_above(kind, 0).unwrap();
+                assert!(
+                    dir.join(kind.dir_name())
+                        .join(format!("{}00000.dat", kind.file_prefix()))
+                        .exists()
+                );
+                assert!(
+                    !dir.join(kind.dir_name())
+                        .join(format!("{}00001.dat", kind.file_prefix()))
+                        .exists()
+                );
+                assert!(
+                    !dir.join(kind.dir_name())
+                        .join(format!("{}00002.dat", kind.file_prefix()))
+                        .exists()
+                );
+            }
         }
 
         std::fs::remove_dir_all(&dir).unwrap();

@@ -1223,6 +1223,17 @@ mod tests {
         assert_eq!(checked.height(), height);
         assert_eq!(checked.position().hash(), block.header.hash());
         assert_eq!(checked.transactions_count().get(), 3);
+        let expected_outputs = {
+            let txs = block.transactions.as_ref().unwrap();
+            let rest_outputs: usize = txs
+                .rest
+                .iter()
+                .map(|transaction| transaction.outputs().len())
+                .sum();
+            assert!(rest_outputs >= 1);
+            (txs.first.outputs().len() + rest_outputs) as u32
+        };
+        assert_eq!(checked.outputs_count(), expected_outputs);
 
         let genesis = crate::fixtures::block(crate::fixtures::REGTEST_GENESIS_BLOCK);
         assert_eq!(genesis.header, REGTEST.genesis());
