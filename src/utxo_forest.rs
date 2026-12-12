@@ -20,7 +20,7 @@ const TABLE_MAGIC: [u8; 4] = *b"ELOT";
 
 const TABLE_VERSION: u32 = 1;
 
-const TABLE_HEADER_SIZE: usize = 20;
+const TABLE_HEADER_SIZE: usize = 24;
 
 const TABLE_CHECKSUM_SIZE: usize = 32;
 
@@ -32,6 +32,8 @@ const TABLE_TAG_COIN: u8 = 1;
 
 const OUTPOINT_ENCODED_SIZE: usize = 36;
 
+const TABLE_ENTRY_ENCODED_SIZE_MIN: usize = OUTPOINT_ENCODED_SIZE + 1;
+
 const COIN_FIXED_ENCODED_SIZE: usize = 18;
 
 const NURSERY_TOMBSTONE_BYTES: usize = 64;
@@ -41,6 +43,7 @@ const NURSERY_COIN_FIXED_BYTES: usize = 96;
 const COMPACTION_TABLES_MAX: usize = 64;
 
 const _: () = assert!(usize::BITS >= u32::BITS);
+const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(OUT_NUM_BYTES == 5);
 const _: () = assert!(OUT_NUM_MAX == 0x00ff_ffff_ffff);
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MIN.is_power_of_two());
@@ -48,9 +51,10 @@ const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX.is_power_of_two());
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MIN < FILTER_SEGMENT_LENGTH_MAX);
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX < FILTER_ARRAY_LENGTH_MAX);
 const _: () = assert!(TABLE_ENTRIES_MAX <= FILTER_KEYS_MAX);
-const _: () = assert!(TABLE_HEADER_SIZE == 4 + 4 * size_of::<u32>());
+const _: () = assert!(TABLE_HEADER_SIZE == 4 + 3 * size_of::<u32>() + size_of::<u64>());
 const _: () = assert!(FILTER_HEADER_SIZE == size_of::<u64>() + 2 * size_of::<u32>());
 const _: () = assert!(OUTPOINT_ENCODED_SIZE == 32 + size_of::<u32>());
+const _: () = assert!(TABLE_ENTRY_ENCODED_SIZE_MIN == 37);
 const _: () =
     assert!(COIN_FIXED_ENCODED_SIZE == size_of::<i64>() + size_of::<u32>() + 1 + OUT_NUM_BYTES);
 const _: () = assert!(NURSERY_TOMBSTONE_BYTES > 0);
@@ -58,17 +62,16 @@ const _: () = assert!(NURSERY_COIN_FIXED_BYTES > NURSERY_TOMBSTONE_BYTES);
 
 fn u32_to_usize(value: u32) -> usize {
     const { assert!(usize::BITS >= u32::BITS) };
-    match usize::try_from(value) {
-        Ok(converted) => converted,
-        Err(_) => unreachable!(),
-    }
+    usize::try_from(value).expect("u32 fits in usize")
 }
 
 fn usize_to_u32(value: usize) -> u32 {
-    match u32::try_from(value) {
-        Ok(converted) => converted,
-        Err(_) => panic!("usize value exceeds u32::MAX"),
-    }
+    u32::try_from(value).expect("usize value exceeds u32::MAX")
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    const { assert!(usize::BITS <= u64::BITS) };
+    u64::try_from(value).expect("usize fits in u64")
 }
 
 fn mix64(mut value: u64) -> u64 {
@@ -77,9 +80,9 @@ fn mix64(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-pub(crate) fn outpoint_key_hash(outpoint: crate::transaction::OutPoint) -> u64 {
-    assert!(!outpoint.is_null());
-    let bytes = outpoint.txid.as_byte_array();
+pub(crate) fn outpoint_key_hash(outpoint: crate::transaction::NonNullOutPoint) -> u64 {
+    let raw = outpoint.outpoint();
+    let bytes = raw.txid.as_byte_array();
     let w0 = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
@@ -96,7 +99,7 @@ pub(crate) fn outpoint_key_hash(outpoint: crate::transaction::OutPoint) -> u64 {
     let h1 = mix64(h0 ^ w1);
     let h2 = mix64(h1 ^ w2);
     let h3 = mix64(h2 ^ w3);
-    mix64(h3 ^ u64::from(outpoint.vout))
+    mix64(h3 ^ u64::from(raw.vout))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -209,6 +212,7 @@ impl ForestCoin {
     }
 
     fn decode_coin(input: &mut &[u8]) -> Result<ForestCoin, TableError> {
+        let start_len = input.len();
         let raw_value = i64::decode(input).map_err(TableError::Serialize)?;
         let value = crate::transaction::Amount::from_satoshis(raw_value)
             .map_err(|_| TableError::InvalidAmount(raw_value))?;
@@ -228,6 +232,13 @@ impl ForestCoin {
                 .map_err(TableError::Serialize)?;
         let script_pubkey = crate::transaction::SpendableScript::new(raw_script)
             .map_err(|_| TableError::UnspendableScript)?;
+        let script_len = script_pubkey.as_slice().len();
+        assert_eq!(
+            start_len - input.len(),
+            COIN_FIXED_ENCODED_SIZE
+                + crate::serialize::compact_size_length(script_len)
+                + script_len
+        );
         Ok(ForestCoin::new(
             value,
             script_pubkey,
@@ -295,23 +306,16 @@ impl std::error::Error for FilterError {}
 fn high_mul_u32(hash: u64, factor: u32) -> u32 {
     assert!(factor > 0);
     let product = u128::from(hash) * u128::from(factor);
-    let result = match u32::try_from(product >> 64) {
-        Ok(value) => value,
-        Err(_) => unreachable!(),
-    };
+    let result = u32::try_from(product >> 64).expect("high product fits in u32");
     assert!(result < factor);
     result
 }
 
 fn mask_u64_to_u32(value: u64, mask: u32) -> u32 {
     let masked = value & u64::from(mask);
-    match u32::try_from(masked) {
-        Ok(converted) => {
-            assert!(converted <= mask);
-            converted
-        }
-        Err(_) => unreachable!(),
-    }
+    let converted = u32::try_from(masked).expect("masked value fits in u32");
+    assert!(converted <= mask);
+    converted
 }
 
 fn fingerprint8(hash: u64) -> u8 {
@@ -336,10 +340,7 @@ fn calculate_filter_layout(size: u32) -> (u32, u32, u32) {
         let factor_per_mille = (875 + 5000 / log2).max(1125);
         let scaled = u64::from(size) * u64::from(factor_per_mille);
         let rounded = scaled.div_ceil(1000);
-        match u32::try_from(rounded) {
-            Ok(value) => value,
-            Err(_) => unreachable!(),
-        }
+        u32::try_from(rounded).expect("filter capacity fits in u32")
     };
     let total_segments = capacity.div_ceil(segment_length).max(3);
     let segment_count = total_segments - 2;
@@ -351,19 +352,14 @@ fn calculate_filter_layout(size: u32) -> (u32, u32, u32) {
     (segment_length, segment_count_length, array_length)
 }
 
-fn hashes_for(
-    hash: u64,
-    segment_length: u32,
-    segment_length_mask: u32,
-    segment_count_length: u32,
-) -> (usize, usize, usize) {
+fn hashes_for(hash: u64, segment_length: u32, segment_count_length: u32) -> (usize, usize, usize) {
     assert!(segment_length >= FILTER_SEGMENT_LENGTH_MIN);
     assert!(segment_length <= FILTER_SEGMENT_LENGTH_MAX);
     assert!(segment_length.is_power_of_two());
-    assert_eq!(segment_length_mask, segment_length - 1);
     assert!(segment_count_length >= segment_length);
     assert!(segment_count_length.is_multiple_of(segment_length));
 
+    let segment_length_mask = segment_length - 1;
     let h0 = high_mul_u32(hash, segment_count_length);
     let h1 = (h0 + segment_length) ^ mask_u64_to_u32(hash >> 18, segment_length_mask);
     let h2 = (h0 + segment_length * 2) ^ mask_u64_to_u32(hash, segment_length_mask);
@@ -375,18 +371,30 @@ fn hashes_for(
     (u32_to_usize(h0), u32_to_usize(h1), u32_to_usize(h2))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashSlot {
+    H0,
+    H1,
+    H2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BinaryFuse8Inner {
+    Empty,
+    Populated {
+        seed: u64,
+        segment_length: u32,
+        segment_count_length: u32,
+        fingerprints: Vec<u8>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
 )]
-pub(crate) struct BinaryFuse8 {
-    seed: u64,
-    segment_length: u32,
-    segment_length_mask: u32,
-    segment_count_length: u32,
-    fingerprints: Vec<u8>,
-}
+pub(crate) struct BinaryFuse8(BinaryFuse8Inner);
 
 #[cfg_attr(
     not(test),
@@ -404,26 +412,19 @@ impl BinaryFuse8 {
         unique_keys.sort_unstable();
         unique_keys.dedup();
         if unique_keys.is_empty() {
-            return Ok(BinaryFuse8 {
-                seed: 0,
-                segment_length: 0,
-                segment_length_mask: 0,
-                segment_count_length: 0,
-                fingerprints: Vec::new(),
-            });
+            return Ok(BinaryFuse8(BinaryFuse8Inner::Empty));
         }
 
         let key_count = usize_to_u32(unique_keys.len());
         let (segment_length, segment_count_length, array_length_u32) =
             calculate_filter_layout(key_count);
-        let segment_length_mask = segment_length - 1;
         let array_length = u32_to_usize(array_length_u32);
 
         let mut t2count = vec![0u32; array_length];
         let mut t2hash = vec![0u64; array_length];
         let mut alone = Vec::with_capacity(array_length);
         let mut reverse_order = Vec::with_capacity(unique_keys.len());
-        let mut reverse_h = Vec::with_capacity(unique_keys.len());
+        let mut reverse_slot = Vec::with_capacity(unique_keys.len());
 
         for attempt in 0..attempts_max {
             let seed = mix64(u64::from(attempt) + 0x9e37_79b9_7f4a_7c15);
@@ -431,16 +432,11 @@ impl BinaryFuse8 {
             t2hash.fill(0);
             alone.clear();
             reverse_order.clear();
-            reverse_h.clear();
+            reverse_slot.clear();
 
             for &key in &unique_keys {
                 let hash = mix64(key.wrapping_add(seed));
-                let (h0, h1, h2) = hashes_for(
-                    hash,
-                    segment_length,
-                    segment_length_mask,
-                    segment_count_length,
-                );
+                let (h0, h1, h2) = hashes_for(hash, segment_length, segment_count_length);
                 for slot in [h0, h1, h2] {
                     t2count[slot] += 1;
                     t2hash[slot] ^= hash;
@@ -463,22 +459,17 @@ impl BinaryFuse8 {
                 }
                 assert_eq!(t2count[slot], 1);
                 let hash = t2hash[slot];
-                let (h0, h1, h2) = hashes_for(
-                    hash,
-                    segment_length,
-                    segment_length_mask,
-                    segment_count_length,
-                );
+                let (h0, h1, h2) = hashes_for(hash, segment_length, segment_count_length);
                 let found = if slot == h0 {
-                    0u8
+                    HashSlot::H0
                 } else if slot == h1 {
-                    1u8
+                    HashSlot::H1
                 } else {
                     assert_eq!(slot, h2);
-                    2u8
+                    HashSlot::H2
                 };
                 reverse_order.push(hash);
-                reverse_h.push(found);
+                reverse_slot.push(found);
 
                 for neighbor in [h0, h1, h2] {
                     assert!(t2count[neighbor] >= 1);
@@ -495,29 +486,22 @@ impl BinaryFuse8 {
                 let mut fingerprints = vec![0u8; array_length];
                 for index in (0..reverse_order.len()).rev() {
                     let hash = reverse_order[index];
-                    let found = reverse_h[index];
-                    let (h0, h1, h2) = hashes_for(
-                        hash,
-                        segment_length,
-                        segment_length_mask,
-                        segment_count_length,
-                    );
+                    let found = reverse_slot[index];
+                    let (h0, h1, h2) = hashes_for(hash, segment_length, segment_count_length);
                     let fp = fingerprint8(hash);
                     match found {
-                        0 => fingerprints[h0] = fp ^ fingerprints[h1] ^ fingerprints[h2],
-                        1 => fingerprints[h1] = fp ^ fingerprints[h0] ^ fingerprints[h2],
-                        2 => fingerprints[h2] = fp ^ fingerprints[h0] ^ fingerprints[h1],
-                        _ => unreachable!(),
+                        HashSlot::H0 => fingerprints[h0] = fp ^ fingerprints[h1] ^ fingerprints[h2],
+                        HashSlot::H1 => fingerprints[h1] = fp ^ fingerprints[h0] ^ fingerprints[h2],
+                        HashSlot::H2 => fingerprints[h2] = fp ^ fingerprints[h0] ^ fingerprints[h1],
                     }
                 }
 
-                let filter = BinaryFuse8 {
+                let filter = BinaryFuse8(BinaryFuse8Inner::Populated {
                     seed,
                     segment_length,
-                    segment_length_mask,
                     segment_count_length,
                     fingerprints,
-                };
+                });
                 for &key in &unique_keys {
                     assert!(filter.contains(key));
                 }
@@ -529,64 +513,68 @@ impl BinaryFuse8 {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        if self.fingerprints.is_empty() {
-            assert_eq!(self.seed, 0);
-            assert_eq!(self.segment_length, 0);
-            assert_eq!(self.segment_length_mask, 0);
-            assert_eq!(self.segment_count_length, 0);
-            true
-        } else {
-            assert!(self.segment_length >= FILTER_SEGMENT_LENGTH_MIN);
-            false
-        }
+        matches!(self.0, BinaryFuse8Inner::Empty)
     }
 
     pub(crate) fn fingerprints_len(&self) -> usize {
-        self.fingerprints.len()
+        match &self.0 {
+            BinaryFuse8Inner::Empty => 0,
+            BinaryFuse8Inner::Populated { fingerprints, .. } => fingerprints.len(),
+        }
     }
 
     pub(crate) fn contains(&self, key: u64) -> bool {
-        if self.fingerprints.is_empty() {
+        let BinaryFuse8Inner::Populated {
+            seed,
+            segment_length,
+            segment_count_length,
+            fingerprints,
+        } = &self.0
+        else {
             return false;
-        }
-        let hash = mix64(key.wrapping_add(self.seed));
-        let (h0, h1, h2) = hashes_for(
-            hash,
-            self.segment_length,
-            self.segment_length_mask,
-            self.segment_count_length,
+        };
+        assert_eq!(
+            fingerprints.len(),
+            u32_to_usize(*segment_count_length + *segment_length * 2)
         );
+        let hash = mix64(key.wrapping_add(*seed));
+        let (h0, h1, h2) = hashes_for(hash, *segment_length, *segment_count_length);
         let fp = fingerprint8(hash);
-        (self.fingerprints[h0] ^ self.fingerprints[h1] ^ self.fingerprints[h2]) == fp
+        (fingerprints[h0] ^ fingerprints[h1] ^ fingerprints[h2]) == fp
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        if self.fingerprints.is_empty() {
-            assert_eq!(self.seed, 0);
-            assert_eq!(self.segment_length, 0);
-            assert_eq!(self.segment_count_length, 0);
-        } else {
-            assert!(self.segment_length >= FILTER_SEGMENT_LENGTH_MIN);
-            assert!(self.segment_length <= FILTER_SEGMENT_LENGTH_MAX);
-            assert!(self.segment_length.is_power_of_two());
-            assert!(self.segment_count_length >= self.segment_length);
-            assert!(
-                self.segment_count_length
-                    .is_multiple_of(self.segment_length)
-            );
-            assert_eq!(
-                self.fingerprints.len(),
-                u32_to_usize(self.segment_count_length + self.segment_length * 2)
-            );
+        match &self.0 {
+            BinaryFuse8Inner::Empty => {
+                0u64.encode(out);
+                0u32.encode(out);
+                0u32.encode(out);
+            }
+            BinaryFuse8Inner::Populated {
+                seed,
+                segment_length,
+                segment_count_length,
+                fingerprints,
+            } => {
+                assert!(*segment_length >= FILTER_SEGMENT_LENGTH_MIN);
+                assert!(*segment_length <= FILTER_SEGMENT_LENGTH_MAX);
+                assert!(segment_length.is_power_of_two());
+                assert!(*segment_count_length >= *segment_length);
+                assert!(segment_count_length.is_multiple_of(*segment_length));
+                assert_eq!(
+                    fingerprints.len(),
+                    u32_to_usize(*segment_count_length + *segment_length * 2)
+                );
+                seed.encode(out);
+                segment_length.encode(out);
+                segment_count_length.encode(out);
+                out.extend_from_slice(fingerprints);
+            }
         }
-        self.seed.encode(out);
-        self.segment_length.encode(out);
-        self.segment_count_length.encode(out);
-        out.extend_from_slice(&self.fingerprints);
         assert_eq!(
             out.len() - start,
-            FILTER_HEADER_SIZE + self.fingerprints.len()
+            FILTER_HEADER_SIZE + self.fingerprints_len()
         );
     }
 
@@ -604,13 +592,7 @@ impl BinaryFuse8 {
             if !input.is_empty() {
                 return Err(FilterError::TrailingBytes);
             }
-            return Ok(BinaryFuse8 {
-                seed: 0,
-                segment_length: 0,
-                segment_length_mask: 0,
-                segment_count_length: 0,
-                fingerprints: Vec::new(),
-            });
+            return Ok(BinaryFuse8(BinaryFuse8Inner::Empty));
         }
 
         if !(FILTER_SEGMENT_LENGTH_MIN..=FILTER_SEGMENT_LENGTH_MAX).contains(&segment_length)
@@ -630,10 +612,8 @@ impl BinaryFuse8 {
         if array_length_u64 > u64::from(FILTER_ARRAY_LENGTH_MAX) {
             return Err(FilterError::ArrayTooLarge(array_length_u64));
         }
-        let array_length = u32_to_usize(match u32::try_from(array_length_u64) {
-            Ok(value) => value,
-            Err(_) => unreachable!(),
-        });
+        let array_length =
+            u32_to_usize(u32::try_from(array_length_u64).expect("array length fits in u32"));
 
         let Some((fingerprints_slice, rest)) = input.split_at_checked(array_length) else {
             return Err(FilterError::UnexpectedEnd);
@@ -643,13 +623,12 @@ impl BinaryFuse8 {
         }
 
         assert_eq!(bytes.len(), FILTER_HEADER_SIZE + array_length);
-        Ok(BinaryFuse8 {
+        Ok(BinaryFuse8(BinaryFuse8Inner::Populated {
             seed,
             segment_length,
-            segment_length_mask: segment_length - 1,
             segment_count_length,
             fingerprints: fingerprints_slice.to_vec(),
-        })
+        }))
     }
 }
 
@@ -669,7 +648,7 @@ pub(crate) enum TableValue {
     expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
 )]
 pub(crate) struct TableEntry {
-    outpoint: crate::transaction::OutPoint,
+    outpoint: crate::transaction::NonNullOutPoint,
     value: TableValue,
 }
 
@@ -678,13 +657,14 @@ pub(crate) struct TableEntry {
     expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
 )]
 impl TableEntry {
-    pub(crate) fn new(outpoint: crate::transaction::OutPoint, value: TableValue) -> TableEntry {
-        assert!(!outpoint.is_null());
+    pub(crate) fn new(
+        outpoint: crate::transaction::NonNullOutPoint,
+        value: TableValue,
+    ) -> TableEntry {
         TableEntry { outpoint, value }
     }
 
-    pub(crate) fn outpoint(&self) -> crate::transaction::OutPoint {
-        assert!(!self.outpoint.is_null());
+    pub(crate) fn outpoint(&self) -> crate::transaction::NonNullOutPoint {
         self.outpoint
     }
 
@@ -731,10 +711,34 @@ pub(crate) enum NurseryLookup<'a> {
     not(test),
     expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
 )]
+pub(crate) struct OverwrittenCoin {
+    pub(crate) outpoint: crate::transaction::NonNullOutPoint,
+    pub(crate) previous: ForestCoin,
+    pub(crate) replacement: ForestCoin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
+)]
 pub(crate) struct BlockChanges {
-    pub(crate) created: Vec<(crate::transaction::OutPoint, ForestCoin)>,
-    pub(crate) spent: Vec<(crate::transaction::OutPoint, ForestCoin)>,
-    pub(crate) overwritten: Vec<(crate::transaction::OutPoint, ForestCoin, ForestCoin)>,
+    pub(crate) created: Vec<(crate::transaction::NonNullOutPoint, ForestCoin)>,
+    pub(crate) spent: Vec<(crate::transaction::NonNullOutPoint, ForestCoin)>,
+    pub(crate) overwritten: Vec<OverwrittenCoin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreatedUndo {
+    outpoint: crate::transaction::NonNullOutPoint,
+    previous_slot: Option<NurserySlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RestoredCoinUndo {
+    outpoint: crate::transaction::NonNullOutPoint,
+    previous_coin: ForestCoin,
+    previous_slot: Option<NurserySlot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -745,17 +749,9 @@ pub(crate) struct BlockChanges {
 pub(crate) struct NurseryBlockUndo {
     flush_count_at_apply: u64,
     generation_applied: u64,
-    created: Vec<(crate::transaction::OutPoint, Option<NurserySlot>)>,
-    spent: Vec<(
-        crate::transaction::OutPoint,
-        ForestCoin,
-        Option<NurserySlot>,
-    )>,
-    overwritten: Vec<(
-        crate::transaction::OutPoint,
-        ForestCoin,
-        Option<NurserySlot>,
-    )>,
+    created: Vec<CreatedUndo>,
+    spent: Vec<RestoredCoinUndo>,
+    overwritten: Vec<RestoredCoinUndo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,7 +764,7 @@ pub(crate) struct Nursery {
     bytes_used: usize,
     generation: u64,
     flush_count: u64,
-    entries: std::collections::BTreeMap<crate::transaction::OutPoint, NurserySlot>,
+    entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, NurserySlot>,
 }
 
 #[cfg_attr(
@@ -811,8 +807,7 @@ impl Nursery {
         self.generation
     }
 
-    pub(crate) fn get(&self, outpoint: crate::transaction::OutPoint) -> NurseryLookup<'_> {
-        assert!(!outpoint.is_null());
+    pub(crate) fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> NurseryLookup<'_> {
         match self.entries.get(&outpoint) {
             Some(slot) => match &slot.state {
                 NurseryState::Fresh(coin) | NurseryState::Dirty(coin) => NurseryLookup::Coin(coin),
@@ -824,32 +819,32 @@ impl Nursery {
 
     fn set_slot(
         &mut self,
-        outpoint: crate::transaction::OutPoint,
+        outpoint: crate::transaction::NonNullOutPoint,
         next: Option<NurserySlot>,
     ) -> Option<NurserySlot> {
-        assert!(!outpoint.is_null());
+        let added = next.as_ref().map(|slot| slot.state.memory_bytes());
         let previous = match next {
-            Some(slot) => {
-                let added = slot.state.memory_bytes();
-                let prev = self.entries.insert(outpoint, slot);
-                self.bytes_used = match self.bytes_used.checked_add(added) {
-                    Some(total) => total,
-                    None => panic!("nursery byte accounting overflow"),
-                };
-                prev
-            }
+            Some(slot) => self.entries.insert(outpoint, slot),
             None => self.entries.remove(&outpoint),
         };
         if let Some(prev) = &previous {
             let removed = prev.state.memory_bytes();
-            self.bytes_used = match self.bytes_used.checked_sub(removed) {
-                Some(total) => total,
-                None => panic!("nursery byte accounting underflow"),
-            };
+            self.bytes_used = self
+                .bytes_used
+                .checked_sub(removed)
+                .expect("nursery byte accounting underflow");
         }
+        if let Some(added_bytes) = added {
+            self.bytes_used = self
+                .bytes_used
+                .checked_add(added_bytes)
+                .expect("nursery byte accounting overflow");
+        }
+        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
         previous
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn assert_bytes_consistent(&self) {
         let computed: usize = self
             .entries
@@ -862,22 +857,19 @@ impl Nursery {
     pub(crate) fn apply_block(&mut self, block: BlockChanges) -> NurseryBlockUndo {
         let mut touched = std::collections::BTreeSet::new();
         for (outpoint, _) in &block.created {
-            assert!(!outpoint.is_null());
             assert!(touched.insert(*outpoint));
         }
         for (outpoint, _) in &block.spent {
-            assert!(!outpoint.is_null());
             assert!(touched.insert(*outpoint));
         }
-        for (outpoint, _, _) in &block.overwritten {
-            assert!(!outpoint.is_null());
-            assert!(touched.insert(*outpoint));
+        for item in &block.overwritten {
+            assert!(touched.insert(item.outpoint));
         }
 
-        let next_generation = match self.generation.checked_add(1) {
-            Some(value) => value,
-            None => panic!("nursery generation overflow"),
-        };
+        let next_generation = self
+            .generation
+            .checked_add(1)
+            .expect("nursery generation overflow");
         self.generation = next_generation;
         let flush_count_at_apply = self.flush_count;
 
@@ -892,26 +884,29 @@ impl Nursery {
                     }
                 },
             };
-            let previous = self.set_slot(
+            let previous_slot = self.set_slot(
                 outpoint,
                 Some(NurserySlot {
                     state: next_state,
                     generation: next_generation,
                 }),
             );
-            undo_created.push((outpoint, previous));
+            undo_created.push(CreatedUndo {
+                outpoint,
+                previous_slot,
+            });
         }
 
         let mut undo_spent = Vec::with_capacity(block.spent.len());
-        for (outpoint, prev_coin) in block.spent {
+        for (outpoint, previous_coin) in block.spent {
             let next_slot = match self.entries.get(&outpoint) {
                 Some(slot) => match &slot.state {
                     NurseryState::Fresh(existing) => {
-                        assert_eq!(existing, &prev_coin);
+                        assert_eq!(existing, &previous_coin);
                         None
                     }
                     NurseryState::Dirty(existing) => {
-                        assert_eq!(existing, &prev_coin);
+                        assert_eq!(existing, &previous_coin);
                         Some(NurserySlot {
                             state: NurseryState::Tombstone,
                             generation: next_generation,
@@ -924,36 +919,46 @@ impl Nursery {
                     generation: next_generation,
                 }),
             };
-            let previous = self.set_slot(outpoint, next_slot);
-            undo_spent.push((outpoint, prev_coin, previous));
+            let previous_slot = self.set_slot(outpoint, next_slot);
+            undo_spent.push(RestoredCoinUndo {
+                outpoint,
+                previous_coin,
+                previous_slot,
+            });
         }
 
         let mut undo_overwritten = Vec::with_capacity(block.overwritten.len());
-        for (outpoint, prev_coin, new_coin) in block.overwritten {
-            let next_state = match self.entries.get(&outpoint) {
+        for item in block.overwritten {
+            let next_state = match self.entries.get(&item.outpoint) {
                 Some(slot) => match &slot.state {
                     NurseryState::Fresh(existing) => {
-                        assert_eq!(existing, &prev_coin);
-                        NurseryState::Fresh(new_coin)
+                        assert_eq!(existing, &item.previous);
+                        NurseryState::Fresh(item.replacement)
                     }
                     NurseryState::Dirty(existing) => {
-                        assert_eq!(existing, &prev_coin);
-                        NurseryState::Dirty(new_coin)
+                        assert_eq!(existing, &item.previous);
+                        NurseryState::Dirty(item.replacement)
                     }
                     NurseryState::Tombstone => panic!("attempted to overwrite a spent coin"),
                 },
-                None => NurseryState::Dirty(new_coin),
+                None => NurseryState::Dirty(item.replacement),
             };
-            let previous = self.set_slot(
-                outpoint,
+            let previous_slot = self.set_slot(
+                item.outpoint,
                 Some(NurserySlot {
                     state: next_state,
                     generation: next_generation,
                 }),
             );
-            undo_overwritten.push((outpoint, prev_coin, previous));
+            undo_overwritten.push(RestoredCoinUndo {
+                outpoint: item.outpoint,
+                previous_coin: item.previous,
+                previous_slot,
+            });
         }
 
+        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+        #[cfg(debug_assertions)]
         self.assert_bytes_consistent();
         NurseryBlockUndo {
             flush_count_at_apply,
@@ -965,25 +970,36 @@ impl Nursery {
     }
 
     pub(crate) fn disconnect_block(&mut self, undo: NurseryBlockUndo) {
-        assert!(self.generation >= undo.generation_applied);
+        assert_eq!(self.generation, undo.generation_applied);
         assert!(self.flush_count >= undo.flush_count_at_apply);
+        self.generation -= 1;
 
         if self.flush_count == undo.flush_count_at_apply {
-            assert_eq!(self.generation, undo.generation_applied);
-            for (outpoint, _, previous) in undo.overwritten.into_iter().rev() {
-                let _ = self.set_slot(outpoint, previous);
+            for item in undo.overwritten.into_iter().rev() {
+                let replaced = self
+                    .set_slot(item.outpoint, item.previous_slot)
+                    .expect("overwritten coin present before flush");
+                assert_eq!(replaced.generation, undo.generation_applied);
+                assert!(!matches!(replaced.state, NurseryState::Tombstone));
             }
-            for (outpoint, _, previous) in undo.spent.into_iter().rev() {
-                let _ = self.set_slot(outpoint, previous);
+            for item in undo.spent.into_iter().rev() {
+                let replaced = self.set_slot(item.outpoint, item.previous_slot);
+                if let Some(slot) = replaced {
+                    assert_eq!(slot.generation, undo.generation_applied);
+                    assert!(matches!(slot.state, NurseryState::Tombstone));
+                }
             }
-            for (outpoint, previous) in undo.created.into_iter().rev() {
-                let _ = self.set_slot(outpoint, previous);
+            for item in undo.created.into_iter().rev() {
+                let replaced = self
+                    .set_slot(item.outpoint, item.previous_slot)
+                    .expect("created coin present before flush");
+                assert_eq!(replaced.generation, undo.generation_applied);
+                assert!(!matches!(replaced.state, NurseryState::Tombstone));
             }
-            self.generation -= 1;
         } else {
             let restore_generation = self.generation;
-            for (outpoint, _) in undo.created {
-                let next_slot = match self.entries.get(&outpoint) {
+            for item in undo.created {
+                let next_slot = match self.entries.get(&item.outpoint) {
                     Some(slot) => match slot.state {
                         NurseryState::Fresh(_) => None,
                         NurseryState::Dirty(_) => Some(NurserySlot {
@@ -999,43 +1015,59 @@ impl Nursery {
                         generation: restore_generation,
                     }),
                 };
-                let _ = self.set_slot(outpoint, next_slot);
-            }
-            for (outpoint, prev_coin, _) in undo.spent {
-                if let Some(slot) = self.entries.get(&outpoint) {
-                    assert!(matches!(slot.state, NurseryState::Tombstone));
-                }
-                let _ = self.set_slot(
-                    outpoint,
-                    Some(NurserySlot {
-                        state: NurseryState::Dirty(prev_coin),
-                        generation: restore_generation,
-                    }),
-                );
-            }
-            for (outpoint, prev_coin, _) in undo.overwritten {
-                if let Some(slot) = self.entries.get(&outpoint) {
+                let replaced = self.set_slot(item.outpoint, next_slot);
+                if let Some(slot) = replaced {
                     assert!(!matches!(slot.state, NurseryState::Tombstone));
                 }
-                let _ = self.set_slot(
-                    outpoint,
+            }
+            for item in undo.spent {
+                let replaced = self.set_slot(
+                    item.outpoint,
                     Some(NurserySlot {
-                        state: NurseryState::Dirty(prev_coin),
+                        state: NurseryState::Dirty(item.previous_coin),
                         generation: restore_generation,
                     }),
                 );
+                if let Some(slot) = replaced {
+                    assert!(matches!(slot.state, NurseryState::Tombstone));
+                }
+            }
+            for item in undo.overwritten {
+                let replaced = self.set_slot(
+                    item.outpoint,
+                    Some(NurserySlot {
+                        state: NurseryState::Dirty(item.previous_coin),
+                        generation: restore_generation,
+                    }),
+                );
+                if let Some(slot) = replaced {
+                    assert!(!matches!(slot.state, NurseryState::Tombstone));
+                }
             }
         }
 
+        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+        #[cfg(debug_assertions)]
         self.assert_bytes_consistent();
     }
 
     pub(crate) fn take_flush_batch(&mut self, flush_bytes_min: usize) -> Vec<TableEntry> {
+        self.take_flush_batch_with_entries_max(flush_bytes_min, TABLE_ENTRIES_MAX)
+    }
+
+    fn take_flush_batch_with_entries_max(
+        &mut self,
+        flush_bytes_min: usize,
+        entries_max: u32,
+    ) -> Vec<TableEntry> {
+        assert!(entries_max > 0);
+        assert!(entries_max <= TABLE_ENTRIES_MAX);
         if self.entries.is_empty() || flush_bytes_min == 0 {
             return Vec::new();
         }
+        let entries_max_usize = u32_to_usize(entries_max);
         let bytes_used_before = self.bytes_used;
-        let mut order: Vec<(u64, crate::transaction::OutPoint)> = self
+        let mut order: Vec<(u64, crate::transaction::NonNullOutPoint)> = self
             .entries
             .iter()
             .map(|(outpoint, slot)| (slot.generation, *outpoint))
@@ -1045,16 +1077,15 @@ impl Nursery {
         let mut batch = Vec::new();
         let mut extracted_bytes: usize = 0;
         for (_, outpoint) in order {
-            if extracted_bytes >= flush_bytes_min {
+            if extracted_bytes >= flush_bytes_min || batch.len() >= entries_max_usize {
                 break;
             }
-            let Some(slot) = self.set_slot(outpoint, None) else {
-                unreachable!();
-            };
-            extracted_bytes = match extracted_bytes.checked_add(slot.state.memory_bytes()) {
-                Some(total) => total,
-                None => panic!("extracted flush bytes overflow"),
-            };
+            let slot = self
+                .set_slot(outpoint, None)
+                .expect("ordered nursery entry must exist");
+            extracted_bytes = extracted_bytes
+                .checked_add(slot.state.memory_bytes())
+                .expect("extracted flush bytes overflow");
             let value = match slot.state {
                 NurseryState::Fresh(coin) | NurseryState::Dirty(coin) => TableValue::Coin(coin),
                 NurseryState::Tombstone => TableValue::Tombstone,
@@ -1063,15 +1094,18 @@ impl Nursery {
         }
 
         assert!(!batch.is_empty());
+        assert!(batch.len() <= entries_max_usize);
         assert_eq!(self.bytes_used + extracted_bytes, bytes_used_before);
-        self.flush_count = match self.flush_count.checked_add(1) {
-            Some(value) => value,
-            None => panic!("nursery flush count overflow"),
-        };
+        self.flush_count = self
+            .flush_count
+            .checked_add(1)
+            .expect("nursery flush count overflow");
         batch.sort_unstable_by_key(TableEntry::outpoint);
         for pair in batch.windows(2) {
             assert!(pair[0].outpoint() < pair[1].outpoint());
         }
+        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+        #[cfg(debug_assertions)]
         self.assert_bytes_consistent();
         batch
     }
@@ -1151,6 +1185,10 @@ pub(crate) enum TableLookup<'a> {
     Miss,
 }
 
+fn decoded_entry_capacity(entry_count: usize, entries_len: usize) -> usize {
+    entry_count.min(entries_len / TABLE_ENTRY_ENCODED_SIZE_MIN)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -1167,11 +1205,20 @@ pub(crate) struct Table {
 )]
 impl Table {
     pub(crate) fn build(entries: Vec<TableEntry>) -> Result<Table, TableError> {
-        assert!(entries.len() <= u32_to_usize(TABLE_ENTRIES_MAX));
+        Table::build_with_entries_max(entries, TABLE_ENTRIES_MAX)
+    }
+
+    fn build_with_entries_max(
+        entries: Vec<TableEntry>,
+        entries_max: u32,
+    ) -> Result<Table, TableError> {
+        assert!(entries_max <= TABLE_ENTRIES_MAX);
+        if entries.len() > u32_to_usize(entries_max) {
+            return Err(TableError::TooManyEntries(entries.len()));
+        }
         let mut keys = Vec::with_capacity(entries.len());
-        let mut previous: Option<crate::transaction::OutPoint> = None;
+        let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
         for entry in &entries {
-            assert!(!entry.outpoint.is_null());
             if let Some(prev) = previous
                 && entry.outpoint <= prev
             {
@@ -1203,8 +1250,7 @@ impl Table {
         &self.filter
     }
 
-    pub(crate) fn get(&self, outpoint: crate::transaction::OutPoint) -> TableLookup<'_> {
-        assert!(!outpoint.is_null());
+    pub(crate) fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> TableLookup<'_> {
         if !self.filter.contains(outpoint_key_hash(outpoint)) {
             return TableLookup::Miss;
         }
@@ -1241,9 +1287,12 @@ impl Table {
 
         let entry_count = usize_to_u32(self.entries.len());
         let filter_len = usize_to_u32(filter_bytes.len());
-        let entries_len = usize_to_u32(entries_bytes.len());
-        let total_size =
-            TABLE_HEADER_SIZE + filter_bytes.len() + entries_bytes.len() + TABLE_CHECKSUM_SIZE;
+        let entries_len = usize_to_u64(entries_bytes.len());
+        let total_size = TABLE_HEADER_SIZE
+            .checked_add(filter_bytes.len())
+            .and_then(|size| size.checked_add(entries_bytes.len()))
+            .and_then(|size| size.checked_add(TABLE_CHECKSUM_SIZE))
+            .expect("encoded table size fits in usize");
 
         let mut out = Vec::with_capacity(total_size);
         TABLE_MAGIC.encode(&mut out);
@@ -1272,10 +1321,9 @@ impl Table {
             return Err(TableError::ChecksumMismatch);
         }
 
-        let Some((header_bytes, header_input)) = body.split_first_chunk::<TABLE_HEADER_SIZE>()
-        else {
-            unreachable!();
-        };
+        let (header_bytes, header_input) = body
+            .split_first_chunk::<TABLE_HEADER_SIZE>()
+            .expect("table body is at least TABLE_HEADER_SIZE bytes");
         let magic = [
             header_bytes[0],
             header_bytes[1],
@@ -1309,21 +1357,30 @@ impl Table {
             header_bytes[14],
             header_bytes[15],
         ]);
-        let entries_len_u32 = u32::from_le_bytes([
+        let entries_len_u64 = u64::from_le_bytes([
             header_bytes[16],
             header_bytes[17],
             header_bytes[18],
             header_bytes[19],
+            header_bytes[20],
+            header_bytes[21],
+            header_bytes[22],
+            header_bytes[23],
         ]);
         assert_eq!(body.len() - header_input.len(), TABLE_HEADER_SIZE);
 
         let filter_len = u32_to_usize(filter_len_u32);
-        let expected_payload_len = u64::from(filter_len_u32) + u64::from(entries_len_u32);
-        if u64::try_from(header_input.len()) != Ok(expected_payload_len) {
+        let Some(expected_payload_len) = u64::from(filter_len_u32).checked_add(entries_len_u64)
+        else {
+            return Err(TableError::LengthMismatch);
+        };
+        if usize_to_u64(header_input.len()) != expected_payload_len {
             return Err(TableError::LengthMismatch);
         }
 
-        let (filter_slice, mut entries_input) = header_input.split_at(filter_len);
+        let (filter_slice, mut entries_input) = header_input
+            .split_at_checked(filter_len)
+            .expect("filter_len fits within validated payload");
         let filter = BinaryFuse8::decode(filter_slice).map_err(TableError::Filter)?;
 
         let entry_count = u32_to_usize(entry_count_u32);
@@ -1331,14 +1388,14 @@ impl Table {
             return Err(TableError::FilterMismatch);
         }
 
-        let mut entries = Vec::with_capacity(entry_count);
-        let mut previous: Option<crate::transaction::OutPoint> = None;
+        let mut entries =
+            Vec::with_capacity(decoded_entry_capacity(entry_count, entries_input.len()));
+        let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
         for _ in 0..entry_count {
-            let outpoint = crate::transaction::OutPoint::decode(&mut entries_input)
+            let raw_outpoint = crate::transaction::OutPoint::decode(&mut entries_input)
                 .map_err(TableError::Serialize)?;
-            if outpoint.is_null() {
-                return Err(TableError::NullOutPoint);
-            }
+            let outpoint = crate::transaction::NonNullOutPoint::new(raw_outpoint)
+                .ok_or(TableError::NullOutPoint)?;
             if let Some(prev) = previous
                 && outpoint <= prev
             {
@@ -1381,18 +1438,27 @@ pub(crate) enum CompactionMode {
     expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
 )]
 pub(crate) fn compact_tables(tables: &[&Table], mode: CompactionMode) -> Result<Table, TableError> {
+    compact_tables_with_entries_max(tables, mode, TABLE_ENTRIES_MAX)
+}
+
+fn compact_tables_with_entries_max(
+    tables: &[&Table],
+    mode: CompactionMode,
+    entries_max: u32,
+) -> Result<Table, TableError> {
     assert!(tables.len() <= COMPACTION_TABLES_MAX);
+    assert!(entries_max <= TABLE_ENTRIES_MAX);
+    let entries_max_usize = u32_to_usize(entries_max);
     let mut total_entries: usize = 0;
     for table in tables {
-        total_entries = match total_entries.checked_add(table.entries.len()) {
-            Some(total) => total,
-            None => panic!("compaction total entries overflow"),
-        };
+        total_entries = total_entries
+            .checked_add(table.entries.len())
+            .expect("compaction total entries overflow");
     }
 
     let mut cursors = vec![0usize; tables.len()];
     let mut heap: std::collections::BinaryHeap<
-        std::cmp::Reverse<(crate::transaction::OutPoint, usize)>,
+        std::cmp::Reverse<(crate::transaction::NonNullOutPoint, usize)>,
     > = std::collections::BinaryHeap::with_capacity(tables.len());
 
     for (table_index, table) in tables.iter().enumerate() {
@@ -1443,10 +1509,16 @@ pub(crate) fn compact_tables(tables: &[&Table], mode: CompactionMode) -> Result<
 
         match &winning_entry.value {
             TableValue::Coin(coin) => {
+                if merged.len() == entries_max_usize {
+                    return Err(TableError::TooManyEntries(entries_max_usize + 1));
+                }
                 merged.push(TableEntry::new(outpoint, TableValue::Coin(coin.clone())));
             }
             TableValue::Tombstone => match mode {
                 CompactionMode::Intermediate => {
+                    if merged.len() == entries_max_usize {
+                        return Err(TableError::TooManyEntries(entries_max_usize + 1));
+                    }
                     merged.push(TableEntry::new(outpoint, TableValue::Tombstone));
                 }
                 CompactionMode::BottomLevel => {}
@@ -1459,7 +1531,7 @@ pub(crate) fn compact_tables(tables: &[&Table], mode: CompactionMode) -> Result<
     for (cursor, table) in cursors.iter().zip(tables.iter()) {
         assert_eq!(*cursor, table.entries.len());
     }
-    Table::build(merged)
+    Table::build_with_entries_max(merged, entries_max)
 }
 
 #[cfg_attr(
@@ -1468,9 +1540,8 @@ pub(crate) fn compact_tables(tables: &[&Table], mode: CompactionMode) -> Result<
 )]
 pub(crate) fn lookup_tables<'a>(
     tables: &[&'a Table],
-    outpoint: crate::transaction::OutPoint,
+    outpoint: crate::transaction::NonNullOutPoint,
 ) -> Option<&'a ForestCoin> {
-    assert!(!outpoint.is_null());
     for table in tables {
         match table.get(outpoint) {
             TableLookup::Coin(coin) => return Some(coin),
@@ -1488,9 +1559,8 @@ pub(crate) fn lookup_tables<'a>(
 pub(crate) fn lookup_coin<'a>(
     nursery: &'a Nursery,
     tables: &[&'a Table],
-    outpoint: crate::transaction::OutPoint,
+    outpoint: crate::transaction::NonNullOutPoint,
 ) -> Option<&'a ForestCoin> {
-    assert!(!outpoint.is_null());
     match nursery.get(outpoint) {
         NurseryLookup::Coin(coin) => Some(coin),
         NurseryLookup::Spent => None,
@@ -1502,7 +1572,7 @@ pub(crate) fn lookup_coin<'a>(
 mod tests {
     use crate::serialize::Encode;
 
-    fn make_outpoint(tag: u64, vout: u32) -> crate::transaction::OutPoint {
+    fn make_outpoint(tag: u64, vout: u32) -> crate::transaction::NonNullOutPoint {
         let mut bytes = [0u8; 32];
         let a = super::mix64(tag ^ 0x1111_2222_3333_4444).to_le_bytes();
         let b = super::mix64(tag ^ 0x5555_6666_7777_8888).to_le_bytes();
@@ -1516,8 +1586,7 @@ mod tests {
             txid: bitcoin_hashes::sha256d::Hash::from_byte_array(bytes),
             vout,
         };
-        assert!(!outpoint.is_null());
-        outpoint
+        crate::transaction::NonNullOutPoint::new(outpoint).unwrap()
     }
 
     fn make_coin(
@@ -1541,7 +1610,7 @@ mod tests {
         version: u32,
         entry_count: u32,
         filter_len: u32,
-        entries_len: u32,
+        entries_len: u64,
         filter_bytes: &[u8],
         entries_bytes: &[u8],
     ) -> Vec<u8> {
@@ -1628,16 +1697,20 @@ mod tests {
 
     #[test]
     fn outpoint_key_hash_depends_on_every_word_and_vout() {
-        let base = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+        let base_txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let base = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: base_txid,
             vout: 0,
-        };
+        })
+        .unwrap();
         let base_hash = super::outpoint_key_hash(base);
         assert_eq!(base_hash, 0x6c0a_d2fb_c5eb_8514);
-        let non_zero_vout = crate::transaction::OutPoint {
-            txid: base.txid,
-            vout: 0x1234_5678,
-        };
+        let non_zero_vout =
+            crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+                txid: base_txid,
+                vout: 0x1234_5678,
+            })
+            .unwrap();
         assert_eq!(
             super::outpoint_key_hash(non_zero_vout),
             0x4794_2391_0eb4_63a9
@@ -1648,17 +1721,19 @@ mod tests {
         for byte_index in [0usize, 7, 8, 15, 16, 23, 24, 31] {
             let mut txid_bytes = [0x11; 32];
             txid_bytes[byte_index] ^= 0x01;
-            let mutated = crate::transaction::OutPoint {
+            let mutated = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
                 txid: bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes),
                 vout: 0,
-            };
+            })
+            .unwrap();
             assert!(seen.insert(super::outpoint_key_hash(mutated)));
         }
 
-        let vout_one = crate::transaction::OutPoint {
-            txid: base.txid,
+        let vout_one = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: base_txid,
             vout: 1,
-        };
+        })
+        .unwrap();
         assert!(seen.insert(super::outpoint_key_hash(vout_one)));
     }
 
@@ -1765,11 +1840,11 @@ mod tests {
         assert_eq!(reencoded, encoded);
 
         assert_eq!(
-            super::hashes_for(0x0123_4567_89ab_cdef, 16, 15, 64),
+            super::hashes_for(0x0123_4567_89ab_cdef, 16, 64),
             (0, 26, 47)
         );
         assert_eq!(
-            super::hashes_for(0x7777_7777_7777_7777, 16, 15, 64),
+            super::hashes_for(0x7777_7777_7777_7777, 16, 64),
             (29, 32, 58)
         );
         assert_eq!(super::fingerprint8(0x0123_4567_89ab_cdef), 0x88);
@@ -1973,13 +2048,17 @@ mod tests {
         assert_eq!(nursery.get(op4), super::NurseryLookup::Coin(&c4));
         assert_eq!(nursery.get(op_disk), super::NurseryLookup::Spent);
 
-        let flushed_rest = nursery.take_flush_batch(usize::MAX);
-        assert_eq!(flushed_rest.len(), 3);
-        assert!(nursery.is_empty());
-        assert_eq!(nursery.bytes_used(), 0);
+        let flushed_rest = nursery.take_flush_batch_with_entries_max(usize::MAX, 2);
+        assert_eq!(flushed_rest.len(), 2);
+        assert_eq!(nursery.len(), 1);
         for pair in flushed_rest.windows(2) {
             assert!(pair[0].outpoint() < pair[1].outpoint());
         }
+
+        let flushed_final = nursery.take_flush_batch(usize::MAX);
+        assert_eq!(flushed_final.len(), 1);
+        assert!(nursery.is_empty());
+        assert_eq!(nursery.bytes_used(), 0);
     }
 
     #[test]
@@ -2005,7 +2084,11 @@ mod tests {
         let undo2 = nursery.apply_block(super::BlockChanges {
             created: vec![(op2, c2.clone())],
             spent: Vec::new(),
-            overwritten: vec![(op1, c1.clone(), c1_overwrite.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op1,
+                previous: c1.clone(),
+                replacement: c1_overwrite.clone(),
+            }],
         });
         assert_eq!(nursery.get(op1), super::NurseryLookup::Coin(&c1_overwrite));
 
@@ -2026,7 +2109,11 @@ mod tests {
         let undo2 = nursery.apply_block(super::BlockChanges {
             created: vec![(op2, c2.clone())],
             spent: Vec::new(),
-            overwritten: vec![(op1, c1.clone(), c1_overwrite.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op1,
+                previous: c1.clone(),
+                replacement: c1_overwrite.clone(),
+            }],
         });
         let batch2 = nursery.take_flush_batch(usize::MAX);
         let table2 = super::Table::build(batch2).unwrap();
@@ -2045,14 +2132,17 @@ mod tests {
         assert_eq!(super::lookup_coin(&nursery, &tables, op3), Some(&c3));
 
         nursery.disconnect_block(undo3);
+        assert_eq!(nursery.generation(), 2);
         assert_eq!(super::lookup_coin(&nursery, &tables, op2), Some(&c2));
         assert_eq!(super::lookup_coin(&nursery, &tables, op3), None);
 
         nursery.disconnect_block(undo2);
+        assert_eq!(nursery.generation(), 1);
         assert_eq!(super::lookup_coin(&nursery, &tables, op1), Some(&c1));
         assert_eq!(super::lookup_coin(&nursery, &tables, op2), None);
 
         nursery.disconnect_block(undo1);
+        assert_eq!(nursery.generation(), 0);
         assert_eq!(super::lookup_coin(&nursery, &tables, op1), None);
 
         let mut fresh_nursery = super::Nursery::new(10_000);
@@ -2070,6 +2160,7 @@ mod tests {
         assert_eq!(flushed_only_gen1.len(), 1);
         assert_eq!(flushed_only_gen1[0].outpoint(), op1);
         fresh_nursery.disconnect_block(u2);
+        assert_eq!(fresh_nursery.generation(), 1);
         assert_eq!(fresh_nursery.get(op2), super::NurseryLookup::Miss);
         assert!(fresh_nursery.is_empty());
 
@@ -2081,7 +2172,11 @@ mod tests {
         let _ow_fresh = fresh_nursery.apply_block(super::BlockChanges {
             created: Vec::new(),
             spent: Vec::new(),
-            overwritten: vec![(op3, c1.clone(), c1_overwrite.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op3,
+                previous: c1.clone(),
+                replacement: c1_overwrite.clone(),
+            }],
         });
         let _ow_fresh_spend = fresh_nursery.apply_block(super::BlockChanges {
             created: Vec::new(),
@@ -2093,12 +2188,20 @@ mod tests {
         let _ow_disk = fresh_nursery.apply_block(super::BlockChanges {
             created: Vec::new(),
             spent: Vec::new(),
-            overwritten: vec![(op1, c1.clone(), c1_overwrite.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op1,
+                previous: c1.clone(),
+                replacement: c1_overwrite.clone(),
+            }],
         });
         let _ow_dirty = fresh_nursery.apply_block(super::BlockChanges {
             created: Vec::new(),
             spent: Vec::new(),
-            overwritten: vec![(op1, c1_overwrite.clone(), c3.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op1,
+                previous: c1_overwrite.clone(),
+                replacement: c3.clone(),
+            }],
         });
         let _ow_dirty_spend = fresh_nursery.apply_block(super::BlockChanges {
             created: Vec::new(),
@@ -2106,6 +2209,29 @@ mod tests {
             overwritten: Vec::new(),
         });
         assert_eq!(fresh_nursery.get(op1), super::NurseryLookup::Spent);
+    }
+
+    #[test]
+    #[should_panic]
+    fn nursery_disconnect_after_flush_rejects_out_of_order_undo() {
+        let op1 = make_outpoint(101, 0);
+        let op2 = make_outpoint(102, 0);
+        let c1 = make_coin(100, vec![0x51], 1, true, 101);
+        let c2 = make_coin(200, vec![0x52], 2, false, 102);
+
+        let mut nursery = super::Nursery::new(10_000);
+        let undo1 = nursery.apply_block(super::BlockChanges {
+            created: vec![(op1, c1)],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _undo2 = nursery.apply_block(super::BlockChanges {
+            created: vec![(op2, c2)],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+        nursery.disconnect_block(undo1);
     }
 
     #[test]
@@ -2150,6 +2276,12 @@ mod tests {
             super::Table::build(vec![entries[0].clone(), entries[0].clone()]),
             Err(super::TableError::UnsortedOrDuplicateEntries)
         );
+
+        assert_eq!(
+            super::Table::build_with_entries_max(entries.clone(), 2),
+            Err(super::TableError::TooManyEntries(3))
+        );
+        assert!(super::Table::build_with_entries_max(entries.clone(), 3).is_ok());
 
         let table = super::Table::build(entries).unwrap();
         assert!(!table.is_empty());
@@ -2263,6 +2395,42 @@ mod tests {
             Err(super::TableError::LengthMismatch)
         );
 
+        let overflow_length = build_raw_table(
+            super::TABLE_MAGIC,
+            super::TABLE_VERSION,
+            0,
+            filter_len,
+            u64::MAX,
+            &empty_filter_bytes,
+            &[],
+        );
+        assert_eq!(
+            super::Table::decode(&overflow_length),
+            Err(super::TableError::LengthMismatch)
+        );
+
+        assert_eq!(super::decoded_entry_capacity(10, 0), 0);
+        assert_eq!(super::decoded_entry_capacity(10, 36), 0);
+        assert_eq!(super::decoded_entry_capacity(10, 37), 1);
+        assert_eq!(super::decoded_entry_capacity(10, 74), 2);
+        assert_eq!(super::decoded_entry_capacity(2, 1_000), 2);
+
+        let huge_count_empty_entries = build_raw_table(
+            super::TABLE_MAGIC,
+            super::TABLE_VERSION,
+            super::TABLE_ENTRIES_MAX,
+            filter_len,
+            0,
+            &empty_filter_bytes,
+            &[],
+        );
+        assert_eq!(
+            super::Table::decode(&huge_count_empty_entries),
+            Err(super::TableError::Serialize(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+
         let bad_filter = build_raw_table(
             super::TABLE_MAGIC,
             super::TABLE_VERSION,
@@ -2307,7 +2475,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_len,
-            u32::try_from(null_entry_bytes.len()).unwrap(),
+            u64::try_from(null_entry_bytes.len()).unwrap(),
             &empty_filter_bytes,
             &null_entry_bytes,
         );
@@ -2324,7 +2492,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_len,
-            u32::try_from(valid_one_entry_bytes.len()).unwrap(),
+            u64::try_from(valid_one_entry_bytes.len()).unwrap(),
             &empty_filter_bytes,
             &valid_one_entry_bytes,
         );
@@ -2350,7 +2518,7 @@ mod tests {
             super::TABLE_VERSION,
             2,
             u32::try_from(filter_ops_0_1.len()).unwrap(),
-            u32::try_from(unsorted_entries_bytes.len()).unwrap(),
+            u64::try_from(unsorted_entries_bytes.len()).unwrap(),
             &filter_ops_0_1,
             &unsorted_entries_bytes,
         );
@@ -2369,7 +2537,7 @@ mod tests {
             super::TABLE_VERSION,
             2,
             u32::try_from(filter_ops_0_1.len()).unwrap(),
-            u32::try_from(dup_entries_bytes.len()).unwrap(),
+            u64::try_from(dup_entries_bytes.len()).unwrap(),
             &filter_ops_0_1,
             &dup_entries_bytes,
         );
@@ -2392,7 +2560,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_op0_len,
-            u32::try_from(bad_tag_bytes.len()).unwrap(),
+            u64::try_from(bad_tag_bytes.len()).unwrap(),
             &filter_op0,
             &bad_tag_bytes,
         );
@@ -2414,7 +2582,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_op0_len,
-            u32::try_from(bad_amount_bytes.len()).unwrap(),
+            u64::try_from(bad_amount_bytes.len()).unwrap(),
             &filter_op0,
             &bad_amount_bytes,
         );
@@ -2436,7 +2604,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_op0_len,
-            u32::try_from(zero_height_bytes.len()).unwrap(),
+            u64::try_from(zero_height_bytes.len()).unwrap(),
             &filter_op0,
             &zero_height_bytes,
         );
@@ -2458,7 +2626,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_op0_len,
-            u32::try_from(bad_coinbase_bytes.len()).unwrap(),
+            u64::try_from(bad_coinbase_bytes.len()).unwrap(),
             &filter_op0,
             &bad_coinbase_bytes,
         );
@@ -2480,7 +2648,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_op0_len,
-            u32::try_from(op_return_bytes.len()).unwrap(),
+            u64::try_from(op_return_bytes.len()).unwrap(),
             &filter_op0,
             &op_return_bytes,
         );
@@ -2496,7 +2664,7 @@ mod tests {
             super::TABLE_VERSION,
             1,
             filter_op0_len,
-            u32::try_from(trailing_entries_bytes.len()).unwrap(),
+            u64::try_from(trailing_entries_bytes.len()).unwrap(),
             &filter_op0,
             &trailing_entries_bytes,
         );
@@ -2550,7 +2718,7 @@ mod tests {
         let empty = super::compact_tables(&[], super::CompactionMode::BottomLevel).unwrap();
         assert!(empty.is_empty());
 
-        let mut ops: Vec<crate::transaction::OutPoint> =
+        let mut ops: Vec<crate::transaction::NonNullOutPoint> =
             (1..=6u64).map(|tag| make_outpoint(tag, 0)).collect();
         ops.sort();
 
@@ -2610,6 +2778,32 @@ mod tests {
         assert_eq!(bottom.get(ops[4]), super::TableLookup::Coin(&c4));
         assert_eq!(bottom.get(ops[5]), super::TableLookup::Miss);
 
+        assert_eq!(
+            super::compact_tables_with_entries_max(
+                &[&newest, &middle, &oldest],
+                super::CompactionMode::Intermediate,
+                5,
+            ),
+            Err(super::TableError::TooManyEntries(6))
+        );
+        assert_eq!(
+            super::compact_tables_with_entries_max(
+                &[&newest, &middle, &oldest],
+                super::CompactionMode::BottomLevel,
+                3,
+            ),
+            Err(super::TableError::TooManyEntries(4))
+        );
+        assert_eq!(
+            super::compact_tables_with_entries_max(
+                &[&newest, &middle, &oldest],
+                super::CompactionMode::BottomLevel,
+                4,
+            )
+            .unwrap(),
+            bottom
+        );
+
         for op in &ops {
             assert_eq!(
                 super::lookup_tables(&[&newest, &middle, &oldest], *op),
@@ -2629,14 +2823,14 @@ mod tests {
             let mut nursery = super::Nursery::new(512);
             let mut tables: Vec<super::Table> = Vec::new();
             let mut model: std::collections::BTreeMap<
-                crate::transaction::OutPoint,
+                crate::transaction::NonNullOutPoint,
                 super::ForestCoin,
             > = std::collections::BTreeMap::new();
             let mut undo_stack: Vec<(
                 super::NurseryBlockUndo,
-                std::collections::BTreeMap<crate::transaction::OutPoint, super::ForestCoin>,
+                std::collections::BTreeMap<crate::transaction::NonNullOutPoint, super::ForestCoin>,
             )> = Vec::new();
-            let mut all_outpoints: Vec<crate::transaction::OutPoint> = Vec::new();
+            let mut all_outpoints: Vec<crate::transaction::NonNullOutPoint> = Vec::new();
             let mut next_tag: u64 = 1;
             let mut next_out_num: u64 = 0;
             let mut height: u32 = 0;
@@ -2647,7 +2841,7 @@ mod tests {
                     let prev_model = model.clone();
                     height += 1;
 
-                    let live_keys: Vec<crate::transaction::OutPoint> =
+                    let live_keys: Vec<crate::transaction::NonNullOutPoint> =
                         model.keys().copied().collect();
                     let mut touched = std::collections::BTreeSet::new();
 
@@ -2681,7 +2875,11 @@ mod tests {
                             );
                             next_out_num += 1;
                             model.insert(candidate, new_coin.clone());
-                            overwritten.push((candidate, prev_coin, new_coin));
+                            overwritten.push(super::OverwrittenCoin {
+                                outpoint: candidate,
+                                previous: prev_coin,
+                                replacement: new_coin,
+                            });
                         }
                     }
 
@@ -2787,6 +2985,10 @@ mod tests {
                     height -= 1;
                 }
 
+                assert_eq!(
+                    nursery.generation(),
+                    u64::try_from(undo_stack.len()).unwrap()
+                );
                 let table_refs: Vec<&super::Table> = tables.iter().collect();
                 for &op in &all_outpoints {
                     assert_eq!(
