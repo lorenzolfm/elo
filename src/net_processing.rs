@@ -283,7 +283,7 @@ impl<'a> Handshake<'a> {
         chain: &'a mut crate::chain::Chain,
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
-    ) -> (Handshake<'a>, HandshakeOutbound) {
+    ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
         let ours = our_version(peer, timestamp, nonce);
         let mut payload = Vec::new();
         ours.encode(&mut payload);
@@ -291,12 +291,12 @@ impl<'a> Handshake<'a> {
         assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
         assert!(input.is_empty());
 
-        chain.restart_if_below(work_min);
+        chain.restart_if_below(work_min)?;
         if chain.tip().work() < work_min {
             assert_eq!(chain.tip().height(), 0);
         }
 
-        (
+        Ok((
             Handshake {
                 state: State::AwaitingVersion,
                 chain,
@@ -306,7 +306,7 @@ impl<'a> Handshake<'a> {
                 message_count: 0,
             },
             HandshakeOutbound::Version(payload),
-        )
+        ))
     }
 
     pub(crate) fn progress(&self) -> Progress {
@@ -2248,14 +2248,16 @@ pub(crate) mod fuzz {
         let nonce = script.nonce();
         let timestamp = nonce.cast_signed();
         let mut chain = crate::chain::Chain::new(network);
-        let (handshake, outbound) = super::Handshake::start(
+        let Ok((handshake, outbound)) = super::Handshake::start(
             PEER_ADDRESS,
             timestamp,
             nonce,
             &mut chain,
             work_min,
             SCRIPT_SALT,
-        );
+        ) else {
+            panic!("in-memory chain cannot fail storage");
+        };
         machines_start_check(&outbound, timestamp, nonce);
         match handshake_run(&mut script, handshake, nonce) {
             Ok(peer) => peer_run(&mut script, peer, network, work_min_model),
@@ -3950,7 +3952,9 @@ mod tests {
         work_min: crate::pow::Work,
     ) -> super::Handshake<'_> {
         let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
-        super::Handshake::start(peer, 0, 0, chain, work_min, SALT).0
+        super::Handshake::start(peer, 0, 0, chain, work_min, SALT)
+            .unwrap()
+            .0
     }
 
     fn wait(step: Result<super::Step<'_>, super::HandshakeError>) -> super::Handshake<'_> {
@@ -4209,7 +4213,8 @@ mod tests {
             &mut chain,
             crate::pow::chain_work_min(crate::chainparams::Network::Regtest),
             SALT,
-        );
+        )
+        .unwrap();
         let super::HandshakeOutbound::Version(payload) = outbound else {
             panic!("{outbound:?}");
         };

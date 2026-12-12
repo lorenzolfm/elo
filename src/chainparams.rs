@@ -125,6 +125,15 @@ const SEEDS_SIGNET: [&str; 2] = [
 ];
 
 impl Network {
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet4 => "testnet4",
+            Network::Signet => "signet",
+            Network::Regtest => "regtest",
+        }
+    }
+
     pub(crate) const fn magic(self) -> [u8; MAGIC_SIZE] {
         match self {
             Network::Mainnet => [0xf9, 0xbe, 0xb4, 0xd9],

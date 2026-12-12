@@ -1006,6 +1006,137 @@ fn halving_fees_bip68_and_live_reorg_connect_and_disconnect_blocks() {
     assert!(ends.is_empty(), "elo ended the connection: {ends:?}");
 }
 
+#[test]
+fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
+    let bitcoind = Bitcoind::start();
+    bitcoind.cli(&["generatetodescriptor", "60", "raw(51)"]);
+    let hash_60 = bitcoind.cli(&["getblockhash", "60"]);
+    let hash_60 = hash_60.trim_end();
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let hash_1 = hash_1.trim_end();
+    let peer = bitcoind.peer.to_string();
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-datadir-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--metrics",
+            "127.0.0.1:0",
+            "regtest",
+            &peer,
+        ]);
+        let _ = elo.event("metrics", SYNC_TIMEOUT);
+        let _ = elo.tip_at(bitcoind.peer, 60, hash_60);
+        assert_eq!(
+            elo.event("block", SYNC_TIMEOUT),
+            format!(
+                "level=info event=block peer={} height=1 hash={hash_1} transactions=1",
+                bitcoind.peer
+            )
+        );
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--metrics",
+            "127.0.0.1:0",
+            "regtest",
+            &peer,
+        ]);
+        let listen = elo.event("metrics", SYNC_TIMEOUT);
+        let address: std::net::SocketAddr = listen
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _ = elo.tip_at(bitcoind.peer, 60, hash_60);
+        assert_eq!(
+            elo.event("block", SYNC_TIMEOUT),
+            format!(
+                "level=info event=block peer={} height=1 hash={hash_1} transactions=1",
+                bitcoind.peer
+            )
+        );
+
+        let metrics = scrape(address);
+        assert!(
+            metrics.contains("elo_peer_received_messages_total{command=\"headers\"} 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 25\n"),
+            "{metrics}"
+        );
+
+        let mut contender = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let exit = contender
+            .stdout
+            .recv_timeout(END_TIMEOUT)
+            .expect("second elo on locked datadir wrote no exit line");
+        assert!(
+            exit.starts_with(
+                "level=error event=exit reason=\"storage: data directory is locked by another process\""
+            ),
+            "{exit}"
+        );
+        assert_eq!(contender.process.exit_code(), Some(1));
+
+        let stale_45 = bitcoind.cli(&["getblockhash", "45"]);
+        bitcoind.cli(&["invalidateblock", stale_45.trim_end()]);
+        bitcoind.cli(&["generatetodescriptor", "17", "raw(52)"]);
+        let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
+        let hash_61 = hash_61.trim_end();
+        let _ = elo.tip_at(bitcoind.peer, 61, hash_61);
+
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
+    let hash_61 = hash_61.trim_end();
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--metrics",
+            "127.0.0.1:0",
+            "regtest",
+            &peer,
+        ]);
+        let listen = elo.event("metrics", SYNC_TIMEOUT);
+        let address: std::net::SocketAddr = listen
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _ = elo.tip_at(bitcoind.peer, 61, hash_61);
+        let metrics = scrape(address);
+        assert!(
+            metrics.contains("elo_peer_received_messages_total{command=\"headers\"} 1\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 25\n"),
+            "{metrics}"
+        );
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+}
+
 fn array_string<'a>(object: &'a str, field: &str, index: usize) -> &'a str {
     let key = format!("\"{field}\": [");
     let (_, mut rest) = object.split_once(&key).unwrap();

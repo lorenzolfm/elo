@@ -252,6 +252,7 @@ pub enum HandshakeError {
     Transport(crate::transport::Error),
     NetProcessing(crate::net_processing::HandshakeError),
     Salt(std::io::Error),
+    Storage(crate::storage::StorageError),
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -283,6 +284,7 @@ impl std::fmt::Display for HandshakeError {
             HandshakeError::Transport(error) => write!(f, "frame: {error}"),
             HandshakeError::NetProcessing(error) => write!(f, "peer: {error}"),
             HandshakeError::Salt(error) => write!(f, "salt: {RANDOM_SOURCE}: {error}"),
+            HandshakeError::Storage(error) => write!(f, "storage: {error}"),
         }
     }
 }
@@ -306,6 +308,7 @@ pub enum RunError {
     Closed,
     Transport(crate::transport::Error),
     NetProcessing(crate::net_processing::PeerError),
+    Storage(crate::storage::StorageError),
 }
 
 impl std::fmt::Display for RunError {
@@ -318,11 +321,23 @@ impl std::fmt::Display for RunError {
             RunError::Closed => write!(f, "the peer closed the connection"),
             RunError::Transport(error) => write!(f, "frame: {error}"),
             RunError::NetProcessing(error) => write!(f, "peer: {error}"),
+            RunError::Storage(error) => write!(f, "storage: {error}"),
         }
     }
 }
 
 impl std::error::Error for RunError {}
+
+impl From<crate::net_processing::PeerError> for RunError {
+    fn from(error: crate::net_processing::PeerError) -> RunError {
+        match error {
+            crate::net_processing::PeerError::Extend(crate::chain::ExtendError::Storage(error)) => {
+                RunError::Storage(error)
+            }
+            other => RunError::NetProcessing(other),
+        }
+    }
+}
 
 impl From<ReceiveError> for RunError {
     fn from(error: ReceiveError) -> RunError {
@@ -528,7 +543,8 @@ async fn handshake_stream_exchange<'a>(
         chain,
         work_min,
         salt,
-    );
+    )
+    .map_err(HandshakeError::Storage)?;
     metrics.progress(handshake.progress());
     socket
         .send_handshake_outbound(&outbound)
@@ -573,8 +589,7 @@ impl<'a> Connection<'a> {
         } = self;
         loop {
             let now = tokio::time::Instant::now().into_std();
-            let (ticked, tick_outbound, wake) =
-                peer.tick(now, nonce()).map_err(RunError::NetProcessing)?;
+            let (ticked, tick_outbound, wake) = peer.tick(now, nonce()).map_err(RunError::from)?;
             for outbound in tick_outbound.into_outbounds() {
                 run_send(&mut socket, &outbound).await?;
             }
@@ -591,9 +606,7 @@ impl<'a> Connection<'a> {
                     continue;
                 }
             };
-            let received = ticked
-                .receive(&message, clock())
-                .map_err(RunError::NetProcessing)?;
+            let received = ticked.receive(&message, clock()).map_err(RunError::from)?;
             match received {
                 crate::net_processing::SyncingReceived::NoReply(next) => {
                     assert_ne!(message.msg_type(), crate::protocol::PING);
@@ -705,7 +718,7 @@ async fn run_synced_turn<'a>(
     RunError,
 > {
     let now = tokio::time::Instant::now().into_std();
-    let (peer, tick_outbound, wake) = peer.tick(now, nonce()).map_err(RunError::NetProcessing)?;
+    let (peer, tick_outbound, wake) = peer.tick(now, nonce()).map_err(RunError::from)?;
     assert!(wake > now);
     for outbound in tick_outbound.into_outbounds() {
         run_send(socket, &outbound).await?;
@@ -728,9 +741,7 @@ async fn run_synced_exchange<'a>(
     ),
     RunError,
 > {
-    let (peer, received) = peer
-        .receive(message, clock())
-        .map_err(RunError::NetProcessing)?;
+    let (peer, received) = peer.receive(message, clock()).map_err(RunError::from)?;
     socket.metrics.progress(peer.progress());
     match received {
         crate::net_processing::SyncedReceived::NoReply => {
