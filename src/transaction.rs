@@ -716,48 +716,185 @@ impl<'a, C> ResolvedInputs<'a, C> {
         spent_output: impl Fn(C) -> &'a SpendableOutput,
     ) -> PrecomputedTransactionData<'a> {
         let transaction = self.transaction;
+        let inputs_count = transaction.inputs_count().get();
+        assert_eq!(self.coins.len(), inputs_count);
+        assert!(inputs_count <= TX_INPUTS_COUNT_MAX);
         assert!(transaction.outputs().len().get() <= TX_OUTPUTS_COUNT_MAX);
         let spent_outputs: Vec<&'a SpendableOutput> =
             self.coins.into_iter().map(spent_output).collect();
+        assert_eq!(spent_outputs.len(), inputs_count);
         PrecomputedTransactionData {
             transaction,
             spent_outputs,
-            prevouts_sha256: std::sync::OnceLock::new(),
-            sequences_sha256: std::sync::OnceLock::new(),
-            outputs_sha256: std::sync::OnceLock::new(),
+            prevouts: CachedSha256::new(),
+            sequences: CachedSha256::new(),
+            outputs: CachedSha256::new(),
             spent_amounts_sha256: std::sync::OnceLock::new(),
             spent_scripts_sha256: std::sync::OnceLock::new(),
-            prevouts_sha256d: std::sync::OnceLock::new(),
-            sequences_sha256d: std::sync::OnceLock::new(),
-            outputs_sha256d: std::sync::OnceLock::new(),
         }
     }
 }
 
+mod cached_sha256 {
+    #[derive(Debug)]
+    pub(super) struct CachedSha256 {
+        single: std::sync::OnceLock<[u8; 32]>,
+        double: std::sync::OnceLock<[u8; 32]>,
+    }
+
+    impl CachedSha256 {
+        pub(super) fn new() -> CachedSha256 {
+            CachedSha256 {
+                single: std::sync::OnceLock::new(),
+                double: std::sync::OnceLock::new(),
+            }
+        }
+
+        pub(super) fn sha256(&self, hash: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+            *self.single.get_or_init(hash)
+        }
+
+        pub(super) fn sha256d(&self, hash: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+            *self.double.get_or_init(|| {
+                let single = self.sha256(hash);
+                assert_eq!(self.single.get(), Some(&single));
+                bitcoin_hashes::sha256::Hash::hash(&single).to_byte_array()
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn single_cached(&self) -> Option<[u8; 32]> {
+            self.single.get().copied()
+        }
+
+        #[cfg(test)]
+        pub(super) fn double_cached(&self) -> Option<[u8; 32]> {
+            self.double.get().copied()
+        }
+    }
+}
+
+use cached_sha256::CachedSha256;
+
 fn hash_amount(engine: &mut bitcoin_hashes::sha256::HashEngine, amount: Amount) {
     assert!(amount.0 >= 0);
     assert!(amount.0 <= MONEY_MAX);
+    let before = engine.n_bytes_hashed();
     engine.input(&amount.0.to_le_bytes());
+    assert_eq!(
+        engine.n_bytes_hashed() - before,
+        u64::try_from(size_of::<i64>()).expect("i64 size fits in u64")
+    );
 }
 
-fn hash_bytes(engine: &mut bitcoin_hashes::sha256::HashEngine, bytes: &[u8]) {
-    let length = crate::serialize::encode_compact_size(bytes.len());
+fn hash_script(engine: &mut bitcoin_hashes::sha256::HashEngine, script: &[u8]) {
+    assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
+    let before = engine.n_bytes_hashed();
+    let length = crate::serialize::encode_compact_size(script.len());
     engine.input(length.as_slice());
-    engine.input(bytes);
+    engine.input(script);
+    assert_eq!(
+        engine.n_bytes_hashed() - before,
+        u64::try_from(crate::serialize::compact_size_length(script.len()) + script.len())
+            .expect("script byte count fits in u64")
+    );
 }
 
-#[derive(Clone, Debug)]
+fn hash_prevouts(transaction: &CheckedRegularTransaction) -> [u8; 32] {
+    let inputs_count = transaction.inputs_count().get();
+    assert!(inputs_count <= TX_INPUTS_COUNT_MAX);
+    let mut engine = bitcoin_hashes::sha256::HashEngine::new();
+    for input in transaction.inputs() {
+        let outpoint = input.previous_output().outpoint();
+        assert!(!outpoint.is_null());
+        engine.input(outpoint.txid.as_byte_array());
+        engine.input(&outpoint.vout.to_le_bytes());
+    }
+    assert_eq!(
+        engine.n_bytes_hashed(),
+        u64::try_from(inputs_count * (32 + size_of::<u32>()))
+            .expect("prevouts byte count fits in u64")
+    );
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn hash_sequences(transaction: &CheckedRegularTransaction) -> [u8; 32] {
+    let inputs_count = transaction.inputs_count().get();
+    assert!(inputs_count <= TX_INPUTS_COUNT_MAX);
+    let mut engine = bitcoin_hashes::sha256::HashEngine::new();
+    for input in transaction.inputs() {
+        engine.input(&input.sequence().to_le_bytes());
+    }
+    assert_eq!(
+        engine.n_bytes_hashed(),
+        u64::try_from(inputs_count * size_of::<u32>()).expect("sequences byte count fits in u64")
+    );
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn hash_outputs(outputs: &CheckedOutputs) -> [u8; 32] {
+    let outputs_count = outputs.len().get();
+    assert!(outputs_count <= TX_OUTPUTS_COUNT_MAX);
+    let mut engine = bitcoin_hashes::sha256::HashEngine::new();
+    for output in outputs.iter() {
+        match output {
+            CheckedOutput::Spendable(output) => {
+                hash_amount(&mut engine, output.value());
+                hash_script(&mut engine, output.script_pubkey().as_slice());
+            }
+            CheckedOutput::Unspendable(output) => {
+                hash_amount(&mut engine, output.value);
+                hash_script(&mut engine, output.script_pubkey.as_slice());
+            }
+        }
+    }
+    assert!(
+        engine.n_bytes_hashed()
+            >= u64::try_from(outputs_count * TxOut::SIZE_MIN)
+                .expect("outputs minimum byte count fits in u64")
+    );
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn hash_spent_amounts(spent_outputs: &[&SpendableOutput]) -> [u8; 32] {
+    assert!(!spent_outputs.is_empty());
+    assert!(spent_outputs.len() <= TX_INPUTS_COUNT_MAX);
+    let mut engine = bitcoin_hashes::sha256::HashEngine::new();
+    for spent in spent_outputs {
+        hash_amount(&mut engine, spent.value());
+    }
+    assert_eq!(
+        engine.n_bytes_hashed(),
+        u64::try_from(spent_outputs.len() * size_of::<i64>())
+            .expect("spent amounts byte count fits in u64")
+    );
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn hash_spent_scripts(spent_outputs: &[&SpendableOutput]) -> [u8; 32] {
+    assert!(!spent_outputs.is_empty());
+    assert!(spent_outputs.len() <= TX_INPUTS_COUNT_MAX);
+    let mut engine = bitcoin_hashes::sha256::HashEngine::new();
+    for spent in spent_outputs {
+        hash_script(&mut engine, spent.script_pubkey().as_slice());
+    }
+    assert!(
+        engine.n_bytes_hashed()
+            >= u64::try_from(spent_outputs.len())
+                .expect("spent scripts minimum byte count fits in u64")
+    );
+    bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+#[derive(Debug)]
 pub(crate) struct PrecomputedTransactionData<'a> {
     transaction: &'a CheckedRegularTransaction,
     spent_outputs: Vec<&'a SpendableOutput>,
-    prevouts_sha256: std::sync::OnceLock<[u8; 32]>,
-    sequences_sha256: std::sync::OnceLock<[u8; 32]>,
-    outputs_sha256: std::sync::OnceLock<[u8; 32]>,
+    prevouts: CachedSha256,
+    sequences: CachedSha256,
+    outputs: CachedSha256,
     spent_amounts_sha256: std::sync::OnceLock<[u8; 32]>,
     spent_scripts_sha256: std::sync::OnceLock<[u8; 32]>,
-    prevouts_sha256d: std::sync::OnceLock<[u8; 32]>,
-    sequences_sha256d: std::sync::OnceLock<[u8; 32]>,
-    outputs_sha256d: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl<'a> PrecomputedTransactionData<'a> {
@@ -777,85 +914,49 @@ impl<'a> PrecomputedTransactionData<'a> {
     }
 
     pub(crate) fn prevouts_sha256(&self) -> [u8; 32] {
-        *self.prevouts_sha256.get_or_init(|| {
-            let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-            for input in self.transaction.inputs() {
-                let outpoint = input.previous_output().outpoint();
-                assert!(!outpoint.is_null());
-                engine.input(outpoint.txid.as_byte_array());
-                engine.input(&outpoint.vout.to_le_bytes());
-            }
-            bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
-        })
+        self.prevouts.sha256(|| hash_prevouts(self.transaction))
     }
 
     pub(crate) fn sequences_sha256(&self) -> [u8; 32] {
-        *self.sequences_sha256.get_or_init(|| {
-            let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-            for input in self.transaction.inputs() {
-                engine.input(&input.sequence().to_le_bytes());
-            }
-            bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
-        })
+        self.sequences.sha256(|| hash_sequences(self.transaction))
     }
 
     pub(crate) fn outputs_sha256(&self) -> [u8; 32] {
-        *self.outputs_sha256.get_or_init(|| {
-            let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-            for output in self.transaction.outputs().iter() {
-                match output {
-                    CheckedOutput::Spendable(output) => {
-                        hash_amount(&mut engine, output.value());
-                        hash_bytes(&mut engine, output.script_pubkey().as_slice());
-                    }
-                    CheckedOutput::Unspendable(output) => {
-                        let script_pubkey = output.script_pubkey.as_slice();
-                        assert!(script_pubkey.len() <= BLOCK_BASE_SIZE_MAX);
-                        hash_amount(&mut engine, output.value);
-                        hash_bytes(&mut engine, script_pubkey);
-                    }
-                }
-            }
-            bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
-        })
+        self.outputs
+            .sha256(|| hash_outputs(self.transaction.outputs()))
     }
 
     pub(crate) fn spent_amounts_sha256(&self) -> [u8; 32] {
         *self.spent_amounts_sha256.get_or_init(|| {
-            let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-            for spent in &self.spent_outputs {
-                hash_amount(&mut engine, spent.value());
-            }
-            bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+            assert_eq!(
+                self.spent_outputs.len(),
+                self.transaction.inputs_count().get()
+            );
+            hash_spent_amounts(&self.spent_outputs)
         })
     }
 
     pub(crate) fn spent_scripts_sha256(&self) -> [u8; 32] {
         *self.spent_scripts_sha256.get_or_init(|| {
-            let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-            for spent in &self.spent_outputs {
-                hash_bytes(&mut engine, spent.script_pubkey().as_slice());
-            }
-            bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
+            assert_eq!(
+                self.spent_outputs.len(),
+                self.transaction.inputs_count().get()
+            );
+            hash_spent_scripts(&self.spent_outputs)
         })
     }
 
     pub(crate) fn prevouts_sha256d(&self) -> [u8; 32] {
-        *self.prevouts_sha256d.get_or_init(|| {
-            bitcoin_hashes::sha256::Hash::hash(&self.prevouts_sha256()).to_byte_array()
-        })
+        self.prevouts.sha256d(|| hash_prevouts(self.transaction))
     }
 
     pub(crate) fn sequences_sha256d(&self) -> [u8; 32] {
-        *self.sequences_sha256d.get_or_init(|| {
-            bitcoin_hashes::sha256::Hash::hash(&self.sequences_sha256()).to_byte_array()
-        })
+        self.sequences.sha256d(|| hash_sequences(self.transaction))
     }
 
     pub(crate) fn outputs_sha256d(&self) -> [u8; 32] {
-        *self.outputs_sha256d.get_or_init(|| {
-            bitcoin_hashes::sha256::Hash::hash(&self.outputs_sha256()).to_byte_array()
-        })
+        self.outputs
+            .sha256d(|| hash_outputs(self.transaction.outputs()))
     }
 }
 
@@ -2719,31 +2820,40 @@ mod tests {
         let outputs = [spent_output(7), spent_output(8), spent_output(9)];
         let precomputed = precompute(&transaction, &outputs);
 
-        assert!(precomputed.prevouts_sha256.get().is_none());
-        assert!(precomputed.sequences_sha256.get().is_none());
-        assert!(precomputed.outputs_sha256.get().is_none());
+        assert!(precomputed.prevouts.single_cached().is_none());
+        assert!(precomputed.sequences.single_cached().is_none());
+        assert!(precomputed.outputs.single_cached().is_none());
         assert!(precomputed.spent_amounts_sha256.get().is_none());
         assert!(precomputed.spent_scripts_sha256.get().is_none());
-        assert!(precomputed.prevouts_sha256d.get().is_none());
-        assert!(precomputed.sequences_sha256d.get().is_none());
-        assert!(precomputed.outputs_sha256d.get().is_none());
+        assert!(precomputed.prevouts.double_cached().is_none());
+        assert!(precomputed.sequences.double_cached().is_none());
+        assert!(precomputed.outputs.double_cached().is_none());
 
-        let prevouts_d = precomputed.prevouts_sha256d();
-        let sequences_d = precomputed.sequences_sha256d();
-        let outputs_d = precomputed.outputs_sha256d();
+        let prevouts_sha256 = precomputed.prevouts_sha256();
+        assert_eq!(precomputed.prevouts.single_cached(), Some(prevouts_sha256));
+        assert!(precomputed.prevouts.double_cached().is_none());
+        assert!(precomputed.sequences.single_cached().is_none());
+        assert!(precomputed.outputs.single_cached().is_none());
 
-        assert!(precomputed.prevouts_sha256.get().is_some());
-        assert!(precomputed.sequences_sha256.get().is_some());
-        assert!(precomputed.outputs_sha256.get().is_some());
-        assert!(precomputed.prevouts_sha256d.get().is_some());
-        assert!(precomputed.sequences_sha256d.get().is_some());
-        assert!(precomputed.outputs_sha256d.get().is_some());
+        let prevouts_sha256d = precomputed.prevouts_sha256d();
+        let sequences_sha256d = precomputed.sequences_sha256d();
+        let outputs_sha256d = precomputed.outputs_sha256d();
+
+        assert_eq!(precomputed.prevouts.single_cached(), Some(prevouts_sha256));
+        assert!(precomputed.sequences.single_cached().is_some());
+        assert!(precomputed.outputs.single_cached().is_some());
+        assert_eq!(precomputed.prevouts.double_cached(), Some(prevouts_sha256d));
+        assert_eq!(
+            precomputed.sequences.double_cached(),
+            Some(sequences_sha256d)
+        );
+        assert_eq!(precomputed.outputs.double_cached(), Some(outputs_sha256d));
         assert!(precomputed.spent_amounts_sha256.get().is_none());
         assert!(precomputed.spent_scripts_sha256.get().is_none());
 
-        assert_eq!(precomputed.prevouts_sha256d(), prevouts_d);
-        assert_eq!(precomputed.sequences_sha256d(), sequences_d);
-        assert_eq!(precomputed.outputs_sha256d(), outputs_d);
+        assert_eq!(precomputed.prevouts_sha256d(), prevouts_sha256d);
+        assert_eq!(precomputed.sequences_sha256d(), sequences_sha256d);
+        assert_eq!(precomputed.outputs_sha256d(), outputs_sha256d);
 
         let spent_amounts = precomputed.spent_amounts_sha256();
         let spent_scripts = precomputed.spent_scripts_sha256();
@@ -2767,6 +2877,7 @@ mod tests {
                 7_000,
                 vec![crate::script::OP_1; crate::script::SCRIPT_SIZE_MAX + 1],
             ),
+            tx_out(8_000, vec![crate::script::OP_1; 0x1_0000]),
         ];
         let transaction = super::Transaction::new(2, inputs, outputs, 0).unwrap();
         let checked = super::HashedTransaction::new(transaction)
@@ -2872,16 +2983,16 @@ mod tests {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    let pre = spending.precomputed();
+                    let precomputed = spending.precomputed();
                     let actual = [
-                        pre.prevouts_sha256(),
-                        pre.sequences_sha256(),
-                        pre.outputs_sha256(),
-                        pre.spent_amounts_sha256(),
-                        pre.spent_scripts_sha256(),
-                        pre.prevouts_sha256d(),
-                        pre.sequences_sha256d(),
-                        pre.outputs_sha256d(),
+                        precomputed.prevouts_sha256(),
+                        precomputed.sequences_sha256(),
+                        precomputed.outputs_sha256(),
+                        precomputed.spent_amounts_sha256(),
+                        precomputed.spent_scripts_sha256(),
+                        precomputed.prevouts_sha256d(),
+                        precomputed.sequences_sha256d(),
+                        precomputed.outputs_sha256d(),
                     ];
                     assert_eq!(actual, expected_digests);
                 });
