@@ -18,6 +18,7 @@ mod pow;
 mod protocol;
 pub mod rpc;
 mod script;
+pub mod script_pool;
 mod serialize;
 mod storage;
 mod swiftsync;

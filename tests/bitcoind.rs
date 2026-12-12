@@ -2664,6 +2664,88 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert_eq!(elo.process.exit_code(), Some(0));
 }
 
+#[test]
+fn script_threads_flag_syncs_signed_blocks_on_one_and_four_threads() {
+    let bitcoind = Bitcoind::start();
+    let peer = bitcoind.peer.to_string();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--script-threads", "0", "regtest", &peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let block_1_hash = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", block_1_hash.trim_end(), "1"]);
+    let cb_1_txid_le = reverse_hex(array_string(&block_1, "tx", 0));
+    let block_2_hash = bitcoind.cli(&["getblockhash", "2"]);
+    let block_2 = bitcoind.cli(&["getblock", block_2_hash.trim_end(), "1"]);
+    let cb_2_txid_le = reverse_hex(array_string(&block_2, "tx", 0));
+
+    let p2sh_op_true = "a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87";
+    let p2wsh_op_true = "00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+    let tx_1 = format!(
+        "0200000001{cb_1_txid_le}0000000000ffffffff\
+         02\
+         009435770000000017{p2sh_op_true}\
+         009435770000000022{p2wsh_op_true}\
+         00000000"
+    );
+    let tx_1_decoded = bitcoind.cli(&["decoderawtransaction", &tx_1]);
+    let tx_1_txid_le = reverse_hex(string_field(&tx_1_decoded, "txid"));
+    let tx_2 = format!(
+        "02000000000102\
+         {tx_1_txid_le}00000000020151ffffffff\
+         {tx_1_txid_le}0100000000ffffffff\
+         01\
+         00286bee000000000151\
+         00\
+         010151\
+         00000000"
+    );
+    let tx_3 = format!(
+        "0200000001{cb_2_txid_le}0000000000ffffffff\
+         01\
+         00286bee000000000151\
+         00000000"
+    );
+    let block_103_json = bitcoind.cli(&[
+        "generateblock",
+        "raw(51)",
+        &format!("[\"{tx_1}\",\"{tx_2}\",\"{tx_3}\"]"),
+    ]);
+    let best_hash = string_field(&block_103_json, "hash");
+    let total_height = 103u32;
+
+    let mut collected = Vec::new();
+    for threads in ["1", "4"] {
+        let elo = Elo::start_with(&["--script-threads", threads, "regtest", &peer]);
+        let _ = elo.tip_at(bitcoind.peer, total_height, best_hash);
+        let mut blocks = Vec::with_capacity(usize::try_from(total_height).unwrap());
+        for height in 1..=total_height {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            assert!(
+                line.starts_with(&format!(
+                    "level=info event=block peer={} height={height} ",
+                    bitcoind.peer
+                )),
+                "threads={threads} {line}"
+            );
+            blocks.push(line);
+        }
+        assert!(
+            blocks[102].ends_with(" transactions=4"),
+            "threads={threads} {}",
+            blocks[102]
+        );
+        collected.push(blocks);
+    }
+    assert_eq!(collected[0], collected[1]);
+}
+
 fn cli_command(base_args: &[&str], command: &[&str]) -> std::process::Output {
     let path = std::env::var_os("BITCOIN_CLI").expect("BITCOIN_CLI holds the path of bitcoin-cli");
     std::process::Command::new(path)

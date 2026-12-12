@@ -3119,6 +3119,65 @@ mod tests {
     }
 
     #[test]
+    fn script_pool_matches_single_thread_on_core_tx_valid_and_tx_invalid() {
+        let mut pool_1 =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap();
+        let mut pool_4 =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(4).unwrap())
+                .unwrap();
+
+        let run = |pool: &mut crate::script_pool::ScriptPool,
+                   prevouts: &[crate::fixtures::Prevout],
+                   raw: &str,
+                   flags: super::ScriptFlags|
+         -> Result<(), super::ScriptError> {
+            let transaction = checked(decode_transaction(raw));
+            let outputs: Vec<crate::transaction::SpendableOutput> = transaction
+                .inputs()
+                .map(|input| {
+                    let (_, _, script_pubkey, amount) = prevouts
+                        .iter()
+                        .find(|(txid, vout, _, _)| {
+                            let mut txid = crate::fixtures::hex(txid);
+                            txid.reverse();
+                            let previous_output = crate::transaction::OutPoint {
+                                txid: bitcoin_hashes::sha256d::Hash::from_byte_array(
+                                    txid.try_into().unwrap(),
+                                ),
+                                vout: *vout,
+                            };
+                            crate::transaction::NonNullOutPoint::new(previous_output)
+                                == Some(input.previous_output())
+                        })
+                        .unwrap();
+                    spent_output(*amount, &crate::fixtures::hex(script_pubkey))
+                })
+                .collect();
+            let transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> =
+                std::sync::Arc::from(vec![transaction]);
+            let mut batch = pool.begin(std::sync::Arc::clone(&transactions), flags);
+            let mut iter = outputs.into_iter();
+            let resolved = transactions[0].resolve_inputs(|_| iter.next()).unwrap();
+            batch.enqueue(0, resolved, |output| output);
+            batch.finish()
+        };
+
+        for (prevouts, raw, excluded) in crate::fixtures::tx_valid::TX_VALID {
+            let flags = set_core_flags(ALL, excluded, false);
+            assert_eq!(run(&mut pool_1, prevouts, raw, flags), Ok(()), "{raw}");
+            assert_eq!(run(&mut pool_4, prevouts, raw, flags), Ok(()), "{raw}");
+        }
+        for (prevouts, raw, flags_str) in crate::fixtures::tx_invalid::TX_INVALID {
+            let flags = core_flags(flags_str);
+            let single = run(&mut pool_1, prevouts, raw, flags);
+            let parallel = run(&mut pool_4, prevouts, raw, flags);
+            assert!(single.is_err(), "{raw} {flags_str}");
+            assert_eq!(parallel, single, "{raw} {flags_str}");
+        }
+    }
+
+    #[test]
     fn core_scripts_that_pass_pass() {
         for (flags, script_sig, script_pubkey) in crate::fixtures::script::VALID {
             assert_eq!(
