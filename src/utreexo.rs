@@ -141,6 +141,10 @@ pub(crate) enum Error {
         create_height: u32,
         spend_height: u32,
     },
+    TtlOverflow {
+        create_height: u32,
+        ttl: u32,
+    },
     TooManyTargets {
         count: usize,
         max: usize,
@@ -191,6 +195,12 @@ impl std::fmt::Display for Error {
                 write!(
                     f,
                     "spend height {spend_height} must be above create height {create_height}"
+                )
+            }
+            Error::TtlOverflow { create_height, ttl } => {
+                write!(
+                    f,
+                    "block height {create_height} plus TTL {ttl} overflows u32"
                 )
             }
             Error::TooManyTargets { count, max } => {
@@ -285,7 +295,8 @@ pub(crate) fn sha512_256(data: &[u8]) -> Hash {
         final_block = [0u8; SHA512_BLOCK_SIZE];
     }
 
-    let bit_length = u128::from(data.len() as u64) * 8;
+    let data_len = u64::try_from(data.len()).expect("slice length fits in u64");
+    let bit_length = u128::from(data_len) * 8;
     final_block[SHA512_PAD_THRESHOLD..SHA512_BLOCK_SIZE].copy_from_slice(&bit_length.to_be_bytes());
     sha512_compress(&mut state, &final_block);
 
@@ -318,7 +329,8 @@ fn forest_rows(num_leaves: u64) -> u8 {
     if num_leaves <= 1 {
         0
     } else {
-        let rows = (u64::BITS - (num_leaves - 1).leading_zeros()) as u8;
+        let rows = u8::try_from(u64::BITS - (num_leaves - 1).leading_zeros())
+            .expect("forest rows fit in u8");
         assert!(rows <= FOREST_ROWS_MAX);
         rows
     }
@@ -338,7 +350,7 @@ fn row_offset(row: u8, rows: u8) -> u64 {
 fn detect_row(pos: u64, rows: u8) -> u8 {
     assert!(rows <= FOREST_ROWS_MAX);
     assert!(pos < max_position_count(rows));
-    let row = (pos << (63 - rows)).leading_ones() as u8;
+    let row = u8::try_from((pos << (63 - rows)).leading_ones()).expect("row fits in u8");
     assert!(row <= rows);
     row
 }
@@ -377,8 +389,18 @@ fn parent_pos(pos: u64, rows: u8) -> u64 {
     (pos >> 1) + (1u64 << rows)
 }
 
+fn left_child_pos(pos: u64, rows: u8) -> u64 {
+    assert!(rows <= FOREST_ROWS_MAX);
+    assert!(pos < max_position_count(rows));
+    assert!(detect_row(pos, rows) > 0);
+    let left = (pos << 1) & max_position_count(rows);
+    assert_eq!(parent_pos(left, rows), pos);
+    left
+}
+
 fn check_add_capacity(num_leaves: u64, adds_len: usize) -> Result<u64, Error> {
-    let adds_u64 = adds_len as u64;
+    assert!(num_leaves <= LEAVES_MAX);
+    let adds_u64 = u64::try_from(adds_len).expect("adds length fits in u64");
     match num_leaves.checked_add(adds_u64) {
         Some(next) if next <= LEAVES_MAX => Ok(next),
         _ => Err(Error::ForestFull),
@@ -387,14 +409,46 @@ fn check_add_capacity(num_leaves: u64, adds_len: usize) -> Result<u64, Error> {
 
 fn root_position(num_leaves: u64, row: u8, rows: u8) -> u64 {
     assert!(num_leaves <= LEAVES_MAX);
+    assert!(row <= rows);
     assert_eq!((num_leaves >> row) & 1, 1);
     row_col_to_pos(row, (num_leaves >> row) - 1, rows)
 }
 
 fn root_index_for_row(num_leaves: u64, row: u8) -> usize {
     assert!(num_leaves <= LEAVES_MAX);
+    assert!(row <= FOREST_ROWS_MAX);
     assert_eq!((num_leaves >> row) & 1, 1);
-    (num_leaves >> (row + 1)).count_ones() as usize
+    usize::try_from((num_leaves >> (row + 1)).count_ones()).expect("root index fits in usize")
+}
+
+fn root_count_for_leaves(num_leaves: u64) -> usize {
+    assert!(num_leaves <= LEAVES_MAX);
+    usize::try_from(num_leaves.count_ones()).expect("root count fits in usize")
+}
+
+fn validate_proof_target(pos: u64, prev: Option<u64>) -> Result<(), Error> {
+    if pos >= max_position_count(FOREST_ROWS_MAX) {
+        return Err(Error::InvalidPosition(pos));
+    }
+    if let Some(previous) = prev
+        && pos <= previous
+    {
+        return Err(Error::UnsortedOrDuplicateTarget);
+    }
+    Ok(())
+}
+
+fn validate_proof_hash_count(targets_count: usize, hashes_count: usize) -> Result<(), Error> {
+    if hashes_count > PROOF_HASHES_MAX {
+        return Err(Error::TooManyProofHashes {
+            count: hashes_count,
+            max: PROOF_HASHES_MAX,
+        });
+    }
+    if hashes_count > targets_count.saturating_mul(usize::from(FOREST_ROWS_MAX)) {
+        return Err(Error::InvalidProof);
+    }
+    Ok(())
 }
 
 fn validate_strictly_increasing(targets: &[u64]) -> Result<(), Error> {
@@ -458,13 +512,12 @@ impl Proof {
                 max: PROOF_TARGETS_MAX,
             });
         }
-        if hashes.len() > PROOF_HASHES_MAX {
-            return Err(Error::TooManyProofHashes {
-                count: hashes.len(),
-                max: PROOF_HASHES_MAX,
-            });
+        validate_proof_hash_count(targets.len(), hashes.len())?;
+        let mut prev: Option<u64> = None;
+        for &pos in &targets {
+            validate_proof_target(pos, prev)?;
+            prev = Some(pos);
         }
-        validate_strictly_increasing(&targets)?;
         Ok(Self { targets, hashes })
     }
 
@@ -479,6 +532,13 @@ impl Proof {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.targets.len() <= PROOF_TARGETS_MAX);
         assert!(self.hashes.len() <= PROOF_HASHES_MAX);
+        assert!(
+            self.hashes.len()
+                <= self
+                    .targets
+                    .len()
+                    .saturating_mul(usize::from(FOREST_ROWS_MAX))
+        );
         crate::serialize::write_compact_size(out, self.targets.len());
         for &target in &self.targets {
             target.encode(out);
@@ -512,21 +572,12 @@ impl Proof {
         let mut prev: Option<u64> = None;
         for _ in 0..targets_count {
             let pos = u64::decode(input).map_err(Error::Serialize)?;
-            if let Some(previous) = prev
-                && pos <= previous
-            {
-                return Err(Error::UnsortedOrDuplicateTarget);
-            }
+            validate_proof_target(pos, prev)?;
             prev = Some(pos);
             targets.push(pos);
         }
         let hashes_count = crate::serialize::read_compact_size(input).map_err(Error::Serialize)?;
-        if hashes_count > PROOF_HASHES_MAX {
-            return Err(Error::TooManyProofHashes {
-                count: hashes_count,
-                max: PROOF_HASHES_MAX,
-            });
-        }
+        validate_proof_hash_count(targets_count, hashes_count)?;
         let mut hashes = Vec::with_capacity(hashes_count.min(1024));
         for _ in 0..hashes_count {
             let hash = Hash::decode(input).map_err(Error::Serialize)?;
@@ -577,7 +628,7 @@ impl Stump {
         if num_leaves > LEAVES_MAX {
             return Err(Error::ForestFull);
         }
-        let expected = num_leaves.count_ones() as usize;
+        let expected = root_count_for_leaves(num_leaves);
         if roots.len() != expected {
             return Err(Error::InvalidStump {
                 roots: roots.len(),
@@ -600,18 +651,26 @@ impl Stump {
         proof: &Proof,
         target_hashes: &[Hash],
     ) -> Result<VerifiedProof, Error> {
-        assert_eq!(self.roots.len(), self.num_leaves.count_ones() as usize);
+        assert!(self.num_leaves <= LEAVES_MAX);
+        assert_eq!(self.roots.len(), root_count_for_leaves(self.num_leaves));
+        assert!(proof.targets.len() <= PROOF_TARGETS_MAX);
+        assert!(proof.hashes.len() <= PROOF_HASHES_MAX);
+        assert!(
+            proof.hashes.len()
+                <= proof
+                    .targets
+                    .len()
+                    .saturating_mul(usize::from(FOREST_ROWS_MAX))
+        );
+        assert!(validate_strictly_increasing(&proof.targets).is_ok());
         if proof.targets.len() != target_hashes.len() {
             return Err(Error::TargetHashCountMismatch {
                 targets: proof.targets.len(),
                 hashes: target_hashes.len(),
             });
         }
-        validate_strictly_increasing(&proof.targets)?;
         if proof.targets.is_empty() {
-            if !proof.hashes.is_empty() {
-                return Err(Error::InvalidProof);
-            }
+            assert!(proof.hashes.is_empty());
             return Ok(VerifiedProof {
                 dels_by_row: Vec::new(),
                 known_siblings: std::collections::BTreeMap::new(),
@@ -619,22 +678,22 @@ impl Stump {
         }
 
         let rows = forest_rows(self.num_leaves);
-        let row_count = (rows as usize) + 1;
+        let row_count = usize::from(rows) + 1;
         let mut targets_by_row: Vec<Vec<(u64, Hash)>> = vec![Vec::new(); row_count];
         let mut dels_by_row: Vec<Vec<u64>> = vec![Vec::new(); row_count];
         for (&pos, &hash) in proof.targets.iter().zip(target_hashes) {
             let Some((row, _)) = pos_to_row_col(pos, self.num_leaves) else {
                 return Err(Error::InvalidPosition(pos));
             };
-            targets_by_row[row as usize].push((pos, hash));
-            dels_by_row[row as usize].push(pos);
+            targets_by_row[usize::from(row)].push((pos, hash));
+            dels_by_row[usize::from(row)].push(pos);
         }
 
         let mut known_siblings = std::collections::BTreeMap::new();
         let mut proof_index: usize = 0;
         let mut current: Vec<(u64, Hash)> = Vec::new();
         for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-            let row = row_usize as u8;
+            let row = u8::try_from(row_usize).expect("row index fits in u8");
             current = merge_sorted_pos_values(current, row_targets)?;
             let root_pos = (((self.num_leaves >> row) & 1) == 1)
                 .then(|| root_position(self.num_leaves, row, rows));
@@ -703,7 +762,9 @@ impl Stump {
         target_hashes: &[Hash],
         proof: &Proof,
     ) -> Result<(), Error> {
-        let _ = check_add_capacity(self.num_leaves, adds.len())?;
+        assert!(self.num_leaves <= LEAVES_MAX);
+        assert_eq!(self.roots.len(), root_count_for_leaves(self.num_leaves));
+        let expected_num_leaves = check_add_capacity(self.num_leaves, adds.len())?;
 
         let VerifiedProof {
             mut dels_by_row,
@@ -714,17 +775,18 @@ impl Stump {
 
         if !dels_by_row.is_empty() {
             let rows = forest_rows(next_num_leaves);
-            let row_count = (rows as usize) + 1;
+            let row_count = usize::from(rows) + 1;
             let mut modified_by_row: Vec<std::collections::BTreeSet<u64>> =
                 vec![std::collections::BTreeSet::new(); row_count];
 
             for row_usize in 0..row_count {
-                let row = row_usize as u8;
+                let row = u8::try_from(row_usize).expect("row index fits in u8");
                 let root_pos = (((next_num_leaves >> row) & 1) == 1)
                     .then(|| root_position(next_num_leaves, row, rows));
 
                 let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
                 dels.sort_unstable();
+                assert!(dels.windows(2).all(|pair| pair[0] < pair[1]));
                 let mut i = 0;
                 while i < dels.len() {
                     let pos = dels[i];
@@ -737,10 +799,9 @@ impl Stump {
                         i += 1;
                     } else {
                         let sibling_pos = pos ^ 1;
-                        let sibling_hash = match known.get(&sibling_pos) {
-                            Some(&hash) => hash,
-                            None => unreachable!(),
-                        };
+                        let sibling_hash = *known
+                            .get(&sibling_pos)
+                            .expect("verified proof provides surviving sibling hash");
                         let parent = parent_pos(pos, rows);
                         known.insert(parent, sibling_hash);
                         modified_by_row[row_usize].remove(&sibling_pos);
@@ -754,10 +815,9 @@ impl Stump {
                 for pos in modified {
                     if root_pos == Some(pos) {
                         let root_idx = root_index_for_row(next_num_leaves, row);
-                        let updated_hash = match known.get(&pos) {
-                            Some(&hash) => hash,
-                            None => unreachable!(),
-                        };
+                        let updated_hash = *known
+                            .get(&pos)
+                            .expect("modified root hash was computed in known map");
                         next_roots[root_idx] = Some(updated_hash);
                     } else {
                         parents_to_rehash.insert(parent_pos(pos, rows));
@@ -765,16 +825,14 @@ impl Stump {
                 }
 
                 for parent in parents_to_rehash {
-                    let left_pos = (parent << 1) & max_position_count(rows);
+                    let left_pos = left_child_pos(parent, rows);
                     let right_pos = left_pos + 1;
-                    let left_hash = match known.get(&left_pos) {
-                        Some(&hash) => hash,
-                        None => unreachable!(),
-                    };
-                    let right_hash = match known.get(&right_pos) {
-                        Some(&hash) => hash,
-                        None => unreachable!(),
-                    };
+                    let left_hash = *known
+                        .get(&left_pos)
+                        .expect("left child hash is known during rehash");
+                    let right_hash = *known
+                        .get(&right_pos)
+                        .expect("right child hash is known during rehash");
                     known.insert(parent, parent_hash(left_hash, right_hash));
                     modified_by_row[row_usize + 1].insert(parent);
                 }
@@ -785,10 +843,10 @@ impl Stump {
             let mut node = leaf;
             let mut height: u8 = 0;
             while ((next_num_leaves >> height) & 1) == 1 {
-                let root = match next_roots.pop() {
-                    Some(root) => root,
-                    None => unreachable!(),
-                };
+                assert!(height < FOREST_ROWS_MAX);
+                let root = next_roots
+                    .pop()
+                    .expect("set bit in num_leaves has matching root");
                 if let Some(left_hash) = root {
                     node = parent_hash(left_hash, node);
                 }
@@ -798,7 +856,8 @@ impl Stump {
             next_num_leaves += 1;
         }
 
-        assert_eq!(next_roots.len(), next_num_leaves.count_ones() as usize);
+        assert_eq!(next_num_leaves, expected_num_leaves);
+        assert_eq!(next_roots.len(), root_count_for_leaves(next_num_leaves));
         self.roots = next_roots;
         self.num_leaves = next_num_leaves;
         Ok(())
@@ -818,6 +877,7 @@ pub(crate) struct ForestUndo {
     prev_live_leaves_count: u64,
     post_num_leaves: u64,
     post_live_leaves_count: u64,
+    post_roots: Vec<Option<Hash>>,
     slot_changes: Vec<SlotChange>,
 }
 
@@ -854,12 +914,14 @@ impl UndoRecorder {
     }
 
     fn record_before_write(&mut self, row: u8, col: u64, previous: Option<Hash>) {
+        assert!(row <= FOREST_ROWS_MAX);
         if col < (self.prev_num_leaves >> row) {
             self.saved.entry((row, col)).or_insert(previous);
         }
     }
 
     fn finish(self, forest: &Forest) -> ForestUndo {
+        assert!(forest.num_leaves >= self.prev_num_leaves);
         let slot_changes = self
             .saved
             .into_iter()
@@ -870,6 +932,7 @@ impl UndoRecorder {
             prev_live_leaves_count: self.prev_live_leaves_count,
             post_num_leaves: forest.num_leaves,
             post_live_leaves_count: forest.live_leaves_count,
+            post_roots: forest.stump().roots,
             slot_changes,
         }
     }
@@ -907,17 +970,14 @@ impl Forest {
     }
 
     fn get_coord(&self, row: u8, col: u64) -> Option<Hash> {
-        let row_vec = self.rows.get(row as usize)?;
+        let row_vec = self.rows.get(usize::from(row))?;
         let col_usize = usize::try_from(col).ok()?;
         row_vec.get(col_usize).copied().flatten()
     }
 
     fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>, undo: &mut UndoRecorder) {
-        let row_usize = row as usize;
-        let col_usize = match usize::try_from(col) {
-            Ok(index) => index,
-            Err(_) => unreachable!(),
-        };
+        let row_usize = usize::from(row);
+        let col_usize = usize::try_from(col).expect("column index fits in usize");
         assert!(row_usize < self.rows.len());
         assert!(col_usize < self.rows[row_usize].len());
         let previous = self.rows[row_usize][col_usize];
@@ -932,7 +992,11 @@ impl Forest {
         if row == 0 {
             return true;
         }
-        self.get_coord(row - 1, col << 1).is_none()
+        let left_col = col << 1;
+        let has_left = self.get_coord(row - 1, left_col).is_some();
+        let has_right = self.get_coord(row - 1, left_col + 1).is_some();
+        assert_eq!(has_left, has_right);
+        !has_left
     }
 
     pub(crate) fn leaf_at(&self, pos: u64) -> Option<Hash> {
@@ -946,11 +1010,12 @@ impl Forest {
 
     pub(crate) fn live_leaves(&self) -> Vec<(u64, Hash)> {
         let rows = forest_rows(self.num_leaves);
-        let mut leaves = Vec::with_capacity(usize::try_from(self.live_leaves_count).unwrap_or(0));
+        let capacity = usize::try_from(self.live_leaves_count).expect("live leaves fit in usize");
+        let mut leaves = Vec::with_capacity(capacity);
         for (row_usize, row_vec) in self.rows.iter().enumerate() {
-            let row = row_usize as u8;
+            let row = u8::try_from(row_usize).expect("row index fits in u8");
             for (col_usize, slot) in row_vec.iter().enumerate() {
-                let col = col_usize as u64;
+                let col = u64::try_from(col_usize).expect("column index fits in u64");
                 if let Some(hash) = *slot
                     && self.is_leaf_coord(row, col)
                 {
@@ -958,20 +1023,24 @@ impl Forest {
                 }
             }
         }
-        assert_eq!(leaves.len() as u64, self.live_leaves_count);
+        assert_eq!(
+            u64::try_from(leaves.len()).expect("live leaves length fits in u64"),
+            self.live_leaves_count
+        );
         leaves
     }
 
     pub(crate) fn stump(&self) -> Stump {
-        let mut roots = Vec::with_capacity(self.num_leaves.count_ones() as usize);
+        let expected_roots = root_count_for_leaves(self.num_leaves);
+        let mut roots = Vec::with_capacity(expected_roots);
         for row_usize in (0..self.rows.len()).rev() {
-            let row = row_usize as u8;
+            let row = u8::try_from(row_usize).expect("row index fits in u8");
             if ((self.num_leaves >> row) & 1) == 1 {
                 let col = (self.num_leaves >> row) - 1;
                 roots.push(self.get_coord(row, col));
             }
         }
-        assert_eq!(roots.len(), self.num_leaves.count_ones() as usize);
+        assert_eq!(roots.len(), expected_roots);
         Stump {
             roots,
             num_leaves: self.num_leaves,
@@ -979,10 +1048,10 @@ impl Forest {
     }
 
     fn promote_subtree(&mut self, src_row: u8, src_col: u64, undo: &mut UndoRecorder) {
-        assert!(((src_row as usize) + 1) < self.rows.len());
-        let mut current_row = src_row;
+        assert!(src_row < FOREST_ROWS_MAX);
+        assert!((usize::from(src_row) + 1) < self.rows.len());
         let mut moves = vec![(src_col, src_col >> 1)];
-        loop {
+        for current_row in (0..=src_row).rev() {
             let mut next_moves = Vec::new();
             for (from_col, to_col) in moves {
                 let hash = self.get_coord(current_row, from_col);
@@ -1005,7 +1074,6 @@ impl Forest {
             if next_moves.is_empty() {
                 break;
             }
-            current_row -= 1;
             moves = next_moves;
         }
     }
@@ -1034,25 +1102,27 @@ impl Forest {
     }
 
     pub(crate) fn modify(&mut self, adds: &[Hash], deletes: &[u64]) -> Result<ForestUndo, Error> {
-        let _ = check_add_capacity(self.num_leaves, adds.len())?;
+        self.assert_row_lengths();
+        let expected_num_leaves = check_add_capacity(self.num_leaves, adds.len())?;
         let delete_coords = self.validate_delete_targets(deletes)?;
         let mut undo = UndoRecorder::new(self);
 
         let row_count = self.rows.len();
         let mut dels_by_row: Vec<Vec<u64>> = vec![Vec::new(); row_count];
         for (row, col) in delete_coords {
-            dels_by_row[row as usize].push(col);
+            dels_by_row[usize::from(row)].push(col);
         }
         let mut modified_by_row: Vec<std::collections::BTreeSet<u64>> =
             vec![std::collections::BTreeSet::new(); row_count];
 
         for row_usize in 0..row_count {
-            let row = row_usize as u8;
+            let row = u8::try_from(row_usize).expect("row index fits in u8");
             let root_col =
                 (((self.num_leaves >> row) & 1) == 1).then(|| (self.num_leaves >> row) - 1);
 
             let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
             dels.sort_unstable();
+            assert!(dels.windows(2).all(|pair| pair[0] < pair[1]));
             let mut i = 0;
             while i < dels.len() {
                 let col = dels[i];
@@ -1083,14 +1153,12 @@ impl Forest {
             }
             for parent_col in parents_to_rehash {
                 let left_col = parent_col << 1;
-                let left_hash = match self.get_coord(row, left_col) {
-                    Some(hash) => hash,
-                    None => unreachable!(),
-                };
-                let right_hash = match self.get_coord(row, left_col + 1) {
-                    Some(hash) => hash,
-                    None => unreachable!(),
-                };
+                let left_hash = self
+                    .get_coord(row, left_col)
+                    .expect("left child exists when rehashing parent");
+                let right_hash = self
+                    .get_coord(row, left_col + 1)
+                    .expect("right child exists when rehashing parent");
                 self.set_coord(
                     row + 1,
                     parent_col,
@@ -1100,7 +1168,9 @@ impl Forest {
                 modified_by_row[row_usize + 1].insert(parent_col);
             }
         }
-        self.live_leaves_count -= deletes.len() as u64;
+        let deletes_count = u64::try_from(deletes.len()).expect("deletes length fits in u64");
+        assert!(self.live_leaves_count >= deletes_count);
+        self.live_leaves_count -= deletes_count;
 
         for &leaf in adds {
             let mut col = self.num_leaves;
@@ -1110,20 +1180,20 @@ impl Forest {
             self.rows[0].push(Some(leaf));
             let mut height: u8 = 0;
             while ((self.num_leaves >> height) & 1) == 1 {
+                assert!(height < FOREST_ROWS_MAX);
                 let right_col = col;
                 let left_col = right_col - 1;
                 let parent_row = height + 1;
                 let parent_col = right_col >> 1;
-                if self.rows.len() <= parent_row as usize {
+                if self.rows.len() <= usize::from(parent_row) {
                     self.rows.push(Vec::new());
                 }
-                self.rows[parent_row as usize].push(None);
+                self.rows[usize::from(parent_row)].push(None);
                 match self.get_coord(height, left_col) {
                     Some(left_hash) => {
-                        let right_hash = match self.get_coord(height, right_col) {
-                            Some(hash) => hash,
-                            None => unreachable!(),
-                        };
+                        let right_hash = self
+                            .get_coord(height, right_col)
+                            .expect("right subtree root exists during add carry");
                         self.set_coord(
                             parent_row,
                             parent_col,
@@ -1142,13 +1212,18 @@ impl Forest {
             self.live_leaves_count += 1;
         }
 
+        assert_eq!(self.num_leaves, expected_num_leaves);
         self.assert_row_lengths();
         Ok(undo.finish(self))
     }
 
     pub(crate) fn rollback(&mut self, undo: &ForestUndo) -> Result<(), Error> {
+        self.assert_row_lengths();
         if self.num_leaves != undo.post_num_leaves
             || self.live_leaves_count != undo.post_live_leaves_count
+            || undo.prev_num_leaves > undo.post_num_leaves
+            || undo.prev_live_leaves_count > undo.prev_num_leaves
+            || self.stump().roots() != undo.post_roots.as_slice()
         {
             return Err(Error::UndoMismatch);
         }
@@ -1165,22 +1240,18 @@ impl Forest {
         let prev_row_count = if undo.prev_num_leaves == 0 {
             0
         } else {
-            (u64::BITS - undo.prev_num_leaves.leading_zeros()) as usize
+            usize::try_from(u64::BITS - undo.prev_num_leaves.leading_zeros())
+                .expect("row count fits in usize")
         };
         self.rows.truncate(prev_row_count);
         for (row_usize, row_vec) in self.rows.iter_mut().enumerate() {
-            let expected_len = match usize::try_from(undo.prev_num_leaves >> row_usize) {
-                Ok(len) => len,
-                Err(_) => unreachable!(),
-            };
+            let expected_len = usize::try_from(undo.prev_num_leaves >> row_usize)
+                .expect("row length fits in usize");
             row_vec.truncate(expected_len);
         }
         for change in &undo.slot_changes {
-            let row_usize = change.row as usize;
-            let col_usize = match usize::try_from(change.col) {
-                Ok(index) => index,
-                Err(_) => unreachable!(),
-            };
+            let row_usize = usize::from(change.row);
+            let col_usize = usize::try_from(change.col).expect("column index fits in usize");
             self.rows[row_usize][col_usize] = change.previous;
         }
         self.num_leaves = undo.prev_num_leaves;
@@ -1190,18 +1261,35 @@ impl Forest {
     }
 
     pub(crate) fn prove(&self, targets: &[u64]) -> Result<Proof, Error> {
+        self.prove_with_limits(targets, PROOF_TARGETS_MAX, PROOF_HASHES_MAX)
+    }
+
+    fn prove_with_limits(
+        &self,
+        targets: &[u64],
+        targets_max: usize,
+        hashes_max: usize,
+    ) -> Result<Proof, Error> {
+        self.assert_row_lengths();
+        if targets.len() > targets_max {
+            return Err(Error::TooManyTargets {
+                count: targets.len(),
+                max: targets_max,
+            });
+        }
         let coords = self.validate_delete_targets(targets)?;
+        assert_eq!(coords.len(), targets.len());
         let rows = forest_rows(self.num_leaves);
-        let row_count = (rows as usize) + 1;
+        let row_count = usize::from(rows) + 1;
         let mut targets_by_row: Vec<Vec<(u64, ())>> = vec![Vec::new(); row_count];
         for (&pos, &(row, _)) in targets.iter().zip(&coords) {
-            targets_by_row[row as usize].push((pos, ()));
+            targets_by_row[usize::from(row)].push((pos, ()));
         }
 
         let mut proof_hashes = Vec::new();
         let mut current: Vec<(u64, ())> = Vec::new();
         for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-            let row = row_usize as u8;
+            let row = u8::try_from(row_usize).expect("row index fits in u8");
             current = merge_sorted_pos_values(current, row_targets)?;
             let root_pos = (((self.num_leaves >> row) & 1) == 1)
                 .then(|| root_position(self.num_leaves, row, rows));
@@ -1215,15 +1303,18 @@ impl Forest {
                     next.push((parent_pos(pos, rows), ()));
                     i += 2;
                 } else {
+                    if proof_hashes.len() >= hashes_max {
+                        return Err(Error::TooManyProofHashes {
+                            count: proof_hashes.len() + 1,
+                            max: hashes_max,
+                        });
+                    }
                     let sibling_pos = pos ^ 1;
-                    let (sib_row, sib_col) = match pos_to_row_col(sibling_pos, self.num_leaves) {
-                        Some(coord) => coord,
-                        None => unreachable!(),
-                    };
-                    let sibling_hash = match self.get_coord(sib_row, sib_col) {
-                        Some(hash) => hash,
-                        None => unreachable!(),
-                    };
+                    let (sib_row, sib_col) = pos_to_row_col(sibling_pos, self.num_leaves)
+                        .expect("non-root node always has an in-bounds sibling");
+                    let sibling_hash = self
+                        .get_coord(sib_row, sib_col)
+                        .expect("sibling of live proof node exists in forest");
                     proof_hashes.push(sibling_hash);
                     next.push((parent_pos(pos, rows), ()));
                     i += 1;
@@ -1232,19 +1323,25 @@ impl Forest {
             current = next;
         }
         assert!(current.is_empty());
+        assert!(proof_hashes.len() <= hashes_max);
         Proof::new(targets.to_vec(), proof_hashes)
     }
 
     #[cfg_attr(false, mutants::skip)]
     fn assert_row_lengths(&self) {
+        assert!(self.num_leaves <= LEAVES_MAX);
         if self.num_leaves == 0 {
             assert!(self.rows.is_empty());
             assert_eq!(self.live_leaves_count, 0);
         } else {
-            let expected_rows = (u64::BITS - self.num_leaves.leading_zeros()) as usize;
+            let expected_rows = usize::try_from(u64::BITS - self.num_leaves.leading_zeros())
+                .expect("row count fits in usize");
             assert_eq!(self.rows.len(), expected_rows);
             for (row_usize, row_vec) in self.rows.iter().enumerate() {
-                assert_eq!(row_vec.len() as u64, self.num_leaves >> row_usize);
+                assert_eq!(
+                    u64::try_from(row_vec.len()).expect("row length fits in u64"),
+                    self.num_leaves >> row_usize
+                );
             }
             assert!(self.live_leaves_count <= self.num_leaves);
         }
@@ -1293,6 +1390,18 @@ impl LeafTtl {
     }
 }
 
+fn validate_ttl_for_height(create_height: u32, ttl: LeafTtl) -> Result<(), Error> {
+    if let LeafTtl::SpentAfter(delta) = ttl
+        && create_height.checked_add(delta.get()).is_none()
+    {
+        return Err(Error::TtlOverflow {
+            create_height,
+            ttl: delta.get(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BlockTtlRecord {
     height: u32,
@@ -1314,6 +1423,9 @@ impl BlockTtlRecord {
                 max: BLOCK_TTLS_MAX,
             });
         }
+        for &ttl in &ttls {
+            validate_ttl_for_height(height, ttl)?;
+        }
         Ok(Self { height, ttls })
     }
 
@@ -1330,6 +1442,7 @@ impl BlockTtlRecord {
         self.height.encode(out);
         crate::serialize::write_compact_size(out, self.ttls.len());
         for &ttl in &self.ttls {
+            assert!(validate_ttl_for_height(self.height, ttl).is_ok());
             ttl.to_u32().encode(out);
         }
     }
@@ -1356,7 +1469,9 @@ impl BlockTtlRecord {
         let mut ttls = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
             let raw = u32::decode(input).map_err(Error::Serialize)?;
-            ttls.push(LeafTtl::from_u32(raw));
+            let ttl = LeafTtl::from_u32(raw);
+            validate_ttl_for_height(height, ttl)?;
+            ttls.push(ttl);
         }
         assert_eq!(ttls.len(), count);
         Ok(Self { height, ttls })
@@ -1549,6 +1664,9 @@ mod tests {
         assert_eq!(super::parent_pos(1, 3), 8);
         assert_eq!(super::parent_pos(8, 3), 12);
         assert_eq!(super::parent_pos(12, 3), 14);
+        assert_eq!(super::left_child_pos(8, 3), 0);
+        assert_eq!(super::left_child_pos(12, 3), 8);
+        assert_eq!(super::left_child_pos(14, 3), 12);
     }
 
     #[test]
@@ -1574,9 +1692,8 @@ mod tests {
         assert_eq!(forest.rollback(&undo), Ok(()));
         assert_eq!(stump.modify(&[], &[], &empty_proof), Ok(()));
 
-        let bad_nonempty = super::Proof::new(Vec::new(), vec![leaf_hash(1)]).unwrap();
         assert_eq!(
-            stump.verify(&bad_nonempty, &[]),
+            super::Proof::new(Vec::new(), vec![leaf_hash(1)]),
             Err(super::Error::InvalidProof)
         );
     }
@@ -1892,6 +2009,23 @@ mod tests {
         );
 
         assert_eq!(
+            forest.prove_with_limits(&[0], 1, 1),
+            Err(super::Error::TooManyProofHashes { count: 2, max: 1 })
+        );
+        assert_eq!(
+            forest.prove_with_limits(&[0], 1, 2),
+            Ok(valid_proof.clone())
+        );
+        let too_many_prove_targets: Vec<u64> = (0..=(super::PROOF_TARGETS_MAX as u64)).collect();
+        assert_eq!(
+            forest.prove(&too_many_prove_targets),
+            Err(super::Error::TooManyTargets {
+                count: super::PROOF_TARGETS_MAX + 1,
+                max: super::PROOF_TARGETS_MAX,
+            })
+        );
+
+        assert_eq!(
             super::Stump::from_parts(vec![Some(leaves[0]), Some(leaves[1])], 1),
             Err(super::Error::InvalidStump {
                 roots: 2,
@@ -1902,7 +2036,17 @@ mod tests {
             super::Stump::from_parts(Vec::new(), super::LEAVES_MAX + 1),
             Err(super::Error::ForestFull)
         );
-        assert!(super::Stump::from_parts(vec![Some(leaves[0])], super::LEAVES_MAX).is_ok());
+        let mut full_stump =
+            super::Stump::from_parts(vec![Some(leaves[0])], super::LEAVES_MAX).unwrap();
+        let top_root_pos = super::root_position(
+            super::LEAVES_MAX,
+            super::FOREST_ROWS_MAX,
+            super::FOREST_ROWS_MAX,
+        );
+        let full_root_proof = super::Proof::new(vec![top_root_pos], Vec::new()).unwrap();
+        assert_eq!(full_stump.verify(&full_root_proof, &[leaves[0]]), Ok(()));
+        assert_eq!(full_stump.delete(&[leaves[0]], &full_root_proof), Ok(()));
+        assert_eq!(full_stump.roots(), &[None]);
 
         let mut near_full_stump = super::Stump::from_parts(
             vec![Some(leaves[0]); super::FOREST_ROWS_MAX as usize],
@@ -1960,6 +2104,36 @@ mod tests {
         });
         assert_eq!(
             forest.rollback(&bad_slot_col),
+            Err(super::Error::UndoMismatch)
+        );
+        assert_eq!(forest, before);
+
+        let mut bad_prev_num_leaves = u2.clone();
+        bad_prev_num_leaves.prev_num_leaves = bad_prev_num_leaves.post_num_leaves + 1;
+        assert_eq!(
+            forest.rollback(&bad_prev_num_leaves),
+            Err(super::Error::UndoMismatch)
+        );
+        assert_eq!(forest, before);
+
+        let mut bad_prev_live_count = u2.clone();
+        bad_prev_live_count.prev_live_leaves_count = bad_prev_live_count.prev_num_leaves + 1;
+        assert_eq!(
+            forest.rollback(&bad_prev_live_count),
+            Err(super::Error::UndoMismatch)
+        );
+        assert_eq!(forest, before);
+
+        let mut competing_fork = super::Forest::new();
+        competing_fork.add(&[leaf_hash(1), leaf_hash(2)]).unwrap();
+        let competing_undo = competing_fork.add(&[leaf_hash(999)]).unwrap();
+        assert_eq!(competing_fork.num_leaves(), forest.num_leaves());
+        assert_eq!(
+            competing_fork.live_leaves_count(),
+            forest.live_leaves_count()
+        );
+        assert_eq!(
+            forest.rollback(&competing_undo),
             Err(super::Error::UndoMismatch)
         );
         assert_eq!(forest, before);
@@ -2032,6 +2206,51 @@ mod tests {
             Err(super::Error::UnsortedOrDuplicateTarget)
         );
 
+        assert_eq!(
+            super::Proof::new(vec![2, 1], Vec::new()),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        assert_eq!(
+            super::Proof::new(vec![1, 1], Vec::new()),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        let max_valid_pos = super::max_position_count(super::FOREST_ROWS_MAX) - 1;
+        assert!(super::Proof::new(vec![max_valid_pos], Vec::new()).is_ok());
+        for bad_pos in [super::max_position_count(super::FOREST_ROWS_MAX), u64::MAX] {
+            assert_eq!(
+                super::Proof::new(vec![bad_pos], Vec::new()),
+                Err(super::Error::InvalidPosition(bad_pos))
+            );
+            let mut bad_pos_bytes = vec![0x01];
+            bad_pos_bytes.extend_from_slice(&bad_pos.to_le_bytes());
+            bad_pos_bytes.push(0x00);
+            assert_eq!(
+                super::Proof::from_bytes(&bad_pos_bytes),
+                Err(super::Error::InvalidPosition(bad_pos))
+            );
+        }
+
+        let max_hashes_for_one = usize::from(super::FOREST_ROWS_MAX);
+        assert!(super::Proof::new(vec![0], vec![[0u8; 32]; max_hashes_for_one]).is_ok());
+        assert_eq!(
+            super::Proof::new(vec![0], vec![[0u8; 32]; max_hashes_for_one + 1]),
+            Err(super::Error::InvalidProof)
+        );
+        assert_eq!(
+            super::Proof::from_bytes(&[0x00, 0x01]),
+            Err(super::Error::InvalidProof)
+        );
+        let mut too_many_hashes_for_one_bytes = vec![0x01];
+        too_many_hashes_for_one_bytes.extend_from_slice(&0u64.to_le_bytes());
+        crate::serialize::write_compact_size(
+            &mut too_many_hashes_for_one_bytes,
+            max_hashes_for_one + 1,
+        );
+        assert_eq!(
+            super::Proof::from_bytes(&too_many_hashes_for_one_bytes),
+            Err(super::Error::InvalidProof)
+        );
+
         let max_targets: Vec<u64> = (0..super::PROOF_TARGETS_MAX as u64).collect();
         assert!(super::Proof::new(max_targets, Vec::new()).is_ok());
         for extra in [1usize, 2usize] {
@@ -2045,10 +2264,22 @@ mod tests {
             );
         }
 
-        assert!(super::Proof::new(Vec::new(), vec![[0u8; 32]; super::PROOF_HASHES_MAX]).is_ok());
+        let min_targets_for_max_hashes =
+            super::PROOF_HASHES_MAX.div_ceil(usize::from(super::FOREST_ROWS_MAX));
+        let targets_for_max_hashes: Vec<u64> = (0..min_targets_for_max_hashes as u64).collect();
+        assert!(
+            super::Proof::new(
+                targets_for_max_hashes.clone(),
+                vec![[0u8; 32]; super::PROOF_HASHES_MAX]
+            )
+            .is_ok()
+        );
         for extra in [1usize, 2usize] {
             assert_eq!(
-                super::Proof::new(Vec::new(), vec![[0u8; 32]; super::PROOF_HASHES_MAX + extra]),
+                super::Proof::new(
+                    targets_for_max_hashes.clone(),
+                    vec![[0u8; 32]; super::PROOF_HASHES_MAX + extra]
+                ),
                 Err(super::Error::TooManyProofHashes {
                     count: super::PROOF_HASHES_MAX + extra,
                     max: super::PROOF_HASHES_MAX,
@@ -2080,7 +2311,11 @@ mod tests {
             );
         }
 
-        let mut at_max_hashes = vec![0x00];
+        let mut at_max_hashes = Vec::new();
+        crate::serialize::write_compact_size(&mut at_max_hashes, min_targets_for_max_hashes);
+        for &target in &targets_for_max_hashes {
+            at_max_hashes.extend_from_slice(&target.to_le_bytes());
+        }
         crate::serialize::write_compact_size(&mut at_max_hashes, super::PROOF_HASHES_MAX);
         assert_eq!(
             super::Proof::from_bytes(&at_max_hashes),
@@ -2130,11 +2365,17 @@ mod tests {
         assert_eq!(super::LeafTtl::from_u32(1), ttl_1);
         assert_eq!(super::LeafTtl::from_u32(u32::MAX), ttl_max);
 
-        let record =
-            super::BlockTtlRecord::new(840_000, vec![super::LeafTtl::Unspent, ttl_1, ttl_max])
-                .unwrap();
+        let ttl_max_at_840k = super::LeafTtl::from_heights(840_000, u32::MAX).unwrap();
+        let record = super::BlockTtlRecord::new(
+            840_000,
+            vec![super::LeafTtl::Unspent, ttl_1, ttl_max_at_840k],
+        )
+        .unwrap();
         assert_eq!(record.height(), 840_000);
-        assert_eq!(record.ttls(), &[super::LeafTtl::Unspent, ttl_1, ttl_max]);
+        assert_eq!(
+            record.ttls(),
+            &[super::LeafTtl::Unspent, ttl_1, ttl_max_at_840k]
+        );
 
         let encoded = record.to_bytes();
         let mut expected = Vec::new();
@@ -2142,11 +2383,32 @@ mod tests {
         expected.push(0x03);
         expected.extend_from_slice(&0u32.to_le_bytes());
         expected.extend_from_slice(&1u32.to_le_bytes());
-        expected.extend_from_slice(&u32::MAX.to_le_bytes());
+        expected.extend_from_slice(&(u32::MAX - 840_000).to_le_bytes());
         assert_eq!(encoded, expected);
         assert_eq!(
             super::BlockTtlRecord::from_bytes(&encoded),
             Ok(record.clone())
+        );
+
+        assert!(super::BlockTtlRecord::new(u32::MAX, vec![super::LeafTtl::Unspent]).is_ok());
+        let overflow_ttl = super::LeafTtl::from_u32(u32::MAX - 840_000 + 1);
+        assert_eq!(
+            super::BlockTtlRecord::new(840_000, vec![overflow_ttl]),
+            Err(super::Error::TtlOverflow {
+                create_height: 840_000,
+                ttl: u32::MAX - 840_000 + 1,
+            })
+        );
+        let mut overflow_bytes = Vec::new();
+        overflow_bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_bytes.push(0x01);
+        overflow_bytes.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            super::BlockTtlRecord::from_bytes(&overflow_bytes),
+            Err(super::Error::TtlOverflow {
+                create_height: u32::MAX,
+                ttl: 1,
+            })
         );
 
         let mut two = encoded.clone();
@@ -2326,6 +2588,10 @@ mod tests {
                 create_height: 5,
                 spend_height: 5,
             },
+            super::Error::TtlOverflow {
+                create_height: 840_000,
+                ttl: u32::MAX,
+            },
             super::Error::TooManyTargets { count: 2, max: 1 },
             super::Error::TooManyProofHashes { count: 2, max: 1 },
             super::Error::TooManyTtls { count: 2, max: 1 },
@@ -2335,5 +2601,14 @@ mod tests {
         for error in errors {
             assert!(!error.to_string().is_empty());
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn is_leaf_coord_panics_when_only_left_child_exists() {
+        let mut forest = super::Forest::new();
+        forest.add(&[leaf_hash(1), leaf_hash(2)]).unwrap();
+        forest.rows[0][1] = None;
+        let _ = forest.is_leaf_coord(1, 0);
     }
 }
