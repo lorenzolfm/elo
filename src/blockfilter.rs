@@ -18,18 +18,43 @@ pub(crate) const FILTER_BYTES_MAX: usize = crate::transport::PAYLOAD_LENGTH_MAX 
 pub(crate) const FILTER_ELEMENTS_MAX: usize =
     ((FILTER_BYTES_MAX - 5) * 8) / (1 + BASIC_FILTER_P as usize);
 
+const FILTER_RANGE_MAX: u64 = (FILTER_ELEMENTS_MAX as u64) * (BASIC_FILTER_M as u64);
+
+const FILTER_QUOTIENT_MAX: u64 = FILTER_RANGE_MAX >> BASIC_FILTER_P;
+
+pub(crate) const FILTER_BUILD_ELEMENTS_MAX: usize = 1_488_568;
+
 pub(crate) const GENESIS_PREV_FILTER_HEADER: bitcoin_hashes::sha256d::Hash =
     bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
 
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
-const _: () = assert!(BASIC_FILTER_P > 0 && BASIC_FILTER_P < 64);
+const _: () = assert!(BASIC_FILTER_P > 0);
+const _: () = assert!(BASIC_FILTER_P < 64);
 const _: () = assert!(BASIC_FILTER_M > 0);
 const _: () = assert!(FILTER_BYTES_MAX == 4_000_000);
 const _: () = assert!(FILTER_ELEMENTS_MAX == 1_599_998);
 const _: () = assert!(FILTER_ELEMENTS_MAX <= 0x0200_0000);
+const _: () = assert!(FILTER_BUILD_ELEMENTS_MAX <= FILTER_ELEMENTS_MAX);
 const _: () = assert!(
-    (FILTER_ELEMENTS_MAX as u64) * (BASIC_FILTER_M as u64) < u64::MAX - (1u64 << BASIC_FILTER_P)
+    crate::transaction::TX_OUTPUTS_COUNT_MAX + crate::transaction::TX_INPUTS_COUNT_MAX
+        <= FILTER_BUILD_ELEMENTS_MAX
+);
+const _: () = assert!(FILTER_RANGE_MAX < u64::MAX - (1u64 << BASIC_FILTER_P));
+const _: () = assert!(FILTER_QUOTIENT_MAX == 2_395_416);
+const _: () = assert!(FILTER_QUOTIENT_MAX == (FILTER_RANGE_MAX - 1) >> BASIC_FILTER_P);
+const _: () = assert!(
+    5 + ((FILTER_BUILD_ELEMENTS_MAX as u64) * (1 + BASIC_FILTER_P as u64)
+        + (((FILTER_BUILD_ELEMENTS_MAX as u64) * (BASIC_FILTER_M as u64) - 1) >> BASIC_FILTER_P))
+        .div_ceil(8)
+        <= FILTER_BYTES_MAX as u64
+);
+const _: () = assert!(
+    5 + (((FILTER_BUILD_ELEMENTS_MAX + 1) as u64) * (1 + BASIC_FILTER_P as u64)
+        + ((((FILTER_BUILD_ELEMENTS_MAX + 1) as u64) * (BASIC_FILTER_M as u64) - 1)
+            >> BASIC_FILTER_P))
+        .div_ceil(8)
+        > FILTER_BYTES_MAX as u64
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +96,7 @@ pub(crate) enum UndoError {
     Decode(crate::serialize::Error),
     TooManyCoins { count: usize, max: usize },
     NullOutPoint,
+    UnsortedOrDuplicateOutPoint,
     ZeroHeight,
     InvalidCoinbaseFlag(u8),
     InvalidAmount(crate::transaction::TransactionError),
@@ -87,6 +113,9 @@ impl std::fmt::Display for UndoError {
                 write!(f, "undo has {count} coins, more than {max}")
             }
             UndoError::NullOutPoint => write!(f, "undo coin has a null outpoint"),
+            UndoError::UnsortedOrDuplicateOutPoint => {
+                write!(f, "undo coins are not in strictly ascending outpoint order")
+            }
             UndoError::ZeroHeight => write!(f, "undo coin has height zero"),
             UndoError::InvalidCoinbaseFlag(flag) => {
                 write!(f, "undo coin has invalid coinbase flag {flag}")
@@ -126,9 +155,13 @@ fn siphash_keys(block_hash: bitcoin_hashes::sha256d::Hash) -> (u64, u64) {
     )
 }
 
-fn filter_range(count: usize) -> u64 {
-    assert!(count > 0 && count <= FILTER_ELEMENTS_MAX);
-    (count as u64) * u64::from(BASIC_FILTER_M)
+fn filter_range(count: std::num::NonZeroUsize) -> u64 {
+    assert!(count.get() <= FILTER_ELEMENTS_MAX);
+    let count_u64 = u64::try_from(count.get()).expect("FILTER_ELEMENTS_MAX fits in u64");
+    let range = count_u64 * u64::from(BASIC_FILTER_M);
+    assert!(range >= u64::from(BASIC_FILTER_M));
+    assert!(range <= FILTER_RANGE_MAX);
+    range
 }
 
 fn fast_range_64(hash: u64, range: u64) -> u64 {
@@ -161,14 +194,16 @@ impl BitWriter<'_> {
     }
 
     fn write_bits(&mut self, value: u64, mut count: u8) {
-        assert!(count > 0 && count <= 64);
+        assert!(count > 0);
+        assert!(count <= 64);
+        assert!(self.used_bits < 8);
         while count > 0 {
             let free = 8 - self.used_bits;
             let take = free.min(count);
             let shift = count - take;
             let mask = (1u64 << take) - 1;
             let [bits, ..] = ((value >> shift) & mask).to_le_bytes();
-            self.buffer |= bits << (free - take);
+            self.buffer += bits << (free - take);
             self.used_bits += take;
             count -= take;
             if self.used_bits == 8 {
@@ -177,19 +212,27 @@ impl BitWriter<'_> {
                 self.used_bits = 0;
             }
         }
+        assert!(self.used_bits < 8);
     }
 
     fn write_golomb_rice(&mut self, delta: u64) {
+        assert!(delta < FILTER_RANGE_MAX);
+        assert!(self.used_bits < 8);
         let quotient = delta >> BASIC_FILTER_P;
+        assert!(quotient <= FILTER_QUOTIENT_MAX);
         for _ in 0..quotient {
             self.write_bits(1, 1);
         }
         self.write_bits(0, 1);
         self.write_bits(delta, BASIC_FILTER_P);
+        assert!(self.used_bits < 8);
     }
 
     fn flush(self) {
+        assert!(self.used_bits < 8);
         if self.used_bits > 0 {
+            let padding_mask = (1u8 << (8 - self.used_bits)) - 1;
+            assert_eq!(self.buffer & padding_mask, 0);
             self.out.push(self.buffer);
         }
     }
@@ -210,27 +253,33 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn read_bits(&mut self, mut count: u8) -> Result<u64, DecodeError> {
-        assert!(count > 0 && count <= 64);
+    fn read_bits(&mut self, count: u8) -> Result<u64, DecodeError> {
+        assert!(count > 0);
+        assert!(count <= 64);
+        assert!(self.remaining_bits < 8);
+        let mut remaining = count;
         let mut value = 0u64;
-        while count > 0 {
+        while remaining > 0 {
             if self.remaining_bits == 0 {
                 let (&first, rest) = self.bytes.split_first().ok_or(DecodeError::UnexpectedEnd)?;
                 self.buffer = first;
                 self.bytes = rest;
                 self.remaining_bits = 8;
             }
-            let take = self.remaining_bits.min(count);
+            let take = self.remaining_bits.min(remaining);
             self.remaining_bits -= take;
             let mask = (1u16 << take) - 1;
             let bits = (u16::from(self.buffer) >> self.remaining_bits) & mask;
-            value = (value << take) | u64::from(bits);
-            count -= take;
+            value = (value << take) + u64::from(bits);
+            remaining -= take;
         }
+        assert!(self.remaining_bits < 8);
+        assert!(u64::BITS - value.leading_zeros() <= u32::from(count));
         Ok(value)
     }
 
     fn read_golomb_rice(&mut self, max_delta: u64) -> Result<u64, DecodeError> {
+        assert!(self.remaining_bits < 8);
         let max_quotient = max_delta >> BASIC_FILTER_P;
         let mut quotient = 0u64;
         while self.read_bits(1)? == 1 {
@@ -240,10 +289,12 @@ impl<'a> BitReader<'a> {
             quotient += 1;
         }
         let remainder = self.read_bits(BASIC_FILTER_P)?;
-        let delta = (quotient << BASIC_FILTER_P) | remainder;
+        assert!(remainder < (1u64 << BASIC_FILTER_P));
+        let delta = (quotient << BASIC_FILTER_P) + remainder;
         if delta > max_delta {
             return Err(DecodeError::ValueOutOfRange);
         }
+        assert!(delta <= max_delta);
         Ok(delta)
     }
 
@@ -358,12 +409,12 @@ impl BasicFilter {
         elements: &std::collections::HashSet<&[u8]>,
     ) -> BasicFilter {
         let count = elements.len();
-        assert!(count <= FILTER_ELEMENTS_MAX);
+        assert!(count <= FILTER_BUILD_ELEMENTS_MAX);
         let mut encoded = Vec::new();
         crate::serialize::write_compact_size(&mut encoded, count);
-        if count > 0 {
+        if let Some(non_zero_count) = std::num::NonZeroUsize::new(count) {
             let keys = siphash_keys(block_hash);
-            let range = filter_range(count);
+            let range = filter_range(non_zero_count);
             let mut hashes: Vec<u64> = elements
                 .iter()
                 .map(|element| hash_to_range(keys, range, element))
@@ -373,12 +424,15 @@ impl BasicFilter {
             let mut writer = BitWriter::new(&mut encoded);
             let mut last = 0u64;
             for value in hashes {
+                assert!(value >= last);
+                assert!(value < range);
                 let delta = value - last;
                 writer.write_golomb_rice(delta);
                 last = value;
             }
             writer.flush();
         }
+        assert!(encoded.len() >= crate::serialize::compact_size_length(count));
         assert!(encoded.len() <= FILTER_BYTES_MAX);
         BasicFilter {
             block_hash,
@@ -414,15 +468,18 @@ impl BasicFilter {
             });
         }
         let mut reader = BitReader::new(input);
-        if count > 0 {
-            let range = filter_range(count);
+        if let Some(non_zero_count) = std::num::NonZeroUsize::new(count) {
+            let range = filter_range(non_zero_count);
             let mut value = 0u64;
             for _ in 0..count {
                 let delta = reader.read_golomb_rice((range - 1) - value)?;
                 value += delta;
+                assert!(value < range);
             }
         }
         reader.finish()?;
+        assert!(bytes.len() >= crate::serialize::compact_size_length(count));
+        assert!(bytes.len() <= FILTER_BYTES_MAX);
         Ok(BasicFilter {
             block_hash,
             count,
@@ -496,12 +553,12 @@ impl BasicFilter {
         )
     )]
     pub(crate) fn match_script(&self, script: &[u8]) -> bool {
-        if self.count == 0 {
+        let Some(count) = std::num::NonZeroUsize::new(self.count) else {
             return false;
-        }
+        };
         let keys = siphash_keys(self.block_hash);
-        let query = hash_to_range(keys, filter_range(self.count), script);
-        self.match_sorted_hashes(&[query])
+        let query = hash_to_range(keys, filter_range(count), script);
+        self.match_sorted_hashes(count, &[query])
     }
 
     #[cfg_attr(
@@ -512,32 +569,37 @@ impl BasicFilter {
         )
     )]
     pub(crate) fn match_any<'a>(&self, scripts: impl IntoIterator<Item = &'a [u8]>) -> bool {
-        if self.count == 0 {
+        let Some(count) = std::num::NonZeroUsize::new(self.count) else {
             return false;
-        }
+        };
         let keys = siphash_keys(self.block_hash);
-        let range = filter_range(self.count);
+        let range = filter_range(count);
         let mut hashes: Vec<u64> = scripts
             .into_iter()
             .map(|script| hash_to_range(keys, range, script))
             .collect();
         hashes.sort_unstable();
-        self.match_sorted_hashes(&hashes)
+        self.match_sorted_hashes(count, &hashes)
     }
 
-    fn match_sorted_hashes(&self, sorted_hashes: &[u64]) -> bool {
-        assert!(self.count > 0);
-        let range = filter_range(self.count);
-        let prefix_len = crate::serialize::compact_size_length(self.count);
-        let bitstream = self.encoded.get(prefix_len..).unwrap_or(&[]);
+    fn match_sorted_hashes(&self, count: std::num::NonZeroUsize, sorted_hashes: &[u64]) -> bool {
+        assert_eq!(count.get(), self.count);
+        assert!(sorted_hashes.is_sorted());
+        let range = filter_range(count);
+        let prefix_len = crate::serialize::compact_size_length(count.get());
+        let bitstream = self
+            .encoded
+            .get(prefix_len..)
+            .expect("validated filter begins with its element count prefix");
         let mut reader = BitReader::new(bitstream);
         let mut value = 0u64;
         let mut remaining = sorted_hashes;
-        for _ in 0..self.count {
-            let Ok(delta) = reader.read_golomb_rice((range - 1) - value) else {
-                break;
-            };
+        for _ in 0..count.get() {
+            let delta = reader
+                .read_golomb_rice(range)
+                .expect("validated filter decodes all elements");
             value += delta;
+            assert!(value < range);
             loop {
                 let Some((&target, rest)) = remaining.split_first() else {
                     return false;
@@ -549,6 +611,9 @@ impl BasicFilter {
                 }
             }
         }
+        reader
+            .finish()
+            .expect("validated filter has zero padding and no trailing bytes");
         false
     }
 }
@@ -636,8 +701,11 @@ impl FilterHeaderChain {
         &mut self,
         filter_hash: bitcoin_hashes::sha256d::Hash,
     ) -> bitcoin_hashes::sha256d::Hash {
+        let len_before = self.headers.len();
         let header = filter_header(filter_hash, self.tip());
         self.headers.push(header);
+        assert_eq!(self.headers.len(), len_before + 1);
+        assert_eq!(self.tip(), header);
         header
     }
 
@@ -660,7 +728,9 @@ impl FilterHeaderChain {
         )
     )]
     pub(crate) fn truncate(&mut self, len: usize) {
+        assert!(len <= self.headers.len());
         self.headers.truncate(len);
+        assert_eq!(self.headers.len(), len);
     }
 }
 
@@ -679,14 +749,18 @@ fn read_undo_script<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], UndoError> {
     if script.first() == Some(&crate::script::OP_RETURN) {
         return Err(UndoError::UnspendableScript);
     }
+    assert!(script.len() <= crate::script::SCRIPT_SIZE_MAX);
+    assert_ne!(script.first(), Some(&crate::script::OP_RETURN));
     Ok(script)
 }
 
-fn decode_undo_coin<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], UndoError> {
+fn decode_undo_coin<'a>(
+    input: &mut &'a [u8],
+) -> Result<(crate::transaction::NonNullOutPoint, &'a [u8]), UndoError> {
     let outpoint = crate::transaction::OutPoint::decode(input).map_err(UndoError::Decode)?;
-    if crate::transaction::NonNullOutPoint::new(outpoint).is_none() {
+    let Some(outpoint) = crate::transaction::NonNullOutPoint::new(outpoint) else {
         return Err(UndoError::NullOutPoint);
-    }
+    };
     let height = u32::decode(input).map_err(UndoError::Decode)?;
     if height == 0 {
         return Err(UndoError::ZeroHeight);
@@ -697,7 +771,10 @@ fn decode_undo_coin<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], UndoError> {
     }
     let value = i64::decode(input).map_err(UndoError::Decode)?;
     crate::transaction::Amount::from_satoshis(value).map_err(UndoError::InvalidAmount)?;
-    read_undo_script(input)
+    let script = read_undo_script(input)?;
+    assert!(!outpoint.outpoint().is_null());
+    assert!(script.len() <= crate::script::SCRIPT_SIZE_MAX);
+    Ok((outpoint, script))
 }
 
 #[cfg_attr(
@@ -725,8 +802,16 @@ pub(crate) fn decode_undo_spent_scripts(
         });
     }
     let mut spent_scripts = Vec::new();
+    let mut previous_spent: Option<crate::transaction::NonNullOutPoint> = None;
     for _ in 0..spent_count {
-        spent_scripts.push(decode_undo_coin(&mut input)?);
+        let (outpoint, script) = decode_undo_coin(&mut input)?;
+        if let Some(previous) = previous_spent
+            && outpoint <= previous
+        {
+            return Err(UndoError::UnsortedOrDuplicateOutPoint);
+        }
+        previous_spent = Some(outpoint);
+        spent_scripts.push(script);
     }
     let overwritten_count =
         crate::serialize::read_compact_size(&mut input).map_err(UndoError::Decode)?;
@@ -736,12 +821,21 @@ pub(crate) fn decode_undo_spent_scripts(
             max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
         });
     }
+    let mut previous_overwritten: Option<crate::transaction::NonNullOutPoint> = None;
     for _ in 0..overwritten_count {
-        let _ = decode_undo_coin(&mut input)?;
+        let (outpoint, _) = decode_undo_coin(&mut input)?;
+        if let Some(previous) = previous_overwritten
+            && outpoint <= previous
+        {
+            return Err(UndoError::UnsortedOrDuplicateOutPoint);
+        }
+        previous_overwritten = Some(outpoint);
     }
     if !input.is_empty() {
         return Err(UndoError::TrailingData);
     }
+    assert_eq!(spent_scripts.len(), spent_count);
+    assert!(input.is_empty());
     Ok(spent_scripts)
 }
 
@@ -806,6 +900,16 @@ pub(crate) mod fuzz {
         );
 
         let _ = super::decode_undo_spent_scripts(block_hash, filter_bytes);
+        if let Some(&undo_hash_bytes) = filter_bytes.first_chunk::<32>() {
+            let undo_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(undo_hash_bytes);
+            if let Ok(spent_scripts) = super::decode_undo_spent_scripts(undo_hash, filter_bytes) {
+                let from_undo = super::BasicFilter::from_elements(undo_hash, spent_scripts);
+                assert_eq!(
+                    super::BasicFilter::decode(undo_hash, from_undo.as_bytes()),
+                    Ok(from_undo)
+                );
+            }
+        }
     }
 }
 
@@ -1223,6 +1327,10 @@ mod tests {
             super::BasicFilter::decode(block_hash, &quotient_too_high),
             Err(super::DecodeError::ValueOutOfRange)
         );
+        assert_eq!(
+            super::BasicFilter::decode(block_hash, &[0x01, 0b1100_0000]),
+            Err(super::DecodeError::ValueOutOfRange)
+        );
 
         let range_two = 2 * range_one;
         let two_at_limit = encode_deltas(&[1_000_000, range_two - 1 - 1_000_000]);
@@ -1538,7 +1646,7 @@ mod tests {
 
         let mut valid_with_overwritten = Vec::new();
         block_hash.encode(&mut valid_with_overwritten);
-        crate::serialize::write_compact_size(&mut valid_with_overwritten, 1);
+        crate::serialize::write_compact_size(&mut valid_with_overwritten, 2);
         encode_undo_coin_raw(
             &mut valid_with_overwritten,
             txid1,
@@ -1548,18 +1656,64 @@ mod tests {
             5_000_000_000,
             &[0x51, 0x52],
         );
-        crate::serialize::write_compact_size(&mut valid_with_overwritten, 1);
+        encode_undo_coin_raw(&mut valid_with_overwritten, txid1, 1, 11, 0, 1_000, &[0x54]);
+        crate::serialize::write_compact_size(&mut valid_with_overwritten, 2);
         encode_undo_coin_raw(
             &mut valid_with_overwritten,
             txid2,
-            1,
+            0,
             20,
             0,
             0,
             &vec![0x53; crate::script::SCRIPT_SIZE_MAX],
         );
+        encode_undo_coin_raw(&mut valid_with_overwritten, txid2, 1, 21, 1, 500, &[0x55]);
         let spent = super::decode_undo_spent_scripts(block_hash, &valid_with_overwritten).unwrap();
-        assert_eq!(spent, vec![&[0x51u8, 0x52][..]]);
+        assert_eq!(spent, vec![&[0x51u8, 0x52][..], &[0x54u8][..]]);
+
+        let mut duplicate_spent = Vec::new();
+        block_hash.encode(&mut duplicate_spent);
+        crate::serialize::write_compact_size(&mut duplicate_spent, 2);
+        encode_undo_coin_raw(&mut duplicate_spent, txid1, 0, 10, 0, 100, &[0x51]);
+        encode_undo_coin_raw(&mut duplicate_spent, txid1, 0, 10, 0, 100, &[0x51]);
+        crate::serialize::write_compact_size(&mut duplicate_spent, 0);
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &duplicate_spent),
+            Err(super::UndoError::UnsortedOrDuplicateOutPoint)
+        );
+
+        let mut reversed_spent = Vec::new();
+        block_hash.encode(&mut reversed_spent);
+        crate::serialize::write_compact_size(&mut reversed_spent, 2);
+        encode_undo_coin_raw(&mut reversed_spent, txid2, 0, 10, 0, 100, &[0x51]);
+        encode_undo_coin_raw(&mut reversed_spent, txid1, 0, 10, 0, 100, &[0x52]);
+        crate::serialize::write_compact_size(&mut reversed_spent, 0);
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &reversed_spent),
+            Err(super::UndoError::UnsortedOrDuplicateOutPoint)
+        );
+
+        let mut duplicate_overwritten = Vec::new();
+        block_hash.encode(&mut duplicate_overwritten);
+        crate::serialize::write_compact_size(&mut duplicate_overwritten, 0);
+        crate::serialize::write_compact_size(&mut duplicate_overwritten, 2);
+        encode_undo_coin_raw(&mut duplicate_overwritten, txid2, 0, 20, 1, 100, &[0x51]);
+        encode_undo_coin_raw(&mut duplicate_overwritten, txid2, 0, 20, 1, 100, &[0x51]);
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &duplicate_overwritten),
+            Err(super::UndoError::UnsortedOrDuplicateOutPoint)
+        );
+
+        let mut reversed_overwritten = Vec::new();
+        block_hash.encode(&mut reversed_overwritten);
+        crate::serialize::write_compact_size(&mut reversed_overwritten, 0);
+        crate::serialize::write_compact_size(&mut reversed_overwritten, 2);
+        encode_undo_coin_raw(&mut reversed_overwritten, txid2, 1, 20, 1, 100, &[0x51]);
+        encode_undo_coin_raw(&mut reversed_overwritten, txid2, 0, 20, 1, 100, &[0x52]);
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &reversed_overwritten),
+            Err(super::UndoError::UnsortedOrDuplicateOutPoint)
+        );
 
         assert_eq!(
             super::decode_undo_spent_scripts(hash_with_byte(0xbb), &valid_with_overwritten),
@@ -1743,10 +1897,19 @@ mod tests {
     }
 
     #[test]
+    #[should_panic]
+    fn filter_header_chain_truncate_panics_above_len() {
+        let mut chain = super::FilterHeaderChain::new();
+        chain.push_hash(hash_with_byte(0x11));
+        chain.truncate(2);
+    }
+
+    #[test]
     fn constants_and_error_display_are_well_formed() {
         assert_eq!(super::BASIC_FILTER_TYPE, 0);
         assert_eq!(super::BASIC_FILTER_P, 19);
         assert_eq!(super::BASIC_FILTER_M, 784_931);
+        assert_eq!(super::FILTER_BUILD_ELEMENTS_MAX, 1_488_568);
 
         let decode_errors = [
             super::DecodeError::TooLarge { length: 10, max: 5 },
@@ -1766,6 +1929,7 @@ mod tests {
             super::UndoError::Decode(crate::serialize::Error::UnexpectedEnd),
             super::UndoError::TooManyCoins { count: 10, max: 5 },
             super::UndoError::NullOutPoint,
+            super::UndoError::UnsortedOrDuplicateOutPoint,
             super::UndoError::ZeroHeight,
             super::UndoError::InvalidCoinbaseFlag(2),
             super::UndoError::InvalidAmount(crate::transaction::TransactionError::OutputNegative),
