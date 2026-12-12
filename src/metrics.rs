@@ -621,7 +621,7 @@ elo_utxo_coins 0
 
     fn set_chain_height(chain: &mut crate::chain::Chain, height: usize) {
         let high_work = crate::pow::chain_work_min(crate::chainparams::Network::Mainnet);
-        chain.restart_if_below(high_work);
+        chain.restart_if_below(high_work).unwrap();
         if height > 0 {
             let headers = crate::fixtures::headers_on_genesis(height);
             let extended = chain.extend(

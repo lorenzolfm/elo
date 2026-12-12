@@ -125,6 +125,15 @@ const SEEDS_SIGNET: [&str; 2] = [
 ];
 
 impl Network {
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet4 => "testnet4",
+            Network::Signet => "signet",
+            Network::Regtest => "regtest",
+        }
+    }
+
     pub(crate) const fn magic(self) -> [u8; MAGIC_SIZE] {
         match self {
             Network::Mainnet => [0xf9, 0xbe, 0xb4, 0xd9],
@@ -596,6 +605,18 @@ mod tests {
                     "{network:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn each_network_has_a_distinct_directory_name() {
+        for (network, expected) in [
+            (super::Network::Mainnet, "mainnet"),
+            (super::Network::Testnet4, "testnet4"),
+            (super::Network::Signet, "signet"),
+            (super::Network::Regtest, "regtest"),
+        ] {
+            assert_eq!(network.dir_name(), expected);
         }
     }
 }

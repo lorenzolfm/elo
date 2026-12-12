@@ -1,5 +1,5 @@
 const USAGE: &str =
-    "usage: elo [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
 regtest has no seeds, so it needs a peer";
 
 const EXIT_USAGE: u8 = 2;
@@ -36,6 +36,7 @@ fn main() -> std::process::ExitCode {
 struct Options {
     network: elo::chainparams::Network,
     source: elo::net::Source,
+    datadir: Option<std::path::PathBuf>,
     metrics: Option<std::net::SocketAddr>,
 }
 
@@ -56,7 +57,16 @@ async fn run(options: Options) -> std::process::ExitCode {
             Err(error) => return exit(&format_args!("metrics: {error}")),
         },
     };
-    let mut chain = elo::chain::Chain::new(options.network);
+    let mut chain = match &options.datadir {
+        Some(datadir) => {
+            let network_dir = datadir.join(options.network.dir_name());
+            match elo::chain::Chain::open(options.network, &network_dir, clock()) {
+                Ok(chain) => chain,
+                Err(error) => return exit(&format_args!("storage: {error}")),
+            }
+        }
+        None => elo::chain::Chain::new(options.network),
+    };
     let metrics = elo::metrics::Metrics::new(&chain);
     let serve = async {
         match listener {
@@ -66,6 +76,12 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let node = node(&options.source, &mut chain, &metrics, &mut signals);
     beside(serve, node).await
+}
+
+fn clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn listen(
@@ -211,7 +227,10 @@ enum End {
 impl End {
     fn retries(&self) -> bool {
         match self {
-            End::Handshake(elo::net::HandshakeError::Salt(_)) => false,
+            End::Handshake(
+                elo::net::HandshakeError::Salt(_) | elo::net::HandshakeError::Storage(_),
+            )
+            | End::Run(elo::net::RunError::Storage(_)) => false,
             End::Handshake(
                 elo::net::HandshakeError::Lookup(
                     elo::net::LookupError::Failed(_)
@@ -292,13 +311,28 @@ async fn dial(
     }
 }
 
-fn parse(args: &[std::ffi::OsString]) -> Option<Options> {
-    let (metrics, args) = match args {
-        [flag, address, args @ ..] if flag == "--metrics" => {
-            (Some(metrics_address(address.to_str()?)?), args)
+fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
+    let mut datadir = None;
+    let mut metrics = None;
+    for _ in 0..2 {
+        match args {
+            [flag, path, rest @ ..] if flag == "--datadir" => {
+                if datadir.is_some() || path.is_empty() {
+                    return None;
+                }
+                datadir = Some(std::path::PathBuf::from(path));
+                args = rest;
+            }
+            [flag, address, rest @ ..] if flag == "--metrics" => {
+                if metrics.is_some() {
+                    return None;
+                }
+                metrics = Some(metrics_address(address.to_str()?)?);
+                args = rest;
+            }
+            _ => break,
         }
-        args => (None, args),
-    };
+    }
     let (network, peer) = match args {
         [network] => (network, None),
         [network, peer] => (network, Some(peer)),
@@ -318,6 +352,7 @@ fn parse(args: &[std::ffi::OsString]) -> Option<Options> {
     Some(Options {
         network,
         source,
+        datadir,
         metrics,
     })
 }
@@ -363,6 +398,7 @@ fn address(peer: &str, default_port: std::num::NonZeroU16) -> Option<std::net::S
 mod tests {
     fn parse(args: &[&str]) -> Option<(elo::chainparams::Network, elo::net::Source)> {
         let options = parse_options(args)?;
+        assert_eq!(options.datadir, None, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
         Some((options.network, options.source))
     }
@@ -569,6 +605,59 @@ mod tests {
                 "regtest",
                 "127.0.0.1",
             ],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn datadir_flag_works_alone_or_with_metrics_in_either_order() {
+        let localhost = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let options =
+            parse_options(&["--datadir", "/var/lib/elo", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(
+            options.datadir,
+            Some(std::path::PathBuf::from("/var/lib/elo"))
+        );
+        assert_eq!(options.metrics, None);
+        assert_eq!(options.network, elo::chainparams::Network::Regtest);
+
+        let first = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--metrics",
+            "9332",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        let second = parse_options(&[
+            "--metrics",
+            "9332",
+            "--datadir",
+            "/tmp/elo",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.datadir, Some(std::path::PathBuf::from("/tmp/elo")));
+        assert_eq!(first.metrics, Some(localhost(9332)));
+
+        for args in [
+            &["--datadir"][..],
+            &["--datadir", ""],
+            &["--datadir", "", "regtest", "127.0.0.1"],
+            &[
+                "--datadir",
+                "/tmp/a",
+                "--datadir",
+                "/tmp/b",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &["regtest", "127.0.0.1", "--datadir", "/tmp/elo"],
+            &["regtest", "--datadir", "/tmp/elo"],
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }

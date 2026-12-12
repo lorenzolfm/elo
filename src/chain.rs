@@ -24,6 +24,7 @@ pub struct Chain {
     work: crate::pow::Work,
     utxo: crate::utxo::UtxoSet,
     blocks_connected: u64,
+    store: Option<crate::storage::HeaderStore>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +139,7 @@ pub enum ExtendError {
     TimeTimewarpAttack,
     TimeTooNew,
     VersionTooLow,
+    Storage(crate::storage::StorageError),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,6 +154,56 @@ impl Chain {
         Chain::from_id(ChainId::next(), network)
     }
 
+    pub fn open(
+        network: crate::chainparams::Network,
+        dir: &std::path::Path,
+        clock: u64,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        let storage = crate::storage::PosixStorage::open(dir)?;
+        Chain::open_with_storage(network, Box::new(storage), clock)
+    }
+
+    fn open_with_storage(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        let (store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
+        let mut chain = Chain::from_id(ChainId::next(), network);
+        let Some((&first, rest)) = loaded.headers.split_first() else {
+            return Err(crate::storage::OpenError::Corrupt(
+                crate::storage::CorruptReason::Superblock,
+            ));
+        };
+        if first != network.genesis() {
+            return Err(crate::storage::OpenError::Corrupt(
+                crate::storage::CorruptReason::GenesisMismatch,
+            ));
+        }
+        if !rest.is_empty() {
+            let limit = time_max(clock);
+            let (last_hash, work_batch) = chain
+                .check(0, rest, 0, limit)
+                .map_err(crate::storage::OpenError::InvalidHeader)?;
+            let total_work = chain.work.saturating_add(work_batch);
+            if last_hash != loaded.tip_hash || total_work != loaded.tip_work {
+                return Err(crate::storage::OpenError::Corrupt(
+                    crate::storage::CorruptReason::TipMismatch,
+                ));
+            }
+            chain.extend_store(rest.to_vec(), limit, total_work);
+        } else if chain.tip.hash() != loaded.tip_hash || chain.work != loaded.tip_work {
+            return Err(crate::storage::OpenError::Corrupt(
+                crate::storage::CorruptReason::TipMismatch,
+            ));
+        }
+        assert_eq!(chain.below_tip.len() + 1, loaded.headers.len());
+        assert_eq!(chain.tip.hash(), loaded.tip_hash);
+        assert_eq!(chain.work, loaded.tip_work);
+        chain.store = Some(store);
+        Ok(chain)
+    }
+
     fn from_id(id: ChainId, network: crate::chainparams::Network) -> Chain {
         let genesis = network.genesis();
         let Some((_, work)) = crate::pow::proven(&genesis, network) else {
@@ -164,15 +216,43 @@ impl Chain {
             work,
             utxo: crate::utxo::UtxoSet::new(network),
             blocks_connected: 0,
+            store: None,
         }
     }
 
-    pub(crate) fn restart_if_below(&mut self, work_min: crate::pow::Work) {
+    pub(crate) fn restart_if_below(
+        &mut self,
+        work_min: crate::pow::Work,
+    ) -> Result<(), crate::storage::StorageError> {
         if self.work < work_min {
             assert_eq!(self.utxo.height(), 0);
             assert_eq!(self.blocks_connected, 0);
-            *self = Chain::from_id(self.id, self.network());
+            let network = self.network();
+            let mut store = self.store.take();
+            if !self.below_tip.is_empty()
+                && let Some(header_store) = &mut store
+            {
+                let genesis = network.genesis();
+                let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network)
+                else {
+                    panic!("the genesis of {network:?} has no proof of work");
+                };
+                if let Err(error) = header_store.commit(
+                    0,
+                    &self.below_tip,
+                    &self.tip,
+                    &[],
+                    genesis_hash,
+                    genesis_work,
+                ) {
+                    self.store = store;
+                    return Err(error);
+                }
+            }
+            *self = Chain::from_id(self.id, network);
+            self.store = store;
         }
+        Ok(())
     }
 
     pub(crate) fn extend(
@@ -392,6 +472,19 @@ impl Chain {
             )));
         }
 
+        let new_work = work_at_fork.saturating_add(work_branch);
+        if let Some(store) = &mut self.store {
+            store
+                .commit(
+                    fork_height,
+                    &self.below_tip,
+                    &self.tip,
+                    &headers,
+                    last_hash,
+                    new_work,
+                )
+                .map_err(ExtendError::Storage)?;
+        }
         self.disconnect_to(fork_height);
         assert_eq!(
             self.utxo.best_block(),
@@ -401,7 +494,7 @@ impl Chain {
         self.tip = self.below_tip[fork_height];
         self.below_tip.truncate(fork_height);
         self.work = work_at_fork;
-        self.extend_store(headers, time_max, work_at_fork.saturating_add(work_branch));
+        self.extend_store(headers, time_max, new_work);
         assert_eq!(self.tip.hash(), last_hash);
         assert_eq!(self.below_tip.len(), fork_height + count);
         assert_eq!(
@@ -419,7 +512,20 @@ impl Chain {
         let tip_height = self.below_tip.len();
         let count = headers.len();
         let (last_hash, work_batch) = self.check(tip_height, &headers, 0, time_max)?;
-        self.extend_store(headers, time_max, self.work.saturating_add(work_batch));
+        let new_work = self.work.saturating_add(work_batch);
+        if let Some(store) = &mut self.store {
+            store
+                .commit(
+                    tip_height,
+                    &self.below_tip,
+                    &self.tip,
+                    &headers,
+                    last_hash,
+                    new_work,
+                )
+                .map_err(ExtendError::Storage)?;
+        }
+        self.extend_store(headers, time_max, new_work);
         assert_eq!(self.tip.hash(), last_hash);
         assert_eq!(self.below_tip.len(), tip_height + count);
         Ok(())
@@ -1066,6 +1172,7 @@ impl std::fmt::Display for ExtendError {
             ExtendError::VersionTooLow => {
                 write!(f, "a header has a version below the lowest of its height")
             }
+            ExtendError::Storage(error) => write!(f, "storage: {error}"),
         }
     }
 }
@@ -1450,6 +1557,7 @@ mod tests {
             work: super::Chain::new(network).work,
             utxo: crate::utxo::UtxoSet::new(network),
             blocks_connected: 0,
+            store: None,
         }
     }
 
@@ -2477,11 +2585,13 @@ mod tests {
         );
         assert_eq!(chain.branch_tip_current(tip), None);
         let mut chain = regtest_with(&headers[..3]);
-        chain.restart_if_below(chain.tip().work());
+        chain.restart_if_below(chain.tip().work()).unwrap();
         assert_eq!(chain.branch_tip_current(tip), Some(tip));
-        chain.restart_if_below(crate::pow::chain_work_min(
-            crate::chainparams::Network::Mainnet,
-        ));
+        chain
+            .restart_if_below(crate::pow::chain_work_min(
+                crate::chainparams::Network::Mainnet,
+            ))
+            .unwrap();
         assert_eq!(chain.branch_tip_current(tip), None);
     }
 
@@ -2829,5 +2939,262 @@ mod tests {
         );
         assert_eq!(chain.utxo_summary(), crate::utxo::UtxoSummary::Genesis);
         assert_eq!(chain.blocks_connected(), 0);
+    }
+
+    #[test]
+    fn persisted_chain_reloads_reorgs_and_resets_across_restarts() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let headers = crate::fixtures::headers_on_genesis(65);
+        let mut chain = super::Chain::open_with_storage(
+            network,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(chain.tip().height(), 0);
+
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[..65]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let tip_before_reorg = chain.tip();
+        assert_eq!(tip_before_reorg.height(), 65);
+
+        let reloaded = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(reloaded.tip(), tip_before_reorg);
+        assert_eq!(reloaded.connected_height(), 0);
+
+        let branch = crate::fixtures::branch_on(&headers[23], 46);
+        let reorged = chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&branch),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            reorged,
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height: 24,
+            })
+        );
+        let tip_after_reorg = chain.tip();
+        assert_eq!(tip_after_reorg.height(), 70);
+
+        let reloaded_after_reorg = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(reloaded_after_reorg.tip(), tip_after_reorg);
+
+        chain
+            .restart_if_below(crate::pow::chain_work_min(
+                crate::chainparams::Network::Mainnet,
+            ))
+            .unwrap();
+        assert_eq!(chain.tip().height(), 0);
+
+        let reloaded_after_reset = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(reloaded_after_reset.tip().height(), 0);
+    }
+
+    #[test]
+    fn open_rejects_stored_header_failing_consensus_checks_wrong_genesis_or_tip_work() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = crate::fixtures::headers_on_genesis(5);
+
+        let mut bad_pow = headers[0];
+        bad_pow.nonce = bad_pow.nonce.wrapping_add(1);
+        while crate::pow::proven(&bad_pow, network).is_some() {
+            bad_pow.nonce = bad_pow.nonce.wrapping_add(1);
+        }
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &network.genesis(),
+                &[bad_pow],
+                bad_pow.hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    shared.disk().reboot(),
+                )),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap_err(),
+            crate::storage::OpenError::InvalidHeader(super::ExtendError::ProofOfWork)
+        );
+
+        let shared_work = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared_work.clone()), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &network.genesis(),
+                &headers[..2],
+                headers[1].hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    shared_work.disk().reboot(),
+                )),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap_err(),
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::TipMismatch)
+        );
+
+        let shared_genesis = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared_genesis.clone()), network).unwrap();
+        let wrong_genesis = crate::chainparams::Network::Mainnet.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &wrong_genesis,
+                &[],
+                wrong_genesis.hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    shared_genesis.disk().reboot(),
+                )),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap_err(),
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::GenesisMismatch)
+        );
+
+        let shared_genesis_work = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let (mut store, _) =
+            crate::storage::HeaderStore::open(Box::new(shared_genesis_work.clone()), network)
+                .unwrap();
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &[],
+                genesis.hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    shared_genesis_work.disk().reboot(),
+                )),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap_err(),
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::TipMismatch)
+        );
+    }
+
+    #[test]
+    fn storage_write_failure_leaves_in_memory_chain_unchanged() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let headers = crate::fixtures::headers_on_genesis(10);
+        let mut chain = super::Chain::open_with_storage(
+            network,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[..5]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let tip_before = chain.tip();
+
+        shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            chain.extend(
+                crate::fixtures::headers_batch(&headers[5..]),
+                crate::fixtures::CLOCK,
+            ),
+            Err(super::ExtendError::Storage(_))
+        ));
+        assert_eq!(chain.tip(), tip_before);
+
+        let branch = crate::fixtures::branch_on(&headers[1], 6);
+        assert!(matches!(
+            chain.extend_on_locator(
+                crate::fixtures::headers_batch(&branch),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            ),
+            Err(super::ExtendError::Storage(_))
+        ));
+        assert_eq!(chain.tip(), tip_before);
+
+        assert!(
+            chain
+                .restart_if_below(crate::pow::chain_work_min(
+                    crate::chainparams::Network::Mainnet,
+                ))
+                .is_err()
+        );
+        assert_eq!(chain.tip(), tip_before);
     }
 }

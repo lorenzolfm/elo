@@ -175,7 +175,7 @@ impl Work {
         }
     }
 
-    fn from_be_bytes(bytes: [u8; 32]) -> Work {
+    pub(crate) fn from_be_bytes(bytes: [u8; 32]) -> Work {
         bytes.into_iter().fold(Work::ZERO, |number, byte| {
             let shifted = number.shifted_left(8);
             Work {
@@ -183,6 +183,14 @@ impl Work {
                 ..shifted
             }
         })
+    }
+
+    pub(crate) fn to_be_bytes(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..16].copy_from_slice(&self.high.to_be_bytes());
+        bytes[16..].copy_from_slice(&self.low.to_be_bytes());
+        assert_eq!(Work::from_be_bytes(bytes), self);
+        bytes
     }
 }
 

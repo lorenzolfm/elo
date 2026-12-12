@@ -14,6 +14,7 @@ mod pow;
 mod protocol;
 mod script;
 mod serialize;
+mod storage;
 mod transaction;
 mod transport;
 mod utxo;

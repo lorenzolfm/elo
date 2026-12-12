@@ -72,8 +72,14 @@ chain stays in memory, so the next connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
+elo [--datadir <path>] [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
 ```
+
+With `--datadir <path>`, elo stores the header chain under `<path>/<network>/`
+in 4 KiB-aligned sectors with a mirrored A/B superblock and atomic reorg
+staging, locked to one process at a time. On start, elo checks every stored
+header against the consensus rules and truncates any torn tail. Without
+`--datadir`, the chain stays only in memory.
 
 The peer is an IP address or a name. Before each dial, elo looks up the name
 with the resolver of the OS, within 30 s. It takes at most 256 of its
@@ -95,9 +101,9 @@ peer.
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
 dial. It logs the signal and exits with 0. elo exits with 1 only on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
-listen on the address of `--metrics`, a write to stdout fails, or a read of
-`/dev/urandom` fails. A bug panics: elo logs the
-panic and exits with 101. Bad usage exits with 2.
+listen on the address of `--metrics`, a write to stdout fails, a read of
+`/dev/urandom` fails, or its storage fails or is locked or corrupt. A bug
+panics: elo logs the panic and exits with 101. Bad usage exits with 2.
 
 ## Log
 
