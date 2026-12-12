@@ -1,6 +1,6 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
-regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie";
+    "usage: elo [--datadir <path>] [--blockfilterindex] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie; --blockfilterindex needs --datadir";
 
 const EXIT_USAGE: u8 = 2;
 
@@ -44,6 +44,7 @@ struct Options {
     source: elo::net::Source,
     transport: elo::net::Transport,
     datadir: Option<std::path::PathBuf>,
+    blockfilterindex: bool,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
@@ -113,6 +114,14 @@ async fn run(options: Options) -> std::process::ExitCode {
             Some((server, rpc_listener))
         }
     };
+    let mut index_runner = if options.blockfilterindex {
+        match elo::index::IndexRunner::with_block_filter(chain.view()) {
+            Ok(runner) => Some(runner),
+            Err(error) => return exit(&format_args!("index: {error}")),
+        }
+    } else {
+        None
+    };
     let metrics = elo::metrics::Metrics::new(&chain);
     let serve = async {
         match listener {
@@ -126,28 +135,46 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
+    let index_serve = async {
+        match &mut index_runner {
+            Some(runner) => {
+                runner
+                    .run(|name, height| log(&elo::logging::Event::Index { name, height }))
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
     let done = beside(
         serve,
         either(
-            rpc_serve,
-            node(
-                &options.source,
-                options.transport,
-                &mut chain,
-                &metrics,
-                &peer,
-                &mut signals,
+            index_serve,
+            either(
+                rpc_serve,
+                node(
+                    &options.source,
+                    options.transport,
+                    &mut chain,
+                    &metrics,
+                    &peer,
+                    &mut signals,
+                ),
             ),
         ),
     )
     .await;
     match done {
-        Either::First(()) => {
+        Either::First(Err(elo::index::RunError::Index(error))) => {
+            exit(&format_args!("index: {error}"))
+        }
+        Either::First(Err(elo::index::RunError::Stdout(error))) => exit_stdout(error),
+        Either::First(Ok(never)) => match never {},
+        Either::Second(Either::First(())) => {
             last(&elo::logging::Last::StopRpc);
             std::process::ExitCode::SUCCESS
         }
-        Either::Second(NodeEnd::Stop(signal)) => stop(signal),
-        Either::Second(NodeEnd::Exit(code)) => code,
+        Either::Second(Either::Second(NodeEnd::Stop(signal))) => stop(signal),
+        Either::Second(Either::Second(NodeEnd::Exit(code))) => code,
     }
 }
 
@@ -486,19 +513,27 @@ async fn dial(
 
 fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut datadir = None;
+    let mut blockfilterindex = false;
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
     let mut assume_valid = None;
     let mut force_v1 = false;
     let mut script_threads = None;
-    for _ in 0..7 {
+    for _ in 0..8 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
                     return None;
                 }
                 datadir = Some(std::path::PathBuf::from(path));
+                args = rest;
+            }
+            [flag, rest @ ..] if flag == "--blockfilterindex" => {
+                if blockfilterindex {
+                    return None;
+                }
+                blockfilterindex = true;
                 args = rest;
             }
             [flag, address, rest @ ..] if flag == "--metrics" => {
@@ -564,6 +599,9 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         _ => return None,
     };
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
+    if blockfilterindex && datadir.is_none() {
+        return None;
+    }
     let rpc = match (rpc_address, rpc_cookie) {
         (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
         (Some(address), None) => {
@@ -590,6 +628,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         source,
         transport,
         datadir,
+        blockfilterindex,
         metrics,
         rpc,
         assume_valid,
@@ -645,6 +684,7 @@ mod tests {
             "{args:?}"
         );
         assert_eq!(options.datadir, None, "{args:?}");
+        assert!(!options.blockfilterindex, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
         assert_eq!(options.rpc, None, "{args:?}");
         assert_eq!(
@@ -1203,6 +1243,79 @@ mod tests {
             ],
             &["regtest", "127.0.0.1", "--script-threads", "2"],
             &["regtest", "--script-threads", "2"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn blockfilterindex_flag_requires_datadir_and_combines_with_all_other_flags() {
+        let first = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--blockfilterindex",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        let second = parse_options(&[
+            "--blockfilterindex",
+            "--datadir",
+            "/tmp/elo",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(first, second);
+        assert!(first.blockfilterindex);
+        assert_eq!(first.datadir, Some(std::path::PathBuf::from("/tmp/elo")));
+
+        let all_eight = parse_options(&[
+            "--blockfilterindex",
+            "--datadir",
+            "/tmp/elo",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/elo.cookie",
+            "--assumevalid=0",
+            "--v1",
+            "--script-threads",
+            "4",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert!(all_eight.blockfilterindex);
+        assert!(all_eight.metrics.is_some());
+        assert!(all_eight.rpc.is_some());
+        assert_eq!(all_eight.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            all_eight.script_threads,
+            elo::script_pool::ScriptThreads::new(4).unwrap()
+        );
+
+        for args in [
+            &["--blockfilterindex", "regtest", "127.0.0.1"][..],
+            &["--blockfilterindex", "mainnet"],
+            &[
+                "--datadir",
+                "/tmp/elo",
+                "--blockfilterindex",
+                "--blockfilterindex",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &[
+                "--datadir",
+                "/tmp/elo",
+                "regtest",
+                "127.0.0.1",
+                "--blockfilterindex",
+            ],
+            &["--blockfilterindex"],
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }

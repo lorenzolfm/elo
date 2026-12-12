@@ -315,13 +315,6 @@ impl<'a> BitReader<'a> {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-    )
-)]
 pub(crate) fn filter_header(
     filter_hash: bitcoin_hashes::sha256d::Hash,
     prev_header: bitcoin_hashes::sha256d::Hash,
@@ -331,13 +324,6 @@ pub(crate) fn filter_header(
     )
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BasicFilter {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -346,13 +332,6 @@ pub(crate) struct BasicFilter {
 }
 
 impl BasicFilter {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn from_block<'a>(
         block: &'a crate::block::Block,
         spent_scripts: impl IntoIterator<Item = &'a [u8]>,
@@ -378,13 +357,6 @@ impl BasicFilter {
         BasicFilter::from_unique_elements(block.header.hash(), &elements)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn from_block_and_undo(
         block: &crate::block::Block,
         undo: &[u8],
@@ -393,13 +365,6 @@ impl BasicFilter {
         Ok(BasicFilter::from_block(block, spent_scripts))
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn from_elements<'a>(
         block_hash: bitcoin_hashes::sha256d::Hash,
         elements: impl IntoIterator<Item = &'a [u8]>,
@@ -491,13 +456,6 @@ impl BasicFilter {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.block_hash
     }
@@ -513,35 +471,14 @@ impl BasicFilter {
         self.count
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.encoded
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn filter_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         bitcoin_hashes::sha256d::Hash::hash(&self.encoded)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn filter_header(
         &self,
         prev_header: bitcoin_hashes::sha256d::Hash,
@@ -782,13 +719,6 @@ fn decode_undo_coin<'a>(
     Ok((outpoint, script))
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-    )
-)]
 pub(crate) fn decode_undo_spent_scripts(
     expected_block_hash: bitcoin_hashes::sha256d::Hash,
     undo: &[u8],
