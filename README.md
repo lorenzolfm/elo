@@ -3,9 +3,10 @@
 A Bitcoin node daemon. Work in progress: the binary dials one peer, does the
 v1 `version`/`verack` handshake (requiring `NODE_NETWORK` and `NODE_WITNESS`)
 and logs the peer's `version`. Then it syncs
-the header chain from genesis to the peer's tip and logs the tip: its height,
+the header chain from genesis (or from the stored tip with `--datadir`) to the
+peer's tip and logs the tip: its height,
 its hash and its work. The work is the sum of the work of each header, in 64
-hex digits. The chain is in memory, and elo checks only that each header
+hex digits. For each header, elo checks that it
 is on the one before it, has proof of work, has the `bits` that the network
 requires and has a time above the median of the 11 headers before it. On
 testnet4, the first header of a period also has a time at most 10 min below the
@@ -21,15 +22,17 @@ of those headers must match its bit, and a header goes on the chain when about
 15,000 headers are above it, or when the chain reaches the minimum. After the
 sync, elo stays connected and answers each `ping` with a `pong`. It also sends
 `sendheaders`, so the peer announces each new header with a `headers`, and asks
-the peer for each block from height 1 with `getdata` (`MSG_WITNESS_BLOCK`), at
+the peer for each unconnected block (from height 1 on an empty state) with
+`getdata` (`MSG_WITNESS_BLOCK`), at
 most 16 in flight at once. On each `block` that it asked for, elo checks that its transactions match the
 merkle root and witness commitment of its header, and checks the transaction,
 size, coinbase, sigop, finality, BIP34 height and weight rules. It buffers
 out-of-order blocks up to the 16-block window and connects each block in order
 to its in-memory UTXO set, checking BIP30, input availability, coinbase
 maturity, value conservation, BIP68 relative lock-times, P2SH and witness
-sigops, and coinbase reward, while keeping undo data so a reorg disconnects
-blocks back to the fork. It does not check input scripts yet. It then logs
+sigops, input scripts (legacy, P2SH, segwit v0 and taproot, with DERSIG, CLTV,
+CSV and NULLDUMMY from their activation heights), and coinbase reward, while
+keeping undo data so a reorg disconnects blocks back to the fork. It then logs
 the `block`. Unsolicited blocks are skipped, and a mutated,
 invalid or unconnectable block or no block within 10 min ends the connection. elo puts
 those headers on its tip, as a batch of a sync, and logs the `tip` when it
@@ -68,7 +71,8 @@ It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It also drops a peer that sends `wtxidrelay` or `sendaddrv2` after
 the handshake. When a connection ends, elo logs the reason, waits 5 s and dials
 again. Each connection logs the `version` and the `tip` again. The
-chain stays in memory, so the next connection syncs from its tip. A chain below
+chain stays across connections (and on disk with `--datadir`), so the next
+connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
@@ -122,7 +126,7 @@ level=info event=stop signal=SIGTERM
 | --- | --- | --- |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
-| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all non-script checks and connected to the UTXO set |
+| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, and elo exits with 1 |
@@ -154,7 +158,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_header_redownload_height` | gauge | The height of the last header that the second download of a low-work sync checked, or the height where the sync starts before its first header. 0 when no such download runs, and `elo_header_low_work_download` tells that 0 from a start at height 0 |
 | `elo_header_low_work_download` | gauge | 1 for the download of a low-work sync that runs, and 0 for each other. The `download` label is `presync` or `redownload`. Both are 0 when no such download runs |
 | `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
-| `elo_blocks_connected_total` | counter | The blocks that passed all non-script checks and connected to the UTXO set |
+| `elo_blocks_connected_total` | counter | The blocks that passed all checks and connected to the UTXO set |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
@@ -193,8 +197,9 @@ to the UTXO set, or a reorg disconnects blocks back to the fork. A single `block
 connect buffered blocks above it, and `elo_blocks_connected_total` adds each block that connected.
 On a reorg, `elo_block_height` goes down to the fork if it was above it, `elo_utxo_coins` reflects
 the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go down. The counter
-does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay in memory with the
-chain.
+does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay with the chain.
+With `--datadir`, elo replays stored blocks on start, so `elo_block_height`, `elo_utxo_coins` and
+`elo_blocks_connected_total` start at the replayed state.
 
 ## Build
 
@@ -213,8 +218,8 @@ Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/
 `:sha-<commit>`. CI runs one push at a time and drops a push that waits when a newer one comes, so
 a burst of merges gets an image for its last commit only. Before the push, CI runs the image against
 a regtest `bitcoind` until it prints the `tip`. The arguments of the image are the arguments of
-elo. It runs as user 65534 and needs no volume, no port (unless you give `--metrics`) and no
-writable path:
+elo. It runs as user 65534 and needs no port (unless you give `--metrics`) and no volume or
+writable path (unless you give `--datadir`):
 
 ```sh
 nix build .#elo-image && docker load --input result
