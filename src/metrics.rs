@@ -1385,7 +1385,12 @@ elo_utxo_coins 0
     #[test]
     fn answer_is_the_text_for_a_get_of_the_path_only() {
         let metrics = metrics();
-        let request = |method, target| crate::http::Request { method, target };
+        let request = |method, target| crate::http::Request {
+            method,
+            target,
+            authorization: None,
+            body: &[],
+        };
         for (request, expected) in [
             (
                 request("GET", "/metrics"),

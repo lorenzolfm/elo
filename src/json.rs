@@ -1,0 +1,753 @@
+use std::fmt::Write;
+
+pub(crate) const DEPTH_MAX: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Number(String);
+
+impl Number {
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Value::Array(items) => stack.append(items),
+            Value::Object(entries) => {
+                for (_, value) in entries.drain(..) {
+                    stack.push(value);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return,
+        }
+        while let Some(mut value) = stack.pop() {
+            match &mut value {
+                Value::Array(items) => stack.append(items),
+                Value::Object(entries) => {
+                    for (_, child) in entries.drain(..) {
+                        stack.push(child);
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+            }
+        }
+    }
+}
+
+enum WriteFrame<'a> {
+    Array {
+        items: &'a [Value],
+        next: usize,
+    },
+    Object {
+        entries: &'a [(String, Value)],
+        next: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParseError {
+    Utf8,
+    Syntax,
+    DepthExceeded,
+}
+
+impl Value {
+    pub(crate) fn integer(value: i64) -> Value {
+        Value::Number(Number(value.to_string()))
+    }
+
+    pub(crate) fn unsigned(value: u64) -> Value {
+        Value::Number(Number(value.to_string()))
+    }
+
+    pub(crate) fn float(value: f64) -> Value {
+        assert!(value.is_finite(), "{value}");
+        Value::Number(Number(value.to_string()))
+    }
+
+    pub(crate) fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Number(number) => {
+                let text = number.as_str();
+                if text.contains(['.', 'e', 'E']) {
+                    return None;
+                }
+                text.parse().ok()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_to(&self, out: &mut String) {
+        let mut stack: Vec<WriteFrame<'_>> = Vec::new();
+        let mut current = Some(self);
+        loop {
+            if let Some(value) = current.take() {
+                match value {
+                    Value::Null => out.push_str("null"),
+                    Value::Bool(true) => out.push_str("true"),
+                    Value::Bool(false) => out.push_str("false"),
+                    Value::Number(number) => out.push_str(number.as_str()),
+                    Value::String(text) => write_escaped_string(text, out),
+                    Value::Array(items) => {
+                        out.push('[');
+                        stack.push(WriteFrame::Array { items, next: 0 });
+                    }
+                    Value::Object(entries) => {
+                        out.push('{');
+                        stack.push(WriteFrame::Object { entries, next: 0 });
+                    }
+                }
+            } else {
+                let Some(frame) = stack.last_mut() else {
+                    break;
+                };
+                match frame {
+                    WriteFrame::Array { items, next } => {
+                        if let Some(item) = items.get(*next) {
+                            if *next > 0 {
+                                out.push(',');
+                            }
+                            *next += 1;
+                            current = Some(item);
+                        } else {
+                            out.push(']');
+                            stack.pop();
+                        }
+                    }
+                    WriteFrame::Object { entries, next } => {
+                        if let Some((key, value)) = entries.get(*next) {
+                            if *next > 0 {
+                                out.push(',');
+                            }
+                            *next += 1;
+                            write_escaped_string(key, out);
+                            out.push(':');
+                            current = Some(value);
+                        } else {
+                            out.push('}');
+                            stack.pop();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_escaped_string(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if u32::from(ch) < 0x20 || ch == '\u{007f}' => {
+                let written = write!(out, "\\u{:04x}", u32::from(ch));
+                assert!(written.is_ok());
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+pub(crate) fn parse(input: &[u8]) -> Result<Value, ParseError> {
+    let text = std::str::from_utf8(input).map_err(|_| ParseError::Utf8)?;
+    let mut parser = Parser { rest: text };
+    let value = parser.parse_value()?;
+    parser.skip_whitespace();
+    if !parser.rest.is_empty() {
+        return Err(ParseError::Syntax);
+    }
+    Ok(value)
+}
+
+enum Frame {
+    Array(Vec<Value>),
+    Object {
+        entries: Vec<(String, Value)>,
+        key: String,
+    },
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.rest.as_bytes().first().copied()
+    }
+
+    fn next_ascii(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        if !byte.is_ascii() {
+            return None;
+        }
+        self.rest = &self.rest[1..];
+        Some(byte)
+    }
+
+    fn skip_whitespace(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\r', '\n']);
+    }
+
+    fn consume_digits(&mut self) {
+        let count = self.rest.bytes().take_while(u8::is_ascii_digit).count();
+        self.rest = &self.rest[count..];
+    }
+
+    fn parse_value(&mut self) -> Result<Value, ParseError> {
+        let mut stack: Vec<Frame> = Vec::new();
+        loop {
+            self.skip_whitespace();
+            let mut completed = match self.peek() {
+                Some(b'[') => {
+                    if stack.len() >= DEPTH_MAX {
+                        return Err(ParseError::DepthExceeded);
+                    }
+                    self.rest = &self.rest[1..];
+                    self.skip_whitespace();
+                    if self.peek() == Some(b']') {
+                        self.rest = &self.rest[1..];
+                        Value::Array(Vec::new())
+                    } else {
+                        stack.push(Frame::Array(Vec::new()));
+                        continue;
+                    }
+                }
+                Some(b'{') => {
+                    if stack.len() >= DEPTH_MAX {
+                        return Err(ParseError::DepthExceeded);
+                    }
+                    self.rest = &self.rest[1..];
+                    self.skip_whitespace();
+                    if self.peek() == Some(b'}') {
+                        self.rest = &self.rest[1..];
+                        Value::Object(Vec::new())
+                    } else {
+                        let key = self.parse_string()?;
+                        self.skip_whitespace();
+                        if self.next_ascii() != Some(b':') {
+                            return Err(ParseError::Syntax);
+                        }
+                        stack.push(Frame::Object {
+                            entries: Vec::new(),
+                            key,
+                        });
+                        continue;
+                    }
+                }
+                Some(b'"') => Value::String(self.parse_string()?),
+                Some(b't') => {
+                    self.expect_literal("true")?;
+                    Value::Bool(true)
+                }
+                Some(b'f') => {
+                    self.expect_literal("false")?;
+                    Value::Bool(false)
+                }
+                Some(b'n') => {
+                    self.expect_literal("null")?;
+                    Value::Null
+                }
+                Some(b'-' | b'0'..=b'9') => Value::Number(self.parse_number()?),
+                _ => return Err(ParseError::Syntax),
+            };
+
+            loop {
+                let Some(frame) = stack.pop() else {
+                    return Ok(completed);
+                };
+                match frame {
+                    Frame::Array(mut items) => {
+                        items.push(completed);
+                        self.skip_whitespace();
+                        match self.next_ascii() {
+                            Some(b',') => {
+                                stack.push(Frame::Array(items));
+                                break;
+                            }
+                            Some(b']') => {
+                                completed = Value::Array(items);
+                            }
+                            _ => return Err(ParseError::Syntax),
+                        }
+                    }
+                    Frame::Object { mut entries, key } => {
+                        entries.push((key, completed));
+                        self.skip_whitespace();
+                        match self.next_ascii() {
+                            Some(b',') => {
+                                self.skip_whitespace();
+                                let next_key = self.parse_string()?;
+                                self.skip_whitespace();
+                                if self.next_ascii() != Some(b':') {
+                                    return Err(ParseError::Syntax);
+                                }
+                                stack.push(Frame::Object {
+                                    entries,
+                                    key: next_key,
+                                });
+                                break;
+                            }
+                            Some(b'}') => {
+                                completed = Value::Object(entries);
+                            }
+                            _ => return Err(ParseError::Syntax),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), ParseError> {
+        let rest = self.rest.strip_prefix(literal).ok_or(ParseError::Syntax)?;
+        self.rest = rest;
+        Ok(())
+    }
+
+    fn parse_string(&mut self) -> Result<String, ParseError> {
+        let Some(after_open) = self.rest.strip_prefix('"') else {
+            return Err(ParseError::Syntax);
+        };
+        self.rest = after_open;
+        let mut out = String::new();
+        loop {
+            let Some(special) = self
+                .rest
+                .bytes()
+                .position(|byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+            else {
+                return Err(ParseError::Syntax);
+            };
+            let (plain, tail) = self.rest.split_at(special);
+            out.push_str(plain);
+            let byte = tail.as_bytes()[0];
+            self.rest = &tail[1..];
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => self.parse_escape(&mut out)?,
+                _ => return Err(ParseError::Syntax),
+            }
+        }
+    }
+
+    fn parse_escape(&mut self, out: &mut String) -> Result<(), ParseError> {
+        match self.next_ascii() {
+            Some(b'"') => out.push('"'),
+            Some(b'\\') => out.push('\\'),
+            Some(b'/') => out.push('/'),
+            Some(b'b') => out.push('\u{0008}'),
+            Some(b'f') => out.push('\u{000c}'),
+            Some(b'n') => out.push('\n'),
+            Some(b'r') => out.push('\r'),
+            Some(b't') => out.push('\t'),
+            Some(b'u') => {
+                let first = self.parse_hex4()?;
+                let code_point = if (0xd800..=0xdbff).contains(&first) {
+                    if self.next_ascii() != Some(b'\\') || self.next_ascii() != Some(b'u') {
+                        return Err(ParseError::Syntax);
+                    }
+                    let second = self.parse_hex4()?;
+                    if !(0xdc00..=0xdfff).contains(&second) {
+                        return Err(ParseError::Syntax);
+                    }
+                    0x10000_u32 + (u32::from(first - 0xd800) << 10) + u32::from(second - 0xdc00)
+                } else if (0xdc00..=0xdfff).contains(&first) {
+                    return Err(ParseError::Syntax);
+                } else {
+                    u32::from(first)
+                };
+                let ch = {
+                    assert!(code_point <= 0x10_ffff);
+                    char::from_u32(code_point)
+                        .expect("surrogate-checked BMP or astral code point is a valid char")
+                };
+                out.push(ch);
+            }
+            _ => return Err(ParseError::Syntax),
+        }
+        Ok(())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ParseError> {
+        let mut value = 0_u16;
+        for _ in 0..4 {
+            let byte = self.next_ascii().ok_or(ParseError::Syntax)?;
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return Err(ParseError::Syntax),
+            };
+            value = (value << 4) + u16::from(digit);
+        }
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> Result<Number, ParseError> {
+        let start = self.rest;
+        if let Some(after_minus) = self.rest.strip_prefix('-') {
+            self.rest = after_minus;
+        }
+        match self.next_ascii() {
+            Some(b'0') => {}
+            Some(b'1'..=b'9') => self.consume_digits(),
+            _ => return Err(ParseError::Syntax),
+        }
+        if let Some(after_dot) = self.rest.strip_prefix('.') {
+            self.rest = after_dot;
+            if !matches!(self.next_ascii(), Some(b'0'..=b'9')) {
+                return Err(ParseError::Syntax);
+            }
+            self.consume_digits();
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.rest = &self.rest[1..];
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.rest = &self.rest[1..];
+            }
+            if !matches!(self.next_ascii(), Some(b'0'..=b'9')) {
+                return Err(ParseError::Syntax);
+            }
+            self.consume_digits();
+        }
+        let consumed = start.len() - self.rest.len();
+        assert!(consumed > 0);
+        Ok(Number(start[..consumed].to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const PASS1: &str = concat!(
+        "[\n",
+        "    \"JSON Test Pattern pass1\",\n",
+        "    {\"object with 1 member\":[\"array with 1 element\"]},\n",
+        "    {},\n",
+        "    [],\n",
+        "    -42,\n",
+        "    true,\n",
+        "    false,\n",
+        "    null,\n",
+        "    {\n",
+        "        \"integer\": 1234567890,\n",
+        "        \"real\": -9876.543210,\n",
+        "        \"e\": 0.123456789e-12,\n",
+        "        \"E\": 1.234567890E+34,\n",
+        "        \"\":  23456789012E66,\n",
+        "        \"zero\": 0,\n",
+        "        \"one\": 1,\n",
+        "        \"space\": \" \",\n",
+        "        \"quote\": \"\\\"\",\n",
+        "        \"backslash\": \"\\\\\",\n",
+        "        \"controls\": \"\\b\\f\\n\\r\\t\",\n",
+        "        \"slash\": \"/ & \\/\",\n",
+        "        \"alpha\": \"abcdefghijklmnopqrstuvwyz\",\n",
+        "        \"ALPHA\": \"ABCDEFGHIJKLMNOPQRSTUVWYZ\",\n",
+        "        \"digit\": \"0123456789\",\n",
+        "        \"0123456789\": \"digit\",\n",
+        "        \"special\": \"`1~!@#$%^&*()_+-={':[,]}|;.</>?\",\n",
+        "        \"hex\": \"\\u0123\\u4567\\u89AB\\uCDEF\\uabcd\\uef4A\",\n",
+        "        \"true\": true,\n",
+        "        \"false\": false,\n",
+        "        \"null\": null,\n",
+        "        \"array\":[  ],\n",
+        "        \"object\":{  },\n",
+        "        \"address\": \"50 St. James Street\",\n",
+        "        \"url\": \"http://www.JSON.org/\",\n",
+        "        \"comment\": \"// /* <!-- --\",\n",
+        "        \"# -- --> */\": \" \",\n",
+        "        \" s p a c e d \" :[1,2 , 3\n\n,\n\n4 , 5        ,          6           ,7        ],\"compact\":[1,2,3,4,5,6,7],\n",
+        "        \"jsontext\": \"{\\\"object with 1 member\\\":[\\\"array with 1 element\\\"]}\",\n",
+        "        \"quotes\": \"&#34; \\u0022 %22 0x22 034 &#x22;\",\n",
+        "        \"\\/\\\\\\\"\\uCAFE\\uBABE\\uAB98\\uFCDE\\ubcda\\uef4A\\b\\f\\n\\r\\t`1~!@#$%^&*()_+-=[]{}|;:',./<>?\"\n",
+        ": \"A key can be any string\"\n",
+        "    },\n",
+        "    0.5 ,98.6\n,\n99.44\n,\n\n1066,\n1e1,\n0.1e1,\n1e-1,\n1e00,2e+00,2e-00\n,\"rosebud\"]"
+    );
+
+    const PASS3: &str = "{\n    \"JSON Test Pattern pass3\": {\n        \"The outermost value\": \"must be an object or array.\",\n        \"In this test\": \"It is an object.\"\n    }\n}\n";
+
+    #[test]
+    fn valid_vectors_parse() {
+        let pass2 = format!(
+            "{}\"Not too deep\"{}\n",
+            "[".repeat(super::DEPTH_MAX),
+            "]".repeat(super::DEPTH_MAX)
+        );
+        let pass4 = format!(
+            "{}{}\n",
+            "[".repeat(super::DEPTH_MAX),
+            "]".repeat(super::DEPTH_MAX)
+        );
+        for (name, input) in [
+            ("pass1", PASS1),
+            ("pass2", pass2.as_str()),
+            ("pass3", PASS3),
+            ("pass4", pass4.as_str()),
+        ] {
+            let parsed = super::parse(input.as_bytes());
+            assert!(parsed.is_ok(), "{name}: {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn roundtrip_vectors_serialize_identically() {
+        let round1 = concat!(
+            "[\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r",
+            "\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019",
+            "\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f !\\\"#$%&'()*+,-./0123456789:;<=>?@",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\\u007f\"]"
+        );
+        let round2 = "[\"a\u{00a7}\u{25a0}\u{10392}\u{1d161}\"]\n";
+        let round3 = "\"abcdefghijklmnopqrstuvwxyz\"\n";
+        let round4 = "7\n";
+        let round5 = "true\n";
+        let round6 = "false\n";
+        let round7 = "null\n";
+        for (name, input) in [
+            ("round1", round1),
+            ("round2", round2),
+            ("round3", round3),
+            ("round4", round4),
+            ("round5", round5),
+            ("round6", round6),
+            ("round7", round7),
+        ] {
+            let parsed = super::parse(input.as_bytes()).unwrap();
+            assert_eq!(parsed.to_json(), input.trim_end(), "{name}");
+        }
+    }
+
+    #[test]
+    fn invalid_vectors_are_rejected() {
+        let fail18 = format!(
+            "{}\"Too deep\"{}\n",
+            "[".repeat(super::DEPTH_MAX + 1),
+            "]".repeat(super::DEPTH_MAX + 1)
+        );
+        let fail45 = format!(
+            "{}{}\n",
+            "[".repeat(super::DEPTH_MAX + 1),
+            "]".repeat(super::DEPTH_MAX + 1)
+        );
+        let object_too_deep = format!(
+            "{}{}",
+            "{\"a\":".repeat(super::DEPTH_MAX + 1),
+            "}".repeat(super::DEPTH_MAX + 1)
+        );
+        let fail_bytes: &[(&str, &[u8])] = &[
+            ("fail1", b"\"This is a string that never ends"),
+            ("fail2", b"[\"Unclosed array\""),
+            ("fail3", b"{unquoted_key: \"keys must be quoted\"}"),
+            ("fail4", b"[\"extra comma\",]"),
+            ("fail5", b"[\"double extra comma\",,]"),
+            ("fail6", b"[   , \"<-- missing value\"]"),
+            ("fail7", b"[\"Comma after the close\"],"),
+            ("fail8", b"[\"Extra close\"]]"),
+            ("fail9", b"{\"Extra comma\": true,}"),
+            (
+                "fail10",
+                b"{\"Extra value after close\": true} \"misplaced quoted value\"",
+            ),
+            ("fail11", b"{\"Illegal expression\": 1 + 2}"),
+            ("fail12", b"{\"Illegal invocation\": alert()}"),
+            ("fail13", b"{\"Numbers cannot have leading zeroes\": 013}"),
+            ("fail14", b"{\"Numbers cannot be hex\": 0x14}"),
+            ("fail15", b"[\"Illegal backslash escape: \\x15\"]"),
+            ("fail16", b"[\\naked]"),
+            ("fail17", b"[\"Illegal backslash escape: \\017\"]"),
+            ("fail18", fail18.as_bytes()),
+            ("fail19", b"{\"Missing colon\" null}"),
+            ("fail20", b"{\"Double colon\":: null}"),
+            ("fail21", b"{\"Comma instead of colon\", null}"),
+            ("fail22", b"[\"Colon instead of comma\": false]"),
+            ("fail23", b"[\"Bad value\", truth]"),
+            ("fail24", b"['single quote']"),
+            ("fail25", b"[\"\ttab\tcharacter\tin\tstring\t\"]"),
+            ("fail26", b"[\"tab\\   character\\   in\\  string\\  \"]"),
+            ("fail27", b"[\"line\nbreak\"]"),
+            ("fail28", b"[\"line\\\nbreak\"]"),
+            ("fail29", b"[0e]"),
+            ("fail30", b"[0e+]"),
+            ("fail31", b"[0e+-1]"),
+            ("fail32", b"{\"Comma instead if closing brace\": true,"),
+            ("fail33", b"[\"mismatch\"}"),
+            ("fail34", b"{} garbage"),
+            ("fail35", b"[ true true true [] [] [] ]\n"),
+            ("fail36", b"{\"a\":}\n"),
+            ("fail37", b"{\"a\":1 \"b\":2}\n"),
+            ("fail38", b"[\"\\ud834\"]\n"),
+            ("fail39", b"[\"\\udd61\"]\n"),
+            ("fail40", b"[\"\x9d\x85\xa1\"]"),
+            ("fail41", b"[\"\xf0\x9d\x85\"]"),
+            ("fail42", b"[\"before nul byte\"]\x00\"after nul byte\"\n"),
+            (
+                "fail44",
+                b"\"This file ends without a newline or close-quote.",
+            ),
+            ("fail45", fail45.as_bytes()),
+            ("empty", b""),
+            ("whitespace_only", b"   \t\r\n "),
+            ("lone_minus", b"-"),
+            ("leading_dot", b".5"),
+            ("trailing_dot", b"1."),
+            (
+                "high_surrogate_followed_by_non_surrogate",
+                b"\"\\ud834\\u0041\"",
+            ),
+            ("high_surrogate_followed_by_non_u", b"\"\\ud834\\n\""),
+            ("short_unicode_escape", b"\"\\u123\""),
+            ("bad_hex_unicode_escape", b"\"\\u123g\""),
+            ("object_missing_second_colon", b"{\"a\":1,\"b\" 2}"),
+            ("object_non_string_second_key", b"{\"a\":1,2:3}"),
+            ("object_depth_exceeded", object_too_deep.as_bytes()),
+            ("bad_literal_true", b"tru"),
+            ("bad_literal_false", b"fals"),
+            ("bad_literal_null", b"nul"),
+            ("non_ascii_after_value", "[\"a\"\u{00a7}]".as_bytes()),
+            ("non_ascii_escape", "\"\\\u{00a7}\"".as_bytes()),
+        ];
+        for &(name, input) in fail_bytes {
+            let parsed = super::parse(input);
+            assert!(parsed.is_err(), "{name}: unexpectedly parsed {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn surrogate_pair_and_object_serialization() {
+        let parsed = super::parse(b"\"\\uD834\\uDD61\"").unwrap();
+        assert_eq!(parsed, super::Value::String(String::from("\u{1d161}")));
+
+        let object = super::Value::Object(vec![
+            (String::from("a"), super::Value::integer(-5)),
+            (String::from("b"), super::Value::unsigned(42)),
+            (String::from("c"), super::Value::float(1.5)),
+            (String::from("d"), super::Value::Bool(false)),
+            (String::from("e"), super::Value::Null),
+            (
+                String::from("f"),
+                super::Value::Array(vec![
+                    super::Value::integer(1),
+                    super::Value::String(String::from("x")),
+                ]),
+            ),
+        ]);
+        let serialized = object.to_json();
+        assert_eq!(
+            serialized,
+            "{\"a\":-5,\"b\":42,\"c\":1.5,\"d\":false,\"e\":null,\"f\":[1,\"x\"]}"
+        );
+        assert_eq!(super::parse(serialized.as_bytes()), Ok(object));
+    }
+
+    #[test]
+    fn accessors_distinguish_types_and_integers_from_floats() {
+        assert!(super::Value::Null.is_null());
+        assert!(!super::Value::Bool(false).is_null());
+        assert_eq!(super::Value::Bool(true).as_bool(), Some(true));
+        assert_eq!(super::Value::Null.as_bool(), None);
+        assert_eq!(super::Value::integer(-7).as_i64(), Some(-7));
+        assert_eq!(super::parse(b"1.0").unwrap().as_i64(), None);
+        assert_eq!(super::parse(b"1e2").unwrap().as_i64(), None);
+        assert_eq!(super::parse(b"1E2").unwrap().as_i64(), None);
+        assert_eq!(
+            super::parse(b"99999999999999999999999").unwrap().as_i64(),
+            None
+        );
+        assert_eq!(super::Value::String(String::from("7")).as_i64(), None);
+        assert_eq!(
+            super::Value::String(String::from("hi")).as_str(),
+            Some("hi")
+        );
+        assert_eq!(super::Value::Null.as_str(), None);
+    }
+
+    #[test]
+    fn deep_structures_roundtrip_and_drop_without_recursion() {
+        let deep_array = format!(
+            "{}1{}",
+            "[".repeat(super::DEPTH_MAX),
+            "]".repeat(super::DEPTH_MAX)
+        );
+        let parsed_array = super::parse(deep_array.as_bytes()).unwrap();
+        assert_eq!(parsed_array.to_json(), deep_array);
+        drop(parsed_array);
+
+        let deep_object = format!(
+            "{}1{}",
+            "{\"a\":".repeat(super::DEPTH_MAX),
+            "}".repeat(super::DEPTH_MAX)
+        );
+        let parsed_object = super::parse(deep_object.as_bytes()).unwrap();
+        assert_eq!(parsed_object.to_json(), deep_object);
+        drop(parsed_object);
+
+        const DROP_DEPTH: usize = 32_768;
+        const SMALL_STACK_BYTES: usize = 512 * 1024;
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK_BYTES)
+            .spawn(|| {
+                let mut nested_array = super::Value::Null;
+                for _ in 0..DROP_DEPTH {
+                    nested_array = super::Value::Array(vec![nested_array]);
+                }
+                drop(nested_array);
+
+                let mut nested_object = super::Value::Null;
+                for _ in 0..DROP_DEPTH {
+                    nested_object = super::Value::Object(vec![(String::new(), nested_object)]);
+                }
+                drop(nested_object);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

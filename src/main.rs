@@ -1,6 +1,6 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
-regtest has no seeds, so it needs a peer";
+    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie";
 
 const EXIT_USAGE: u8 = 2;
 
@@ -33,11 +33,18 @@ fn main() -> std::process::ExitCode {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct RpcOptions {
+    address: std::net::SocketAddr,
+    cookie: std::path::PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Options {
     network: elo::chainparams::Network,
     source: elo::net::Source,
     datadir: Option<std::path::PathBuf>,
     metrics: Option<std::net::SocketAddr>,
+    rpc: Option<RpcOptions>,
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
@@ -67,6 +74,23 @@ async fn run(options: Options) -> std::process::ExitCode {
         }
         None => elo::chain::Chain::new(options.network),
     };
+    let rpc = match options.rpc {
+        None => None,
+        Some(rpc_options) => {
+            let (rpc_listener, address) = match listen_rpc(rpc_options.address) {
+                Ok(bound) => bound,
+                Err(error) => return exit(&format_args!("rpc: {error}")),
+            };
+            let server = match elo::rpc::Server::start(chain.view(), rpc_options.cookie) {
+                Ok(server) => server,
+                Err(error) => return exit(&format_args!("rpc: {error}")),
+            };
+            if let Err(error) = log(&elo::logging::Event::Rpc { address }) {
+                return exit_stdout(error);
+            }
+            Some((server, rpc_listener))
+        }
+    };
     let metrics = elo::metrics::Metrics::new(&chain);
     let serve = async {
         match listener {
@@ -74,8 +98,28 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let node = node(&options.source, &mut chain, &metrics, &mut signals);
-    beside(serve, node).await
+    let rpc_serve = async {
+        match rpc {
+            Some((server, listener)) => server.serve(listener).await,
+            None => std::future::pending().await,
+        }
+    };
+    let done = beside(
+        serve,
+        either(
+            rpc_serve,
+            node(&options.source, &mut chain, &metrics, &mut signals),
+        ),
+    )
+    .await;
+    match done {
+        Either::First(()) => {
+            last(&elo::logging::Last::StopRpc);
+            std::process::ExitCode::SUCCESS
+        }
+        Either::Second(NodeEnd::Stop(signal)) => stop(signal),
+        Either::Second(NodeEnd::Exit(code)) => code,
+    }
 }
 
 fn clock() -> u64 {
@@ -90,6 +134,37 @@ fn listen(
     let listener = elo::metrics::Metrics::listen(address)?;
     let address = listener.local_addr()?;
     Ok((listener, address))
+}
+
+fn listen_rpc(
+    address: std::net::SocketAddr,
+) -> Result<(tokio::net::TcpListener, std::net::SocketAddr), std::io::Error> {
+    let listener = elo::rpc::Server::listen(address)?;
+    let address = listener.local_addr()?;
+    Ok((listener, address))
+}
+
+enum Either<A, B> {
+    First(A),
+    Second(B),
+}
+
+async fn either<A, B>(
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> Either<A, B> {
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
+    std::future::poll_fn(|context| {
+        if let std::task::Poll::Ready(output) = second.as_mut().poll(context) {
+            return std::task::Poll::Ready(Either::Second(output));
+        }
+        if let std::task::Poll::Ready(output) = first.as_mut().poll(context) {
+            return std::task::Poll::Ready(Either::First(output));
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 async fn beside<T>(
@@ -110,21 +185,26 @@ async fn beside<T>(
     .await
 }
 
+enum NodeEnd {
+    Stop(Signal),
+    Exit(std::process::ExitCode),
+}
+
 async fn node(
     source: &elo::net::Source,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
     signals: &mut Signals,
-) -> std::process::ExitCode {
+) -> NodeEnd {
     loop {
         let destination = source.destination();
         let end = match signals.unless(dial(&destination, chain, metrics)).await {
             Ok(Ok(end)) => end,
-            Ok(Err(error)) => return exit_stdout(error),
-            Err(signal) => return stop(signal),
+            Ok(Err(error)) => return NodeEnd::Exit(exit_stdout(error)),
+            Err(signal) => return NodeEnd::Stop(signal),
         };
         if !end.retries() {
-            return exit(&end);
+            return NodeEnd::Exit(exit(&end));
         }
         metrics.peer_wait(chain);
         let logged = log(&elo::logging::Event::End {
@@ -133,10 +213,10 @@ async fn node(
             wait: RECONNECT_WAIT,
         });
         if let Err(error) = logged {
-            return exit_stdout(error);
+            return NodeEnd::Exit(exit_stdout(error));
         }
         if let Err(signal) = signals.unless(tokio::time::sleep(RECONNECT_WAIT)).await {
-            return stop(signal);
+            return NodeEnd::Stop(signal);
         }
         metrics.peer_dial();
     }
@@ -314,7 +394,9 @@ async fn dial(
 fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut datadir = None;
     let mut metrics = None;
-    for _ in 0..2 {
+    let mut rpc_address = None;
+    let mut rpc_cookie = None;
+    for _ in 0..4 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
@@ -327,7 +409,21 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                 if metrics.is_some() {
                     return None;
                 }
-                metrics = Some(metrics_address(address.to_str()?)?);
+                metrics = Some(bind_address(address.to_str()?)?);
+                args = rest;
+            }
+            [flag, address, rest @ ..] if flag == "--rpc" => {
+                if rpc_address.is_some() {
+                    return None;
+                }
+                rpc_address = Some(bind_address(address.to_str()?)?);
+                args = rest;
+            }
+            [flag, path, rest @ ..] if flag == "--rpc-cookie" => {
+                if rpc_cookie.is_some() || path.is_empty() {
+                    return None;
+                }
+                rpc_cookie = Some(std::path::PathBuf::from(path));
                 args = rest;
             }
             _ => break,
@@ -345,6 +441,18 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         "regtest" => elo::chainparams::Network::Regtest,
         _ => return None,
     };
+    let rpc = match (rpc_address, rpc_cookie) {
+        (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
+        (Some(address), None) => {
+            let datadir = datadir.as_ref()?;
+            Some(RpcOptions {
+                address,
+                cookie: network.cookie_path(datadir),
+            })
+        }
+        (None, Some(_)) => return None,
+        (None, None) => None,
+    };
     let source = match peer {
         Some(peer) => elo::net::Source::Destination(destination(peer.to_str()?, network)?),
         None => elo::net::Source::Seeds(elo::net::Seeds::new(network)?),
@@ -354,10 +462,11 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         source,
         datadir,
         metrics,
+        rpc,
     })
 }
 
-fn metrics_address(text: &str) -> Option<std::net::SocketAddr> {
+fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
     if let Ok(port) = text.parse() {
         return Some(std::net::SocketAddr::from((
             std::net::Ipv4Addr::LOCALHOST,
@@ -400,6 +509,7 @@ mod tests {
         let options = parse_options(args)?;
         assert_eq!(options.datadir, None, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
+        assert_eq!(options.rpc, None, "{args:?}");
         Some((options.network, options.source))
     }
 
@@ -689,6 +799,115 @@ mod tests {
             &["regtest", "127.0.0.1", "127.0.0.1"],
         ] {
             assert_eq!(parse(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn rpc_flag_binds_localhost_by_default_and_requires_datadir_or_cookie_path() {
+        let localhost = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+
+        let with_datadir = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--rpc",
+            "18443",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_datadir.rpc,
+            Some(super::RpcOptions {
+                address: localhost(18443),
+                cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
+            })
+        );
+
+        let mainnet_with_datadir =
+            parse_options(&["--rpc", "8332", "--datadir", "/tmp/elo", "mainnet"]).unwrap();
+        assert_eq!(
+            mainnet_with_datadir.rpc,
+            Some(super::RpcOptions {
+                address: localhost(8332),
+                cookie: std::path::PathBuf::from("/tmp/elo/.cookie"),
+            })
+        );
+
+        let with_cookie = parse_options(&[
+            "--rpc",
+            "[::1]:18443",
+            "--rpc-cookie",
+            "/tmp/custom.cookie",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_cookie.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 18443)),
+                cookie: std::path::PathBuf::from("/tmp/custom.cookie"),
+            })
+        );
+
+        let override_cookie = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/override.cookie",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(override_cookie.metrics, Some(localhost(9332)));
+        assert_eq!(
+            override_cookie.rpc,
+            Some(super::RpcOptions {
+                address: localhost(18443),
+                cookie: std::path::PathBuf::from("/tmp/override.cookie"),
+            })
+        );
+
+        for args in [
+            &["--rpc", "18443", "regtest", "127.0.0.1"][..],
+            &["--rpc", "18443", "--rpc-cookie", "", "regtest", "127.0.0.1"],
+            &["--rpc-cookie", "/tmp/c", "regtest", "127.0.0.1"],
+            &[
+                "--datadir",
+                "/tmp/elo",
+                "--rpc",
+                "18443",
+                "--rpc",
+                "18444",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &[
+                "--rpc",
+                "18443",
+                "--rpc-cookie",
+                "/tmp/a",
+                "--rpc-cookie",
+                "/tmp/b",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &[
+                "--datadir",
+                "/tmp/elo",
+                "--rpc",
+                "notaport",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &["--rpc"],
+            &["--rpc-cookie"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
         }
     }
 }
