@@ -1,5 +1,7 @@
 use crate::serialize::{Decode, Encode};
 
+pub(crate) mod blockfilters;
+
 pub(crate) mod script;
 
 pub(crate) mod sighash;

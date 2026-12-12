@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod block;
+mod blockfilter;
 pub mod chain;
 pub mod chainparams;
 mod grid;
@@ -29,6 +30,7 @@ mod fixtures;
 #[cfg(fuzzing)]
 pub mod fuzz {
     pub use crate::block::fuzz::block;
+    pub use crate::blockfilter::fuzz::blockfilter;
     pub use crate::grid::fuzz::grid;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
