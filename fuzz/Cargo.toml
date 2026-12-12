@@ -88,4 +88,32 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "swiftsync"
+path = "fuzz_targets/swiftsync.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utreexo"
+path = "fuzz_targets/utreexo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc"
+path = "fuzz_targets/rpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "storage"
+path = "fuzz_targets/storage.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

@@ -498,7 +498,7 @@ pub(crate) struct Proof {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge consumer in follow-up slices of #123"
@@ -1406,7 +1406,7 @@ pub(crate) struct BlockTtlRecord {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge consumer in follow-up slices of #123"
@@ -4302,6 +4302,233 @@ impl<S: crate::storage::Storage> GridForest<S> {
             )?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    fn check_proof(data: &[u8]) {
+        let mut input = data;
+        if let Ok(proof) = super::Proof::decode(&mut input) {
+            let consumed = data.len() - input.len();
+            assert!(proof.targets().len() <= super::PROOF_TARGETS_MAX);
+            assert!(proof.hashes().len() <= super::PROOF_HASHES_MAX);
+            assert!(
+                proof.hashes().len()
+                    <= proof
+                        .targets()
+                        .len()
+                        .saturating_mul(usize::from(super::FOREST_ROWS_MAX))
+            );
+            for pair in proof.targets().windows(2) {
+                assert!(pair[0] < pair[1]);
+            }
+            for &pos in proof.targets() {
+                assert!(pos < super::LEAVES_MAX.saturating_mul(2));
+            }
+            let encoded = proof.to_bytes();
+            assert_eq!(encoded, &data[..consumed]);
+            assert_eq!(super::Proof::from_bytes(&encoded), Ok(proof.clone()));
+            assert_eq!(
+                super::Proof::new(proof.targets().to_vec(), proof.hashes().to_vec()),
+                Ok(proof.clone())
+            );
+            if input.is_empty() {
+                assert_eq!(super::Proof::from_bytes(data), Ok(proof));
+            } else {
+                assert_eq!(
+                    super::Proof::from_bytes(data),
+                    Err(super::Error::TrailingBytes(input.len()))
+                );
+            }
+        }
+    }
+
+    fn check_ttl_record(data: &[u8]) {
+        let mut input = data;
+        if let Ok(record) = super::BlockTtlRecord::decode(&mut input) {
+            let consumed = data.len() - input.len();
+            assert!(record.ttls().len() <= super::BLOCK_TTLS_MAX);
+            for &ttl in record.ttls() {
+                if let super::LeafTtl::SpentAfter(delta) = ttl {
+                    assert!(record.height().checked_add(delta.get()).is_some());
+                }
+            }
+            let encoded = record.to_bytes();
+            assert_eq!(encoded, &data[..consumed]);
+            assert_eq!(
+                super::BlockTtlRecord::from_bytes(&encoded),
+                Ok(record.clone())
+            );
+            assert_eq!(
+                super::BlockTtlRecord::new(record.height(), record.ttls().to_vec()),
+                Ok(record.clone())
+            );
+            if input.is_empty() {
+                assert_eq!(super::BlockTtlRecord::from_bytes(data), Ok(record));
+            } else {
+                assert_eq!(
+                    super::BlockTtlRecord::from_bytes(data),
+                    Err(super::Error::TrailingBytes(input.len()))
+                );
+            }
+        }
+    }
+
+    fn check_grid_records(data: &[u8]) {
+        if let Ok(undo) = super::decode_forest_undo(data) {
+            assert!(undo.post_num_leaves <= super::LEAVES_MAX);
+            assert!(undo.prev_num_leaves <= undo.post_num_leaves);
+            assert!(undo.prev_live_leaves_count <= undo.prev_num_leaves);
+            assert!(undo.post_live_leaves_count <= undo.post_num_leaves);
+            assert!(undo.slot_changes.len() <= super::UNDO_SLOT_CHANGES_MAX);
+            assert_eq!(
+                undo.post_roots.len(),
+                super::root_count_for_leaves(undo.post_num_leaves)
+            );
+            for pair in undo.slot_changes.windows(2) {
+                assert!((pair[0].row, pair[0].col) < (pair[1].row, pair[1].col));
+            }
+            assert_eq!(super::encode_forest_undo(&undo), Ok(data.to_vec()));
+        }
+
+        if let Ok(manifest) = super::decode_manifest(data) {
+            assert!(manifest.config.validate().is_ok());
+            assert!(manifest.num_leaves <= super::LEAVES_MAX);
+            assert!(manifest.live_leaves_count <= manifest.num_leaves);
+            assert_eq!(
+                manifest.row_roots.len(),
+                usize::from(super::row_count_for_leaves(manifest.num_leaves))
+            );
+            assert_eq!(manifest.undo_count == 0, manifest.undo_head.is_none());
+            assert_eq!(super::encode_manifest(&manifest), Ok(data.to_vec()));
+        }
+
+        if let Ok(entries) = super::decode_lsm_data_block(data, super::LSM_DATA_ENTRIES_MAX) {
+            assert!(!entries.is_empty());
+            assert!(entries.len() <= super::LSM_DATA_ENTRIES_MAX);
+            for pair in entries.windows(2) {
+                assert!(pair[0].0 < pair[1].0);
+            }
+            assert_eq!(super::encode_lsm_data_block(&entries), Ok(data.to_vec()));
+        }
+
+        if let Some(header) = data.first_chunk::<16>() {
+            let expected_lsm_height = if (1..=super::LSM_TREE_HEIGHT_MAX).contains(&header[4]) {
+                header[4]
+            } else {
+                1
+            };
+            if let Ok(children) = super::decode_lsm_index_block(
+                data,
+                expected_lsm_height,
+                super::LSM_INDEX_FANOUT_MAX,
+            ) {
+                assert!(!children.is_empty());
+                assert!(children.len() <= super::LSM_INDEX_FANOUT_MAX);
+                for pair in children.windows(2) {
+                    assert!(pair[0].0 < pair[1].0);
+                }
+                assert_eq!(
+                    super::encode_lsm_index_block(expected_lsm_height, &children),
+                    Ok(data.to_vec())
+                );
+            }
+
+            let row = header[4].min(super::FOREST_ROWS_MAX);
+            let slot_count = usize::from(u16::from_le_bytes([header[6], header[7]]))
+                .clamp(1, super::FOREST_SLOTS_PER_CHUNK_MAX);
+            let chunk_index = u64::from_le_bytes([
+                header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+                header[15],
+            ]);
+            if let Ok(slots) = super::decode_hash_chunk(data, row, chunk_index, slot_count) {
+                assert_eq!(slots.len(), slot_count);
+                assert_eq!(
+                    super::encode_hash_chunk(row, chunk_index, &slots),
+                    Ok(data.to_vec())
+                );
+            }
+
+            let ptr_height = header[4];
+            let ptr_row = header[5];
+            let child_count = usize::from(u16::from_le_bytes([header[6], header[7]]))
+                .clamp(1, super::PTR_NODE_FANOUT_MAX);
+            let node_index = chunk_index;
+            if let Ok(children) = super::decode_pointer_node(
+                data,
+                super::FOREST_PTR_NODE_MAGIC,
+                ptr_height,
+                ptr_row,
+                node_index,
+                child_count,
+            ) {
+                assert_eq!(children.len(), child_count);
+                assert_eq!(
+                    super::encode_pointer_node(
+                        super::FOREST_PTR_NODE_MAGIC,
+                        ptr_height,
+                        ptr_row,
+                        node_index,
+                        &children,
+                    ),
+                    Ok(data.to_vec())
+                );
+            }
+
+            let undo_height = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            if let Ok(node) = super::decode_undo_node(data, undo_height) {
+                assert_eq!(undo_height == 0, node.prev_undo.is_none());
+                let mut reencoded = Vec::with_capacity(data.len());
+                match node.body {
+                    super::UndoNodeBody::Inline(raw) => {
+                        assert!(raw.len() <= super::UNDO_BLOB_INLINE_MAX);
+                        let Ok(raw_len_u32) = u32::try_from(raw.len()) else {
+                            unreachable!();
+                        };
+                        reencoded.extend_from_slice(&super::UNDO_INLINE_MAGIC);
+                        reencoded.extend_from_slice(&undo_height.to_le_bytes());
+                        reencoded.extend_from_slice(&raw_len_u32.to_le_bytes());
+                        reencoded.extend_from_slice(&0u32.to_le_bytes());
+                        super::encode_opt_block_pointer(&mut reencoded, node.prev_undo);
+                        reencoded.extend_from_slice(raw);
+                    }
+                    super::UndoNodeBody::Indirect {
+                        total_len,
+                        chunk_ptrs,
+                    } => {
+                        assert!(total_len > super::UNDO_BLOB_INLINE_MAX);
+                        assert!(total_len <= super::UNDO_BLOB_BYTES_MAX);
+                        assert_eq!(
+                            chunk_ptrs.len(),
+                            total_len.div_ceil(super::UNDO_BLOB_CHUNK_MAX)
+                        );
+                        let Ok(total_len_u32) = u32::try_from(total_len) else {
+                            unreachable!();
+                        };
+                        let Ok(chunks_u32) = u32::try_from(chunk_ptrs.len()) else {
+                            unreachable!();
+                        };
+                        reencoded.extend_from_slice(&super::UNDO_INDIRECT_ROOT_MAGIC);
+                        reencoded.extend_from_slice(&undo_height.to_le_bytes());
+                        reencoded.extend_from_slice(&total_len_u32.to_le_bytes());
+                        reencoded.extend_from_slice(&chunks_u32.to_le_bytes());
+                        super::encode_opt_block_pointer(&mut reencoded, node.prev_undo);
+                        for ptr in chunk_ptrs {
+                            super::encode_block_pointer(&mut reencoded, ptr);
+                        }
+                    }
+                }
+                assert_eq!(reencoded, data);
+            }
+        }
+    }
+
+    pub fn utreexo(data: &[u8]) {
+        check_proof(data);
+        check_ttl_record(data);
+        check_grid_records(data);
     }
 }
 

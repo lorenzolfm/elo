@@ -4199,12 +4199,90 @@ pub(crate) mod fuzz {
         assert_eq!(forest.grid().free_set().pending_release_count(), 0);
     }
 
+    fn check_table_bytes(bytes: &[u8]) {
+        if let Ok(table) = super::Table::decode(bytes) {
+            assert!(table.len() <= super::u32_to_usize(super::TABLE_ENTRIES_MAX));
+            assert_eq!(table.is_empty(), table.entries().is_empty());
+            for pair in table.entries().windows(2) {
+                assert!(pair[0].outpoint < pair[1].outpoint);
+            }
+            assert_eq!(table.encode(), bytes);
+        }
+    }
+
+    fn check_decoders(data: &[u8]) {
+        if let Ok(filter) = super::BinaryFuse8::decode(data) {
+            assert!(
+                filter.fingerprints_len() <= super::u32_to_usize(super::FILTER_ARRAY_LENGTH_MAX)
+            );
+            let mut encoded =
+                Vec::with_capacity(super::FILTER_HEADER_SIZE + filter.fingerprints_len());
+            filter.encode(&mut encoded);
+            assert_eq!(encoded, data);
+        }
+
+        check_table_bytes(data);
+        if data.len() >= super::TABLE_HEADER_SIZE {
+            let mut stamped = Vec::with_capacity(data.len() + super::TABLE_CHECKSUM_SIZE);
+            stamped.extend_from_slice(data);
+            let checksum = bitcoin_hashes::sha256d::Hash::hash(data);
+            stamped.extend_from_slice(checksum.as_byte_array());
+            check_table_bytes(&stamped);
+        }
+
+        if let Ok(entries) = super::decode_table_data_block(data) {
+            assert!(entries.len() <= super::TABLE_DATA_ENTRIES_MAX);
+            for pair in entries.windows(2) {
+                assert!(pair[0].outpoint < pair[1].outpoint);
+            }
+            if data.len() <= crate::grid::BLOCK_PAYLOAD_MAX {
+                assert_eq!(super::encode_table_data_block(&entries), Ok(data.to_vec()));
+            } else {
+                assert_eq!(
+                    super::encode_table_data_block(&entries),
+                    Err(super::ForestError::TableTooLarge)
+                );
+            }
+        }
+
+        if let Ok(index) = super::TableIndex::decode(data) {
+            assert!((2..=super::TABLE_INDEX_CHUNKS_MAX).contains(&index.chunks.len()));
+            assert!(index.min_key <= index.max_key());
+            assert_eq!(index.encode(), Ok(data.to_vec()));
+        }
+
+        if let Ok(raw) = super::decode_raw_manifest(data) {
+            let levels = raw.levels.map(|level| {
+                level
+                    .into_iter()
+                    .map(|meta| {
+                        assert!(meta.id < raw.next_table_id);
+                        assert!(meta.min_key <= meta.max_key);
+                        assert!(!meta.filter_blocks.is_empty());
+                        super::TableMeta {
+                            id: meta.id,
+                            storage: meta.storage,
+                            entry_count: meta.entry_count,
+                            byte_size: meta.byte_size,
+                            min_key: meta.min_key,
+                            max_key: meta.max_key,
+                            filter_len: meta.filter_len,
+                            filter_blocks: meta.filter_blocks,
+                            filter: super::BinaryFuse8(super::BinaryFuse8Inner::Empty),
+                        }
+                    })
+                    .collect()
+            });
+            let manifest = super::LevelManifest {
+                next_table_id: raw.next_table_id,
+                levels,
+            };
+            assert_eq!(manifest.encode_payload(), Ok(data.to_vec()));
+        }
+    }
+
     pub fn utxo_forest(data: &[u8]) {
-        let _ = super::BinaryFuse8::decode(data);
-        let _ = super::Table::decode(data);
-        let _ = super::decode_table_data_block(data);
-        let _ = super::TableIndex::decode(data);
-        let _ = super::decode_raw_manifest(data);
+        check_decoders(data);
 
         let mut cursor = data;
         let capacity = 24 + u64::from(next_byte(&mut cursor) % 48);
