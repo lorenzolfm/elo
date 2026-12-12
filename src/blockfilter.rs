@@ -92,6 +92,7 @@ impl std::error::Error for DecodeError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UndoError {
+    UnknownVersion(u32),
     BlockHashMismatch,
     Decode(crate::serialize::Error),
     TooManyCoins { count: usize, max: usize },
@@ -107,6 +108,9 @@ pub(crate) enum UndoError {
 impl std::fmt::Display for UndoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            UndoError::UnknownVersion(version) => {
+                write!(f, "undo format version {version} is unknown")
+            }
             UndoError::BlockHashMismatch => write!(f, "undo block hash does not match the block"),
             UndoError::Decode(error) => write!(f, "invalid undo encoding: {error}"),
             UndoError::TooManyCoins { count, max } => {
@@ -769,6 +773,7 @@ fn decode_undo_coin<'a>(
     if is_coinbase > 1 {
         return Err(UndoError::InvalidCoinbaseFlag(is_coinbase));
     }
+    <[u8; crate::utxo_forest::OUT_NUM_BYTES]>::decode(input).map_err(UndoError::Decode)?;
     let value = i64::decode(input).map_err(UndoError::Decode)?;
     crate::transaction::Amount::from_satoshis(value).map_err(UndoError::InvalidAmount)?;
     let script = read_undo_script(input)?;
@@ -789,6 +794,10 @@ pub(crate) fn decode_undo_spent_scripts(
     undo: &[u8],
 ) -> Result<Vec<&[u8]>, UndoError> {
     let mut input = undo;
+    let version = u32::decode(&mut input).map_err(UndoError::Decode)?;
+    if version != crate::utxo::UNDO_FORMAT_VERSION {
+        return Err(UndoError::UnknownVersion(version));
+    }
     let block_hash =
         bitcoin_hashes::sha256d::Hash::decode(&mut input).map_err(UndoError::Decode)?;
     if block_hash != expected_block_hash {
@@ -900,7 +909,10 @@ pub(crate) mod fuzz {
         );
 
         let _ = super::decode_undo_spent_scripts(block_hash, filter_bytes);
-        if let Some(&undo_hash_bytes) = filter_bytes.first_chunk::<32>() {
+        if let Some(&undo_hash_bytes) = filter_bytes
+            .get(size_of::<u32>()..)
+            .and_then(<[u8]>::first_chunk::<32>)
+        {
             let undo_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(undo_hash_bytes);
             if let Ok(spent_scripts) = super::decode_undo_spent_scripts(undo_hash, filter_bytes) {
                 let from_undo = super::BasicFilter::from_elements(undo_hash, spent_scripts);
@@ -950,6 +962,13 @@ mod tests {
         encoded
     }
 
+    fn undo_prefix(block_hash: bitcoin_hashes::sha256d::Hash) -> Vec<u8> {
+        let mut out = Vec::new();
+        crate::utxo::UNDO_FORMAT_VERSION.encode(&mut out);
+        block_hash.encode(&mut out);
+        out
+    }
+
     fn encode_undo_coin_raw(
         out: &mut Vec<u8>,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -963,6 +982,7 @@ mod tests {
         vout.encode(out);
         height.encode(out);
         is_coinbase.encode(out);
+        [0x5a; crate::utxo_forest::OUT_NUM_BYTES].encode(out);
         value.encode(out);
         crate::serialize::write_compact_size(out, script.len());
         out.extend_from_slice(script);
@@ -1644,8 +1664,7 @@ mod tests {
         let txid1 = hash_with_byte(0x11);
         let txid2 = hash_with_byte(0x22);
 
-        let mut valid_with_overwritten = Vec::new();
-        block_hash.encode(&mut valid_with_overwritten);
+        let mut valid_with_overwritten = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut valid_with_overwritten, 2);
         encode_undo_coin_raw(
             &mut valid_with_overwritten,
@@ -1671,8 +1690,7 @@ mod tests {
         let spent = super::decode_undo_spent_scripts(block_hash, &valid_with_overwritten).unwrap();
         assert_eq!(spent, vec![&[0x51u8, 0x52][..], &[0x54u8][..]]);
 
-        let mut duplicate_spent = Vec::new();
-        block_hash.encode(&mut duplicate_spent);
+        let mut duplicate_spent = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut duplicate_spent, 2);
         encode_undo_coin_raw(&mut duplicate_spent, txid1, 0, 10, 0, 100, &[0x51]);
         encode_undo_coin_raw(&mut duplicate_spent, txid1, 0, 10, 0, 100, &[0x51]);
@@ -1682,8 +1700,7 @@ mod tests {
             Err(super::UndoError::UnsortedOrDuplicateOutPoint)
         );
 
-        let mut reversed_spent = Vec::new();
-        block_hash.encode(&mut reversed_spent);
+        let mut reversed_spent = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut reversed_spent, 2);
         encode_undo_coin_raw(&mut reversed_spent, txid2, 0, 10, 0, 100, &[0x51]);
         encode_undo_coin_raw(&mut reversed_spent, txid1, 0, 10, 0, 100, &[0x52]);
@@ -1693,8 +1710,7 @@ mod tests {
             Err(super::UndoError::UnsortedOrDuplicateOutPoint)
         );
 
-        let mut duplicate_overwritten = Vec::new();
-        block_hash.encode(&mut duplicate_overwritten);
+        let mut duplicate_overwritten = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut duplicate_overwritten, 0);
         crate::serialize::write_compact_size(&mut duplicate_overwritten, 2);
         encode_undo_coin_raw(&mut duplicate_overwritten, txid2, 0, 20, 1, 100, &[0x51]);
@@ -1704,8 +1720,7 @@ mod tests {
             Err(super::UndoError::UnsortedOrDuplicateOutPoint)
         );
 
-        let mut reversed_overwritten = Vec::new();
-        block_hash.encode(&mut reversed_overwritten);
+        let mut reversed_overwritten = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut reversed_overwritten, 0);
         crate::serialize::write_compact_size(&mut reversed_overwritten, 2);
         encode_undo_coin_raw(&mut reversed_overwritten, txid2, 1, 20, 1, 100, &[0x51]);
@@ -1719,8 +1734,22 @@ mod tests {
             super::decode_undo_spent_scripts(hash_with_byte(0xbb), &valid_with_overwritten),
             Err(super::UndoError::BlockHashMismatch)
         );
+        let mut short_hash = crate::utxo::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
+        short_hash.extend_from_slice(&[0u8; 31]);
         assert_eq!(
-            super::decode_undo_spent_scripts(block_hash, &[0u8; 31]),
+            super::decode_undo_spent_scripts(block_hash, &short_hash),
+            Err(super::UndoError::Decode(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+        let mut old_version = valid_with_overwritten.clone();
+        old_version[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &old_version),
+            Err(super::UndoError::UnknownVersion(1))
+        );
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &[0u8; 3]),
             Err(super::UndoError::Decode(
                 crate::serialize::Error::UnexpectedEnd
             ))
@@ -1733,8 +1762,7 @@ mod tests {
             Err(super::UndoError::TrailingData)
         );
 
-        let mut too_many_spent = Vec::new();
-        block_hash.encode(&mut too_many_spent);
+        let mut too_many_spent = undo_prefix(block_hash);
         crate::serialize::write_compact_size(
             &mut too_many_spent,
             crate::transaction::TX_OUTPUTS_COUNT_MAX + 1,
@@ -1746,8 +1774,7 @@ mod tests {
                 max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
             })
         );
-        let mut exact_max_spent = Vec::new();
-        block_hash.encode(&mut exact_max_spent);
+        let mut exact_max_spent = undo_prefix(block_hash);
         crate::serialize::write_compact_size(
             &mut exact_max_spent,
             crate::transaction::TX_OUTPUTS_COUNT_MAX,
@@ -1759,8 +1786,7 @@ mod tests {
             ))
         );
 
-        let mut too_many_overwritten = Vec::new();
-        block_hash.encode(&mut too_many_overwritten);
+        let mut too_many_overwritten = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut too_many_overwritten, 0);
         crate::serialize::write_compact_size(
             &mut too_many_overwritten,
@@ -1773,8 +1799,7 @@ mod tests {
                 max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
             })
         );
-        let mut exact_max_overwritten = Vec::new();
-        block_hash.encode(&mut exact_max_overwritten);
+        let mut exact_max_overwritten = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut exact_max_overwritten, 0);
         crate::serialize::write_compact_size(
             &mut exact_max_overwritten,
@@ -1787,8 +1812,7 @@ mod tests {
             ))
         );
 
-        let mut null_outpoint = Vec::new();
-        block_hash.encode(&mut null_outpoint);
+        let mut null_outpoint = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut null_outpoint, 1);
         encode_undo_coin_raw(
             &mut null_outpoint,
@@ -1805,8 +1829,7 @@ mod tests {
             Err(super::UndoError::NullOutPoint)
         );
 
-        let mut zero_height = Vec::new();
-        block_hash.encode(&mut zero_height);
+        let mut zero_height = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut zero_height, 1);
         encode_undo_coin_raw(&mut zero_height, txid1, 0, 0, 0, 100, &[0x51]);
         crate::serialize::write_compact_size(&mut zero_height, 0);
@@ -1815,8 +1838,7 @@ mod tests {
             Err(super::UndoError::ZeroHeight)
         );
 
-        let mut bad_flag = Vec::new();
-        block_hash.encode(&mut bad_flag);
+        let mut bad_flag = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut bad_flag, 1);
         encode_undo_coin_raw(&mut bad_flag, txid1, 0, 1, 2, 100, &[0x51]);
         crate::serialize::write_compact_size(&mut bad_flag, 0);
@@ -1825,8 +1847,7 @@ mod tests {
             Err(super::UndoError::InvalidCoinbaseFlag(2))
         );
 
-        let mut bad_amount = Vec::new();
-        block_hash.encode(&mut bad_amount);
+        let mut bad_amount = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut bad_amount, 1);
         encode_undo_coin_raw(&mut bad_amount, txid1, 0, 1, 0, -1, &[0x51]);
         crate::serialize::write_compact_size(&mut bad_amount, 0);
@@ -1837,8 +1858,7 @@ mod tests {
             ))
         );
 
-        let mut op_return_coin = Vec::new();
-        block_hash.encode(&mut op_return_coin);
+        let mut op_return_coin = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut op_return_coin, 1);
         encode_undo_coin_raw(
             &mut op_return_coin,
@@ -1855,8 +1875,7 @@ mod tests {
             Err(super::UndoError::UnspendableScript)
         );
 
-        let mut long_script = Vec::new();
-        block_hash.encode(&mut long_script);
+        let mut long_script = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut long_script, 1);
         encode_undo_coin_raw(
             &mut long_script,
@@ -1878,13 +1897,13 @@ mod tests {
             ))
         );
 
-        let mut truncated_script = Vec::new();
-        block_hash.encode(&mut truncated_script);
+        let mut truncated_script = undo_prefix(block_hash);
         crate::serialize::write_compact_size(&mut truncated_script, 1);
         txid1.encode(&mut truncated_script);
         0u32.encode(&mut truncated_script);
         1u32.encode(&mut truncated_script);
         0u8.encode(&mut truncated_script);
+        [0u8; crate::utxo_forest::OUT_NUM_BYTES].encode(&mut truncated_script);
         100i64.encode(&mut truncated_script);
         crate::serialize::write_compact_size(&mut truncated_script, 4);
         truncated_script.extend_from_slice(&[0x51, 0x52]);
@@ -1925,6 +1944,7 @@ mod tests {
         }
 
         let undo_errors = [
+            super::UndoError::UnknownVersion(1),
             super::UndoError::BlockHashMismatch,
             super::UndoError::Decode(crate::serialize::Error::UnexpectedEnd),
             super::UndoError::TooManyCoins { count: 10, max: 5 },
