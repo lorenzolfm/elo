@@ -4210,4 +4210,514 @@ mod tests {
             ))
         );
     }
+
+    fn redeem_rank(redeem: super::Redeem) -> u8 {
+        match redeem {
+            super::Redeem::Bare => 0,
+            super::Redeem::P2sh => 1,
+            super::Redeem::P2shAndWitness => 2,
+            super::Redeem::P2shWitnessAndTaproot => 3,
+        }
+    }
+
+    fn flags_is_subset(subset: super::ScriptFlags, superset: super::ScriptFlags) -> bool {
+        redeem_rank(subset.redeem) <= redeem_rank(superset.redeem)
+            && (!subset.eval.dersig || superset.eval.dersig)
+            && (!subset.eval.nulldummy || superset.eval.nulldummy)
+            && (!subset.eval.checklocktimeverify || superset.eval.checklocktimeverify)
+            && (!subset.eval.checksequenceverify || superset.eval.checksequenceverify)
+    }
+
+    fn all_consensus_flags() -> Vec<super::ScriptFlags> {
+        let redeems = [
+            super::Redeem::Bare,
+            super::Redeem::P2sh,
+            super::Redeem::P2shAndWitness,
+            super::Redeem::P2shWitnessAndTaproot,
+        ];
+        let mut all = Vec::with_capacity(64);
+        for redeem in redeems {
+            for eval_bits in 0_u8..16 {
+                all.push(super::ScriptFlags {
+                    redeem,
+                    eval: super::EvalFlags {
+                        dersig: eval_bits & 1 != 0,
+                        nulldummy: eval_bits & 2 != 0,
+                        checklocktimeverify: eval_bits & 4 != 0,
+                        checksequenceverify: eval_bits & 8 != 0,
+                    },
+                });
+            }
+        }
+        assert_eq!(all.len(), 64);
+        all
+    }
+
+    fn decode_prevout(raw: &str) -> crate::transaction::SpendableOutput {
+        let bytes = crate::fixtures::hex(raw);
+        let mut input = bytes.as_slice();
+        let output = crate::transaction::TxOut::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        spent_output(output.value, &output.script_pubkey)
+    }
+
+    fn decode_witness(raw: &str) -> crate::transaction::Witness {
+        let bytes = crate::fixtures::hex(raw);
+        let mut input = bytes.as_slice();
+        let decoded = crate::transaction::Witness::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        decoded
+    }
+
+    fn tx_with_input_spend(
+        base: &crate::transaction::Transaction,
+        index: usize,
+        script_sig: &[u8],
+        input_witness: crate::transaction::Witness,
+    ) -> crate::transaction::CheckedRegularTransaction {
+        let mut inputs = base.inputs().to_vec();
+        inputs[index].script_sig = script_sig.to_vec();
+        inputs[index].witness = input_witness;
+        let tx = crate::transaction::Transaction::new(
+            base.version,
+            inputs,
+            base.outputs().to_vec(),
+            base.lock_time().to_u32(),
+        )
+        .unwrap();
+        checked(tx)
+    }
+
+    fn asset_flags(names: &str) -> super::ScriptFlags {
+        if names == "NONE" {
+            NONE
+        } else {
+            core_flags(names)
+        }
+    }
+
+    struct ScriptAssetSpend {
+        script_sig: Vec<u8>,
+        witness: crate::transaction::Witness,
+    }
+
+    struct ScriptAssetInput<'a> {
+        tx: &'a str,
+        prevouts: &'a [&'a str],
+        index: usize,
+        flags: &'a str,
+        is_final: bool,
+        success: Option<ScriptAssetSpend>,
+        failure: Option<ScriptAssetSpend>,
+        label: &'a str,
+    }
+
+    struct ParsedAssetCase {
+        tx: String,
+        prevouts: Vec<String>,
+        index: usize,
+        flags: String,
+        is_final: bool,
+        success: Option<(String, Vec<String>)>,
+        failure: Option<(String, Vec<String>)>,
+        label: String,
+    }
+
+    fn run_script_asset_case(case: ScriptAssetInput<'_>, all_flags: &[super::ScriptFlags]) {
+        let base_tx = decode_transaction(case.tx);
+        let prevouts: Vec<crate::transaction::SpendableOutput> = case
+            .prevouts
+            .iter()
+            .map(|raw| decode_prevout(raw))
+            .collect();
+        assert_eq!(prevouts.len(), base_tx.inputs().len(), "{}", case.label);
+        let test_flags = asset_flags(case.flags);
+
+        if let Some(spend) = case.success {
+            let tx = tx_with_input_spend(&base_tx, case.index, &spend.script_sig, spend.witness);
+            let precomputed = precompute(&tx, &prevouts);
+            let spending = precomputed.spending_input(case.index).unwrap();
+            for &flags in all_flags {
+                if case.is_final || flags_is_subset(flags, test_flags) {
+                    let result = super::verify_script(spending, flags);
+                    assert_eq!(
+                        result,
+                        Ok(()),
+                        "expected success for {} under {flags:?} (test_flags={test_flags:?}, final={})",
+                        case.label,
+                        case.is_final
+                    );
+                }
+            }
+        }
+
+        if let Some(spend) = case.failure {
+            let tx = tx_with_input_spend(&base_tx, case.index, &spend.script_sig, spend.witness);
+            let precomputed = precompute(&tx, &prevouts);
+            let spending = precomputed.spending_input(case.index).unwrap();
+            for &flags in all_flags {
+                if flags_is_subset(test_flags, flags) {
+                    let result = super::verify_script(spending, flags);
+                    assert!(
+                        result.is_err(),
+                        "expected failure for {} under {flags:?} (test_flags={test_flags:?})",
+                        case.label
+                    );
+                }
+            }
+        }
+    }
+
+    struct JsonReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> JsonReader<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, pos: 0 }
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn expect(&mut self, expected: u8) {
+            self.skip_ws();
+            assert_eq!(
+                self.bytes.get(self.pos).copied(),
+                Some(expected),
+                "expected {:?} at byte {}",
+                char::from(expected),
+                self.pos
+            );
+            self.pos += 1;
+        }
+
+        fn read_string(&mut self) -> String {
+            self.expect(b'"');
+            let mut out = String::new();
+            loop {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                match b {
+                    b'"' => return out,
+                    b'\\' => {
+                        let esc = self.bytes[self.pos];
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let hex_str =
+                                    std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                        .unwrap();
+                                self.pos += 4;
+                                let code = u32::from_str_radix(hex_str, 16).unwrap();
+                                out.push(char::from_u32(code).unwrap());
+                            }
+                            other => panic!("unexpected escape {other}"),
+                        }
+                    }
+                    other => out.push(char::from(other)),
+                }
+            }
+        }
+
+        fn read_usize(&mut self) -> usize {
+            self.skip_ws();
+            let start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            assert!(self.pos > start, "expected integer at byte {start}");
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+
+        fn read_bool(&mut self) -> bool {
+            self.skip_ws();
+            if self.bytes[self.pos..].starts_with(b"true") {
+                self.pos += 4;
+                true
+            } else if self.bytes[self.pos..].starts_with(b"false") {
+                self.pos += 5;
+                false
+            } else {
+                panic!("expected bool at byte {}", self.pos);
+            }
+        }
+
+        fn read_string_array(&mut self) -> Vec<String> {
+            self.expect(b'[');
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return items;
+            }
+            loop {
+                items.push(self.read_string());
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return items;
+                    }
+                    other => panic!("unexpected byte {other:?} in array at {}", self.pos),
+                }
+            }
+        }
+
+        fn read_spend(&mut self) -> (String, Vec<String>) {
+            self.expect(b'{');
+            let mut script_sig = None;
+            let mut witness_items = None;
+            if self.peek() != Some(b'}') {
+                loop {
+                    let key = self.read_string();
+                    self.expect(b':');
+                    match key.as_str() {
+                        "scriptSig" => script_sig = Some(self.read_string()),
+                        "witness" => witness_items = Some(self.read_string_array()),
+                        other => panic!("unexpected spend field {other}"),
+                    }
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => break,
+                        other => panic!("unexpected byte {other:?} in spend at {}", self.pos),
+                    }
+                }
+            }
+            self.expect(b'}');
+            (script_sig.unwrap(), witness_items.unwrap())
+        }
+
+        fn read_case(&mut self) -> ParsedAssetCase {
+            self.expect(b'{');
+            let mut tx = None;
+            let mut prevouts = None;
+            let mut index = None;
+            let mut flags = None;
+            let mut is_final = false;
+            let mut success = None;
+            let mut failure = None;
+            let mut label = String::new();
+            if self.peek() != Some(b'}') {
+                loop {
+                    let key = self.read_string();
+                    self.expect(b':');
+                    match key.as_str() {
+                        "tx" => tx = Some(self.read_string()),
+                        "prevouts" => prevouts = Some(self.read_string_array()),
+                        "index" => index = Some(self.read_usize()),
+                        "flags" => flags = Some(self.read_string()),
+                        "final" => is_final = self.read_bool(),
+                        "success" => success = Some(self.read_spend()),
+                        "failure" => failure = Some(self.read_spend()),
+                        "comment" => label = self.read_string(),
+                        other => panic!("unexpected case field {other}"),
+                    }
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => break,
+                        other => panic!("unexpected byte {other:?} in case at {}", self.pos),
+                    }
+                }
+            }
+            self.expect(b'}');
+            ParsedAssetCase {
+                tx: tx.unwrap(),
+                prevouts: prevouts.unwrap(),
+                index: index.unwrap(),
+                flags: flags.unwrap(),
+                is_final,
+                success,
+                failure,
+                label,
+            }
+        }
+
+        fn read_cases(&mut self) -> Vec<ParsedAssetCase> {
+            self.expect(b'[');
+            let mut cases = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return cases;
+            }
+            loop {
+                cases.push(self.read_case());
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return cases;
+                    }
+                    other => panic!("unexpected byte {other:?} in root array at {}", self.pos),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn script_assets_flag_matrix_and_json_reader() {
+        let all = all_consensus_flags();
+        assert_eq!(all.len(), 64);
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(all.iter().filter(|&&f| flags_is_subset(f, ALL)).count(), 64);
+        assert_eq!(all.iter().filter(|&&f| flags_is_subset(ALL, f)).count(), 1);
+        let pre_taproot =
+            asset_flags("P2SH,DERSIG,CHECKLOCKTIMEVERIFY,CHECKSEQUENCEVERIFY,WITNESS,NULLDUMMY");
+        assert_eq!(
+            all.iter()
+                .filter(|&&f| flags_is_subset(f, pre_taproot))
+                .count(),
+            48
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|&&f| flags_is_subset(pre_taproot, f))
+                .count(),
+            2
+        );
+        assert_eq!(asset_flags("NONE"), NONE);
+        assert_eq!(all.iter().filter(|&&f| flags_is_subset(f, NONE)).count(), 1);
+        assert_eq!(
+            all.iter().filter(|&&f| flags_is_subset(NONE, f)).count(),
+            64
+        );
+
+        let sample = br#"[
+            {
+                "tx": "0100",
+                "prevouts": ["aa", "bb"],
+                "index": 1,
+                "success": {"scriptSig": "51", "witness": ["01", ""]},
+                "failure": {"scriptSig": "", "witness": []},
+                "flags": "P2SH,WITNESS,TAPROOT",
+                "final": true,
+                "comment": "a\"b\\c\/d\u0041"
+            },
+            {
+                "tx": "0200",
+                "prevouts": ["cc"],
+                "index": 0,
+                "success": {"scriptSig": "", "witness": []},
+                "flags": "NONE",
+                "final": false
+            }
+        ]"#;
+        let mut reader = JsonReader::new(sample);
+        let cases = reader.read_cases();
+        assert_eq!(reader.peek(), None);
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].tx, "0100");
+        assert_eq!(cases[0].prevouts, vec!["aa", "bb"]);
+        assert_eq!(cases[0].index, 1);
+        assert!(cases[0].is_final);
+        assert_eq!(
+            cases[0].success,
+            Some(("51".to_string(), vec!["01".to_string(), String::new()]))
+        );
+        assert_eq!(cases[0].failure, Some((String::new(), Vec::new())));
+        assert_eq!(cases[0].label, "a\"b\\c/dA");
+        assert!(!cases[1].is_final);
+        assert_eq!(cases[1].failure, None);
+        assert_eq!(cases[1].label, "");
+    }
+
+    #[test]
+    fn script_assets_bounded_corpus() {
+        let all_flags = all_consensus_flags();
+        for (i, case) in crate::fixtures::script_assets::CASES.iter().enumerate() {
+            let success = case.success.as_ref().map(|spend| ScriptAssetSpend {
+                script_sig: crate::fixtures::hex(spend.script_sig),
+                witness: decode_witness(spend.witness),
+            });
+            let failure = case.failure.as_ref().map(|spend| ScriptAssetSpend {
+                script_sig: crate::fixtures::hex(spend.script_sig),
+                witness: decode_witness(spend.witness),
+            });
+            let label = format!("#{i} {}", case.label);
+            run_script_asset_case(
+                ScriptAssetInput {
+                    tx: case.tx,
+                    prevouts: case.prevouts,
+                    index: case.index,
+                    flags: case.flags,
+                    is_final: case.is_final,
+                    success,
+                    failure,
+                    label: &label,
+                },
+                &all_flags,
+            );
+        }
+    }
+
+    #[test]
+    fn script_assets_json_corpus() {
+        let Some(path) = std::env::var_os("SCRIPT_ASSETS_JSON") else {
+            return;
+        };
+        let raw = std::fs::read(&path).unwrap();
+        let mut reader = JsonReader::new(&raw);
+        let cases = reader.read_cases();
+        assert_eq!(reader.peek(), None);
+        assert!(!cases.is_empty());
+        let all_flags = all_consensus_flags();
+        for (i, case) in cases.iter().enumerate() {
+            let prevouts: Vec<&str> = case.prevouts.iter().map(String::as_str).collect();
+            let to_spend = |(sig, wit): &(String, Vec<String>)| {
+                let items: Vec<Vec<u8>> =
+                    wit.iter().map(|item| crate::fixtures::hex(item)).collect();
+                ScriptAssetSpend {
+                    script_sig: crate::fixtures::hex(sig),
+                    witness: witness(&items),
+                }
+            };
+            let success = case.success.as_ref().map(to_spend);
+            let failure = case.failure.as_ref().map(to_spend);
+            let label = format!("#{i} {}", case.label);
+            run_script_asset_case(
+                ScriptAssetInput {
+                    tx: &case.tx,
+                    prevouts: &prevouts,
+                    index: case.index,
+                    flags: &case.flags,
+                    is_final: case.is_final,
+                    success,
+                    failure,
+                    label: &label,
+                },
+                &all_flags,
+            );
+        }
+    }
 }
