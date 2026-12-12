@@ -1138,6 +1138,7 @@ fn encode_superblock(
             sector_count,
             staging_digest,
         } => {
+            assert!(superblock.sequence < u64::MAX);
             assert!(sector_count >= 1);
             assert_eq!(start_sector + sector_count, superblock.full_sectors);
             assert_eq!(staging_digest, superblock.last_sector_digest);
@@ -1296,7 +1297,8 @@ fn decode_superblock(
             ReorgState::Clean
         }
         SUPERBLOCK_FLAG_PENDING_REORG => {
-            if reorg_sector_count == 0
+            if sequence == u64::MAX
+                || reorg_sector_count == 0
                 || reorg_start_sector.checked_add(reorg_sector_count) != Some(full_sectors)
                 || reorg_staging_digest != last_sector_digest
             {
@@ -1526,6 +1528,16 @@ fn pad_bytes_to_sectors(bytes: &[u8]) -> Vec<Sector> {
 fn slot_for_sequence(sequence: u64) -> usize {
     assert!(sequence >= 1);
     (sequence % SUPERBLOCK_SLOTS_COUNT as u64) as usize
+}
+
+fn next_superblock_sequence(sequence: u64) -> Result<u64, StorageError> {
+    sequence.checked_add(1).ok_or_else(|| {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "superblock sequence overflow",
+        );
+        StorageError::from_io(FileId::Superblock, Operation::Write, &io)
+    })
 }
 
 fn copy_start_sector(copy_index: u32) -> u64 {
@@ -1966,12 +1978,12 @@ impl HeaderStore {
 
         let next_sequence;
         if kept_sectors == old_full_sectors {
+            next_sequence = next_superblock_sequence(self.sequence)?;
             if !new_sectors.is_empty() {
                 self.storage
                     .write_sectors(FileId::Headers, old_full_sectors, &new_sectors)?;
                 self.storage.sync(FileId::Headers)?;
             }
-            next_sequence = self.sequence + 1;
             let superblock = make_superblock(
                 next_sequence,
                 ReorgState::Clean,
@@ -1981,7 +1993,7 @@ impl HeaderStore {
             write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
         } else if new_full_sectors == kept_sectors {
             assert!(new_sectors.is_empty());
-            next_sequence = self.sequence + 1;
+            next_sequence = next_superblock_sequence(self.sequence)?;
             let superblock = make_superblock(
                 next_sequence,
                 ReorgState::Clean,
@@ -1994,10 +2006,11 @@ impl HeaderStore {
             self.storage.sync(FileId::Headers)?;
         } else {
             assert!(!new_sectors.is_empty());
+            let pending_sequence = next_superblock_sequence(self.sequence)?;
+            next_sequence = next_superblock_sequence(pending_sequence)?;
             self.storage.write_sectors(FileId::Reorg, 0, &new_sectors)?;
             self.storage.sync(FileId::Reorg)?;
 
-            let pending_sequence = self.sequence + 1;
             let pending = make_superblock(
                 pending_sequence,
                 ReorgState::Pending {
@@ -2018,7 +2031,6 @@ impl HeaderStore {
             }
             self.storage.sync(FileId::Headers)?;
 
-            next_sequence = pending_sequence + 1;
             let clean = make_superblock(
                 next_sequence,
                 ReorgState::Clean,
@@ -2070,6 +2082,7 @@ impl HeaderStore {
                 })
                 .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
         );
+        let next_sequence = next_superblock_sequence(self.sequence)?;
 
         let mut blk_segment = self.blocks.blk_active_segment;
         let mut blk_sectors_used = self.blocks.blk_active_sectors;
@@ -2216,7 +2229,6 @@ impl HeaderStore {
             next_out_num,
         };
 
-        let next_sequence = self.sequence + 1;
         let last_header_digest = self
             .sector_digests
             .last()
@@ -2401,7 +2413,7 @@ impl HeaderStore {
             return Ok(());
         }
         let (new_blocks, new_meta_tail) = self.compute_truncated_blocks(target_height)?;
-        let next_sequence = self.sequence + 1;
+        let next_sequence = next_superblock_sequence(self.sequence)?;
         let last_header_digest = self
             .sector_digests
             .last()
@@ -2684,6 +2696,9 @@ fn replay_pending_reorg(
 ) -> Result<(), OpenError> {
     assert!(sector_count >= 1);
     assert_eq!(start_sector + sector_count, active.full_sectors);
+    let Some(next_sequence) = active.sequence.checked_add(1) else {
+        return Err(OpenError::Corrupt(CorruptReason::Superblock));
+    };
     let required_reorg_bytes = sector_byte_offset(sector_count);
     if storage.file_bytes(FileId::Reorg)? < required_reorg_bytes {
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
@@ -2734,7 +2749,7 @@ fn replay_pending_reorg(
     storage.truncate_sectors(FileId::Headers, active.full_sectors)?;
     storage.sync(FileId::Headers)?;
 
-    active.sequence += 1;
+    active.sequence = next_sequence;
     active.reorg = ReorgState::Clean;
     write_superblock_slot(storage, network, active)?;
     storage.truncate_sectors(FileId::Reorg, 0)?;
@@ -3743,6 +3758,34 @@ mod tests {
         bad.0[16..24].copy_from_slice(&0u64.to_le_bytes());
         resign_superblock_meta(&mut bad.0);
         check_corrupt(bad, valid_tail, valid_mtail);
+
+        let mut at_max_clean = valid_meta;
+        at_max_clean.0[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        resign_superblock_meta(&mut at_max_clean.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &[at_max_clean, valid_tail, valid_mtail]),
+            super::DecodedSuperblock::Valid(_)
+        ));
+
+        let pending_sb = super::Superblock {
+            sequence: u64::MAX - 1,
+            reorg: super::ReorgState::Pending {
+                start_sector: 0,
+                sector_count: 2,
+                staging_digest: digest1,
+            },
+            ..valid_sb.clone()
+        };
+        let [pending_meta, pending_tail, pending_mtail] =
+            super::encode_superblock(network, 2, &pending_sb);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &[pending_meta, pending_tail, pending_mtail]),
+            super::DecodedSuperblock::Valid(_)
+        ));
+        let mut pending_at_max = pending_meta;
+        pending_at_max.0[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        resign_superblock_meta(&mut pending_at_max.0);
+        check_corrupt(pending_at_max, pending_tail, pending_mtail);
 
         let mut bad = valid_meta;
         bad.0[24..32].copy_from_slice(&0u64.to_le_bytes());
@@ -5303,5 +5346,259 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn open_rejects_pending_reorg_at_max_sequence_and_falls_back_to_valid_copy() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(49);
+        let work = work_of_chain(network, &headers);
+        let (sector0, digest0) = super::encode_header_sector(network, 0, [0; 32], &headers);
+
+        let pending_near_max = super::Superblock {
+            sequence: u64::MAX - 1,
+            header_count: 50,
+            full_sectors: 1,
+            last_sector_digest: digest0,
+            tip_hash: *headers[49].hash().as_byte_array(),
+            tip_work: work,
+            reorg: super::ReorgState::Pending {
+                start_sector: 0,
+                sector_count: 1,
+                staging_digest: digest0,
+            },
+            tail: Vec::new(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+
+        let write_crafted_pending_max = |storage: &mut super::test_support::SharedSimStorage| {
+            let slot = super::slot_for_sequence(u64::MAX);
+            let first_copy = (slot * super::SUPERBLOCK_MIRRORS_COUNT) as u32;
+            for mirror in 0..super::SUPERBLOCK_MIRRORS_COUNT as u32 {
+                let copy_index = first_copy + mirror;
+                let [mut meta, tail, meta_tail] =
+                    super::encode_superblock(network, copy_index, &pending_near_max);
+                meta.0[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+                resign_superblock_meta(&mut meta.0);
+                let start = super::copy_start_sector(copy_index);
+                super::Storage::write_sectors(
+                    storage,
+                    super::FileId::Superblock,
+                    start + 1,
+                    &[tail, meta_tail],
+                )
+                .unwrap();
+                super::Storage::write_sectors(storage, super::FileId::Superblock, start, &[meta])
+                    .unwrap();
+                super::Storage::sync(storage, super::FileId::Superblock).unwrap();
+            }
+        };
+
+        let mut pending_disk = super::test_support::SimDisk::new();
+        {
+            let mut storage = super::test_support::SharedSimStorage::new(pending_disk.clone());
+            super::Storage::write_sectors(&mut storage, super::FileId::Reorg, 0, &[sector0])
+                .unwrap();
+            super::Storage::sync(&mut storage, super::FileId::Reorg).unwrap();
+            write_crafted_pending_max(&mut storage);
+            pending_disk = storage.disk().reboot();
+        }
+        assert_eq!(
+            open_sim(pending_disk, network).unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::Superblock)
+        );
+
+        let mut replayable_disk = super::test_support::SimDisk::new();
+        {
+            let mut storage = super::test_support::SharedSimStorage::new(replayable_disk.clone());
+            super::Storage::write_sectors(&mut storage, super::FileId::Reorg, 0, &[sector0])
+                .unwrap();
+            super::Storage::sync(&mut storage, super::FileId::Reorg).unwrap();
+            super::write_superblock_slot(&mut storage, network, &pending_near_max).unwrap();
+            replayable_disk = storage.disk().reboot();
+        }
+        let (replayed, loaded, replayed_shared) = open_sim(replayable_disk, network).unwrap();
+        assert_eq!(replayed.sequence, u64::MAX);
+        assert_eq!(loaded.headers, headers);
+        let (reopened, reopened_loaded, _) =
+            open_sim(replayed_shared.disk().reboot(), network).unwrap();
+        assert_eq!(reopened.sequence, u64::MAX);
+        assert_eq!(reopened_loaded.headers, headers);
+
+        let (mut store, _, shared) =
+            open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        store
+            .commit(0, &[], &headers[0], &headers[1..], headers[49].hash(), work)
+            .unwrap();
+        assert_eq!(store.sequence, 2);
+        let mut fallback_disk = shared.disk().reboot();
+        {
+            let mut storage = super::test_support::SharedSimStorage::new(fallback_disk.clone());
+            write_crafted_pending_max(&mut storage);
+            fallback_disk = storage.disk().reboot();
+        }
+        let (recovered, loaded, _) = open_sim(fallback_disk, network).unwrap();
+        assert_eq!(recovered.sequence, 2);
+        assert_eq!(loaded.headers, headers);
+    }
+
+    #[test]
+    fn replay_pending_reorg_rejects_sequence_overflow() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(49);
+        let work = work_of_chain(network, &headers);
+        let (sector0, digest0) = super::encode_header_sector(network, 0, [0; 32], &headers);
+
+        let mut active = super::Superblock {
+            sequence: u64::MAX,
+            header_count: 50,
+            full_sectors: 1,
+            last_sector_digest: digest0,
+            tip_hash: *headers[49].hash().as_byte_array(),
+            tip_work: work,
+            reorg: super::ReorgState::Pending {
+                start_sector: 0,
+                sector_count: 1,
+                staging_digest: digest0,
+            },
+            tail: Vec::new(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+        let mut storage =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        super::Storage::write_sectors(&mut storage, super::FileId::Reorg, 0, &[sector0]).unwrap();
+        super::Storage::sync(&mut storage, super::FileId::Reorg).unwrap();
+        storage.disk().clear_trace();
+
+        let err = super::replay_pending_reorg(&mut storage, network, &mut active, 0, 1, digest0)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            super::OpenError::Corrupt(super::CorruptReason::Superblock)
+        );
+        assert_eq!(active.sequence, u64::MAX);
+        assert!(storage.disk().ops().is_empty());
+    }
+
+    #[test]
+    fn commit_and_block_mutations_reject_sequence_overflow() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(120);
+        let (mut store, _, shared) =
+            open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..105],
+                headers[104].hash(),
+                work_of_chain(network, &headers[..105]),
+            )
+            .unwrap();
+        let block1 = synthetic_payload(1, 300);
+        let undo1 = synthetic_payload(2, 90);
+        store
+            .append_blocks(&[super::BlockRecord {
+                raw_block: &block1,
+                raw_undo: &undo1,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap();
+
+        let assert_seq_overflow = |err: super::StorageError| {
+            assert_eq!(err.file, super::FileId::Superblock);
+            assert_eq!(err.operation, super::Operation::Write);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        };
+
+        store.sequence = u64::MAX;
+        shared.disk().clear_trace();
+        let err = store
+            .commit(
+                104,
+                &headers[..104],
+                &headers[104],
+                &headers[105..],
+                headers[120].hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap_err();
+        assert_seq_overflow(err);
+        assert!(shared.disk().ops().is_empty());
+
+        let short_branch = crate::fixtures::branch_on(&headers[10], 5);
+        let mut short_chain = headers[..=10].to_vec();
+        short_chain.extend(&short_branch);
+        shared.disk().clear_trace();
+        let err = store
+            .commit(
+                10,
+                &headers[..104],
+                &headers[104],
+                &short_branch,
+                short_chain.last().unwrap().hash(),
+                work_of_chain(network, &short_chain),
+            )
+            .unwrap_err();
+        assert_seq_overflow(err);
+        assert!(shared.disk().ops().is_empty());
+
+        let deep_branch = crate::fixtures::branch_on(&headers[10], 100);
+        let mut deep_chain = headers[..=10].to_vec();
+        deep_chain.extend(&deep_branch);
+        store.sequence = u64::MAX - 1;
+        shared.disk().clear_trace();
+        let err = store
+            .commit(
+                10,
+                &headers[..104],
+                &headers[104],
+                &deep_branch,
+                deep_chain.last().unwrap().hash(),
+                work_of_chain(network, &deep_chain),
+            )
+            .unwrap_err();
+        assert_seq_overflow(err);
+        assert!(shared.disk().ops().is_empty());
+
+        let block2 = synthetic_payload(3, 300);
+        let undo2 = synthetic_payload(4, 90);
+        store.sequence = u64::MAX;
+        shared.disk().clear_trace();
+        let err = store
+            .append_blocks(&[super::BlockRecord {
+                raw_block: &block2,
+                raw_undo: &undo2,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap_err();
+        assert_seq_overflow(err);
+        assert!(shared.disk().ops().is_empty());
+
+        shared.disk().clear_trace();
+        let err = store.truncate_blocks_to(0).unwrap_err();
+        assert_seq_overflow(err);
+        assert!(shared.disk().ops().is_empty());
+
+        store.sequence = u64::MAX - 2;
+        store
+            .commit(
+                10,
+                &headers[..104],
+                &headers[104],
+                &deep_branch,
+                deep_chain.last().unwrap().hash(),
+                work_of_chain(network, &deep_chain),
+            )
+            .unwrap();
+        assert_eq!(store.sequence, u64::MAX);
+        let (reopened, reopened_loaded, _) = open_sim(shared.disk().reboot(), network).unwrap();
+        assert_eq!(reopened.sequence, u64::MAX);
+        assert_eq!(reopened_loaded.headers, deep_chain);
     }
 }
