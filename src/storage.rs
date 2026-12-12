@@ -3160,6 +3160,7 @@ pub(crate) mod fuzz {
 
     const _: () = assert!(usize::BITS >= u32::BITS);
     const _: () = assert!(usize::BITS <= u64::BITS);
+    const _: () = assert!(super::SUPERBLOCK_COPIES_COUNT == 4);
 
     const NETWORKS: [crate::chainparams::Network; 4] = [
         crate::chainparams::Network::Mainnet,
@@ -3167,6 +3168,21 @@ pub(crate) mod fuzz {
         crate::chainparams::Network::Signet,
         crate::chainparams::Network::Regtest,
     ];
+
+    const _: () = match NETWORKS[0] {
+        crate::chainparams::Network::Mainnet
+        | crate::chainparams::Network::Testnet4
+        | crate::chainparams::Network::Signet
+        | crate::chainparams::Network::Regtest => {}
+    };
+
+    fn u32_to_usize(value: u32) -> usize {
+        usize::try_from(value).expect("u32 fits in usize")
+    }
+
+    fn usize_to_u64(value: usize) -> u64 {
+        u64::try_from(value).expect("usize fits in u64")
+    }
 
     fn network_from_magic(
         magic: [u8; crate::chainparams::MAGIC_SIZE],
@@ -3188,13 +3204,13 @@ pub(crate) mod fuzz {
 
     fn verify_block_meta(meta: &super::BlockMeta, raw: &[u8; super::BLOCK_META_ROW_SIZE]) {
         assert!(meta.blk_len >= super::BLOCK_RAW_SIZE_MIN);
-        assert!(meta.blk_len as usize <= crate::transaction::BLOCK_WEIGHT_MAX);
+        assert!(u32_to_usize(meta.blk_len) <= crate::transaction::BLOCK_WEIGHT_MAX);
         assert!(meta.undo_len >= super::UNDO_RAW_SIZE_MIN);
-        assert!(meta.undo_len as usize <= super::UNDO_RAW_SIZE_MAX);
+        assert!(u32_to_usize(meta.undo_len) <= super::UNDO_RAW_SIZE_MAX);
         assert!(meta.tx_count >= 1);
-        assert!(meta.tx_count as usize <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+        assert!(u32_to_usize(meta.tx_count) <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
         assert!(meta.out_count >= 1);
-        assert!(meta.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        assert!(u32_to_usize(meta.out_count) <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
         assert!(meta.blk_end_sector() >= meta.blk_sector);
         assert!(meta.undo_end_sector() >= meta.undo_sector);
         assert!(
@@ -3292,7 +3308,7 @@ pub(crate) mod fuzz {
         network: crate::chainparams::Network,
         copy_index: u32,
         sectors: &[super::Sector; 3],
-    ) {
+    ) -> bool {
         if let super::DecodedSuperblock::Valid(sb) =
             super::decode_superblock(network, copy_index, sectors)
         {
@@ -3302,19 +3318,22 @@ pub(crate) mod fuzz {
             assert!(sb.blocks.height < sb.header_count);
             assert_eq!(
                 sb.full_sectors,
-                sb.header_count / super::HEADERS_PER_SECTOR as u64
+                sb.header_count / usize_to_u64(super::HEADERS_PER_SECTOR)
             );
             assert_eq!(
-                sb.tail.len() as u64,
-                sb.header_count % super::HEADERS_PER_SECTOR as u64
+                usize_to_u64(sb.tail.len()),
+                sb.header_count % usize_to_u64(super::HEADERS_PER_SECTOR)
             );
+            if let Some(last) = sb.tail.last() {
+                assert_eq!(*last.hash().as_byte_array(), sb.tip_hash);
+            }
             assert_eq!(
                 sb.blocks.meta_full_sectors,
-                sb.blocks.height / super::BLOCK_METAS_PER_SECTOR as u64
+                sb.blocks.height / usize_to_u64(super::BLOCK_METAS_PER_SECTOR)
             );
             assert_eq!(
-                sb.block_meta_tail.len() as u64,
-                sb.blocks.height % super::BLOCK_METAS_PER_SECTOR as u64
+                usize_to_u64(sb.block_meta_tail.len()),
+                sb.blocks.height % usize_to_u64(super::BLOCK_METAS_PER_SECTOR)
             );
             if sb.blocks.height > 0 {
                 assert!(sb.blocks.blk_active_sectors >= 1);
@@ -3325,17 +3344,22 @@ pub(crate) mod fuzz {
             }
             let reencoded = super::encode_superblock(network, copy_index, &sb);
             assert_eq!(reencoded, *sectors);
+            true
+        } else {
+            false
         }
     }
 
     fn check_superblock(data: &[u8]) {
+        let superblock_copies =
+            u32::try_from(super::SUPERBLOCK_COPIES_COUNT).expect("superblock copies fit in u32");
         let raw_meta = sector_from_bytes(data);
         let raw_magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&raw_meta.0[8..12]);
         let raw_network = network_from_magic(raw_magic);
-        let raw_copy = u32::from_le_bytes(super::read_array(&raw_meta.0[12..16]))
-            % u32::try_from(super::SUPERBLOCK_COPIES_COUNT).unwrap_or(4);
+        let raw_copy =
+            u32::from_le_bytes(super::read_array(&raw_meta.0[12..16])) % superblock_copies;
         let raw_sectors = [raw_meta, super::Sector::ZERO, super::Sector::ZERO];
-        verify_decoded_superblock(raw_network, raw_copy, &raw_sectors);
+        let _ = verify_decoded_superblock(raw_network, raw_copy, &raw_sectors);
 
         let Some((&[flags, tail_lo, tail_hi], mut rest)) = data.split_first_chunk::<3>() else {
             return;
@@ -3365,10 +3389,7 @@ pub(crate) mod fuzz {
         };
 
         if (flags & 0x08) != 0 {
-            let tail_count = usize::from(
-                u16::try_from(u32::from_le_bytes(super::read_array(&meta.0[40..44])))
-                    .unwrap_or(u16::MAX),
-            );
+            let tail_count = u32_to_usize(u32::from_le_bytes(super::read_array(&meta.0[40..44])));
             if (1..super::HEADERS_PER_SECTOR).contains(&tail_count) {
                 let start = (tail_count - 1) * crate::block::BLOCK_HEADER_SIZE;
                 let mut slice = &tail_sector.0[start..start + crate::block::BLOCK_HEADER_SIZE];
@@ -3385,7 +3406,8 @@ pub(crate) mod fuzz {
             let meta_tail_digest = super::sha256_bytes(meta_tail_sector.as_bytes());
             meta.0[312..344].copy_from_slice(&meta_tail_digest);
         }
-        if (flags & 0x10) != 0 {
+        let corrupt_padding = (flags & 0x10) != 0;
+        if corrupt_padding {
             meta.0[super::SUPERBLOCK_USED_SIZE] ^= 1;
         }
         if (flags & 0x01) != 0 {
@@ -3394,7 +3416,10 @@ pub(crate) mod fuzz {
         }
 
         let sectors = [meta, tail_sector, meta_tail_sector];
-        verify_decoded_superblock(network, copy_index, &sectors);
+        let valid = verify_decoded_superblock(network, copy_index, &sectors);
+        if corrupt_padding {
+            assert!(!valid);
+        }
     }
 
     pub fn storage(data: &[u8]) {

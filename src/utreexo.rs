@@ -2558,6 +2558,57 @@ fn write_undo_node<S: crate::storage::Storage>(
     write_undo_node_raw(grid, height, prev_undo, &raw, UNDO_BLOB_BYTES_MAX)
 }
 
+fn encode_undo_node(
+    height: u32,
+    prev_undo: Option<crate::grid::BlockPointer>,
+    body: &UndoNodeBody<'_>,
+) -> Vec<u8> {
+    assert_eq!(height == 0, prev_undo.is_none());
+    match body {
+        UndoNodeBody::Inline(raw) => {
+            assert!(raw.len() <= UNDO_BLOB_INLINE_MAX);
+            let total_len_u32 = u32::try_from(raw.len()).expect("inline undo length fits in u32");
+            let mut payload = Vec::with_capacity(UNDO_NODE_HEADER_SIZE + raw.len());
+            payload.extend_from_slice(&UNDO_INLINE_MAGIC);
+            payload.extend_from_slice(&height.to_le_bytes());
+            payload.extend_from_slice(&total_len_u32.to_le_bytes());
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            encode_opt_block_pointer(&mut payload, prev_undo);
+            payload.extend_from_slice(raw);
+            assert_eq!(payload.len(), UNDO_NODE_HEADER_SIZE + raw.len());
+            payload
+        }
+        UndoNodeBody::Indirect {
+            total_len,
+            chunk_ptrs,
+        } => {
+            assert!(*total_len > UNDO_BLOB_INLINE_MAX);
+            assert!(*total_len <= UNDO_BLOB_BYTES_MAX);
+            assert_eq!(chunk_ptrs.len(), total_len.div_ceil(UNDO_BLOB_CHUNK_MAX));
+            let total_len_u32 =
+                u32::try_from(*total_len).expect("indirect undo length fits in u32");
+            let chunk_count_u32 =
+                u32::try_from(chunk_ptrs.len()).expect("indirect undo chunks fit in u32");
+            let mut payload = Vec::with_capacity(
+                UNDO_NODE_HEADER_SIZE + chunk_ptrs.len() * GRID_BLOCK_POINTER_SIZE,
+            );
+            payload.extend_from_slice(&UNDO_INDIRECT_ROOT_MAGIC);
+            payload.extend_from_slice(&height.to_le_bytes());
+            payload.extend_from_slice(&total_len_u32.to_le_bytes());
+            payload.extend_from_slice(&chunk_count_u32.to_le_bytes());
+            encode_opt_block_pointer(&mut payload, prev_undo);
+            for &ptr in chunk_ptrs {
+                encode_block_pointer(&mut payload, ptr);
+            }
+            assert_eq!(
+                payload.len(),
+                UNDO_NODE_HEADER_SIZE + chunk_ptrs.len() * GRID_BLOCK_POINTER_SIZE
+            );
+            payload
+        }
+    }
+}
+
 fn write_undo_node_raw<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
@@ -2566,37 +2617,20 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
     max_bytes: usize,
 ) -> Result<crate::grid::BlockPointer, GridForestError> {
     assert_eq!(height == 0, prev_undo.is_none());
+    assert!(max_bytes <= UNDO_BLOB_BYTES_MAX);
     if raw.len() > max_bytes {
         return Err(GridForestError::UndoTooLarge {
             size: raw.len(),
             max: max_bytes,
         });
     }
-    let Ok(total_len_u32) = u32::try_from(raw.len()) else {
-        return Err(GridForestError::UndoTooLarge {
-            size: raw.len(),
-            max: max_bytes,
-        });
-    };
     if raw.len() <= UNDO_BLOB_INLINE_MAX {
-        let mut payload = Vec::with_capacity(UNDO_NODE_HEADER_SIZE + raw.len());
-        payload.extend_from_slice(&UNDO_INLINE_MAGIC);
-        payload.extend_from_slice(&height.to_le_bytes());
-        payload.extend_from_slice(&total_len_u32.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        encode_opt_block_pointer(&mut payload, prev_undo);
-        payload.extend_from_slice(raw);
+        let payload = encode_undo_node(height, prev_undo, &UndoNodeBody::Inline(raw));
         let ptr = grid.write_block(crate::grid::UserBlockKind::TableData, &payload)?;
         return Ok(ptr);
     }
 
     let chunk_count = raw.len().div_ceil(UNDO_BLOB_CHUNK_MAX);
-    let Ok(chunk_count_u32) = u32::try_from(chunk_count) else {
-        return Err(GridForestError::UndoTooLarge {
-            size: raw.len(),
-            max: UNDO_BLOB_BYTES_MAX,
-        });
-    };
     let mut chunk_ptrs = Vec::with_capacity(chunk_count);
     for (idx, slice) in raw.chunks(UNDO_BLOB_CHUNK_MAX).enumerate() {
         let Ok(idx_u32) = u32::try_from(idx) else {
@@ -2614,16 +2648,14 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
         let ptr = grid.write_block(crate::grid::UserBlockKind::TableData, &chunk_payload)?;
         chunk_ptrs.push(ptr);
     }
-    let mut root_payload =
-        Vec::with_capacity(UNDO_NODE_HEADER_SIZE + chunk_ptrs.len() * GRID_BLOCK_POINTER_SIZE);
-    root_payload.extend_from_slice(&UNDO_INDIRECT_ROOT_MAGIC);
-    root_payload.extend_from_slice(&height.to_le_bytes());
-    root_payload.extend_from_slice(&total_len_u32.to_le_bytes());
-    root_payload.extend_from_slice(&chunk_count_u32.to_le_bytes());
-    encode_opt_block_pointer(&mut root_payload, prev_undo);
-    for &ptr in &chunk_ptrs {
-        encode_block_pointer(&mut root_payload, ptr);
-    }
+    let root_payload = encode_undo_node(
+        height,
+        prev_undo,
+        &UndoNodeBody::Indirect {
+            total_len: raw.len(),
+            chunk_ptrs,
+        },
+    );
     let root_ptr = grid.write_block(crate::grid::UserBlockKind::TableData, &root_payload)?;
     Ok(root_ptr)
 }
@@ -4387,6 +4419,10 @@ pub(crate) mod fuzz {
                 undo.post_roots.len(),
                 super::root_count_for_leaves(undo.post_num_leaves)
             );
+            for change in &undo.slot_changes {
+                assert!(change.row <= super::FOREST_ROWS_MAX);
+                assert!(change.col < (undo.prev_num_leaves >> change.row));
+            }
             for pair in undo.slot_changes.windows(2) {
                 assert!((pair[0].row, pair[0].col) < (pair[1].row, pair[1].col));
             }
@@ -4401,13 +4437,27 @@ pub(crate) mod fuzz {
                 manifest.row_roots.len(),
                 usize::from(super::row_count_for_leaves(manifest.num_leaves))
             );
+            match manifest.tip_height {
+                None => assert_eq!(manifest.undo_count, 0),
+                Some(height) => assert_eq!(manifest.undo_count, u64::from(height) + 1),
+            }
             assert_eq!(manifest.undo_count == 0, manifest.undo_head.is_none());
+            for meta in manifest.lsm_levels.into_iter().flatten() {
+                assert!(meta.tree_height <= super::LSM_TREE_HEIGHT_MAX);
+                assert!(meta.entry_count >= 1);
+                assert!(meta.min_key <= meta.max_key);
+            }
             assert_eq!(super::encode_manifest(&manifest), Ok(data.to_vec()));
         }
 
         if let Ok(entries) = super::decode_lsm_data_block(data, super::LSM_DATA_ENTRIES_MAX) {
             assert!(!entries.is_empty());
             assert!(entries.len() <= super::LSM_DATA_ENTRIES_MAX);
+            for &(_, value) in &entries {
+                if let Some(pos) = value {
+                    assert!(super::stable_pos_to_coord(pos).is_some());
+                }
+            }
             for pair in entries.windows(2) {
                 assert!(pair[0].0 < pair[1].0);
             }
@@ -4480,46 +4530,23 @@ pub(crate) mod fuzz {
             let undo_height = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
             if let Ok(node) = super::decode_undo_node(data, undo_height) {
                 assert_eq!(undo_height == 0, node.prev_undo.is_none());
-                let mut reencoded = Vec::with_capacity(data.len());
-                match node.body {
+                match &node.body {
                     super::UndoNodeBody::Inline(raw) => {
                         assert!(raw.len() <= super::UNDO_BLOB_INLINE_MAX);
-                        let Ok(raw_len_u32) = u32::try_from(raw.len()) else {
-                            unreachable!();
-                        };
-                        reencoded.extend_from_slice(&super::UNDO_INLINE_MAGIC);
-                        reencoded.extend_from_slice(&undo_height.to_le_bytes());
-                        reencoded.extend_from_slice(&raw_len_u32.to_le_bytes());
-                        reencoded.extend_from_slice(&0u32.to_le_bytes());
-                        super::encode_opt_block_pointer(&mut reencoded, node.prev_undo);
-                        reencoded.extend_from_slice(raw);
                     }
                     super::UndoNodeBody::Indirect {
                         total_len,
                         chunk_ptrs,
                     } => {
-                        assert!(total_len > super::UNDO_BLOB_INLINE_MAX);
-                        assert!(total_len <= super::UNDO_BLOB_BYTES_MAX);
+                        assert!(*total_len > super::UNDO_BLOB_INLINE_MAX);
+                        assert!(*total_len <= super::UNDO_BLOB_BYTES_MAX);
                         assert_eq!(
                             chunk_ptrs.len(),
                             total_len.div_ceil(super::UNDO_BLOB_CHUNK_MAX)
                         );
-                        let Ok(total_len_u32) = u32::try_from(total_len) else {
-                            unreachable!();
-                        };
-                        let Ok(chunks_u32) = u32::try_from(chunk_ptrs.len()) else {
-                            unreachable!();
-                        };
-                        reencoded.extend_from_slice(&super::UNDO_INDIRECT_ROOT_MAGIC);
-                        reencoded.extend_from_slice(&undo_height.to_le_bytes());
-                        reencoded.extend_from_slice(&total_len_u32.to_le_bytes());
-                        reencoded.extend_from_slice(&chunks_u32.to_le_bytes());
-                        super::encode_opt_block_pointer(&mut reencoded, node.prev_undo);
-                        for ptr in chunk_ptrs {
-                            super::encode_block_pointer(&mut reencoded, ptr);
-                        }
                     }
                 }
+                let reencoded = super::encode_undo_node(undo_height, node.prev_undo, &node.body);
                 assert_eq!(reencoded, data);
             }
         }

@@ -2545,6 +2545,33 @@ impl TableMeta {
     }
 
     fn encode_record(&self, out: &mut Vec<u8>) -> Result<(), ForestError> {
+        TableMetaRecord {
+            id: self.id,
+            storage: self.storage,
+            entry_count: self.entry_count,
+            byte_size: self.byte_size,
+            min_key: self.min_key,
+            max_key: self.max_key,
+            filter_len: self.filter_len,
+            filter_blocks: &self.filter_blocks,
+        }
+        .encode(out)
+    }
+}
+
+struct TableMetaRecord<'a> {
+    id: u64,
+    storage: TableStorage,
+    entry_count: std::num::NonZeroU32,
+    byte_size: u64,
+    min_key: crate::transaction::NonNullOutPoint,
+    max_key: crate::transaction::NonNullOutPoint,
+    filter_len: u32,
+    filter_blocks: &'a [crate::grid::BlockPointer],
+}
+
+impl TableMetaRecord<'_> {
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), ForestError> {
         let start = out.len();
         assert!(!self.filter_blocks.is_empty());
         assert!(self.min_key <= self.max_key);
@@ -2560,7 +2587,7 @@ impl TableMeta {
         let filter_block_count =
             u32::try_from(self.filter_blocks.len()).map_err(|_| ForestError::ManifestTooLarge)?;
         filter_block_count.encode(out);
-        for &pointer in &self.filter_blocks {
+        for &pointer in self.filter_blocks {
             encode_block_pointer(pointer, out);
         }
         assert_eq!(
@@ -2741,23 +2768,30 @@ impl LevelManifest {
     }
 
     fn encode_payload(&self) -> Result<Vec<u8>, ForestError> {
-        let level_count =
-            u32::try_from(FOREST_LEVELS_COUNT).map_err(|_| ForestError::ManifestTooLarge)?;
-        let mut out = Vec::new();
-        MANIFEST_MAGIC.encode(&mut out);
-        GRID_FORMAT_VERSION.encode(&mut out);
-        self.next_table_id.encode(&mut out);
-        level_count.encode(&mut out);
-        for level in &self.levels {
-            let table_count =
-                u32::try_from(level.len()).map_err(|_| ForestError::ManifestTooLarge)?;
-            table_count.encode(&mut out);
-            for table in level {
-                table.encode_record(&mut out)?;
-            }
-        }
-        Ok(out)
+        encode_manifest_payload(self.next_table_id, &self.levels, TableMeta::encode_record)
     }
+}
+
+fn encode_manifest_payload<T>(
+    next_table_id: u64,
+    levels: &[Vec<T>; FOREST_LEVELS_COUNT],
+    encode_meta: impl Fn(&T, &mut Vec<u8>) -> Result<(), ForestError>,
+) -> Result<Vec<u8>, ForestError> {
+    let level_count =
+        u32::try_from(FOREST_LEVELS_COUNT).map_err(|_| ForestError::ManifestTooLarge)?;
+    let mut out = Vec::new();
+    MANIFEST_MAGIC.encode(&mut out);
+    GRID_FORMAT_VERSION.encode(&mut out);
+    next_table_id.encode(&mut out);
+    level_count.encode(&mut out);
+    for level in levels {
+        let table_count = u32::try_from(level.len()).map_err(|_| ForestError::ManifestTooLarge)?;
+        table_count.encode(&mut out);
+        for table in level {
+            encode_meta(table, &mut out)?;
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4252,32 +4286,34 @@ pub(crate) mod fuzz {
         }
 
         if let Ok(raw) = super::decode_raw_manifest(data) {
-            let levels = raw.levels.map(|level| {
-                level
-                    .into_iter()
-                    .map(|meta| {
-                        assert!(meta.id < raw.next_table_id);
-                        assert!(meta.min_key <= meta.max_key);
-                        assert!(!meta.filter_blocks.is_empty());
-                        super::TableMeta {
-                            id: meta.id,
-                            storage: meta.storage,
-                            entry_count: meta.entry_count,
-                            byte_size: meta.byte_size,
-                            min_key: meta.min_key,
-                            max_key: meta.max_key,
-                            filter_len: meta.filter_len,
-                            filter_blocks: meta.filter_blocks,
-                            filter: super::BinaryFuse8(super::BinaryFuse8Inner::Empty),
-                        }
-                    })
-                    .collect()
-            });
-            let manifest = super::LevelManifest {
-                next_table_id: raw.next_table_id,
-                levels,
-            };
-            assert_eq!(manifest.encode_payload(), Ok(data.to_vec()));
+            for (level_index, level) in raw.levels.iter().enumerate() {
+                for meta in level {
+                    assert!(meta.id < raw.next_table_id);
+                    assert!(meta.min_key <= meta.max_key);
+                    assert!(!meta.filter_blocks.is_empty());
+                }
+                if level_index >= 1 {
+                    for pair in level.windows(2) {
+                        assert!(pair[0].max_key < pair[1].min_key);
+                    }
+                }
+            }
+            assert_eq!(
+                super::encode_manifest_payload(raw.next_table_id, &raw.levels, |meta, out| {
+                    super::TableMetaRecord {
+                        id: meta.id,
+                        storage: meta.storage,
+                        entry_count: meta.entry_count,
+                        byte_size: meta.byte_size,
+                        min_key: meta.min_key,
+                        max_key: meta.max_key,
+                        filter_len: meta.filter_len,
+                        filter_blocks: &meta.filter_blocks,
+                    }
+                    .encode(out)
+                }),
+                Ok(data.to_vec())
+            );
         }
     }
 

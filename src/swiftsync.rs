@@ -1775,15 +1775,12 @@ pub(crate) mod fuzz {
         let mut input = data;
         if let Ok(script) = super::decompress_script(&mut input) {
             let consumed = data.len() - input.len();
+            assert!(consumed >= 1);
             assert!(script.len() <= crate::script::SCRIPT_SIZE_MAX);
             let mut reencoded = Vec::new();
             assert_eq!(super::compress_script(&script, &mut reencoded), Ok(()));
             assert!(reencoded.len() <= consumed);
-            if data
-                .first()
-                .copied()
-                .is_some_and(|code| u64::from(code) < super::SPECIAL_SCRIPTS_COUNT)
-            {
+            if u64::from(data[0]) < super::SPECIAL_SCRIPTS_COUNT {
                 assert_eq!(reencoded, &data[..consumed]);
             }
             let mut cursor = reencoded.as_slice();
@@ -1796,6 +1793,12 @@ pub(crate) mod fuzz {
             let mut cursor = compressed.as_slice();
             assert_eq!(super::decompress_script(&mut cursor), Ok(data.to_vec()));
             assert!(cursor.is_empty());
+        } else {
+            let data_len_u64 = u64::try_from(data.len()).expect("usize fits in u64");
+            assert_eq!(
+                super::compress_script(data, &mut Vec::new()),
+                Err(super::SnapshotError::ScriptTooLarge(data_len_u64))
+            );
         }
     }
 
@@ -1808,7 +1811,9 @@ pub(crate) mod fuzz {
             let mut encoded = Vec::new();
             ef.encode(&mut encoded);
             assert_eq!(encoded, &data[..consumed]);
-            let values: Vec<u64> = ef.iter().collect();
+            let iter = ef.iter();
+            assert_eq!(iter.len(), ef.len());
+            let values: Vec<u64> = iter.collect();
             assert_eq!(values.len(), ef.len());
             assert_eq!(values.last().copied(), ef.max_value());
             for pair in values.windows(2) {
@@ -1826,12 +1831,10 @@ pub(crate) mod fuzz {
             hints.encode(&mut encoded);
             assert_eq!(encoded, data);
             for height_raw in 1..=stop_height {
-                let Some(height) = std::num::NonZeroU32::new(height_raw) else {
-                    unreachable!();
-                };
-                let Some(block) = hints.block_hints(height) else {
-                    panic!("hintsfile missing block at height {height_raw}");
-                };
+                let height = std::num::NonZeroU32::new(height_raw).expect("height starts at 1");
+                let block = hints
+                    .block_hints(height)
+                    .expect("hintsfile contains every height up to stop_height");
                 assert!(block.len() <= super::ELIAS_FANO_COUNT_MAX);
             }
             if let Some(past) = stop_height
@@ -1859,7 +1862,8 @@ pub(crate) mod fuzz {
         let header = reader.header();
         let mut coins = Vec::new();
         let mut expected_remaining = header.coins_count();
-        loop {
+        let mut finished = false;
+        for _ in 0..=data.len() {
             assert_eq!(reader.coins_remaining(), expected_remaining);
             match reader.next_coin() {
                 Ok(Some(coin)) => {
@@ -1878,9 +1882,7 @@ pub(crate) mod fuzz {
                 Ok(None) => {
                     assert_eq!(expected_remaining, 0);
                     assert_eq!(reader.coins_remaining(), 0);
-                    let Ok(coins_len_u64) = u64::try_from(coins.len()) else {
-                        unreachable!();
-                    };
+                    let coins_len_u64 = u64::try_from(coins.len()).expect("usize fits in u64");
                     assert_eq!(coins_len_u64, header.coins_count());
                     let mut reencoded = Vec::new();
                     assert_eq!(
@@ -1893,12 +1895,15 @@ pub(crate) mod fuzz {
                     };
                     assert_eq!(reparsed_reader.header(), header);
                     let mut reparsed_coins = Vec::with_capacity(coins.len());
-                    while let Some(coin) = match reparsed_reader.next_coin() {
-                        Ok(item) => item,
-                        Err(error) => panic!("reencoded snapshot failed: {error}"),
-                    } {
+                    for _ in 0..coins.len() {
+                        let coin = match reparsed_reader.next_coin() {
+                            Ok(Some(item)) => item,
+                            Ok(None) => panic!("reencoded snapshot ended early"),
+                            Err(error) => panic!("reencoded snapshot failed: {error}"),
+                        };
                         reparsed_coins.push(coin);
                     }
+                    assert_eq!(reparsed_reader.next_coin(), Ok(None));
                     assert_eq!(reparsed_coins, coins);
                     let mut reencoded_second = Vec::new();
                     assert_eq!(
@@ -1906,15 +1911,19 @@ pub(crate) mod fuzz {
                         Ok(())
                     );
                     assert_eq!(reencoded_second, reencoded);
+                    finished = true;
                     break;
                 }
                 Err(error) => {
+                    assert_eq!(reader.coins_remaining(), expected_remaining);
                     assert_eq!(reader.next_coin(), Err(error));
                     assert_eq!(reader.next(), None);
+                    finished = true;
                     break;
                 }
             }
         }
+        assert!(finished);
     }
 
     pub fn swiftsync(data: &[u8]) {

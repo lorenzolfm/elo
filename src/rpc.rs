@@ -908,6 +908,8 @@ pub(crate) mod fuzz {
             }
             _ => unreachable!(),
         }
+        assert_eq!(out.len(), input.len().div_ceil(3) * 4);
+        assert!(out.len().is_multiple_of(4));
         out
     }
 
@@ -936,6 +938,13 @@ pub(crate) mod fuzz {
                 | crate::json::Value::String(_) => {}
             }
         }
+        assert_eq!(
+            max_depth > 0,
+            matches!(
+                root,
+                crate::json::Value::Array(_) | crate::json::Value::Object(_)
+            )
+        );
         max_depth
     }
 
@@ -944,10 +953,18 @@ pub(crate) mod fuzz {
             return None;
         };
         assert!(json_container_depth(&value) <= crate::json::DEPTH_MAX);
-        let _ = value.is_null();
-        let _ = value.as_bool();
-        let _ = value.as_i64();
-        let _ = value.as_str();
+        assert_eq!(value.is_null(), matches!(value, crate::json::Value::Null));
+        assert_eq!(
+            value.as_bool().is_some(),
+            matches!(value, crate::json::Value::Bool(_))
+        );
+        assert_eq!(
+            value.as_str().is_some(),
+            matches!(value, crate::json::Value::String(_))
+        );
+        if !matches!(value, crate::json::Value::Number(_)) {
+            assert!(value.as_i64().is_none());
+        }
         let encoded = value.to_json();
         let reparsed = crate::json::parse(encoded.as_bytes());
         assert_eq!(reparsed, Ok(value.clone()));
@@ -964,6 +981,8 @@ pub(crate) mod fuzz {
         };
         assert!(json_container_depth(&reply) <= crate::json::DEPTH_MAX);
         let reencoded = reply.to_json();
+        assert_eq!(body.len(), reencoded.len() + 1);
+        assert_eq!(&body[..reencoded.len()], reencoded);
         assert_eq!(crate::json::parse(reencoded.as_bytes()), Ok(reply));
     }
 
@@ -993,22 +1012,45 @@ pub(crate) mod fuzz {
         let parsed = check_json(data);
 
         let mut parsed_for_req = parsed.clone();
-        if let Some(crate::json::Value::Object(entries)) = &mut parsed_for_req
-            && let Ok(request) = super::parse_rpc_request(std::mem::take(entries))
-            && let super::ReplyMode::V2 { id } = &request.reply
-        {
-            assert!(matches!(
-                id,
-                crate::json::Value::Null
-                    | crate::json::Value::Number(_)
-                    | crate::json::Value::String(_)
-            ));
+        if let Some(crate::json::Value::Object(entries)) = &mut parsed_for_req {
+            match super::parse_rpc_request(std::mem::take(entries)) {
+                Ok(request) => {
+                    if let super::ReplyMode::V2 { id } = &request.reply {
+                        assert!(matches!(
+                            id,
+                            crate::json::Value::Null
+                                | crate::json::Value::Number(_)
+                                | crate::json::Value::String(_)
+                        ));
+                    }
+                }
+                Err((super::JsonRpcVersion::V2, id, _)) => {
+                    assert!(matches!(
+                        id,
+                        crate::json::Value::Null
+                            | crate::json::Value::Number(_)
+                            | crate::json::Value::String(_)
+                    ));
+                }
+                Err((super::JsonRpcVersion::V1, _, _)) => {}
+            }
         }
 
         SERVER.with(|(server, auth)| {
             server.stop.set(false);
-            if let Ok(text) = std::str::from_utf8(data) {
-                let _ = server.authorized(Some(text));
+            assert!(server.authorized(Some(auth.as_str())));
+            assert!(!server.authorized(None));
+            if let Ok(text) = std::str::from_utf8(data)
+                && server.authorized(Some(text))
+            {
+                let (scheme, encoded) = text
+                    .split_once(' ')
+                    .expect("authorized header contains Basic scheme");
+                assert!(scheme.eq_ignore_ascii_case("Basic"));
+                assert_eq!(
+                    super::decode_base64(encoded.trim_matches([' ', '\t'])),
+                    Some(FUZZ_CREDENTIALS.as_bytes().to_vec())
+                );
             }
             let response = server.answer(crate::http::Request {
                 method: "POST",
