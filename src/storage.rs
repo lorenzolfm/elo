@@ -2747,7 +2747,7 @@ pub(crate) mod test_support {
     use super::Storage;
 
     #[derive(Clone, Debug)]
-    pub(super) enum RecordedOp {
+    pub(crate) enum RecordedOp {
         Write {
             file: super::FileId,
             start_sector: u64,
@@ -2896,11 +2896,11 @@ pub(crate) mod test_support {
             }
         }
 
-        pub(super) fn clear_trace(&mut self) {
+        pub(crate) fn clear_trace(&mut self) {
             self.ops.clear();
         }
 
-        pub(super) fn ops(&self) -> &[RecordedOp] {
+        pub(crate) fn ops(&self) -> &[RecordedOp] {
             &self.ops
         }
 
@@ -2909,7 +2909,7 @@ pub(crate) mod test_support {
             self.op_count = 0;
         }
 
-        pub(super) fn clear_fail(&mut self) {
+        pub(crate) fn clear_fail(&mut self) {
             self.fail_at = None;
         }
 
@@ -2951,7 +2951,7 @@ pub(crate) mod test_support {
                 .collect()
         }
 
-        pub(super) fn apply_recorded_prefix(
+        pub(crate) fn apply_recorded_prefix(
             base: &SimDisk,
             ops: &[RecordedOp],
             stop_op: usize,

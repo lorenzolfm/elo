@@ -62,13 +62,6 @@ const _: () = assert!(GRID_BLOCKS_MIN >= 3);
 const _: () = assert!(GRID_BLOCKS_MAX > GRID_BLOCKS_MIN);
 const _: () = assert!(GRID_BLOCKS_MAX.checked_mul(BLOCK_SECTORS as u64).is_some());
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block address is not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BlockAddress(std::num::NonZeroU64);
 
@@ -204,13 +197,6 @@ impl ExpectedBlockKind {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block pointer is not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockPointer {
     pub(crate) address: BlockAddress,
@@ -666,13 +652,6 @@ struct PreparedFreeSet {
     chunks: Vec<Vec<u8>>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 free set is not yet wired to main"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FreeSet {
     block_count_max: u64,
