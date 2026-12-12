@@ -117,16 +117,14 @@ impl Transactions {
         1 + self.rest.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item = &crate::transaction::Transaction> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &crate::transaction::Transaction> {
         std::iter::once(&self.first).chain(&self.rest)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn block_base_size(&self) -> usize {
         transactions_base_size(self.len(), self.iter())
     }
 
-    #[cfg(any(test, fuzzing))]
     fn witness_bytes(&self) -> usize {
         transactions_witness_bytes(self.iter())
     }
@@ -448,27 +446,30 @@ impl Block {
         })
     }
 
+    pub(crate) fn decode_exact(raw: &[u8]) -> Option<Block> {
+        let mut input = raw;
+        let block = Block::decode(&mut input).ok()?;
+        input.is_empty().then_some(block)
+    }
+
     #[cfg(any(test, fuzzing))]
     fn transactions_iter(&self) -> impl Iterator<Item = &crate::transaction::Transaction> {
         self.transactions.iter().flat_map(Transactions::iter)
     }
 
-    #[cfg(any(test, fuzzing))]
-    fn size_without_witness(&self) -> usize {
+    pub(crate) fn size_without_witness(&self) -> usize {
         self.transactions
             .as_ref()
             .map_or(BLOCK_HEADER_SIZE + 1, Transactions::block_base_size)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn witness_bytes(&self) -> usize {
         self.transactions
             .as_ref()
             .map_or(0, Transactions::witness_bytes)
     }
 
-    #[cfg(any(test, fuzzing))]
-    fn size_with_witness(&self) -> usize {
+    pub(crate) fn size_with_witness(&self) -> usize {
         let base = self.size_without_witness();
         let witness = self.witness_bytes();
         let size = base + witness;
@@ -476,8 +477,7 @@ impl Block {
         size
     }
 
-    #[cfg(any(test, fuzzing))]
-    fn weight(&self) -> usize {
+    pub(crate) fn weight(&self) -> usize {
         weight_from_base(self.size_without_witness(), self.witness_bytes())
     }
 
@@ -1921,5 +1921,16 @@ mod tests {
             super::BlockHeader::decode(&mut input),
             Err(crate::serialize::Error::UnexpectedEnd)
         );
+    }
+
+    #[test]
+    fn decode_exact_accepts_full_block_and_rejects_trailing_or_truncated_bytes() {
+        let raw = crate::fixtures::hex(crate::fixtures::REGTEST_GENESIS_BLOCK);
+        let block = super::Block::decode_exact(&raw).unwrap();
+        assert_eq!(block.header, REGTEST.genesis());
+        assert_eq!(super::Block::decode_exact(&raw[..raw.len() - 1]), None);
+        let mut with_trailing = raw;
+        with_trailing.push(0x00);
+        assert_eq!(super::Block::decode_exact(&with_trailing), None);
     }
 }

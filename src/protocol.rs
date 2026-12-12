@@ -21,7 +21,7 @@ const _: () =
 
 const USER_AGENT_LENGTH_MAX: usize = 256;
 
-const USER_AGENT_ELO: &str = concat!("/elo:", env!("CARGO_PKG_VERSION"), "/");
+pub(crate) const USER_AGENT_ELO: &str = concat!("/elo:", env!("CARGO_PKG_VERSION"), "/");
 const _: () = assert!(USER_AGENT_ELO.len() <= USER_AGENT_LENGTH_MAX);
 
 pub(crate) const MESSAGE_TYPE_SIZE: usize = 12;
@@ -100,6 +100,10 @@ impl ServiceFlags {
     pub(crate) const NONE: Self = Self(0);
     pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
     pub(crate) const P2P_V2: Self = Self(1 << 11);
+
+    pub(crate) const fn bits(self) -> u64 {
+        self.0
+    }
 
     pub(crate) const fn has(self, required: Self) -> bool {
         assert!(required.0 != 0);
@@ -237,6 +241,10 @@ impl Version {
 
     pub(crate) fn services(&self) -> ServiceFlags {
         self.services
+    }
+
+    pub(crate) fn timestamp(&self) -> i64 {
+        self.timestamp
     }
 
     pub fn user_agent(&self) -> &UserAgent {

@@ -2430,7 +2430,6 @@ impl HeaderStore {
         Ok(metas)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "until block readers call it"))]
     pub(crate) fn read_block(
         &self,
         height: std::num::NonZeroUsize,
