@@ -60,6 +60,63 @@ const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 const _: () = assert!(FREE_SET_CHUNK_HEADER_SIZE + FREE_SET_CHUNK_BYTES_MAX == BLOCK_PAYLOAD_MAX);
 const _: () = assert!(GRID_BLOCKS_MIN >= 3);
 const _: () = assert!(GRID_BLOCKS_MAX > GRID_BLOCKS_MIN);
+const _: () = assert!(GRID_BLOCKS_MAX.checked_mul(BLOCK_SECTORS as u64).is_some());
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "Storage slice 3 block address is not yet wired to main"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct BlockAddress(std::num::NonZeroU64);
+
+impl BlockAddress {
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 block address is not yet wired to main"
+        )
+    )]
+    pub(crate) const fn new(raw: u64) -> Option<BlockAddress> {
+        if raw > GRID_BLOCKS_MAX {
+            return None;
+        }
+        match std::num::NonZeroU64::new(raw) {
+            Some(value) => Some(BlockAddress(value)),
+            None => None,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 block address is not yet wired to main"
+        )
+    )]
+    pub(crate) const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "Storage slice 3 user block kinds are not yet wired to main"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum UserBlockKind {
+    Manifest,
+    TableIndex,
+    TableData,
+    Filter,
+    Forest,
+}
 
 #[cfg_attr(
     not(any(test, fuzzing)),
@@ -71,11 +128,7 @@ const _: () = assert!(GRID_BLOCKS_MAX > GRID_BLOCKS_MIN);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlockKind {
     FreeSet,
-    Manifest,
-    TableIndex,
-    TableData,
-    Filter,
-    Forest,
+    User(UserBlockKind),
 }
 
 impl BlockKind {
@@ -89,11 +142,11 @@ impl BlockKind {
     const fn to_u32(self) -> u32 {
         match self {
             BlockKind::FreeSet => 1,
-            BlockKind::Manifest => 2,
-            BlockKind::TableIndex => 3,
-            BlockKind::TableData => 4,
-            BlockKind::Filter => 5,
-            BlockKind::Forest => 6,
+            BlockKind::User(UserBlockKind::Manifest) => 2,
+            BlockKind::User(UserBlockKind::TableIndex) => 3,
+            BlockKind::User(UserBlockKind::TableData) => 4,
+            BlockKind::User(UserBlockKind::Filter) => 5,
+            BlockKind::User(UserBlockKind::Forest) => 6,
         }
     }
 
@@ -107,12 +160,46 @@ impl BlockKind {
     const fn from_u32(value: u32) -> Option<BlockKind> {
         match value {
             1 => Some(BlockKind::FreeSet),
-            2 => Some(BlockKind::Manifest),
-            3 => Some(BlockKind::TableIndex),
-            4 => Some(BlockKind::TableData),
-            5 => Some(BlockKind::Filter),
-            6 => Some(BlockKind::Forest),
+            2 => Some(BlockKind::User(UserBlockKind::Manifest)),
+            3 => Some(BlockKind::User(UserBlockKind::TableIndex)),
+            4 => Some(BlockKind::User(UserBlockKind::TableData)),
+            5 => Some(BlockKind::User(UserBlockKind::Filter)),
+            6 => Some(BlockKind::User(UserBlockKind::Forest)),
             _ => None,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "Storage slice 3 expected block kind is not yet wired to main"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedBlockKind {
+    FreeSet,
+    AnyUser,
+    User(UserBlockKind),
+}
+
+impl ExpectedBlockKind {
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 expected block kind is not yet wired to main"
+        )
+    )]
+    const fn matches(self, actual: BlockKind) -> bool {
+        match (self, actual) {
+            (ExpectedBlockKind::FreeSet, BlockKind::FreeSet) => true,
+            (ExpectedBlockKind::AnyUser, BlockKind::User(_)) => true,
+            (ExpectedBlockKind::User(expected), BlockKind::User(found)) => {
+                BlockKind::User(expected).to_u32() == BlockKind::User(found).to_u32()
+            }
+            _ => false,
         }
     }
 }
@@ -126,7 +213,7 @@ impl BlockKind {
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct BlockPointer {
-    pub(crate) address: u64,
+    pub(crate) address: BlockAddress,
     pub(crate) checksum: [u8; DIGEST_SIZE],
 }
 
@@ -140,7 +227,7 @@ pub(crate) struct BlockPointer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockHeader {
     pub(crate) kind: BlockKind,
-    pub(crate) address: u64,
+    pub(crate) address: BlockAddress,
     pub(crate) payload_len: u32,
     pub(crate) checksum: [u8; DIGEST_SIZE],
 }
@@ -200,7 +287,6 @@ impl std::fmt::Display for GridCorruptReason {
 pub(crate) enum GridError {
     Io(crate::storage::StorageError),
     Corrupt(GridCorruptReason),
-    NoSpace,
 }
 
 impl std::fmt::Display for GridError {
@@ -208,7 +294,6 @@ impl std::fmt::Display for GridError {
         match self {
             GridError::Io(error) => write!(f, "{error}"),
             GridError::Corrupt(reason) => write!(f, "corrupt grid: {reason}"),
-            GridError::NoSpace => write!(f, "grid has no free blocks available"),
         }
     }
 }
@@ -218,6 +303,72 @@ impl std::error::Error for GridError {}
 impl From<crate::storage::StorageError> for GridError {
     fn from(error: crate::storage::StorageError) -> GridError {
         GridError::Io(error)
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "Storage slice 3 grid write errors are not yet wired to main"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridWriteError {
+    Io(crate::storage::StorageError),
+    NoSpace,
+    NeedsRecovery,
+}
+
+impl std::fmt::Display for GridWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GridWriteError::Io(error) => write!(f, "{error}"),
+            GridWriteError::NoSpace => write!(f, "grid has no free blocks available"),
+            GridWriteError::NeedsRecovery => {
+                write!(f, "grid needs recovery after failed superblock write")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GridWriteError {}
+
+impl From<crate::storage::StorageError> for GridWriteError {
+    fn from(error: crate::storage::StorageError) -> GridWriteError {
+        GridWriteError::Io(error)
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "Storage slice 3 grid checkpoint errors are not yet wired to main"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridCheckpointError {
+    Io(crate::storage::StorageError),
+    NeedsRecovery,
+}
+
+impl std::fmt::Display for GridCheckpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GridCheckpointError::Io(error) => write!(f, "{error}"),
+            GridCheckpointError::NeedsRecovery => {
+                write!(f, "grid needs recovery after failed superblock write")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GridCheckpointError {}
+
+impl From<crate::storage::StorageError> for GridCheckpointError {
+    fn from(error: crate::storage::StorageError) -> GridCheckpointError {
+        GridCheckpointError::Io(error)
     }
 }
 
@@ -244,10 +395,11 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     not(any(test, fuzzing)),
     expect(dead_code, reason = "Storage slice 3 helper is not yet wired to main")
 )]
-fn block_start_sector(address: u64) -> u64 {
-    assert!(address >= 1);
-    assert!(address <= GRID_BLOCKS_MAX);
-    let zero_based = address - 1;
+fn block_start_sector(address: BlockAddress) -> u64 {
+    let raw = address.get();
+    assert!(raw >= 1);
+    assert!(raw <= GRID_BLOCKS_MAX);
+    let zero_based = raw - 1;
     let block_offset = zero_based.checked_mul(BLOCK_SECTORS as u64);
     assert!(block_offset.is_some());
     let sector = GRID_DATA_START_SECTOR.checked_add(block_offset.unwrap_or(0));
@@ -280,11 +432,9 @@ fn compute_block_checksum(sectors: &[crate::storage::Sector]) -> [u8; DIGEST_SIZ
 )]
 pub(crate) fn encode_block(
     kind: BlockKind,
-    address: u64,
+    address: BlockAddress,
     payload: &[u8],
 ) -> (Vec<crate::storage::Sector>, BlockPointer) {
-    assert!(address >= 1);
-    assert!(address <= GRID_BLOCKS_MAX);
     assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
     let mut sectors = vec![crate::storage::Sector::ZERO; BLOCK_SECTORS];
     let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
@@ -295,7 +445,7 @@ pub(crate) fn encode_block(
         first[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         first[8..12].copy_from_slice(&kind.to_u32().to_le_bytes());
         first[12..16].copy_from_slice(&payload_len.to_le_bytes());
-        first[16..24].copy_from_slice(&address.to_le_bytes());
+        first[16..24].copy_from_slice(&address.get().to_le_bytes());
     }
     let mut remaining = payload;
     let first_capacity = crate::storage::SECTOR_SIZE - BLOCK_HEADER_SIZE;
@@ -328,11 +478,9 @@ pub(crate) fn encode_block(
 pub(crate) fn verify_block_sectors(
     sectors: &[crate::storage::Sector],
     expected_pointer: BlockPointer,
-    expected_kind: Option<BlockKind>,
+    expected_kind: ExpectedBlockKind,
 ) -> Result<BlockHeader, GridCorruptReason> {
     assert_eq!(sectors.len(), BLOCK_SECTORS);
-    assert!(expected_pointer.address >= 1);
-    assert!(expected_pointer.address <= GRID_BLOCKS_MAX);
     let first = sectors[0].as_bytes();
     if first[0..4] != BLOCK_MAGIC {
         return Err(GridCorruptReason::BlockHeader);
@@ -345,10 +493,13 @@ pub(crate) fn verify_block_sectors(
         return Err(GridCorruptReason::BlockHeader);
     };
     let payload_len = u32::from_le_bytes(read_array(&first[12..16]));
-    if (payload_len as usize) > BLOCK_PAYLOAD_MAX {
+    if u64::from(payload_len) > BLOCK_PAYLOAD_MAX as u64 {
         return Err(GridCorruptReason::BlockHeader);
     }
-    let address = u64::from_le_bytes(read_array(&first[16..24]));
+    let raw_address = u64::from_le_bytes(read_array(&first[16..24]));
+    let Some(address) = BlockAddress::new(raw_address) else {
+        return Err(GridCorruptReason::BlockAddressMismatch);
+    };
     if address != expected_pointer.address {
         return Err(GridCorruptReason::BlockAddressMismatch);
     }
@@ -363,9 +514,7 @@ pub(crate) fn verify_block_sectors(
     if computed_checksum != stored_checksum {
         return Err(GridCorruptReason::BlockChecksumMismatch);
     }
-    if let Some(want_kind) = expected_kind
-        && kind != want_kind
-    {
+    if !expected_kind.matches(kind) {
         return Err(GridCorruptReason::BlockKindMismatch);
     }
     let payload_end = BLOCK_HEADER_SIZE + (payload_len as usize);
@@ -456,11 +605,12 @@ pub(crate) fn free_set_chunk_count(block_count_max: u64) -> usize {
         reason = "Storage slice 3 free set helper is not yet wired to main"
     )
 )]
-fn bit_position(address: u64, block_count_max: u64) -> (usize, u64) {
-    assert!(address >= 1);
-    assert!(address <= block_count_max);
-    let zero_based = address - 1;
-    let word_index = (zero_based / 64) as usize;
+fn bit_position(address: BlockAddress, block_count_max: u64) -> (usize, u64) {
+    let raw = address.get();
+    assert!(raw >= 1);
+    assert!(raw <= block_count_max);
+    let zero_based = raw - 1;
+    let word_index = usize::try_from(zero_based / 64).expect("word index fits usize");
     let mask = 1u64 << (zero_based % 64);
     (word_index, mask)
 }
@@ -480,14 +630,16 @@ fn encode_free_set_words(
     assert_eq!(words.len(), free_set_word_count(block_count_max));
     assert!(allocated_count <= block_count_max);
     let chunk_count = free_set_chunk_count(block_count_max);
+    let chunk_count_u32 = u32::try_from(chunk_count).expect("chunk count fits u32");
     let mut chunks = Vec::with_capacity(chunk_count);
     for chunk_index in 0..chunk_count {
         let word_start = chunk_index * FREE_SET_CHUNK_WORDS_MAX;
         let word_end = (word_start + FREE_SET_CHUNK_WORDS_MAX).min(words.len());
         let word_slice = &words[word_start..word_end];
+        let chunk_index_u32 = u32::try_from(chunk_index).expect("chunk index fits u32");
         let mut bytes = Vec::with_capacity(FREE_SET_CHUNK_HEADER_SIZE + word_slice.len() * 8);
-        bytes.extend_from_slice(&(chunk_index as u32).to_le_bytes());
-        bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
+        bytes.extend_from_slice(&chunk_index_u32.to_le_bytes());
+        bytes.extend_from_slice(&chunk_count_u32.to_le_bytes());
         bytes.extend_from_slice(&block_count_max.to_le_bytes());
         bytes.extend_from_slice(&allocated_count.to_le_bytes());
         for &word in word_slice {
@@ -508,7 +660,7 @@ fn encode_free_set_words(
     )
 )]
 struct PreparedFreeSet {
-    new_addrs: Vec<u64>,
+    new_addresses: Vec<BlockAddress>,
     next_committed: Vec<u64>,
     next_allocated_count: u64,
     chunks: Vec<Vec<u8>>,
@@ -632,7 +784,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set query is not yet wired to main"
         )
     )]
-    pub(crate) fn is_committed(&self, address: u64) -> bool {
+    pub(crate) fn is_committed(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.committed[word_index] & mask) != 0
     }
@@ -644,7 +796,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set query is not yet wired to main"
         )
     )]
-    pub(crate) fn is_acquired_uncommitted(&self, address: u64) -> bool {
+    pub(crate) fn is_acquired_uncommitted(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.reserved[word_index] & !self.committed[word_index] & mask) != 0
     }
@@ -656,7 +808,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set query is not yet wired to main"
         )
     )]
-    pub(crate) fn is_pending_release(&self, address: u64) -> bool {
+    pub(crate) fn is_pending_release(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.released[word_index] & mask) != 0
     }
@@ -668,7 +820,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set query is not yet wired to main"
         )
     )]
-    pub(crate) fn is_allocated(&self, address: u64) -> bool {
+    pub(crate) fn is_allocated(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         let reserved = self.reserved[word_index] & mask;
         let released = self.released[word_index] & mask;
@@ -682,7 +834,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set allocator is not yet wired to main"
         )
     )]
-    fn peek_available(&self) -> Option<u64> {
+    fn peek_available(&self) -> Option<BlockAddress> {
         for word_index in 0..self.reserved.len() {
             let reserved = self.reserved[word_index];
             if reserved == u64::MAX {
@@ -691,7 +843,8 @@ impl FreeSet {
             let bit = u64::from((!reserved).trailing_zeros());
             let index = (word_index as u64) * 64 + bit;
             if index < self.block_count_max {
-                return Some(index + 1);
+                let address = BlockAddress::new(index + 1).expect("index within block_count_max");
+                return Some(address);
             }
         }
         None
@@ -704,7 +857,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set allocator is not yet wired to main"
         )
     )]
-    fn acquire_specific(&mut self, address: u64) {
+    fn acquire_specific(&mut self, address: BlockAddress) {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         assert_eq!(self.reserved[word_index] & mask, 0);
         assert_eq!(self.released[word_index] & mask, 0);
@@ -720,7 +873,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set allocator is not yet wired to main"
         )
     )]
-    pub(crate) fn acquire(&mut self) -> Option<u64> {
+    pub(crate) fn acquire(&mut self) -> Option<BlockAddress> {
         let address = self.peek_available()?;
         self.acquire_specific(address);
         Some(address)
@@ -733,7 +886,7 @@ impl FreeSet {
             reason = "Storage slice 3 free set release is not yet wired to main"
         )
     )]
-    pub(crate) fn release(&mut self, address: u64) {
+    pub(crate) fn release(&mut self, address: BlockAddress) {
         assert!(self.is_allocated(address));
         let (word_index, mask) = bit_position(address, self.block_count_max);
         assert_eq!(self.released[word_index] & mask, 0);
@@ -750,10 +903,13 @@ impl FreeSet {
         )
     )]
     pub(crate) fn rollback(&mut self) {
+        assert_eq!(self.reserved.len(), self.committed.len());
+        assert_eq!(self.released.len(), self.committed.len());
         self.reserved.copy_from_slice(&self.committed);
         self.reserved_count = self.committed_count;
         self.released.fill(0);
         self.released_count = 0;
+        assert_eq!(self.allocated_count(), self.committed_count);
     }
 
     #[cfg_attr(
@@ -763,55 +919,59 @@ impl FreeSet {
             reason = "Storage slice 3 free set checkpoint is not yet wired to main"
         )
     )]
-    fn prepare_checkpoint(&self, old_free_set_addrs: &[u64]) -> Result<PreparedFreeSet, GridError> {
+    fn prepare_checkpoint(
+        &self,
+        old_free_set_addresses: &[BlockAddress],
+    ) -> Option<PreparedFreeSet> {
         let chunk_count = self.chunk_count();
-        assert!(old_free_set_addrs.is_empty() || old_free_set_addrs.len() == chunk_count);
-        for &addr in old_free_set_addrs {
-            assert!(self.is_committed(addr));
-            assert!(!self.is_pending_release(addr));
+        assert!(old_free_set_addresses.is_empty() || old_free_set_addresses.len() == chunk_count);
+        for &address in old_free_set_addresses {
+            assert!(self.is_committed(address));
+            assert!(!self.is_pending_release(address));
         }
         if self.available_count() < chunk_count as u64 {
-            return Err(GridError::NoSpace);
+            return None;
         }
-        let mut new_addrs = Vec::with_capacity(chunk_count);
+        let mut new_addresses = Vec::with_capacity(chunk_count);
         for word_index in 0..self.reserved.len() {
-            if new_addrs.len() == chunk_count {
+            if new_addresses.len() == chunk_count {
                 break;
             }
             let mut free_bits = !self.reserved[word_index];
-            while free_bits != 0 && new_addrs.len() < chunk_count {
+            while free_bits != 0 && new_addresses.len() < chunk_count {
                 let bit = u64::from(free_bits.trailing_zeros());
                 let index = (word_index as u64) * 64 + bit;
                 if index >= self.block_count_max {
                     break;
                 }
-                new_addrs.push(index + 1);
+                let address = BlockAddress::new(index + 1).expect("index within block_count_max");
+                new_addresses.push(address);
                 free_bits &= free_bits - 1;
             }
         }
-        assert_eq!(new_addrs.len(), chunk_count);
+        assert_eq!(new_addresses.len(), chunk_count);
 
         let mut next_committed = Vec::with_capacity(self.reserved.len());
         for word_index in 0..self.reserved.len() {
             let word = self.reserved[word_index] & !self.released[word_index];
             next_committed.push(word);
         }
-        for &old_addr in old_free_set_addrs {
-            let (word_index, mask) = bit_position(old_addr, self.block_count_max);
+        for &old_address in old_free_set_addresses {
+            let (word_index, mask) = bit_position(old_address, self.block_count_max);
             assert_ne!(next_committed[word_index] & mask, 0);
             next_committed[word_index] &= !mask;
         }
-        for &new_addr in &new_addrs {
-            let (word_index, mask) = bit_position(new_addr, self.block_count_max);
+        for &new_address in &new_addresses {
+            let (word_index, mask) = bit_position(new_address, self.block_count_max);
             assert_eq!(next_committed[word_index] & mask, 0);
             next_committed[word_index] |= mask;
         }
         let live_before_meta = self.allocated_count();
-        let after_old_release = live_before_meta.checked_sub(old_free_set_addrs.len() as u64);
+        let after_old_release = live_before_meta.checked_sub(old_free_set_addresses.len() as u64);
         assert!(after_old_release.is_some());
         let next_allocated_count = after_old_release
             .unwrap_or(0)
-            .checked_add(new_addrs.len() as u64);
+            .checked_add(new_addresses.len() as u64);
         assert!(next_allocated_count.is_some());
         let next_allocated_count = next_allocated_count.unwrap_or(0);
         let actual_popcount: u64 = next_committed
@@ -822,8 +982,8 @@ impl FreeSet {
 
         let chunks =
             encode_free_set_words(&next_committed, self.block_count_max, next_allocated_count);
-        Ok(PreparedFreeSet {
-            new_addrs,
+        Some(PreparedFreeSet {
+            new_addresses,
             next_committed,
             next_allocated_count,
             chunks,
@@ -856,6 +1016,7 @@ impl FreeSet {
         )
     )]
     pub(crate) fn commit_working(&mut self) {
+        assert_eq!(self.reserved.len(), self.committed.len());
         let next_count = self.allocated_count();
         for word_index in 0..self.committed.len() {
             let next_word = self.reserved[word_index] & !self.released[word_index];
@@ -866,6 +1027,7 @@ impl FreeSet {
         self.reserved_count = next_count;
         self.released.fill(0);
         self.released_count = 0;
+        assert!(self.committed_count <= self.block_count_max);
     }
 
     #[cfg_attr(
@@ -894,11 +1056,15 @@ impl FreeSet {
         if !(1..=GRID_BLOCKS_MAX).contains(&block_count_max) {
             return Err(GridCorruptReason::FreeSet);
         }
+        if expected_allocated_count > block_count_max {
+            return Err(GridCorruptReason::FreeSet);
+        }
         let expected_words = free_set_word_count(block_count_max);
         let expected_chunks = free_set_chunk_count(block_count_max);
         if chunks.len() != expected_chunks {
             return Err(GridCorruptReason::FreeSet);
         }
+        let expected_chunks_u32 = u32::try_from(expected_chunks).expect("chunk count fits u32");
         let mut committed = Vec::with_capacity(expected_words);
         for (chunk_index, chunk) in chunks.iter().enumerate() {
             let word_start = chunk_index * FREE_SET_CHUNK_WORDS_MAX;
@@ -908,19 +1074,22 @@ impl FreeSet {
             if chunk.len() != expected_chunk_bytes {
                 return Err(GridCorruptReason::FreeSet);
             }
+            let chunk_index_u32 = u32::try_from(chunk_index).expect("chunk index fits u32");
             let stored_index = u32::from_le_bytes(read_array(&chunk[0..4]));
             let stored_count = u32::from_le_bytes(read_array(&chunk[4..8]));
             let stored_max = u64::from_le_bytes(read_array(&chunk[8..16]));
             let stored_allocated = u64::from_le_bytes(read_array(&chunk[16..24]));
-            if stored_index != chunk_index as u32
-                || stored_count != expected_chunks as u32
+            if stored_index != chunk_index_u32
+                || stored_count != expected_chunks_u32
                 || stored_max != block_count_max
                 || stored_allocated != expected_allocated_count
             {
                 return Err(GridCorruptReason::FreeSet);
             }
             let body = &chunk[FREE_SET_CHUNK_HEADER_SIZE..];
-            for &word_bytes in body.as_chunks::<8>().0 {
+            let (word_chunks, remainder) = body.as_chunks::<8>();
+            assert!(remainder.is_empty());
+            for &word_bytes in word_chunks {
                 committed.push(u64::from_le_bytes(word_bytes));
             }
         }
@@ -989,36 +1158,53 @@ fn superblock_slot_for_sequence(sequence: u64) -> usize {
         reason = "Storage slice 3 superblock encoding is not yet wired to main"
     )
 )]
-fn encode_grid_superblock(copy_index: u32, sb: &GridSuperblock) -> crate::storage::Sector {
+fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate::storage::Sector {
     assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
-    assert!(sb.sequence >= 1);
-    assert!(sb.block_count_max >= GRID_BLOCKS_MIN);
-    assert!(sb.block_count_max <= GRID_BLOCKS_MAX);
-    let expected_chunks = free_set_chunk_count(sb.block_count_max);
-    assert_eq!(sb.free_set_pointers.len(), expected_chunks);
-    assert!(sb.allocated_count >= expected_chunks as u64);
-    assert!(sb.allocated_count <= sb.block_count_max);
+    assert!(superblock.sequence >= 1);
+    assert_eq!(
+        (copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT,
+        superblock_slot_for_sequence(superblock.sequence)
+    );
+    assert!(superblock.block_count_max >= GRID_BLOCKS_MIN);
+    assert!(superblock.block_count_max <= GRID_BLOCKS_MAX);
+    let expected_chunks = free_set_chunk_count(superblock.block_count_max);
+    let expected_chunks_u32 = u32::try_from(expected_chunks).expect("chunk count fits u32");
+    assert_eq!(superblock.free_set_pointers.len(), expected_chunks);
+    assert!(
+        superblock.allocated_count
+            >= (expected_chunks as u64) + u64::from(superblock.user_root.is_some())
+    );
+    assert!(superblock.allocated_count <= superblock.block_count_max - (expected_chunks as u64));
 
     let mut sector = crate::storage::Sector::ZERO;
     let bytes = sector.as_bytes_mut();
     bytes[0..4].copy_from_slice(&GRID_SUPERBLOCK_MAGIC);
     bytes[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes[8..12].copy_from_slice(&copy_index.to_le_bytes());
-    bytes[12..16].copy_from_slice(&(expected_chunks as u32).to_le_bytes());
-    bytes[16..24].copy_from_slice(&sb.sequence.to_le_bytes());
-    bytes[24..32].copy_from_slice(&sb.block_count_max.to_le_bytes());
-    bytes[32..40].copy_from_slice(&sb.allocated_count.to_le_bytes());
-    if let Some(root) = sb.user_root {
-        assert!(root.address >= 1);
-        assert!(root.address <= sb.block_count_max);
-        bytes[40..48].copy_from_slice(&root.address.to_le_bytes());
+    bytes[12..16].copy_from_slice(&expected_chunks_u32.to_le_bytes());
+    bytes[16..24].copy_from_slice(&superblock.sequence.to_le_bytes());
+    bytes[24..32].copy_from_slice(&superblock.block_count_max.to_le_bytes());
+    bytes[32..40].copy_from_slice(&superblock.allocated_count.to_le_bytes());
+    if let Some(root) = superblock.user_root {
+        assert!(root.address.get() <= superblock.block_count_max);
+        assert!(
+            !superblock
+                .free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == root.address)
+        );
+        bytes[40..48].copy_from_slice(&root.address.get().to_le_bytes());
         bytes[48..80].copy_from_slice(&root.checksum);
     }
-    for (index, pointer) in sb.free_set_pointers.iter().enumerate() {
-        assert!(pointer.address >= 1);
-        assert!(pointer.address <= sb.block_count_max);
+    for (index, pointer) in superblock.free_set_pointers.iter().enumerate() {
+        assert!(pointer.address.get() <= superblock.block_count_max);
+        assert!(
+            !superblock.free_set_pointers[..index]
+                .iter()
+                .any(|existing| existing.address == pointer.address)
+        );
         let offset = SUPERBLOCK_FIXED_SIZE + index * BLOCK_POINTER_SIZE;
-        bytes[offset..offset + 8].copy_from_slice(&pointer.address.to_le_bytes());
+        bytes[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
         bytes[offset + 8..offset + BLOCK_POINTER_SIZE].copy_from_slice(&pointer.checksum);
     }
     let checksum = sha256_bytes(&bytes[..SUPERBLOCK_BODY_SIZE]);
@@ -1061,35 +1247,49 @@ fn decode_grid_superblock(
     if sequence == 0 || !(GRID_BLOCKS_MIN..=GRID_BLOCKS_MAX).contains(&block_count_max) {
         return None;
     }
+    if (expected_copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT
+        != superblock_slot_for_sequence(sequence)
+    {
+        return None;
+    }
     let expected_chunks = free_set_chunk_count(block_count_max);
     if free_set_block_count != expected_chunks {
         return None;
     }
-    if allocated_count < expected_chunks as u64 || allocated_count > block_count_max {
-        return None;
-    }
-    let root_address = u64::from_le_bytes(read_array(&bytes[40..48]));
+    let raw_root_address = u64::from_le_bytes(read_array(&bytes[40..48]));
     let root_checksum = read_array::<DIGEST_SIZE>(&bytes[48..80]);
-    let user_root = if root_address == 0 {
+    let user_root = if raw_root_address == 0 {
         if root_checksum != [0; DIGEST_SIZE] {
             return None;
         }
         None
     } else {
-        if root_address > block_count_max {
+        let address = BlockAddress::new(raw_root_address)?;
+        if address.get() > block_count_max {
             return None;
         }
         Some(BlockPointer {
-            address: root_address,
+            address,
             checksum: root_checksum,
         })
     };
+    let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
+    let max_allocated = block_count_max - (expected_chunks as u64);
+    if allocated_count < min_allocated || allocated_count > max_allocated {
+        return None;
+    }
     let mut free_set_pointers = Vec::with_capacity(expected_chunks);
     for index in 0..expected_chunks {
         let offset = SUPERBLOCK_FIXED_SIZE + index * BLOCK_POINTER_SIZE;
-        let address = u64::from_le_bytes(read_array(&bytes[offset..offset + 8]));
+        let raw_address = u64::from_le_bytes(read_array(&bytes[offset..offset + 8]));
         let checksum = read_array::<DIGEST_SIZE>(&bytes[offset + 8..offset + BLOCK_POINTER_SIZE]);
-        if address == 0 || address > block_count_max {
+        let address = BlockAddress::new(raw_address)?;
+        if address.get() > block_count_max {
+            return None;
+        }
+        if let Some(root) = user_root
+            && root.address == address
+        {
             return None;
         }
         if free_set_pointers
@@ -1127,9 +1327,9 @@ fn write_grid_superblock_copy<S: crate::storage::Storage>(
     storage: &mut S,
     file: crate::storage::FileId,
     copy_index: u32,
-    sb: &GridSuperblock,
-) -> Result<(), GridError> {
-    let sector = encode_grid_superblock(copy_index, sb);
+    superblock: &GridSuperblock,
+) -> Result<(), crate::storage::StorageError> {
+    let sector = encode_grid_superblock(copy_index, superblock);
     storage.write_sectors(file, u64::from(copy_index), &[sector])?;
     storage.sync(file)?;
     Ok(())
@@ -1145,12 +1345,12 @@ fn write_grid_superblock_copy<S: crate::storage::Storage>(
 fn write_grid_superblock_slot<S: crate::storage::Storage>(
     storage: &mut S,
     file: crate::storage::FileId,
-    sb: &GridSuperblock,
-) -> Result<(), GridError> {
-    let slot = superblock_slot_for_sequence(sb.sequence);
-    let first_copy = (slot * SUPERBLOCK_MIRRORS_COUNT) as u32;
+    superblock: &GridSuperblock,
+) -> Result<(), crate::storage::StorageError> {
+    let slot = superblock_slot_for_sequence(superblock.sequence);
+    let first_copy = u32::try_from(slot * SUPERBLOCK_MIRRORS_COUNT).expect("copy index fits u32");
     for mirror in 0..SUPERBLOCK_MIRRORS_COUNT as u32 {
-        write_grid_superblock_copy(storage, file, first_copy + mirror, sb)?;
+        write_grid_superblock_copy(storage, file, first_copy + mirror, superblock)?;
     }
     Ok(())
 }
@@ -1168,9 +1368,9 @@ fn read_grid_superblock_copy<S: crate::storage::Storage>(
     copy_index: u32,
 ) -> Result<Option<GridSuperblock>, GridError> {
     assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
-    let mut buf = [crate::storage::Sector::ZERO; 1];
-    match storage.read_sectors(file, u64::from(copy_index), &mut buf) {
-        Ok(()) => Ok(decode_grid_superblock(copy_index, &buf[0])),
+    let mut sector_buf = [crate::storage::Sector::ZERO; 1];
+    match storage.read_sectors(file, u64::from(copy_index), &mut sector_buf) {
+        Ok(()) => Ok(decode_grid_superblock(copy_index, &sector_buf[0])),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
         Err(error) => Err(GridError::Io(error)),
     }
@@ -1187,9 +1387,9 @@ fn read_block_sectors<S: crate::storage::Storage>(
     storage: &S,
     file: crate::storage::FileId,
     block_count_max: u64,
-    address: u64,
+    address: BlockAddress,
 ) -> Result<Vec<crate::storage::Sector>, GridError> {
-    if address == 0 || address > block_count_max {
+    if address.get() > block_count_max {
         return Err(GridError::Corrupt(GridCorruptReason::AddressOutOfBounds));
     }
     let start_sector = block_start_sector(address);
@@ -1207,6 +1407,34 @@ fn read_block_sectors<S: crate::storage::Storage>(
     not(any(test, fuzzing)),
     expect(
         dead_code,
+        reason = "Storage slice 3 CoW block grid state is not yet wired to main"
+    )
+)]
+#[derive(Debug)]
+struct GridInner {
+    sequence: u64,
+    user_root: Option<BlockPointer>,
+    free_set: FreeSet,
+    free_set_pointers: Vec<BlockPointer>,
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "Storage slice 3 CoW block grid state is not yet wired to main"
+    )
+)]
+#[derive(Debug)]
+enum GridState {
+    Ready(GridInner),
+    NeedsRecovery,
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
         reason = "Storage slice 3 CoW block grid is not yet wired to main"
     )
 )]
@@ -1214,11 +1442,8 @@ fn read_block_sectors<S: crate::storage::Storage>(
 pub(crate) struct Grid<S: crate::storage::Storage> {
     storage: S,
     file: crate::storage::FileId,
-    sequence: u64,
     block_count_max: u64,
-    user_root: Option<BlockPointer>,
-    free_set: FreeSet,
-    free_set_pointers: Vec<BlockPointer>,
+    state: GridState,
 }
 
 impl<S: crate::storage::Storage> Grid<S> {
@@ -1241,35 +1466,34 @@ impl<S: crate::storage::Storage> Grid<S> {
         let mut copies: [Option<GridSuperblock>; SUPERBLOCK_COPIES_COUNT] =
             [None, None, None, None];
         for (copy_index, slot) in copies.iter_mut().enumerate() {
-            *slot = read_grid_superblock_copy(&storage, file, copy_index as u32)?;
+            let copy_index_u32 = u32::try_from(copy_index).expect("copy index fits u32");
+            *slot = read_grid_superblock_copy(&storage, file, copy_index_u32)?;
         }
 
         let best = copies
             .iter()
             .filter_map(Option::as_ref)
-            .max_by_key(|sb| sb.sequence)
+            .max_by_key(|superblock| superblock.sequence)
             .cloned();
 
         match best {
             Some(active) => {
+                for copy in copies.iter().filter_map(Option::as_ref) {
+                    if copy.sequence == active.sequence && copy != &active {
+                        return Err(GridError::Corrupt(GridCorruptReason::Superblock));
+                    }
+                }
                 if active.block_count_max != block_count_max {
                     return Err(GridError::Corrupt(GridCorruptReason::CapacityMismatch));
-                }
-                let active_slot = superblock_slot_for_sequence(active.sequence);
-                let first_copy = active_slot * SUPERBLOCK_MIRRORS_COUNT;
-                for mirror in 0..SUPERBLOCK_MIRRORS_COUNT {
-                    let copy_index = first_copy + mirror;
-                    if copies[copy_index].as_ref() != Some(&active) {
-                        write_grid_superblock_copy(&mut storage, file, copy_index as u32, &active)?;
-                    }
                 }
 
                 let mut chunk_payloads = Vec::with_capacity(active.free_set_pointers.len());
                 for &pointer in &active.free_set_pointers {
                     let sectors =
                         read_block_sectors(&storage, file, block_count_max, pointer.address)?;
-                    let header = verify_block_sectors(&sectors, pointer, Some(BlockKind::FreeSet))
-                        .map_err(GridError::Corrupt)?;
+                    let header =
+                        verify_block_sectors(&sectors, pointer, ExpectedBlockKind::FreeSet)
+                            .map_err(GridError::Corrupt)?;
                     chunk_payloads
                         .push(extract_block_payload(&sectors, header.payload_len as usize));
                 }
@@ -1291,15 +1515,29 @@ impl<S: crate::storage::Storage> Grid<S> {
                 {
                     return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
                 }
+                assert!(free_set.available_count() >= free_set.chunk_count() as u64);
+
+                let active_slot = superblock_slot_for_sequence(active.sequence);
+                let first_copy = active_slot * SUPERBLOCK_MIRRORS_COUNT;
+                for mirror in 0..SUPERBLOCK_MIRRORS_COUNT {
+                    let copy_index = first_copy + mirror;
+                    if copies[copy_index].as_ref() != Some(&active) {
+                        let copy_index_u32 =
+                            u32::try_from(copy_index).expect("copy index fits u32");
+                        write_grid_superblock_copy(&mut storage, file, copy_index_u32, &active)?;
+                    }
+                }
 
                 Ok(Grid {
                     storage,
                     file,
-                    sequence: active.sequence,
                     block_count_max,
-                    user_root: active.user_root,
-                    free_set,
-                    free_set_pointers: active.free_set_pointers,
+                    state: GridState::Ready(GridInner {
+                        sequence: active.sequence,
+                        user_root: active.user_root,
+                        free_set,
+                        free_set_pointers: active.free_set_pointers,
+                    }),
                 })
             }
             None => {
@@ -1307,36 +1545,94 @@ impl<S: crate::storage::Storage> Grid<S> {
                     return Err(GridError::Corrupt(GridCorruptReason::Superblock));
                 }
                 let mut free_set = FreeSet::new(block_count_max);
-                let prepared = free_set.prepare_checkpoint(&[])?;
-                let mut free_set_pointers = Vec::with_capacity(prepared.new_addrs.len());
-                for (&address, chunk) in prepared.new_addrs.iter().zip(prepared.chunks.iter()) {
+                let prepared = free_set
+                    .prepare_checkpoint(&[])
+                    .expect("fresh grid has space for initial free set");
+                let mut free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
+                for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
                     let (sectors, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
                     storage.write_sectors(file, block_start_sector(address), &sectors)?;
                     free_set_pointers.push(pointer);
                 }
                 storage.sync(file)?;
 
-                let initial_sb = GridSuperblock {
+                let initial_superblock = GridSuperblock {
                     sequence: 1,
                     block_count_max,
                     allocated_count: prepared.next_allocated_count,
                     user_root: None,
                     free_set_pointers: free_set_pointers.clone(),
                 };
-                write_grid_superblock_slot(&mut storage, file, &initial_sb)?;
+                write_grid_superblock_slot(&mut storage, file, &initial_superblock)?;
                 free_set.apply_checkpoint(prepared);
 
                 Ok(Grid {
                     storage,
                     file,
-                    sequence: 1,
                     block_count_max,
-                    user_root: None,
-                    free_set,
-                    free_set_pointers,
+                    state: GridState::Ready(GridInner {
+                        sequence: 1,
+                        user_root: None,
+                        free_set,
+                        free_set_pointers,
+                    }),
                 })
             }
         }
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 grid helper is not yet wired to main"
+        )
+    )]
+    fn ready_inner(&self) -> &GridInner {
+        match &self.state {
+            GridState::Ready(inner) => inner,
+            GridState::NeedsRecovery => {
+                panic!("grid needs recovery after failed superblock write")
+            }
+        }
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 grid helper is not yet wired to main"
+        )
+    )]
+    fn ready_inner_mut(&mut self) -> &mut GridInner {
+        match &mut self.state {
+            GridState::Ready(inner) => inner,
+            GridState::NeedsRecovery => {
+                panic!("grid needs recovery after failed superblock write")
+            }
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 grid accessor is not yet wired to main"
+        )
+    )]
+    pub(crate) fn needs_recovery(&self) -> bool {
+        matches!(self.state, GridState::NeedsRecovery)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 grid accessor is not yet wired to main"
+        )
+    )]
+    pub(crate) fn into_storage(self) -> S {
+        self.storage
     }
 
     #[cfg_attr(
@@ -1347,7 +1643,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     )]
     pub(crate) fn sequence(&self) -> u64 {
-        self.sequence
+        self.ready_inner().sequence
     }
 
     #[cfg_attr(
@@ -1369,7 +1665,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     )]
     pub(crate) fn user_root(&self) -> Option<BlockPointer> {
-        self.user_root
+        self.ready_inner().user_root
     }
 
     #[cfg_attr(
@@ -1380,7 +1676,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     )]
     pub(crate) fn free_set(&self) -> &FreeSet {
-        &self.free_set
+        &self.ready_inner().free_set
     }
 
     #[cfg_attr(
@@ -1391,7 +1687,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     )]
     pub(crate) fn free_set_pointers(&self) -> &[BlockPointer] {
-        &self.free_set_pointers
+        &self.ready_inner().free_set_pointers
     }
 
     #[cfg_attr(
@@ -1414,24 +1710,27 @@ impl<S: crate::storage::Storage> Grid<S> {
     )]
     pub(crate) fn write_block(
         &mut self,
-        kind: BlockKind,
+        kind: UserBlockKind,
         payload: &[u8],
-    ) -> Result<BlockPointer, GridError> {
-        assert_ne!(kind, BlockKind::FreeSet);
+    ) -> Result<BlockPointer, GridWriteError> {
         assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
-        let reserved_headroom = self.free_set.chunk_count() as u64;
-        if self.free_set.available_count() <= reserved_headroom {
-            return Err(GridError::NoSpace);
-        }
-        let Some(address) = self.free_set.peek_available() else {
-            return Err(GridError::NoSpace);
+        let GridState::Ready(inner) = &mut self.state else {
+            return Err(GridWriteError::NeedsRecovery);
         };
-        assert!(!self.free_set.is_committed(address));
-        assert!(!self.free_set.is_acquired_uncommitted(address));
-        let (sectors, pointer) = encode_block(kind, address, payload);
+        let reserved_headroom = inner.free_set.chunk_count() as u64;
+        if inner.free_set.available_count() <= reserved_headroom {
+            return Err(GridWriteError::NoSpace);
+        }
+        let address = inner
+            .free_set
+            .peek_available()
+            .expect("available headroom guarantees a free block address");
+        assert!(!inner.free_set.is_committed(address));
+        assert!(!inner.free_set.is_acquired_uncommitted(address));
+        let (sectors, pointer) = encode_block(BlockKind::User(kind), address, payload);
         self.storage
             .write_sectors(self.file, block_start_sector(address), &sectors)?;
-        self.free_set.acquire_specific(address);
+        inner.free_set.acquire_specific(address);
         Ok(pointer)
     }
 
@@ -1445,7 +1744,7 @@ impl<S: crate::storage::Storage> Grid<S> {
     pub(crate) fn read_block(
         &self,
         pointer: BlockPointer,
-        expected_kind: BlockKind,
+        expected_kind: UserBlockKind,
     ) -> Result<Vec<u8>, GridError> {
         let sectors = read_block_sectors(
             &self.storage,
@@ -1453,8 +1752,9 @@ impl<S: crate::storage::Storage> Grid<S> {
             self.block_count_max,
             pointer.address,
         )?;
-        let header = verify_block_sectors(&sectors, pointer, Some(expected_kind))
-            .map_err(GridError::Corrupt)?;
+        let header =
+            verify_block_sectors(&sectors, pointer, ExpectedBlockKind::User(expected_kind))
+                .map_err(GridError::Corrupt)?;
         Ok(extract_block_payload(&sectors, header.payload_len as usize))
     }
 
@@ -1468,7 +1768,7 @@ impl<S: crate::storage::Storage> Grid<S> {
     pub(crate) fn verify_block(
         &self,
         pointer: BlockPointer,
-        expected_kind: Option<BlockKind>,
+        expected_kind: ExpectedBlockKind,
     ) -> Result<BlockHeader, GridError> {
         let sectors = read_block_sectors(
             &self.storage,
@@ -1486,16 +1786,17 @@ impl<S: crate::storage::Storage> Grid<S> {
             reason = "Storage slice 3 grid release is not yet wired to main"
         )
     )]
-    pub(crate) fn release_block(&mut self, address: u64) {
-        assert!(address >= 1);
-        assert!(address <= self.block_count_max);
+    pub(crate) fn release_block(&mut self, address: BlockAddress) {
+        let block_count_max = self.block_count_max;
+        let inner = self.ready_inner_mut();
+        assert!(address.get() <= block_count_max);
         assert!(
-            !self
+            !inner
                 .free_set_pointers
                 .iter()
                 .any(|pointer| pointer.address == address)
         );
-        self.free_set.release(address);
+        inner.free_set.release(address);
     }
 
     #[cfg_attr(
@@ -1506,7 +1807,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         )
     )]
     pub(crate) fn rollback(&mut self) {
-        self.free_set.rollback();
+        self.ready_inner_mut().free_set.rollback();
     }
 
     #[cfg_attr(
@@ -1516,24 +1817,42 @@ impl<S: crate::storage::Storage> Grid<S> {
             reason = "Storage slice 3 grid checkpoint is not yet wired to main"
         )
     )]
-    pub(crate) fn checkpoint(&mut self, user_root: Option<BlockPointer>) -> Result<u64, GridError> {
+    pub(crate) fn checkpoint(
+        &mut self,
+        user_root: Option<BlockPointer>,
+    ) -> Result<u64, GridCheckpointError> {
+        let GridState::Ready(inner) = &mut self.state else {
+            return Err(GridCheckpointError::NeedsRecovery);
+        };
         if let Some(root) = user_root {
-            assert!(root.address >= 1);
-            assert!(root.address <= self.block_count_max);
-            assert!(self.free_set.is_allocated(root.address));
+            assert!(root.address.get() <= self.block_count_max);
+            assert!(inner.free_set.is_allocated(root.address));
+            assert!(
+                !inner
+                    .free_set_pointers
+                    .iter()
+                    .any(|pointer| pointer.address == root.address)
+            );
         }
-        let next_sequence = self.sequence.checked_add(1);
+        let next_sequence = inner.sequence.checked_add(1);
         assert!(next_sequence.is_some());
         let next_sequence = next_sequence.unwrap_or(u64::MAX);
 
-        let old_free_set_addrs: Vec<u64> = self
+        let old_free_set_addresses: Vec<BlockAddress> = inner
             .free_set_pointers
             .iter()
             .map(|pointer| pointer.address)
             .collect();
-        let prepared = self.free_set.prepare_checkpoint(&old_free_set_addrs)?;
-        let mut new_free_set_pointers = Vec::with_capacity(prepared.new_addrs.len());
-        for (&address, chunk) in prepared.new_addrs.iter().zip(prepared.chunks.iter()) {
+        let prepared = inner
+            .free_set
+            .prepare_checkpoint(&old_free_set_addresses)
+            .expect("reserved headroom guarantees free set checkpoint space");
+        if let Some(root) = user_root {
+            let (word_index, mask) = bit_position(root.address, self.block_count_max);
+            assert_ne!(prepared.next_committed[word_index] & mask, 0);
+        }
+        let mut new_free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
+        for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
             let (sectors, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
             self.storage
                 .write_sectors(self.file, block_start_sector(address), &sectors)?;
@@ -1541,20 +1860,26 @@ impl<S: crate::storage::Storage> Grid<S> {
         }
         self.storage.sync(self.file)?;
 
-        let next_sb = GridSuperblock {
+        let next_superblock = GridSuperblock {
             sequence: next_sequence,
             block_count_max: self.block_count_max,
             allocated_count: prepared.next_allocated_count,
             user_root,
             free_set_pointers: new_free_set_pointers.clone(),
         };
-        write_grid_superblock_slot(&mut self.storage, self.file, &next_sb)?;
-
-        self.free_set.apply_checkpoint(prepared);
-        self.free_set_pointers = new_free_set_pointers;
-        self.user_root = user_root;
-        self.sequence = next_sequence;
-        Ok(next_sequence)
+        match write_grid_superblock_slot(&mut self.storage, self.file, &next_superblock) {
+            Ok(()) => {
+                inner.free_set.apply_checkpoint(prepared);
+                inner.free_set_pointers = new_free_set_pointers;
+                inner.user_root = user_root;
+                inner.sequence = next_sequence;
+                Ok(next_sequence)
+            }
+            Err(error) => {
+                self.state = GridState::NeedsRecovery;
+                Err(GridCheckpointError::Io(error))
+            }
+        }
     }
 }
 
@@ -1680,22 +2005,15 @@ impl Scrubber {
 
         for offset in 0..budget {
             let index = self.cursor + offset;
-            let (pointer, is_free_set) = if index < free_set_pointers.len() {
-                (free_set_pointers[index], true)
+            let (pointer, expected_kind) = if index < free_set_pointers.len() {
+                (free_set_pointers[index], ExpectedBlockKind::FreeSet)
             } else {
-                (user_targets[index - free_set_pointers.len()], false)
+                (
+                    user_targets[index - free_set_pointers.len()],
+                    ExpectedBlockKind::AnyUser,
+                )
             };
-            let expected_kind = if is_free_set {
-                Some(BlockKind::FreeSet)
-            } else {
-                None
-            };
-            let outcome = match grid.verify_block(pointer, expected_kind) {
-                Ok(header) if !is_free_set && header.kind == BlockKind::FreeSet => {
-                    Err(GridError::Corrupt(GridCorruptReason::BlockKindMismatch))
-                }
-                other => other,
-            };
+            let outcome = grid.verify_block(pointer, expected_kind);
             blocks_checked += 1;
             match outcome {
                 Ok(_) => {}
@@ -1707,7 +2025,6 @@ impl Scrubber {
                     io_errors += 1;
                     faults.push(ScrubFault::Io { pointer, error });
                 }
-                Err(GridError::NoSpace) => unreachable!(),
             }
         }
 
@@ -2041,7 +2358,7 @@ pub(crate) mod sim {
         pub(crate) fn corrupt_block_bit(
             &self,
             file: crate::storage::FileId,
-            address: u64,
+            address: super::BlockAddress,
             byte_in_block: usize,
             bit: u8,
         ) {
@@ -2053,8 +2370,8 @@ pub(crate) mod sim {
         pub(crate) fn copy_block(
             &self,
             file: crate::storage::FileId,
-            src_address: u64,
-            dst_address: u64,
+            src_address: super::BlockAddress,
+            dst_address: super::BlockAddress,
         ) {
             let mut state = self.lock_state();
             let bytes = &mut state.file_mut(file).durable;
@@ -2260,11 +2577,15 @@ pub(crate) mod sim {
     pub(crate) struct ReferenceModel {
         pub(crate) durable_sequence: u64,
         pub(crate) durable_root: Option<super::BlockPointer>,
-        pub(crate) durable_blocks:
-            std::collections::BTreeMap<u64, (super::BlockKind, super::BlockPointer, Vec<u8>)>,
-        pub(crate) working_blocks:
-            std::collections::BTreeMap<u64, (super::BlockKind, super::BlockPointer, Vec<u8>)>,
-        pub(crate) working_released: std::collections::BTreeSet<u64>,
+        pub(crate) durable_blocks: std::collections::BTreeMap<
+            super::BlockAddress,
+            (super::UserBlockKind, super::BlockPointer, Vec<u8>),
+        >,
+        pub(crate) working_blocks: std::collections::BTreeMap<
+            super::BlockAddress,
+            (super::UserBlockKind, super::BlockPointer, Vec<u8>),
+        >,
+        pub(crate) working_released: std::collections::BTreeSet<super::BlockAddress>,
     }
 
     impl ReferenceModel {
@@ -2318,13 +2639,13 @@ pub(crate) mod fuzz {
         u64::from_le_bytes(bytes)
     }
 
-    fn kind_from_byte(byte: u8) -> super::BlockKind {
+    fn kind_from_byte(byte: u8) -> super::UserBlockKind {
         match byte % 5 {
-            0 => super::BlockKind::Manifest,
-            1 => super::BlockKind::TableIndex,
-            2 => super::BlockKind::TableData,
-            3 => super::BlockKind::Filter,
-            _ => super::BlockKind::Forest,
+            0 => super::UserBlockKind::Manifest,
+            1 => super::UserBlockKind::TableIndex,
+            2 => super::UserBlockKind::TableData,
+            3 => super::UserBlockKind::Filter,
+            _ => super::UserBlockKind::Forest,
         }
     }
 
@@ -2386,18 +2707,18 @@ pub(crate) mod fuzz {
                                 .working_blocks
                                 .insert(pointer.address, (kind, pointer, payload));
                         }
-                        Err(super::GridError::NoSpace) => {
+                        Err(super::GridWriteError::NoSpace) => {
                             assert!(
                                 grid.free_set().available_count()
                                     <= grid.free_set().chunk_count() as u64
                             );
                         }
-                        Err(super::GridError::Io(_)) => {
+                        Err(super::GridWriteError::Io(_)) => {
                             assert!(inject_io);
                             assert_eq!(grid.free_set().allocated_count(), allocated_before);
                         }
-                        Err(super::GridError::Corrupt(reason)) => {
-                            panic!("unexpected corruption on write: {reason}");
+                        Err(super::GridWriteError::NeedsRecovery) => {
+                            panic!("grid entered needs_recovery unexpectedly on write");
                         }
                     }
                 }
@@ -2464,7 +2785,7 @@ pub(crate) mod fuzz {
                             model.working_released.clear();
                             model.verify_grid_matches_durable(&grid);
                         }
-                        Err(super::GridError::Io(_)) => {
+                        Err(super::GridCheckpointError::Io(_)) => {
                             assert!(inject_io);
                             let crashed = grid.storage().reboot();
                             let Ok(reopened) = super::Grid::open(crashed, file, capacity) else {
@@ -2485,7 +2806,9 @@ pub(crate) mod fuzz {
                             model.verify_grid_matches_durable(&reopened);
                             grid = reopened;
                         }
-                        Err(other) => panic!("unexpected checkpoint error: {other}"),
+                        Err(super::GridCheckpointError::NeedsRecovery) => {
+                            panic!("grid entered needs_recovery unexpectedly before checkpoint");
+                        }
                     }
                 }
                 7 => {
@@ -2564,6 +2887,10 @@ pub(crate) mod fuzz {
 
 #[cfg(test)]
 mod tests {
+    fn addr(raw: u64) -> super::BlockAddress {
+        super::BlockAddress::new(raw).unwrap()
+    }
+
     fn resign_block(sectors: &mut [crate::storage::Sector]) -> [u8; super::DIGEST_SIZE] {
         let checksum = super::compute_block_checksum(sectors);
         sectors[0].as_bytes_mut()[32..64].copy_from_slice(&checksum);
@@ -2586,24 +2913,49 @@ mod tests {
 
     #[test]
     fn block_encode_verify_and_reject_every_malformed_field() {
-        assert_eq!(super::block_start_sector(1), 16);
-        assert_eq!(super::block_start_sector(2), 32);
-        assert_eq!(super::block_start_sector(3), 48);
+        assert_eq!(super::BlockAddress::new(0), None);
+        assert_eq!(super::BlockAddress::new(super::GRID_BLOCKS_MAX + 1), None);
+        assert_eq!(super::BlockAddress::new(1).unwrap().get(), 1);
+        assert_eq!(
+            super::BlockAddress::new(super::GRID_BLOCKS_MAX)
+                .unwrap()
+                .get(),
+            super::GRID_BLOCKS_MAX
+        );
+
+        assert_eq!(super::block_start_sector(addr(1)), 16);
+        assert_eq!(super::block_start_sector(addr(2)), 32);
+        assert_eq!(super::block_start_sector(addr(3)), 48);
 
         let kinds = [
-            super::BlockKind::FreeSet,
-            super::BlockKind::Manifest,
-            super::BlockKind::TableIndex,
-            super::BlockKind::TableData,
-            super::BlockKind::Filter,
-            super::BlockKind::Forest,
+            (super::BlockKind::FreeSet, super::ExpectedBlockKind::FreeSet),
+            (
+                super::BlockKind::User(super::UserBlockKind::Manifest),
+                super::ExpectedBlockKind::User(super::UserBlockKind::Manifest),
+            ),
+            (
+                super::BlockKind::User(super::UserBlockKind::TableIndex),
+                super::ExpectedBlockKind::User(super::UserBlockKind::TableIndex),
+            ),
+            (
+                super::BlockKind::User(super::UserBlockKind::TableData),
+                super::ExpectedBlockKind::User(super::UserBlockKind::TableData),
+            ),
+            (
+                super::BlockKind::User(super::UserBlockKind::Filter),
+                super::ExpectedBlockKind::User(super::UserBlockKind::Filter),
+            ),
+            (
+                super::BlockKind::User(super::UserBlockKind::Forest),
+                super::ExpectedBlockKind::User(super::UserBlockKind::Forest),
+            ),
         ];
-        for (index, &kind) in kinds.iter().enumerate() {
+        for (index, &(kind, expected_kind)) in kinds.iter().enumerate() {
             assert_eq!(super::BlockKind::from_u32(kind.to_u32()), Some(kind));
-            let address = (index as u64) + 1;
+            let address = addr((index as u64) + 1);
             let payload: Vec<u8> = (0..(index * 1300 + 7)).map(|b| (b % 251) as u8).collect();
             let (sectors, pointer) = super::encode_block(kind, address, &payload);
-            let header = super::verify_block_sectors(&sectors, pointer, Some(kind)).unwrap();
+            let header = super::verify_block_sectors(&sectors, pointer, expected_kind).unwrap();
             assert_eq!(header.kind, kind);
             assert_eq!(header.address, address);
             assert_eq!(header.payload_len as usize, payload.len());
@@ -2625,18 +2977,50 @@ mod tests {
             super::BLOCK_PAYLOAD_MAX,
         ] {
             let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
-            let (sectors, pointer) = super::encode_block(super::BlockKind::TableData, 42, &payload);
-            let header =
-                super::verify_block_sectors(&sectors, pointer, Some(super::BlockKind::TableData))
-                    .unwrap();
+            let (sectors, pointer) = super::encode_block(
+                super::BlockKind::User(super::UserBlockKind::TableData),
+                addr(42),
+                &payload,
+            );
+            let header = super::verify_block_sectors(
+                &sectors,
+                pointer,
+                super::ExpectedBlockKind::User(super::UserBlockKind::TableData),
+            )
+            .unwrap();
             assert_eq!(header.payload_len as usize, len);
             assert_eq!(super::extract_block_payload(&sectors, len), payload);
         }
 
         let payload = vec![0x5Au8; 5000];
-        let (valid_sectors, valid_pointer) =
-            super::encode_block(super::BlockKind::TableData, 7, &payload);
-        assert!(super::verify_block_sectors(&valid_sectors, valid_pointer, None).is_ok());
+        let (valid_sectors, valid_pointer) = super::encode_block(
+            super::BlockKind::User(super::UserBlockKind::TableData),
+            addr(7),
+            &payload,
+        );
+        assert!(
+            super::verify_block_sectors(
+                &valid_sectors,
+                valid_pointer,
+                super::ExpectedBlockKind::AnyUser
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            super::verify_block_sectors(
+                &valid_sectors,
+                valid_pointer,
+                super::ExpectedBlockKind::FreeSet
+            ),
+            Err(super::GridCorruptReason::BlockKindMismatch)
+        );
+
+        let (fs_sectors, fs_pointer) =
+            super::encode_block(super::BlockKind::FreeSet, addr(3), b"fs");
+        assert_eq!(
+            super::verify_block_sectors(&fs_sectors, fs_pointer, super::ExpectedBlockKind::AnyUser),
+            Err(super::GridCorruptReason::BlockKindMismatch)
+        );
 
         let mut bad_magic = valid_sectors.clone();
         bad_magic[0].as_bytes_mut()[0] ^= 1;
@@ -2644,7 +3028,7 @@ mod tests {
             super::verify_block_sectors(
                 &bad_magic,
                 valid_pointer,
-                Some(super::BlockKind::TableData)
+                super::ExpectedBlockKind::User(super::UserBlockKind::TableData)
             ),
             Err(super::GridCorruptReason::BlockHeader)
         );
@@ -2656,7 +3040,11 @@ mod tests {
             checksum: resign_block(&mut bad_version),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_version, bad_version_ptr, None),
+            super::verify_block_sectors(
+                &bad_version,
+                bad_version_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockHeader)
         );
 
@@ -2667,7 +3055,11 @@ mod tests {
             checksum: resign_block(&mut bad_kind_code),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_kind_code, bad_kind_ptr, None),
+            super::verify_block_sectors(
+                &bad_kind_code,
+                bad_kind_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockHeader)
         );
 
@@ -2679,7 +3071,7 @@ mod tests {
             checksum: resign_block(&mut bad_len),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_len, bad_len_ptr, None),
+            super::verify_block_sectors(&bad_len, bad_len_ptr, super::ExpectedBlockKind::AnyUser),
             Err(super::GridCorruptReason::BlockHeader)
         );
 
@@ -2690,7 +3082,26 @@ mod tests {
             checksum: resign_block(&mut bad_address),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_address, bad_addr_ptr, None),
+            super::verify_block_sectors(
+                &bad_address,
+                bad_addr_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
+            Err(super::GridCorruptReason::BlockAddressMismatch)
+        );
+
+        let mut zero_address = valid_sectors.clone();
+        zero_address[0].as_bytes_mut()[16..24].copy_from_slice(&0u64.to_le_bytes());
+        let zero_addr_ptr = super::BlockPointer {
+            address: valid_pointer.address,
+            checksum: resign_block(&mut zero_address),
+        };
+        assert_eq!(
+            super::verify_block_sectors(
+                &zero_address,
+                zero_addr_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockAddressMismatch)
         );
 
@@ -2701,21 +3112,33 @@ mod tests {
             checksum: resign_block(&mut bad_reserved),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_reserved, bad_res_ptr, None),
+            super::verify_block_sectors(
+                &bad_reserved,
+                bad_res_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockHeader)
         );
 
         let mut wrong_parent_checksum = valid_pointer;
         wrong_parent_checksum.checksum[0] ^= 0x80;
         assert_eq!(
-            super::verify_block_sectors(&valid_sectors, wrong_parent_checksum, None),
+            super::verify_block_sectors(
+                &valid_sectors,
+                wrong_parent_checksum,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockChecksumMismatch)
         );
 
         let mut bitrot_payload = valid_sectors.clone();
         bitrot_payload[1].as_bytes_mut()[100] ^= 0x04;
         assert_eq!(
-            super::verify_block_sectors(&bitrot_payload, valid_pointer, None),
+            super::verify_block_sectors(
+                &bitrot_payload,
+                valid_pointer,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockChecksumMismatch)
         );
 
@@ -2723,7 +3146,11 @@ mod tests {
         bitrot_last_sector[super::BLOCK_SECTORS - 1].as_bytes_mut()
             [crate::storage::SECTOR_SIZE - 1] ^= 0x01;
         assert_eq!(
-            super::verify_block_sectors(&bitrot_last_sector, valid_pointer, None),
+            super::verify_block_sectors(
+                &bitrot_last_sector,
+                valid_pointer,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockChecksumMismatch)
         );
 
@@ -2731,7 +3158,7 @@ mod tests {
             super::verify_block_sectors(
                 &valid_sectors,
                 valid_pointer,
-                Some(super::BlockKind::Filter)
+                super::ExpectedBlockKind::User(super::UserBlockKind::Filter)
             ),
             Err(super::GridCorruptReason::BlockKindMismatch)
         );
@@ -2743,12 +3170,19 @@ mod tests {
             checksum: resign_block(&mut bad_pad_mid),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_pad_mid, bad_pad_mid_ptr, None),
+            super::verify_block_sectors(
+                &bad_pad_mid,
+                bad_pad_mid_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockPadding)
         );
 
-        let (small_sectors, small_ptr) =
-            super::encode_block(super::BlockKind::Filter, 9, &[0x11, 0x22]);
+        let (small_sectors, small_ptr) = super::encode_block(
+            super::BlockKind::User(super::UserBlockKind::Filter),
+            addr(9),
+            &[0x11, 0x22],
+        );
         let mut bad_pad_sector0 = small_sectors;
         bad_pad_sector0[0].as_bytes_mut()[super::BLOCK_HEADER_SIZE + 2] = 0xff;
         let bad_pad_s0_ptr = super::BlockPointer {
@@ -2756,7 +3190,11 @@ mod tests {
             checksum: resign_block(&mut bad_pad_sector0),
         };
         assert_eq!(
-            super::verify_block_sectors(&bad_pad_sector0, bad_pad_s0_ptr, None),
+            super::verify_block_sectors(
+                &bad_pad_sector0,
+                bad_pad_s0_ptr,
+                super::ExpectedBlockKind::AnyUser
+            ),
             Err(super::GridCorruptReason::BlockPadding)
         );
     }
@@ -2773,35 +3211,36 @@ mod tests {
 
         let mut acquired = Vec::new();
         for expected in 1..=70u64 {
-            let addr = fs.acquire().unwrap();
-            assert_eq!(addr, expected);
-            assert!(fs.is_allocated(addr));
-            assert!(fs.is_acquired_uncommitted(addr));
-            assert!(!fs.is_committed(addr));
-            assert!(!fs.is_pending_release(addr));
-            acquired.push(addr);
+            let acquired_addr = fs.acquire().unwrap();
+            assert_eq!(acquired_addr, addr(expected));
+            assert!(fs.is_allocated(acquired_addr));
+            assert!(fs.is_acquired_uncommitted(acquired_addr));
+            assert!(!fs.is_committed(acquired_addr));
+            assert!(!fs.is_pending_release(acquired_addr));
+            acquired.push(acquired_addr);
         }
         assert_eq!(fs.acquire(), None);
+        assert!(fs.prepare_checkpoint(&[]).is_none());
         assert_eq!(fs.available_count(), 0);
         assert_eq!(fs.allocated_count(), 70);
 
         fs.rollback();
         assert_eq!(fs.allocated_count(), 0);
         assert_eq!(fs.available_count(), 70);
-        assert!(!fs.is_allocated(1));
-        assert!(!fs.is_acquired_uncommitted(1));
+        assert!(!fs.is_allocated(addr(1)));
+        assert!(!fs.is_acquired_uncommitted(addr(1)));
 
         let a1 = fs.acquire().unwrap();
         let a2 = fs.acquire().unwrap();
         let a3 = fs.acquire().unwrap();
-        assert_eq!((a1, a2, a3), (1, 2, 3));
+        assert_eq!((a1, a2, a3), (addr(1), addr(2), addr(3)));
         assert!(fs.is_acquired_uncommitted(a2));
         fs.commit_working();
         assert!(!fs.is_acquired_uncommitted(a2));
         assert_eq!(fs.committed_count(), 3);
         assert_eq!(fs.allocated_count(), 3);
         assert_eq!(fs.available_count(), 67);
-        assert!(fs.is_committed(2));
+        assert!(fs.is_committed(addr(2)));
 
         fs.release(a2);
         assert!(!fs.is_allocated(a2));
@@ -2812,7 +3251,7 @@ mod tests {
         assert_eq!(fs.available_count(), 67);
 
         let a4 = fs.acquire().unwrap();
-        assert_eq!(a4, 4);
+        assert_eq!(a4, addr(4));
 
         fs.rollback();
         assert!(fs.is_allocated(a2));
@@ -2823,7 +3262,7 @@ mod tests {
 
         fs.release(a2);
         let a4_again = fs.acquire().unwrap();
-        assert_eq!(a4_again, 4);
+        assert_eq!(a4_again, addr(4));
         fs.commit_working();
         assert_eq!(fs.committed_count(), 3);
         assert_eq!(fs.pending_release_count(), 0);
@@ -2918,15 +3357,15 @@ mod tests {
             word1_fs.acquire().unwrap();
         }
         let prepared_word1 = word1_fs.prepare_checkpoint(&[]).unwrap();
-        assert_eq!(prepared_word1.new_addrs, vec![65]);
+        assert_eq!(prepared_word1.new_addresses, vec![addr(65)]);
 
         let multi_cap = super::FREE_SET_CHUNK_BITS_MAX + 65;
         let mut multi_fs = super::FreeSet::new(multi_cap);
         assert_eq!(multi_fs.chunk_count(), 2);
         let prepared_multi = multi_fs.prepare_checkpoint(&[]).unwrap();
-        assert_eq!(prepared_multi.new_addrs, vec![1, 2]);
+        assert_eq!(prepared_multi.new_addresses, vec![addr(1), addr(2)]);
         let m1 = multi_fs.acquire().unwrap();
-        assert_eq!(m1, 1);
+        assert_eq!(m1, addr(1));
         multi_fs.commit_working();
         let multi_encoded = multi_fs.encode_checkpoint();
         assert_eq!(multi_encoded.len(), 2);
@@ -2964,11 +3403,11 @@ mod tests {
             block_count_max: 64,
             allocated_count: 3,
             user_root: Some(super::BlockPointer {
-                address: 2,
+                address: addr(2),
                 checksum: [0xAB; 32],
             }),
             free_set_pointers: vec![super::BlockPointer {
-                address: 1,
+                address: addr(1),
                 checksum: [0xCD; 32],
             }],
         };
@@ -2998,6 +3437,11 @@ mod tests {
         resign_superblock(&mut bad_seq);
         assert_eq!(super::decode_grid_superblock(2, &bad_seq), None);
 
+        let mut bad_slot_parity = valid_sector;
+        bad_slot_parity.as_bytes_mut()[16..24].copy_from_slice(&6u64.to_le_bytes());
+        resign_superblock(&mut bad_slot_parity);
+        assert_eq!(super::decode_grid_superblock(2, &bad_slot_parity), None);
+
         let mut bad_cap_low = valid_sector;
         bad_cap_low.as_bytes_mut()[24..32]
             .copy_from_slice(&(super::GRID_BLOCKS_MIN - 1).to_le_bytes());
@@ -3016,14 +3460,25 @@ mod tests {
         assert_eq!(super::decode_grid_superblock(2, &bad_fs_count), None);
 
         let mut bad_alloc_low = valid_sector;
-        bad_alloc_low.as_bytes_mut()[32..40].copy_from_slice(&0u64.to_le_bytes());
+        bad_alloc_low.as_bytes_mut()[32..40].copy_from_slice(&1u64.to_le_bytes());
         resign_superblock(&mut bad_alloc_low);
         assert_eq!(super::decode_grid_superblock(2, &bad_alloc_low), None);
 
-        let mut bad_alloc_high = valid_sector;
-        bad_alloc_high.as_bytes_mut()[32..40].copy_from_slice(&65u64.to_le_bytes());
-        resign_superblock(&mut bad_alloc_high);
-        assert_eq!(super::decode_grid_superblock(2, &bad_alloc_high), None);
+        let mut bad_alloc_no_headroom = valid_sector;
+        bad_alloc_no_headroom.as_bytes_mut()[32..40].copy_from_slice(&64u64.to_le_bytes());
+        resign_superblock(&mut bad_alloc_no_headroom);
+        assert_eq!(
+            super::decode_grid_superblock(2, &bad_alloc_no_headroom),
+            None
+        );
+
+        let mut bad_root_collides_fs = valid_sector;
+        bad_root_collides_fs.as_bytes_mut()[40..48].copy_from_slice(&1u64.to_le_bytes());
+        resign_superblock(&mut bad_root_collides_fs);
+        assert_eq!(
+            super::decode_grid_superblock(2, &bad_root_collides_fs),
+            None
+        );
 
         let mut bad_null_root_checksum = valid_sector;
         bad_null_root_checksum.as_bytes_mut()[40..48].copy_from_slice(&0u64.to_le_bytes());
@@ -3035,9 +3490,19 @@ mod tests {
 
         let mut valid_null_root = valid_sector;
         valid_null_root.as_bytes_mut()[40..80].fill(0);
+        valid_null_root.as_bytes_mut()[32..40].copy_from_slice(&1u64.to_le_bytes());
         resign_superblock(&mut valid_null_root);
         let decoded_null = super::decode_grid_superblock(2, &valid_null_root).unwrap();
         assert_eq!(decoded_null.user_root, None);
+        assert_eq!(decoded_null.allocated_count, 1);
+
+        let mut bad_null_root_zero_alloc = valid_null_root;
+        bad_null_root_zero_alloc.as_bytes_mut()[32..40].copy_from_slice(&0u64.to_le_bytes());
+        resign_superblock(&mut bad_null_root_zero_alloc);
+        assert_eq!(
+            super::decode_grid_superblock(2, &bad_null_root_zero_alloc),
+            None
+        );
 
         let mut bad_root_oob = valid_sector;
         bad_root_oob.as_bytes_mut()[40..48].copy_from_slice(&65u64.to_le_bytes());
@@ -3063,37 +3528,56 @@ mod tests {
         resign_superblock(&mut bad_reserved);
         assert_eq!(super::decode_grid_superblock(2, &bad_reserved), None);
 
-        let full_sb = super::GridSuperblock {
+        let max_headroom_sb = super::GridSuperblock {
             sequence: 6,
             block_count_max: 64,
-            allocated_count: 64,
+            allocated_count: 63,
             user_root: Some(super::BlockPointer {
-                address: 64,
+                address: addr(64),
                 checksum: [0xEF; 32],
             }),
             free_set_pointers: vec![super::BlockPointer {
-                address: 64,
+                address: addr(63),
                 checksum: [0x12; 32],
             }],
         };
-        let full_sector = super::encode_grid_superblock(1, &full_sb);
+        let max_headroom_sector = super::encode_grid_superblock(1, &max_headroom_sb);
         assert_eq!(
-            super::decode_grid_superblock(1, &full_sector),
-            Some(full_sb)
+            super::decode_grid_superblock(1, &max_headroom_sector),
+            Some(max_headroom_sb)
+        );
+
+        let max_fs_addr_sb = super::GridSuperblock {
+            sequence: 6,
+            block_count_max: 64,
+            allocated_count: 63,
+            user_root: Some(super::BlockPointer {
+                address: addr(63),
+                checksum: [0xEF; 32],
+            }),
+            free_set_pointers: vec![super::BlockPointer {
+                address: addr(64),
+                checksum: [0x12; 32],
+            }],
+        };
+        let max_fs_addr_sector = super::encode_grid_superblock(1, &max_fs_addr_sb);
+        assert_eq!(
+            super::decode_grid_superblock(1, &max_fs_addr_sector),
+            Some(max_fs_addr_sb)
         );
 
         let multi_sb = super::GridSuperblock {
-            sequence: 1,
+            sequence: 2,
             block_count_max: super::FREE_SET_CHUNK_BITS_MAX + 1,
             allocated_count: 2,
             user_root: None,
             free_set_pointers: vec![
                 super::BlockPointer {
-                    address: 1,
+                    address: addr(1),
                     checksum: [0x11; 32],
                 },
                 super::BlockPointer {
-                    address: 2,
+                    address: addr(2),
                     checksum: [0x22; 32],
                 },
             ],
@@ -3130,18 +3614,19 @@ mod tests {
         for idx in 0..4u8 {
             let payload = vec![idx + 10; 100 + usize::from(idx) * 1024];
             let ptr = grid
-                .write_block(super::BlockKind::TableData, &payload)
+                .write_block(super::UserBlockKind::TableData, &payload)
                 .unwrap();
             assert_eq!(
-                grid.read_block(ptr, super::BlockKind::TableData).unwrap(),
+                grid.read_block(ptr, super::UserBlockKind::TableData)
+                    .unwrap(),
                 payload
             );
             ptrs.push((ptr, payload));
         }
 
         assert_eq!(
-            grid.write_block(super::BlockKind::TableData, b"full"),
-            Err(super::GridError::NoSpace)
+            grid.write_block(super::UserBlockKind::TableData, b"full"),
+            Err(super::GridWriteError::NoSpace)
         );
 
         let seq2 = grid.checkpoint(Some(ptrs[0].0)).unwrap();
@@ -3152,11 +3637,11 @@ mod tests {
         grid.release_block(ptrs[1].0.address);
         grid.release_block(ptrs[2].0.address);
         assert_eq!(
-            grid.write_block(super::BlockKind::Filter, b"blocked"),
-            Err(super::GridError::NoSpace)
+            grid.write_block(super::UserBlockKind::Filter, b"blocked"),
+            Err(super::GridWriteError::NoSpace)
         );
         assert_eq!(
-            grid.read_block(ptrs[1].0, super::BlockKind::TableData)
+            grid.read_block(ptrs[1].0, super::UserBlockKind::TableData)
                 .unwrap(),
             ptrs[1].1
         );
@@ -3167,10 +3652,10 @@ mod tests {
         assert_eq!(grid.free_set().pending_release_count(), 0);
 
         let reused1 = grid
-            .write_block(super::BlockKind::Filter, b"reused-1")
+            .write_block(super::UserBlockKind::Filter, b"reused-1")
             .unwrap();
         let reused2 = grid
-            .write_block(super::BlockKind::Forest, b"reused-2")
+            .write_block(super::UserBlockKind::Forest, b"reused-2")
             .unwrap();
         assert_ne!(reused1.address, reused2.address);
         grid.checkpoint(Some(reused2)).unwrap();
@@ -3186,35 +3671,23 @@ mod tests {
         assert_eq!(reopened.user_root(), Some(reused2));
         assert_eq!(
             reopened
-                .read_block(reused1, super::BlockKind::Filter)
+                .read_block(reused1, super::UserBlockKind::Filter)
                 .unwrap(),
             b"reused-1"
         );
         assert_eq!(
             reopened
-                .read_block(reused2, super::BlockKind::Forest)
+                .read_block(reused2, super::UserBlockKind::Forest)
                 .unwrap(),
             b"reused-2"
         );
         assert_eq!(
             reopened.read_block(
                 super::BlockPointer {
-                    address: 0,
+                    address: addr(capacity + 1),
                     checksum: [0; 32],
                 },
-                super::BlockKind::Filter,
-            ),
-            Err(super::GridError::Corrupt(
-                super::GridCorruptReason::AddressOutOfBounds
-            ))
-        );
-        assert_eq!(
-            reopened.read_block(
-                super::BlockPointer {
-                    address: capacity + 1,
-                    checksum: [0; 32],
-                },
-                super::BlockKind::Filter,
+                super::UserBlockKind::Filter,
             ),
             Err(super::GridError::Corrupt(
                 super::GridCorruptReason::AddressOutOfBounds
@@ -3228,7 +3701,7 @@ mod tests {
                 + crate::storage::SECTOR_SIZE,
         );
         assert_eq!(
-            trunc_grid.read_block(reused2, super::BlockKind::Forest),
+            trunc_grid.read_block(reused2, super::UserBlockKind::Forest),
             Err(super::GridError::Corrupt(
                 super::GridCorruptReason::BlockTruncated
             ))
@@ -3248,7 +3721,7 @@ mod tests {
         let capacity = 8u64;
         let mut grid = super::Grid::open(super::sim::SimStorage::new(), file, capacity).unwrap();
         let p1 = grid
-            .write_block(super::BlockKind::Manifest, b"root")
+            .write_block(super::UserBlockKind::Manifest, b"root")
             .unwrap();
         grid.checkpoint(Some(p1)).unwrap();
 
@@ -3285,15 +3758,24 @@ mod tests {
         );
 
         let disk_bad_root = grid.storage().reboot();
-        let mut only_fs = super::FreeSet::new(capacity);
-        for _ in 0..fs_addr {
-            only_fs.acquire().unwrap();
+        let mut two_alloc_fs = super::FreeSet::new(capacity);
+        for _ in 0..capacity {
+            two_alloc_fs.acquire().unwrap();
         }
-        for addr in 1..fs_addr {
-            only_fs.release(addr);
+        let unalloc_root_addr = if fs_addr == addr(1) { addr(2) } else { addr(1) };
+        let other_alloc_addr = if fs_addr != addr(3) && unalloc_root_addr != addr(3) {
+            addr(3)
+        } else {
+            addr(4)
+        };
+        for raw in 1..=capacity {
+            let candidate = addr(raw);
+            if candidate != fs_addr && candidate != other_alloc_addr {
+                two_alloc_fs.release(candidate);
+            }
         }
-        only_fs.commit_working();
-        let chunks = only_fs.encode_checkpoint();
+        two_alloc_fs.commit_working();
+        let chunks = two_alloc_fs.encode_checkpoint();
         let (fs_sectors, fs_ptr) =
             super::encode_block(super::BlockKind::FreeSet, fs_addr, &chunks[0]);
         let mut raw_fs = Vec::with_capacity(super::BLOCK_SIZE);
@@ -3305,11 +3787,10 @@ mod tests {
             (super::block_start_sector(fs_addr) as usize) * crate::storage::SECTOR_SIZE,
             &raw_fs,
         );
-        let unalloc_root_addr = if fs_addr == 1 { 2 } else { 1 };
         let sb_bad_root = super::GridSuperblock {
             sequence: 11,
             block_count_max: capacity,
-            allocated_count: 1,
+            allocated_count: 2,
             user_root: Some(super::BlockPointer {
                 address: unalloc_root_addr,
                 checksum: [0x99; 32],
@@ -3329,17 +3810,134 @@ mod tests {
     }
 
     #[test]
+    fn grid_open_rejects_divergent_mirrors_and_does_not_heal_before_validating_free_set() {
+        let file = crate::storage::FileId::Reorg;
+        let capacity = 16u64;
+        let mut grid =
+            super::Grid::open(super::sim::SimStorage::with_trace(), file, capacity).unwrap();
+        let p1 = grid
+            .write_block(super::UserBlockKind::TableData, b"v1")
+            .unwrap();
+        let p2 = grid
+            .write_block(super::UserBlockKind::TableData, b"v2")
+            .unwrap();
+        grid.checkpoint(Some(p1)).unwrap();
+
+        let divergent_disk = grid.storage().reboot();
+        let forged_mirror1 = super::GridSuperblock {
+            sequence: 2,
+            block_count_max: capacity,
+            allocated_count: grid.free_set().committed_count(),
+            user_root: Some(p2),
+            free_set_pointers: grid.free_set_pointers().to_vec(),
+        };
+        let mirror1_sector = super::encode_grid_superblock(1, &forged_mirror1);
+        divergent_disk.write_raw_durable(
+            file,
+            crate::storage::SECTOR_SIZE,
+            mirror1_sector.as_bytes(),
+        );
+        assert_eq!(
+            super::Grid::open(divergent_disk.clone(), file, capacity).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::Superblock)
+        );
+        assert!(divergent_disk.ops().is_empty());
+
+        let corrupt_fs_disk = grid.storage().reboot();
+        corrupt_fs_disk.corrupt_bit(file, crate::storage::SECTOR_SIZE, 0);
+        corrupt_fs_disk.corrupt_block_bit(
+            file,
+            grid.free_set_pointers()[0].address,
+            super::BLOCK_HEADER_SIZE + 3,
+            1,
+        );
+        assert_eq!(
+            super::Grid::open(corrupt_fs_disk.clone(), file, capacity).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::BlockChecksumMismatch)
+        );
+        assert!(corrupt_fs_disk.ops().is_empty());
+    }
+
+    #[test]
+    fn grid_checkpoint_failure_before_superblock_stays_ready_and_during_superblock_requires_recovery()
+     {
+        let file = crate::storage::FileId::Reorg;
+        let capacity = 8u64;
+        let mut grid = super::Grid::open(super::sim::SimStorage::new(), file, capacity).unwrap();
+        let p1 = grid
+            .write_block(super::UserBlockKind::TableData, b"first")
+            .unwrap();
+        grid.checkpoint(Some(p1)).unwrap();
+        let p2 = grid
+            .write_block(super::UserBlockKind::TableData, b"second")
+            .unwrap();
+
+        grid.storage()
+            .set_fail_at(0, std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            grid.checkpoint(Some(p2)),
+            Err(super::GridCheckpointError::Io(_))
+        ));
+        grid.storage().clear_fail();
+        assert!(!grid.needs_recovery());
+        assert_eq!(grid.sequence(), 2);
+        let seq3 = grid.checkpoint(Some(p2)).unwrap();
+        assert_eq!(seq3, 3);
+        assert_eq!(grid.user_root(), Some(p2));
+
+        let p3 = grid
+            .write_block(super::UserBlockKind::TableData, b"third")
+            .unwrap();
+        grid.storage()
+            .set_fail_at(4, std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            grid.checkpoint(Some(p3)),
+            Err(super::GridCheckpointError::Io(_))
+        ));
+        grid.storage().clear_fail();
+        assert!(grid.needs_recovery());
+        assert_eq!(
+            grid.write_block(super::UserBlockKind::TableData, b"blocked"),
+            Err(super::GridWriteError::NeedsRecovery)
+        );
+        assert_eq!(
+            grid.checkpoint(None),
+            Err(super::GridCheckpointError::NeedsRecovery)
+        );
+
+        let recovered = super::Grid::open(grid.into_storage(), file, capacity).unwrap();
+        assert!(!recovered.needs_recovery());
+        assert_eq!(recovered.sequence(), 4);
+        assert_eq!(recovered.user_root(), Some(p3));
+        assert_eq!(
+            recovered
+                .read_block(p3, super::UserBlockKind::TableData)
+                .unwrap(),
+            b"third"
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn grid_checkpoint_rejects_free_set_pointer_as_user_root() {
+        let file = crate::storage::FileId::Reorg;
+        let mut grid = super::Grid::open(super::sim::SimStorage::new(), file, 8).unwrap();
+        let fs_ptr = grid.free_set_pointers()[0];
+        let _ = grid.checkpoint(Some(fs_ptr));
+    }
+
+    #[test]
     fn mirrored_superblock_survives_bitrot_and_heals_damaged_mirror() {
         let file = crate::storage::FileId::Reorg;
         let capacity = 16u64;
         let mut grid =
             super::Grid::open(super::sim::SimStorage::with_trace(), file, capacity).unwrap();
         let p1 = grid
-            .write_block(super::BlockKind::TableData, b"v1")
+            .write_block(super::UserBlockKind::TableData, b"v1")
             .unwrap();
         grid.checkpoint(Some(p1)).unwrap();
         let p2 = grid
-            .write_block(super::BlockKind::TableData, b"v2")
+            .write_block(super::UserBlockKind::TableData, b"v2")
             .unwrap();
         grid.checkpoint(Some(p2)).unwrap();
         assert_eq!(grid.sequence(), 3);
@@ -3380,7 +3978,7 @@ mod tests {
         assert_eq!(fallback.user_root(), Some(p1));
         assert_eq!(
             fallback
-                .read_block(p1, super::BlockKind::TableData)
+                .read_block(p1, super::UserBlockKind::TableData)
                 .unwrap(),
             b"v1"
         );
@@ -3419,10 +4017,10 @@ mod tests {
         let mut grid =
             super::Grid::open(super::sim::SimStorage::with_trace(), file, capacity).unwrap();
         let p1 = grid
-            .write_block(super::BlockKind::Manifest, b"gen-1")
+            .write_block(super::UserBlockKind::Manifest, b"gen-1")
             .unwrap();
         let p2 = grid
-            .write_block(super::BlockKind::TableData, &[0x22; 9000])
+            .write_block(super::UserBlockKind::TableData, &[0x22; 9000])
             .unwrap();
         grid.checkpoint(Some(p1)).unwrap();
 
@@ -3431,10 +4029,10 @@ mod tests {
 
         grid.release_block(p2.address);
         let p3 = grid
-            .write_block(super::BlockKind::Filter, &[0x33; 12000])
+            .write_block(super::UserBlockKind::Filter, &[0x33; 12000])
             .unwrap();
         let p4 = grid
-            .write_block(super::BlockKind::Forest, &[0x44; 4500])
+            .write_block(super::UserBlockKind::Forest, &[0x44; 4500])
             .unwrap();
         grid.checkpoint(Some(p3)).unwrap();
 
@@ -3451,12 +4049,14 @@ mod tests {
                 assert_eq!(reopened.user_root(), Some(p1));
                 assert_eq!(reopened.free_set().allocated_count(), 3);
                 assert_eq!(
-                    reopened.read_block(p1, super::BlockKind::Manifest).unwrap(),
+                    reopened
+                        .read_block(p1, super::UserBlockKind::Manifest)
+                        .unwrap(),
                     b"gen-1"
                 );
                 assert_eq!(
                     reopened
-                        .read_block(p2, super::BlockKind::TableData)
+                        .read_block(p2, super::UserBlockKind::TableData)
                         .unwrap(),
                     vec![0x22; 9000]
                 );
@@ -3464,15 +4064,21 @@ mod tests {
                 assert_eq!(reopened.user_root(), Some(p3));
                 assert_eq!(reopened.free_set().allocated_count(), 4);
                 assert_eq!(
-                    reopened.read_block(p1, super::BlockKind::Manifest).unwrap(),
+                    reopened
+                        .read_block(p1, super::UserBlockKind::Manifest)
+                        .unwrap(),
                     b"gen-1"
                 );
                 assert_eq!(
-                    reopened.read_block(p3, super::BlockKind::Filter).unwrap(),
+                    reopened
+                        .read_block(p3, super::UserBlockKind::Filter)
+                        .unwrap(),
                     vec![0x33; 12000]
                 );
                 assert_eq!(
-                    reopened.read_block(p4, super::BlockKind::Forest).unwrap(),
+                    reopened
+                        .read_block(p4, super::UserBlockKind::Forest)
+                        .unwrap(),
                     vec![0x44; 4500]
                 );
             }
@@ -3491,14 +4097,16 @@ mod tests {
                         assert_eq!(reopened.free_set().allocated_count(), 3);
                         assert_eq!(
                             reopened
-                                .read_block(p2, super::BlockKind::TableData)
+                                .read_block(p2, super::UserBlockKind::TableData)
                                 .unwrap(),
                             vec![0x22; 9000]
                         );
                     } else {
                         assert_eq!(reopened.free_set().allocated_count(), 4);
                         assert_eq!(
-                            reopened.read_block(p3, super::BlockKind::Filter).unwrap(),
+                            reopened
+                                .read_block(p3, super::UserBlockKind::Filter)
+                                .unwrap(),
                             vec![0x33; 12000]
                         );
                     }
@@ -3513,10 +4121,10 @@ mod tests {
         let capacity = 16u64;
         let mut grid = super::Grid::open(super::sim::SimStorage::new(), file, capacity).unwrap();
         let pa = grid
-            .write_block(super::BlockKind::TableData, b"block-A")
+            .write_block(super::UserBlockKind::TableData, b"block-A")
             .unwrap();
         let pb = grid
-            .write_block(super::BlockKind::TableData, b"block-B")
+            .write_block(super::UserBlockKind::TableData, b"block-B")
             .unwrap();
         grid.checkpoint(Some(pa)).unwrap();
 
@@ -3524,7 +4132,7 @@ mod tests {
         bitrot_disk.corrupt_block_bit(file, pa.address, super::BLOCK_HEADER_SIZE + 2, 3);
         let bitrot_grid = super::Grid::open(bitrot_disk, file, capacity).unwrap();
         assert_eq!(
-            bitrot_grid.read_block(pa, super::BlockKind::TableData),
+            bitrot_grid.read_block(pa, super::UserBlockKind::TableData),
             Err(super::GridError::Corrupt(
                 super::GridCorruptReason::BlockChecksumMismatch
             ))
@@ -3534,7 +4142,7 @@ mod tests {
         misdirected_disk.copy_block(file, pb.address, pa.address);
         let misdirected_grid = super::Grid::open(misdirected_disk, file, capacity).unwrap();
         assert_eq!(
-            misdirected_grid.read_block(pa, super::BlockKind::TableData),
+            misdirected_grid.read_block(pa, super::UserBlockKind::TableData),
             Err(super::GridError::Corrupt(
                 super::GridCorruptReason::BlockAddressMismatch
             ))
@@ -3555,7 +4163,7 @@ mod tests {
         for step in 0..capacity {
             let payload = format!("fresh-{step}");
             let ptr = grid
-                .write_block(super::BlockKind::TableData, payload.as_bytes())
+                .write_block(super::UserBlockKind::TableData, payload.as_bytes())
                 .unwrap();
             if ptr.address == addr_a {
                 reused_a = Some(ptr);
@@ -3565,7 +4173,7 @@ mod tests {
         let reused_ptr = reused_a.unwrap();
         assert_ne!(reused_ptr.checksum, pa.checksum);
         assert_eq!(
-            grid.read_block(pa, super::BlockKind::TableData),
+            grid.read_block(pa, super::UserBlockKind::TableData),
             Err(super::GridError::Corrupt(
                 super::GridCorruptReason::BlockChecksumMismatch
             ))
@@ -3573,19 +4181,19 @@ mod tests {
 
         grid.storage().set_phantom_next_write();
         let phantom_ptr = grid
-            .write_block(super::BlockKind::TableData, b"phantom-lost")
+            .write_block(super::UserBlockKind::TableData, b"phantom-lost")
             .unwrap();
         assert!(matches!(
-            grid.read_block(phantom_ptr, super::BlockKind::TableData),
+            grid.read_block(phantom_ptr, super::UserBlockKind::TableData),
             Err(super::GridError::Corrupt(_))
         ));
 
         grid.storage().set_misdirect_next_write(999);
         let misdir_ptr = grid
-            .write_block(super::BlockKind::TableData, b"misdirected-live")
+            .write_block(super::UserBlockKind::TableData, b"misdirected-live")
             .unwrap();
         assert!(matches!(
-            grid.read_block(misdir_ptr, super::BlockKind::TableData),
+            grid.read_block(misdir_ptr, super::UserBlockKind::TableData),
             Err(super::GridError::Corrupt(_))
         ));
     }
@@ -3598,7 +4206,7 @@ mod tests {
         let mut targets = Vec::new();
         for i in 0..5u8 {
             let ptr = grid
-                .write_block(super::BlockKind::TableData, &[i; 256])
+                .write_block(super::UserBlockKind::TableData, &[i; 256])
                 .unwrap();
             targets.push(ptr);
         }
@@ -3706,11 +4314,11 @@ mod tests {
                 let roll = next_rng(&mut rng) % 100;
                 if roll < 38 {
                     let kind = match next_rng(&mut rng) % 5 {
-                        0 => super::BlockKind::Manifest,
-                        1 => super::BlockKind::TableIndex,
-                        2 => super::BlockKind::TableData,
-                        3 => super::BlockKind::Filter,
-                        _ => super::BlockKind::Forest,
+                        0 => super::UserBlockKind::Manifest,
+                        1 => super::UserBlockKind::TableIndex,
+                        2 => super::UserBlockKind::TableData,
+                        3 => super::UserBlockKind::Filter,
+                        _ => super::UserBlockKind::Forest,
                     };
                     let len = match next_rng(&mut rng) % 6 {
                         0 => 0,
@@ -3747,18 +4355,18 @@ mod tests {
                                 .working_blocks
                                 .insert(ptr.address, (kind, ptr, payload));
                         }
-                        Err(super::GridError::NoSpace) => {
+                        Err(super::GridWriteError::NoSpace) => {
                             assert!(
                                 grid.free_set().available_count()
                                     <= grid.free_set().chunk_count() as u64
                             );
                         }
-                        Err(super::GridError::Io(_)) => {
+                        Err(super::GridWriteError::Io(_)) => {
                             assert!(inject_io);
                             assert_eq!(grid.free_set().allocated_count(), alloc_before);
                         }
-                        Err(super::GridError::Corrupt(reason)) => {
-                            panic!("unexpected corruption: {reason}");
+                        Err(super::GridWriteError::NeedsRecovery) => {
+                            panic!("unexpected needs_recovery on write");
                         }
                     }
                 } else if roll < 58 && !model.working_blocks.is_empty() {
@@ -3805,7 +4413,7 @@ mod tests {
                             model.working_released.clear();
                             model.verify_grid_matches_durable(&grid);
                         }
-                        Err(super::GridError::Io(_)) => {
+                        Err(super::GridCheckpointError::Io(_)) => {
                             assert!(inject_io);
                             let crashed = grid.storage().reboot();
                             let reopened = super::Grid::open(crashed, file, capacity).unwrap();
@@ -3824,7 +4432,9 @@ mod tests {
                             model.verify_grid_matches_durable(&reopened);
                             grid = reopened;
                         }
-                        Err(other) => panic!("unexpected checkpoint error: {other}"),
+                        Err(super::GridCheckpointError::NeedsRecovery) => {
+                            panic!("unexpected needs_recovery before checkpoint");
+                        }
                     }
                 } else if roll < 88 {
                     let pending = grid.storage().pending_count(file);
@@ -3880,7 +4490,7 @@ mod tests {
             let storage = crate::storage::PosixStorage::open(&dir).unwrap();
             let mut grid = super::Grid::open(storage, file, capacity).unwrap();
             let ptr = grid
-                .write_block(super::BlockKind::TableData, &expected_payload)
+                .write_block(super::UserBlockKind::TableData, &expected_payload)
                 .unwrap();
             grid.checkpoint(Some(ptr)).unwrap();
             saved_pointer = ptr;
@@ -3898,7 +4508,7 @@ mod tests {
             assert_eq!(grid.sequence(), 2);
             assert_eq!(grid.user_root(), Some(saved_pointer));
             assert_eq!(
-                grid.read_block(saved_pointer, super::BlockKind::TableData)
+                grid.read_block(saved_pointer, super::UserBlockKind::TableData)
                     .unwrap(),
                 expected_payload
             );
@@ -3925,7 +4535,6 @@ mod tests {
             let err = super::GridError::Corrupt(reason);
             assert!(err.to_string().contains(&reason.to_string()));
         }
-        assert!(!super::GridError::NoSpace.to_string().is_empty());
         let io_err = crate::storage::StorageError::from_io(
             crate::storage::FileId::Reorg,
             crate::storage::Operation::Read,
@@ -3933,5 +4542,22 @@ mod tests {
         );
         let wrapped = super::GridError::from(io_err);
         assert_eq!(wrapped.to_string(), io_err.to_string());
+
+        assert!(!super::GridWriteError::NoSpace.to_string().is_empty());
+        assert!(!super::GridWriteError::NeedsRecovery.to_string().is_empty());
+        assert_eq!(
+            super::GridWriteError::from(io_err).to_string(),
+            io_err.to_string()
+        );
+
+        assert!(
+            !super::GridCheckpointError::NeedsRecovery
+                .to_string()
+                .is_empty()
+        );
+        assert_eq!(
+            super::GridCheckpointError::from(io_err).to_string(),
+            io_err.to_string()
+        );
     }
 }
