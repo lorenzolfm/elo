@@ -147,8 +147,6 @@ impl NonNullOutPoint {
         NonNullOutPoint(outpoint)
     }
 
-    #[cfg(fuzzing)]
-    #[cfg_attr(false, mutants::skip)]
     pub(crate) fn outpoint(self) -> OutPoint {
         self.0
     }

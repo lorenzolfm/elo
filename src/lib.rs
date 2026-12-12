@@ -20,6 +20,7 @@ mod transaction;
 mod transport;
 mod utreexo;
 mod utxo;
+mod utxo_forest;
 
 #[cfg(test)]
 mod fixtures;
