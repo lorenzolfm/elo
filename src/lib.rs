@@ -16,6 +16,7 @@ mod protocol;
 mod script;
 mod serialize;
 mod storage;
+mod swiftsync;
 mod transaction;
 mod transport;
 mod utxo;
