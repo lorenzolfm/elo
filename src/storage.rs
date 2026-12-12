@@ -3058,9 +3058,15 @@ pub(crate) mod test_support {
         ) -> Result<(), super::StorageError> {
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(file, super::Operation::Read)?;
-            let bytes = disk
-                .file_opt(file)
-                .map_or_else(Vec::new, SimFile::materialized);
+            let owned;
+            let bytes: &[u8] = match disk.file_opt(file) {
+                None => &[],
+                Some(sim) if sim.pending.is_empty() => sim.durable.as_slice(),
+                Some(sim) => {
+                    owned = sim.materialized();
+                    owned.as_slice()
+                }
+            };
             for (index, sector) in out.iter_mut().enumerate() {
                 let offset = ((start_sector as usize) + index) * super::SECTOR_SIZE;
                 let end = offset + super::SECTOR_SIZE;

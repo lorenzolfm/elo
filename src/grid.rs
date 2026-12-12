@@ -1593,7 +1593,7 @@ impl<S: crate::storage::Storage> Grid<S> {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "Storage slice 3 grid accessor is not yet wired to main"
@@ -1735,6 +1735,36 @@ impl<S: crate::storage::Storage> Grid<S> {
             verify_block_sectors(&sectors, pointer, ExpectedBlockKind::User(expected_kind))
                 .map_err(GridError::Corrupt)?;
         Ok(extract_block_payload(&sectors, header.payload_len as usize))
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "Storage slice 3 grid read is not yet wired to main"
+        )
+    )]
+    pub(crate) fn read_user_block(
+        &self,
+        pointer: BlockPointer,
+    ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
+        let sectors = read_block_sectors(
+            &self.storage,
+            self.file,
+            self.block_count_max,
+            pointer.address,
+        )?;
+        let header = verify_block_sectors(&sectors, pointer, ExpectedBlockKind::AnyUser)
+            .map_err(GridError::Corrupt)?;
+        const { assert!(usize::BITS >= u32::BITS) };
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        let payload = extract_block_payload(&sectors, payload_len);
+        match header.kind {
+            BlockKind::User(kind) => Ok((kind, payload)),
+            BlockKind::FreeSet => {
+                unreachable!("ExpectedBlockKind::AnyUser rejects FreeSet")
+            }
+        }
     }
 
     #[cfg_attr(
@@ -2442,9 +2472,15 @@ pub(crate) mod sim {
             assert!(!out.is_empty());
             let mut state = self.lock_state();
             state.maybe_fail(file, crate::storage::Operation::Read)?;
-            let bytes = state
-                .file(file)
-                .map_or_else(Vec::new, SimFile::materialized);
+            let owned;
+            let bytes: &[u8] = match state.file(file) {
+                None => &[],
+                Some(sim_file) if sim_file.pending.is_empty() => sim_file.durable.as_slice(),
+                Some(sim_file) => {
+                    owned = sim_file.materialized();
+                    owned.as_slice()
+                }
+            };
             for (index, sector) in out.iter_mut().enumerate() {
                 let offset = ((start_sector as usize) + index) * crate::storage::SECTOR_SIZE;
                 let end = offset + crate::storage::SECTOR_SIZE;
@@ -4551,6 +4587,46 @@ mod tests {
         assert_eq!(
             super::GridCheckpointError::from(io_err).to_string(),
             io_err.to_string()
+        );
+    }
+
+    #[test]
+    fn read_user_block_returns_kind_and_rejects_free_set_or_bitrot() {
+        let file = crate::storage::FileId::Reorg;
+        let capacity = 16u64;
+        let mut grid = super::Grid::open(super::sim::SimStorage::new(), file, capacity).unwrap();
+        let data_ptr = grid
+            .write_block(super::UserBlockKind::TableData, b"table-data")
+            .unwrap();
+        let index_ptr = grid
+            .write_block(super::UserBlockKind::TableIndex, b"table-index")
+            .unwrap();
+        grid.checkpoint(Some(data_ptr)).unwrap();
+
+        assert_eq!(
+            grid.read_user_block(data_ptr),
+            Ok((super::UserBlockKind::TableData, b"table-data".to_vec()))
+        );
+        assert_eq!(
+            grid.read_user_block(index_ptr),
+            Ok((super::UserBlockKind::TableIndex, b"table-index".to_vec()))
+        );
+        let free_set_ptr = grid.free_set_pointers()[0];
+        assert_eq!(
+            grid.read_user_block(free_set_ptr),
+            Err(super::GridError::Corrupt(
+                super::GridCorruptReason::BlockKindMismatch
+            ))
+        );
+
+        let corrupt_disk = grid.storage().reboot();
+        corrupt_disk.corrupt_block_bit(file, data_ptr.address, super::BLOCK_HEADER_SIZE, 0);
+        let corrupt_grid = super::Grid::open(corrupt_disk, file, capacity).unwrap();
+        assert_eq!(
+            corrupt_grid.read_user_block(data_ptr),
+            Err(super::GridError::Corrupt(
+                super::GridCorruptReason::BlockChecksumMismatch
+            ))
         );
     }
 }
