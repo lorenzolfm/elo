@@ -13,7 +13,7 @@ pub(crate) const PACKET_EXPANSION: usize = LENGTH_LEN + HEADER_LEN + TAG_LEN;
 pub(crate) const PACKET_CONTENTS_MAX: usize = (1 << 24) - 1;
 const IGNORE_BIT: u8 = 0x80;
 pub(crate) const REKEY_INTERVAL: std::num::NonZeroU32 =
-    std::num::NonZeroU32::MIN.saturating_add(223);
+    std::num::NonZeroU32::new(224).expect("REKEY_INTERVAL is non-zero");
 const SALT_PREFIX: &[u8] = b"bitcoin_v2_shared_secret";
 const CHACHA20_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 const POLY1305_PADDING: [u8; POLY1305_BLOCK_LEN] = [0u8; POLY1305_BLOCK_LEN];
@@ -77,12 +77,14 @@ pub(crate) struct Nonce96 {
 pub(crate) struct ChaCha20 {
     input: [u32; 12],
     buffer: [u8; BLOCK_LEN],
-    buf_left: usize,
+    buffer_left: usize,
 }
 
 fn key_to_words(key: &[u8; KEY_LEN]) -> [u32; 8] {
     let mut words = [0u32; 8];
-    let (chunks, _) = key.as_chunks::<4>();
+    let (chunks, remainder) = key.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(chunks.len(), words.len());
     for (word, chunk) in words.iter_mut().zip(chunks) {
         *word = u32::from_le_bytes(*chunk);
     }
@@ -109,7 +111,7 @@ impl ChaCha20 {
         let mut cipher = Self {
             input: [0u32; 12],
             buffer: [0u8; BLOCK_LEN],
-            buf_left: 0,
+            buffer_left: 0,
         };
         cipher.set_key(key);
         cipher
@@ -120,7 +122,7 @@ impl ChaCha20 {
         self.input[..8].copy_from_slice(&words);
         self.input[8..].fill(0);
         self.buffer.fill(0);
-        self.buf_left = 0;
+        self.buffer_left = 0;
     }
 
     pub(crate) fn seek(&mut self, nonce: Nonce96, block_counter: u32) {
@@ -129,7 +131,8 @@ impl ChaCha20 {
         self.input[9] = nonce.first;
         self.input[10] = u32::from_le_bytes([b0, b1, b2, b3]);
         self.input[11] = u32::from_le_bytes([b4, b5, b6, b7]);
-        self.buf_left = 0;
+        self.buffer.fill(0);
+        self.buffer_left = 0;
     }
 
     fn next_block(&mut self) -> [u8; BLOCK_LEN] {
@@ -165,7 +168,9 @@ impl ChaCha20 {
         }
 
         let mut out = [0u8; BLOCK_LEN];
-        let (out_words, _) = out.as_chunks_mut::<4>();
+        let (out_words, remainder) = out.as_chunks_mut::<4>();
+        assert!(remainder.is_empty());
+        assert_eq!(out_words.len(), state.len());
         for ((dst, final_word), init_word) in out_words.iter_mut().zip(state).zip(initial) {
             *dst = final_word.wrapping_add(init_word).to_le_bytes();
         }
@@ -180,10 +185,11 @@ impl ChaCha20 {
     }
 
     pub(crate) fn keystream(&mut self, mut out: &mut [u8]) {
-        let reuse = self.buf_left.min(out.len());
-        let start = BLOCK_LEN - self.buf_left;
+        assert!(self.buffer_left < BLOCK_LEN);
+        let reuse = self.buffer_left.min(out.len());
+        let start = BLOCK_LEN - self.buffer_left;
         out[..reuse].copy_from_slice(&self.buffer[start..start + reuse]);
-        self.buf_left -= reuse;
+        self.buffer_left -= reuse;
         out = &mut out[reuse..];
 
         let (blocks, tail) = out.as_chunks_mut::<BLOCK_LEN>();
@@ -194,13 +200,16 @@ impl ChaCha20 {
         if !tail.is_empty() {
             self.buffer = self.next_block();
             tail.copy_from_slice(&self.buffer[..tail.len()]);
-            self.buf_left = BLOCK_LEN - tail.len();
+            self.buffer_left = BLOCK_LEN - tail.len();
         }
+        assert!(self.buffer_left < BLOCK_LEN);
     }
 
     fn crypt_same_len(&mut self, mut input: &[u8], mut output: &mut [u8]) {
-        let reuse = self.buf_left.min(input.len());
-        let start = BLOCK_LEN - self.buf_left;
+        assert_eq!(input.len(), output.len());
+        assert!(self.buffer_left < BLOCK_LEN);
+        let reuse = self.buffer_left.min(input.len());
+        let start = BLOCK_LEN - self.buffer_left;
         for ((dst, src), ks) in output[..reuse]
             .iter_mut()
             .zip(&input[..reuse])
@@ -208,12 +217,14 @@ impl ChaCha20 {
         {
             *dst = *src ^ *ks;
         }
-        self.buf_left -= reuse;
+        self.buffer_left -= reuse;
         input = &input[reuse..];
         output = &mut output[reuse..];
 
         let (in_blocks, in_tail) = input.as_chunks::<BLOCK_LEN>();
         let (out_blocks, out_tail) = output.as_chunks_mut::<BLOCK_LEN>();
+        assert_eq!(in_blocks.len(), out_blocks.len());
+        assert_eq!(in_tail.len(), out_tail.len());
         for (out_block, in_block) in out_blocks.iter_mut().zip(in_blocks) {
             let ks = self.next_block();
             for ((dst, src), ks_byte) in out_block.iter_mut().zip(in_block).zip(ks) {
@@ -226,8 +237,9 @@ impl ChaCha20 {
             for ((dst, src), ks_byte) in out_tail.iter_mut().zip(in_tail).zip(&self.buffer) {
                 *dst = *src ^ *ks_byte;
             }
-            self.buf_left = BLOCK_LEN - in_tail.len();
+            self.buffer_left = BLOCK_LEN - in_tail.len();
         }
+        assert!(self.buffer_left < BLOCK_LEN);
     }
 
     pub(crate) fn crypt(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
@@ -379,6 +391,7 @@ impl Poly1305 {
     }
 
     pub(crate) fn update(&mut self, mut msg: &[u8]) {
+        assert!(self.leftover < POLY1305_BLOCK_LEN);
         if self.leftover != 0 {
             let want = (POLY1305_BLOCK_LEN - self.leftover).min(msg.len());
             self.buffer[self.leftover..self.leftover + want].copy_from_slice(&msg[..want]);
@@ -399,9 +412,11 @@ impl Poly1305 {
 
         self.buffer[..tail.len()].copy_from_slice(tail);
         self.leftover = tail.len();
+        assert!(self.leftover < POLY1305_BLOCK_LEN);
     }
 
     pub(crate) fn finalize(mut self) -> [u8; TAG_LEN] {
+        assert!(self.leftover < POLY1305_BLOCK_LEN);
         if self.leftover != 0 {
             self.buffer[self.leftover] = 1;
             self.buffer[self.leftover + 1..].fill(0);
@@ -442,6 +457,12 @@ impl Poly1305 {
         h3 &= !mask;
         h4 &= !mask;
 
+        assert!(h0 < (1 << 26));
+        assert!(h1 < (1 << 26));
+        assert!(h2 < (1 << 26));
+        assert!(h3 < (1 << 26));
+        assert!(h4 < (1 << 26));
+
         let h = u128::from(h0)
             + (u128::from(h1) << 26)
             + (u128::from(h2) << 52)
@@ -452,8 +473,12 @@ impl Poly1305 {
 }
 
 fn compute_tag(chacha20: &mut ChaCha20, aad: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
+    assert_eq!(chacha20.input[8], 0);
+    assert_eq!(chacha20.buffer_left, 0);
     let mut first_block = [0u8; BLOCK_LEN];
     chacha20.keystream(&mut first_block);
+    assert_eq!(chacha20.input[8], 1);
+    assert_eq!(chacha20.buffer_left, 0);
     let mut poly_key = [0u8; KEY_LEN];
     poly_key.copy_from_slice(&first_block[..KEY_LEN]);
 
@@ -467,8 +492,8 @@ fn compute_tag(chacha20: &mut ChaCha20, aad: &[u8], ciphertext: &[u8]) -> [u8; T
     poly1305.update(&POLY1305_PADDING[..cipher_pad]);
 
     let mut lengths = [0u8; TAG_LEN];
-    let aad_len = aad.len() as u64;
-    let cipher_len = ciphertext.len() as u64;
+    let aad_len = u64::try_from(aad.len()).expect("usize fits in u64");
+    let cipher_len = u64::try_from(ciphertext.len()).expect("usize fits in u64");
     lengths[..8].copy_from_slice(&aad_len.to_le_bytes());
     lengths[8..].copy_from_slice(&cipher_len.to_le_bytes());
     poly1305.update(&lengths);
@@ -526,7 +551,9 @@ impl AeadChaCha20Poly1305 {
             });
         }
         let (ciphertext, tag_out) = cipher.split_at_mut(plain_len);
+        assert_eq!(tag_out.len(), TAG_LEN);
         let (ct1, ct2) = ciphertext.split_at_mut(plain1.len());
+        assert_eq!(ct2.len(), plain2.len());
         self.chacha20.seek(nonce, 1);
         self.chacha20.crypt_same_len(plain1, ct1);
         self.chacha20.crypt_same_len(plain2, ct2);
@@ -563,12 +590,14 @@ impl AeadChaCha20Poly1305 {
             });
         }
         let (ciphertext, tag_in) = cipher.split_at(plain_len);
+        assert_eq!(tag_in.len(), TAG_LEN);
         self.chacha20.seek(nonce, 0);
         let expected_tag = compute_tag(&mut self.chacha20, aad, ciphertext);
         if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
             return Err(Error::AuthenticationFailed);
         }
         let (ct1, ct2) = ciphertext.split_at(plain1.len());
+        assert_eq!(ct2.len(), plain2.len());
         self.chacha20.crypt_same_len(ct1, plain1);
         self.chacha20.crypt_same_len(ct2, plain2);
         Ok(())
@@ -606,12 +635,16 @@ impl FsChaCha20 {
     }
 
     fn advance_chunk(&mut self) {
+        assert!(self.chunk_counter < self.rekey_interval.get());
         self.chunk_counter += 1;
         if self.chunk_counter == self.rekey_interval.get() {
             let mut new_key = [0u8; KEY_LEN];
             self.chacha20.keystream(&mut new_key);
             self.chacha20.set_key(&new_key);
-            self.rekey_counter = self.rekey_counter.wrapping_add(1);
+            self.rekey_counter = self
+                .rekey_counter
+                .checked_add(1)
+                .expect("rekey counter overflow");
             self.chacha20.seek(
                 Nonce96 {
                     first: 0,
@@ -621,6 +654,7 @@ impl FsChaCha20 {
             );
             self.chunk_counter = 0;
         }
+        assert!(self.chunk_counter < self.rekey_interval.get());
     }
 
     fn crypt_array<const N: usize>(&mut self, input: &[u8; N]) -> [u8; N] {
@@ -663,22 +697,25 @@ impl FsChaCha20Poly1305 {
     }
 
     fn next_packet(&mut self) {
+        assert!(self.packet_counter < self.rekey_interval.get());
         self.packet_counter += 1;
         if self.packet_counter == self.rekey_interval.get() {
-            let mut one_block = [0u8; BLOCK_LEN];
+            let mut new_key = [0u8; KEY_LEN];
             self.aead.keystream(
                 Nonce96 {
                     first: u32::MAX,
                     second: self.rekey_counter,
                 },
-                &mut one_block,
+                &mut new_key,
             );
-            let mut new_key = [0u8; KEY_LEN];
-            new_key.copy_from_slice(&one_block[..KEY_LEN]);
             self.aead.set_key(&new_key);
             self.packet_counter = 0;
-            self.rekey_counter = self.rekey_counter.wrapping_add(1);
+            self.rekey_counter = self
+                .rekey_counter
+                .checked_add(1)
+                .expect("rekey counter overflow");
         }
+        assert!(self.packet_counter < self.rekey_interval.get());
     }
 
     pub(crate) fn encrypt(
@@ -697,6 +734,8 @@ impl FsChaCha20Poly1305 {
         aad: &[u8],
         cipher: &mut [u8],
     ) -> Result<(), Error> {
+        assert!(self.packet_counter < self.rekey_interval.get());
+        assert_ne!(self.packet_counter, u32::MAX);
         self.aead.encrypt_split(
             plain1,
             plain2,
@@ -727,6 +766,8 @@ impl FsChaCha20Poly1305 {
         plain1: &mut [u8],
         plain2: &mut [u8],
     ) -> Result<(), Error> {
+        assert!(self.packet_counter < self.rekey_interval.get());
+        assert_ne!(self.packet_counter, u32::MAX);
         let result = self.aead.decrypt_split(
             cipher,
             aad,
@@ -737,7 +778,7 @@ impl FsChaCha20Poly1305 {
             plain1,
             plain2,
         );
-        if !matches!(result, Err(Error::LengthMismatch { .. })) {
+        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
             self.next_packet();
         }
         result
@@ -790,13 +831,22 @@ pub(crate) enum Role {
     expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacketKind {
+    Genuine,
+    Decoy,
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
+)]
 pub(crate) struct SessionKeys {
     pub(crate) initiator_l: [u8; KEY_LEN],
     pub(crate) initiator_p: [u8; KEY_LEN],
     pub(crate) responder_l: [u8; KEY_LEN],
     pub(crate) responder_p: [u8; KEY_LEN],
-    pub(crate) send_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
-    pub(crate) recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
+    pub(crate) initiator_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
+    pub(crate) responder_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
     pub(crate) session_id: [u8; SESSION_ID_LEN],
 }
 
@@ -808,7 +858,6 @@ impl SessionKeys {
     pub(crate) fn derive(
         shared_secret: &[u8; KEY_LEN],
         network: crate::chainparams::Network,
-        role: Role,
     ) -> Self {
         let mut salt = [0u8; SALT_PREFIX.len() + crate::chainparams::MAGIC_SIZE];
         salt[..SALT_PREFIX.len()].copy_from_slice(SALT_PREFIX);
@@ -822,26 +871,31 @@ impl SessionKeys {
         let terminators = hkdf.expand_32(b"garbage_terminators");
         let session_id = hkdf.expand_32(b"session_id");
 
-        let mut initiator_terminator = [0u8; GARBAGE_TERMINATOR_LEN];
-        let mut responder_terminator = [0u8; GARBAGE_TERMINATOR_LEN];
-        initiator_terminator.copy_from_slice(&terminators[..GARBAGE_TERMINATOR_LEN]);
-        responder_terminator.copy_from_slice(&terminators[GARBAGE_TERMINATOR_LEN..]);
-
-        let (send_garbage_terminator, recv_garbage_terminator) = match role {
-            Role::Initiator => (initiator_terminator, responder_terminator),
-            Role::Responder => (responder_terminator, initiator_terminator),
-        };
+        let mut initiator_garbage_terminator = [0u8; GARBAGE_TERMINATOR_LEN];
+        let mut responder_garbage_terminator = [0u8; GARBAGE_TERMINATOR_LEN];
+        initiator_garbage_terminator.copy_from_slice(&terminators[..GARBAGE_TERMINATOR_LEN]);
+        responder_garbage_terminator.copy_from_slice(&terminators[GARBAGE_TERMINATOR_LEN..]);
 
         Self {
             initiator_l,
             initiator_p,
             responder_l,
             responder_p,
-            send_garbage_terminator,
-            recv_garbage_terminator,
+            initiator_garbage_terminator,
+            responder_garbage_terminator,
             session_id,
         }
     }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecvState {
+    AwaitingLength,
+    AwaitingPayload { contents_len: usize },
 }
 
 #[cfg_attr(
@@ -853,6 +907,7 @@ pub(crate) struct Bip324Cipher {
     recv_l: FsChaCha20,
     send_p: FsChaCha20Poly1305,
     recv_p: FsChaCha20Poly1305,
+    recv_state: RecvState,
     session_id: [u8; SESSION_ID_LEN],
     send_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
     recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
@@ -868,23 +923,34 @@ impl Bip324Cipher {
         network: crate::chainparams::Network,
         role: Role,
     ) -> Self {
-        let keys = SessionKeys::derive(shared_secret, network, role);
+        let keys = SessionKeys::derive(shared_secret, network);
         Self::from_session_keys(&keys, role)
     }
 
     pub(crate) fn from_session_keys(keys: &SessionKeys, role: Role) -> Self {
-        let (send_l_key, send_p_key, recv_l_key, recv_p_key) = match role {
+        let (
+            send_l_key,
+            send_p_key,
+            recv_l_key,
+            recv_p_key,
+            send_garbage_terminator,
+            recv_garbage_terminator,
+        ) = match role {
             Role::Initiator => (
                 &keys.initiator_l,
                 &keys.initiator_p,
                 &keys.responder_l,
                 &keys.responder_p,
+                keys.initiator_garbage_terminator,
+                keys.responder_garbage_terminator,
             ),
             Role::Responder => (
                 &keys.responder_l,
                 &keys.responder_p,
                 &keys.initiator_l,
                 &keys.initiator_p,
+                keys.responder_garbage_terminator,
+                keys.initiator_garbage_terminator,
             ),
         };
         Self {
@@ -892,9 +958,10 @@ impl Bip324Cipher {
             recv_l: FsChaCha20::new(recv_l_key, REKEY_INTERVAL),
             send_p: FsChaCha20Poly1305::new(send_p_key, REKEY_INTERVAL),
             recv_p: FsChaCha20Poly1305::new(recv_p_key, REKEY_INTERVAL),
+            recv_state: RecvState::AwaitingLength,
             session_id: keys.session_id,
-            send_garbage_terminator: keys.send_garbage_terminator,
-            recv_garbage_terminator: keys.recv_garbage_terminator,
+            send_garbage_terminator,
+            recv_garbage_terminator,
         }
     }
 
@@ -914,9 +981,11 @@ impl Bip324Cipher {
         &mut self,
         contents: &[u8],
         aad: &[u8],
-        ignore: bool,
+        kind: PacketKind,
         output: &mut [u8],
     ) -> Result<(), Error> {
+        assert_eq!(self.send_l.chunk_counter, self.send_p.packet_counter);
+        assert_eq!(self.send_l.rekey_counter, self.send_p.rekey_counter);
         if contents.len() > PACKET_CONTENTS_MAX {
             return Err(Error::ContentsTooLong {
                 length: contents.len(),
@@ -930,16 +999,33 @@ impl Bip324Cipher {
             });
         }
         let (len_out, aead_out) = output.split_at_mut(LENGTH_LEN);
-        let [l0, l1, l2, ..] = (contents.len() as u64).to_le_bytes();
+        let [l0, l1, l2, l3] = u32::try_from(contents.len())
+            .expect("PACKET_CONTENTS_MAX fits in u32")
+            .to_le_bytes();
+        assert_eq!(l3, 0);
         let enc_len = self.send_l.crypt_array(&[l0, l1, l2]);
         len_out.copy_from_slice(&enc_len);
-        let header = [if ignore { IGNORE_BIT } else { 0 }];
-        self.send_p.encrypt_split(&header, contents, aad, aead_out)
+        let header = [match kind {
+            PacketKind::Genuine => 0,
+            PacketKind::Decoy => IGNORE_BIT,
+        }];
+        self.send_p
+            .encrypt_split(&header, contents, aad, aead_out)
+            .expect("output length was checked");
+        assert_eq!(self.send_l.chunk_counter, self.send_p.packet_counter);
+        assert_eq!(self.send_l.rekey_counter, self.send_p.rekey_counter);
+        Ok(())
     }
 
     pub(crate) fn decrypt_length(&mut self, input: &[u8; LENGTH_LEN]) -> usize {
+        assert_eq!(self.recv_state, RecvState::AwaitingLength);
+        assert_eq!(self.recv_l.chunk_counter, self.recv_p.packet_counter);
+        assert_eq!(self.recv_l.rekey_counter, self.recv_p.rekey_counter);
         let [b0, b1, b2] = self.recv_l.crypt_array(input);
-        u32::from_le_bytes([b0, b1, b2, 0]) as usize
+        let len = usize::try_from(u32::from_le_bytes([b0, b1, b2, 0])).expect("u32 fits in usize");
+        assert!(len <= PACKET_CONTENTS_MAX);
+        self.recv_state = RecvState::AwaitingPayload { contents_len: len };
+        len
     }
 
     pub(crate) fn decrypt(
@@ -947,11 +1033,29 @@ impl Bip324Cipher {
         input: &[u8],
         aad: &[u8],
         contents: &mut [u8],
-    ) -> Result<bool, Error> {
+    ) -> Result<PacketKind, Error> {
+        let RecvState::AwaitingPayload { contents_len } = self.recv_state else {
+            panic!("decrypt called before decrypt_length");
+        };
+        if contents.len() != contents_len {
+            return Err(Error::LengthMismatch {
+                expected: contents_len,
+                actual: contents.len(),
+            });
+        }
         let mut header = [0u8; HEADER_LEN];
-        self.recv_p
-            .decrypt_split(input, aad, &mut header, contents)?;
-        Ok((header[0] & IGNORE_BIT) != 0)
+        let result = self.recv_p.decrypt_split(input, aad, &mut header, contents);
+        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
+            self.recv_state = RecvState::AwaitingLength;
+            assert_eq!(self.recv_l.chunk_counter, self.recv_p.packet_counter);
+            assert_eq!(self.recv_l.rekey_counter, self.recv_p.rekey_counter);
+        }
+        result?;
+        Ok(if (header[0] & IGNORE_BIT) != 0 {
+            PacketKind::Decoy
+        } else {
+            PacketKind::Genuine
+        })
     }
 }
 
@@ -998,7 +1102,7 @@ pub(crate) mod fuzz {
         let tamper_pos = usize::from(take_byte(&mut cursor));
         let tamper_bit = 1u8 << (take_byte(&mut cursor) & 7);
         let rekey_raw = u32::from((take_byte(&mut cursor) & 7) + 1);
-        let rekey_interval = std::num::NonZeroU32::MIN.saturating_add(rekey_raw - 1);
+        let rekey_interval = std::num::NonZeroU32::new(rekey_raw).expect("rekey_raw is in 1..=8");
         let key = take_array::<{ super::KEY_LEN }>(&mut cursor);
         let nonce = super::Nonce96 {
             first: take_u32(&mut cursor),
@@ -1007,7 +1111,7 @@ pub(crate) mod fuzz {
         let aad_len = usize::from(take_byte(&mut cursor));
         let aad = take_slice(&mut cursor, aad_len);
         let split_byte = usize::from(take_byte(&mut cursor));
-        let plain = cursor;
+        let plain = &cursor[..cursor.len().min(super::PACKET_CONTENTS_MAX)];
         let split_at = if plain.is_empty() {
             0
         } else {
@@ -1123,7 +1227,11 @@ pub(crate) mod fuzz {
             2 => crate::chainparams::Network::Signet,
             _ => crate::chainparams::Network::Regtest,
         };
-        let ignore = (flags & 0x40) != 0;
+        let kind = if (flags & 0x40) != 0 {
+            super::PacketKind::Decoy
+        } else {
+            super::PacketKind::Genuine
+        };
         let (send_role, recv_role) = if (flags & 0x80) != 0 {
             (super::Role::Initiator, super::Role::Responder)
         } else {
@@ -1144,7 +1252,7 @@ pub(crate) mod fuzz {
         );
 
         let mut packet = vec![0u8; plain.len() + super::PACKET_EXPANSION];
-        assert_eq!(sender.encrypt(plain, aad, ignore, &mut packet), Ok(()));
+        assert_eq!(sender.encrypt(plain, aad, kind, &mut packet), Ok(()));
 
         let mut enc_len = [0u8; super::LENGTH_LEN];
         enc_len.copy_from_slice(&packet[..super::LENGTH_LEN]);
@@ -1154,11 +1262,11 @@ pub(crate) mod fuzz {
         let mut dec_contents = vec![0u8; dec_len];
         assert_eq!(
             receiver.decrypt(&packet[super::LENGTH_LEN..], aad, &mut dec_contents),
-            Ok(ignore)
+            Ok(kind)
         );
         assert_eq!(dec_contents, plain);
 
-        let _ = tamper_receiver.decrypt_length(&enc_len);
+        assert_eq!(tamper_receiver.decrypt_length(&enc_len), plain.len());
         let mut bad_payload = packet[super::LENGTH_LEN..].to_vec();
         let payload_idx = tamper_pos % bad_payload.len();
         bad_payload[payload_idx] ^= tamper_bit;
@@ -1474,20 +1582,24 @@ mod tests {
             super::Role::Initiator
         };
 
-        let keys =
-            super::SessionKeys::derive(&shared_secret, crate::chainparams::Network::Mainnet, role);
+        let keys = super::SessionKeys::derive(&shared_secret, crate::chainparams::Network::Mainnet);
         assert_eq!(keys.initiator_l, hex_array(v.mid_initiator_l));
         assert_eq!(keys.initiator_p, hex_array(v.mid_initiator_p));
         assert_eq!(keys.responder_l, hex_array(v.mid_responder_l));
         assert_eq!(keys.responder_p, hex_array(v.mid_responder_p));
-        assert_eq!(
-            keys.send_garbage_terminator,
-            hex_array(v.mid_send_garbage_terminator)
-        );
-        assert_eq!(
-            keys.recv_garbage_terminator,
-            hex_array(v.mid_recv_garbage_terminator)
-        );
+        let (expected_init_term, expected_resp_term) = if v.in_initiating {
+            (
+                hex_array(v.mid_send_garbage_terminator),
+                hex_array(v.mid_recv_garbage_terminator),
+            )
+        } else {
+            (
+                hex_array(v.mid_recv_garbage_terminator),
+                hex_array(v.mid_send_garbage_terminator),
+            )
+        };
+        assert_eq!(keys.initiator_garbage_terminator, expected_init_term);
+        assert_eq!(keys.responder_garbage_terminator, expected_resp_term);
         assert_eq!(keys.session_id, hex_array(v.out_session_id));
 
         let mut sender = super::Bip324Cipher::from_shared_secret(
@@ -1498,17 +1610,20 @@ mod tests {
         assert_eq!(sender.session_id(), &keys.session_id);
         assert_eq!(
             sender.send_garbage_terminator(),
-            &keys.send_garbage_terminator
+            &hex_array(v.mid_send_garbage_terminator)
         );
         assert_eq!(
             sender.recv_garbage_terminator(),
-            &keys.recv_garbage_terminator
+            &hex_array(v.mid_recv_garbage_terminator)
         );
 
         let mut dummies = Vec::with_capacity(v.in_idx as usize);
         for _ in 0..v.in_idx {
             let mut dummy = [0u8; super::PACKET_EXPANSION];
-            assert_eq!(sender.encrypt(&[], &[], true, &mut dummy), Ok(()));
+            assert_eq!(
+                sender.encrypt(&[], &[], super::PacketKind::Decoy, &mut dummy),
+                Ok(())
+            );
             dummies.push(dummy);
         }
 
@@ -1518,10 +1633,15 @@ mod tests {
             contents.extend_from_slice(&unit);
         }
         let aad = crate::fixtures::hex(v.in_aad);
+        let kind = if v.in_ignore {
+            super::PacketKind::Decoy
+        } else {
+            super::PacketKind::Genuine
+        };
 
         let mut ciphertext = vec![0u8; contents.len() + super::PACKET_EXPANSION];
         assert_eq!(
-            sender.encrypt(&contents, &aad, v.in_ignore, &mut ciphertext),
+            sender.encrypt(&contents, &aad, kind, &mut ciphertext),
             Ok(())
         );
 
@@ -1553,7 +1673,7 @@ mod tests {
             assert_eq!(receiver.decrypt_length(&enc_len), 0);
             assert_eq!(
                 receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []),
-                Ok(true)
+                Ok(super::PacketKind::Decoy)
             );
         }
 
@@ -1563,7 +1683,7 @@ mod tests {
         let mut decrypted = vec![0u8; dec_len];
         assert_eq!(
             receiver.decrypt(&ciphertext[super::LENGTH_LEN..], &aad, &mut decrypted),
-            Ok(v.in_ignore)
+            Ok(kind)
         );
         assert_eq!(decrypted, contents);
 
@@ -1575,13 +1695,16 @@ mod tests {
             );
             for dummy in &dummies {
                 let d_len: [u8; super::LENGTH_LEN] = dummy[..super::LENGTH_LEN].try_into().unwrap();
-                let _ = bad_receiver.decrypt_length(&d_len);
-                let _ = bad_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []);
+                assert_eq!(bad_receiver.decrypt_length(&d_len), 0);
+                assert_eq!(
+                    bad_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []),
+                    Ok(super::PacketKind::Decoy)
+                );
             }
             let mut bad_payload = ciphertext[super::LENGTH_LEN..].to_vec();
             let last = bad_payload.len() - 1;
             bad_payload[last] ^= 1;
-            let _ = bad_receiver.decrypt_length(&enc_len);
+            assert_eq!(bad_receiver.decrypt_length(&enc_len), contents.len());
             assert_eq!(
                 bad_receiver.decrypt(&bad_payload, &aad, &mut decrypted),
                 Err(super::Error::AuthenticationFailed)
@@ -1592,12 +1715,33 @@ mod tests {
                 crate::chainparams::Network::Mainnet,
                 role,
             );
-            for dummy in &dummies {
-                let d_len: [u8; super::LENGTH_LEN] = dummy[..super::LENGTH_LEN].try_into().unwrap();
-                let _ = wrong_side.decrypt_length(&d_len);
-                let _ = wrong_side.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []);
+            let mut peer_sender = super::Bip324Cipher::from_shared_secret(
+                &shared_secret,
+                crate::chainparams::Network::Mainnet,
+                peer_role,
+            );
+            for _ in 0..v.in_idx {
+                let mut peer_dummy = [0u8; super::PACKET_EXPANSION];
+                assert_eq!(
+                    peer_sender.encrypt(&[], &[], super::PacketKind::Decoy, &mut peer_dummy),
+                    Ok(())
+                );
+                let d_len: [u8; super::LENGTH_LEN] =
+                    peer_dummy[..super::LENGTH_LEN].try_into().unwrap();
+                assert_eq!(wrong_side.decrypt_length(&d_len), 0);
+                assert_eq!(
+                    wrong_side.decrypt(&peer_dummy[super::LENGTH_LEN..], &[], &mut []),
+                    Ok(super::PacketKind::Decoy)
+                );
             }
-            let _ = wrong_side.decrypt_length(&enc_len);
+            let mut peer_pkt = vec![0u8; contents.len() + super::PACKET_EXPANSION];
+            assert_eq!(
+                peer_sender.encrypt(&contents, &aad, kind, &mut peer_pkt),
+                Ok(())
+            );
+            let peer_enc_len: [u8; super::LENGTH_LEN] =
+                peer_pkt[..super::LENGTH_LEN].try_into().unwrap();
+            assert_eq!(wrong_side.decrypt_length(&peer_enc_len), contents.len());
             assert_eq!(
                 wrong_side.decrypt(&ciphertext[super::LENGTH_LEN..], &aad, &mut decrypted),
                 Err(super::Error::AuthenticationFailed)
@@ -1612,10 +1756,13 @@ mod tests {
             );
             for dummy in &dummies {
                 let d_len: [u8; super::LENGTH_LEN] = dummy[..super::LENGTH_LEN].try_into().unwrap();
-                let _ = aad_receiver.decrypt_length(&d_len);
-                let _ = aad_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []);
+                assert_eq!(aad_receiver.decrypt_length(&d_len), 0);
+                assert_eq!(
+                    aad_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []),
+                    Ok(super::PacketKind::Decoy)
+                );
             }
-            let _ = aad_receiver.decrypt_length(&enc_len);
+            assert_eq!(aad_receiver.decrypt_length(&enc_len), contents.len());
             assert_eq!(
                 aad_receiver.decrypt(&ciphertext[super::LENGTH_LEN..], &extra_aad, &mut decrypted),
                 Err(super::Error::AuthenticationFailed)
@@ -1632,10 +1779,13 @@ mod tests {
                 for dummy in &dummies {
                     let d_len: [u8; super::LENGTH_LEN] =
                         dummy[..super::LENGTH_LEN].try_into().unwrap();
-                    let _ = flip_receiver.decrypt_length(&d_len);
-                    let _ = flip_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []);
+                    assert_eq!(flip_receiver.decrypt_length(&d_len), 0);
+                    assert_eq!(
+                        flip_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []),
+                        Ok(super::PacketKind::Decoy)
+                    );
                 }
-                let _ = flip_receiver.decrypt_length(&enc_len);
+                assert_eq!(flip_receiver.decrypt_length(&enc_len), contents.len());
                 assert_eq!(
                     flip_receiver.decrypt(
                         &ciphertext[super::LENGTH_LEN..],
@@ -1652,13 +1802,36 @@ mod tests {
                     crate::chainparams::Network::Mainnet,
                     peer_role,
                 );
+                let mut early_sender = super::Bip324Cipher::from_shared_secret(
+                    &shared_secret,
+                    crate::chainparams::Network::Mainnet,
+                    role,
+                );
                 for dummy in &dummies[..dummies.len() - 1] {
+                    let mut early_dummy = [0u8; super::PACKET_EXPANSION];
+                    assert_eq!(
+                        early_sender.encrypt(&[], &[], super::PacketKind::Decoy, &mut early_dummy),
+                        Ok(())
+                    );
                     let d_len: [u8; super::LENGTH_LEN] =
                         dummy[..super::LENGTH_LEN].try_into().unwrap();
-                    let _ = wrong_idx_receiver.decrypt_length(&d_len);
-                    let _ = wrong_idx_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []);
+                    assert_eq!(wrong_idx_receiver.decrypt_length(&d_len), 0);
+                    assert_eq!(
+                        wrong_idx_receiver.decrypt(&dummy[super::LENGTH_LEN..], &[], &mut []),
+                        Ok(super::PacketKind::Decoy)
+                    );
                 }
-                let _ = wrong_idx_receiver.decrypt_length(&enc_len);
+                let mut early_pkt = vec![0u8; contents.len() + super::PACKET_EXPANSION];
+                assert_eq!(
+                    early_sender.encrypt(&contents, &aad, kind, &mut early_pkt),
+                    Ok(())
+                );
+                let early_enc_len: [u8; super::LENGTH_LEN] =
+                    early_pkt[..super::LENGTH_LEN].try_into().unwrap();
+                assert_eq!(
+                    wrong_idx_receiver.decrypt_length(&early_enc_len),
+                    contents.len()
+                );
                 assert_eq!(
                     wrong_idx_receiver.decrypt(
                         &ciphertext[super::LENGTH_LEN..],
@@ -2773,18 +2946,29 @@ mod tests {
     #[test]
     fn bip324_cipher_bounds_and_networks() {
         let secret = [0x55u8; super::KEY_LEN];
-        let mainnet = super::SessionKeys::derive(
-            &secret,
-            crate::chainparams::Network::Mainnet,
-            super::Role::Initiator,
-        );
-        let signet = super::SessionKeys::derive(
-            &secret,
-            crate::chainparams::Network::Signet,
-            super::Role::Initiator,
-        );
+        let mainnet = super::SessionKeys::derive(&secret, crate::chainparams::Network::Mainnet);
+        let signet = super::SessionKeys::derive(&secret, crate::chainparams::Network::Signet);
         assert_ne!(mainnet.session_id, signet.session_id);
         assert_ne!(mainnet.initiator_l, signet.initiator_l);
+
+        let initiator = super::Bip324Cipher::from_session_keys(&mainnet, super::Role::Initiator);
+        let responder = super::Bip324Cipher::from_session_keys(&mainnet, super::Role::Responder);
+        assert_eq!(
+            initiator.send_garbage_terminator(),
+            &mainnet.initiator_garbage_terminator
+        );
+        assert_eq!(
+            initiator.recv_garbage_terminator(),
+            &mainnet.responder_garbage_terminator
+        );
+        assert_eq!(
+            responder.send_garbage_terminator(),
+            &mainnet.responder_garbage_terminator
+        );
+        assert_eq!(
+            responder.recv_garbage_terminator(),
+            &mainnet.initiator_garbage_terminator
+        );
 
         let mut cipher = super::Bip324Cipher::from_shared_secret(
             &secret,
@@ -2793,7 +2977,7 @@ mod tests {
         );
         let mut short_out = [0u8; super::PACKET_EXPANSION - 1];
         assert_eq!(
-            cipher.encrypt(&[], &[], false, &mut short_out),
+            cipher.encrypt(&[], &[], super::PacketKind::Genuine, &mut short_out),
             Err(super::Error::LengthMismatch {
                 expected: super::PACKET_EXPANSION,
                 actual: super::PACKET_EXPANSION - 1,
@@ -2803,25 +2987,129 @@ mod tests {
         let oversized = vec![0u8; super::PACKET_CONTENTS_MAX + 1];
         let mut dummy = [0u8; 0];
         assert_eq!(
-            cipher.encrypt(&oversized, &[], false, &mut dummy),
+            cipher.encrypt(&oversized, &[], super::PacketKind::Genuine, &mut dummy),
             Err(super::Error::ContentsTooLong {
                 length: super::PACKET_CONTENTS_MAX + 1,
             })
         );
+
+        let mut peer = super::Bip324Cipher::from_shared_secret(
+            &secret,
+            crate::chainparams::Network::Regtest,
+            super::Role::Responder,
+        );
+        let mut packet = [0u8; super::PACKET_EXPANSION + 3];
+        assert_eq!(
+            cipher.encrypt(&[1, 2, 3], &[], super::PacketKind::Genuine, &mut packet),
+            Ok(())
+        );
+        let enc_len: [u8; super::LENGTH_LEN] = packet[..super::LENGTH_LEN].try_into().unwrap();
+        assert_eq!(peer.decrypt_length(&enc_len), 3);
+
+        let mut wrong_contents = [0u8; 2];
+        assert_eq!(
+            peer.decrypt(&packet[super::LENGTH_LEN..], &[], &mut wrong_contents),
+            Err(super::Error::LengthMismatch {
+                expected: 3,
+                actual: 2,
+            })
+        );
+        let mut right_contents = [0u8; 3];
+        assert_eq!(
+            peer.decrypt(
+                &packet[super::LENGTH_LEN..packet.len() - 1],
+                &[],
+                &mut right_contents,
+            ),
+            Err(super::Error::LengthMismatch {
+                expected: 3 + super::HEADER_LEN + super::TAG_LEN,
+                actual: 3 + super::HEADER_LEN + super::TAG_LEN - 1,
+            })
+        );
+        assert_eq!(
+            peer.decrypt(&packet[super::LENGTH_LEN..], &[], &mut right_contents),
+            Ok(super::PacketKind::Genuine)
+        );
+        assert_eq!(right_contents, [1, 2, 3]);
+
+        let mut second_packet = [0u8; super::PACKET_EXPANSION + 2];
+        assert_eq!(
+            cipher.encrypt(&[4, 5], &[], super::PacketKind::Decoy, &mut second_packet),
+            Ok(())
+        );
+        let enc_len2: [u8; super::LENGTH_LEN] =
+            second_packet[..super::LENGTH_LEN].try_into().unwrap();
+        assert_eq!(peer.decrypt_length(&enc_len2), 2);
+        let mut bad_payload = second_packet[super::LENGTH_LEN..].to_vec();
+        bad_payload[0] ^= 1;
+        let mut second_contents = [0u8; 2];
+        assert_eq!(
+            peer.decrypt(&bad_payload, &[], &mut second_contents),
+            Err(super::Error::AuthenticationFailed)
+        );
+
+        let mut third_packet = [0u8; super::PACKET_EXPANSION + 1];
+        assert_eq!(
+            cipher.encrypt(&[9], &[], super::PacketKind::Genuine, &mut third_packet),
+            Ok(())
+        );
+        let enc_len3: [u8; super::LENGTH_LEN] =
+            third_packet[..super::LENGTH_LEN].try_into().unwrap();
+        assert_eq!(peer.decrypt_length(&enc_len3), 1);
+        let mut third_contents = [0u8; 1];
+        assert_eq!(
+            peer.decrypt(&third_packet[super::LENGTH_LEN..], &[], &mut third_contents),
+            Ok(super::PacketKind::Genuine)
+        );
+        assert_eq!(third_contents, [9]);
+    }
+
+    #[test]
+    #[should_panic(expected = "decrypt called before decrypt_length")]
+    fn bip324_decrypt_before_decrypt_length_panics() {
+        let secret = [0x66u8; super::KEY_LEN];
+        let mut receiver = super::Bip324Cipher::from_shared_secret(
+            &secret,
+            crate::chainparams::Network::Regtest,
+            super::Role::Responder,
+        );
+        let mut contents = [0u8; 0];
+        let _ = receiver.decrypt(
+            &[0u8; super::HEADER_LEN + super::TAG_LEN],
+            &[],
+            &mut contents,
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn bip324_decrypt_length_twice_panics() {
+        let secret = [0x66u8; super::KEY_LEN];
+        let mut receiver = super::Bip324Cipher::from_shared_secret(
+            &secret,
+            crate::chainparams::Network::Regtest,
+            super::Role::Responder,
+        );
+        let _ = receiver.decrypt_length(&[0u8; super::LENGTH_LEN]);
+        let _ = receiver.decrypt_length(&[0u8; super::LENGTH_LEN]);
     }
 
     #[test]
     fn bip324_header_ignores_reserved_bits() {
         let secret = [0x77u8; super::KEY_LEN];
-        let keys = super::SessionKeys::derive(
-            &secret,
-            crate::chainparams::Network::Mainnet,
-            super::Role::Initiator,
-        );
+        let keys = super::SessionKeys::derive(&secret, crate::chainparams::Network::Mainnet);
+        let mut raw_l = super::FsChaCha20::new(&keys.initiator_l, super::REKEY_INTERVAL);
         let mut raw_p = super::FsChaCha20Poly1305::new(&keys.initiator_p, super::REKEY_INTERVAL);
         let mut receiver = super::Bip324Cipher::from_session_keys(&keys, super::Role::Responder);
 
-        for (header_byte, expected_ignore) in [(0x7fu8, false), (0x80u8, true), (0xffu8, true)] {
+        for (header_byte, expected_kind) in [
+            (0x7fu8, super::PacketKind::Genuine),
+            (0x80u8, super::PacketKind::Decoy),
+            (0xffu8, super::PacketKind::Decoy),
+        ] {
+            let mut enc_len = [0u8; super::LENGTH_LEN];
+            assert_eq!(raw_l.crypt(&[2, 0, 0], &mut enc_len), Ok(()));
+            assert_eq!(receiver.decrypt_length(&enc_len), 2);
             let mut aead_ct = [0u8; 1 + 2 + super::TAG_LEN];
             assert_eq!(
                 raw_p.encrypt_split(&[header_byte], &[0xaa, 0xbb], &[], &mut aead_ct),
@@ -2830,7 +3118,7 @@ mod tests {
             let mut contents = [0u8; 2];
             assert_eq!(
                 receiver.decrypt(&aead_ct, &[], &mut contents),
-                Ok(expected_ignore)
+                Ok(expected_kind)
             );
             assert_eq!(contents, [0xaa, 0xbb]);
         }
