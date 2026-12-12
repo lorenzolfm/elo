@@ -89,9 +89,10 @@ impl AssumeValid {
             let low = hex_nibble(low_byte)?;
             *slot = (high << 4) + low;
         }
-        if out == [0; 32] {
+        if out == ZERO_HASH {
             return Some(AssumeValid(None));
         }
+        assert_ne!(out, ZERO_HASH);
         Some(AssumeValid(Some(
             bitcoin_hashes::sha256d::Hash::from_byte_array(out),
         )))
@@ -103,7 +104,7 @@ impl AssumeValid {
 
     #[cfg(test)]
     pub(crate) fn block(hash: bitcoin_hashes::sha256d::Hash) -> AssumeValid {
-        assert_ne!(*hash.as_byte_array(), [0; 32]);
+        assert_ne!(*hash.as_byte_array(), ZERO_HASH);
         AssumeValid(Some(hash))
     }
 

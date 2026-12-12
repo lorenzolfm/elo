@@ -110,8 +110,9 @@ impl Event<'_> {
                 line.field("height", block.height());
                 line.field("hash", block.hash_display());
                 line.field("transactions", block.transactions_count());
-                if block.scripts_skipped() {
-                    line.field("scripts", "skipped");
+                match block.script_check() {
+                    crate::utxo::ScriptCheck::Verify => {}
+                    crate::utxo::ScriptCheck::Skip => line.field("scripts", "skipped"),
                 }
             }
             Event::Metrics { address } => line.field("address", address),
@@ -417,7 +418,7 @@ mod tests {
                 .unwrap();
         let (skipped_block, rest) = skipped_chain.connect_blocks(&skipped_checked, &[]).unwrap();
         assert!(rest.is_empty());
-        assert!(skipped_block.scripts_skipped());
+        assert_eq!(skipped_block.script_check(), crate::utxo::ScriptCheck::Skip);
         let skipped_expected = format!(
             "level=info event=block peer=127.0.0.1:18444 height=1 hash={} transactions=1 scripts=skipped",
             skipped_block.hash_display()

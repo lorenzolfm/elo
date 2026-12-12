@@ -433,15 +433,14 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                 rpc_cookie = Some(std::path::PathBuf::from(path));
                 args = rest;
             }
-            [flag, rest @ ..]
-                if flag
-                    .to_str()
-                    .is_some_and(|text| text.starts_with("--assumevalid=")) =>
-            {
+            [flag, rest @ ..] if flag.as_encoded_bytes().starts_with(b"--assumevalid=") => {
                 if assume_valid.is_some() {
                     return None;
                 }
-                let value = flag.to_str()?.strip_prefix("--assumevalid=")?;
+                let value = flag
+                    .to_str()?
+                    .strip_prefix("--assumevalid=")
+                    .expect("matched --assumevalid= prefix");
                 assume_valid = Some(elo::chainparams::AssumeValid::parse(value)?);
                 args = rest;
             }

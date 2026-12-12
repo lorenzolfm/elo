@@ -90,6 +90,7 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScriptCheck {
     Verify,
@@ -100,7 +101,7 @@ pub(crate) enum ScriptCheck {
 pub struct ConnectedBlock {
     position: crate::chain::BlockPosition,
     transactions_count: std::num::NonZeroUsize,
-    scripts_skipped: bool,
+    script_check: ScriptCheck,
 }
 
 impl ConnectedBlock {
@@ -122,8 +123,8 @@ impl ConnectedBlock {
         self.transactions_count
     }
 
-    pub(crate) fn scripts_skipped(&self) -> bool {
-        self.scripts_skipped
+    pub(crate) fn script_check(&self) -> ScriptCheck {
+        self.script_check
     }
 }
 
@@ -445,7 +446,7 @@ impl UtxoSet {
         Ok(ConnectedBlock {
             position,
             transactions_count: block.transactions_count(),
-            scripts_skipped: script_check == ScriptCheck::Skip,
+            script_check,
         })
     }
 
@@ -5061,7 +5062,7 @@ mod tests {
             .clone()
             .connect_block(&ok_block, super::ScriptCheck::Verify, |_| prev_mtp)
             .unwrap();
-        assert!(!verified.scripts_skipped());
+        assert_eq!(verified.script_check(), super::ScriptCheck::Verify);
 
         let bad_sig_block = build_checked_block(
             regtest,
@@ -5083,7 +5084,7 @@ mod tests {
             .clone()
             .connect_block(&bad_sig_block, super::ScriptCheck::Skip, |_| prev_mtp)
             .unwrap();
-        assert!(skipped.scripts_skipped());
+        assert_eq!(skipped.script_check(), super::ScriptCheck::Skip);
 
         let missing_inputs = build_checked_block(
             regtest,

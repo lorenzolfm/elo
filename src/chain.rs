@@ -61,6 +61,54 @@ pub(crate) struct BlockchainInfo {
     pub(crate) chain_work: crate::pow::Work,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssumeValidState {
+    Disabled,
+    Pending(bitcoin_hashes::sha256d::Hash),
+    Matched {
+        hash: bitcoin_hashes::sha256d::Hash,
+        height: std::num::NonZeroUsize,
+    },
+}
+
+impl AssumeValidState {
+    fn from_config(assume_valid: crate::chainparams::AssumeValid) -> AssumeValidState {
+        match assume_valid.hash() {
+            Some(hash) => AssumeValidState::Pending(hash),
+            None => AssumeValidState::Disabled,
+        }
+    }
+
+    fn reset(self) -> AssumeValidState {
+        match self {
+            AssumeValidState::Disabled => AssumeValidState::Disabled,
+            AssumeValidState::Pending(hash) | AssumeValidState::Matched { hash, .. } => {
+                AssumeValidState::Pending(hash)
+            }
+        }
+    }
+
+    fn observe_header(
+        &mut self,
+        height: std::num::NonZeroUsize,
+        header: &crate::block::BlockHeader,
+    ) {
+        if let AssumeValidState::Pending(hash) = *self
+            && header.hash() == hash
+        {
+            *self = AssumeValidState::Matched { hash, height };
+        }
+    }
+
+    fn truncate(&mut self, fork_height: usize) {
+        if let AssumeValidState::Matched { hash, height } = *self
+            && height.get() > fork_height
+        {
+            *self = AssumeValidState::Pending(hash);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ChainInner {
     id: ChainId,
@@ -72,8 +120,7 @@ struct ChainInner {
     connected_tx_counts: Vec<std::num::NonZeroU32>,
     blocks_connected: u64,
     blocks_scripts_skipped: u64,
-    assume_valid: crate::chainparams::AssumeValid,
-    assume_valid_height: Option<std::num::NonZeroUsize>,
+    assume_valid: AssumeValidState,
     work_min: crate::pow::Work,
     store: Option<crate::storage::HeaderStore>,
 }
@@ -218,7 +265,7 @@ impl Chain {
         Chain::wrap(ChainInner::from_id(
             ChainId::next(),
             network,
-            assume_valid,
+            AssumeValidState::from_config(assume_valid),
             crate::pow::chain_work_min(network),
         ))
     }
@@ -232,7 +279,7 @@ impl Chain {
         Chain::wrap(ChainInner::from_id(
             ChainId::next(),
             network,
-            assume_valid,
+            AssumeValidState::from_config(assume_valid),
             work_min,
         ))
     }
@@ -447,7 +494,12 @@ impl ChainInner {
         assume_valid: crate::chainparams::AssumeValid,
     ) -> Result<ChainInner, crate::storage::OpenError> {
         let (mut store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
-        let mut chain = ChainInner::from_id(ChainId::next(), network, assume_valid, work_min);
+        let mut chain = ChainInner::from_id(
+            ChainId::next(),
+            network,
+            AssumeValidState::from_config(assume_valid),
+            work_min,
+        );
         let Some((&first, rest)) = loaded.headers.split_first() else {
             return Err(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::Superblock,
@@ -491,8 +543,9 @@ impl ChainInner {
                     break;
                 };
                 chain.blocks_connected += 1;
-                if connected.scripts_skipped() {
-                    chain.blocks_scripts_skipped += 1;
+                match connected.script_check() {
+                    crate::utxo::ScriptCheck::Verify => {}
+                    crate::utxo::ScriptCheck::Skip => chain.blocks_scripts_skipped += 1,
                 }
             }
         }
@@ -528,8 +581,12 @@ impl ChainInner {
             return Ok(None);
         }
         assert_eq!(meta.first_out_num, self.utxo.next_out_num());
-        let Ok(connected) = self.connect_one(&checked) else {
-            return Ok(None);
+        let connected = match self.connect_one(&checked) {
+            Ok(connected) => connected,
+            Err(error) => {
+                assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
+                return Ok(None);
+            }
         };
         assert_eq!(
             self.utxo.next_out_num(),
@@ -546,9 +603,10 @@ impl ChainInner {
     fn from_id(
         id: ChainId,
         network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
+        assume_valid: AssumeValidState,
         work_min: crate::pow::Work,
     ) -> ChainInner {
+        assert!(!matches!(assume_valid, AssumeValidState::Matched { .. }));
         let genesis = network.genesis();
         let Some((_, work)) = crate::pow::proven(&genesis, network) else {
             panic!("the genesis of {network:?} has no proof of work");
@@ -564,7 +622,6 @@ impl ChainInner {
             blocks_connected: 0,
             blocks_scripts_skipped: 0,
             assume_valid,
-            assume_valid_height: None,
             work_min,
             store: None,
         }
@@ -579,7 +636,7 @@ impl ChainInner {
             assert_eq!(self.blocks_connected, 0);
             assert_eq!(self.blocks_scripts_skipped, 0);
             let network = self.network();
-            let assume_valid = self.assume_valid;
+            let assume_valid = self.assume_valid.reset();
             let stored_work_min = self.work_min;
             let mut store = self.store.take();
             if !self.below_tip.is_empty()
@@ -849,12 +906,7 @@ impl ChainInner {
         let count = headers.len();
         self.tip = self.below_tip[fork_height];
         self.below_tip.truncate(fork_height);
-        if self
-            .assume_valid_height
-            .is_some_and(|height| height.get() > fork_height)
-        {
-            self.assume_valid_height = None;
-        }
+        self.assume_valid.truncate(fork_height);
         self.work = work_at_fork;
         self.extend_store(headers, time_max, new_work);
         assert_eq!(self.tip.hash(), last_hash);
@@ -1090,13 +1142,9 @@ impl ChainInner {
         for header in headers {
             self.below_tip
                 .push(std::mem::replace(&mut self.tip, header));
-            if self.assume_valid_height.is_none()
-                && let Some(target) = self.assume_valid.hash()
-                && self.tip.hash() == target
-            {
-                self.assume_valid_height = std::num::NonZeroUsize::new(self.below_tip.len());
-                assert!(self.assume_valid_height.is_some());
-            }
+            let tip_height = std::num::NonZeroUsize::new(self.below_tip.len())
+                .expect("pushed header makes height nonzero");
+            self.assume_valid.observe_header(tip_height, &self.tip);
             stored_work = stored_work
                 .zip(crate::pow::work(self.tip.bits, network))
                 .map(|(sum, header_work)| sum.saturating_add(header_work));
@@ -1106,6 +1154,10 @@ impl ChainInner {
             assert!(
                 self.tip.time >= crate::pow::timewarp_time_min(network, self.ancestors_of_tip())
             );
+        }
+        if let AssumeValidState::Matched { hash, height } = self.assume_valid {
+            assert!(height.get() <= self.below_tip.len());
+            assert_eq!(self.header_at(height.get()).hash(), hash);
         }
         assert_eq!(stored_work, Some(self.work));
         let ancestors = self.ancestors_of_tip();
@@ -1199,13 +1251,17 @@ impl ChainInner {
     ) -> crate::utxo::ScriptCheck {
         assert!(height.get() <= self.below_tip.len());
         assert!(block_chain_work <= self.work);
-        let Some(assume_valid_hash) = self.assume_valid.hash() else {
-            assert_eq!(self.assume_valid_height, None);
+        if height.get() == self.below_tip.len() {
+            assert_eq!(block_chain_work, self.work);
+        }
+        let AssumeValidState::Matched {
+            hash: assume_valid_hash,
+            height: assume_valid_height,
+        } = self.assume_valid
+        else {
             return crate::utxo::ScriptCheck::Verify;
         };
-        let Some(assume_valid_height) = self.assume_valid_height else {
-            return crate::utxo::ScriptCheck::Verify;
-        };
+        assert!(assume_valid_height.get() <= self.below_tip.len());
         assert_eq!(
             self.header_at(assume_valid_height.get()).hash(),
             assume_valid_hash
@@ -1218,7 +1274,10 @@ impl ChainInner {
         }
         let work_above = self.work.minus(block_chain_work);
         let tip_block_work = self.stored_work(&self.tip);
-        if !crate::pow::exceeds_two_weeks_work(work_above, tip_block_work) {
+        if !crate::pow::exceeds_two_weeks_work(crate::pow::EquivalentTime {
+            work_above,
+            tip_block_work,
+        }) {
             return crate::utxo::ScriptCheck::Verify;
         }
         crate::utxo::ScriptCheck::Skip
@@ -1290,8 +1349,9 @@ impl ChainInner {
         let count = u64::try_from(1 + rest_connected.len()).expect("usize fits in u64");
         let skipped = std::iter::once(&first_connected)
             .chain(&rest_connected)
-            .fold(0_u64, |total, connected| {
-                total.saturating_add(u64::from(connected.scripts_skipped()))
+            .fold(0_u64, |total, connected| match connected.script_check() {
+                crate::utxo::ScriptCheck::Verify => total,
+                crate::utxo::ScriptCheck::Skip => total.saturating_add(1),
             });
         self.blocks_connected = self.blocks_connected.saturating_add(count);
         self.blocks_scripts_skipped = self.blocks_scripts_skipped.saturating_add(skipped);
@@ -2125,8 +2185,7 @@ mod tests {
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             blocks_connected: 0,
             blocks_scripts_skipped: 0,
-            assume_valid: network.default_assume_valid(),
-            assume_valid_height: None,
+            assume_valid: super::AssumeValidState::from_config(network.default_assume_valid()),
             work_min: crate::pow::chain_work_min(network),
             store: None,
         })
@@ -4964,7 +5023,11 @@ mod tests {
             let checked = checked_block_in(&all_met, height, block);
             let (connected, rest) = all_met.connect_blocks(&checked, &[]).unwrap();
             assert!(rest.is_empty());
-            assert_eq!(connected.scripts_skipped(), height <= 103, "{height}");
+            assert_eq!(
+                connected.script_check() == crate::utxo::ScriptCheck::Skip,
+                height <= 103,
+                "{height}"
+            );
         }
         assert_eq!(all_met.blocks_connected(), 104);
         assert_eq!(all_met.blocks_scripts_skipped(), 103);
@@ -4975,7 +5038,7 @@ mod tests {
         for (index, block) in blocks[..101].iter().enumerate() {
             let checked = checked_block_in(&above_assume, index + 1, block);
             let (connected, _) = above_assume.connect_blocks(&checked, &[]).unwrap();
-            assert!(connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
         }
         let checked_102 = checked_block_in(&above_assume, 102, &blocks[101]);
         assert_eq!(
@@ -4995,7 +5058,7 @@ mod tests {
         for (index, block) in blocks[..101].iter().enumerate() {
             let checked = checked_block_in(&not_in_headers, index + 1, block);
             let (connected, _) = not_in_headers.connect_blocks(&checked, &[]).unwrap();
-            assert!(!connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
         }
         let checked_102 = checked_block_in(&not_in_headers, 102, &blocks[101]);
         assert_eq!(
@@ -5015,7 +5078,7 @@ mod tests {
         for (index, block) in blocks[..101].iter().enumerate() {
             let checked = checked_block_in(&disabled, index + 1, block);
             let (connected, _) = disabled.connect_blocks(&checked, &[]).unwrap();
-            assert!(!connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
         }
         let checked_102 = checked_block_in(&disabled, 102, &blocks[101]);
         assert_eq!(
@@ -5040,7 +5103,7 @@ mod tests {
         for (index, block) in blocks[..101].iter().enumerate() {
             let checked = checked_block_in(&low_work, index + 1, block);
             let (connected, _) = low_work.connect_blocks(&checked, &[]).unwrap();
-            assert!(!connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
         }
         let checked_102 = checked_block_in(&low_work, 102, &blocks[101]);
         assert_eq!(
@@ -5056,7 +5119,7 @@ mod tests {
         for (index, block) in blocks[..101].iter().enumerate() {
             let checked = checked_block_in(&near_tip, index + 1, block);
             let (connected, _) = near_tip.connect_blocks(&checked, &[]).unwrap();
-            assert!(connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
         }
         let checked_102 = checked_block_in(&near_tip, 102, &blocks[101]);
         assert_eq!(
@@ -5073,8 +5136,26 @@ mod tests {
             .unwrap();
         let checked_102 = checked_block_in(&near_tip, 102, &blocks[101]);
         let (connected_102, _) = near_tip.connect_blocks(&checked_102, &[]).unwrap();
-        assert!(connected_102.scripts_skipped());
+        assert_eq!(connected_102.script_check(), crate::utxo::ScriptCheck::Skip);
         assert_eq!(near_tip.blocks_scripts_skipped(), 102);
+
+        let genesis_assume = crate::chainparams::AssumeValid::block(genesis.hash());
+        let mut at_genesis =
+            super::Chain::with_assume_valid_work_min(regtest, genesis_assume, total_work);
+        extend_all(&mut at_genesis, &headers);
+        for (index, block) in blocks[..101].iter().enumerate() {
+            let checked = checked_block_in(&at_genesis, index + 1, block);
+            let (connected, _) = at_genesis.connect_blocks(&checked, &[]).unwrap();
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
+        }
+        let checked_102 = checked_block_in(&at_genesis, 102, &blocks[101]);
+        assert_eq!(
+            at_genesis.connect_blocks(&checked_102, &[]),
+            Err(crate::utxo::ConnectError::Script(
+                crate::script::ScriptError::EvalFalse
+            ))
+        );
+        assert_eq!(at_genesis.blocks_scripts_skipped(), 0);
     }
 
     #[test]
@@ -5163,9 +5244,9 @@ mod tests {
         let (c102, c103_list) = stored
             .connect_blocks(&checked[101], &[&checked[102]])
             .unwrap();
-        assert!(c102.scripts_skipped());
+        assert_eq!(c102.script_check(), crate::utxo::ScriptCheck::Skip);
         assert_eq!(c103_list.len(), 1);
-        assert!(c103_list[0].scripts_skipped());
+        assert_eq!(c103_list[0].script_check(), crate::utxo::ScriptCheck::Skip);
         assert_eq!(stored.blocks_connected(), 103);
         assert_eq!(stored.blocks_scripts_skipped(), 103);
         drop(stored);
@@ -5255,7 +5336,7 @@ mod tests {
         for (index, block) in blocks.iter().enumerate() {
             let checked_block = checked_block_in(&reorg_at_assume, index + 1, block);
             let (connected, _) = reorg_at_assume.connect_blocks(&checked_block, &[]).unwrap();
-            assert!(connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
         }
         assert_eq!(reorg_at_assume.blocks_scripts_skipped(), 103);
 
@@ -5300,7 +5381,7 @@ mod tests {
             let (connected, _) = reorg_below_assume
                 .connect_blocks(&checked_block, &[])
                 .unwrap();
-            assert!(!connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
         }
         let checked_alt_102 = checked_block_in(&reorg_below_assume, 102, &alt_102);
         assert_eq!(
@@ -5311,8 +5392,41 @@ mod tests {
         );
         assert_eq!(reorg_below_assume.blocks_scripts_skipped(), 0);
 
+        let mut reorg_into_assume = super::Chain::with_assume_valid(regtest, assume_103);
+        extend_all(&mut reorg_into_assume, &headers[..101]);
+        extend_all(&mut reorg_into_assume, &alt_from_101[..3]);
+        let extended_into = reorg_into_assume
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&headers[101..2_101]),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            extended_into,
+            super::Extended::Reorged {
+                fork_height: 101,
+                ..
+            }
+        ));
+        reorg_into_assume
+            .extend(
+                crate::fixtures::headers_batch(&headers[2_101..]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        for (index, block) in blocks.iter().enumerate() {
+            let checked_block = checked_block_in(&reorg_into_assume, index + 1, block);
+            let (connected, _) = reorg_into_assume
+                .connect_blocks(&checked_block, &[])
+                .unwrap();
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
+        }
+        assert_eq!(reorg_into_assume.blocks_scripts_skipped(), 103);
+
         let mut restarted = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut restarted, &headers[..10]);
+        extend_all(&mut restarted, &headers[..104]);
         let high_work = crate::pow::Work::from_be_bytes({
             let mut bytes = [0; 32];
             bytes[30] = 1;
@@ -5320,12 +5434,34 @@ mod tests {
         });
         restarted.restart_if_below(high_work).unwrap();
         assert_eq!(restarted.tip().height(), 0);
-        extend_all(&mut restarted, &headers);
-        for (index, block) in blocks.iter().enumerate() {
+        extend_all(&mut restarted, &headers[..101]);
+        extend_all(&mut restarted, &alt_from_101);
+        for (index, block) in blocks[..101].iter().enumerate() {
             let checked_block = checked_block_in(&restarted, index + 1, block);
             let (connected, _) = restarted.connect_blocks(&checked_block, &[]).unwrap();
-            assert!(connected.scripts_skipped());
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
         }
-        assert_eq!(restarted.blocks_scripts_skipped(), 103);
+        let checked_alt_102 = checked_block_in(&restarted, 102, &alt_102);
+        assert_eq!(
+            restarted.connect_blocks(&checked_alt_102, &[]),
+            Err(crate::utxo::ConnectError::Script(
+                crate::script::ScriptError::EvalFalse
+            ))
+        );
+        assert_eq!(restarted.blocks_scripts_skipped(), 0);
+
+        let mut restarted_rematch = super::Chain::with_assume_valid(regtest, assume_103);
+        extend_all(&mut restarted_rematch, &headers[..10]);
+        restarted_rematch.restart_if_below(high_work).unwrap();
+        assert_eq!(restarted_rematch.tip().height(), 0);
+        extend_all(&mut restarted_rematch, &headers);
+        for (index, block) in blocks.iter().enumerate() {
+            let checked_block = checked_block_in(&restarted_rematch, index + 1, block);
+            let (connected, _) = restarted_rematch
+                .connect_blocks(&checked_block, &[])
+                .unwrap();
+            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
+        }
+        assert_eq!(restarted_rematch.blocks_scripts_skipped(), 103);
     }
 }

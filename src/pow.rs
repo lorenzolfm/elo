@@ -142,27 +142,37 @@ impl Work {
         Work { high, low }
     }
 
+    fn add_mod(self, other: Work, divisor: Work) -> (Work, bool) {
+        assert!(self < divisor);
+        assert!(other < divisor);
+        let (sum, overflow) = self.overflowing_add(other);
+        if overflow {
+            assert!(sum < divisor);
+            let reduced = sum.wrapping_sub(divisor);
+            assert!(reduced < divisor);
+            (reduced, true)
+        } else if sum >= divisor {
+            let reduced = sum.minus(divisor);
+            assert!(reduced < divisor);
+            (reduced, true)
+        } else {
+            assert!(sum < divisor);
+            (sum, false)
+        }
+    }
+
     fn scaled_spacing_quotient(self, divisor: Work) -> u64 {
         assert!(self < divisor);
         let mut quotient = 0_u64;
         let mut remainder = Work::ZERO;
         for shift in (0..TARGET_SPACING_BITS).rev() {
-            quotient *= 2;
-            let (doubled, overflow) = remainder.overflowing_add(remainder);
-            if overflow || doubled >= divisor {
-                remainder = doubled.wrapping_sub(divisor);
-                quotient += 1;
-            } else {
-                remainder = doubled;
-            }
+            let (next, carry) = remainder.add_mod(remainder, divisor);
+            remainder = next;
+            quotient = quotient * 2 + u64::from(carry);
             if (TARGET_SPACING_SECONDS >> shift) & 1 != 0 {
-                let (sum, overflow) = remainder.overflowing_add(self);
-                if overflow || sum >= divisor {
-                    remainder = sum.wrapping_sub(divisor);
-                    quotient += 1;
-                } else {
-                    remainder = sum;
-                }
+                let (next, carry) = remainder.add_mod(self, divisor);
+                remainder = next;
+                quotient += u64::from(carry);
             }
         }
         assert!(remainder < divisor);
@@ -487,9 +497,20 @@ pub(crate) fn chain_work_min(network: crate::chainparams::Network) -> Work {
     Work::from_be_bytes(network.chain_work_min())
 }
 
-pub(crate) fn block_proof_equivalent_time(work_above: Work, tip_block_work: Work) -> u64 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EquivalentTime {
+    pub(crate) work_above: Work,
+    pub(crate) tip_block_work: Work,
+}
+
+fn block_proof_equivalent_time(span: EquivalentTime) -> u64 {
+    let EquivalentTime {
+        work_above,
+        tip_block_work,
+    } = span;
     assert_ne!(tip_block_work, Work::ZERO);
     let (blocks, remainder) = work_above.divided_with_remainder(tip_block_work);
+    assert!(remainder < tip_block_work);
     if blocks.high != 0 {
         return u64::MAX;
     }
@@ -497,12 +518,19 @@ pub(crate) fn block_proof_equivalent_time(work_above: Work, tip_block_work: Work
         count.saturating_mul(TARGET_SPACING_SECONDS)
     });
     let fraction = remainder.scaled_spacing_quotient(tip_block_work);
-    whole.saturating_add(fraction)
+    let seconds = whole.saturating_add(fraction);
+    if work_above == Work::ZERO {
+        assert_eq!(seconds, 0);
+    }
+    if work_above >= tip_block_work {
+        assert!(seconds >= TARGET_SPACING_SECONDS);
+    }
+    seconds
 }
 
 #[must_use = "a dropped answer skips the two-week work check"]
-pub(crate) fn exceeds_two_weeks_work(work_above: Work, tip_block_work: Work) -> bool {
-    block_proof_equivalent_time(work_above, tip_block_work) > TWO_WEEKS_SECONDS
+pub(crate) fn exceeds_two_weeks_work(span: EquivalentTime) -> bool {
+    block_proof_equivalent_time(span) > TWO_WEEKS_SECONDS
 }
 
 #[cfg(any(test, fuzzing))]
@@ -1383,76 +1411,83 @@ mod tests {
 
     #[test]
     fn block_proof_equivalent_time_matches_core_formula_and_boundaries() {
+        let span = |work_above, tip_block_work| super::EquivalentTime {
+            work_above,
+            tip_block_work,
+        };
         let regtest_work = super::work(0x207f_ffff, crate::chainparams::Network::Regtest).unwrap();
         assert_eq!(regtest_work, super::Work { high: 0, low: 2 });
 
         assert_eq!(
-            super::block_proof_equivalent_time(super::Work::ZERO, regtest_work),
+            super::block_proof_equivalent_time(span(super::Work::ZERO, regtest_work)),
             0
         );
-        assert!(!super::exceeds_two_weeks_work(
+        assert!(!super::exceeds_two_weeks_work(span(
             super::Work::ZERO,
             regtest_work
-        ));
+        )));
 
         let exact_two_weeks = super::Work {
             high: 0,
             low: 2016 * 2,
         };
         assert_eq!(
-            super::block_proof_equivalent_time(exact_two_weeks, regtest_work),
+            super::block_proof_equivalent_time(span(exact_two_weeks, regtest_work)),
             1_209_600
         );
-        assert!(!super::exceeds_two_weeks_work(
+        assert!(!super::exceeds_two_weeks_work(span(
             exact_two_weeks,
             regtest_work
-        ));
+        )));
 
         let above_two_weeks = super::Work {
             high: 0,
             low: 2017 * 2,
         };
         assert_eq!(
-            super::block_proof_equivalent_time(above_two_weeks, regtest_work),
+            super::block_proof_equivalent_time(span(above_two_weeks, regtest_work)),
             1_210_200
         );
-        assert!(super::exceeds_two_weeks_work(above_two_weeks, regtest_work));
+        assert!(super::exceeds_two_weeks_work(span(
+            above_two_weeks,
+            regtest_work
+        )));
 
         let tip_1000 = super::Work { high: 0, low: 1000 };
         assert_eq!(
-            super::block_proof_equivalent_time(
+            super::block_proof_equivalent_time(span(
                 super::Work {
                     high: 0,
                     low: 2016 * 1000 + 1,
                 },
                 tip_1000
-            ),
+            )),
             1_209_600
         );
-        assert!(!super::exceeds_two_weeks_work(
+        assert!(!super::exceeds_two_weeks_work(span(
             super::Work {
                 high: 0,
                 low: 2016 * 1000 + 1,
             },
             tip_1000
-        ));
+        )));
         assert_eq!(
-            super::block_proof_equivalent_time(
+            super::block_proof_equivalent_time(span(
                 super::Work {
                     high: 0,
                     low: 2016 * 1000 + 2,
                 },
                 tip_1000
-            ),
+            )),
             1_209_601
         );
-        assert!(super::exceeds_two_weeks_work(
+        assert!(super::exceeds_two_weeks_work(span(
             super::Work {
                 high: 0,
                 low: 2016 * 1000 + 2,
             },
             tip_1000
-        ));
+        )));
 
         let high_divisor = super::Work {
             high: u128::MAX,
@@ -1463,7 +1498,7 @@ mod tests {
             low: 1,
         };
         assert_eq!(
-            super::block_proof_equivalent_time(high_rem, high_divisor),
+            super::block_proof_equivalent_time(span(high_rem, high_divisor)),
             450
         );
 
@@ -1476,7 +1511,7 @@ mod tests {
             low: (1 << 127) + 1,
         };
         assert_eq!(
-            super::block_proof_equivalent_time(carry_low_rem, near_max_divisor),
+            super::block_proof_equivalent_time(span(carry_low_rem, near_max_divisor)),
             300
         );
 
@@ -1489,22 +1524,25 @@ mod tests {
         assert!(overflow_carry);
 
         assert_eq!(
-            super::block_proof_equivalent_time(super::Work { high: 1, low: 0 }, super::Work::ONE),
+            super::block_proof_equivalent_time(span(
+                super::Work { high: 1, low: 0 },
+                super::Work::ONE
+            )),
             u64::MAX
         );
         assert_eq!(
-            super::block_proof_equivalent_time(
+            super::block_proof_equivalent_time(span(
                 super::Work {
                     high: 0,
                     low: u128::from(u64::MAX) + 1,
                 },
                 super::Work::ONE
-            ),
+            )),
             u64::MAX
         );
-        assert!(super::exceeds_two_weeks_work(
+        assert!(super::exceeds_two_weeks_work(span(
             super::Work { high: 1, low: 0 },
             super::Work::ONE
-        ));
+        )));
     }
 }
