@@ -29,6 +29,8 @@ pub mod rpc;
 mod script;
 pub mod script_pool;
 mod serialize;
+#[cfg(any(test, fuzzing))]
+mod sim;
 mod storage;
 mod swiftsync;
 mod transaction;
@@ -53,6 +55,7 @@ pub mod fuzz {
     pub use crate::protocol::fuzz::{headers, version};
     pub use crate::rpc::fuzz::rpc;
     pub use crate::serialize::fuzz::compact_size;
+    pub use crate::sim::fuzz::simulator;
     pub use crate::storage::fuzz::storage;
     pub use crate::swiftsync::fuzz::swiftsync;
     pub use crate::transport::fuzz::v2_frame;

@@ -1,0 +1,2851 @@
+pub(crate) const NODES_MAX: usize = 256;
+
+const _: () = assert!(NODES_MAX >= 1);
+
+pub(crate) const EVENTS_QUEUE_MAX: usize = 4_096;
+
+const _: () = assert!(EVENTS_QUEUE_MAX >= NODES_MAX);
+
+pub(crate) const ACTIONS_PER_STEP_MAX: usize = 64;
+
+const _: () = assert!(ACTIONS_PER_STEP_MAX >= OUTBOUND_AUTOMATIC_MAX);
+
+pub(crate) const OUTBOUND_AUTOMATIC_MAX: usize = 10;
+
+const _: () = assert!(OUTBOUND_AUTOMATIC_MAX == 10);
+
+pub(crate) const TOTAL_PEERS_MAX: usize = 18;
+
+const _: () = assert!(TOTAL_PEERS_MAX >= OUTBOUND_AUTOMATIC_MAX);
+
+pub(crate) const IN_FLIGHT_PER_PEER_MAX: usize = 16;
+
+const _: () = assert!(IN_FLIGHT_PER_PEER_MAX == 16);
+
+pub(crate) const HEADERS_PER_MESSAGE_MAX: u16 = 2_000;
+
+const _: () = assert!(HEADERS_PER_MESSAGE_MAX == 2_000);
+
+pub(crate) const BPS_SCALE: u16 = 10_000;
+
+const _: () = assert!(BPS_SCALE == 10_000);
+
+const MILLIS_PER_SECOND: u64 = 1_000;
+const MILLIS_PER_MINUTE: u64 = 60 * MILLIS_PER_SECOND;
+const MILLIS_PER_HOUR: u64 = 60 * MILLIS_PER_MINUTE;
+const MILLIS_PER_DAY: u64 = 24 * MILLIS_PER_HOUR;
+
+const _: () = assert!(MILLIS_PER_DAY == 86_400_000);
+
+const SPLITMIX_INCREMENT: u64 = 0x9e37_79b9_7f4a_7c15;
+const SPLITMIX_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
+const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+const DEFAULT_PEER_TIMEOUT: SimDuration = SimDuration::from_secs(30);
+const DEFAULT_POLL_INTERVAL: SimDuration = SimDuration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SimDuration(u64);
+
+impl SimDuration {
+    pub(crate) const fn from_millis(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    pub(crate) const fn from_secs(secs: u64) -> Self {
+        Self(secs.saturating_mul(MILLIS_PER_SECOND))
+    }
+
+    pub(crate) const fn from_mins(mins: u64) -> Self {
+        Self(mins.saturating_mul(MILLIS_PER_MINUTE))
+    }
+
+    pub(crate) const fn from_hours(hours: u64) -> Self {
+        Self(hours.saturating_mul(MILLIS_PER_HOUR))
+    }
+
+    pub(crate) const fn from_days(days: u64) -> Self {
+        Self(days.saturating_mul(MILLIS_PER_DAY))
+    }
+
+    pub(crate) const fn as_millis(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SimTime(u64);
+
+impl SimTime {
+    pub(crate) const ZERO: Self = Self(0);
+
+    pub(crate) const fn from_millis(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    pub(crate) const fn as_millis(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn saturating_add(self, duration: SimDuration) -> Self {
+        Self(self.0.saturating_add(duration.0))
+    }
+
+    pub(crate) const fn saturating_sub(self, earlier: Self) -> SimDuration {
+        SimDuration(self.0.saturating_sub(earlier.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SimRng {
+    state: u64,
+}
+
+impl SimRng {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(SPLITMIX_INCREMENT);
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(SPLITMIX_MUL_1);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(SPLITMIX_MUL_2);
+        mixed ^ (mixed >> 31)
+    }
+
+    pub(crate) fn gen_range(&mut self, bound: u64) -> u64 {
+        if bound <= 1 {
+            return 0;
+        }
+        self.next_u64() % bound
+    }
+
+    pub(crate) fn gen_index(&mut self, len: usize) -> usize {
+        let Ok(bound) = u64::try_from(len) else {
+            return 0;
+        };
+        let pick = self.gen_range(bound);
+        usize::try_from(pick).unwrap_or(0)
+    }
+
+    pub(crate) fn chance_bps(&mut self, bps: u16) -> bool {
+        if bps == 0 {
+            return false;
+        }
+        if bps >= BPS_SCALE {
+            return true;
+        }
+        self.gen_range(u64::from(BPS_SCALE)) < u64::from(bps)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TraceHash(u64);
+
+impl TraceHash {
+    fn new(seed: u64) -> Self {
+        let mut hasher = Self(FNV_OFFSET_BASIS);
+        hasher.mix_u64(seed);
+        hasher
+    }
+
+    fn mix_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    fn mix_u64(&mut self, value: u64) {
+        self.mix_bytes(&value.to_le_bytes());
+    }
+
+    fn mix_u8(&mut self, value: u8) {
+        self.mix_bytes(&[value]);
+    }
+
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PeerId(u64);
+
+impl PeerId {
+    pub(crate) const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum NetGroup {
+    Asn(u32),
+    Ipv4Prefix16([u8; 2]),
+    Ipv6Prefix32([u8; 4]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PeerRole {
+    OutboundFull,
+    BlockRelayOnly,
+    Feeler,
+    Manual,
+}
+
+impl PeerRole {
+    pub(crate) const fn is_automatic_outbound(self) -> bool {
+        matches!(self, Self::OutboundFull | Self::BlockRelayOnly)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimMessage {
+    GetHeaders { from_height: u64 },
+    Headers { tip_height: u64, count: u16 },
+    Ping(u64),
+    Pong(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerEvent {
+    Connected {
+        peer: PeerId,
+        addr: std::net::SocketAddr,
+        group: NetGroup,
+        role: PeerRole,
+        now: SimTime,
+    },
+    Message {
+        peer: PeerId,
+        message: SimMessage,
+        now: SimTime,
+    },
+    Tick {
+        now: SimTime,
+    },
+    Disconnected {
+        peer: PeerId,
+        now: SimTime,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerAction {
+    Dial {
+        addr: std::net::SocketAddr,
+        role: PeerRole,
+    },
+    Send {
+        peer: PeerId,
+        message: SimMessage,
+    },
+    Disconnect {
+        peer: PeerId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerBounds {
+    pub(crate) max_automatic_outbound: usize,
+    pub(crate) max_total_peers: usize,
+    pub(crate) max_in_flight_per_peer: usize,
+}
+
+impl PeerBounds {
+    pub(crate) const DEFAULT: Self = Self {
+        max_automatic_outbound: OUTBOUND_AUTOMATIC_MAX,
+        max_total_peers: TOTAL_PEERS_MAX,
+        max_in_flight_per_peer: IN_FLIGHT_PER_PEER_MAX,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectedPeerView {
+    pub(crate) peer: PeerId,
+    pub(crate) group: NetGroup,
+    pub(crate) role: PeerRole,
+    pub(crate) in_flight: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManagerSnapshot {
+    pub(crate) peers: Vec<ConnectedPeerView>,
+    pub(crate) best_tip_height: u64,
+}
+
+pub(crate) trait PeerManager {
+    fn handle(&mut self, event: PeerEvent, rng: &mut SimRng, actions: &mut Vec<PeerAction>);
+    fn snapshot(&self) -> ManagerSnapshot;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeBehavior {
+    Honest,
+    Silent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SimNodeConfig {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) group: NetGroup,
+    pub(crate) behavior: NodeBehavior,
+    pub(crate) reachable: bool,
+    pub(crate) initial_height: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SimConfig {
+    pub(crate) nodes: Vec<SimNodeConfig>,
+    pub(crate) latency_min: SimDuration,
+    pub(crate) latency_max: SimDuration,
+    pub(crate) tick_interval: SimDuration,
+    pub(crate) block_interval: Option<SimDuration>,
+    pub(crate) drop_bps: u16,
+    pub(crate) bounds: PeerBounds,
+    pub(crate) liveness_bound: SimDuration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimConfigError {
+    EmptyNodes,
+    TooManyNodes { count: usize, limit: usize },
+    DuplicateAddress(std::net::SocketAddr),
+    InvertedLatency,
+    ZeroTickInterval,
+    ZeroBlockInterval,
+    DropRateOutOfRange(u16),
+    InvalidBounds,
+    ZeroLivenessBound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InvariantViolation {
+    TooManyActions {
+        count: usize,
+        limit: usize,
+    },
+    TooManyAutomaticOutbound {
+        count: usize,
+        limit: usize,
+    },
+    TooManyTotalPeers {
+        count: usize,
+        limit: usize,
+    },
+    TooManyInFlight {
+        peer: PeerId,
+        count: usize,
+        limit: usize,
+    },
+    DuplicateAutomaticGroup {
+        group: NetGroup,
+        first: PeerId,
+        second: PeerId,
+    },
+    HonestTipStale {
+        expected_height: u64,
+        observed_height: u64,
+        stalled_for: SimDuration,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimError {
+    EventQueueFull,
+    Invariant(InvariantViolation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SimOutcome {
+    pub(crate) seed: u64,
+    pub(crate) steps: u64,
+    pub(crate) end_time: SimTime,
+    pub(crate) best_tip_height: u64,
+    pub(crate) connections_opened: u64,
+    pub(crate) connections_closed: u64,
+    pub(crate) messages_delivered: u64,
+    pub(crate) trace_hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimNode {
+    addr: std::net::SocketAddr,
+    group: NetGroup,
+    behavior: NodeBehavior,
+    reachable: bool,
+    chain_height: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetworkEvent {
+    ManagerTick,
+    DialResult {
+        addr: std::net::SocketAddr,
+        role: PeerRole,
+    },
+    DeliverToManager {
+        peer: PeerId,
+        message: SimMessage,
+    },
+    DeliverToNode {
+        peer: PeerId,
+        message: SimMessage,
+    },
+    DropPeer {
+        peer: PeerId,
+    },
+    MineHonestBlock,
+    SetNodeReachable {
+        addr: std::net::SocketAddr,
+        reachable: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduledEvent {
+    at: SimTime,
+    seq: u64,
+    event: NetworkEvent,
+}
+
+impl std::cmp::Ord for ScheduledEvent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.at
+            .cmp(&other.at)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl std::cmp::PartialOrd for ScheduledEvent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveConnection {
+    node_index: usize,
+}
+
+pub(crate) struct Simulation<M: PeerManager> {
+    seed: u64,
+    config: SimConfig,
+    rng: SimRng,
+    now: SimTime,
+    next_seq: u64,
+    next_peer_id: u64,
+    steps: u64,
+    connections_opened: u64,
+    connections_closed: u64,
+    messages_delivered: u64,
+    trace: TraceHash,
+    behind_since: Option<SimTime>,
+    nodes: Vec<SimNode>,
+    addr_to_node: std::collections::BTreeMap<std::net::SocketAddr, usize>,
+    connections: std::collections::BTreeMap<PeerId, LiveConnection>,
+    queue: std::collections::BinaryHeap<std::cmp::Reverse<ScheduledEvent>>,
+    manager: M,
+}
+
+impl<M: PeerManager> Simulation<M> {
+    pub(crate) fn new(seed: u64, config: SimConfig, manager: M) -> Result<Self, SimConfigError> {
+        validate_config(&config)?;
+        let mut nodes = Vec::with_capacity(config.nodes.len());
+        let mut addr_to_node = std::collections::BTreeMap::new();
+        for (index, node) in config.nodes.iter().enumerate() {
+            if addr_to_node.insert(node.addr, index).is_some() {
+                return Err(SimConfigError::DuplicateAddress(node.addr));
+            }
+            nodes.push(SimNode {
+                addr: node.addr,
+                group: node.group,
+                behavior: node.behavior,
+                reachable: node.reachable,
+                chain_height: node.initial_height,
+            });
+        }
+        let mut sim = Self {
+            seed,
+            config,
+            rng: SimRng::new(seed),
+            now: SimTime::ZERO,
+            next_seq: 0,
+            next_peer_id: 1,
+            steps: 0,
+            connections_opened: 0,
+            connections_closed: 0,
+            messages_delivered: 0,
+            trace: TraceHash::new(seed),
+            behind_since: None,
+            nodes,
+            addr_to_node,
+            connections: std::collections::BTreeMap::new(),
+            queue: std::collections::BinaryHeap::new(),
+            manager,
+        };
+        let first_tick = sim.config.tick_interval;
+        let _ = sim.schedule(
+            SimTime::ZERO.saturating_add(first_tick),
+            NetworkEvent::ManagerTick,
+        );
+        if let Some(block_interval) = sim.config.block_interval {
+            let _ = sim.schedule(
+                SimTime::ZERO.saturating_add(block_interval),
+                NetworkEvent::MineHonestBlock,
+            );
+        }
+        Ok(sim)
+    }
+
+    pub(crate) fn now(&self) -> SimTime {
+        self.now
+    }
+
+    pub(crate) fn manager(&self) -> &M {
+        &self.manager
+    }
+
+    pub(crate) fn schedule_reachability(
+        &mut self,
+        at: SimTime,
+        addr: std::net::SocketAddr,
+        reachable: bool,
+    ) -> Result<(), SimError> {
+        self.schedule(
+            at.max(self.now),
+            NetworkEvent::SetNodeReachable { addr, reachable },
+        )
+    }
+
+    pub(crate) fn schedule_disconnect(
+        &mut self,
+        at: SimTime,
+        peer: PeerId,
+    ) -> Result<(), SimError> {
+        self.schedule(at.max(self.now), NetworkEvent::DropPeer { peer })
+    }
+
+    pub(crate) fn step(&mut self) -> Result<bool, SimError> {
+        let Some(std::cmp::Reverse(item)) = self.queue.pop() else {
+            return Ok(false);
+        };
+        self.now = item.at;
+        self.steps = self.steps.saturating_add(1);
+        self.trace.mix_u64(item.at.as_millis());
+        self.trace.mix_u64(item.seq);
+
+        match item.event {
+            NetworkEvent::ManagerTick => {
+                self.trace.mix_u8(1);
+                let next_tick = self.now.saturating_add(self.config.tick_interval);
+                self.schedule(next_tick, NetworkEvent::ManagerTick)?;
+                self.dispatch_to_manager(PeerEvent::Tick { now: self.now })?;
+            }
+            NetworkEvent::DialResult { addr, role } => {
+                self.trace.mix_u8(2);
+                self.handle_dial_result(addr, role)?;
+            }
+            NetworkEvent::DeliverToManager { peer, message } => {
+                self.trace.mix_u8(3);
+                self.trace.mix_u64(peer.get());
+                if self.connections.contains_key(&peer) {
+                    self.messages_delivered = self.messages_delivered.saturating_add(1);
+                    self.dispatch_to_manager(PeerEvent::Message {
+                        peer,
+                        message,
+                        now: self.now,
+                    })?;
+                }
+            }
+            NetworkEvent::DeliverToNode { peer, message } => {
+                self.trace.mix_u8(4);
+                self.trace.mix_u64(peer.get());
+                self.handle_node_message(peer, message)?;
+            }
+            NetworkEvent::DropPeer { peer } => {
+                self.trace.mix_u8(5);
+                self.trace.mix_u64(peer.get());
+                if self.connections.remove(&peer).is_some() {
+                    self.connections_closed = self.connections_closed.saturating_add(1);
+                    self.dispatch_to_manager(PeerEvent::Disconnected {
+                        peer,
+                        now: self.now,
+                    })?;
+                }
+            }
+            NetworkEvent::MineHonestBlock => {
+                self.trace.mix_u8(6);
+                for node in &mut self.nodes {
+                    if node.behavior == NodeBehavior::Honest {
+                        node.chain_height = node.chain_height.saturating_add(1);
+                    }
+                }
+                if let Some(block_interval) = self.config.block_interval {
+                    self.schedule(
+                        self.now.saturating_add(block_interval),
+                        NetworkEvent::MineHonestBlock,
+                    )?;
+                }
+            }
+            NetworkEvent::SetNodeReachable { addr, reachable } => {
+                self.trace.mix_u8(7);
+                if let Some(&node_index) = self.addr_to_node.get(&addr) {
+                    self.nodes[node_index].reachable = reachable;
+                    if !reachable {
+                        let affected: Vec<PeerId> = self
+                            .connections
+                            .iter()
+                            .filter_map(|(&peer, conn)| {
+                                (conn.node_index == node_index).then_some(peer)
+                            })
+                            .collect();
+                        for peer in affected {
+                            self.connections.remove(&peer);
+                            self.connections_closed = self.connections_closed.saturating_add(1);
+                            self.dispatch_to_manager(PeerEvent::Disconnected {
+                                peer,
+                                now: self.now,
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.check_invariants()?;
+        Ok(true)
+    }
+
+    pub(crate) fn run_until(
+        &mut self,
+        end_time: SimTime,
+        max_steps: u64,
+    ) -> Result<SimOutcome, SimError> {
+        let mut executed = 0_u64;
+        while executed < max_steps {
+            let Some(std::cmp::Reverse(next)) = self.queue.peek() else {
+                break;
+            };
+            if next.at > end_time {
+                break;
+            }
+            if !self.step()? {
+                break;
+            }
+            executed = executed.saturating_add(1);
+        }
+        let snapshot = self.manager.snapshot();
+        Ok(SimOutcome {
+            seed: self.seed,
+            steps: self.steps,
+            end_time: self.now,
+            best_tip_height: snapshot.best_tip_height,
+            connections_opened: self.connections_opened,
+            connections_closed: self.connections_closed,
+            messages_delivered: self.messages_delivered,
+            trace_hash: self.trace.finish(),
+        })
+    }
+
+    fn schedule(&mut self, at: SimTime, event: NetworkEvent) -> Result<(), SimError> {
+        if self.queue.len() >= EVENTS_QUEUE_MAX {
+            return Err(SimError::EventQueueFull);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.queue
+            .push(std::cmp::Reverse(ScheduledEvent { at, seq, event }));
+        Ok(())
+    }
+
+    fn sample_latency(&mut self) -> SimDuration {
+        let min_ms = self.config.latency_min.as_millis();
+        let max_ms = self.config.latency_max.as_millis();
+        let span = max_ms.saturating_sub(min_ms);
+        let jitter = self.rng.gen_range(span.saturating_add(1));
+        SimDuration::from_millis(min_ms.saturating_add(jitter))
+    }
+
+    fn handle_dial_result(
+        &mut self,
+        addr: std::net::SocketAddr,
+        role: PeerRole,
+    ) -> Result<(), SimError> {
+        let Some(&node_index) = self.addr_to_node.get(&addr) else {
+            return Ok(());
+        };
+        let node = self.nodes[node_index];
+        if !node.reachable || self.rng.chance_bps(self.config.drop_bps) {
+            return Ok(());
+        }
+        let peer = PeerId::new(self.next_peer_id);
+        self.next_peer_id = self.next_peer_id.saturating_add(1);
+        self.connections.insert(peer, LiveConnection { node_index });
+        self.connections_opened = self.connections_opened.saturating_add(1);
+        self.trace.mix_u64(peer.get());
+        self.dispatch_to_manager(PeerEvent::Connected {
+            peer,
+            addr: node.addr,
+            group: node.group,
+            role,
+            now: self.now,
+        })
+    }
+
+    fn handle_node_message(&mut self, peer: PeerId, message: SimMessage) -> Result<(), SimError> {
+        let Some(&conn) = self.connections.get(&peer) else {
+            return Ok(());
+        };
+        let node = self.nodes[conn.node_index];
+        if !node.reachable {
+            return Ok(());
+        }
+        let reply = match node.behavior {
+            NodeBehavior::Honest => match message {
+                SimMessage::GetHeaders { from_height } => {
+                    let delta = node.chain_height.saturating_sub(from_height);
+                    let count = u16::try_from(delta)
+                        .unwrap_or(HEADERS_PER_MESSAGE_MAX)
+                        .min(HEADERS_PER_MESSAGE_MAX);
+                    let tip_height = from_height.saturating_add(u64::from(count));
+                    Some(SimMessage::Headers { tip_height, count })
+                }
+                SimMessage::Ping(nonce) => Some(SimMessage::Pong(nonce)),
+                SimMessage::Headers { .. } | SimMessage::Pong(_) => None,
+            },
+            NodeBehavior::Silent => None,
+        };
+        if let Some(reply_message) = reply
+            && !self.rng.chance_bps(self.config.drop_bps)
+        {
+            let deliver_at = self.now.saturating_add(self.sample_latency());
+            self.schedule(
+                deliver_at,
+                NetworkEvent::DeliverToManager {
+                    peer,
+                    message: reply_message,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_to_manager(&mut self, event: PeerEvent) -> Result<(), SimError> {
+        let mut actions = Vec::new();
+        self.manager.handle(event, &mut self.rng, &mut actions);
+        if actions.len() > ACTIONS_PER_STEP_MAX {
+            return Err(SimError::Invariant(InvariantViolation::TooManyActions {
+                count: actions.len(),
+                limit: ACTIONS_PER_STEP_MAX,
+            }));
+        }
+        for action in actions {
+            self.apply_action(action)?;
+        }
+        Ok(())
+    }
+
+    fn apply_action(&mut self, action: PeerAction) -> Result<(), SimError> {
+        match action {
+            PeerAction::Dial { addr, role } => {
+                self.trace.mix_u8(10);
+                let deliver_at = self.now.saturating_add(self.sample_latency());
+                self.schedule(deliver_at, NetworkEvent::DialResult { addr, role })?;
+            }
+            PeerAction::Send { peer, message } => {
+                self.trace.mix_u8(11);
+                self.trace.mix_u64(peer.get());
+                if self.connections.contains_key(&peer)
+                    && !self.rng.chance_bps(self.config.drop_bps)
+                {
+                    let deliver_at = self.now.saturating_add(self.sample_latency());
+                    self.schedule(deliver_at, NetworkEvent::DeliverToNode { peer, message })?;
+                }
+            }
+            PeerAction::Disconnect { peer } => {
+                self.trace.mix_u8(12);
+                self.trace.mix_u64(peer.get());
+                if self.connections.remove(&peer).is_some() {
+                    self.connections_closed = self.connections_closed.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_invariants(&mut self) -> Result<(), SimError> {
+        let snapshot = self.manager.snapshot();
+        if snapshot.peers.len() > self.config.bounds.max_total_peers {
+            return Err(SimError::Invariant(InvariantViolation::TooManyTotalPeers {
+                count: snapshot.peers.len(),
+                limit: self.config.bounds.max_total_peers,
+            }));
+        }
+        let mut automatic_count = 0_usize;
+        let mut seen_groups: std::collections::BTreeMap<NetGroup, PeerId> =
+            std::collections::BTreeMap::new();
+        for peer in &snapshot.peers {
+            if peer.in_flight > self.config.bounds.max_in_flight_per_peer {
+                return Err(SimError::Invariant(InvariantViolation::TooManyInFlight {
+                    peer: peer.peer,
+                    count: peer.in_flight,
+                    limit: self.config.bounds.max_in_flight_per_peer,
+                }));
+            }
+            if peer.role.is_automatic_outbound() {
+                automatic_count = automatic_count.saturating_add(1);
+                if let Some(&first) = seen_groups.get(&peer.group) {
+                    return Err(SimError::Invariant(
+                        InvariantViolation::DuplicateAutomaticGroup {
+                            group: peer.group,
+                            first,
+                            second: peer.peer,
+                        },
+                    ));
+                }
+                seen_groups.insert(peer.group, peer.peer);
+            }
+        }
+        if automatic_count > self.config.bounds.max_automatic_outbound {
+            return Err(SimError::Invariant(
+                InvariantViolation::TooManyAutomaticOutbound {
+                    count: automatic_count,
+                    limit: self.config.bounds.max_automatic_outbound,
+                },
+            ));
+        }
+
+        let honest_tip = self
+            .nodes
+            .iter()
+            .filter(|node| node.behavior == NodeBehavior::Honest && node.reachable)
+            .map(|node| node.chain_height)
+            .max();
+        match honest_tip {
+            Some(expected_height) if snapshot.best_tip_height < expected_height => {
+                let since = *self.behind_since.get_or_insert(self.now);
+                let stalled_for = self.now.saturating_sub(since);
+                if stalled_for > self.config.liveness_bound {
+                    return Err(SimError::Invariant(InvariantViolation::HonestTipStale {
+                        expected_height,
+                        observed_height: snapshot.best_tip_height,
+                        stalled_for,
+                    }));
+                }
+            }
+            _ => {
+                self.behind_since = None;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_config(config: &SimConfig) -> Result<(), SimConfigError> {
+    if config.nodes.is_empty() {
+        return Err(SimConfigError::EmptyNodes);
+    }
+    if config.nodes.len() > NODES_MAX {
+        return Err(SimConfigError::TooManyNodes {
+            count: config.nodes.len(),
+            limit: NODES_MAX,
+        });
+    }
+    if config.latency_min > config.latency_max {
+        return Err(SimConfigError::InvertedLatency);
+    }
+    if config.tick_interval.as_millis() == 0 {
+        return Err(SimConfigError::ZeroTickInterval);
+    }
+    if let Some(block_interval) = config.block_interval
+        && block_interval.as_millis() == 0
+    {
+        return Err(SimConfigError::ZeroBlockInterval);
+    }
+    if config.drop_bps > BPS_SCALE {
+        return Err(SimConfigError::DropRateOutOfRange(config.drop_bps));
+    }
+    if config.bounds.max_automatic_outbound > OUTBOUND_AUTOMATIC_MAX
+        || config.bounds.max_total_peers > TOTAL_PEERS_MAX
+        || config.bounds.max_automatic_outbound > config.bounds.max_total_peers
+        || config.bounds.max_in_flight_per_peer > IN_FLIGHT_PER_PEER_MAX
+    {
+        return Err(SimConfigError::InvalidBounds);
+    }
+    if config.liveness_bound.as_millis() == 0 {
+        return Err(SimConfigError::ZeroLivenessBound);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActivePeer {
+    addr: std::net::SocketAddr,
+    group: NetGroup,
+    role: PeerRole,
+    last_activity: SimTime,
+    last_poll: SimTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CandidatePeer {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) group: NetGroup,
+}
+
+pub(crate) struct SkeletonPeerManager {
+    candidates: Vec<CandidatePeer>,
+    manual_peers: Vec<std::net::SocketAddr>,
+    max_automatic_outbound: usize,
+    peer_timeout: SimDuration,
+    poll_interval: SimDuration,
+    peers: std::collections::BTreeMap<PeerId, ActivePeer>,
+    best_tip_height: u64,
+    next_ping_nonce: u64,
+}
+
+impl SkeletonPeerManager {
+    pub(crate) fn new(candidates: Vec<CandidatePeer>, max_automatic_outbound: usize) -> Self {
+        Self {
+            candidates,
+            manual_peers: Vec::new(),
+            max_automatic_outbound: max_automatic_outbound.min(OUTBOUND_AUTOMATIC_MAX),
+            peer_timeout: DEFAULT_PEER_TIMEOUT,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            peers: std::collections::BTreeMap::new(),
+            best_tip_height: 0,
+            next_ping_nonce: 1,
+        }
+    }
+
+    pub(crate) fn with_manual_peers(mut self, manual_peers: Vec<std::net::SocketAddr>) -> Self {
+        self.manual_peers = manual_peers;
+        self
+    }
+
+    fn group_in_use(&self, group: NetGroup) -> bool {
+        self.peers
+            .values()
+            .any(|peer| peer.role.is_automatic_outbound() && peer.group == group)
+    }
+
+    fn automatic_count(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| peer.role.is_automatic_outbound())
+            .count()
+    }
+}
+
+impl PeerManager for SkeletonPeerManager {
+    fn handle(&mut self, event: PeerEvent, rng: &mut SimRng, actions: &mut Vec<PeerAction>) {
+        match event {
+            PeerEvent::Connected {
+                peer,
+                addr,
+                group,
+                role,
+                now,
+            } => {
+                if role == PeerRole::Feeler {
+                    actions.push(PeerAction::Disconnect { peer });
+                    return;
+                }
+                if self.peers.len() >= TOTAL_PEERS_MAX {
+                    actions.push(PeerAction::Disconnect { peer });
+                    return;
+                }
+                if role.is_automatic_outbound()
+                    && (self.automatic_count() >= self.max_automatic_outbound
+                        || self.group_in_use(group))
+                {
+                    actions.push(PeerAction::Disconnect { peer });
+                    return;
+                }
+                self.peers.insert(
+                    peer,
+                    ActivePeer {
+                        addr,
+                        group,
+                        role,
+                        last_activity: now,
+                        last_poll: now,
+                    },
+                );
+                actions.push(PeerAction::Send {
+                    peer,
+                    message: SimMessage::GetHeaders {
+                        from_height: self.best_tip_height,
+                    },
+                });
+            }
+            PeerEvent::Message { peer, message, now } => {
+                let Some(active) = self.peers.get_mut(&peer) else {
+                    return;
+                };
+                active.last_activity = now;
+                match message {
+                    SimMessage::Headers { tip_height, count } => {
+                        if count > HEADERS_PER_MESSAGE_MAX {
+                            self.peers.remove(&peer);
+                            actions.push(PeerAction::Disconnect { peer });
+                            return;
+                        }
+                        self.best_tip_height = self.best_tip_height.max(tip_height);
+                    }
+                    SimMessage::Ping(nonce) => {
+                        actions.push(PeerAction::Send {
+                            peer,
+                            message: SimMessage::Pong(nonce),
+                        });
+                    }
+                    SimMessage::GetHeaders { .. } | SimMessage::Pong(_) => {}
+                }
+            }
+            PeerEvent::Tick { now } => {
+                let stale: Vec<PeerId> = self
+                    .peers
+                    .iter()
+                    .filter_map(|(&peer, active)| {
+                        (now.saturating_sub(active.last_activity) >= self.peer_timeout)
+                            .then_some(peer)
+                    })
+                    .collect();
+                for peer in stale {
+                    self.peers.remove(&peer);
+                    actions.push(PeerAction::Disconnect { peer });
+                }
+
+                let poll_peers: Vec<PeerId> = self
+                    .peers
+                    .iter_mut()
+                    .filter_map(|(&peer, active)| {
+                        if now.saturating_sub(active.last_poll) >= self.poll_interval {
+                            active.last_poll = now;
+                            Some(peer)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for peer in poll_peers {
+                    let nonce = self.next_ping_nonce;
+                    self.next_ping_nonce = self.next_ping_nonce.saturating_add(1);
+                    let message = if nonce.is_multiple_of(2) {
+                        SimMessage::Ping(nonce)
+                    } else {
+                        SimMessage::GetHeaders {
+                            from_height: self.best_tip_height,
+                        }
+                    };
+                    actions.push(PeerAction::Send { peer, message });
+                }
+
+                for &manual_addr in &self.manual_peers {
+                    let already_connected =
+                        self.peers.values().any(|active| active.addr == manual_addr);
+                    if !already_connected && self.peers.len() < TOTAL_PEERS_MAX {
+                        actions.push(PeerAction::Dial {
+                            addr: manual_addr,
+                            role: PeerRole::Manual,
+                        });
+                    }
+                }
+
+                let open_slots = self
+                    .max_automatic_outbound
+                    .saturating_sub(self.automatic_count());
+                if open_slots > 0 && !self.candidates.is_empty() {
+                    let mut dialed_groups = std::collections::BTreeSet::new();
+                    let start = rng.gen_index(self.candidates.len());
+                    let mut dialed = 0_usize;
+                    for offset in 0..self.candidates.len() {
+                        if dialed >= open_slots {
+                            break;
+                        }
+                        let idx = (start + offset) % self.candidates.len();
+                        let candidate = self.candidates[idx];
+                        if self.group_in_use(candidate.group)
+                            || dialed_groups.contains(&candidate.group)
+                        {
+                            continue;
+                        }
+                        let already_connected = self
+                            .peers
+                            .values()
+                            .any(|active| active.addr == candidate.addr);
+                        if already_connected {
+                            continue;
+                        }
+                        dialed_groups.insert(candidate.group);
+                        dialed = dialed.saturating_add(1);
+                        let role = if dialed == 1 && self.automatic_count() == 0 {
+                            PeerRole::BlockRelayOnly
+                        } else {
+                            PeerRole::OutboundFull
+                        };
+                        actions.push(PeerAction::Dial {
+                            addr: candidate.addr,
+                            role,
+                        });
+                    }
+                } else if !self.candidates.is_empty() && rng.chance_bps(1_000) {
+                    let idx = rng.gen_index(self.candidates.len());
+                    actions.push(PeerAction::Dial {
+                        addr: self.candidates[idx].addr,
+                        role: PeerRole::Feeler,
+                    });
+                }
+            }
+            PeerEvent::Disconnected { peer, .. } => {
+                self.peers.remove(&peer);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> ManagerSnapshot {
+        let peers = self
+            .peers
+            .iter()
+            .map(|(&peer, active)| ConnectedPeerView {
+                peer,
+                group: active.group,
+                role: active.role,
+                in_flight: 0,
+            })
+            .collect();
+        ManagerSnapshot {
+            peers,
+            best_tip_height: self.best_tip_height,
+        }
+    }
+}
+
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    use super::PeerManager;
+
+    const FUZZ_NODES_MAX: usize = 32;
+    const FUZZ_STEPS_MAX: u64 = 256;
+
+    pub fn simulator(data: &[u8]) {
+        if data.len() < 12 {
+            return;
+        }
+        let seed = u64::from_le_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+        ]);
+        let node_count = (usize::from(data[8]) % FUZZ_NODES_MAX).saturating_add(1);
+        let max_outbound = (usize::from(data[9]) % super::OUTBOUND_AUTOMATIC_MAX).saturating_add(1);
+        let latency_min_ms = u64::from(data[10]);
+        let latency_max_ms = latency_min_ms.saturating_add(u64::from(data[11]));
+
+        let mut nodes = Vec::with_capacity(node_count);
+        let mut candidates = Vec::with_capacity(node_count);
+        let mut cursor = 12_usize;
+
+        for idx in 0..node_count {
+            let flags = data.get(cursor).copied().unwrap_or(0);
+            cursor = cursor.saturating_add(1);
+            let group_byte = data.get(cursor).copied().unwrap_or(0);
+            cursor = cursor.saturating_add(1);
+
+            let octet = u8::try_from(idx.saturating_add(1)).unwrap_or(1);
+            let addr = std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, group_byte, octet)),
+                8333,
+            );
+            let group = match flags & 0b11 {
+                0 => super::NetGroup::Asn(u32::from(group_byte)),
+                1 => super::NetGroup::Ipv4Prefix16([10, group_byte]),
+                _ => super::NetGroup::Ipv6Prefix32([0x20, 0x01, 0x0d, group_byte]),
+            };
+            let behavior = if (flags & 0b100) == 0 {
+                super::NodeBehavior::Honest
+            } else {
+                super::NodeBehavior::Silent
+            };
+            let reachable = (flags & 0b1000) == 0;
+            let initial_height = u64::from(flags >> 4);
+
+            nodes.push(super::SimNodeConfig {
+                addr,
+                group,
+                behavior,
+                reachable,
+                initial_height,
+            });
+            candidates.push(super::CandidatePeer { addr, group });
+        }
+
+        let drop_bps = u16::from(data.get(cursor).copied().unwrap_or(0)) * 20;
+        cursor = cursor.saturating_add(1);
+        let toggle_idx = usize::from(data.get(cursor).copied().unwrap_or(0)) % nodes.len();
+        cursor = cursor.saturating_add(1);
+        let toggle_at_ms = u64::from(data.get(cursor).copied().unwrap_or(0)) * 100;
+        cursor = cursor.saturating_add(1);
+        let drop_peer_id = u64::from(data.get(cursor).copied().unwrap_or(1));
+
+        let toggle_addr = nodes[toggle_idx].addr;
+        let toggle_target = !nodes[toggle_idx].reachable;
+
+        let config = super::SimConfig {
+            nodes,
+            latency_min: super::SimDuration::from_millis(latency_min_ms),
+            latency_max: super::SimDuration::from_millis(latency_max_ms),
+            tick_interval: super::SimDuration::from_secs(1),
+            block_interval: Some(super::SimDuration::from_mins(1)),
+            drop_bps: drop_bps.min(super::BPS_SCALE),
+            bounds: super::PeerBounds {
+                max_automatic_outbound: max_outbound,
+                ..super::PeerBounds::DEFAULT
+            },
+            liveness_bound: super::SimDuration::from_days(1),
+        };
+        let manual_peers = if (drop_peer_id & 1) == 0 {
+            vec![toggle_addr]
+        } else {
+            Vec::new()
+        };
+        let manager = super::SkeletonPeerManager::new(candidates, max_outbound)
+            .with_manual_peers(manual_peers);
+        let Ok(mut sim) = super::Simulation::new(seed, config, manager) else {
+            return;
+        };
+        let _ = sim.schedule_reachability(
+            super::SimTime::from_millis(toggle_at_ms),
+            toggle_addr,
+            toggle_target,
+        );
+        let _ = sim.schedule_disconnect(
+            super::SimTime::from_millis(toggle_at_ms.saturating_add(500)),
+            super::PeerId::new(drop_peer_id),
+        );
+        let end = super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(1));
+        let result = sim.run_until(end, FUZZ_STEPS_MAX);
+        match result {
+            Ok(outcome) => {
+                assert_eq!(outcome.seed, seed);
+                assert_eq!(outcome.end_time, sim.now());
+                assert!(outcome.steps <= FUZZ_STEPS_MAX);
+                assert_eq!(
+                    outcome.best_tip_height,
+                    sim.manager().snapshot().best_tip_height
+                );
+                assert!(outcome.connections_closed <= outcome.connections_opened);
+                assert!(outcome.messages_delivered <= outcome.steps);
+                assert!(outcome.trace_hash != 0 || outcome.steps == 0);
+            }
+            Err(super::SimError::EventQueueFull) => {}
+            Err(super::SimError::Invariant(super::InvariantViolation::HonestTipStale {
+                ..
+            })) => {}
+            Err(super::SimError::Invariant(violation)) => {
+                panic!("safety invariant violated: {violation:?}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        const SEEDS: &[(&str, &[u8])] = &[
+            (
+                "honest-sync",
+                include_bytes!("../fuzz/corpus/simulator/honest-sync").as_slice(),
+            ),
+            (
+                "sybil-duplicate-groups",
+                include_bytes!("../fuzz/corpus/simulator/sybil-duplicate-groups").as_slice(),
+            ),
+            (
+                "silent-and-honest-mix",
+                include_bytes!("../fuzz/corpus/simulator/silent-and-honest-mix").as_slice(),
+            ),
+            (
+                "short-input",
+                include_bytes!("../fuzz/corpus/simulator/short-input").as_slice(),
+            ),
+        ];
+
+        #[test]
+        fn corpus_seeds_preserve_safety_invariants() {
+            for (name, bytes) in SEEDS {
+                super::simulator(bytes);
+                assert!(!name.is_empty());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerManager;
+
+    fn addr(octet: u8) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, octet)),
+            8333,
+        )
+    }
+
+    fn base_config(nodes: Vec<super::SimNodeConfig>) -> super::SimConfig {
+        super::SimConfig {
+            nodes,
+            latency_min: super::SimDuration::from_millis(10),
+            latency_max: super::SimDuration::from_millis(50),
+            tick_interval: super::SimDuration::from_secs(1),
+            block_interval: Some(super::SimDuration::from_mins(10)),
+            drop_bps: 0,
+            bounds: super::PeerBounds::DEFAULT,
+            liveness_bound: super::SimDuration::from_mins(5),
+        }
+    }
+
+    #[test]
+    fn clock_and_duration_arithmetic() {
+        assert_eq!(super::SimDuration::from_millis(5).as_millis(), 5);
+        assert_eq!(super::SimDuration::from_secs(2).as_millis(), 2_000);
+        assert_eq!(super::SimDuration::from_mins(3).as_millis(), 180_000);
+        assert_eq!(super::SimDuration::from_hours(2).as_millis(), 7_200_000);
+        assert_eq!(super::SimDuration::from_days(1).as_millis(), 86_400_000);
+        assert_eq!(
+            super::SimDuration::from_secs(u64::MAX).as_millis(),
+            u64::MAX
+        );
+
+        let start = super::SimTime::from_millis(1_000);
+        let later = start.saturating_add(super::SimDuration::from_secs(5));
+        assert_eq!(later.as_millis(), 6_000);
+        assert_eq!(
+            later.saturating_sub(start),
+            super::SimDuration::from_secs(5)
+        );
+        assert_eq!(
+            start.saturating_sub(later),
+            super::SimDuration::from_millis(0)
+        );
+        assert_eq!(
+            super::SimTime::from_millis(u64::MAX)
+                .saturating_add(super::SimDuration::from_millis(1))
+                .as_millis(),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn splitmix64_vectors_and_rng_helpers() {
+        let mut rng0 = super::SimRng::new(0);
+        assert_eq!(rng0.next_u64(), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(rng0.next_u64(), 0x6e78_9e6a_a1b9_65f4);
+        assert_eq!(rng0.next_u64(), 0x06c4_5d18_8009_454f);
+
+        let mut rng1 = super::SimRng::new(1);
+        assert_eq!(rng1.next_u64(), 0x910a_2dec_8902_5cc1);
+
+        assert_eq!(rng1.gen_range(0), 0);
+        assert_eq!(rng1.gen_range(1), 0);
+        for _ in 0..32 {
+            assert!(rng1.gen_range(7) < 7);
+            assert!(rng1.gen_index(5) < 5);
+        }
+        assert_eq!(rng1.gen_index(0), 0);
+        assert_eq!(rng1.gen_index(1), 0);
+
+        assert!(!rng1.chance_bps(0));
+        assert!(rng1.chance_bps(super::BPS_SCALE));
+        let mut hits = 0_usize;
+        let mut rng_prob = super::SimRng::new(42);
+        for _ in 0..1_000 {
+            if rng_prob.chance_bps(5_000) {
+                hits += 1;
+            }
+        }
+        assert!((400..=600).contains(&hits));
+    }
+
+    #[test]
+    fn config_validation_rejects_invalid_inputs() {
+        let honest = super::SimNodeConfig {
+            addr: addr(1),
+            group: super::NetGroup::Asn(100),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 0,
+        };
+        let empty_mgr = super::SkeletonPeerManager::new(Vec::new(), 1);
+        let mut cfg = base_config(Vec::new());
+        assert_eq!(
+            super::Simulation::new(1, cfg.clone(), empty_mgr).err(),
+            Some(super::SimConfigError::EmptyNodes)
+        );
+
+        let too_many: Vec<_> = (0..=super::NODES_MAX)
+            .map(|i| super::SimNodeConfig {
+                addr: std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        10,
+                        0,
+                        u8::try_from(i / 256).unwrap(),
+                        u8::try_from(i % 256).unwrap(),
+                    )),
+                    8333,
+                ),
+                group: super::NetGroup::Asn(u32::try_from(i).unwrap()),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 0,
+            })
+            .collect();
+        assert_eq!(
+            super::Simulation::new(
+                1,
+                base_config(too_many),
+                super::SkeletonPeerManager::new(Vec::new(), 1),
+            )
+            .err(),
+            Some(super::SimConfigError::TooManyNodes {
+                count: super::NODES_MAX + 1,
+                limit: super::NODES_MAX,
+            })
+        );
+
+        cfg = base_config(vec![honest, honest]);
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1),).err(),
+            Some(super::SimConfigError::DuplicateAddress(honest.addr))
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.latency_min = super::SimDuration::from_millis(100);
+        cfg.latency_max = super::SimDuration::from_millis(50);
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::InvertedLatency)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.tick_interval = super::SimDuration::from_millis(0);
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::ZeroTickInterval)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.block_interval = Some(super::SimDuration::from_millis(0));
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::ZeroBlockInterval)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.drop_bps = super::BPS_SCALE + 1;
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::DropRateOutOfRange(
+                super::BPS_SCALE + 1
+            ))
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.bounds.max_automatic_outbound = super::OUTBOUND_AUTOMATIC_MAX + 1;
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::InvalidBounds)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.bounds.max_total_peers = super::TOTAL_PEERS_MAX + 1;
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::InvalidBounds)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.bounds.max_total_peers = 2;
+        cfg.bounds.max_automatic_outbound = 3;
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::InvalidBounds)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.bounds.max_in_flight_per_peer = super::IN_FLIGHT_PER_PEER_MAX + 1;
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::InvalidBounds)
+        );
+
+        cfg = base_config(vec![honest]);
+        cfg.liveness_bound = super::SimDuration::from_millis(0);
+        assert_eq!(
+            super::Simulation::new(1, cfg, super::SkeletonPeerManager::new(Vec::new(), 1)).err(),
+            Some(super::SimConfigError::ZeroLivenessBound)
+        );
+    }
+
+    #[test]
+    fn seed_replay_is_identical_and_different_seeds_diverge() {
+        let nodes = vec![
+            super::SimNodeConfig {
+                addr: addr(1),
+                group: super::NetGroup::Asn(1001),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            },
+            super::SimNodeConfig {
+                addr: addr(2),
+                group: super::NetGroup::Asn(1002),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            },
+            super::SimNodeConfig {
+                addr: addr(3),
+                group: super::NetGroup::Asn(1002),
+                behavior: super::NodeBehavior::Silent,
+                reachable: true,
+                initial_height: 0,
+            },
+            super::SimNodeConfig {
+                addr: addr(4),
+                group: super::NetGroup::Ipv4Prefix16([198, 51]),
+                behavior: super::NodeBehavior::Silent,
+                reachable: true,
+                initial_height: 0,
+            },
+        ];
+        let candidates: Vec<_> = nodes
+            .iter()
+            .map(|node| super::CandidatePeer {
+                addr: node.addr,
+                group: node.group,
+            })
+            .collect();
+        let config = base_config(nodes);
+
+        let run = |seed: u64| {
+            let mgr = super::SkeletonPeerManager::new(candidates.clone(), 4);
+            let mut sim = super::Simulation::new(seed, config.clone(), mgr).unwrap();
+            sim.run_until(
+                super::SimTime::ZERO
+                    .saturating_add(super::SimDuration::from_hours(1))
+                    .saturating_add(super::SimDuration::from_secs(10)),
+                100_000,
+            )
+            .unwrap()
+        };
+
+        let first = run(77);
+        let replay = run(77);
+        let other = run(78);
+
+        assert_eq!(first, replay);
+        assert_ne!(first.trace_hash, other.trace_hash);
+        assert_eq!(first.seed, 77);
+        assert!(first.steps > 1_000);
+        assert!(first.connections_opened >= 2);
+        assert!(first.messages_delivered >= 10);
+        assert_eq!(first.best_tip_height, 16);
+    }
+
+    #[test]
+    fn simulates_days_and_stays_on_honest_tip_with_silent_and_duplicate_group_nodes() {
+        let mut nodes = Vec::new();
+        for i in 1_u8..=8 {
+            nodes.push(super::SimNodeConfig {
+                addr: addr(i),
+                group: super::NetGroup::Asn(5000),
+                behavior: super::NodeBehavior::Silent,
+                reachable: true,
+                initial_height: 0,
+            });
+        }
+        nodes.push(super::SimNodeConfig {
+            addr: addr(20),
+            group: super::NetGroup::Asn(9001),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 5,
+        });
+        nodes.push(super::SimNodeConfig {
+            addr: addr(21),
+            group: super::NetGroup::Ipv6Prefix32([0x20, 0x01, 0x0d, 0xb8]),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 5,
+        });
+        let candidates: Vec<_> = nodes
+            .iter()
+            .map(|node| super::CandidatePeer {
+                addr: node.addr,
+                group: node.group,
+            })
+            .collect();
+        let mut config = base_config(nodes);
+        config.tick_interval = super::SimDuration::from_secs(10);
+        config.block_interval = Some(super::SimDuration::from_mins(10));
+        config.drop_bps = 500;
+        config.liveness_bound = super::SimDuration::from_mins(10);
+
+        let mgr = super::SkeletonPeerManager::new(candidates, super::OUTBOUND_AUTOMATIC_MAX);
+        let mut sim = super::Simulation::new(1234, config, mgr).unwrap();
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_days(2)),
+                500_000,
+            )
+            .unwrap();
+
+        assert!(outcome.end_time >= super::SimTime::from_millis(86_400_000));
+        assert!(outcome.best_tip_height >= 290);
+        assert!(outcome.connections_closed >= 1);
+    }
+
+    #[test]
+    fn reachability_drop_and_recovery_and_scheduled_disconnect() {
+        let nodes = vec![
+            super::SimNodeConfig {
+                addr: addr(1),
+                group: super::NetGroup::Asn(1),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 3,
+            },
+            super::SimNodeConfig {
+                addr: addr(2),
+                group: super::NetGroup::Asn(2),
+                behavior: super::NodeBehavior::Honest,
+                reachable: false,
+                initial_height: 3,
+            },
+        ];
+        let candidates: Vec<_> = nodes
+            .iter()
+            .map(|node| super::CandidatePeer {
+                addr: node.addr,
+                group: node.group,
+            })
+            .collect();
+        let mut config = base_config(nodes);
+        config.block_interval = Some(super::SimDuration::from_secs(30));
+        config.liveness_bound = super::SimDuration::from_mins(2);
+
+        let mgr = super::SkeletonPeerManager::new(candidates, 2);
+        let mut sim = super::Simulation::new(9, config, mgr).unwrap();
+        sim.schedule_reachability(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(10)),
+            addr(1),
+            false,
+        )
+        .unwrap();
+        sim.schedule_reachability(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(20)),
+            addr(2),
+            true,
+        )
+        .unwrap();
+        sim.schedule_disconnect(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(40)),
+            super::PeerId::new(2),
+        )
+        .unwrap();
+
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(2)),
+                50_000,
+            )
+            .unwrap();
+        assert!(outcome.connections_closed >= 2);
+        assert!(outcome.best_tip_height >= 6);
+        assert!(sim.now() > super::SimTime::ZERO);
+        assert!(!sim.manager().snapshot().peers.is_empty());
+    }
+
+    struct BrokenManager {
+        actions: Vec<super::PeerAction>,
+        snapshot: super::ManagerSnapshot,
+    }
+
+    impl super::PeerManager for BrokenManager {
+        fn handle(
+            &mut self,
+            _event: super::PeerEvent,
+            _rng: &mut super::SimRng,
+            actions: &mut Vec<super::PeerAction>,
+        ) {
+            actions.extend(self.actions.iter().copied());
+        }
+
+        fn snapshot(&self) -> super::ManagerSnapshot {
+            self.snapshot.clone()
+        }
+    }
+
+    #[test]
+    fn invariant_checker_catches_every_violation() {
+        let honest = super::SimNodeConfig {
+            addr: addr(1),
+            group: super::NetGroup::Asn(1),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 5,
+        };
+        let cfg = base_config(vec![honest]);
+
+        let too_many_actions = BrokenManager {
+            actions: vec![
+                super::PeerAction::Disconnect {
+                    peer: super::PeerId::new(99),
+                };
+                super::ACTIONS_PER_STEP_MAX + 1
+            ],
+            snapshot: super::ManagerSnapshot {
+                peers: Vec::new(),
+                best_tip_height: 5,
+            },
+        };
+        let mut sim = super::Simulation::new(1, cfg.clone(), too_many_actions).unwrap();
+        assert_eq!(
+            sim.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::TooManyActions {
+                    count: super::ACTIONS_PER_STEP_MAX + 1,
+                    limit: super::ACTIONS_PER_STEP_MAX,
+                }
+            ))
+        );
+
+        let dup_group = BrokenManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: vec![
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(1),
+                        group: super::NetGroup::Asn(7),
+                        role: super::PeerRole::OutboundFull,
+                        in_flight: 0,
+                    },
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(2),
+                        group: super::NetGroup::Asn(7),
+                        role: super::PeerRole::BlockRelayOnly,
+                        in_flight: 0,
+                    },
+                ],
+                best_tip_height: 5,
+            },
+        };
+        let mut sim = super::Simulation::new(1, cfg.clone(), dup_group).unwrap();
+        assert_eq!(
+            sim.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::DuplicateAutomaticGroup {
+                    group: super::NetGroup::Asn(7),
+                    first: super::PeerId::new(1),
+                    second: super::PeerId::new(2),
+                }
+            ))
+        );
+
+        let manual_same_group = BrokenManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: vec![
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(1),
+                        group: super::NetGroup::Asn(7),
+                        role: super::PeerRole::OutboundFull,
+                        in_flight: 0,
+                    },
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(2),
+                        group: super::NetGroup::Asn(7),
+                        role: super::PeerRole::Manual,
+                        in_flight: 0,
+                    },
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(3),
+                        group: super::NetGroup::Asn(7),
+                        role: super::PeerRole::Feeler,
+                        in_flight: 0,
+                    },
+                ],
+                best_tip_height: 5,
+            },
+        };
+        let mut sim = super::Simulation::new(1, cfg.clone(), manual_same_group).unwrap();
+        assert_eq!(sim.step(), Ok(true));
+
+        let mut small_bounds = cfg.clone();
+        small_bounds.bounds.max_automatic_outbound = 1;
+        let too_many_auto = BrokenManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: vec![
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(1),
+                        group: super::NetGroup::Asn(1),
+                        role: super::PeerRole::OutboundFull,
+                        in_flight: 0,
+                    },
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(2),
+                        group: super::NetGroup::Asn(2),
+                        role: super::PeerRole::OutboundFull,
+                        in_flight: 0,
+                    },
+                ],
+                best_tip_height: 5,
+            },
+        };
+        let mut sim = super::Simulation::new(1, small_bounds, too_many_auto).unwrap();
+        assert_eq!(
+            sim.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::TooManyAutomaticOutbound { count: 2, limit: 1 }
+            ))
+        );
+
+        let mut tiny_total = cfg.clone();
+        tiny_total.bounds.max_automatic_outbound = 1;
+        tiny_total.bounds.max_total_peers = 1;
+        let too_many_total = BrokenManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: vec![
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(1),
+                        group: super::NetGroup::Asn(1),
+                        role: super::PeerRole::Manual,
+                        in_flight: 0,
+                    },
+                    super::ConnectedPeerView {
+                        peer: super::PeerId::new(2),
+                        group: super::NetGroup::Asn(2),
+                        role: super::PeerRole::Manual,
+                        in_flight: 0,
+                    },
+                ],
+                best_tip_height: 5,
+            },
+        };
+        let mut sim = super::Simulation::new(1, tiny_total, too_many_total).unwrap();
+        assert_eq!(
+            sim.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::TooManyTotalPeers { count: 2, limit: 1 }
+            ))
+        );
+
+        let too_many_in_flight = BrokenManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: vec![super::ConnectedPeerView {
+                    peer: super::PeerId::new(4),
+                    group: super::NetGroup::Asn(1),
+                    role: super::PeerRole::OutboundFull,
+                    in_flight: super::IN_FLIGHT_PER_PEER_MAX + 1,
+                }],
+                best_tip_height: 5,
+            },
+        };
+        let mut sim = super::Simulation::new(1, cfg.clone(), too_many_in_flight).unwrap();
+        assert_eq!(
+            sim.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::TooManyInFlight {
+                    peer: super::PeerId::new(4),
+                    count: super::IN_FLIGHT_PER_PEER_MAX + 1,
+                    limit: super::IN_FLIGHT_PER_PEER_MAX,
+                }
+            ))
+        );
+
+        let mut fast_stale = cfg;
+        fast_stale.liveness_bound = super::SimDuration::from_secs(3);
+        let stale_manager = BrokenManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: Vec::new(),
+                best_tip_height: 0,
+            },
+        };
+        let mut sim = super::Simulation::new(1, fast_stale, stale_manager).unwrap();
+        let err = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(10)),
+                100,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            super::SimError::Invariant(super::InvariantViolation::HonestTipStale {
+                expected_height: 5,
+                observed_height: 0,
+                stalled_for: super::SimDuration::from_secs(4),
+            })
+        );
+    }
+
+    #[test]
+    fn event_queue_bound_is_enforced() {
+        let honest = super::SimNodeConfig {
+            addr: addr(1),
+            group: super::NetGroup::Asn(1),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 0,
+        };
+        let cfg = base_config(vec![honest]);
+        let mgr = super::SkeletonPeerManager::new(Vec::new(), 1);
+        let mut sim = super::Simulation::new(1, cfg, mgr).unwrap();
+        let mut hit_full = false;
+        for i in 0..=super::EVENTS_QUEUE_MAX {
+            if sim
+                .schedule_disconnect(
+                    super::SimTime::from_millis(u64::try_from(i).unwrap()),
+                    super::PeerId::new(999),
+                )
+                .is_err()
+            {
+                hit_full = true;
+                break;
+            }
+        }
+        assert!(hit_full);
+    }
+
+    #[test]
+    fn skeleton_manager_handles_ping_oversized_headers_and_duplicate_connect() {
+        let mut rng = super::SimRng::new(5);
+        let mut mgr = super::SkeletonPeerManager::new(Vec::new(), 1);
+        let mut actions = Vec::new();
+        let now = super::SimTime::from_millis(1_000);
+
+        <super::SkeletonPeerManager as super::PeerManager>::handle(
+            &mut mgr,
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(1),
+                addr: addr(1),
+                group: super::NetGroup::Asn(10),
+                role: super::PeerRole::OutboundFull,
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Send {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::GetHeaders { from_height: 0 },
+            }]
+        );
+
+        actions.clear();
+        <super::SkeletonPeerManager as super::PeerManager>::handle(
+            &mut mgr,
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(2),
+                addr: addr(2),
+                group: super::NetGroup::Asn(10),
+                role: super::PeerRole::OutboundFull,
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(2),
+            }]
+        );
+
+        actions.clear();
+        <super::SkeletonPeerManager as super::PeerManager>::handle(
+            &mut mgr,
+            super::PeerEvent::Message {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::Ping(77),
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Send {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::Pong(77),
+            }]
+        );
+
+        actions.clear();
+        <super::SkeletonPeerManager as super::PeerManager>::handle(
+            &mut mgr,
+            super::PeerEvent::Message {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::Headers {
+                    tip_height: 9999,
+                    count: super::HEADERS_PER_MESSAGE_MAX + 1,
+                },
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+            }]
+        );
+        assert_eq!(
+            <super::SkeletonPeerManager as super::PeerManager>::snapshot(&mgr).best_tip_height,
+            0
+        );
+    }
+
+    #[test]
+    fn rng_boundary_calls_do_not_advance_state_and_roles_classify() {
+        let mut rng = super::SimRng::new(123);
+        let before = rng;
+        assert_eq!(rng.gen_range(0), 0);
+        assert_eq!(rng, before);
+        assert_eq!(rng.gen_range(1), 0);
+        assert_eq!(rng, before);
+        assert_eq!(rng.gen_index(0), 0);
+        assert_eq!(rng, before);
+        assert_eq!(rng.gen_index(1), 0);
+        assert_eq!(rng, before);
+        assert!(!rng.chance_bps(0));
+        assert_eq!(rng, before);
+        assert!(rng.chance_bps(super::BPS_SCALE));
+        assert_eq!(rng, before);
+        assert!(!rng.chance_bps(1) || rng != before);
+
+        assert!(super::PeerRole::OutboundFull.is_automatic_outbound());
+        assert!(super::PeerRole::BlockRelayOnly.is_automatic_outbound());
+        assert!(!super::PeerRole::Feeler.is_automatic_outbound());
+        assert!(!super::PeerRole::Manual.is_automatic_outbound());
+    }
+
+    #[test]
+    fn config_validation_accepts_exact_upper_bounds() {
+        let nodes: Vec<_> = (0..super::NODES_MAX)
+            .map(|i| super::SimNodeConfig {
+                addr: std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        10,
+                        1,
+                        u8::try_from(i / 256).unwrap(),
+                        u8::try_from(i % 256).unwrap(),
+                    )),
+                    8333,
+                ),
+                group: super::NetGroup::Asn(u32::try_from(i).unwrap()),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 0,
+            })
+            .collect();
+        let cfg = super::SimConfig {
+            nodes,
+            latency_min: super::SimDuration::from_millis(5),
+            latency_max: super::SimDuration::from_millis(5),
+            tick_interval: super::SimDuration::from_millis(1),
+            block_interval: None,
+            drop_bps: super::BPS_SCALE,
+            bounds: super::PeerBounds::DEFAULT,
+            liveness_bound: super::SimDuration::from_millis(1),
+        };
+        let mgr = super::SkeletonPeerManager::new(Vec::new(), super::OUTBOUND_AUTOMATIC_MAX + 5);
+        let mut sim = super::Simulation::new(1, cfg, mgr).unwrap();
+        let outcome = sim.run_until(super::SimTime::ZERO, 10).unwrap();
+        assert_eq!(outcome.steps, 0);
+        let outcome = sim.run_until(super::SimTime::from_millis(10), 1).unwrap();
+        assert_eq!(outcome.steps, 1);
+    }
+
+    #[test]
+    fn manual_feeler_timeout_poll_and_header_boundaries() {
+        let mut rng = super::SimRng::new(99);
+        let c1 = super::CandidatePeer {
+            addr: addr(1),
+            group: super::NetGroup::Asn(1),
+        };
+        let c2 = super::CandidatePeer {
+            addr: addr(2),
+            group: super::NetGroup::Asn(2),
+        };
+        let mut mgr =
+            super::SkeletonPeerManager::new(vec![c1, c2], 1).with_manual_peers(vec![addr(3)]);
+        let mut actions = Vec::new();
+        let t0 = super::SimTime::from_millis(10_000);
+
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(10),
+                addr: addr(9),
+                group: super::NetGroup::Asn(9),
+                role: super::PeerRole::Feeler,
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(10),
+            }]
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(1),
+                addr: addr(1),
+                group: super::NetGroup::Asn(1),
+                role: super::PeerRole::OutboundFull,
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(2),
+                addr: addr(2),
+                group: super::NetGroup::Asn(2),
+                role: super::PeerRole::OutboundFull,
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(2),
+            }]
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(3),
+                addr: addr(3),
+                group: super::NetGroup::Asn(1),
+                role: super::PeerRole::Manual,
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.snapshot().peers.len(), 2);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: super::PeerId::new(999),
+                message: super::SimMessage::Headers {
+                    tip_height: 500,
+                    count: 1,
+                },
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.snapshot().best_tip_height, 0);
+
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::Headers {
+                    tip_height: 2_000,
+                    count: super::HEADERS_PER_MESSAGE_MAX,
+                },
+                now: t0.saturating_add(super::SimDuration::from_secs(1)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.snapshot().best_tip_height, 2_000);
+
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::Headers {
+                    tip_height: 1_000,
+                    count: 1,
+                },
+                now: t0.saturating_add(super::SimDuration::from_secs(2)),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.snapshot().best_tip_height, 2_000);
+
+        actions.clear();
+        let before_poll = t0
+            .saturating_add(super::DEFAULT_POLL_INTERVAL)
+            .saturating_sub(super::SimTime::from_millis(1));
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(before_poll.as_millis()),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, super::PeerAction::Send { .. }))
+        );
+
+        actions.clear();
+        let at_poll = t0.saturating_add(super::DEFAULT_POLL_INTERVAL);
+        mgr.handle(
+            super::PeerEvent::Tick { now: at_poll },
+            &mut rng,
+            &mut actions,
+        );
+        let sends: Vec<_> = actions
+            .iter()
+            .filter(|a| matches!(a, super::PeerAction::Send { .. }))
+            .collect();
+        assert_eq!(sends.len(), 2);
+
+        actions.clear();
+        let just_before_timeout = t0
+            .saturating_add(super::DEFAULT_PEER_TIMEOUT)
+            .saturating_sub(super::SimTime::from_millis(1));
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(just_before_timeout.as_millis()),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(
+            mgr.snapshot()
+                .peers
+                .iter()
+                .any(|p| p.peer == super::PeerId::new(3))
+        );
+
+        actions.clear();
+        let at_timeout = t0.saturating_add(super::DEFAULT_PEER_TIMEOUT);
+        mgr.handle(
+            super::PeerEvent::Tick { now: at_timeout },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(
+            !mgr.snapshot()
+                .peers
+                .iter()
+                .any(|p| p.peer == super::PeerId::new(3))
+        );
+        assert!(actions.contains(&super::PeerAction::Disconnect {
+            peer: super::PeerId::new(3),
+        }));
+        assert!(actions.contains(&super::PeerAction::Dial {
+            addr: addr(3),
+            role: super::PeerRole::Manual,
+        }));
+
+        for id in 20_u64..40 {
+            actions.clear();
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new(id),
+                    addr: addr(u8::try_from(id).unwrap()),
+                    group: super::NetGroup::Asn(u32::try_from(id).unwrap()),
+                    role: super::PeerRole::Manual,
+                    now: at_timeout,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(mgr.snapshot().peers.len(), super::TOTAL_PEERS_MAX);
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(39),
+            }]
+        );
+    }
+
+    #[test]
+    fn simulation_handles_header_cap_unknown_dial_drop_and_past_schedule() {
+        let nodes = vec![super::SimNodeConfig {
+            addr: addr(1),
+            group: super::NetGroup::Asn(1),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 5_000,
+        }];
+        let mut cfg = base_config(nodes);
+        cfg.block_interval = None;
+        cfg.liveness_bound = super::SimDuration::from_hours(1);
+
+        struct ScriptedManager {
+            step: usize,
+            got_headers: Vec<(u64, u16)>,
+            got_pongs: Vec<u64>,
+            peer: Option<super::PeerId>,
+        }
+
+        impl super::PeerManager for ScriptedManager {
+            fn handle(
+                &mut self,
+                event: super::PeerEvent,
+                _rng: &mut super::SimRng,
+                actions: &mut Vec<super::PeerAction>,
+            ) {
+                match event {
+                    super::PeerEvent::Tick { .. } => {
+                        self.step += 1;
+                        if self.step == 1 {
+                            actions.push(super::PeerAction::Dial {
+                                addr: addr(99),
+                                role: super::PeerRole::OutboundFull,
+                            });
+                            actions.push(super::PeerAction::Dial {
+                                addr: addr(1),
+                                role: super::PeerRole::OutboundFull,
+                            });
+                            actions.push(super::PeerAction::Send {
+                                peer: super::PeerId::new(999),
+                                message: super::SimMessage::Ping(1),
+                            });
+                        }
+                    }
+                    super::PeerEvent::Connected { peer, .. } => {
+                        self.peer = Some(peer);
+                        actions.push(super::PeerAction::Send {
+                            peer,
+                            message: super::SimMessage::GetHeaders { from_height: 0 },
+                        });
+                        actions.push(super::PeerAction::Send {
+                            peer,
+                            message: super::SimMessage::Ping(42),
+                        });
+                        actions.push(super::PeerAction::Send {
+                            peer,
+                            message: super::SimMessage::Pong(7),
+                        });
+                    }
+                    super::PeerEvent::Message { message, .. } => match message {
+                        super::SimMessage::Headers { tip_height, count } => {
+                            self.got_headers.push((tip_height, count));
+                        }
+                        super::SimMessage::Pong(nonce) => {
+                            self.got_pongs.push(nonce);
+                        }
+                        super::SimMessage::GetHeaders { .. } | super::SimMessage::Ping(_) => {}
+                    },
+                    super::PeerEvent::Disconnected { .. } => {
+                        self.peer = None;
+                    }
+                }
+            }
+
+            fn snapshot(&self) -> super::ManagerSnapshot {
+                let best_tip_height = self.got_headers.last().map_or(0, |&(h, _)| h);
+                super::ManagerSnapshot {
+                    peers: Vec::new(),
+                    best_tip_height,
+                }
+            }
+        }
+
+        let mgr = ScriptedManager {
+            step: 0,
+            got_headers: Vec::new(),
+            got_pongs: Vec::new(),
+            peer: None,
+        };
+        let mut sim = super::Simulation::new(11, cfg.clone(), mgr).unwrap();
+        let _ = sim
+            .run_until(super::SimTime::from_millis(5_000), 50)
+            .unwrap();
+        assert_eq!(
+            sim.manager().got_headers,
+            vec![(
+                u64::from(super::HEADERS_PER_MESSAGE_MAX),
+                super::HEADERS_PER_MESSAGE_MAX
+            )]
+        );
+        assert_eq!(sim.manager().got_pongs, vec![42]);
+
+        sim.schedule_reachability(super::SimTime::ZERO, addr(1), false)
+            .unwrap();
+        sim.schedule_disconnect(super::SimTime::ZERO, super::PeerId::new(1))
+            .unwrap();
+        let _ = sim
+            .run_until(super::SimTime::from_millis(6_000), 10)
+            .unwrap();
+        assert!(sim.manager().peer.is_none());
+
+        let mut drop_cfg = cfg;
+        drop_cfg.drop_bps = super::BPS_SCALE;
+        let drop_mgr = super::SkeletonPeerManager::new(
+            vec![super::CandidatePeer {
+                addr: addr(1),
+                group: super::NetGroup::Asn(1),
+            }],
+            1,
+        );
+        let mut drop_sim = super::Simulation::new(1, drop_cfg, drop_mgr).unwrap();
+        let drop_outcome = drop_sim
+            .run_until(super::SimTime::from_millis(5_000), 50)
+            .unwrap();
+        assert_eq!(drop_outcome.connections_opened, 0);
+    }
+
+    #[test]
+    fn rng_trace_hash_and_peer_id_exact_coverage() {
+        assert_eq!(super::PeerId::new(42).get(), 42);
+
+        let mut rng = super::SimRng::new(7);
+        let mut saw_nonzero = false;
+        for _ in 0..32 {
+            if rng.gen_index(5) > 0 {
+                saw_nonzero = true;
+            }
+        }
+        assert!(saw_nonzero);
+
+        let mut probe = super::SimRng::new(100);
+        let sample = u16::try_from(probe.gen_range(u64::from(super::BPS_SCALE))).unwrap();
+        assert!(sample > 0 && sample < super::BPS_SCALE);
+        let mut r1 = super::SimRng::new(100);
+        let mut r2 = super::SimRng::new(100);
+        assert!(!r1.chance_bps(sample));
+        assert!(r2.chance_bps(sample + 1));
+
+        let mut h = super::TraceHash::new(0);
+        h.mix_u8(1);
+        h.mix_u64(0x0102_0304_0506_0708);
+        let mut expected = super::FNV_OFFSET_BASIS;
+        for &byte in &[0_u8, 0, 0, 0, 0, 0, 0, 0, 1, 8, 7, 6, 5, 4, 3, 2, 1] {
+            expected ^= u64::from(byte);
+            expected = expected.wrapping_mul(super::FNV_PRIME);
+        }
+        assert_eq!(h.finish(), expected);
+    }
+
+    #[test]
+    fn exact_bounds_latency_reachability_and_liveness_filters() {
+        let n1 = super::SimNodeConfig {
+            addr: addr(1),
+            group: super::NetGroup::Asn(1),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 0,
+        };
+        let n2 = super::SimNodeConfig {
+            addr: addr(2),
+            group: super::NetGroup::Asn(2),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 0,
+        };
+        let mut cfg = base_config(vec![n1, n2]);
+        cfg.latency_min = super::SimDuration::from_millis(50);
+        cfg.latency_max = super::SimDuration::from_millis(50);
+        cfg.block_interval = None;
+
+        struct ExactBoundsManager {
+            actions: Vec<super::PeerAction>,
+            snapshot: super::ManagerSnapshot,
+            connected_at: Vec<(super::PeerId, super::SimTime)>,
+            disconnected: Vec<super::PeerId>,
+            dialed: bool,
+        }
+
+        impl super::PeerManager for ExactBoundsManager {
+            fn handle(
+                &mut self,
+                event: super::PeerEvent,
+                _rng: &mut super::SimRng,
+                actions: &mut Vec<super::PeerAction>,
+            ) {
+                match event {
+                    super::PeerEvent::Tick { .. } => {
+                        if !self.dialed {
+                            self.dialed = true;
+                            actions.extend(self.actions.iter().copied());
+                        }
+                    }
+                    super::PeerEvent::Connected { peer, now, .. } => {
+                        self.connected_at.push((peer, now));
+                    }
+                    super::PeerEvent::Disconnected { peer, .. } => {
+                        self.disconnected.push(peer);
+                    }
+                    super::PeerEvent::Message { .. } => {}
+                }
+            }
+
+            fn snapshot(&self) -> super::ManagerSnapshot {
+                self.snapshot.clone()
+            }
+        }
+
+        let max_actions = vec![
+            super::PeerAction::Disconnect {
+                peer: super::PeerId::new(99),
+            };
+            super::ACTIONS_PER_STEP_MAX
+        ];
+        let mut peers = Vec::new();
+        for i in 0..super::OUTBOUND_AUTOMATIC_MAX {
+            peers.push(super::ConnectedPeerView {
+                peer: super::PeerId::new(u64::try_from(i + 1).unwrap()),
+                group: super::NetGroup::Asn(u32::try_from(i + 1).unwrap()),
+                role: super::PeerRole::OutboundFull,
+                in_flight: super::IN_FLIGHT_PER_PEER_MAX,
+            });
+        }
+        for i in super::OUTBOUND_AUTOMATIC_MAX..super::TOTAL_PEERS_MAX {
+            peers.push(super::ConnectedPeerView {
+                peer: super::PeerId::new(u64::try_from(i + 1).unwrap()),
+                group: super::NetGroup::Asn(u32::try_from(i + 1).unwrap()),
+                role: super::PeerRole::Manual,
+                in_flight: super::IN_FLIGHT_PER_PEER_MAX,
+            });
+        }
+        let exact_mgr = ExactBoundsManager {
+            actions: max_actions,
+            snapshot: super::ManagerSnapshot {
+                peers,
+                best_tip_height: 0,
+            },
+            connected_at: Vec::new(),
+            disconnected: Vec::new(),
+            dialed: false,
+        };
+        let mut sim = super::Simulation::new(1, cfg.clone(), exact_mgr).unwrap();
+        let outcome = sim
+            .run_until(super::SimTime::from_millis(1_000), 10)
+            .unwrap();
+        assert_eq!(outcome.steps, 1);
+        assert_eq!(outcome.end_time, super::SimTime::from_millis(1_000));
+
+        let latency_mgr = ExactBoundsManager {
+            actions: vec![
+                super::PeerAction::Dial {
+                    addr: addr(1),
+                    role: super::PeerRole::OutboundFull,
+                },
+                super::PeerAction::Dial {
+                    addr: addr(2),
+                    role: super::PeerRole::OutboundFull,
+                },
+                super::PeerAction::Send {
+                    peer: super::PeerId::new(999),
+                    message: super::SimMessage::Ping(1),
+                },
+            ],
+            snapshot: super::ManagerSnapshot {
+                peers: Vec::new(),
+                best_tip_height: 0,
+            },
+            connected_at: Vec::new(),
+            disconnected: Vec::new(),
+            dialed: false,
+        };
+        let mut sim = super::Simulation::new(2, cfg.clone(), latency_mgr).unwrap();
+        let outcome = sim
+            .run_until(super::SimTime::from_millis(1_500), 10)
+            .unwrap();
+        assert_eq!(outcome.steps, 3);
+        assert_eq!(
+            sim.manager().connected_at,
+            vec![
+                (super::PeerId::new(1), super::SimTime::from_millis(1_050)),
+                (super::PeerId::new(2), super::SimTime::from_millis(1_050)),
+            ]
+        );
+        sim.schedule_reachability(super::SimTime::from_millis(1_600), addr(2), true)
+            .unwrap();
+        sim.schedule_reachability(super::SimTime::from_millis(1_700), addr(1), false)
+            .unwrap();
+        let _ = sim
+            .run_until(super::SimTime::from_millis(1_800), 10)
+            .unwrap();
+        assert_eq!(sim.manager().disconnected, vec![super::PeerId::new(1)]);
+
+        let filter_nodes = vec![
+            super::SimNodeConfig {
+                addr: addr(1),
+                group: super::NetGroup::Asn(1),
+                behavior: super::NodeBehavior::Honest,
+                reachable: false,
+                initial_height: 100,
+            },
+            super::SimNodeConfig {
+                addr: addr(2),
+                group: super::NetGroup::Asn(2),
+                behavior: super::NodeBehavior::Silent,
+                reachable: true,
+                initial_height: 100,
+            },
+        ];
+        let mut filter_cfg = base_config(filter_nodes);
+        filter_cfg.liveness_bound = super::SimDuration::from_secs(2);
+        let idle_mgr = ExactBoundsManager {
+            actions: Vec::new(),
+            snapshot: super::ManagerSnapshot {
+                peers: Vec::new(),
+                best_tip_height: 0,
+            },
+            connected_at: Vec::new(),
+            disconnected: Vec::new(),
+            dialed: true,
+        };
+        let mut filter_sim = super::Simulation::new(3, filter_cfg, idle_mgr).unwrap();
+        assert!(
+            filter_sim
+                .run_until(super::SimTime::from_millis(10_000), 20)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn skeleton_manager_dial_selection_roles_manual_and_feeler_edge_cases() {
+        let c1 = super::CandidatePeer {
+            addr: addr(1),
+            group: super::NetGroup::Asn(1),
+        };
+        let c2 = super::CandidatePeer {
+            addr: addr(2),
+            group: super::NetGroup::Asn(2),
+        };
+        let c1_dup = super::CandidatePeer {
+            addr: addr(3),
+            group: super::NetGroup::Asn(1),
+        };
+
+        let mut rng_zero = super::SimRng::new(0);
+        let mut zero_seed = None;
+        for seed in 0_u64..32 {
+            let mut probe = super::SimRng::new(seed);
+            if probe.gen_index(2) == 0 {
+                zero_seed = Some(seed);
+                break;
+            }
+        }
+        let mut rng = super::SimRng::new(zero_seed.unwrap());
+        let mut mgr = super::SkeletonPeerManager::new(vec![c1, c2], 2);
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![
+                super::PeerAction::Dial {
+                    addr: addr(1),
+                    role: super::PeerRole::BlockRelayOnly,
+                },
+                super::PeerAction::Dial {
+                    addr: addr(2),
+                    role: super::PeerRole::OutboundFull,
+                },
+            ]
+        );
+
+        let mut dup_mgr = super::SkeletonPeerManager::new(vec![c1, c1_dup], 2);
+        actions.clear();
+        dup_mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        assert_eq!(actions.len(), 1);
+
+        let mut two_slot_mgr =
+            super::SkeletonPeerManager::new(vec![c1, c2], 2).with_manual_peers(vec![addr(1)]);
+        actions.clear();
+        two_slot_mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(1),
+                addr: addr(1),
+                group: super::NetGroup::Asn(1),
+                role: super::PeerRole::Manual,
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        actions.clear();
+        two_slot_mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: addr(2),
+                role: super::PeerRole::BlockRelayOnly,
+            }]
+        );
+
+        actions.clear();
+        two_slot_mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(2),
+                addr: addr(2),
+                group: super::NetGroup::Asn(2),
+                role: super::PeerRole::OutboundFull,
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        let c3 = super::CandidatePeer {
+            addr: addr(4),
+            group: super::NetGroup::Asn(4),
+        };
+        let mut second_slot_mgr = super::SkeletonPeerManager::new(vec![c2, c3], 2);
+        actions.clear();
+        second_slot_mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(1),
+                addr: addr(2),
+                group: super::NetGroup::Asn(2),
+                role: super::PeerRole::OutboundFull,
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        actions.clear();
+        second_slot_mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: addr(4),
+                role: super::PeerRole::OutboundFull,
+            }]
+        );
+
+        actions.clear();
+        second_slot_mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(2),
+                addr: addr(4),
+                group: super::NetGroup::Asn(4),
+                role: super::PeerRole::OutboundFull,
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut rng_zero,
+            &mut actions,
+        );
+        assert_eq!(second_slot_mgr.snapshot().peers.len(), 2);
+
+        let mut feeler_dials = 0_usize;
+        let mut no_dials = 0_usize;
+        let mut feeler_rng = super::SimRng::new(55);
+        for _ in 0..80 {
+            actions.clear();
+            second_slot_mgr.handle(
+                super::PeerEvent::Tick {
+                    now: super::SimTime::from_millis(1_000),
+                },
+                &mut feeler_rng,
+                &mut actions,
+            );
+            if actions.is_empty() {
+                no_dials += 1;
+            } else {
+                assert!(matches!(
+                    actions[0],
+                    super::PeerAction::Dial {
+                        role: super::PeerRole::Feeler,
+                        ..
+                    }
+                ));
+                feeler_dials += 1;
+            }
+        }
+        assert!(feeler_dials > 0);
+        assert!(no_dials > 0);
+
+        let mut empty_full_mgr = super::SkeletonPeerManager::new(Vec::new(), 0);
+        for _ in 0..20 {
+            actions.clear();
+            empty_full_mgr.handle(
+                super::PeerEvent::Tick {
+                    now: super::SimTime::from_millis(1_000),
+                },
+                &mut feeler_rng,
+                &mut actions,
+            );
+            assert!(actions.is_empty());
+        }
+
+        let mut full_manual_mgr =
+            super::SkeletonPeerManager::new(Vec::new(), 0).with_manual_peers(vec![addr(250)]);
+        for id in 1_u64..=u64::try_from(super::TOTAL_PEERS_MAX).unwrap() {
+            actions.clear();
+            full_manual_mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new(id),
+                    addr: addr(u8::try_from(id).unwrap()),
+                    group: super::NetGroup::Asn(u32::try_from(id).unwrap()),
+                    role: super::PeerRole::Manual,
+                    now: super::SimTime::from_millis(1_000),
+                },
+                &mut feeler_rng,
+                &mut actions,
+            );
+        }
+        actions.clear();
+        full_manual_mgr.handle(
+            super::PeerEvent::Tick {
+                now: super::SimTime::from_millis(1_000),
+            },
+            &mut feeler_rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+    }
+}
