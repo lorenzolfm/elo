@@ -73,6 +73,7 @@ const _: () = assert!(OPEN_INITIAL_HEADERS_CAP == OPEN_INITIAL_SECTORS_CAP * HEA
 const REORG_REPLAY_CHUNK_SECTORS: usize = 64;
 
 const _: () = assert!(REORG_REPLAY_CHUNK_SECTORS >= 1);
+const _: () = assert!(usize::BITS <= u64::BITS);
 
 const _: () = assert!(HEADER_COUNT_MAX <= u32::MAX as u64);
 const _: () = assert!(HEADER_COUNT_MAX.is_multiple_of(HEADERS_PER_SECTOR as u64));
@@ -2720,11 +2721,15 @@ fn replay_pending_reorg(
     };
 
     assert!(sector_count <= u64::from(u32::MAX));
-    let chunk_len = sector_count.min(REORG_REPLAY_CHUNK_SECTORS as u64) as usize;
+    let chunk_len = usize::try_from(sector_count)
+        .unwrap_or(REORG_REPLAY_CHUNK_SECTORS)
+        .min(REORG_REPLAY_CHUNK_SECTORS);
     let mut chunk = vec![Sector::ZERO; chunk_len];
     let mut scratch_headers = Vec::with_capacity(HEADERS_PER_SECTOR);
     for offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS) {
-        let len = (sector_count - offset).min(REORG_REPLAY_CHUNK_SECTORS as u64) as usize;
+        let len = usize::try_from(sector_count - offset)
+            .unwrap_or(REORG_REPLAY_CHUNK_SECTORS)
+            .min(REORG_REPLAY_CHUNK_SECTORS);
         let slice = &mut chunk[..len];
         storage.read_sectors(FileId::Reorg, offset, slice)?;
         for (index, sector) in slice.iter().enumerate() {
@@ -2746,7 +2751,9 @@ fn replay_pending_reorg(
     }
 
     for offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS) {
-        let len = (sector_count - offset).min(REORG_REPLAY_CHUNK_SECTORS as u64) as usize;
+        let len = usize::try_from(sector_count - offset)
+            .unwrap_or(REORG_REPLAY_CHUNK_SECTORS)
+            .min(REORG_REPLAY_CHUNK_SECTORS);
         let slice = &mut chunk[..len];
         storage.read_sectors(FileId::Reorg, offset, slice)?;
         storage.write_sectors(FileId::Headers, start_sector + offset, slice)?;
@@ -5415,15 +5422,15 @@ mod tests {
     #[test]
     fn replay_pending_reorg_streams_across_multiple_chunks_and_truncates_tail() {
         let network = crate::chainparams::Network::Regtest;
-        let start_sector = 1u64;
-        let staged_sectors = super::REORG_REPLAY_CHUNK_SECTORS as u64 + 2;
+        let start_sector = 1usize;
+        let staged_sectors = super::REORG_REPLAY_CHUNK_SECTORS + 2;
         let total_full_sectors = start_sector + staged_sectors;
-        let total_headers = total_full_sectors as usize * super::HEADERS_PER_SECTOR + 3;
+        let total_headers = total_full_sectors * super::HEADERS_PER_SECTOR + 3;
         let genesis = network.genesis();
         let mut headers = Vec::with_capacity(total_headers);
         for index in 0..total_headers {
             let mut header = genesis;
-            header.nonce = index as u32;
+            header.nonce = u32::try_from(index).unwrap();
             headers.push(header);
         }
 
@@ -5437,7 +5444,7 @@ mod tests {
             [0; super::DIGEST_SIZE],
             &headers[..super::HEADERS_PER_SECTOR],
         );
-        let stale_count = (total_full_sectors + 3) as usize;
+        let stale_count = total_full_sectors + 3;
         let mut initial_headers = vec![super::Sector::ZERO; stale_count];
         initial_headers[0] = sector0;
         storage
@@ -5446,13 +5453,13 @@ mod tests {
         storage.sync(super::FileId::Headers).unwrap();
 
         let mut prev_digest = sector0_digest;
-        let mut staged = Vec::with_capacity(staged_sectors as usize);
+        let mut staged = Vec::with_capacity(staged_sectors);
         for offset in 0..staged_sectors {
             let sector_index = start_sector + offset;
-            let base = sector_index as usize * super::HEADERS_PER_SECTOR;
+            let base = sector_index * super::HEADERS_PER_SECTOR;
             let (sector, digest) = super::encode_header_sector(
                 network,
-                sector_index,
+                sector_index as u64,
                 prev_digest,
                 &headers[base..base + super::HEADERS_PER_SECTOR],
             );
@@ -5464,19 +5471,19 @@ mod tests {
             .unwrap();
         storage.sync(super::FileId::Reorg).unwrap();
 
-        let tail_start = total_full_sectors as usize * super::HEADERS_PER_SECTOR;
+        let tail_start = total_full_sectors * super::HEADERS_PER_SECTOR;
         let tail = headers[tail_start..].to_vec();
         let tip_hash = *headers.last().unwrap().hash().as_byte_array();
         let sb = super::Superblock {
             sequence: 2,
             header_count: total_headers as u64,
-            full_sectors: total_full_sectors,
+            full_sectors: total_full_sectors as u64,
             last_sector_digest: prev_digest,
             tip_hash,
             tip_work: crate::pow::Work::ZERO,
             reorg: super::ReorgState::Pending {
-                start_sector,
-                sector_count: staged_sectors,
+                start_sector: start_sector as u64,
+                sector_count: staged_sectors as u64,
                 staging_digest: prev_digest,
             },
             tail,
@@ -5486,6 +5493,21 @@ mod tests {
         super::write_superblock_slot(storage.as_mut(), network, &sb).unwrap();
         disk = shared.disk().reboot();
 
+        let mut corrupt_disk = disk.clone();
+        let last_sector_byte = (staged_sectors - 1) * super::SECTOR_SIZE + 64;
+        corrupt_disk.corrupt_bit(super::FileId::Reorg, last_sector_byte, 0);
+        let corrupt_shared = super::test_support::SharedSimStorage::new(corrupt_disk);
+        let corrupt_err =
+            super::HeaderStore::open(Box::new(corrupt_shared.clone()), network).unwrap_err();
+        assert_eq!(
+            corrupt_err,
+            super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+        );
+        assert_eq!(
+            corrupt_shared.disk().durable_bytes(super::FileId::Headers),
+            disk.durable_bytes(super::FileId::Headers)
+        );
+
         let (_, loaded, reopened_shared) = open_sim(disk, network).unwrap();
         assert_eq!(loaded.headers, headers);
         assert_eq!(loaded.tip_hash, headers.last().unwrap().hash());
@@ -5494,7 +5516,7 @@ mod tests {
                 .disk()
                 .durable_bytes(super::FileId::Headers)
                 .len(),
-            total_full_sectors as usize * super::SECTOR_SIZE
+            total_full_sectors * super::SECTOR_SIZE
         );
         assert!(
             reopened_shared
