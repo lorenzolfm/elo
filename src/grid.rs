@@ -1600,7 +1600,7 @@ impl<S: crate::storage::Storage> Grid<S> {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "Storage slice 3 grid accessor is not yet wired to main"
@@ -1764,10 +1764,13 @@ impl<S: crate::storage::Storage> Grid<S> {
         let header = verify_block_sectors(&sectors, pointer, ExpectedBlockKind::AnyUser)
             .map_err(GridError::Corrupt)?;
         const { assert!(usize::BITS >= u32::BITS) };
-        let payload = extract_block_payload(&sectors, header.payload_len as usize);
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        let payload = extract_block_payload(&sectors, payload_len);
         match header.kind {
             BlockKind::User(kind) => Ok((kind, payload)),
-            BlockKind::FreeSet => Err(GridError::Corrupt(GridCorruptReason::BlockKindMismatch)),
+            BlockKind::FreeSet => {
+                unreachable!("ExpectedBlockKind::AnyUser rejects FreeSet")
+            }
         }
     }
 
