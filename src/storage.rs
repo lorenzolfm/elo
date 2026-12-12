@@ -2557,7 +2557,7 @@ mod tests {
                 .open(&superblock_path)
                 .unwrap();
             sb_file
-                .set_len(6 * super::SECTOR_SIZE as u64 + 137)
+                .set_len(2 * super::SECTOR_SIZE as u64 + 137)
                 .unwrap();
             sb_file.sync_all().unwrap();
         }
@@ -2570,7 +2570,7 @@ mod tests {
                 std::fs::metadata(dir.join(super::FileId::Superblock.name()))
                     .unwrap()
                     .len(),
-                8 * super::SECTOR_SIZE as u64
+                4 * super::SECTOR_SIZE as u64
             );
         }
 
