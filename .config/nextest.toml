@@ -5,5 +5,9 @@ slow-timeout = { period = "35s", terminate-after = 1 }
 fail-fast = { max-fail = 1, terminate = "immediate" }
 
 [[profile.mutants.overrides]]
+filter = 'kind(lib) and test(/^(block|chain|grid|headerssync|http|net_processing|storage|utxo)::/)'
+priority = -50
+
+[[profile.mutants.overrides]]
 filter = 'kind(test)'
 priority = -100
