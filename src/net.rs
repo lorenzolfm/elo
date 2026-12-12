@@ -331,9 +331,10 @@ impl std::error::Error for RunError {}
 impl From<crate::net_processing::PeerError> for RunError {
     fn from(error: crate::net_processing::PeerError) -> RunError {
         match error {
-            crate::net_processing::PeerError::Extend(crate::chain::ExtendError::Storage(error)) => {
-                RunError::Storage(error)
-            }
+            crate::net_processing::PeerError::Extend(crate::chain::ExtendError::Storage(error))
+            | crate::net_processing::PeerError::BlockConnect(crate::utxo::ConnectError::Storage(
+                error,
+            )) => RunError::Storage(error),
             other => RunError::NetProcessing(other),
         }
     }

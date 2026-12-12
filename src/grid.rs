@@ -2138,7 +2138,7 @@ pub(crate) mod sim {
 
     #[derive(Clone, Debug)]
     struct SimState {
-        files: std::collections::BTreeMap<u8, SimFile>,
+        files: std::collections::BTreeMap<crate::storage::FileId, SimFile>,
         #[cfg(test)]
         record_ops: bool,
         #[cfg(test)]
@@ -2147,16 +2147,6 @@ pub(crate) mod sim {
         op_count: usize,
         phantom_next_write: bool,
         misdirect_next_write: Option<u64>,
-    }
-
-    fn file_key(file: crate::storage::FileId) -> u8 {
-        match file {
-            crate::storage::FileId::Directory => 0,
-            crate::storage::FileId::Lock => 1,
-            crate::storage::FileId::Superblock => 2,
-            crate::storage::FileId::Headers => 3,
-            crate::storage::FileId::Reorg => 4,
-        }
     }
 
     impl SimState {
@@ -2175,11 +2165,11 @@ pub(crate) mod sim {
         }
 
         fn file(&self, file: crate::storage::FileId) -> Option<&SimFile> {
-            self.files.get(&file_key(file))
+            self.files.get(&file)
         }
 
         fn file_mut(&mut self, file: crate::storage::FileId) -> &mut SimFile {
-            self.files.entry(file_key(file)).or_default()
+            self.files.entry(file).or_default()
         }
 
         fn maybe_fail(
@@ -2264,10 +2254,9 @@ pub(crate) mod sim {
         ) -> SimStorage {
             let state = self.lock_state();
             let mut files = std::collections::BTreeMap::new();
-            let target_key = file_key(file);
             for (&key, sim_file) in &state.files {
                 let mut durable = sim_file.durable.clone();
-                if key == target_key {
+                if key == file {
                     for (index, op) in sim_file.pending.iter().enumerate() {
                         let bit = 1u64.checked_shl((index % 64) as u32).unwrap_or(0);
                         if let Some((torn_index, limit)) = torn
@@ -2570,6 +2559,31 @@ pub(crate) mod sim {
                 .file(file)
                 .map_or(0, |sim_file| sim_file.materialized().len());
             Ok(len as u64)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            let mut state = self.lock_state();
+            state.maybe_fail(
+                crate::storage::FileId::Directory,
+                crate::storage::Operation::Remove,
+            )?;
+            state.files.retain(|&file, _| {
+                !matches!(
+                    (kind, file),
+                    (
+                        crate::storage::SegmentKind::Block,
+                        crate::storage::FileId::BlockSegment(segment)
+                    ) | (
+                        crate::storage::SegmentKind::Undo,
+                        crate::storage::FileId::UndoSegment(segment)
+                    ) if segment > max_segment
+                )
+            });
+            Ok(())
         }
     }
 
