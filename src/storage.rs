@@ -79,12 +79,13 @@ const BLOCK_RAW_SIZE_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
 
 const UNDO_RAW_SIZE_MIN: u32 = 34;
 
-const UNDO_COIN_SIZE_MAX: usize = 36 + 4 + 1 + 8 + 3 + crate::script::SCRIPT_SIZE_MAX;
-
 const UNDO_RAW_SIZE_MAX: usize = (DEFAULT_SEGMENT_SECTORS_MAX as usize) * SECTOR_SIZE;
 
 const _: () = assert!(
-    32 + 5 + crate::transaction::TX_INPUTS_COUNT_MAX * UNDO_COIN_SIZE_MAX + 5 + UNDO_COIN_SIZE_MAX
+    32 + 5
+        + (crate::transaction::TX_INPUTS_COUNT_MAX + 1)
+            * (36 + 4 + 1 + 8 + 3 + crate::script::SCRIPT_SIZE_MAX)
+        + 5
         <= UNDO_RAW_SIZE_MAX
 );
 const _: () = assert!(UNDO_RAW_SIZE_MAX <= u32::MAX as usize);
