@@ -74,4 +74,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "bip324"
+path = "fuzz_targets/bip324.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
