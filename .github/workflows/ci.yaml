@@ -109,9 +109,34 @@ jobs:
       - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
 
       - run: |
+          set -o pipefail
           git -c core.quotePath=false diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
+          cp .config/nextest.toml "$RUNNER_TEMP/nextest.toml"
+          changed_files="$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)"
+          prioritized=()
+          while IFS= read -r path; do
+            case "$path" in
+              src/lib.rs) ;;
+              src/main.rs) prioritized+=("kind(bin)") ;;
+              src/*.rs)
+                module="${path#src/}"
+                module="${module%/mod.rs}"
+                module="${module%.rs}"
+                module="${module//\//::}"
+                if [[ $module =~ ^[A-Za-z0-9_]+(::[A-Za-z0-9_]+)*$ ]]; then
+                  prioritized+=("(kind(lib) & test(/^${module}::/))")
+                fi
+                ;;
+            esac
+          done <<< "$changed_files"
+          if (( ${#prioritized[@]} > 0 )); then
+            filter="$(printf '%s | ' "${prioritized[@]}")"
+            printf '\n[[profile.mutants.overrides]]\nfilter = "%s"\npriority = 100\n' \
+              "${filter% | }" >> "$RUNNER_TEMP/nextest.toml"
+          fi
           nix develop --command cargo mutants --in-diff "$RUNNER_TEMP/pull-request.diff" \
-            --shard "${{ strategy.job-index }}/${{ strategy.job-total }}" --jobs 2
+            --shard "${{ strategy.job-index }}/${{ strategy.job-total }}" --jobs 2 \
+            -- --config-file "$RUNNER_TEMP/nextest.toml"
 
   mutants-all:
     name: mutants
