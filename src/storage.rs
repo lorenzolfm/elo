@@ -108,8 +108,10 @@ const O_DIRECT: i32 = 0o40000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const O_DIRECT: i32 = 0o200000;
 
-#[cfg(target_os = "linux")]
-const O_DSYNC: i32 = 0o10000;
+const IO_CHUNK_SECTORS: usize = 64;
+
+#[repr(align(4096))]
+struct AlignedChunk([[u8; SECTOR_SIZE]; IO_CHUNK_SECTORS]);
 
 #[repr(align(4096))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,7 +583,7 @@ fn open_data_file(path: &std::path::Path, file: FileId) -> Result<std::fs::File,
             .write(true)
             .create(true)
             .truncate(false)
-            .custom_flags(O_DIRECT | O_DSYNC)
+            .custom_flags(O_DIRECT)
             .open(path);
         match direct {
             Ok(opened) => Ok(opened),
@@ -591,7 +593,6 @@ fn open_data_file(path: &std::path::Path, file: FileId) -> Result<std::fs::File,
                     .write(true)
                     .create(true)
                     .truncate(false)
-                    .custom_flags(O_DSYNC)
                     .open(path)
                     .map_err(|fallback| StorageError::from_io(file, Operation::Open, &fallback))
             }
@@ -660,17 +661,30 @@ fn read_sectors_from_handle(
     out: &mut [Sector],
 ) -> Result<(), StorageError> {
     assert!(!out.is_empty());
-    for (index, sector) in out.iter_mut().enumerate() {
+    let mut chunk_buf = Box::new(AlignedChunk([[0; SECTOR_SIZE]; IO_CHUNK_SECTORS]));
+    for (chunk_index, out_chunk) in out.chunks_mut(IO_CHUNK_SECTORS).enumerate() {
         let sector_index = start_sector
-            .checked_add(index as u64)
+            .checked_add((chunk_index * IO_CHUNK_SECTORS) as u64)
             .expect("sector index fits in u64");
-        let offset = sector_byte_offset(sector_index);
-        let read = handle
-            .read_at(sector.as_bytes_mut(), offset)
-            .map_err(|error| StorageError::from_io(file, Operation::Read, &error))?;
-        if read != SECTOR_SIZE {
-            let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-            return Err(StorageError::from_io(file, Operation::Read, &eof));
+        let base_offset = sector_byte_offset(sector_index);
+        let chunk_len = out_chunk.len();
+        let buf = chunk_buf.0[..chunk_len].as_flattened_mut();
+        let mut filled = 0;
+        while filled < buf.len() {
+            let offset = base_offset
+                .checked_add(filled as u64)
+                .expect("read byte offset fits in u64");
+            let read = handle
+                .read_at(&mut buf[filled..], offset)
+                .map_err(|error| StorageError::from_io(file, Operation::Read, &error))?;
+            if read == 0 || !read.is_multiple_of(SECTOR_SIZE) {
+                let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                return Err(StorageError::from_io(file, Operation::Read, &eof));
+            }
+            filled += read;
+        }
+        for (dst, src) in out_chunk.iter_mut().zip(&chunk_buf.0[..chunk_len]) {
+            dst.as_bytes_mut().copy_from_slice(src);
         }
     }
     Ok(())
@@ -720,13 +734,18 @@ impl Storage for PosixStorage {
             FileId::UndoSegment(segment) => self.ensure_segment_open(SegmentKind::Undo, segment)?,
             other => self.fixed_file(other),
         };
-        for (index, sector) in data.iter().enumerate() {
+        let mut chunk_buf = Box::new(AlignedChunk([[0; SECTOR_SIZE]; IO_CHUNK_SECTORS]));
+        for (chunk_index, data_chunk) in data.chunks(IO_CHUNK_SECTORS).enumerate() {
             let sector_index = start_sector
-                .checked_add(index as u64)
+                .checked_add((chunk_index * IO_CHUNK_SECTORS) as u64)
                 .expect("sector index fits in u64");
             let offset = sector_byte_offset(sector_index);
+            for (dst, src) in chunk_buf.0[..data_chunk.len()].iter_mut().zip(data_chunk) {
+                dst.copy_from_slice(src.as_bytes());
+            }
+            let buf = chunk_buf.0[..data_chunk.len()].as_flattened();
             handle
-                .write_all_at(sector.as_bytes(), offset)
+                .write_all_at(buf, offset)
                 .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
         }
         Ok(())
@@ -1655,6 +1674,29 @@ fn write_superblock_slot(
     Ok(())
 }
 
+fn for_each_sector_chunk(
+    storage: &dyn Storage,
+    file: FileId,
+    total_sectors: u64,
+    mut visit: impl FnMut(u64, &Sector) -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
+    let buf_len = usize::try_from(total_sectors.min(IO_CHUNK_SECTORS as u64))
+        .expect("chunk length fits in usize");
+    let mut sector_buf = vec![Sector::ZERO; buf_len];
+    let mut sector_index = 0u64;
+    while sector_index < total_sectors {
+        let chunk_len =
+            usize::try_from((total_sectors - sector_index).min(IO_CHUNK_SECTORS as u64))
+                .expect("chunk length fits in usize");
+        storage.read_sectors(file, sector_index, &mut sector_buf[..chunk_len])?;
+        for (offset, sector) in sector_buf[..chunk_len].iter().enumerate() {
+            visit(sector_index + offset as u64, sector)?;
+        }
+        sector_index += chunk_len as u64;
+    }
+    Ok(())
+}
+
 fn read_superblock_copy(
     storage: &dyn Storage,
     network: crate::chainparams::Network,
@@ -1828,22 +1870,22 @@ impl HeaderStore {
         let mut headers = Vec::with_capacity(header_count);
         let mut sector_digests = Vec::with_capacity(full_sectors);
         let mut prev_digest = [0; DIGEST_SIZE];
-        let mut sector_buf = [Sector::ZERO; 1];
 
-        for sector_index in 0..active.full_sectors {
-            storage.read_sectors(FileId::Headers, sector_index, &mut sector_buf)?;
-            let Some(digest) = decode_header_sector(
-                network,
-                sector_index,
-                prev_digest,
-                &sector_buf[0],
-                &mut headers,
-            ) else {
-                return Err(OpenError::Corrupt(CorruptReason::HeaderSector));
-            };
-            sector_digests.push(digest);
-            prev_digest = digest;
-        }
+        for_each_sector_chunk(
+            storage.as_ref(),
+            FileId::Headers,
+            active.full_sectors,
+            |sector_index, sector| {
+                let Some(digest) =
+                    decode_header_sector(network, sector_index, prev_digest, sector, &mut headers)
+                else {
+                    return Err(OpenError::Corrupt(CorruptReason::HeaderSector));
+                };
+                sector_digests.push(digest);
+                prev_digest = digest;
+                Ok(())
+            },
+        )?;
         if prev_digest != active.last_sector_digest {
             return Err(OpenError::Corrupt(CorruptReason::HeaderSector));
         }
@@ -1872,26 +1914,31 @@ impl HeaderStore {
         let mut meta_prev_digest = [0; DIGEST_SIZE];
         let mut scratch_metas = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
         let mut cursor_check = BlockMetaCursorCheck::new();
-        for sector_index in 0..active.blocks.meta_full_sectors {
-            storage.read_sectors(FileId::BlockMeta, sector_index, &mut sector_buf)?;
-            scratch_metas.clear();
-            let Some(digest) = decode_block_meta_sector(
-                network,
-                sector_index,
-                meta_prev_digest,
-                &sector_buf[0],
-                &mut scratch_metas,
-            ) else {
-                return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
-            };
-            for meta in &scratch_metas {
-                if !cursor_check.advance(meta) {
+        for_each_sector_chunk(
+            storage.as_ref(),
+            FileId::BlockMeta,
+            active.blocks.meta_full_sectors,
+            |sector_index, sector| {
+                scratch_metas.clear();
+                let Some(digest) = decode_block_meta_sector(
+                    network,
+                    sector_index,
+                    meta_prev_digest,
+                    sector,
+                    &mut scratch_metas,
+                ) else {
                     return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
+                };
+                for meta in &scratch_metas {
+                    if !cursor_check.advance(meta) {
+                        return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
+                    }
                 }
-            }
-            block_meta_sector_digests.push(digest);
-            meta_prev_digest = digest;
-        }
+                block_meta_sector_digests.push(digest);
+                meta_prev_digest = digest;
+                Ok(())
+            },
+        )?;
         if meta_prev_digest != active.blocks.meta_last_digest {
             return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
         }
@@ -5800,5 +5847,156 @@ mod tests {
             open_sim(shared.disk().reboot(), network).unwrap();
         assert_eq!(reopened_short.sequence, seq_max);
         assert_eq!(reopened_short_loaded.headers, short_chain);
+    }
+
+    #[test]
+    fn posix_storage_multi_chunk_roundtrip_and_short_reads() {
+        use super::Storage;
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-storage-posix-chunks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let make_sector = |tag: u64| {
+            let mut sector = super::Sector::ZERO;
+            let bytes = sector.as_bytes_mut();
+            bytes[0..8].copy_from_slice(&tag.to_le_bytes());
+            bytes[super::SECTOR_SIZE - 8..].copy_from_slice(&(!tag).to_le_bytes());
+            sector
+        };
+
+        {
+            let mut storage = super::PosixStorage::open(&dir).unwrap();
+            let written: Vec<_> = (0u64..130).map(make_sector).collect();
+            storage
+                .write_sectors(super::FileId::Headers, 0, &written)
+                .unwrap();
+
+            let mut read_back = vec![super::Sector::ZERO; 130];
+            storage
+                .read_sectors(super::FileId::Headers, 0, &mut read_back)
+                .unwrap();
+            assert_eq!(read_back, written);
+
+            let mut single = [super::Sector::ZERO; 1];
+            storage
+                .read_sectors(super::FileId::Headers, 64, &mut single)
+                .unwrap();
+            assert_eq!(single[0], written[64]);
+
+            let offset_written: Vec<_> = (1000u64..1070).map(make_sector).collect();
+            storage
+                .write_sectors(super::FileId::Headers, 5, &offset_written)
+                .unwrap();
+
+            let mut offset_read = vec![super::Sector::ZERO; 70];
+            storage
+                .read_sectors(super::FileId::Headers, 5, &mut offset_read)
+                .unwrap();
+            assert_eq!(offset_read, offset_written);
+
+            let mut prefix = vec![super::Sector::ZERO; 5];
+            storage
+                .read_sectors(super::FileId::Headers, 0, &mut prefix)
+                .unwrap();
+            assert_eq!(prefix, written[..5]);
+
+            let empty_err = storage
+                .read_sectors(super::FileId::Reorg, 0, &mut single)
+                .unwrap_err();
+            assert_eq!(empty_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+            storage
+                .write_sectors(super::FileId::Reorg, 0, &written[..70])
+                .unwrap();
+            let mut too_many = vec![super::Sector::ZERO; 130];
+            let short_chunk_err = storage
+                .read_sectors(super::FileId::Reorg, 0, &mut too_many)
+                .unwrap_err();
+            assert_eq!(short_chunk_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+
+        let reorg_path = dir.join(super::FileId::Reorg.name());
+        let reorg_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&reorg_path)
+            .unwrap();
+        reorg_file
+            .set_len(2 * super::SECTOR_SIZE as u64 + 137)
+            .unwrap();
+        reorg_file.sync_all().unwrap();
+
+        {
+            let storage = super::PosixStorage::open(&dir).unwrap();
+            let mut three = vec![super::Sector::ZERO; 3];
+            let torn_err = storage
+                .read_sectors(super::FileId::Reorg, 0, &mut three)
+                .unwrap_err();
+            assert_eq!(torn_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn header_store_open_chunk_boundaries_63_64_65_sectors() {
+        let network = crate::chainparams::Network::Regtest;
+        let max_headers = 65 * super::HEADERS_PER_SECTOR;
+        let all_headers = regtest_chain_headers(max_headers);
+
+        for sector_count in [63usize, 64, 65] {
+            let dir = std::env::temp_dir().join(format!(
+                "elo-storage-open-boundary-{sector_count}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let slice_end = sector_count * super::HEADERS_PER_SECTOR;
+            let expected = &all_headers[..=slice_end];
+
+            {
+                let storage = super::PosixStorage::open(&dir).unwrap();
+                let (mut store, _) = super::HeaderStore::open(Box::new(storage), network).unwrap();
+                store
+                    .commit(
+                        0,
+                        &[],
+                        &expected[0],
+                        &expected[1..],
+                        expected[slice_end].hash(),
+                        work_of_chain(network, expected),
+                    )
+                    .unwrap();
+            }
+
+            {
+                let storage = super::PosixStorage::open(&dir).unwrap();
+                let (store, loaded) = super::HeaderStore::open(Box::new(storage), network).unwrap();
+                assert_eq!(store.sector_digests.len(), sector_count);
+                assert_eq!(loaded.headers, expected);
+            }
+
+            if sector_count == 65 {
+                let headers_path = dir.join(super::FileId::Headers.name());
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&headers_path)
+                    .unwrap();
+                let mut byte = [0u8; 1];
+                let offset = 64 * super::SECTOR_SIZE as u64 + 64;
+                std::os::unix::fs::FileExt::read_exact_at(&file, &mut byte, offset).unwrap();
+                byte[0] ^= 0xff;
+                std::os::unix::fs::FileExt::write_all_at(&file, &byte, offset).unwrap();
+                file.sync_all().unwrap();
+
+                let storage = super::PosixStorage::open(&dir).unwrap();
+                assert_eq!(
+                    super::HeaderStore::open(Box::new(storage), network).unwrap_err(),
+                    super::OpenError::Corrupt(super::CorruptReason::HeaderSector)
+                );
+            }
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
