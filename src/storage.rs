@@ -3,7 +3,7 @@ use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 
-const SECTOR_SIZE: usize = 4096;
+pub(crate) const SECTOR_SIZE: usize = 4096;
 
 const HEADERS_PER_SECTOR: usize = 50;
 
@@ -108,13 +108,13 @@ const O_DSYNC: i32 = 0o10000;
 pub(crate) struct Sector([u8; SECTOR_SIZE]);
 
 impl Sector {
-    const ZERO: Sector = Sector([0; SECTOR_SIZE]);
+    pub(crate) const ZERO: Sector = Sector([0; SECTOR_SIZE]);
 
-    fn as_bytes(&self) -> &[u8; SECTOR_SIZE] {
+    pub(crate) fn as_bytes(&self) -> &[u8; SECTOR_SIZE] {
         &self.0
     }
 
-    fn as_bytes_mut(&mut self) -> &mut [u8; SECTOR_SIZE] {
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8; SECTOR_SIZE] {
         &mut self.0
     }
 }
@@ -148,7 +148,7 @@ impl SegmentKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum FileId {
     Directory,
     Lock,
@@ -176,7 +176,7 @@ impl FileId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Operation {
+pub(crate) enum Operation {
     CreateDir,
     Open,
     Lock,
@@ -197,7 +197,11 @@ pub struct StorageError {
 }
 
 impl StorageError {
-    fn from_io(file: FileId, operation: Operation, error: &std::io::Error) -> StorageError {
+    pub(crate) fn from_io(
+        file: FileId,
+        operation: Operation,
+        error: &std::io::Error,
+    ) -> StorageError {
         StorageError {
             file,
             operation,
@@ -206,7 +210,7 @@ impl StorageError {
         }
     }
 
-    fn kind(self) -> std::io::ErrorKind {
+    pub(crate) fn kind(self) -> std::io::ErrorKind {
         self.kind
     }
 }
