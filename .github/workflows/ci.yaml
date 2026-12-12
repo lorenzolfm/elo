@@ -376,8 +376,9 @@ jobs:
       - run: |
           docker load --input result
           data="$(mktemp --directory)"
+          seconds="$(grep --count '^\[\[bin\]\]' fuzz/Cargo.toml)"
           docker run --rm --read-only --network none --user "$(id -u):$(id -g)" \
-            --volume "$data:/data" elo-fuzz:local 8
+            --volume "$data:/data" elo-fuzz:local "$seconds"
 
       - env:
           GHCR_TOKEN: ${{ github.token }}
