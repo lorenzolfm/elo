@@ -81,9 +81,6 @@ const UNDO_RAW_SIZE_MIN: u32 = crate::utxo::UNDO_RAW_SIZE_MIN;
 
 const UNDO_RAW_SIZE_MAX: usize = (DEFAULT_SEGMENT_SECTORS_MAX as usize) * SECTOR_SIZE;
 
-const OUT_NUM_COUNT_MAX: u64 = crate::utxo_forest::OUT_NUM_MAX + 1;
-
-const _: () = assert!(OUT_NUM_COUNT_MAX == 1u64 << 40);
 const _: () = assert!(
     size_of::<u32>()
         + 32
@@ -859,7 +856,7 @@ impl BlockMeta {
         assert!(
             self.first_out_num
                 .checked_add(u64::from(self.out_count))
-                .is_some_and(|end| end <= OUT_NUM_COUNT_MAX)
+                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
         );
         out[0..4].copy_from_slice(&self.blk_segment.to_le_bytes());
         out[4..8].copy_from_slice(&self.blk_sector.to_le_bytes());
@@ -911,7 +908,7 @@ impl BlockMeta {
             || first_tx_num.checked_add(u64::from(tx_count)).is_none()
             || first_out_num
                 .checked_add(u64::from(out_count))
-                .is_none_or(|end| end > OUT_NUM_COUNT_MAX)
+                .is_none_or(|end| end > crate::utxo_forest::OUT_NUM_COUNT_MAX)
         {
             return None;
         }
@@ -1118,7 +1115,7 @@ fn encode_superblock(
         assert!(superblock.blocks.undo_active_sectors >= 1);
         assert!(superblock.blocks.next_tx_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num >= superblock.blocks.height);
-        assert!(superblock.blocks.next_out_num <= OUT_NUM_COUNT_MAX);
+        assert!(superblock.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
     }
     let tail_sector = encode_tail_sector(&superblock.tail);
     let tail_digest = sha256_bytes(tail_sector.as_bytes());
@@ -1284,7 +1281,7 @@ fn decode_superblock(
         || undo_active_sectors == 0
         || next_tx_num < blocks_height
         || next_out_num < blocks_height
-        || next_out_num > OUT_NUM_COUNT_MAX
+        || next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX
     {
         return DecodedSuperblock::Corrupt;
     }
@@ -1659,6 +1656,7 @@ impl HeaderStore {
             }
             None => {
                 if let Some(found) = unsupported_version {
+                    assert_ne!(found, FORMAT_VERSION);
                     return Err(OpenError::UnsupportedFormatVersion {
                         expected: FORMAT_VERSION,
                         found,
@@ -1863,6 +1861,12 @@ impl HeaderStore {
     }
 
     pub(crate) fn next_out_num(&self) -> u64 {
+        assert!(self.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        if self.blocks.height == 0 {
+            assert_eq!(self.blocks.next_out_num, 0);
+        } else {
+            assert!(self.blocks.next_out_num >= self.blocks.height);
+        }
         self.blocks.next_out_num
     }
 
@@ -2058,6 +2062,14 @@ impl HeaderStore {
             .checked_add(added)
             .expect("blocks height fits in u64");
         assert!(new_blocks_height < self.header_count);
+        assert!(
+            records
+                .iter()
+                .try_fold(self.blocks.next_out_num, |acc, record| {
+                    acc.checked_add(u64::from(record.out_count))
+                })
+                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        );
 
         let mut blk_segment = self.blocks.blk_active_segment;
         let mut blk_sectors_used = self.blocks.blk_active_sectors;
@@ -2148,7 +2160,7 @@ impl HeaderStore {
             next_out_num = next_out_num
                 .checked_add(u64::from(record.out_count))
                 .expect("output count fits in u64");
-            assert!(next_out_num <= OUT_NUM_COUNT_MAX);
+            assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         }
 
         for segment in touched_blk_segments {
@@ -2486,6 +2498,7 @@ impl HeaderStore {
                 .expect("truncated output count fits in u64"),
         };
         assert_eq!(cursor.height, target_height as u64);
+        assert!(cursor.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         assert_eq!(new_meta_tail.len(), new_meta_tail_count);
         Ok((cursor, new_meta_tail))
     }
@@ -2570,6 +2583,7 @@ impl BlockMetaCursorCheck {
             .first_out_num
             .checked_add(u64::from(meta.out_count))
             .expect("decoded block meta output range fits in u64");
+        assert!(self.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         true
     }
 
@@ -3800,7 +3814,7 @@ mod tests {
         for &(offset, val) in &[
             (264usize, 62u64),
             (272, 62),
-            (272, super::OUT_NUM_COUNT_MAX + 1),
+            (272, crate::utxo_forest::OUT_NUM_COUNT_MAX + 1),
         ] {
             let mut bad = valid_meta;
             bad.0[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
@@ -3808,7 +3822,8 @@ mod tests {
             check_corrupt(bad, valid_tail, valid_mtail);
         }
         let mut at_max_out = valid_meta;
-        at_max_out.0[272..280].copy_from_slice(&super::OUT_NUM_COUNT_MAX.to_le_bytes());
+        at_max_out.0[272..280]
+            .copy_from_slice(&crate::utxo_forest::OUT_NUM_COUNT_MAX.to_le_bytes());
         resign_superblock_meta(&mut at_max_out.0);
         assert!(matches!(
             super::decode_superblock(network, 2, &[at_max_out, valid_tail, valid_mtail]),
@@ -3927,7 +3942,7 @@ mod tests {
         for (offset, val) in [
             (24usize, u64::MAX),
             (40, u64::MAX),
-            (40, super::OUT_NUM_COUNT_MAX),
+            (40, crate::utxo_forest::OUT_NUM_COUNT_MAX),
         ] {
             let mut bad_row = row_bytes;
             bad_row[offset..offset + 8].copy_from_slice(&val.to_le_bytes());

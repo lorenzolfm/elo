@@ -930,6 +930,9 @@ impl Chain {
                 Err(error) => {
                     self.disconnect_to(connected_before);
                     assert_eq!(self.utxo.height(), connected_before);
+                    if let Some(store) = &self.store {
+                        assert_eq!(self.utxo.next_out_num(), store.next_out_num());
+                    }
                     return Err(error);
                 }
             }
@@ -950,8 +953,10 @@ impl Chain {
                 });
             }
             if let Err(error) = store.append_blocks(&records) {
+                let expected_next_out_num = store.next_out_num();
                 self.disconnect_to(connected_before);
                 assert_eq!(self.utxo.height(), connected_before);
+                assert_eq!(self.utxo.next_out_num(), expected_next_out_num);
                 return Err(crate::utxo::ConnectError::Storage(error));
             }
             assert_eq!(self.utxo.next_out_num(), store.next_out_num());

@@ -4,6 +4,8 @@ pub(crate) const OUT_NUM_BYTES: usize = 5;
 
 pub(crate) const OUT_NUM_MAX: u64 = (1u64 << 40) - 1;
 
+pub(crate) const OUT_NUM_COUNT_MAX: u64 = OUT_NUM_MAX + 1;
+
 const FILTER_SEGMENT_LENGTH_MIN: u32 = 4;
 
 const FILTER_SEGMENT_LENGTH_MAX: u32 = 1 << 18;
@@ -46,6 +48,7 @@ const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(OUT_NUM_BYTES == 5);
 const _: () = assert!(OUT_NUM_MAX == 0x00ff_ffff_ffff);
+const _: () = assert!(OUT_NUM_COUNT_MAX == 1u64 << 40);
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MIN.is_power_of_two());
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX.is_power_of_two());
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MIN < FILTER_SEGMENT_LENGTH_MAX);

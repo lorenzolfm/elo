@@ -168,8 +168,8 @@ const _: () = assert!(size_of::<Coin>() <= 56);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BlockUndo {
     block_hash: bitcoin_hashes::sha256d::Hash,
-    first_out_num: u64,
-    out_count: u32,
+    first_out_num: crate::utxo_forest::OutNum,
+    out_count: std::num::NonZeroU32,
     created: Vec<crate::transaction::NonNullOutPoint>,
     spent: Vec<(crate::transaction::NonNullOutPoint, Coin)>,
     overwritten: Vec<(crate::transaction::NonNullOutPoint, Coin)>,
@@ -209,6 +209,7 @@ impl UtxoSet {
     }
 
     pub(crate) fn next_out_num(&self) -> u64 {
+        assert!(self.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         self.next_out_num
     }
 
@@ -278,9 +279,19 @@ impl UtxoSet {
             .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
         assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
 
-        let first_out_num = self.next_out_num;
-        let out_count = block.outputs_count();
-        let mut next_out_num = first_out_num;
+        assert!(self.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        let out_count = std::num::NonZeroU32::new(block.outputs_count())
+            .expect("block has at least one output");
+        let Some(end_out_num) = self
+            .next_out_num
+            .checked_add(u64::from(out_count.get()))
+            .filter(|&end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        else {
+            return Err(ConnectError::OutNumOverflow);
+        };
+        let first_out_num = crate::utxo_forest::OutNum::new(self.next_out_num)
+            .expect("block first_out_num fits in OutNum");
+        let mut next_out_num = first_out_num.get();
         let mut overlay = Overlay::new(&self.coins);
         overlay.add_coinbase(
             coinbase_txid,
@@ -288,7 +299,7 @@ impl UtxoSet {
             height,
             bip30_repeat,
             &mut next_out_num,
-        )?;
+        );
 
         let mut fees = crate::transaction::Amount::ZERO;
         for transaction in rest {
@@ -349,10 +360,11 @@ impl UtxoSet {
                 transaction.outputs(),
                 height,
                 &mut next_out_num,
-            )?;
+            );
         }
 
-        assert_eq!(next_out_num, first_out_num + u64::from(out_count));
+        assert_eq!(next_out_num, end_out_num);
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         assert!(sigops_cost <= crate::block::SIGOPS_COST_MAX);
         let block_reward = block_subsidy(self.network, height)
             .checked_add(fees)
@@ -442,37 +454,37 @@ impl UtxoSet {
         assert_eq!(self.best_block(), expected.prev_hash);
         assert_eq!(
             self.next_out_num,
-            undo.first_out_num + u64::from(undo.out_count)
+            undo.first_out_num.get() + u64::from(undo.out_count.get())
         );
 
         let created_count = undo.created.len();
         let spent_count = undo.spent.len();
         let restored_height_max = self.height();
         for outpoint in undo.created {
-            let removed = self.coins.remove(&outpoint);
-            assert!(removed.is_some());
-            if let Some(coin) = removed {
-                assert!(coin.out_num.get() >= undo.first_out_num);
-                assert!(coin.out_num.get() < self.next_out_num);
-            }
+            let removed = self
+                .coins
+                .remove(&outpoint)
+                .expect("created coin exists in utxo");
+            assert!(removed.out_num >= undo.first_out_num);
+            assert!(removed.out_num.get() < self.next_out_num);
         }
         for (outpoint, coin) in undo.spent {
             assert!(coin.height.get() <= restored_height_max);
-            assert!(coin.out_num.get() < undo.first_out_num);
+            assert!(coin.out_num < undo.first_out_num);
             let previous = self.coins.insert(outpoint, coin);
             assert!(previous.is_none());
         }
         for (outpoint, coin) in undo.overwritten {
             assert!(coin.height.get() <= restored_height_max);
-            assert!(coin.out_num.get() < undo.first_out_num);
-            let previous = self.coins.insert(outpoint, coin);
-            assert!(previous.is_some());
-            if let Some(replaced) = previous {
-                assert!(replaced.out_num.get() >= undo.first_out_num);
-                assert!(replaced.out_num.get() < self.next_out_num);
-            }
+            assert!(coin.out_num < undo.first_out_num);
+            let replaced = self
+                .coins
+                .insert(outpoint, coin)
+                .expect("overwritten coin exists in utxo");
+            assert!(replaced.out_num >= undo.first_out_num);
+            assert!(replaced.out_num.get() < self.next_out_num);
         }
-        self.next_out_num = undo.first_out_num;
+        self.next_out_num = undo.first_out_num.get();
 
         assert_eq!(self.height(), height_before - 1);
         if self.undo.is_empty() {
@@ -537,8 +549,8 @@ impl<'a> Overlay<'a> {
         height: std::num::NonZeroUsize,
         allow_overwrite: bool,
         next_out_num: &mut u64,
-    ) -> Result<(), ConnectError> {
-        self.add_outputs(txid, outputs, height, true, allow_overwrite, next_out_num)
+    ) {
+        self.add_outputs(txid, outputs, height, true, allow_overwrite, next_out_num);
     }
 
     fn add_regular(
@@ -547,8 +559,8 @@ impl<'a> Overlay<'a> {
         outputs: &crate::transaction::CheckedOutputs,
         height: std::num::NonZeroUsize,
         next_out_num: &mut u64,
-    ) -> Result<(), ConnectError> {
-        self.add_outputs(txid, outputs, height, false, false, next_out_num)
+    ) {
+        self.add_outputs(txid, outputs, height, false, false, next_out_num);
     }
 
     fn add_outputs(
@@ -559,10 +571,10 @@ impl<'a> Overlay<'a> {
         is_coinbase: bool,
         allow_overwrite: bool,
         next_out_num: &mut u64,
-    ) -> Result<(), ConnectError> {
+    ) {
         for (index, output) in outputs.iter().enumerate() {
             let out_num = crate::utxo_forest::OutNum::new(*next_out_num)
-                .ok_or(ConnectError::OutNumOverflow)?;
+                .expect("checked block output range fits in OutNum");
             *next_out_num += 1;
             let crate::transaction::CheckedOutput::Spendable(output) = output else {
                 continue;
@@ -584,7 +596,6 @@ impl<'a> Overlay<'a> {
             };
             self.changes.insert(outpoint, entry);
         }
-        Ok(())
     }
 
     fn into_changes(
@@ -1593,8 +1604,8 @@ pub(crate) mod fuzz {
             median_times_past.push(median_time_past(&headers));
             undo.push(super::BlockUndo {
                 block_hash: header.hash(),
-                first_out_num: 0,
-                out_count: 1,
+                first_out_num: crate::utxo_forest::OutNum::new(0).expect("zero fits in OutNum"),
+                out_count: std::num::NonZeroU32::MIN,
                 created: Vec::new(),
                 spent: Vec::new(),
                 overwritten: Vec::new(),
@@ -1672,21 +1683,28 @@ pub(crate) mod fuzz {
             seed_coinbase_value,
             ScriptKind::OpTrue,
         );
-        let height_one_out_count =
-            u32::try_from(undo[0].created.len()).expect("height one seed count fits in u32");
-        let height_two_out_count =
-            u32::try_from(undo[1].created.len()).expect("height two seed count fits in u32");
+        let height_one_out_count = u32::try_from(undo[0].created.len())
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .expect("height one seed count is nonzero u32");
+        let height_two_out_count = u32::try_from(undo[1].created.len())
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .expect("height two seed count is nonzero u32");
         assert_eq!(
-            u64::from(height_one_out_count) + u64::from(height_two_out_count),
+            u64::from(height_one_out_count.get()) + u64::from(height_two_out_count.get()),
             next_out_num
         );
-        undo[0].first_out_num = 0;
+        undo[0].first_out_num = crate::utxo_forest::OutNum::new(0).expect("zero fits in OutNum");
         undo[0].out_count = height_one_out_count;
-        undo[1].first_out_num = u64::from(height_one_out_count);
+        undo[1].first_out_num =
+            crate::utxo_forest::OutNum::new(u64::from(height_one_out_count.get()))
+                .expect("height two first_out_num fits in OutNum");
         undo[1].out_count = height_two_out_count;
         for entry in &mut undo[2..] {
-            entry.first_out_num = next_out_num;
-            entry.out_count = 1;
+            entry.first_out_num = crate::utxo_forest::OutNum::new(next_out_num)
+                .expect("seed block first_out_num fits in OutNum");
+            entry.out_count = std::num::NonZeroU32::MIN;
             next_out_num += 1;
         }
         undo[0].created.sort_unstable();
@@ -2432,8 +2450,8 @@ mod tests {
                 };
                 super::BlockUndo {
                     block_hash,
-                    first_out_num: index as u64,
-                    out_count: 1,
+                    first_out_num: crate::utxo_forest::OutNum::new(index as u64).unwrap(),
+                    out_count: std::num::NonZeroU32::MIN,
                     created: Vec::new(),
                     spent: Vec::new(),
                     overwritten: Vec::new(),
