@@ -39,4 +39,5 @@ pub mod fuzz {
     pub use crate::protocol::fuzz::{headers, version};
     pub use crate::serialize::fuzz::compact_size;
     pub use crate::utxo::fuzz::utxo;
+    pub use crate::utxo_forest::fuzz::utxo_forest;
 }

@@ -81,4 +81,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "utxo_forest"
+path = "fuzz_targets/utxo_forest.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

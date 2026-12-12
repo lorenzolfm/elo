@@ -2747,7 +2747,7 @@ pub(crate) mod test_support {
     use super::Storage;
 
     #[derive(Clone, Debug)]
-    pub(super) enum RecordedOp {
+    pub(crate) enum RecordedOp {
         Write {
             file: super::FileId,
             start_sector: u64,
@@ -2896,11 +2896,11 @@ pub(crate) mod test_support {
             }
         }
 
-        pub(super) fn clear_trace(&mut self) {
+        pub(crate) fn clear_trace(&mut self) {
             self.ops.clear();
         }
 
-        pub(super) fn ops(&self) -> &[RecordedOp] {
+        pub(crate) fn ops(&self) -> &[RecordedOp] {
             &self.ops
         }
 
@@ -2909,7 +2909,7 @@ pub(crate) mod test_support {
             self.op_count = 0;
         }
 
-        pub(super) fn clear_fail(&mut self) {
+        pub(crate) fn clear_fail(&mut self) {
             self.fail_at = None;
         }
 
@@ -2951,7 +2951,7 @@ pub(crate) mod test_support {
                 .collect()
         }
 
-        pub(super) fn apply_recorded_prefix(
+        pub(crate) fn apply_recorded_prefix(
             base: &SimDisk,
             ops: &[RecordedOp],
             stop_op: usize,
@@ -3058,9 +3058,15 @@ pub(crate) mod test_support {
         ) -> Result<(), super::StorageError> {
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(file, super::Operation::Read)?;
-            let bytes = disk
-                .file_opt(file)
-                .map_or_else(Vec::new, SimFile::materialized);
+            let owned;
+            let bytes: &[u8] = match disk.file_opt(file) {
+                None => &[],
+                Some(sim) if sim.pending.is_empty() => sim.durable.as_slice(),
+                Some(sim) => {
+                    owned = sim.materialized();
+                    owned.as_slice()
+                }
+            };
             for (index, sector) in out.iter_mut().enumerate() {
                 let offset = ((start_sector as usize) + index) * super::SECTOR_SIZE;
                 let end = offset + super::SECTOR_SIZE;
