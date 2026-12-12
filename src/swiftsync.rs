@@ -1759,6 +1759,10 @@ mod tests {
         (script, is_odd)
     }
 
+    fn collect_elias_fano(ef: &super::EliasFano, expected_len: usize) -> Vec<u64> {
+        ef.iter().take(expected_len + 1).collect()
+    }
+
     fn make_coin(
         txid_byte: u8,
         vout: u32,
@@ -1788,7 +1792,7 @@ mod tests {
         let iter = empty.iter();
         assert_eq!(iter.size_hint(), (0, Some(0)));
         assert_eq!(iter.len(), 0);
-        assert_eq!(iter.collect::<Vec<_>>(), Vec::<u64>::new());
+        assert_eq!(iter.take(1).collect::<Vec<_>>(), Vec::<u64>::new());
 
         let mut encoded = Vec::new();
         empty.encode(&mut encoded);
@@ -1835,7 +1839,7 @@ mod tests {
             let decoded = super::EliasFano::decode(&mut cursor).unwrap();
             assert!(cursor.is_empty());
             assert_eq!(decoded, ef);
-            assert_eq!(decoded.iter().collect::<Vec<_>>(), vec![value]);
+            assert_eq!(collect_elias_fano(&decoded, 1), vec![value]);
         }
     }
 
@@ -1863,7 +1867,7 @@ mod tests {
         let mut cursor = encoded.as_slice();
         let decoded = super::EliasFano::decode(&mut cursor).unwrap();
         assert!(cursor.is_empty());
-        assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
+        assert_eq!(collect_elias_fano(&decoded, values.len()), values);
     }
 
     #[test]
@@ -1878,13 +1882,13 @@ mod tests {
         ];
         for values in cases {
             let ef = super::EliasFano::from_sorted(values).unwrap();
-            assert_eq!(ef.iter().collect::<Vec<_>>(), values);
+            assert_eq!(collect_elias_fano(&ef, values.len()), values);
             let mut encoded = Vec::new();
             ef.encode(&mut encoded);
             let mut cursor = encoded.as_slice();
             let decoded = super::EliasFano::decode(&mut cursor).unwrap();
             assert!(cursor.is_empty());
-            assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
+            assert_eq!(collect_elias_fano(&decoded, values.len()), values);
         }
     }
 
@@ -1914,7 +1918,7 @@ mod tests {
             let mut cursor = encoded.as_slice();
             let decoded = super::EliasFano::decode(&mut cursor).unwrap();
             assert!(cursor.is_empty());
-            assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
+            assert_eq!(collect_elias_fano(&decoded, values.len()), values);
         }
     }
 
@@ -1935,7 +1939,7 @@ mod tests {
             let mut cursor = encoded.as_slice();
             let decoded = super::EliasFano::decode(&mut cursor).unwrap();
             assert!(cursor.is_empty());
-            assert_eq!(decoded.iter().collect::<Vec<_>>(), values);
+            assert_eq!(collect_elias_fano(&decoded, values.len()), values);
         }
     }
 
@@ -2513,7 +2517,10 @@ mod tests {
             let block_hint = decoded_hints
                 .block_hints(std::num::NonZeroU32::new((block_idx + 1) as u32).unwrap())
                 .unwrap();
-            let unspent_set: std::collections::BTreeSet<u64> = block_hint.iter().collect();
+            let unspent_indices = collect_elias_fano(block_hint, created.len());
+            assert_eq!(unspent_indices.len(), block_hint.len());
+            let unspent_set: std::collections::BTreeSet<u64> =
+                unspent_indices.into_iter().collect();
             for (output_index, coin) in created.iter().enumerate() {
                 if unspent_set.contains(&(output_index as u64)) {
                     hinted_utxo.insert((coin.txid().to_byte_array(), coin.vout()), coin.clone());
@@ -2855,7 +2862,8 @@ mod tests {
         assert_eq!(header.coins_count(), 3);
         assert_eq!(reader.coins_remaining(), 3);
 
-        let coins: Vec<super::SnapshotCoin> = reader.by_ref().map(|item| item.unwrap()).collect();
+        let coins: Vec<super::SnapshotCoin> =
+            reader.by_ref().take(4).map(|item| item.unwrap()).collect();
         assert_eq!(reader.coins_remaining(), 0);
         assert_eq!(reader.next_coin(), Ok(None));
         assert_eq!(coins.len(), 3);
@@ -2943,7 +2951,7 @@ mod tests {
         let mut streamed_acc = super::SwiftSyncAccumulator::new(salt);
         let mut reader = super::SnapshotReader::open(&bytes).unwrap();
         let mut decoded = Vec::new();
-        for item in &mut reader {
+        for item in reader.by_ref().take(coins.len() + 1) {
             let coin = item.unwrap();
             streamed_acc.add_coin(&coin);
             decoded.push(coin);
