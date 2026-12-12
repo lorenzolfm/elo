@@ -1,8 +1,8 @@
 use crate::serialize::{Decode, Encode};
 
-const OUT_NUM_BYTES: usize = 5;
+pub(crate) const OUT_NUM_BYTES: usize = 5;
 
-const OUT_NUM_MAX: u64 = (1u64 << 40) - 1;
+pub(crate) const OUT_NUM_MAX: u64 = (1u64 << 40) - 1;
 
 const FILTER_SEGMENT_LENGTH_MIN: u32 = 4;
 
@@ -106,10 +106,6 @@ pub(crate) fn outpoint_key_hash(outpoint: crate::transaction::NonNullOutPoint) -
 pub(crate) struct OutNum(u64);
 
 impl OutNum {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-    )]
     pub(crate) fn new(value: u64) -> Option<OutNum> {
         (value <= OUT_NUM_MAX).then_some(OutNum(value))
     }

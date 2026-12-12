@@ -36,7 +36,7 @@ const BLOCK_META_SECTOR_MAGIC: [u8; 4] = *b"ELOM";
 
 const SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOS";
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 const SUPERBLOCK_SLOTS_COUNT: usize = 2;
 
@@ -77,14 +77,25 @@ const _: () = assert!(
 
 const BLOCK_RAW_SIZE_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
 
-const UNDO_RAW_SIZE_MIN: u32 = 34;
+const UNDO_RAW_SIZE_MIN: u32 = crate::utxo::UNDO_RAW_SIZE_MIN;
 
 const UNDO_RAW_SIZE_MAX: usize = (DEFAULT_SEGMENT_SECTORS_MAX as usize) * SECTOR_SIZE;
 
+const OUT_NUM_COUNT_MAX: u64 = crate::utxo_forest::OUT_NUM_MAX + 1;
+
+const _: () = assert!(OUT_NUM_COUNT_MAX == 1u64 << 40);
 const _: () = assert!(
-    32 + 5
+    size_of::<u32>()
+        + 32
+        + 5
         + (crate::transaction::TX_INPUTS_COUNT_MAX + 1)
-            * (36 + 4 + 1 + 8 + 3 + crate::script::SCRIPT_SIZE_MAX)
+            * (36
+                + 4
+                + 1
+                + crate::utxo_forest::OUT_NUM_BYTES
+                + 8
+                + 3
+                + crate::script::SCRIPT_SIZE_MAX)
         + 5
         <= UNDO_RAW_SIZE_MAX
 );
@@ -275,6 +286,10 @@ impl std::fmt::Display for CorruptReason {
 pub enum OpenError {
     Io(StorageError),
     Locked,
+    UnsupportedFormatVersion {
+        expected: u32,
+        found: u32,
+    },
     WrongNetwork {
         expected: crate::chainparams::Network,
         found: [u8; crate::chainparams::MAGIC_SIZE],
@@ -288,6 +303,10 @@ impl std::fmt::Display for OpenError {
         match self {
             OpenError::Io(error) => write!(f, "{error}"),
             OpenError::Locked => write!(f, "data directory is locked by another process"),
+            OpenError::UnsupportedFormatVersion { expected, found } => write!(
+                f,
+                "data directory has format version {found}, expected {expected}"
+            ),
             OpenError::WrongNetwork { expected, found } => write!(
                 f,
                 "data directory belongs to network {:08x}, not {}",
@@ -840,7 +859,7 @@ impl BlockMeta {
         assert!(
             self.first_out_num
                 .checked_add(u64::from(self.out_count))
-                .is_some()
+                .is_some_and(|end| end <= OUT_NUM_COUNT_MAX)
         );
         out[0..4].copy_from_slice(&self.blk_segment.to_le_bytes());
         out[4..8].copy_from_slice(&self.blk_sector.to_le_bytes());
@@ -890,7 +909,9 @@ impl BlockMeta {
                 .checked_add(sectors_for_bytes(undo_len))
                 .is_none()
             || first_tx_num.checked_add(u64::from(tx_count)).is_none()
-            || first_out_num.checked_add(u64::from(out_count)).is_none()
+            || first_out_num
+                .checked_add(u64::from(out_count))
+                .is_none_or(|end| end > OUT_NUM_COUNT_MAX)
         {
             return None;
         }
@@ -984,6 +1005,7 @@ struct Superblock {
 
 enum DecodedSuperblock {
     Valid(Box<Superblock>),
+    UnsupportedVersion(u32),
     WrongNetwork([u8; crate::chainparams::MAGIC_SIZE]),
     Corrupt,
 }
@@ -1096,6 +1118,7 @@ fn encode_superblock(
         assert!(superblock.blocks.undo_active_sectors >= 1);
         assert!(superblock.blocks.next_tx_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num >= superblock.blocks.height);
+        assert!(superblock.blocks.next_out_num <= OUT_NUM_COUNT_MAX);
     }
     let tail_sector = encode_tail_sector(&superblock.tail);
     let tail_digest = sha256_bytes(tail_sector.as_bytes());
@@ -1175,13 +1198,13 @@ fn decode_superblock(
     if meta.0[0..4] != SUPERBLOCK_MAGIC {
         return DecodedSuperblock::Corrupt;
     }
-    let version = u32::from_le_bytes(read_array(&meta.0[4..8]));
-    if version != FORMAT_VERSION {
-        return DecodedSuperblock::Corrupt;
-    }
     let stored_digest = read_array::<DIGEST_SIZE>(&meta.0[SUPERBLOCK_BODY_SIZE..]);
     if sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]) != stored_digest {
         return DecodedSuperblock::Corrupt;
+    }
+    let version = u32::from_le_bytes(read_array(&meta.0[4..8]));
+    if version != FORMAT_VERSION {
+        return DecodedSuperblock::UnsupportedVersion(version);
     }
     let copy_index = u32::from_le_bytes(read_array(&meta.0[12..16]));
     if copy_index != expected_copy_index {
@@ -1261,6 +1284,7 @@ fn decode_superblock(
         || undo_active_sectors == 0
         || next_tx_num < blocks_height
         || next_out_num < blocks_height
+        || next_out_num > OUT_NUM_COUNT_MAX
     {
         return DecodedSuperblock::Corrupt;
     }
@@ -1592,10 +1616,14 @@ impl HeaderStore {
     ) -> Result<(HeaderStore, LoadedHeaders), OpenError> {
         assert!(segment_sectors_max >= 1);
         let mut copies: [Option<Superblock>; SUPERBLOCK_COPIES_COUNT] = [None, None, None, None];
+        let mut unsupported_version = None;
         let mut wrong_network = None;
         for (copy_index, slot) in copies.iter_mut().enumerate() {
             match read_superblock_copy(storage.as_ref(), network, copy_index as u32)? {
                 DecodedSuperblock::Valid(superblock) => *slot = Some(*superblock),
+                DecodedSuperblock::UnsupportedVersion(found) => {
+                    unsupported_version.get_or_insert(found);
+                }
                 DecodedSuperblock::WrongNetwork(found) => {
                     if wrong_network.is_none() {
                         wrong_network = Some(found);
@@ -1630,6 +1658,12 @@ impl HeaderStore {
                 superblock
             }
             None => {
+                if let Some(found) = unsupported_version {
+                    return Err(OpenError::UnsupportedFormatVersion {
+                        expected: FORMAT_VERSION,
+                        found,
+                    });
+                }
                 if let Some(found) = wrong_network {
                     return Err(OpenError::WrongNetwork {
                         expected: network,
@@ -1826,6 +1860,10 @@ impl HeaderStore {
 
     pub(crate) fn blocks_height(&self) -> usize {
         self.blocks.height as usize
+    }
+
+    pub(crate) fn next_out_num(&self) -> u64 {
+        self.blocks.next_out_num
     }
 
     pub(crate) fn commit(
@@ -2110,6 +2148,7 @@ impl HeaderStore {
             next_out_num = next_out_num
                 .checked_add(u64::from(record.out_count))
                 .expect("output count fits in u64");
+            assert!(next_out_num <= OUT_NUM_COUNT_MAX);
         }
 
         for segment in touched_blk_segments {
@@ -2865,7 +2904,7 @@ pub(crate) mod test_support {
                 .map_or(&[], |sim| sim.durable.as_slice())
         }
 
-        pub(super) fn durable_bytes_mut(&mut self, file: super::FileId) -> &mut Vec<u8> {
+        pub(crate) fn durable_bytes_mut(&mut self, file: super::FileId) -> &mut Vec<u8> {
             &mut self.file_mut(file).durable
         }
 
@@ -3543,6 +3582,54 @@ mod tests {
             open_sim(all_corrupt, network).unwrap_err(),
             super::OpenError::Corrupt(super::CorruptReason::Superblock)
         );
+
+        let mut old_format = clean.clone();
+        for copy in 0..super::SUPERBLOCK_COPIES_COUNT {
+            let offset = sb_copy_byte_offset(copy);
+            let bytes = old_format.durable_bytes_mut(super::FileId::Superblock);
+            if bytes.len() >= offset + super::SECTOR_SIZE {
+                let sector = &mut bytes[offset..offset + super::SECTOR_SIZE];
+                if sector[0..4] == super::SUPERBLOCK_MAGIC {
+                    sector[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    resign_superblock_meta(sector);
+                }
+            }
+        }
+        let old_err = open_sim(old_format, network).unwrap_err();
+        assert_eq!(
+            old_err,
+            super::OpenError::UnsupportedFormatVersion {
+                expected: super::FORMAT_VERSION,
+                found: 1,
+            }
+        );
+        assert_eq!(
+            old_err.to_string(),
+            format!(
+                "data directory has format version 1, expected {}",
+                super::FORMAT_VERSION
+            )
+        );
+
+        let mut future_format = clean.clone();
+        for copy in 0..super::SUPERBLOCK_COPIES_COUNT {
+            let offset = sb_copy_byte_offset(copy);
+            let bytes = future_format.durable_bytes_mut(super::FileId::Superblock);
+            if bytes.len() >= offset + super::SECTOR_SIZE {
+                let sector = &mut bytes[offset..offset + super::SECTOR_SIZE];
+                if sector[0..4] == super::SUPERBLOCK_MAGIC {
+                    sector[4..8].copy_from_slice(&(super::FORMAT_VERSION + 1).to_le_bytes());
+                    resign_superblock_meta(sector);
+                }
+            }
+        }
+        assert_eq!(
+            open_sim(future_format, network).unwrap_err(),
+            super::OpenError::UnsupportedFormatVersion {
+                expected: super::FORMAT_VERSION,
+                found: super::FORMAT_VERSION + 1,
+            }
+        );
     }
 
     #[test]
@@ -3614,9 +3701,13 @@ mod tests {
         check_corrupt(bad, valid_tail, valid_mtail);
 
         let mut bad = valid_meta;
-        bad.0[4..8].copy_from_slice(&2u32.to_le_bytes());
-        resign_superblock_meta(&mut bad.0);
+        bad.0[4..8].copy_from_slice(&1u32.to_le_bytes());
         check_corrupt(bad, valid_tail, valid_mtail);
+        resign_superblock_meta(&mut bad.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &[bad, valid_tail, valid_mtail]),
+            super::DecodedSuperblock::UnsupportedVersion(1)
+        ));
 
         let mut bad = valid_meta;
         bad.0[260] = 1;
@@ -3706,12 +3797,23 @@ mod tests {
             resign_superblock_meta(&mut bad.0);
             check_corrupt(bad, valid_tail, valid_mtail);
         }
-        for &(offset, val) in &[(264usize, 62u64), (272, 62)] {
+        for &(offset, val) in &[
+            (264usize, 62u64),
+            (272, 62),
+            (272, super::OUT_NUM_COUNT_MAX + 1),
+        ] {
             let mut bad = valid_meta;
             bad.0[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
             resign_superblock_meta(&mut bad.0);
             check_corrupt(bad, valid_tail, valid_mtail);
         }
+        let mut at_max_out = valid_meta;
+        at_max_out.0[272..280].copy_from_slice(&super::OUT_NUM_COUNT_MAX.to_le_bytes());
+        resign_superblock_meta(&mut at_max_out.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &[at_max_out, valid_tail, valid_mtail]),
+            super::DecodedSuperblock::Valid(_)
+        ));
 
         let genesis_sb = super::Superblock {
             sequence: 1,
@@ -3809,7 +3911,7 @@ mod tests {
         for (offset, val) in [
             (8usize, 80u32),
             (8, (crate::transaction::BLOCK_WEIGHT_MAX as u32) + 1),
-            (20, 33),
+            (20, super::UNDO_RAW_SIZE_MIN - 1),
             (20, (super::UNDO_RAW_SIZE_MAX as u32) + 1),
             (32, 0),
             (32, (crate::block::BLOCK_TRANSACTIONS_COUNT_MAX as u32) + 1),
@@ -3822,11 +3924,24 @@ mod tests {
             bad_row[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
             assert_eq!(super::BlockMeta::decode(&bad_row), None);
         }
-        for offset in [24usize, 40] {
+        for (offset, val) in [
+            (24usize, u64::MAX),
+            (40, u64::MAX),
+            (40, super::OUT_NUM_COUNT_MAX),
+        ] {
             let mut bad_row = row_bytes;
-            bad_row[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            bad_row[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
             assert_eq!(super::BlockMeta::decode(&bad_row), None);
         }
+        let mut max_out_row = row_bytes;
+        max_out_row[40..48].copy_from_slice(&crate::utxo_forest::OUT_NUM_MAX.to_le_bytes());
+        assert_eq!(
+            super::BlockMeta::decode(&max_out_row),
+            Some(super::BlockMeta {
+                first_out_num: crate::utxo_forest::OUT_NUM_MAX,
+                ..valid_meta_row
+            })
+        );
         let mut bad_row_pad = row_bytes;
         bad_row_pad[112] = 1;
         assert_eq!(super::BlockMeta::decode(&bad_row_pad), None);
@@ -3843,7 +3958,7 @@ mod tests {
         for mutate in [
             |s: &mut [u8]| s[0] ^= 1,
             |s: &mut [u8]| {
-                s[4..8].copy_from_slice(&2u32.to_le_bytes());
+                s[4..8].copy_from_slice(&1u32.to_le_bytes());
                 resign_sector(s);
             },
             |s: &mut [u8]| {
@@ -3880,7 +3995,7 @@ mod tests {
         for mutate in [
             |s: &mut [u8]| s[0] ^= 1,
             |s: &mut [u8]| {
-                s[4..8].copy_from_slice(&2u32.to_le_bytes());
+                s[4..8].copy_from_slice(&1u32.to_le_bytes());
                 resign_sector(s);
             },
             |s: &mut [u8]| {
