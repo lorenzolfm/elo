@@ -698,19 +698,20 @@ impl Stump {
             let root_pos = (((self.num_leaves >> row) & 1) == 1)
                 .then(|| root_position(self.num_leaves, row, rows));
             let mut next = Vec::with_capacity(current.len());
-            let mut i = 0;
-            while i < current.len() {
-                let (pos, hash) = current[i];
+            let mut iter = current.into_iter().peekable();
+            while let Some((pos, hash)) = iter.next() {
                 if root_pos == Some(pos) {
                     let root_idx = root_index_for_row(self.num_leaves, row);
                     if self.roots[root_idx] != Some(hash) {
                         return Err(Error::InvalidProof);
                     }
-                    i += 1;
-                } else if (pos & 1) == 0 && i + 1 < current.len() && current[i + 1].0 == pos + 1 {
-                    let (_, right_hash) = current[i + 1];
+                } else if (pos & 1) == 0
+                    && iter
+                        .peek()
+                        .is_some_and(|&(next_pos, _)| next_pos == pos + 1)
+                {
+                    let (_, right_hash) = iter.next().expect("peeked sibling exists");
                     next.push((parent_pos(pos, rows), parent_hash(hash, right_hash)));
-                    i += 2;
                 } else {
                     let Some(&sibling_hash) = proof.hashes.get(proof_index) else {
                         return Err(Error::InvalidProof);
@@ -724,7 +725,6 @@ impl Stump {
                         parent_hash(sibling_hash, hash)
                     };
                     next.push((parent_pos(pos, rows), combined));
-                    i += 1;
                 }
             }
             current = next;
@@ -787,16 +787,14 @@ impl Stump {
                 let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
                 dels.sort_unstable();
                 assert!(dels.windows(2).all(|pair| pair[0] < pair[1]));
-                let mut i = 0;
-                while i < dels.len() {
-                    let pos = dels[i];
-                    if (pos & 1) == 0 && i + 1 < dels.len() && dels[i + 1] == pos + 1 {
+                let mut iter = dels.into_iter().peekable();
+                while let Some(pos) = iter.next() {
+                    if (pos & 1) == 0 && iter.peek().is_some_and(|&next_pos| next_pos == pos + 1) {
+                        let _ = iter.next().expect("peeked sibling exists");
                         dels_by_row[row_usize + 1].push(parent_pos(pos, rows));
-                        i += 2;
                     } else if root_pos == Some(pos) {
                         let root_idx = root_index_for_row(next_num_leaves, row);
                         next_roots[root_idx] = None;
-                        i += 1;
                     } else {
                         let sibling_pos = pos ^ 1;
                         let sibling_hash = *known
@@ -806,7 +804,6 @@ impl Stump {
                         known.insert(parent, sibling_hash);
                         modified_by_row[row_usize].remove(&sibling_pos);
                         modified_by_row[row_usize + 1].insert(parent);
-                        i += 1;
                     }
                 }
 
@@ -1123,24 +1120,21 @@ impl Forest {
             let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
             dels.sort_unstable();
             assert!(dels.windows(2).all(|pair| pair[0] < pair[1]));
-            let mut i = 0;
-            while i < dels.len() {
-                let col = dels[i];
-                if (col & 1) == 0 && i + 1 < dels.len() && dels[i + 1] == col + 1 {
+            let mut iter = dels.into_iter().peekable();
+            while let Some(col) = iter.next() {
+                if (col & 1) == 0 && iter.peek().is_some_and(|&next_col| next_col == col + 1) {
+                    let _ = iter.next().expect("peeked sibling exists");
                     self.set_coord(row, col, None, &mut undo);
                     self.set_coord(row, col + 1, None, &mut undo);
                     dels_by_row[row_usize + 1].push(col >> 1);
-                    i += 2;
                 } else if root_col == Some(col) {
                     self.set_coord(row, col, None, &mut undo);
-                    i += 1;
                 } else {
                     let sibling_col = col ^ 1;
                     self.set_coord(row, col, None, &mut undo);
                     self.promote_subtree(row, sibling_col, &mut undo);
                     modified_by_row[row_usize].remove(&sibling_col);
                     modified_by_row[row_usize + 1].insert(col >> 1);
-                    i += 1;
                 }
             }
 
@@ -1294,14 +1288,18 @@ impl Forest {
             let root_pos = (((self.num_leaves >> row) & 1) == 1)
                 .then(|| root_position(self.num_leaves, row, rows));
             let mut next = Vec::with_capacity(current.len());
-            let mut i = 0;
-            while i < current.len() {
-                let (pos, ()) = current[i];
+            let mut iter = current.into_iter().peekable();
+            while let Some((pos, ())) = iter.next() {
                 if root_pos == Some(pos) {
-                    i += 1;
-                } else if (pos & 1) == 0 && i + 1 < current.len() && current[i + 1].0 == pos + 1 {
+                    continue;
+                }
+                if (pos & 1) == 0
+                    && iter
+                        .peek()
+                        .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
+                {
+                    let _ = iter.next().expect("peeked sibling exists");
                     next.push((parent_pos(pos, rows), ()));
-                    i += 2;
                 } else {
                     if proof_hashes.len() >= hashes_max {
                         return Err(Error::TooManyProofHashes {
@@ -1317,7 +1315,6 @@ impl Forest {
                         .expect("sibling of live proof node exists in forest");
                     proof_hashes.push(sibling_hash);
                     next.push((parent_pos(pos, rows), ()));
-                    i += 1;
                 }
             }
             current = next;
@@ -1951,6 +1948,22 @@ mod tests {
         assert_eq!(forest.prove(&[7]), Err(super::Error::InvalidPosition(7)));
         assert_eq!(forest.prove(&[4]), Err(super::Error::TargetNotLeaf(4)));
 
+        assert_eq!(
+            forest.delete(&[2, 1]),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        assert_eq!(
+            forest.delete(&[1, 1]),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        assert_eq!(
+            forest.modify(&[leaf_hash(99)], &[2, 1]),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        assert_eq!(
+            forest.modify(&[leaf_hash(99)], &[1, 1]),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
         assert_eq!(
             forest.modify(&[leaf_hash(99)], &[4]),
             Err(super::Error::TargetNotLeaf(4))
