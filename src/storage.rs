@@ -66,7 +66,9 @@ const HEADER_COUNT_MAX: u64 = 4_294_967_250;
 
 const OPEN_INITIAL_SECTORS_CAP: usize = 1024;
 
-const OPEN_INITIAL_HEADERS_CAP: usize = OPEN_INITIAL_SECTORS_CAP * HEADERS_PER_SECTOR;
+const OPEN_INITIAL_HEADERS_CAP: usize = 51_200;
+
+const _: () = assert!(OPEN_INITIAL_HEADERS_CAP == OPEN_INITIAL_SECTORS_CAP * HEADERS_PER_SECTOR);
 
 const REORG_REPLAY_CHUNK_SECTORS: usize = 64;
 
@@ -2721,8 +2723,7 @@ fn replay_pending_reorg(
     let chunk_len = sector_count.min(REORG_REPLAY_CHUNK_SECTORS as u64) as usize;
     let mut chunk = vec![Sector::ZERO; chunk_len];
     let mut scratch_headers = Vec::with_capacity(HEADERS_PER_SECTOR);
-    let mut offset = 0u64;
-    while offset < sector_count {
+    for offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS) {
         let len = (sector_count - offset).min(REORG_REPLAY_CHUNK_SECTORS as u64) as usize;
         let slice = &mut chunk[..len];
         storage.read_sectors(FileId::Reorg, offset, slice)?;
@@ -2739,19 +2740,16 @@ fn replay_pending_reorg(
             };
             prev_digest = digest;
         }
-        offset += len as u64;
     }
     if prev_digest != staging_digest {
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
 
-    let mut offset = 0u64;
-    while offset < sector_count {
+    for offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS) {
         let len = (sector_count - offset).min(REORG_REPLAY_CHUNK_SECTORS as u64) as usize;
         let slice = &mut chunk[..len];
         storage.read_sectors(FileId::Reorg, offset, slice)?;
         storage.write_sectors(FileId::Headers, start_sector + offset, slice)?;
-        offset += len as u64;
     }
     storage.truncate_sectors(FileId::Headers, active.full_sectors)?;
     storage.sync(FileId::Headers)?;
