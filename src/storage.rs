@@ -330,7 +330,7 @@ pub(crate) enum ReadBlockError {
     Corrupt,
 }
 
-pub(crate) trait Storage: std::fmt::Debug {
+pub(crate) trait Storage: std::fmt::Debug + Send {
     fn read_sectors(
         &self,
         file: FileId,
@@ -1583,6 +1583,21 @@ pub(crate) struct LoadedHeaders {
 }
 
 #[derive(Debug)]
+pub(crate) struct HeaderCommitPlan {
+    fork_height: usize,
+    old_full_sectors: u64,
+    kept_sectors: u64,
+    new_header_count: u64,
+    new_full_sectors: u64,
+    new_sectors: Vec<Sector>,
+    new_digests: Vec<[u8; DIGEST_SIZE]>,
+    new_tail: Vec<crate::block::BlockHeader>,
+    last_sector_digest: [u8; DIGEST_SIZE],
+    new_tip_hash: [u8; 32],
+    new_tip_work: crate::pow::Work,
+}
+
+#[derive(Debug)]
 pub(crate) struct HeaderStore {
     storage: Box<dyn Storage>,
     network: crate::chainparams::Network,
@@ -1870,6 +1885,7 @@ impl HeaderStore {
         self.blocks.next_out_num
     }
 
+    #[cfg(test)]
     pub(crate) fn commit(
         &mut self,
         fork_height: usize,
@@ -1879,6 +1895,26 @@ impl HeaderStore {
         new_tip_hash: bitcoin_hashes::sha256d::Hash,
         new_tip_work: crate::pow::Work,
     ) -> Result<(), StorageError> {
+        let plan = self.prepare_commit(
+            fork_height,
+            kept_below_tip,
+            kept_tip,
+            appended,
+            new_tip_hash,
+            new_tip_work,
+        );
+        self.execute_commit(plan)
+    }
+
+    pub(crate) fn prepare_commit(
+        &self,
+        fork_height: usize,
+        kept_below_tip: &[crate::block::BlockHeader],
+        kept_tip: &crate::block::BlockHeader,
+        appended: &[crate::block::BlockHeader],
+        new_tip_hash: bitcoin_hashes::sha256d::Hash,
+        new_tip_work: crate::pow::Work,
+    ) -> HeaderCommitPlan {
         let old_full_sectors = self.sector_digests.len() as u64;
         let new_header_count = (fork_height + 1 + appended.len()) as u64;
         assert!(new_header_count >= 1);
@@ -1939,6 +1975,37 @@ impl HeaderStore {
             self.sector_digests[(new_full_sectors - 1) as usize]
         };
 
+        HeaderCommitPlan {
+            fork_height,
+            old_full_sectors,
+            kept_sectors,
+            new_header_count,
+            new_full_sectors,
+            new_sectors,
+            new_digests,
+            new_tail,
+            last_sector_digest,
+            new_tip_hash: *new_tip_hash.as_byte_array(),
+            new_tip_work,
+        }
+    }
+
+    pub(crate) fn execute_commit(&mut self, plan: HeaderCommitPlan) -> Result<(), StorageError> {
+        let HeaderCommitPlan {
+            fork_height,
+            old_full_sectors,
+            kept_sectors,
+            new_header_count,
+            new_full_sectors,
+            new_sectors,
+            new_digests,
+            new_tail,
+            last_sector_digest,
+            new_tip_hash,
+            new_tip_work,
+        } = plan;
+        assert_eq!(old_full_sectors, self.sector_digests.len() as u64);
+
         let blocks_unwind = (fork_height as u64) < self.blocks.height;
         let (new_blocks, new_block_meta_tail) = if blocks_unwind {
             self.compute_truncated_blocks(fork_height)?
@@ -1955,7 +2022,7 @@ impl HeaderStore {
                 header_count: new_header_count,
                 full_sectors: new_full_sectors,
                 last_sector_digest,
-                tip_hash: *new_tip_hash.as_byte_array(),
+                tip_hash: new_tip_hash,
                 tip_work: new_tip_work,
                 reorg,
                 tail,
@@ -2040,7 +2107,7 @@ impl HeaderStore {
 
         self.sequence = next_sequence;
         self.header_count = new_header_count;
-        self.tip_hash = *new_tip_hash.as_byte_array();
+        self.tip_hash = new_tip_hash;
         self.tip_work = new_tip_work;
         self.sector_digests.truncate(kept_sectors as usize);
         self.sector_digests.extend_from_slice(&new_digests);

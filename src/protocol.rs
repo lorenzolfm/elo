@@ -370,6 +370,7 @@ impl Headers {
         Ok(Self(headers))
     }
 
+    #[cfg(test)]
     pub(crate) fn batches(headers: Vec<crate::block::BlockHeader>) -> Vec<Self> {
         let batches: Vec<Self> = headers
             .chunks(HEADERS_COUNT_MAX)
