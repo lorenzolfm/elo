@@ -1,6 +1,7 @@
 use bitcoin_hashes::Hash;
 use bitcoin_hashes::HashEngine;
 
+pub(crate) const ELLSWIFT_PUBKEY_LEN: usize = secp256k1::constants::ELLSWIFT_ENCODING_SIZE;
 pub(crate) const KEY_LEN: usize = 32;
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const BLOCK_LEN: usize = 64;
@@ -18,6 +19,7 @@ const SALT_PREFIX: &[u8] = b"bitcoin_v2_shared_secret";
 const CHACHA20_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 const POLY1305_PADDING: [u8; POLY1305_BLOCK_LEN] = [0u8; POLY1305_BLOCK_LEN];
 
+const _: () = assert!(ELLSWIFT_PUBKEY_LEN == 64);
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(KEY_LEN == size_of::<[u32; 8]>());
@@ -27,10 +29,6 @@ const _: () = assert!(PACKET_CONTENTS_MAX == 0x00ff_ffff);
 const _: () = assert!(REKEY_INTERVAL.get() == 224);
 const _: () = assert!(GARBAGE_TERMINATOR_LEN * 2 == KEY_LEN);
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     LengthMismatch { expected: usize, actual: usize },
@@ -60,20 +58,12 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Nonce96 {
     pub(crate) first: u32,
     pub(crate) second: u64,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct ChaCha20 {
     input: [u32; 12],
     buffer: [u8; BLOCK_LEN],
@@ -102,10 +92,6 @@ fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) 
     state[b] = (state[b] ^ state[c]).rotate_left(7);
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl ChaCha20 {
     pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
         let mut cipher = Self {
@@ -242,6 +228,7 @@ impl ChaCha20 {
         assert!(self.buffer_left < BLOCK_LEN);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn crypt(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         if input.len() != output.len() {
             return Err(Error::LengthMismatch {
@@ -254,10 +241,6 @@ impl ChaCha20 {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct Poly1305 {
     r: [u64; 5],
     h: [u64; 5],
@@ -266,10 +249,6 @@ pub(crate) struct Poly1305 {
     leftover: usize,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl Poly1305 {
     pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
         let [
@@ -501,18 +480,10 @@ fn compute_tag(chacha20: &mut ChaCha20, aad: &[u8], ciphertext: &[u8]) -> [u8; T
     poly1305.finalize()
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct AeadChaCha20Poly1305 {
     chacha20: ChaCha20,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl AeadChaCha20Poly1305 {
     pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
         Self {
@@ -524,6 +495,7 @@ impl AeadChaCha20Poly1305 {
         self.chacha20.set_key(key);
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encrypt(
         &mut self,
         plain: &[u8],
@@ -563,6 +535,7 @@ impl AeadChaCha20Poly1305 {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decrypt(
         &mut self,
         cipher: &[u8],
@@ -609,10 +582,6 @@ impl AeadChaCha20Poly1305 {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct FsChaCha20 {
     chacha20: ChaCha20,
     rekey_interval: std::num::NonZeroU32,
@@ -620,10 +589,6 @@ pub(crate) struct FsChaCha20 {
     rekey_counter: u64,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl FsChaCha20 {
     pub(crate) fn new(key: &[u8; KEY_LEN], rekey_interval: std::num::NonZeroU32) -> Self {
         Self {
@@ -664,6 +629,7 @@ impl FsChaCha20 {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn crypt(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         self.chacha20.crypt(input, output)?;
         self.advance_chunk();
@@ -671,10 +637,6 @@ impl FsChaCha20 {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct FsChaCha20Poly1305 {
     aead: AeadChaCha20Poly1305,
     rekey_interval: std::num::NonZeroU32,
@@ -682,10 +644,6 @@ pub(crate) struct FsChaCha20Poly1305 {
     rekey_counter: u64,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl FsChaCha20Poly1305 {
     pub(crate) fn new(key: &[u8; KEY_LEN], rekey_interval: std::num::NonZeroU32) -> Self {
         Self {
@@ -718,6 +676,7 @@ impl FsChaCha20Poly1305 {
         assert!(self.packet_counter < self.rekey_interval.get());
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encrypt(
         &mut self,
         plain: &[u8],
@@ -750,6 +709,7 @@ impl FsChaCha20Poly1305 {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decrypt(
         &mut self,
         cipher: &[u8],
@@ -785,18 +745,10 @@ impl FsChaCha20Poly1305 {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct HkdfSha256 {
     prk: [u8; KEY_LEN],
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl HkdfSha256 {
     pub(crate) fn new(salt: &[u8], ikm: &[u8]) -> Self {
         let mut engine =
@@ -816,30 +768,22 @@ impl HkdfSha256 {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Initiator,
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(dead_code, reason = "inbound v2 in #68")
+    )]
     Responder,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PacketKind {
     Genuine,
     Decoy,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 pub(crate) struct SessionKeys {
     pub(crate) initiator_l: [u8; KEY_LEN],
     pub(crate) initiator_p: [u8; KEY_LEN],
@@ -850,10 +794,6 @@ pub(crate) struct SessionKeys {
     pub(crate) session_id: [u8; SESSION_ID_LEN],
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 impl SessionKeys {
     pub(crate) fn derive(
         shared_secret: &[u8; KEY_LEN],
@@ -888,20 +828,74 @@ impl SessionKeys {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecvState {
     AwaitingLength,
     AwaitingPayload { contents_len: usize },
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
+pub(crate) struct KeyPair {
+    secret_key: secp256k1::SecretKey,
+    pubkey: secp256k1::ellswift::ElligatorSwift,
+}
+
+impl std::fmt::Debug for KeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPair").finish_non_exhaustive()
+    }
+}
+
+impl KeyPair {
+    pub(crate) fn new(secret_key: secp256k1::SecretKey, entropy: [u8; KEY_LEN]) -> Self {
+        let pubkey = secp256k1::ellswift::ElligatorSwift::from_seckey(secret_key, Some(entropy));
+        Self { secret_key, pubkey }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        secret_key: secp256k1::SecretKey,
+        pubkey: [u8; ELLSWIFT_PUBKEY_LEN],
+    ) -> Self {
+        Self {
+            secret_key,
+            pubkey: secp256k1::ellswift::ElligatorSwift::from_byte_array(pubkey),
+        }
+    }
+
+    pub(crate) fn pubkey(&self) -> [u8; ELLSWIFT_PUBKEY_LEN] {
+        self.pubkey.to_byte_array()
+    }
+
+    pub(crate) fn shared_secret(
+        &self,
+        their_pubkey: &[u8; ELLSWIFT_PUBKEY_LEN],
+        role: Role,
+    ) -> [u8; KEY_LEN] {
+        let theirs = secp256k1::ellswift::ElligatorSwift::from_byte_array(*their_pubkey);
+        let (ellswift_a, ellswift_b, party) = match role {
+            Role::Initiator => (self.pubkey, theirs, secp256k1::ellswift::Party::Initiator),
+            Role::Responder => (theirs, self.pubkey, secp256k1::ellswift::Party::Responder),
+        };
+        secp256k1::ellswift::ElligatorSwift::shared_secret(
+            ellswift_a,
+            ellswift_b,
+            self.secret_key,
+            party,
+        )
+        .to_secret_bytes()
+    }
+
+    pub(crate) fn derive_cipher(
+        self,
+        their_pubkey: &[u8; ELLSWIFT_PUBKEY_LEN],
+        network: crate::chainparams::Network,
+        role: Role,
+    ) -> Bip324Cipher {
+        let shared_secret = self.shared_secret(their_pubkey, role);
+        Bip324Cipher::from_shared_secret(&shared_secret, network, role)
+    }
+}
+
 pub(crate) struct Bip324Cipher {
     send_l: FsChaCha20,
     recv_l: FsChaCha20,
@@ -913,10 +907,12 @@ pub(crate) struct Bip324Cipher {
     recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to v2 transport in follow-up slices of #69")
-)]
+impl std::fmt::Debug for Bip324Cipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bip324Cipher").finish_non_exhaustive()
+    }
+}
+
 impl Bip324Cipher {
     pub(crate) fn from_shared_secret(
         shared_secret: &[u8; KEY_LEN],
@@ -1552,6 +1548,9 @@ mod tests {
 
     struct PacketVector<'a> {
         in_idx: u32,
+        in_priv_ours: &'a str,
+        in_ellswift_ours: &'a str,
+        in_ellswift_theirs: &'a str,
         in_initiating: bool,
         in_contents: &'a str,
         in_multiply: usize,
@@ -1570,6 +1569,9 @@ mod tests {
     }
 
     fn check_packet_vector(v: &PacketVector<'_>, thorough_tamper: bool) {
+        let priv_ours: [u8; super::KEY_LEN] = hex_array(v.in_priv_ours);
+        let ellswift_ours: [u8; super::ELLSWIFT_PUBKEY_LEN] = hex_array(v.in_ellswift_ours);
+        let ellswift_theirs: [u8; super::ELLSWIFT_PUBKEY_LEN] = hex_array(v.in_ellswift_theirs);
         let shared_secret: [u8; super::KEY_LEN] = hex_array(v.mid_shared_secret);
         let role = if v.in_initiating {
             super::Role::Initiator
@@ -1581,6 +1583,18 @@ mod tests {
         } else {
             super::Role::Initiator
         };
+
+        let secret_key = secp256k1::SecretKey::from_secret_bytes(priv_ours).unwrap();
+        let key_pair = super::KeyPair::from_parts(secret_key, ellswift_ours);
+        assert_eq!(key_pair.pubkey(), ellswift_ours);
+        assert_eq!(
+            key_pair.shared_secret(&ellswift_theirs, role),
+            shared_secret
+        );
+        assert_ne!(
+            key_pair.shared_secret(&ellswift_theirs, peer_role),
+            shared_secret
+        );
 
         let keys = super::SessionKeys::derive(&shared_secret, crate::chainparams::Network::Mainnet);
         assert_eq!(keys.initiator_l, hex_array(v.mid_initiator_l));
@@ -1602,11 +1616,8 @@ mod tests {
         assert_eq!(keys.responder_garbage_terminator, expected_resp_term);
         assert_eq!(keys.session_id, hex_array(v.out_session_id));
 
-        let mut sender = super::Bip324Cipher::from_shared_secret(
-            &shared_secret,
-            crate::chainparams::Network::Mainnet,
-            role,
-        );
+        let mut sender =
+            key_pair.derive_cipher(&ellswift_theirs, crate::chainparams::Network::Mainnet, role);
         assert_eq!(sender.session_id(), &keys.session_id);
         assert_eq!(
             sender.send_garbage_terminator(),
@@ -2614,6 +2625,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 1,
+                in_priv_ours: "61062ea5071d800bbfd59e2e8b53d47d194b095ae5a4df04936b49772ef0d4d7",
+                in_ellswift_ours: "ec0adff257bbfe500c188c80b4fdd640f6b45a482bbc15fc7cef5931deff0aa186f6eb9bba7b85dc4dcc28b28722de1e3d9108b985e2967045668f66098e475b",
+                in_ellswift_theirs: "a4a94dfce69b4a2a0a099313d10f9f7e7d649d60501c9e1d274c300e0d89aafaffffffffffffffffffffffffffffffffffffffffffffffffffffffff8faf88d5",
                 in_initiating: true,
                 in_contents: "8e",
                 in_multiply: 1,
@@ -2636,6 +2650,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 999,
+                in_priv_ours: "6f312890ec83bbb26798abaadd574684a53e74ccef7953b790fcc29409080246",
+                in_ellswift_ours: "a8785af31c029efc82fa9fc677d7118031358d7c6a25b5779a9b900e5ccd94aac97eb36a3c5dbcdb2ca5843cc4c2fe0aaa46d10eb3d233a81c3dde476da00eef",
+                in_ellswift_theirs: "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f0000000000000000000000000000000000000000000000000000000000000000",
                 in_initiating: false,
                 in_contents: "3eb1d4e98035cfd8eeb29bac969ed3824a",
                 in_multiply: 1,
@@ -2658,6 +2675,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 0,
+                in_priv_ours: "846a784f1a03dea59cc679754a60a7145542fa130e3efbd815c81e909ce32933",
+                in_ellswift_ours: "480eacf1536b52257bf8ce78d8f4ce09395d744767c6c129e7838947ee625af3245592c111275e877d5baae22584cb5f1153e67c16bcd7da767726cd0d0c846a",
+                in_ellswift_theirs: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff22d5e441524d571a52b3def126189d3f416890a99d4da6ede2b0cde1760ce2c3f98457ae",
                 in_initiating: true,
                 in_contents: "054290a6c6ba8d80478172e89d32bf690913ae9835de6dcf206ff1f4d652286fe0ddf74deba41d55de3edc77c42a32af79bbea2c00bae7492264c60866ae5a",
                 in_multiply: 1,
@@ -2809,6 +2829,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 223,
+                in_priv_ours: "c0f15820459f64d98e5c48681d13340572c574533dd9f7161b85fcc8224fdf30",
+                in_ellswift_ours: "682871104d694baca8b9c7990ae6288f49e1ff4feb21dd5cffad67db7752fdfb6c3608d6996c54be04b35feef037da09ee4d9dca2363b343bc2d4f6d0ea609da",
+                in_ellswift_theirs: "56bd0c06f10352c3a1a9f4b4c92f6fa2b26df124b57878353c1fc691c51abea77c8817daeeb9fa546b77c8daf79d89b22b0e1b87574ece42371f00237aa9d83a",
                 in_initiating: false,
                 in_contents: concat!(
                     "7e0e78eb6990b059e6cf0ded66ea93ef82e72aa2f18ac24f2fc6ebab561ae557",
@@ -2841,6 +2864,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 448,
+                in_priv_ours: "96cb391886681d1d3e23948e51987771a8ec3001b640c18fb994a855cea66b6e",
+                in_ellswift_ours: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffdde3a077a6fd73711a27250c439ba78ef63d89cd0918c0a0a75f301ed96aa2a43ecf3f61",
+                in_ellswift_theirs: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffa7730be30000000000000000000000000000000000000000000000000000000000000000",
                 in_initiating: true,
                 in_contents: concat!(
                     "00cf68f8f7ac49ffaa02c4864fdf6dfe7bbf2c740b88d98c50ebafe32c92f342",
@@ -2879,6 +2905,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 673,
+                in_priv_ours: "4a7065c3ddbf84e29b8e20da0da3aaae1f708eae8ad1af4c4c00f46a7cda7b6b",
+                in_ellswift_ours: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff450012ec3aeecf516f4b374af2e7fbb040e92dc3c0f12eafd00c729a137f4e892e5293c3",
+                in_ellswift_theirs: "9652d78baefc028cd37a6a92625b8b8f85fde1e4c944ad3f20e198bef8c02f19fffffffffffffffffffffffffffffffffffffffffffffffffffffffff2e91870",
                 in_initiating: false,
                 in_contents: "5c6272ee55da855bbbf7b1246d9885aa7aa601a715ab86fa46c50da533badf82b97597c968293ae04e",
                 in_multiply: 97_561,
@@ -2909,6 +2938,9 @@ mod tests {
         check_packet_vector(
             &PacketVector {
                 in_idx: 1024,
+                in_priv_ours: "0f69aeffeff6172647ee5aa80bfb418ee742f4e9f1a51b463ac7c120d620e37d",
+                in_ellswift_ours: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff04df0e67f9753e2cdb066b3b588a0069fde936a312e0d3f31acb335026b7072d8f2ad24c",
+                in_ellswift_theirs: "12a50f3fafea7c1eeada4cf8d33777704b77361453afc83bda91eef349ae044d20126c6200547ea5a6911776c05dee2a7f1a9ba7dfbabbbd273c3ef29ef46e46",
                 in_initiating: true,
                 in_contents: concat!(
                     "5f67d15d22ca9b2804eeab0a66f7f8e3a10fa5de5809a046084348cbc5304e84",
@@ -3122,6 +3154,63 @@ mod tests {
             );
             assert_eq!(contents, [0xaa, 0xbb]);
         }
+    }
+
+    #[test]
+    fn ellswift_key_exchange_round_trip() {
+        let init_sk = secp256k1::SecretKey::from_secret_bytes([0x11; super::KEY_LEN]).unwrap();
+        let resp_sk = secp256k1::SecretKey::from_secret_bytes([0x22; super::KEY_LEN]).unwrap();
+        let init_kp = super::KeyPair::new(init_sk, [0x33; super::KEY_LEN]);
+        let resp_kp = super::KeyPair::new(resp_sk, [0x44; super::KEY_LEN]);
+        let init_kp_other_entropy = super::KeyPair::new(init_sk, [0x55; super::KEY_LEN]);
+        assert_ne!(init_kp.pubkey(), init_kp_other_entropy.pubkey());
+        assert!(!format!("{init_kp:?}").is_empty());
+
+        let init_pub = init_kp.pubkey();
+        let resp_pub = resp_kp.pubkey();
+        assert_eq!(
+            init_kp.shared_secret(&resp_pub, super::Role::Initiator),
+            resp_kp.shared_secret(&init_pub, super::Role::Responder)
+        );
+        assert_ne!(
+            init_kp.shared_secret(&resp_pub, super::Role::Initiator),
+            init_kp.shared_secret(&resp_pub, super::Role::Responder)
+        );
+
+        let mut initiator = init_kp.derive_cipher(
+            &resp_pub,
+            crate::chainparams::Network::Regtest,
+            super::Role::Initiator,
+        );
+        let mut responder = resp_kp.derive_cipher(
+            &init_pub,
+            crate::chainparams::Network::Regtest,
+            super::Role::Responder,
+        );
+        assert!(!format!("{initiator:?}").is_empty());
+        assert_eq!(initiator.session_id(), responder.session_id());
+        assert_eq!(
+            initiator.send_garbage_terminator(),
+            responder.recv_garbage_terminator()
+        );
+        assert_eq!(
+            initiator.recv_garbage_terminator(),
+            responder.send_garbage_terminator()
+        );
+
+        let mut packet = [0u8; super::PACKET_EXPANSION + 4];
+        assert_eq!(
+            initiator.encrypt(b"ping", b"aad", super::PacketKind::Genuine, &mut packet),
+            Ok(())
+        );
+        let enc_len: [u8; super::LENGTH_LEN] = packet[..super::LENGTH_LEN].try_into().unwrap();
+        assert_eq!(responder.decrypt_length(&enc_len), 4);
+        let mut plain = [0u8; 4];
+        assert_eq!(
+            responder.decrypt(&packet[super::LENGTH_LEN..], b"aad", &mut plain),
+            Ok(super::PacketKind::Genuine)
+        );
+        assert_eq!(&plain, b"ping");
     }
 
     #[test]

@@ -164,6 +164,7 @@ fn handshake_with_bitcoind_returns_its_version() {
     let (_connection, version) = runtime
         .block_on(elo::net::handshake(
             &elo::net::Destination::Address(elo::net::PeerAddress::new(bitcoind.peer).unwrap()),
+            elo::net::Transport::V2FallbackV1,
             &mut chain,
             &metrics,
         ))
@@ -176,6 +177,76 @@ fn handshake_with_bitcoind_returns_its_version() {
         "{user_agent}"
     );
     assert_eq!(version.start_height(), 0);
+}
+
+#[test]
+fn v2_connection_to_bitcoind_uses_bip324_and_matches_session_id() {
+    let bitcoind = Bitcoind::start_with(&["-v2transport=1"]);
+    let mined = bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
+    assert!(!mined.trim().is_empty());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
+    let metrics = elo::metrics::Metrics::new(&chain);
+    let (connection, version) = runtime
+        .block_on(elo::net::handshake(
+            &elo::net::Destination::Address(elo::net::PeerAddress::new(bitcoind.peer).unwrap()),
+            elo::net::Transport::V2FallbackV1,
+            &mut chain,
+            &metrics,
+        ))
+        .unwrap();
+    assert_eq!(version.version(), 70016);
+    let session_id = connection.session_id().expect("expected v2 session id");
+    let mut expected_hex = String::with_capacity(64);
+    for byte in session_id {
+        use std::fmt::Write;
+        write!(expected_hex, "{byte:02x}").unwrap();
+    }
+
+    let peer_info = bitcoind.cli(&["getpeerinfo"]);
+    assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v2");
+    assert_eq!(string_field(&peer_info, "session_id"), expected_hex);
+
+    let (_synced, tip) = runtime.block_on(connection.sync()).unwrap();
+    let mut tip_line = Vec::new();
+    elo::logging::Event::Tip {
+        peer: bitcoind.peer,
+        tip: &tip,
+    }
+    .write(&mut tip_line)
+    .unwrap();
+    let tip_line = String::from_utf8(tip_line).unwrap();
+    assert!(tip_line.contains("height=1 "), "{tip_line}");
+}
+
+#[test]
+fn v2_falls_back_to_v1_against_v1_only_bitcoind() {
+    let bitcoind = Bitcoind::start_with(&["-v2transport=0"]);
+    let hashes = bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
+    let block_1 = hashes.split('"').nth(1).unwrap();
+
+    let elo = Elo::start(&bitcoind);
+    elo.tip_at(bitcoind.peer, 1, block_1);
+    assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
+
+    let peer_info = bitcoind.cli(&["getpeerinfo"]);
+    assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v1");
+}
+
+#[test]
+fn v1_flag_forces_v1_against_v2_bitcoind() {
+    let bitcoind = Bitcoind::start_with(&["-v2transport=1"]);
+    let elo = Elo::start_with(&["--v1", "regtest", &bitcoind.peer.to_string()]);
+    elo.event("tip", SYNC_TIMEOUT);
+    assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
+
+    let peer_info = bitcoind.cli(&["getpeerinfo"]);
+    assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v1");
 }
 
 #[test]
@@ -1092,7 +1163,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
             "{metrics}"
         );
         assert!(
-            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 25\n"),
+            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 22\n"),
             "{metrics}"
         );
         assert!(
@@ -1176,7 +1247,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
         let metrics = scrape(address);
         assert!(metrics.contains("elo_block_height 61\n"), "{metrics}");
         assert!(
-            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 25\n"),
+            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 22\n"),
             "{metrics}"
         );
         elo.process.signal("TERM");

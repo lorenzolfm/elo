@@ -116,4 +116,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "v2_frame"
+path = "fuzz_targets/v2_frame.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

@@ -43,6 +43,7 @@ pub mod fuzz {
     pub use crate::serialize::fuzz::compact_size;
     pub use crate::storage::fuzz::storage;
     pub use crate::swiftsync::fuzz::swiftsync;
+    pub use crate::transport::fuzz::v2_frame;
     pub use crate::utreexo::fuzz::utreexo;
     pub use crate::utxo::fuzz::utxo;
     pub use crate::utxo_forest::fuzz::utxo_forest;
