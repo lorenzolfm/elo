@@ -1007,13 +1007,11 @@ fn halving_fees_bip68_and_live_reorg_connect_and_disconnect_blocks() {
 }
 
 #[test]
-fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
+fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
     let bitcoind = Bitcoind::start();
     bitcoind.cli(&["generatetodescriptor", "60", "raw(51)"]);
     let hash_60 = bitcoind.cli(&["getblockhash", "60"]);
     let hash_60 = hash_60.trim_end();
-    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
-    let hash_1 = hash_1.trim_end();
     let peer = bitcoind.peer.to_string();
 
     let datadir = TempDir(
@@ -1036,17 +1034,34 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
         ]);
         let _ = elo.event("metrics", SYNC_TIMEOUT);
         let _ = elo.tip_at(bitcoind.peer, 60, hash_60);
-        assert_eq!(
-            elo.event("block", SYNC_TIMEOUT),
-            format!(
-                "level=info event=block peer={} height=1 hash={hash_1} transactions=1",
+        for expected_height in 1..=60 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
                 bitcoind.peer
-            )
-        );
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
     assert!(datadir.0.join("regtest").join("superblock").exists());
+    assert!(
+        datadir
+            .0
+            .join("regtest")
+            .join("blocks")
+            .join("blk00000.dat")
+            .exists()
+    );
+    assert!(
+        datadir
+            .0
+            .join("regtest")
+            .join("undo")
+            .join("rev00000.dat")
+            .exists()
+    );
 
     {
         let mut elo = Elo::start_with(&[
@@ -1064,21 +1079,23 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
             .parse()
             .unwrap();
         let _ = elo.tip_at(bitcoind.peer, 60, hash_60);
-        assert_eq!(
-            elo.event("block", SYNC_TIMEOUT),
-            format!(
-                "level=info event=block peer={} height=1 hash={hash_1} transactions=1",
-                bitcoind.peer
-            )
-        );
 
         let metrics = scrape(address);
+        assert!(metrics.contains("elo_block_height 60\n"), "{metrics}");
         assert!(
             metrics.contains("elo_peer_received_messages_total{command=\"headers\"} 1\n"),
             "{metrics}"
         );
         assert!(
             metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 25\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_peer_sent_messages_total{command=\"getdata\"} 0\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_peer_received_messages_total{command=\"block\"} 0\n"),
             "{metrics}"
         );
 
@@ -1101,11 +1118,29 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
         let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
         let hash_61 = hash_61.trim_end();
         let _ = elo.tip_at(bitcoind.peer, 61, hash_61);
+        for expected_height in 45..=61 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
+                bitcoind.peer
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
 
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
-    assert!(datadir.0.join("regtest").join("superblock").exists());
+
+    {
+        let blk_path = datadir
+            .0
+            .join("regtest")
+            .join("blocks")
+            .join("blk00000.dat");
+        let mut bytes = std::fs::read(&blk_path).unwrap();
+        bytes[58 * 4096 + 10] ^= 0xff;
+        std::fs::write(&blk_path, &bytes).unwrap();
+    }
 
     let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
     let hash_61 = hash_61.trim_end();
@@ -1125,11 +1160,16 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
             .parse()
             .unwrap();
         let _ = elo.tip_at(bitcoind.peer, 61, hash_61);
+        for expected_height in 59..=61 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
+                bitcoind.peer
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
         let metrics = scrape(address);
-        assert!(
-            metrics.contains("elo_peer_received_messages_total{command=\"headers\"} 1\n"),
-            "{metrics}"
-        );
+        assert!(metrics.contains("elo_block_height 61\n"), "{metrics}");
         assert!(
             metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 25\n"),
             "{metrics}"
@@ -1137,7 +1177,6 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
-    assert!(datadir.0.join("regtest").join("superblock").exists());
 }
 
 fn array_string<'a>(object: &'a str, field: &str, index: usize) -> &'a str {

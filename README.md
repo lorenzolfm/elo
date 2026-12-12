@@ -75,11 +75,12 @@ the minimum work starts again from genesis.
 elo [--datadir <path>] [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
 ```
 
-With `--datadir <path>`, elo stores the header chain under `<path>/<network>/`
-in 4 KiB-aligned sectors with a mirrored A/B superblock and atomic reorg
-staging, locked to one process at a time. On start, elo checks every stored
-header against the consensus rules and truncates any torn tail. Without
-`--datadir`, the chain stays only in memory.
+With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
+and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
+sectors with a mirrored A/B superblock and atomic reorg staging, locked to one
+process at a time. On start, elo checks every stored header, truncates any torn
+tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
+block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
 The peer is an IP address or a name. Before each dial, elo looks up the name
 with the resolver of the OS, within 30 s. It takes at most 256 of its

@@ -256,6 +256,8 @@ pub(crate) struct DownloadedBlock {
 
 impl DownloadedBlock {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
+        let mut raw = Vec::new();
+        self.block.encode(&mut raw);
         let checked = Unmutated::check_mutation(self.block, self.position.position())
             .map_err(CheckError::Mutated)?
             .check_consensus()
@@ -265,6 +267,7 @@ impl DownloadedBlock {
         Ok(CheckedBlock {
             position: self.position,
             checked,
+            raw,
         })
     }
 }
@@ -273,6 +276,7 @@ impl DownloadedBlock {
 pub(crate) struct CheckedBlock {
     position: crate::chain::BlockPosition,
     checked: Checked,
+    raw: Vec<u8>,
 }
 
 impl CheckedBlock {
@@ -283,7 +287,43 @@ impl CheckedBlock {
     ) -> Option<CheckedBlock> {
         (checked.header.hash() == position.hash()
             && checked.header.time > position.prev_median_time_past())
-        .then_some(CheckedBlock { position, checked })
+        .then_some(CheckedBlock {
+            position,
+            checked,
+            raw: Vec::new(),
+        })
+    }
+
+    pub(crate) fn decode_raw(
+        position: crate::chain::BlockPosition,
+        raw: &[u8],
+    ) -> Option<CheckedBlock> {
+        let mut input = raw;
+        let header = BlockHeader::decode(&mut input).ok()?;
+        let matched = MatchedHeader::new(position, header)?;
+        let downloaded = matched.decode_body(&mut input).ok()?;
+        if !input.is_empty() {
+            return None;
+        }
+        downloaded.check().ok()
+    }
+
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub(crate) fn outputs_count(&self) -> u32 {
+        let coinbase_outputs = self.checked.coinbase.outputs().len().get();
+        let rest_outputs: usize = self
+            .checked
+            .rest
+            .iter()
+            .map(|transaction| transaction.outputs().len().get())
+            .sum();
+        let total = coinbase_outputs + rest_outputs;
+        assert!(total >= 1);
+        assert!(total <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        u32::try_from(total).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn position(&self) -> crate::chain::BlockPosition {

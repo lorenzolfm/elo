@@ -1,3 +1,5 @@
+use crate::serialize::Encode;
+
 const COINBASE_MATURITY_BLOCKS: usize = 100;
 
 const BLOCK_SUBSIDY_INITIAL: i64 = 50 * crate::transaction::COIN;
@@ -34,6 +36,7 @@ pub enum ConnectError {
     SigOpsTooMany,
     CoinbaseAmount,
     Script(crate::script::ScriptError),
+    Storage(crate::storage::StorageError),
 }
 
 impl std::fmt::Display for ConnectError {
@@ -70,6 +73,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Script(error) => {
                 write!(f, "a transaction input script fails with {error:?}")
             }
+            ConnectError::Storage(error) => write!(f, "storage: {error}"),
         }
     }
 }
@@ -155,6 +159,17 @@ struct BlockUndo {
     created: Vec<crate::transaction::NonNullOutPoint>,
     spent: Vec<(crate::transaction::NonNullOutPoint, Coin)>,
     overwritten: Vec<(crate::transaction::NonNullOutPoint, Coin)>,
+}
+
+fn encode_undo_coins(out: &mut Vec<u8>, coins: &[(crate::transaction::NonNullOutPoint, Coin)]) {
+    crate::serialize::write_compact_size(out, coins.len());
+    for (outpoint, coin) in coins {
+        outpoint.encode(out);
+        let height = u32::try_from(coin.height.get()).unwrap_or(u32::MAX);
+        height.encode(out);
+        u8::from(coin.is_coinbase).encode(out);
+        coin.output.encode(out);
+    }
 }
 
 impl UtxoSet {
@@ -338,6 +353,8 @@ impl UtxoSet {
             self.coins.len() + spent.len(),
             coins_len_before + created.len()
         );
+        spent.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+        overwritten.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         self.undo.push(BlockUndo {
             block_hash,
             created,
@@ -351,6 +368,18 @@ impl UtxoSet {
             position,
             transactions_count: block.transactions_count(),
         })
+    }
+
+    pub(crate) fn encode_tip_undo(&self) -> Vec<u8> {
+        let Some(undo) = self.undo.last() else {
+            panic!("cannot encode undo at genesis");
+        };
+        let mut out = Vec::new();
+        undo.block_hash.encode(&mut out);
+        encode_undo_coins(&mut out, &undo.spent);
+        encode_undo_coins(&mut out, &undo.overwritten);
+        assert!(out.len() >= 34);
+        out
     }
 
     pub(crate) fn disconnect_tip(&mut self, expected: DisconnectTip) {
