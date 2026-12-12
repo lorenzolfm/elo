@@ -3,6 +3,7 @@
 mod block;
 pub mod chain;
 pub mod chainparams;
+mod grid;
 mod headerssync;
 mod http;
 pub mod logging;
@@ -25,6 +26,7 @@ mod fixtures;
 #[cfg(fuzzing)]
 pub mod fuzz {
     pub use crate::block::fuzz::block;
+    pub use crate::grid::fuzz::grid;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
     pub use crate::protocol::fuzz::{headers, version};
