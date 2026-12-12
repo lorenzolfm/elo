@@ -44,7 +44,10 @@ const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 
 const _: () = assert!((HEADERS_PER_SECTOR - 1) * crate::block::BLOCK_HEADER_SIZE <= SECTOR_SIZE);
 
-const _: () = assert!(usize::BITS >= u32::BITS);
+const HEADER_COUNT_MAX: u64 = 4_294_967_250;
+
+const _: () = assert!(HEADER_COUNT_MAX <= u32::MAX as u64);
+const _: () = assert!(HEADER_COUNT_MAX.is_multiple_of(HEADERS_PER_SECTOR as u64));
 
 const _: () = assert!(SECTOR_SIZE.is_power_of_two());
 
@@ -598,7 +601,7 @@ fn decode_superblock(
     let reorg_sector_count = u64::from_le_bytes(read_array(&meta.0[184..192]));
     let reorg_staging_digest = read_array::<DIGEST_SIZE>(&meta.0[192..224]);
 
-    if sequence == 0 || header_count == 0 || header_count > u64::from(u32::MAX) {
+    if sequence == 0 || header_count == 0 || header_count > HEADER_COUNT_MAX {
         return DecodedSuperblock::Corrupt;
     }
     if full_sectors != header_count / HEADERS_PER_SECTOR as u64 {
@@ -2012,16 +2015,45 @@ mod tests {
             super::DecodedSuperblock::Corrupt
         ));
 
-        let mut count_overflow = valid_meta;
-        let too_many = u64::from(u32::MAX) + 1;
-        count_overflow.0[24..32].copy_from_slice(&too_many.to_le_bytes());
-        count_overflow.0[32..40]
-            .copy_from_slice(&(too_many / super::HEADERS_PER_SECTOR as u64).to_le_bytes());
-        count_overflow.0[40..44]
-            .copy_from_slice(&((too_many % super::HEADERS_PER_SECTOR as u64) as u32).to_le_bytes());
-        resign_superblock_meta(&mut count_overflow.0);
+        let zero_tail = super::Sector::ZERO;
+        let zero_tail_digest = super::sha256_bytes(zero_tail.as_bytes());
+        let make_count_meta = |count: u64| {
+            let mut meta = valid_meta;
+            meta.0[24..32].copy_from_slice(&count.to_le_bytes());
+            meta.0[32..40]
+                .copy_from_slice(&(count / super::HEADERS_PER_SECTOR as u64).to_le_bytes());
+            meta.0[40..44].copy_from_slice(
+                &((count % super::HEADERS_PER_SECTOR as u64) as u32).to_le_bytes(),
+            );
+            meta.0[144..176].copy_from_slice(&zero_tail_digest);
+            resign_superblock_meta(&mut meta.0);
+            meta
+        };
         assert!(matches!(
-            super::decode_superblock(network, 2, &count_overflow, &valid_tail),
+            super::decode_superblock(
+                network,
+                2,
+                &make_count_meta(super::HEADER_COUNT_MAX),
+                &zero_tail,
+            ),
+            super::DecodedSuperblock::Valid(_)
+        ));
+        assert!(matches!(
+            super::decode_superblock(
+                network,
+                2,
+                &make_count_meta(super::HEADER_COUNT_MAX + 50),
+                &zero_tail,
+            ),
+            super::DecodedSuperblock::Corrupt
+        ));
+        assert!(matches!(
+            super::decode_superblock(
+                network,
+                2,
+                &make_count_meta(super::HEADER_COUNT_MAX + 100),
+                &zero_tail,
+            ),
             super::DecodedSuperblock::Corrupt
         ));
 
