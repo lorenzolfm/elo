@@ -1120,7 +1120,7 @@ mod tests {
     #[test]
     fn rpc_methods_return_chain_state_and_errors() {
         let path = temp_cookie("methods");
-        let (chain, block_1) = chain_with_connected_block();
+        let (mut chain, block_1) = chain_with_connected_block();
         let server = super::Server::start(chain.view(), path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -1242,8 +1242,42 @@ mod tests {
             &crate::json::Value::Array(Vec::new())
         );
 
+        let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_1.header.hash(),
+            merkle_root: [0x22; 32],
+            time: block_1.header.time + 10,
+            ..block_1.header
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_2]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let header_2_hash = crate::chain::hash_display(header_2.hash()).to_string();
+        let header_2_reply = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"getblockheader","params":["{header_2_hash}"]}}"#
+        ));
+        let h2_obj = field(&header_2_reply, "result");
+        assert_eq!(field(h2_obj, "hash").as_str(), Some(header_2_hash.as_str()));
+        assert_eq!(field(h2_obj, "confirmations").as_i64(), Some(-1));
+        assert_eq!(field(h2_obj, "height").as_i64(), Some(2));
+        assert_eq!(field(h2_obj, "nTx").as_i64(), Some(0));
+        assert_eq!(
+            field(h2_obj, "previousblockhash").as_str(),
+            Some(block_1_hash.as_str())
+        );
+        assert!(!has_field(h2_obj, "nextblockhash"));
+
+        let info_ahead =
+            call(r#"{"jsonrpc":"2.0","id":16,"method":"getblockchaininfo","params":[]}"#);
+        let info_ahead_obj = field(&info_ahead, "result");
+        assert_eq!(field(info_ahead_obj, "blocks").as_i64(), Some(1));
+        assert_eq!(field(info_ahead_obj, "headers").as_i64(), Some(2));
+
         assert!(!server.stop.get());
-        let stopped = call(r#"{"jsonrpc":"2.0","id":15,"method":"stop","params":[]}"#);
+        let stopped = call(r#"{"jsonrpc":"2.0","id":17,"method":"stop","params":[]}"#);
         assert_eq!(field(&stopped, "result").as_str(), Some(super::STOP_RESULT));
         assert!(server.stop.get());
     }
@@ -1628,7 +1662,14 @@ mod tests {
         dir_tmp_os.push(".tmp");
         let dir_tmp_path = std::path::PathBuf::from(dir_tmp_os);
         std::fs::create_dir(&dir_tmp_path).unwrap();
-        assert!(super::Server::start(chain.view(), dir_tmp).is_err());
+        let dir_error = super::Server::start(chain.view(), dir_tmp).unwrap_err();
+        assert!(
+            matches!(
+                dir_error.kind(),
+                std::io::ErrorKind::IsADirectory | std::io::ErrorKind::PermissionDenied
+            ),
+            "{dir_error:?}"
+        );
         std::fs::remove_dir(&dir_tmp_path).unwrap();
 
         let target_dir = temp_cookie("target-dir");

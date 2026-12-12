@@ -728,5 +728,26 @@ mod tests {
         let parsed_object = super::parse(deep_object.as_bytes()).unwrap();
         assert_eq!(parsed_object.to_json(), deep_object);
         drop(parsed_object);
+
+        const DROP_DEPTH: usize = 32_768;
+        const SMALL_STACK_BYTES: usize = 512 * 1024;
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK_BYTES)
+            .spawn(|| {
+                let mut nested_array = super::Value::Null;
+                for _ in 0..DROP_DEPTH {
+                    nested_array = super::Value::Array(vec![nested_array]);
+                }
+                drop(nested_array);
+
+                let mut nested_object = super::Value::Null;
+                for _ in 0..DROP_DEPTH {
+                    nested_object = super::Value::Object(vec![(String::new(), nested_object)]);
+                }
+                drop(nested_object);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
