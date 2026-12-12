@@ -1839,10 +1839,31 @@ mod tests {
         let (_, reloaded, healed_shared) = open_sim(damaged_slot1_m0, network).unwrap();
         assert_eq!(reloaded.headers, headers);
 
+        let mut verify_slot0_untouched = healed_shared.disk().reboot();
+        verify_slot0_untouched.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
+        verify_slot0_untouched.corrupt_bit(super::FileId::Superblock, 6 * super::SECTOR_SIZE, 0);
+        let (_, slot0_still_prev, _) = open_sim(verify_slot0_untouched, network).unwrap();
+        assert_eq!(slot0_still_prev.headers, headers[..=20]);
+
         let mut destroy_slot1_m1 = healed_shared.disk().reboot();
         destroy_slot1_m1.corrupt_bit(super::FileId::Superblock, 6 * super::SECTOR_SIZE, 0);
         let (_, reloaded_from_healed, healed_again) = open_sim(destroy_slot1_m1, network).unwrap();
         assert_eq!(reloaded_from_healed.headers, headers);
+
+        let mut verify_slot0_still_untouched = healed_again.disk().reboot();
+        verify_slot0_still_untouched.corrupt_bit(
+            super::FileId::Superblock,
+            4 * super::SECTOR_SIZE,
+            0,
+        );
+        verify_slot0_still_untouched.corrupt_bit(
+            super::FileId::Superblock,
+            6 * super::SECTOR_SIZE,
+            0,
+        );
+        let (_, slot0_prev_after_m1_heal, _) =
+            open_sim(verify_slot0_still_untouched, network).unwrap();
+        assert_eq!(slot0_prev_after_m1_heal.headers, headers[..=20]);
 
         let mut destroy_slot1_m0_again = healed_again.disk().reboot();
         destroy_slot1_m0_again.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
@@ -1908,10 +1929,9 @@ mod tests {
 
         let mut io_fail_on_sb = clean.clone();
         io_fail_on_sb.set_fail_at(0, std::io::ErrorKind::PermissionDenied);
-        assert!(matches!(
-            open_sim(io_fail_on_sb, network),
-            Err(super::OpenError::Io(_))
-        ));
+        let io_err = open_sim(io_fail_on_sb, network).unwrap_err();
+        assert!(matches!(io_err, super::OpenError::Io(_)));
+        assert!(io_err.to_string().contains("superblock read:"), "{io_err}");
 
         let mut misdirected_hdr = clean.clone();
         misdirected_hdr.copy_sector(super::FileId::Headers, 0, 1);
@@ -2287,8 +2307,9 @@ mod tests {
             Err(super::OpenError::Io(_))
         ));
 
-        let (_, replayed, after_replay) = open_sim(pending_disk, network).unwrap();
+        let (replayed_store, replayed, after_replay) = open_sim(pending_disk, network).unwrap();
         assert_eq!(replayed.headers, branch);
+        assert_eq!(replayed_store.sequence, 4);
         let (_, after_second_reboot, second_shared) =
             open_sim(after_replay.disk().reboot(), network).unwrap();
         assert_eq!(after_second_reboot.headers, branch);
