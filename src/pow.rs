@@ -405,6 +405,24 @@ pub(crate) fn work(bits: u32, network: crate::chainparams::Network) -> Option<Wo
     Target::from_bits(bits, network.pow_limit()).map(Work::of)
 }
 
+pub(crate) fn target_bytes(bits: u32, network: crate::chainparams::Network) -> Option<[u8; 32]> {
+    Target::from_bits(bits, network.pow_limit()).map(|target| target.0)
+}
+
+pub(crate) fn difficulty(bits: u32) -> f64 {
+    let shift = (bits >> 24) & 0xff;
+    let mantissa = bits & 0x00ff_ffff;
+    assert_ne!(mantissa, 0);
+    let mut value = f64::from(0x0000_ffff_u32) / f64::from(mantissa);
+    for _ in shift..29 {
+        value *= 256.0;
+    }
+    for _ in 29..shift {
+        value /= 256.0;
+    }
+    value
+}
+
 pub(crate) fn chain_work_min(network: crate::chainparams::Network) -> Work {
     Work::from_be_bytes(network.chain_work_min())
 }
@@ -1258,5 +1276,28 @@ mod tests {
                 "{network:?} {height} {bits_below:#010x} {bits:#010x}"
             );
         }
+    }
+
+    #[test]
+    fn target_bytes_and_difficulty_match_compact_bits() {
+        let mainnet_target =
+            super::target_bytes(0x1d00_ffff, crate::chainparams::Network::Mainnet).unwrap();
+        assert_eq!(mainnet_target[..6], [0x00, 0x00, 0x00, 0x00, 0xff, 0xff]);
+        assert_eq!(mainnet_target[6..], [0x00; 26]);
+        assert_eq!(
+            super::target_bytes(0x207f_ffff, crate::chainparams::Network::Mainnet),
+            None
+        );
+
+        let regtest_target =
+            super::target_bytes(0x207f_ffff, crate::chainparams::Network::Regtest).unwrap();
+        assert_eq!(regtest_target[..3], [0x7f, 0xff, 0xff]);
+        assert_eq!(regtest_target[3..], [0x00; 29]);
+
+        assert_eq!(super::difficulty(0x1d00_ffff), 1.0);
+        assert_eq!(super::difficulty(0x1c00_ffff), 256.0);
+        assert_eq!(super::difficulty(0x1e00_ffff), 1.0 / 256.0);
+        let regtest_diff = super::difficulty(0x207f_ffff);
+        assert!((regtest_diff - 4.656542373906925e-10).abs() < 1e-24);
     }
 }

@@ -134,6 +134,24 @@ impl Network {
         }
     }
 
+    pub(crate) const fn rpc_chain_name(self) -> &'static str {
+        match self {
+            Network::Mainnet => "main",
+            Network::Testnet4 => "testnet4",
+            Network::Signet => "signet",
+            Network::Regtest => "regtest",
+        }
+    }
+
+    pub fn cookie_path(self, datadir: &std::path::Path) -> std::path::PathBuf {
+        match self {
+            Network::Mainnet => datadir.join(".cookie"),
+            Network::Testnet4 | Network::Signet | Network::Regtest => {
+                datadir.join(self.dir_name()).join(".cookie")
+            }
+        }
+    }
+
     pub(crate) const fn magic(self) -> [u8; MAGIC_SIZE] {
         match self {
             Network::Mainnet => [0xf9, 0xbe, 0xb4, 0xd9],
@@ -617,6 +635,35 @@ mod tests {
             (super::Network::Regtest, "regtest"),
         ] {
             assert_eq!(network.dir_name(), expected);
+        }
+    }
+
+    #[test]
+    fn rpc_chain_name_and_cookie_path_match_network_layout() {
+        let datadir = std::path::Path::new("/tmp/elo-data");
+        for (network, rpc_name, cookie) in [
+            (super::Network::Mainnet, "main", "/tmp/elo-data/.cookie"),
+            (
+                super::Network::Testnet4,
+                "testnet4",
+                "/tmp/elo-data/testnet4/.cookie",
+            ),
+            (
+                super::Network::Signet,
+                "signet",
+                "/tmp/elo-data/signet/.cookie",
+            ),
+            (
+                super::Network::Regtest,
+                "regtest",
+                "/tmp/elo-data/regtest/.cookie",
+            ),
+        ] {
+            assert_eq!(network.rpc_chain_name(), rpc_name);
+            assert_eq!(
+                network.cookie_path(datadir),
+                std::path::PathBuf::from(cookie)
+            );
         }
     }
 }

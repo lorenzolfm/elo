@@ -36,6 +36,9 @@ pub enum Event<'a> {
     Metrics {
         address: std::net::SocketAddr,
     },
+    Rpc {
+        address: std::net::SocketAddr,
+    },
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -47,6 +50,7 @@ pub enum Last<'a> {
     Exit { reason: &'a dyn std::fmt::Display },
     Stdout { error: &'a std::io::Error },
     Stop { signal: &'a dyn std::fmt::Display },
+    StopRpc,
     Panic { reason: &'a dyn std::fmt::Display },
 }
 
@@ -66,6 +70,7 @@ impl Event<'_> {
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
             Event::Metrics { .. } => "metrics",
+            Event::Rpc { .. } => "rpc",
             Event::End { .. } => "end",
         }
     }
@@ -75,7 +80,8 @@ impl Event<'_> {
             Event::Version { .. }
             | Event::Tip { .. }
             | Event::Block { .. }
-            | Event::Metrics { .. } => Level::Info,
+            | Event::Metrics { .. }
+            | Event::Rpc { .. } => Level::Info,
             Event::End { .. } => Level::Warn,
         }
     }
@@ -106,6 +112,7 @@ impl Event<'_> {
                 line.field("transactions", block.transactions_count());
             }
             Event::Metrics { address } => line.field("address", address),
+            Event::Rpc { address } => line.field("address", address),
             Event::End {
                 destination,
                 reason,
@@ -124,7 +131,7 @@ impl Last<'_> {
     pub fn write(&self, stdout: &mut impl std::io::Write, stderr: &mut impl std::io::Write) {
         let line = self.line();
         let to_stdout = match self {
-            Last::Exit { .. } | Last::Stop { .. } | Last::Panic { .. } => true,
+            Last::Exit { .. } | Last::Stop { .. } | Last::StopRpc | Last::Panic { .. } => true,
             Last::Stdout { .. } => false,
         };
         if !to_stdout || write_line(stdout, &line).is_err() {
@@ -135,14 +142,14 @@ impl Last<'_> {
     fn name(&self) -> &'static str {
         match self {
             Last::Exit { .. } | Last::Stdout { .. } => "exit",
-            Last::Stop { .. } => "stop",
+            Last::Stop { .. } | Last::StopRpc => "stop",
             Last::Panic { .. } => "panic",
         }
     }
 
     fn level(&self) -> Level {
         match self {
-            Last::Stop { .. } => Level::Info,
+            Last::Stop { .. } | Last::StopRpc => Level::Info,
             Last::Exit { .. } | Last::Stdout { .. } | Last::Panic { .. } => Level::Error,
         }
     }
@@ -155,6 +162,7 @@ impl Last<'_> {
             Last::Exit { reason } | Last::Panic { reason } => line.field("reason", reason),
             Last::Stdout { error } => line.field("reason", format_args!("stdout: {error}")),
             Last::Stop { signal } => line.field("signal", signal),
+            Last::StopRpc => line.field("reason", "rpc"),
         }
         line.end()
     }
@@ -397,6 +405,10 @@ mod tests {
                 "level=info event=metrics address=127.0.0.1:18444",
             ),
             (
+                super::Event::Rpc { address: PEER },
+                "level=info event=rpc address=127.0.0.1:18444",
+            ),
+            (
                 super::Event::End {
                     destination: &crate::net::Destination::Address(
                         crate::net::PeerAddress::new(PEER).unwrap(),
@@ -421,6 +433,7 @@ mod tests {
                 super::Last::Stop { signal: &"SIGTERM" },
                 "level=info event=stop signal=SIGTERM",
             ),
+            (super::Last::StopRpc, "level=info event=stop reason=rpc"),
             (
                 super::Last::Panic {
                     reason: &"panicked at src/main.rs:1:1:\nboom",

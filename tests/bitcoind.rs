@@ -1179,6 +1179,335 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
     }
 }
 
+#[test]
+fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
+    let bitcoind = Bitcoind::start();
+    bitcoind.cli(&["generatetodescriptor", "5", "raw(51)"]);
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-rpc-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let datadir_arg = datadir.0.to_str().unwrap();
+    let peer = bitcoind.peer.to_string();
+
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        datadir_arg,
+        "--rpc",
+        "127.0.0.1:0",
+        "regtest",
+        &peer,
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let cookie_path = datadir.0.join("regtest").join(".cookie");
+    assert!(cookie_path.exists());
+
+    let best_hash = bitcoind.cli(&["getbestblockhash"]);
+    let best_hash = best_hash.trim_end();
+    let _ = elo.tip_at(bitcoind.peer, 5, best_hash);
+    for expected_height in 1..=5 {
+        let line = elo.event("block", SYNC_TIMEOUT);
+        let prefix = format!(
+            "level=info event=block peer={} height={expected_height} ",
+            bitcoind.peer
+        );
+        assert!(line.starts_with(&prefix), "{line}");
+    }
+
+    let elo_rpc = |args: &[&str]| {
+        cli_command(
+            &[
+                "-regtest",
+                &format!("-datadir={}", datadir.0.display()),
+                &format!("-rpcport={}", rpc_address.port()),
+            ],
+            args,
+        )
+    };
+    let elo_cli = |args: &[&str]| {
+        let output = elo_rpc(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    assert_eq!(
+        elo_cli(&["getblockcount"]),
+        bitcoind.cli(&["getblockcount"])
+    );
+    assert_eq!(
+        elo_cli(&["getbestblockhash"]),
+        bitcoind.cli(&["getbestblockhash"])
+    );
+
+    for height in ["0", "2", "5"] {
+        assert_eq!(
+            elo_cli(&["getblockhash", height]),
+            bitcoind.cli(&["getblockhash", height]),
+            "getblockhash {height}"
+        );
+    }
+    assert_eq!(
+        elo_cli(&["-named", "getblockhash", "height=3"]),
+        bitcoind.cli(&["getblockhash", "3"])
+    );
+    for bad_height in ["6", "-1"] {
+        let out = elo_rpc(&["getblockhash", bad_height]);
+        assert!(!out.status.success(), "{bad_height}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("error code: -8"), "{stderr}");
+    }
+
+    for height in ["0", "2", "5"] {
+        let hash = bitcoind.cli(&["getblockhash", height]);
+        let hash = hash.trim_end();
+        assert_eq!(
+            elo_cli(&["getblockheader", hash, "false"]),
+            bitcoind.cli(&["getblockheader", hash, "false"]),
+            "getblockheader hex {height}"
+        );
+
+        let elo_hdr = elo_cli(&["getblockheader", hash]);
+        let core_hdr = bitcoind.cli(&["getblockheader", hash]);
+        for key in [
+            "hash",
+            "versionHex",
+            "merkleroot",
+            "bits",
+            "target",
+            "chainwork",
+        ] {
+            assert_eq!(
+                string_field(&elo_hdr, key),
+                string_field(&core_hdr, key),
+                "height {height} field {key}"
+            );
+        }
+        for key in [
+            "confirmations",
+            "height",
+            "version",
+            "time",
+            "mediantime",
+            "nonce",
+            "nTx",
+        ] {
+            assert_eq!(
+                raw_field(&elo_hdr, key),
+                raw_field(&core_hdr, key),
+                "height {height} field {key}"
+            );
+        }
+        let elo_diff: f64 = raw_field(&elo_hdr, "difficulty").parse().unwrap();
+        let core_diff: f64 = raw_field(&core_hdr, "difficulty").parse().unwrap();
+        assert!(
+            (elo_diff - core_diff).abs() < 1e-24,
+            "{elo_diff} {core_diff}"
+        );
+        if height == "0" {
+            assert!(!elo_hdr.contains("\"previousblockhash\""));
+        } else {
+            assert_eq!(
+                string_field(&elo_hdr, "previousblockhash"),
+                string_field(&core_hdr, "previousblockhash")
+            );
+        }
+        if height == "5" {
+            assert!(!elo_hdr.contains("\"nextblockhash\""));
+        } else {
+            assert_eq!(
+                string_field(&elo_hdr, "nextblockhash"),
+                string_field(&core_hdr, "nextblockhash")
+            );
+        }
+    }
+
+    let hash_2 = bitcoind.cli(&["getblockhash", "2"]);
+    let hash_2 = hash_2.trim_end();
+    assert_eq!(
+        elo_cli(&[
+            "-named",
+            "getblockheader",
+            &format!("blockhash={hash_2}"),
+            "verbose=false",
+        ]),
+        bitcoind.cli(&["getblockheader", hash_2, "false"])
+    );
+
+    let unknown = elo_rpc(&["getblockheader", &"0".repeat(64)]);
+    assert!(!unknown.status.success());
+    let unknown_err = String::from_utf8_lossy(&unknown.stderr);
+    assert!(unknown_err.contains("error code: -5"), "{unknown_err}");
+
+    let elo_info = elo_cli(&["getblockchaininfo"]);
+    let core_info = bitcoind.cli(&["getblockchaininfo"]);
+    for key in ["chain", "bestblockhash", "bits", "target", "chainwork"] {
+        assert_eq!(
+            string_field(&elo_info, key),
+            string_field(&core_info, key),
+            "getblockchaininfo {key}"
+        );
+    }
+    for key in ["blocks", "headers", "time", "mediantime", "pruned"] {
+        assert_eq!(
+            raw_field(&elo_info, key),
+            raw_field(&core_info, key),
+            "getblockchaininfo {key}"
+        );
+    }
+    let elo_info_diff: f64 = raw_field(&elo_info, "difficulty").parse().unwrap();
+    let core_info_diff: f64 = raw_field(&core_info, "difficulty").parse().unwrap();
+    assert!((elo_info_diff - core_info_diff).abs() < 1e-24);
+    assert!(elo_info.contains("\"warnings\": ["), "{elo_info}");
+
+    let mut unauth = std::net::TcpStream::connect(rpc_address).unwrap();
+    std::io::Write::write_all(
+        &mut unauth,
+        b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+    )
+    .unwrap();
+    let mut unauth_reply = String::new();
+    std::io::Read::read_to_string(&mut unauth, &mut unauth_reply).unwrap();
+    assert!(
+        unauth_reply.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "{unauth_reply}"
+    );
+    assert!(
+        unauth_reply.contains("WWW-Authenticate: Basic realm=\"jsonrpc\"\r\n"),
+        "{unauth_reply}"
+    );
+
+    let bad_creds = cli_command(
+        &[
+            "-regtest",
+            "-rpcuser=wrong",
+            "-rpcpassword=wrong",
+            &format!("-rpcport={}", rpc_address.port()),
+        ],
+        &["getblockcount"],
+    );
+    assert!(!bad_creds.status.success());
+    let bad_creds_err = String::from_utf8_lossy(&bad_creds.stderr);
+    assert!(
+        bad_creds_err.contains("Authorization failed"),
+        "{bad_creds_err}"
+    );
+
+    assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
+    assert_eq!(
+        elo.event("stop", END_TIMEOUT),
+        "level=info event=stop reason=rpc"
+    );
+    assert_eq!(elo.process.exit_code(), Some(0));
+    assert!(!cookie_path.exists());
+}
+
+#[test]
+fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
+    let bitcoind = Bitcoind::start();
+    bitcoind.cli(&["generatetodescriptor", "2", "raw(51)"]);
+    let peer = bitcoind.peer.to_string();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--rpc", "127.0.0.1:0", "regtest", &peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    let cookie_dir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-rpc-cookie-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&cookie_dir.0).unwrap();
+    let cookie_path = cookie_dir.0.join("elo.cookie");
+    let cookie_arg = cookie_path.to_str().unwrap();
+
+    let mut elo = Elo::start_with(&[
+        "--rpc",
+        "127.0.0.1:0",
+        "--rpc-cookie",
+        cookie_arg,
+        "regtest",
+        &peer,
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(cookie_path.exists());
+
+    let best_hash = bitcoind.cli(&["getbestblockhash"]);
+    let best_hash = best_hash.trim_end();
+    let _ = elo.tip_at(bitcoind.peer, 2, best_hash);
+    for expected_height in 1..=2 {
+        let line = elo.event("block", SYNC_TIMEOUT);
+        let prefix = format!(
+            "level=info event=block peer={} height={expected_height} ",
+            bitcoind.peer
+        );
+        assert!(line.starts_with(&prefix), "{line}");
+    }
+
+    let elo_cli = |args: &[&str]| {
+        let output = cli_command(
+            &[
+                "-regtest",
+                &format!("-rpccookiefile={cookie_arg}"),
+                &format!("-rpcport={}", rpc_address.port()),
+            ],
+            args,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    assert_eq!(
+        elo_cli(&["getblockcount"]),
+        bitcoind.cli(&["getblockcount"])
+    );
+    assert_eq!(
+        elo_cli(&["getbestblockhash"]),
+        bitcoind.cli(&["getbestblockhash"])
+    );
+    assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
+    assert_eq!(elo.process.exit_code(), Some(0));
+    assert!(!cookie_path.exists());
+}
+
+fn cli_command(base_args: &[&str], command: &[&str]) -> std::process::Output {
+    let path = std::env::var_os("BITCOIN_CLI").expect("BITCOIN_CLI holds the path of bitcoin-cli");
+    std::process::Command::new(path)
+        .arg("-noconf")
+        .args(base_args)
+        .arg(format!("-rpcclienttimeout={}", RPC_TIMEOUT.as_secs()))
+        .args(command)
+        .output()
+        .unwrap()
+}
+
+fn raw_field<'a>(object: &'a str, field: &str) -> &'a str {
+    let key = format!("\"{field}\": ");
+    let (_, rest) = object.split_once(&key).unwrap();
+    rest.split([',', '\n', '}']).next().unwrap().trim()
+}
+
 fn array_string<'a>(object: &'a str, field: &str, index: usize) -> &'a str {
     let key = format!("\"{field}\": [");
     let (_, mut rest) = object.split_once(&key).unwrap();
