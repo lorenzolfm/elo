@@ -661,6 +661,17 @@ async fn v2_handshake_stream(
     }
 }
 
+async fn run_commit(
+    commit: crate::chain::StoreCommit,
+) -> (
+    crate::storage::HeaderStore,
+    Result<(), crate::storage::StorageError>,
+) {
+    tokio::task::spawn_blocking(move || commit.run())
+        .await
+        .expect("storage commit task panicked")
+}
+
 async fn handshake_stream<'a>(
     address: PeerAddress,
     stream: tokio::net::TcpStream,
@@ -669,23 +680,56 @@ async fn handshake_stream<'a>(
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
-    let exchange =
-        handshake_stream_exchange(address, stream, transport, peer_services, chain, metrics);
+    let network = chain.network();
+    let work_min = crate::pow::chain_work_min(network);
+    let salt = tokio::task::spawn_blocking(salt)
+        .await
+        .expect("salt task panicked")
+        .map_err(HandshakeError::Salt)?;
+    let (handshake, outbound) = match crate::net_processing::Handshake::begin(
+        address.0,
+        timestamp(),
+        nonce(),
+        chain,
+        work_min,
+        salt,
+    ) {
+        crate::net_processing::HandshakeStart::Ready(handshake, outbound) => (handshake, outbound),
+        crate::net_processing::HandshakeStart::Pending(pending, commit) => {
+            let (store, result) = run_commit(commit).await;
+            pending
+                .finish(store, result)
+                .map_err(HandshakeError::Storage)?
+        }
+    };
+    metrics.progress(handshake.progress());
+    let exchange = handshake_stream_exchange(
+        address,
+        stream,
+        transport,
+        peer_services,
+        network,
+        metrics,
+        handshake,
+        outbound,
+    );
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
         Ok(result) => result,
         Err(_elapsed) => Err(HandshakeError::HandshakeTimeout),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handshake_stream_exchange<'a>(
     address: PeerAddress,
     stream: tokio::net::TcpStream,
     transport: Transport,
     peer_services: Option<crate::protocol::ServiceFlags>,
-    chain: &'a mut crate::chain::Chain,
+    network: crate::chainparams::Network,
     metrics: &'a crate::metrics::Metrics,
+    mut handshake: crate::net_processing::Handshake<'a>,
+    outbound: crate::net_processing::HandshakeOutbound,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
-    let network = chain.network();
     let mut socket = if crate::transport::should_try_v2(transport, peer_services) {
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => Socket::v2(stream, v2, metrics),
@@ -704,18 +748,6 @@ async fn handshake_stream_exchange<'a>(
     } else {
         Socket::v1(stream, network, metrics)
     };
-    let work_min = crate::pow::chain_work_min(network);
-    let salt = salt().map_err(HandshakeError::Salt)?;
-    let (mut handshake, outbound) = crate::net_processing::Handshake::start(
-        address.0,
-        timestamp(),
-        nonce(),
-        chain,
-        work_min,
-        salt,
-    )
-    .map_err(HandshakeError::Storage)?;
-    metrics.progress(handshake.progress());
     socket
         .send_handshake_outbound(&outbound)
         .await
@@ -780,7 +812,16 @@ impl<'a> Connection<'a> {
                     continue;
                 }
             };
-            let received = ticked.receive(&message, clock()).map_err(RunError::from)?;
+            let received = match ticked
+                .receive_step(&message, clock())
+                .map_err(RunError::from)?
+            {
+                crate::net_processing::SyncingStep::Done(received) => received,
+                crate::net_processing::SyncingStep::Commit(pending, commit) => {
+                    let (store, result) = run_commit(commit).await;
+                    pending.finish(store, result).map_err(RunError::from)?
+                }
+            };
             match received {
                 crate::net_processing::SyncingReceived::NoReply(next) => {
                     assert_ne!(message.msg_type(), crate::protocol::PING);
@@ -915,7 +956,16 @@ async fn run_synced_exchange<'a>(
     ),
     RunError,
 > {
-    let (peer, received) = peer.receive(message, clock()).map_err(RunError::from)?;
+    let (peer, received) = match peer
+        .receive_step(message, clock())
+        .map_err(RunError::from)?
+    {
+        crate::net_processing::SyncedStep::Done(peer, received) => (peer, received),
+        crate::net_processing::SyncedStep::Commit(pending, commit) => {
+            let (store, result) = run_commit(commit).await;
+            pending.finish(store, result).map_err(RunError::from)?
+        }
+    };
     socket.metrics.progress(peer.progress());
     match received {
         crate::net_processing::SyncedReceived::NoReply => {
@@ -2973,5 +3023,528 @@ mod tests {
             panic!("expected NeedMore");
         };
         assert!(!super::should_fallback_v1_on_io(&reset, &after_one, 64));
+    }
+
+    #[derive(Debug)]
+    struct GateState {
+        armed: bool,
+        entered: bool,
+        released: bool,
+        fail_sync: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CommitGate {
+        state: std::sync::Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)>,
+    }
+
+    impl CommitGate {
+        fn new() -> CommitGate {
+            CommitGate {
+                state: std::sync::Arc::new((
+                    std::sync::Mutex::new(GateState {
+                        armed: false,
+                        entered: false,
+                        released: false,
+                        fail_sync: false,
+                    }),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+
+        fn arm(&self) {
+            let mut state = self.state.0.lock().unwrap();
+            state.armed = true;
+            state.entered = false;
+            state.released = false;
+        }
+
+        fn set_fail_sync(&self, fail: bool) {
+            let mut state = self.state.0.lock().unwrap();
+            state.fail_sync = fail;
+        }
+
+        fn wait_entered(&self) {
+            let mut state = self.state.0.lock().unwrap();
+            let (guard, timeout) = self
+                .state
+                .1
+                .wait_timeout_while(state, std::time::Duration::from_secs(5), |s| !s.entered)
+                .unwrap();
+            state = guard;
+            assert!(!timeout.timed_out(), "timed out waiting for commit gate");
+            assert!(state.entered);
+        }
+
+        fn release(&self) {
+            let mut state = self.state.0.lock().unwrap();
+            state.armed = false;
+            state.entered = false;
+            state.released = true;
+            self.state.1.notify_all();
+        }
+
+        fn pause_if_armed(&self) {
+            let mut state = self.state.0.lock().unwrap();
+            if !state.armed {
+                return;
+            }
+            state.entered = true;
+            self.state.1.notify_all();
+            let (guard, timeout) = self
+                .state
+                .1
+                .wait_timeout_while(state, std::time::Duration::from_secs(5), |s| !s.released)
+                .unwrap();
+            assert!(!timeout.timed_out(), "timed out waiting for gate release");
+            drop(guard);
+        }
+
+        fn should_fail_sync(&self) -> bool {
+            self.state.0.lock().unwrap().fail_sync
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        gate: CommitGate,
+    }
+
+    impl crate::storage::Storage for GatedStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            if self.gate.should_fail_sync() {
+                let io =
+                    std::io::Error::new(std::io::ErrorKind::StorageFull, "injected sync error");
+                return Err(crate::storage::StorageError::from_io(
+                    file,
+                    crate::storage::Operation::Sync,
+                    &io,
+                ));
+            }
+            self.gate.pause_if_armed();
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
+    fn mine_regtest_headers(
+        start: crate::block::BlockHeader,
+        count: usize,
+    ) -> Vec<crate::block::BlockHeader> {
+        let mut prev = start;
+        let mut headers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                time: prev.time + 1,
+                ..start
+            });
+            prev = header;
+            headers.push(header);
+        }
+        headers
+    }
+
+    fn http_get_metrics(address: std::net::SocketAddr) -> String {
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2))
+                .unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    async fn poll_beside<T>(
+        background: impl Future<Output = std::convert::Infallible>,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut background = std::pin::pin!(background);
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|context| {
+            if let std::task::Poll::Ready(output) = work.as_mut().poll(context) {
+                return std::task::Poll::Ready(output);
+            }
+            match background.as_mut().poll(context) {
+                std::task::Poll::Ready(never) => match never {},
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    #[test]
+    fn metrics_scrapes_succeed_while_storage_commit_blocks_off_runtime() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let gate = CommitGate::new();
+        let gated = GatedStorage {
+            inner: storage.clone(),
+            gate: gate.clone(),
+        };
+        let clock = super::clock();
+        let mut chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::new(&chain);
+
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let initial_headers = mine_regtest_headers(genesis, 60);
+        let announced = mine_regtest_headers(*initial_headers.last().unwrap(), 1);
+        let initial_frame = crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&initial_headers),
+        );
+        let announced_frame = crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&announced),
+        );
+
+        let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_handshake(&peer_listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&initial_frame).unwrap();
+            read_send_headers(&mut stream);
+            read_frame(&mut stream);
+            stream.write_all(&announced_frame).unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).unwrap();
+        });
+
+        let gate_for_scraper = gate.clone();
+        let tip = block_on(async {
+            let metrics_listener = crate::metrics::Metrics::listen(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            )))
+            .unwrap();
+            let metrics_addr = metrics_listener.local_addr().unwrap();
+
+            let scraper = std::thread::spawn(move || {
+                gate_for_scraper.wait_entered();
+                let sync_response = http_get_metrics(metrics_addr);
+                assert!(
+                    sync_response.starts_with("HTTP/1.1 200 OK\r\n"),
+                    "{sync_response}"
+                );
+                assert!(
+                    sync_response.contains("elo_metrics_failures_total{kind=\"timeout\"} 0\n"),
+                    "{sync_response}"
+                );
+                gate_for_scraper.release();
+
+                gate_for_scraper.wait_entered();
+                let announced_response = http_get_metrics(metrics_addr);
+                assert!(
+                    announced_response.starts_with("HTTP/1.1 200 OK\r\n"),
+                    "{announced_response}"
+                );
+                assert!(
+                    announced_response.contains("elo_metrics_failures_total{kind=\"timeout\"} 0\n"),
+                    "{announced_response}"
+                );
+                gate_for_scraper.release();
+            });
+
+            let tip = poll_beside(metrics.serve(metrics_listener), async {
+                let (connection, _version) = super::handshake(
+                    &destination(peer_addr),
+                    super::Transport::V1Only,
+                    &mut chain,
+                    &metrics,
+                )
+                .await
+                .unwrap();
+                gate.arm();
+                let (synced, sync_tip) = connection.sync().await.unwrap();
+                assert_eq!(sync_tip.height(), 60);
+                gate.arm();
+                let (_synced, event) = synced.next().await.unwrap();
+                match event {
+                    super::Event::Tip(tip) => tip,
+                    super::Event::Block(block) => panic!("unexpected block: {block:?}"),
+                }
+            })
+            .await;
+
+            scraper.join().unwrap();
+            tip
+        });
+
+        peer_thread.join().unwrap();
+        assert_eq!(tip.height(), 61);
+        assert_eq!(chain.tip().height(), 61);
+        let text = scrape(&metrics);
+        assert!(
+            text.contains("elo_metrics_failures_total{kind=\"timeout\"} 0\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cancelling_sync_during_in_flight_commit_keeps_chain_consistent_and_disk_valid() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let gate = CommitGate::new();
+        let gated = GatedStorage {
+            inner: storage.clone(),
+            gate: gate.clone(),
+        };
+        let clock = super::clock();
+        let mut chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::new(&chain);
+
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let headers = mine_regtest_headers(genesis, 60);
+        let headers_frame = crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&headers),
+        );
+
+        let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_handshake(&peer_listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&headers_frame).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+
+        let cancelled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_for_canceller = std::sync::Arc::clone(&cancelled_flag);
+        let gate_for_canceller = gate.clone();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let cancelled = runtime.block_on(async {
+            let (connection, _version) = super::handshake(
+                &destination(peer_addr),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            gate.arm();
+            let canceller = std::thread::spawn(move || {
+                gate_for_canceller.wait_entered();
+                flag_for_canceller.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let mut sync_fut = std::pin::pin!(connection.sync());
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(2));
+            let was_cancelled = loop {
+                let step = std::future::poll_fn(|context| {
+                    if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        return std::task::Poll::Ready(None);
+                    }
+                    match sync_fut.as_mut().poll(context) {
+                        std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                });
+                match tokio::time::timeout(std::time::Duration::from_millis(5), step).await {
+                    Ok(None) => break true,
+                    Ok(Some(result)) => panic!("sync finished before cancellation: {result:?}"),
+                    Err(_elapsed) => {
+                        tick.tick().await;
+                    }
+                }
+            };
+            canceller.join().unwrap();
+            was_cancelled
+        });
+        assert!(cancelled);
+        assert_eq!(chain.tip().height(), 0);
+        assert_eq!(chain.tip().hash(), genesis.hash());
+
+        gate.release();
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        peer_thread.join().unwrap();
+
+        let rebooted = crate::storage::test_support::SharedSimStorage::new(storage.disk().reboot());
+        let reopened = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(rebooted),
+            clock,
+        )
+        .unwrap();
+        assert!(reopened.tip().height() == 0 || reopened.tip().height() == 60);
+    }
+
+    #[test]
+    fn storage_commit_error_injection_preserves_chain_and_maps_errors() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let gate = CommitGate::new();
+        let gated = GatedStorage {
+            inner: storage,
+            gate: gate.clone(),
+        };
+        let clock = super::clock();
+        let mut chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::new(&chain);
+
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let headers = mine_regtest_headers(genesis, 5);
+        let headers_frame = crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&headers),
+        );
+
+        let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_handshake(&peer_listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&headers_frame).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+
+        let result = block_on(async {
+            let (connection, _version) = super::handshake(
+                &destination(peer_addr),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            gate.set_fail_sync(true);
+            connection.sync().await
+        });
+        peer_thread.join().unwrap();
+        assert!(
+            matches!(result, Err(super::RunError::Storage(_))),
+            "{result:?}"
+        );
+        assert_eq!(chain.tip().height(), 0);
+        assert_eq!(chain.tip().hash(), genesis.hash());
+
+        gate.set_fail_sync(false);
+        let batch = crate::protocol::Headers::batches(headers).pop().unwrap();
+        chain.extend(batch, clock).unwrap();
+        assert_eq!(chain.tip().height(), 5);
+    }
+
+    #[test]
+    fn handshake_restart_storage_error_maps_to_handshake_error_storage() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let gate = CommitGate::new();
+        let gated = GatedStorage {
+            inner: storage,
+            gate: gate.clone(),
+        };
+        let clock = super::clock();
+        let mut chain = crate::chain::Chain::open_with_storage_work_min(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+            crate::pow::Work::ZERO,
+            crate::chainparams::Network::Regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let headers = mine_regtest_headers(genesis, 2);
+        let batch = crate::protocol::Headers::batches(headers).pop().unwrap();
+        chain.extend(batch, clock).unwrap();
+        assert_eq!(chain.tip().height(), 2);
+
+        let high_work_min = chain.tip().work().saturating_add(chain.tip().work());
+        gate.set_fail_sync(true);
+        let restart = chain.prepare_restart_if_below(high_work_min).unwrap();
+        let (store, result) = restart.run();
+        let finished = chain.finish_restart(store, result);
+        assert!(finished.is_err(), "{finished:?}");
+        assert_eq!(chain.tip().height(), 2);
+
+        gate.set_fail_sync(false);
+        let restart = chain.prepare_restart_if_below(high_work_min).unwrap();
+        let (store, result) = restart.run();
+        chain.finish_restart(store, result).unwrap();
+        assert_eq!(chain.tip().height(), 0);
     }
 }

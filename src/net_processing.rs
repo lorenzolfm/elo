@@ -233,6 +233,101 @@ pub(crate) enum SyncingReceived<'a> {
 }
 
 #[derive(Debug)]
+pub(crate) enum SyncingStep<'a> {
+    Done(SyncingReceived<'a>),
+    Commit(PendingSyncingCommit<'a>, crate::chain::StoreCommit),
+}
+
+#[derive(Debug)]
+enum SyncingCommitKind {
+    Genesis {
+        token: crate::chain::PendingCommitToken<()>,
+        salt: crate::headerssync::Salt,
+    },
+    RedownloadMore {
+        token: crate::chain::PendingCommitToken<()>,
+        redownload: Box<crate::headerssync::Redownload>,
+    },
+    RedownloadDone {
+        token: crate::chain::PendingCommitToken<()>,
+        full: bool,
+    },
+    PostSync {
+        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
+        clock: u64,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingSyncingCommit<'a> {
+    ping: PingState,
+    chain: &'a mut crate::chain::Chain,
+    work_min: crate::pow::Work,
+    salt: Option<crate::headerssync::Salt>,
+    branch_tip: Option<crate::chain::BranchTip>,
+    kind: SyncingCommitKind,
+}
+
+impl<'a> PendingSyncingCommit<'a> {
+    pub(crate) fn finish(
+        mut self,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<SyncingReceived<'a>, PeerError> {
+        let next = match self.kind {
+            SyncingCommitKind::Genesis { token, salt } => {
+                self.chain
+                    .finish_header_commit(token, store, result)
+                    .map_err(PeerError::Extend)?;
+                assert!(self.salt.replace(salt).is_none());
+                if self.chain.tip().work() >= self.work_min {
+                    None
+                } else {
+                    return Err(PeerError::ChainWorkTooLow);
+                }
+            }
+            SyncingCommitKind::RedownloadMore { token, redownload } => {
+                self.chain
+                    .finish_header_commit(token, store, result)
+                    .map_err(PeerError::Extend)?;
+                Some(InitialDownload::Redownload(redownload))
+            }
+            SyncingCommitKind::RedownloadDone { token, full } => {
+                self.chain
+                    .finish_header_commit(token, store, result)
+                    .map_err(PeerError::Extend)?;
+                let next =
+                    InitialDownload::PostSync(PostSyncDownload::on_tip(self.chain, self.work_min));
+                full.then_some(next)
+            }
+            SyncingCommitKind::PostSync { token, clock } => {
+                let extended = self
+                    .chain
+                    .finish_header_commit(token, store, result)
+                    .map_err(PeerError::Extend)?;
+                let mut context = PostSyncContext {
+                    chain: self.chain,
+                    work_min: self.work_min,
+                    salt: &mut self.salt,
+                    branch_tip: &mut self.branch_tip,
+                };
+                context
+                    .chain_next(extended, clock)?
+                    .map(InitialDownload::PostSync)
+            }
+        };
+        Ok(finish_syncing_headers(
+            self.ping,
+            self.chain,
+            self.work_min,
+            self.salt,
+            self.branch_tip,
+            next,
+        ))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct ConnectedBlocks {
     first: crate::utxo::ConnectedBlock,
     rest: Vec<crate::utxo::ConnectedBlock>,
@@ -269,6 +364,115 @@ pub(crate) enum SyncedReceived {
 }
 
 #[derive(Debug)]
+pub(crate) enum SyncedStep<'a> {
+    Done(SyncedPeer<'a>, SyncedReceived),
+    Commit(PendingSyncedCommit<'a>, crate::chain::StoreCommit),
+}
+
+#[derive(Debug)]
+enum SyncedCommitKind {
+    Answer {
+        token: Box<crate::chain::PendingCommitToken<crate::chain::Extended>>,
+        clock: u64,
+    },
+    Announcement {
+        token: crate::chain::PendingCommitToken<()>,
+        full: bool,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingSyncedCommit<'a> {
+    ping: PingState,
+    send_headers: SendHeadersState,
+    chain: SyncedChain<'a>,
+    work_min: crate::pow::Work,
+    salt: Option<crate::headerssync::Salt>,
+    branch_tip: Option<crate::chain::BranchTip>,
+    kind: SyncedCommitKind,
+}
+
+impl<'a> PendingSyncedCommit<'a> {
+    pub(crate) fn finish(
+        mut self,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<(SyncedPeer<'a>, SyncedReceived), PeerError> {
+        let next = match self.kind {
+            SyncedCommitKind::Answer { token, clock } => {
+                let extended = self
+                    .chain
+                    .finish_extended(*token, store, result)
+                    .map_err(PeerError::Extend)?;
+                let mut context = PostSyncContext {
+                    chain: &mut self.chain,
+                    work_min: self.work_min,
+                    salt: &mut self.salt,
+                    branch_tip: &mut self.branch_tip,
+                };
+                context.chain_next(extended, clock)?
+            }
+            SyncedCommitKind::Announcement { token, full } => {
+                self.chain
+                    .chain
+                    .finish_header_commit(token, store, result)
+                    .map_err(PeerError::Extend)?;
+                let next = PostSyncDownload::on_tip(self.chain.chain(), self.work_min);
+                full.then_some(next)
+            }
+        };
+        Ok(finish_synced_headers(
+            self.ping,
+            self.send_headers,
+            self.chain,
+            self.work_min,
+            self.salt,
+            self.branch_tip,
+            next,
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum HandshakeStart<'a> {
+    Ready(Handshake<'a>, HandshakeOutbound),
+    Pending(PendingHandshake<'a>, crate::chain::StoreCommit),
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingHandshake<'a> {
+    chain: &'a mut crate::chain::Chain,
+    work_min: crate::pow::Work,
+    salt: crate::headerssync::Salt,
+    nonce: u64,
+    outbound: HandshakeOutbound,
+}
+
+impl<'a> PendingHandshake<'a> {
+    pub(crate) fn finish(
+        self,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
+        self.chain.finish_restart(store, result)?;
+        if self.chain.tip().work() < self.work_min {
+            assert_eq!(self.chain.tip().height(), 0);
+        }
+        Ok((
+            Handshake {
+                state: State::AwaitingVersion,
+                chain: self.chain,
+                work_min: self.work_min,
+                salt: self.salt,
+                nonce: self.nonce,
+                message_count: 0,
+            },
+            self.outbound,
+        ))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum Step<'a> {
     Wait(Handshake<'a>),
     Reply(Handshake<'a>, HandshakeOutbound),
@@ -276,14 +480,14 @@ pub(crate) enum Step<'a> {
 }
 
 impl<'a> Handshake<'a> {
-    pub(crate) fn start(
+    pub(crate) fn begin(
         peer: std::net::SocketAddr,
         timestamp: i64,
         nonce: u64,
         chain: &'a mut crate::chain::Chain,
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
-    ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
+    ) -> HandshakeStart<'a> {
         let ours = our_version(peer, timestamp, nonce);
         let mut payload = Vec::new();
         ours.encode(&mut payload);
@@ -291,12 +495,24 @@ impl<'a> Handshake<'a> {
         assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
         assert!(input.is_empty());
 
-        chain.restart_if_below(work_min)?;
+        let outbound = HandshakeOutbound::Version(payload);
+        if let Some(commit) = chain.prepare_restart_if_below(work_min) {
+            return HandshakeStart::Pending(
+                PendingHandshake {
+                    chain,
+                    work_min,
+                    salt,
+                    nonce,
+                    outbound,
+                },
+                commit,
+            );
+        }
         if chain.tip().work() < work_min {
             assert_eq!(chain.tip().height(), 0);
         }
 
-        Ok((
+        HandshakeStart::Ready(
             Handshake {
                 state: State::AwaitingVersion,
                 chain,
@@ -305,8 +521,26 @@ impl<'a> Handshake<'a> {
                 nonce,
                 message_count: 0,
             },
-            HandshakeOutbound::Version(payload),
-        ))
+            outbound,
+        )
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn start(
+        peer: std::net::SocketAddr,
+        timestamp: i64,
+        nonce: u64,
+        chain: &'a mut crate::chain::Chain,
+        work_min: crate::pow::Work,
+        salt: crate::headerssync::Salt,
+    ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
+        match Handshake::begin(peer, timestamp, nonce, chain, work_min, salt) {
+            HandshakeStart::Ready(handshake, outbound) => Ok((handshake, outbound)),
+            HandshakeStart::Pending(pending, commit) => {
+                let (store, result) = commit.run();
+                pending.finish(store, result)
+            }
+        }
     }
 
     pub(crate) fn progress(&self) -> Progress {
@@ -791,40 +1025,55 @@ impl<'a> SyncedChain<'a> {
         self.blocks.tick_request(now, self.chain)
     }
 
-    fn extend(
+    fn prepare_extend(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
-    ) -> Result<(), crate::chain::ExtendError> {
-        self.chain.extend(headers, clock)
+    ) -> Result<crate::chain::ChainStep<()>, crate::chain::ExtendError> {
+        self.chain.prepare_extend(headers, clock)
+    }
+
+    fn apply_reorg_if_needed(&mut self, extended: &crate::chain::Extended) {
+        if let crate::chain::Extended::Reorged { fork_height, .. } = *extended {
+            let connected_height = self.chain.connected_height();
+            assert!(connected_height <= fork_height);
+            self.blocks.reorg(fork_height, connected_height);
+        }
     }
 }
 
 trait ChainStore {
     fn chain(&self) -> &crate::chain::Chain;
 
-    fn extend_on_locator(
+    fn prepare_extend_on_locator(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::Extended>, crate::chain::ExtendError>;
+    ) -> Result<Option<crate::chain::ChainStep<crate::chain::Extended>>, crate::chain::ExtendError>;
 
-    fn extend_branch(
+    fn prepare_extend_branch(
         &mut self,
         branch: crate::chain::Branch,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError>;
+    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError>;
 
-    fn extend_low_work_branch(
+    fn prepare_extend_low_work_branch(
         &mut self,
         start: crate::chain::SyncStart,
         headers: Vec<crate::block::BlockHeader>,
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
+    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError>;
+
+    fn finish_extended(
+        &mut self,
+        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
     ) -> Result<crate::chain::Extended, crate::chain::ExtendError>;
 }
 
@@ -833,34 +1082,46 @@ impl ChainStore for crate::chain::Chain {
         self
     }
 
-    fn extend_on_locator(
+    fn prepare_extend_on_locator(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::Extended>, crate::chain::ExtendError> {
-        crate::chain::Chain::extend_on_locator(self, headers, clock, work_min)
+    ) -> Result<Option<crate::chain::ChainStep<crate::chain::Extended>>, crate::chain::ExtendError>
+    {
+        crate::chain::Chain::prepare_extend_on_locator(self, headers, clock, work_min)
     }
 
-    fn extend_branch(
+    fn prepare_extend_branch(
         &mut self,
         branch: crate::chain::Branch,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
-        crate::chain::Chain::extend_branch(self, branch, headers, clock, work_min)
+    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+        crate::chain::Chain::prepare_extend_branch(self, branch, headers, clock, work_min)
     }
 
-    fn extend_low_work_branch(
+    fn prepare_extend_low_work_branch(
         &mut self,
         start: crate::chain::SyncStart,
         headers: Vec<crate::block::BlockHeader>,
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
+    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+        crate::chain::Chain::prepare_extend_low_work_branch(
+            self, start, headers, full, clock, work_min,
+        )
+    }
+
+    fn finish_extended(
+        &mut self,
+        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
     ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
-        crate::chain::Chain::extend_low_work_branch(self, start, headers, full, clock, work_min)
+        crate::chain::Chain::finish_header_commit(self, token, store, result)
     }
 }
 
@@ -869,53 +1130,63 @@ impl ChainStore for SyncedChain<'_> {
         self.chain
     }
 
-    fn extend_on_locator(
+    fn prepare_extend_on_locator(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::Extended>, crate::chain::ExtendError> {
-        let extended = self.chain.extend_on_locator(headers, clock, work_min)?;
-        if let Some(crate::chain::Extended::Reorged { fork_height, .. }) = extended {
-            let connected_height = self.chain.connected_height();
-            assert!(connected_height <= fork_height);
-            self.blocks.reorg(fork_height, connected_height);
+    ) -> Result<Option<crate::chain::ChainStep<crate::chain::Extended>>, crate::chain::ExtendError>
+    {
+        let step = self
+            .chain
+            .prepare_extend_on_locator(headers, clock, work_min)?;
+        if let Some(crate::chain::ChainStep::Done(extended)) = &step {
+            self.apply_reorg_if_needed(extended);
         }
-        Ok(extended)
+        Ok(step)
     }
 
-    fn extend_branch(
+    fn prepare_extend_branch(
         &mut self,
         branch: crate::chain::Branch,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
-        let extended = self.chain.extend_branch(branch, headers, clock, work_min)?;
-        if let crate::chain::Extended::Reorged { fork_height, .. } = extended {
-            let connected_height = self.chain.connected_height();
-            assert!(connected_height <= fork_height);
-            self.blocks.reorg(fork_height, connected_height);
+    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+        let step = self
+            .chain
+            .prepare_extend_branch(branch, headers, clock, work_min)?;
+        if let crate::chain::ChainStep::Done(extended) = &step {
+            self.apply_reorg_if_needed(extended);
         }
-        Ok(extended)
+        Ok(step)
     }
 
-    fn extend_low_work_branch(
+    fn prepare_extend_low_work_branch(
         &mut self,
         start: crate::chain::SyncStart,
         headers: Vec<crate::block::BlockHeader>,
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
-        let extended = self
+    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+        let step = self
             .chain
-            .extend_low_work_branch(start, headers, full, clock, work_min)?;
-        if let crate::chain::Extended::Reorged { fork_height, .. } = extended {
-            let connected_height = self.chain.connected_height();
-            assert!(connected_height <= fork_height);
-            self.blocks.reorg(fork_height, connected_height);
+            .prepare_extend_low_work_branch(start, headers, full, clock, work_min)?;
+        if let crate::chain::ChainStep::Done(extended) = &step {
+            self.apply_reorg_if_needed(extended);
         }
+        Ok(step)
+    }
+
+    fn finish_extended(
+        &mut self,
+        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
+        let extended = self.chain.finish_header_commit(token, store, result)?;
+        self.apply_reorg_if_needed(&extended);
         Ok(extended)
     }
 }
@@ -930,35 +1201,53 @@ impl<'a> SyncingPeer<'a> {
         Progress::from_chain(self.chain, low_work_download)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn receive(
         self,
         message: &crate::transport::Message,
         clock: u64,
     ) -> Result<SyncingReceived<'a>, PeerError> {
+        match self.receive_step(message, clock)? {
+            SyncingStep::Done(received) => Ok(received),
+            SyncingStep::Commit(pending, commit) => {
+                let (store, result) = commit.run();
+                pending.finish(store, result)
+            }
+        }
+    }
+
+    pub(crate) fn receive_step(
+        self,
+        message: &crate::transport::Message,
+        clock: u64,
+    ) -> Result<SyncingStep<'a>, PeerError> {
         let msg_type = message.msg_type();
         if msg_type == crate::protocol::PING {
             let mut input = message.payload();
             let nonce = u64::decode(&mut input).map_err(PeerError::Ping)?;
-            Ok(SyncingReceived::Pong(self, nonce))
+            Ok(SyncingStep::Done(SyncingReceived::Pong(self, nonce)))
         } else if msg_type == crate::protocol::PONG {
             let ping = self.ping.receive_pong(message)?;
-            Ok(SyncingReceived::NoReply(SyncingPeer { ping, ..self }))
+            Ok(SyncingStep::Done(SyncingReceived::NoReply(SyncingPeer {
+                ping,
+                ..self
+            })))
         } else if msg_type == crate::protocol::HEADERS {
             self.receive_headers(message, clock)
         } else if msg_type == crate::protocol::BLOCK {
             let mut input = message.payload();
             crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-            Ok(SyncingReceived::NoReply(self))
+            Ok(SyncingStep::Done(SyncingReceived::NoReply(self)))
         } else if msg_type == crate::protocol::INV {
             let mut input = message.payload();
             crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
-            Ok(SyncingReceived::NoReply(self))
+            Ok(SyncingStep::Done(SyncingReceived::NoReply(self)))
         } else if msg_type == crate::protocol::WTXIDRELAY {
             Err(PeerError::LateWtxidRelay)
         } else if msg_type == crate::protocol::SENDADDRV2 {
             Err(PeerError::LateSendAddrV2)
         } else {
-            Ok(SyncingReceived::NoReply(self))
+            Ok(SyncingStep::Done(SyncingReceived::NoReply(self)))
         }
     }
 
@@ -966,7 +1255,7 @@ impl<'a> SyncingPeer<'a> {
         self,
         message: &crate::transport::Message,
         clock: u64,
-    ) -> Result<SyncingReceived<'a>, PeerError> {
+    ) -> Result<SyncingStep<'a>, PeerError> {
         assert_eq!(message.msg_type(), crate::protocol::HEADERS);
 
         let mut input = message.payload();
@@ -995,8 +1284,8 @@ impl<'a> SyncingPeer<'a> {
                     headers,
                     clock,
                 )? {
-                    Answer::Next(next) => next,
-                    Answer::Skipped(download) => {
+                    InitialAnswer::Ready(Answer::Next(next)) => next,
+                    InitialAnswer::Ready(Answer::Skipped(download)) => {
                         let peer = SyncingPeer {
                             ping,
                             sync: InitialSync::Outstanding {
@@ -1009,39 +1298,28 @@ impl<'a> SyncingPeer<'a> {
                             salt,
                             branch_tip,
                         };
-                        return Ok(SyncingReceived::NoReply(peer));
+                        return Ok(SyncingStep::Done(SyncingReceived::NoReply(peer)));
+                    }
+                    InitialAnswer::Pending(kind, commit) => {
+                        return Ok(SyncingStep::Commit(
+                            PendingSyncingCommit {
+                                ping,
+                                chain,
+                                work_min,
+                                salt,
+                                branch_tip,
+                                kind,
+                            },
+                            commit,
+                        ));
                     }
                 }
             }
             InitialSync::Due(_) => return Err(PeerError::UnsolicitedHeaders),
         };
-        match next {
-            Some(download) => {
-                let peer = SyncingPeer {
-                    ping,
-                    sync: InitialSync::Due(download),
-                    chain,
-                    work_min,
-                    salt,
-                    branch_tip,
-                };
-                Ok(SyncingReceived::NoReply(peer))
-            }
-            None => {
-                let tip = chain.tip();
-                assert!(tip.work() >= work_min);
-                let peer = SyncedPeer {
-                    ping,
-                    sync: PostSyncState::Synced,
-                    send_headers: SendHeadersState::Unsent,
-                    chain: SyncedChain::new(chain),
-                    work_min,
-                    salt,
-                    branch_tip,
-                };
-                Ok(SyncingReceived::Synced(Box::new(peer), tip))
-            }
-        }
+        Ok(SyncingStep::Done(finish_syncing_headers(
+            ping, chain, work_min, salt, branch_tip, next,
+        )))
     }
 
     pub(crate) fn tick(
@@ -1108,32 +1386,51 @@ impl<'a> SyncedPeer<'a> {
         Progress::from_chain(self.chain.chain(), low_work_download)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn receive(
         self,
         message: &crate::transport::Message,
         clock: u64,
     ) -> Result<(SyncedPeer<'a>, SyncedReceived), PeerError> {
+        match self.receive_step(message, clock)? {
+            SyncedStep::Done(peer, received) => Ok((peer, received)),
+            SyncedStep::Commit(pending, commit) => {
+                let (store, result) = commit.run();
+                pending.finish(store, result)
+            }
+        }
+    }
+
+    pub(crate) fn receive_step(
+        self,
+        message: &crate::transport::Message,
+        clock: u64,
+    ) -> Result<SyncedStep<'a>, PeerError> {
         let msg_type = message.msg_type();
         if msg_type == crate::protocol::PING {
             let mut input = message.payload();
             let nonce = u64::decode(&mut input).map_err(PeerError::Ping)?;
-            Ok((self, SyncedReceived::Pong(nonce)))
+            Ok(SyncedStep::Done(self, SyncedReceived::Pong(nonce)))
         } else if msg_type == crate::protocol::PONG {
             let ping = self.ping.receive_pong(message)?;
-            Ok((SyncedPeer { ping, ..self }, SyncedReceived::NoReply))
+            Ok(SyncedStep::Done(
+                SyncedPeer { ping, ..self },
+                SyncedReceived::NoReply,
+            ))
         } else if msg_type == crate::protocol::HEADERS {
             self.receive_headers(message, clock)
         } else if msg_type == crate::protocol::BLOCK {
-            self.receive_block(message)
+            let (peer, received) = self.receive_block(message)?;
+            Ok(SyncedStep::Done(peer, received))
         } else if msg_type == crate::protocol::INV {
             let peer = self.receive_inv(message)?;
-            Ok((peer, SyncedReceived::NoReply))
+            Ok(SyncedStep::Done(peer, SyncedReceived::NoReply))
         } else if msg_type == crate::protocol::WTXIDRELAY {
             Err(PeerError::LateWtxidRelay)
         } else if msg_type == crate::protocol::SENDADDRV2 {
             Err(PeerError::LateSendAddrV2)
         } else {
-            Ok((self, SyncedReceived::NoReply))
+            Ok(SyncedStep::Done(self, SyncedReceived::NoReply))
         }
     }
 
@@ -1186,7 +1483,7 @@ impl<'a> SyncedPeer<'a> {
         self,
         message: &crate::transport::Message,
         clock: u64,
-    ) -> Result<(SyncedPeer<'a>, SyncedReceived), PeerError> {
+    ) -> Result<SyncedStep<'a>, PeerError> {
         assert_eq!(message.msg_type(), crate::protocol::HEADERS);
 
         let mut input = message.payload();
@@ -1214,8 +1511,8 @@ impl<'a> SyncedPeer<'a> {
                     branch_tip: &mut branch_tip,
                 };
                 match context.receive_answer(download, headers, clock)? {
-                    Answer::Next(next) => next,
-                    Answer::Skipped(download) => {
+                    PostSyncAnswer::Ready(Answer::Next(next)) => next,
+                    PostSyncAnswer::Ready(Answer::Skipped(download)) => {
                         let peer = SyncedPeer {
                             ping,
                             sync: PostSyncState::Outstanding {
@@ -1229,42 +1526,55 @@ impl<'a> SyncedPeer<'a> {
                             salt,
                             branch_tip,
                         };
-                        return Ok((peer, SyncedReceived::NoReply));
+                        return Ok(SyncedStep::Done(peer, SyncedReceived::NoReply));
+                    }
+                    PostSyncAnswer::Pending(token, commit) => {
+                        return Ok(SyncedStep::Commit(
+                            PendingSyncedCommit {
+                                ping,
+                                send_headers,
+                                chain,
+                                work_min,
+                                salt,
+                                branch_tip,
+                                kind: SyncedCommitKind::Answer {
+                                    token: Box::new(token),
+                                    clock,
+                                },
+                            },
+                            commit,
+                        ));
                     }
                 }
             }
             PostSyncState::Synced => {
-                receive_announcement(&mut chain, work_min, &mut branch_tip, headers, clock)?
+                match receive_announcement(&mut chain, work_min, &mut branch_tip, headers, clock)? {
+                    AnnouncementStep::Ready(next) => next,
+                    AnnouncementStep::Pending {
+                        token,
+                        commit,
+                        full,
+                    } => {
+                        return Ok(SyncedStep::Commit(
+                            PendingSyncedCommit {
+                                ping,
+                                send_headers,
+                                chain,
+                                work_min,
+                                salt,
+                                branch_tip,
+                                kind: SyncedCommitKind::Announcement { token, full },
+                            },
+                            commit,
+                        ));
+                    }
+                }
             }
             PostSyncState::Due(_) => return Err(PeerError::UnsolicitedHeaders),
         };
-        match next {
-            Some(download) => {
-                let peer = SyncedPeer {
-                    ping,
-                    sync: PostSyncState::Due(download),
-                    send_headers,
-                    chain,
-                    work_min,
-                    salt,
-                    branch_tip,
-                };
-                Ok((peer, SyncedReceived::NoReply))
-            }
-            None => {
-                let tip = chain.chain().tip();
-                let peer = SyncedPeer {
-                    ping,
-                    sync: PostSyncState::Synced,
-                    send_headers,
-                    chain,
-                    work_min,
-                    salt,
-                    branch_tip,
-                };
-                Ok((peer, SyncedReceived::Tip(tip)))
-            }
-        }
+        let (peer, received) =
+            finish_synced_headers(ping, send_headers, chain, work_min, salt, branch_tip, next);
+        Ok(SyncedStep::Done(peer, received))
     }
 
     pub(crate) fn tick(
@@ -1674,6 +1984,103 @@ impl PingState {
     }
 }
 
+fn finish_syncing_headers<'a>(
+    ping: PingState,
+    chain: &'a mut crate::chain::Chain,
+    work_min: crate::pow::Work,
+    salt: Option<crate::headerssync::Salt>,
+    branch_tip: Option<crate::chain::BranchTip>,
+    next: Option<InitialDownload>,
+) -> SyncingReceived<'a> {
+    match next {
+        Some(download) => {
+            let peer = SyncingPeer {
+                ping,
+                sync: InitialSync::Due(download),
+                chain,
+                work_min,
+                salt,
+                branch_tip,
+            };
+            SyncingReceived::NoReply(peer)
+        }
+        None => {
+            let tip = chain.tip();
+            assert!(tip.work() >= work_min);
+            let peer = SyncedPeer {
+                ping,
+                sync: PostSyncState::Synced,
+                send_headers: SendHeadersState::Unsent,
+                chain: SyncedChain::new(chain),
+                work_min,
+                salt,
+                branch_tip,
+            };
+            SyncingReceived::Synced(Box::new(peer), tip)
+        }
+    }
+}
+
+fn finish_synced_headers<'a>(
+    ping: PingState,
+    send_headers: SendHeadersState,
+    chain: SyncedChain<'a>,
+    work_min: crate::pow::Work,
+    salt: Option<crate::headerssync::Salt>,
+    branch_tip: Option<crate::chain::BranchTip>,
+    next: Option<PostSyncDownload>,
+) -> (SyncedPeer<'a>, SyncedReceived) {
+    match next {
+        Some(download) => {
+            let peer = SyncedPeer {
+                ping,
+                sync: PostSyncState::Due(download),
+                send_headers,
+                chain,
+                work_min,
+                salt,
+                branch_tip,
+            };
+            (peer, SyncedReceived::NoReply)
+        }
+        None => {
+            let tip = chain.chain().tip();
+            let peer = SyncedPeer {
+                ping,
+                sync: PostSyncState::Synced,
+                send_headers,
+                chain,
+                work_min,
+                salt,
+                branch_tip,
+            };
+            (peer, SyncedReceived::Tip(tip))
+        }
+    }
+}
+
+enum PostSyncAnswer {
+    Ready(Answer<PostSyncDownload>),
+    Pending(
+        crate::chain::PendingCommitToken<crate::chain::Extended>,
+        crate::chain::StoreCommit,
+    ),
+}
+
+enum InitialAnswer {
+    Ready(Answer<InitialDownload>),
+    Pending(SyncingCommitKind, crate::chain::StoreCommit),
+}
+
+enum AnnouncementStep {
+    Ready(Option<PostSyncDownload>),
+    Pending {
+        token: crate::chain::PendingCommitToken<()>,
+        commit: crate::chain::StoreCommit,
+        full: bool,
+    },
+}
+
 struct PostSyncContext<'a, C> {
     chain: &'a mut C,
     work_min: crate::pow::Work,
@@ -1687,28 +2094,40 @@ impl<C: ChainStore> PostSyncContext<'_, C> {
         download: PostSyncDownload,
         headers: crate::protocol::Headers,
         clock: u64,
-    ) -> Result<Answer<PostSyncDownload>, PeerError> {
+    ) -> Result<PostSyncAnswer, PeerError> {
         if !download.is_answered_by(self.chain.chain(), &headers) {
-            return Ok(Answer::Skipped(download));
+            return Ok(PostSyncAnswer::Ready(Answer::Skipped(download)));
         }
         let full = headers.is_full();
         let next = match download {
             PostSyncDownload::Chain => {
-                let Some(extended) = self
+                let Some(step) = self
                     .chain
-                    .extend_on_locator(headers, clock, self.work_min)
+                    .prepare_extend_on_locator(headers, clock, self.work_min)
                     .map_err(PeerError::Extend)?
                 else {
-                    return Ok(Answer::Skipped(PostSyncDownload::Chain));
+                    return Ok(PostSyncAnswer::Ready(Answer::Skipped(
+                        PostSyncDownload::Chain,
+                    )));
                 };
-                self.chain_next(extended, clock)?
+                match step {
+                    crate::chain::ChainStep::Done(extended) => self.chain_next(extended, clock)?,
+                    crate::chain::ChainStep::Pending(token, commit) => {
+                        return Ok(PostSyncAnswer::Pending(token, commit));
+                    }
+                }
             }
             PostSyncDownload::Branch(branch) => {
-                let extended = self
+                let step = self
                     .chain
-                    .extend_branch(*branch, headers, clock, self.work_min)
+                    .prepare_extend_branch(*branch, headers, clock, self.work_min)
                     .map_err(PeerError::Extend)?;
-                self.chain_next(extended, clock)?
+                match step {
+                    crate::chain::ChainStep::Done(extended) => self.chain_next(extended, clock)?,
+                    crate::chain::ChainStep::Pending(token, commit) => {
+                        return Ok(PostSyncAnswer::Pending(token, commit));
+                    }
+                }
             }
             PostSyncDownload::BranchPresync(sync) => {
                 let BranchPresync { start, presync } = *sync;
@@ -1737,16 +2156,29 @@ impl<C: ChainStore> PostSyncContext<'_, C> {
                     }
                     crate::headerssync::RedownloadStep::Done(rest) => {
                         keep_released(self.chain.chain().network(), &mut released, rest);
-                        let extended = self
+                        let step = self
                             .chain
-                            .extend_low_work_branch(start, released, full, clock, self.work_min)
+                            .prepare_extend_low_work_branch(
+                                start,
+                                released,
+                                full,
+                                clock,
+                                self.work_min,
+                            )
                             .map_err(PeerError::Extend)?;
-                        self.chain_next(extended, clock)?
+                        match step {
+                            crate::chain::ChainStep::Done(extended) => {
+                                self.chain_next(extended, clock)?
+                            }
+                            crate::chain::ChainStep::Pending(token, commit) => {
+                                return Ok(PostSyncAnswer::Pending(token, commit));
+                            }
+                        }
                     }
                 }
             }
         };
-        Ok(Answer::Next(next))
+        Ok(PostSyncAnswer::Ready(Answer::Next(next)))
     }
 
     fn chain_next(
@@ -1794,7 +2226,7 @@ fn receive_initial_answer(
     download: InitialDownload,
     headers: crate::protocol::Headers,
     clock: u64,
-) -> Result<Answer<InitialDownload>, PeerError> {
+) -> Result<InitialAnswer, PeerError> {
     let full = headers.is_full();
     let next = match download {
         InitialDownload::PostSync(download) => {
@@ -1805,17 +2237,23 @@ fn receive_initial_answer(
                 branch_tip,
             };
             return match context.receive_answer(download, headers, clock)? {
-                Answer::Next(next) => Ok(Answer::Next(next.map(InitialDownload::PostSync))),
-                Answer::Skipped(download) => {
-                    Ok(Answer::Skipped(InitialDownload::PostSync(download)))
-                }
+                PostSyncAnswer::Ready(Answer::Next(next)) => Ok(InitialAnswer::Ready(
+                    Answer::Next(next.map(InitialDownload::PostSync)),
+                )),
+                PostSyncAnswer::Ready(Answer::Skipped(download)) => Ok(InitialAnswer::Ready(
+                    Answer::Skipped(InitialDownload::PostSync(download)),
+                )),
+                PostSyncAnswer::Pending(token, commit) => Ok(InitialAnswer::Pending(
+                    SyncingCommitKind::PostSync { token, clock },
+                    commit,
+                )),
             };
         }
         download if !download.is_answered_by(chain, &headers) => {
-            return Ok(Answer::Skipped(download));
+            return Ok(InitialAnswer::Ready(Answer::Skipped(download)));
         }
         InitialDownload::Genesis(genesis_salt) => {
-            receive_on_genesis(chain, work_min, salt, genesis_salt, headers, clock)?
+            return receive_on_genesis(chain, work_min, salt, genesis_salt, headers, clock);
         }
         InitialDownload::Presync(presync) => {
             let step = presync.receive(headers).map_err(PeerError::HeadersSync)?;
@@ -1827,18 +2265,38 @@ fn receive_initial_answer(
                 .map_err(PeerError::HeadersSync)?
             {
                 crate::headerssync::RedownloadStep::More(redownload, released) => {
-                    extend_released(chain, released, clock)?;
-                    Some(InitialDownload::Redownload(redownload))
+                    match prepare_extend_released(chain, released, clock)? {
+                        crate::chain::ChainStep::Done(()) => {
+                            Some(InitialDownload::Redownload(redownload))
+                        }
+                        crate::chain::ChainStep::Pending(token, commit) => {
+                            return Ok(InitialAnswer::Pending(
+                                SyncingCommitKind::RedownloadMore { token, redownload },
+                                commit,
+                            ));
+                        }
+                    }
                 }
                 crate::headerssync::RedownloadStep::Done(released) => {
-                    extend_released(chain, released, clock)?;
-                    let next = InitialDownload::PostSync(PostSyncDownload::on_tip(chain, work_min));
-                    full.then_some(next)
+                    match prepare_extend_released(chain, released, clock)? {
+                        crate::chain::ChainStep::Done(()) => {
+                            let next = InitialDownload::PostSync(PostSyncDownload::on_tip(
+                                chain, work_min,
+                            ));
+                            full.then_some(next)
+                        }
+                        crate::chain::ChainStep::Pending(token, commit) => {
+                            return Ok(InitialAnswer::Pending(
+                                SyncingCommitKind::RedownloadDone { token, full },
+                                commit,
+                            ));
+                        }
+                    }
                 }
             }
         }
     };
-    Ok(Answer::Next(next))
+    Ok(InitialAnswer::Ready(Answer::Next(next)))
 }
 
 fn receive_on_genesis(
@@ -1848,21 +2306,31 @@ fn receive_on_genesis(
     salt: crate::headerssync::Salt,
     headers: crate::protocol::Headers,
     clock: u64,
-) -> Result<Option<InitialDownload>, PeerError> {
+) -> Result<InitialAnswer, PeerError> {
     assert_eq!(chain.tip().height(), 0);
     assert!(chain.tip().work() < work_min);
     if headers.is_full() {
         let presync =
             crate::headerssync::Presync::new(chain.sync_start_on_tip(), work_min, clock, salt);
         let step = presync.receive(headers).map_err(PeerError::HeadersSync)?;
-        return Ok(Some(presync_next(step)));
+        return Ok(InitialAnswer::Ready(Answer::Next(Some(presync_next(step)))));
     }
-    chain.extend(headers, clock).map_err(PeerError::Extend)?;
-    assert!(salt_left.replace(salt).is_none());
-    if chain.tip().work() >= work_min {
-        Ok(None)
-    } else {
-        Err(PeerError::ChainWorkTooLow)
+    match chain
+        .prepare_extend(headers, clock)
+        .map_err(PeerError::Extend)?
+    {
+        crate::chain::ChainStep::Done(()) => {
+            assert!(salt_left.replace(salt).is_none());
+            if chain.tip().work() >= work_min {
+                Ok(InitialAnswer::Ready(Answer::Next(None)))
+            } else {
+                Err(PeerError::ChainWorkTooLow)
+            }
+        }
+        crate::chain::ChainStep::Pending(token, commit) => Ok(InitialAnswer::Pending(
+            SyncingCommitKind::Genesis { token, salt },
+            commit,
+        )),
     }
 }
 
@@ -1872,7 +2340,7 @@ fn receive_announcement(
     branch_tip: &mut Option<crate::chain::BranchTip>,
     headers: crate::protocol::Headers,
     clock: u64,
-) -> Result<Option<PostSyncDownload>, PeerError> {
+) -> Result<AnnouncementStep, PeerError> {
     let full = headers.is_full();
     let first_prev = headers.first().map(|first| first.prev);
     *branch_tip = branch_tip.and_then(|tip| chain.chain().branch_tip_current(tip));
@@ -1886,31 +2354,39 @@ fn receive_announcement(
         {
             crate::chain::Announced::Kept(tip) => {
                 *branch_tip = Some(tip);
-                Ok(None)
+                Ok(AnnouncementStep::Ready(None))
             }
             crate::chain::Announced::Ask => {
                 *branch_tip = None;
-                Ok(Some(PostSyncDownload::on_tip(chain.chain(), work_min)))
+                Ok(AnnouncementStep::Ready(Some(PostSyncDownload::on_tip(
+                    chain.chain(),
+                    work_min,
+                ))))
             }
         };
     }
-    match chain.extend(headers, clock) {
-        Ok(()) => {
+    match chain.prepare_extend(headers, clock) {
+        Ok(crate::chain::ChainStep::Done(())) => {
             let next = PostSyncDownload::on_tip(chain.chain(), work_min);
-            Ok(full.then_some(next))
+            Ok(AnnouncementStep::Ready(full.then_some(next)))
         }
-        Err(crate::chain::ExtendError::NotOnTip) => {
-            Ok(Some(PostSyncDownload::on_tip(chain.chain(), work_min)))
-        }
+        Ok(crate::chain::ChainStep::Pending(token, commit)) => Ok(AnnouncementStep::Pending {
+            token,
+            commit,
+            full,
+        }),
+        Err(crate::chain::ExtendError::NotOnTip) => Ok(AnnouncementStep::Ready(Some(
+            PostSyncDownload::on_tip(chain.chain(), work_min),
+        ))),
         Err(error) => Err(PeerError::Extend(error)),
     }
 }
 
-fn extend_released(
+fn prepare_extend_released(
     chain: &mut crate::chain::Chain,
     released: Vec<crate::block::BlockHeader>,
     clock: u64,
-) -> Result<(), PeerError> {
+) -> Result<crate::chain::ChainStep<()>, PeerError> {
     assert!(
         released.len()
             <= chain.network().redownload_buffer_size() + crate::protocol::HEADERS_COUNT_MAX
@@ -1918,10 +2394,9 @@ fn extend_released(
     if let Some(first) = released.first() {
         assert_eq!(first.prev, chain.tip().hash());
     }
-    for batch in crate::protocol::Headers::batches(released) {
-        chain.extend(batch, clock).map_err(PeerError::Extend)?;
-    }
-    Ok(())
+    chain
+        .prepare_extend_headers(released, clock)
+        .map_err(PeerError::Extend)
 }
 
 fn keep_released(

@@ -268,6 +268,85 @@ pub enum ExtendError {
     Storage(crate::storage::StorageError),
 }
 
+#[derive(Debug)]
+struct StoreCommitInner {
+    store: crate::storage::HeaderStore,
+    plan: crate::storage::HeaderCommitPlan,
+}
+
+#[derive(Debug)]
+pub(crate) struct StoreCommit(Box<StoreCommitInner>);
+
+impl StoreCommit {
+    fn new(store: crate::storage::HeaderStore, plan: crate::storage::HeaderCommitPlan) -> Self {
+        StoreCommit(Box::new(StoreCommitInner { store, plan }))
+    }
+
+    pub(crate) fn run(
+        self,
+    ) -> (
+        crate::storage::HeaderStore,
+        Result<(), crate::storage::StorageError>,
+    ) {
+        let mut inner = *self.0;
+        let result = inner.store.execute_commit(inner.plan);
+        (inner.store, result)
+    }
+}
+
+#[derive(Debug)]
+struct ValidatedTip {
+    headers: Vec<crate::block::BlockHeader>,
+    time_max: u64,
+    new_work: crate::pow::Work,
+    last_hash: bitcoin_hashes::sha256d::Hash,
+    expected_len: usize,
+}
+
+#[derive(Debug)]
+struct ValidatedReorg {
+    fork_height: usize,
+    work_at_fork: crate::pow::Work,
+    headers: Vec<crate::block::BlockHeader>,
+    time_max: u64,
+    new_work: crate::pow::Work,
+    last_hash: bitcoin_hashes::sha256d::Hash,
+    expected_len: usize,
+}
+
+#[derive(Debug)]
+enum ValidatedUpdate {
+    Tip(ValidatedTip),
+    Reorg(ValidatedReorg),
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingCommitToken<T> {
+    update: Box<ValidatedUpdate>,
+    outcome: T,
+}
+
+#[derive(Debug)]
+pub(crate) enum ChainStep<T> {
+    Done(T),
+    Pending(PendingCommitToken<T>, StoreCommit),
+}
+
+impl<T> ChainStep<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> ChainStep<U> {
+        match self {
+            ChainStep::Done(value) => ChainStep::Done(f(value)),
+            ChainStep::Pending(token, commit) => ChainStep::Pending(
+                PendingCommitToken {
+                    update: token.update,
+                    outcome: f(token.outcome),
+                },
+                commit,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ancestors<'a> {
     below_tip: &'a [crate::block::BlockHeader],
@@ -344,6 +423,29 @@ impl Chain {
         )
     }
 
+    pub async fn open_async(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        let inner = tokio::task::spawn_blocking(move || {
+            let storage = crate::storage::PosixStorage::open(&dir)?;
+            ChainInner::open_with_storage_work_min(
+                network,
+                Box::new(storage),
+                clock,
+                crate::pow::chain_work_min(network),
+                assume_valid,
+                script_pool,
+            )
+        })
+        .await
+        .expect("storage open task panicked")?;
+        Ok(Chain::wrap(inner))
+    }
+
     pub fn view(&self) -> ChainView {
         ChainView {
             inner: std::rc::Rc::clone(&self.inner),
@@ -366,7 +468,8 @@ impl Chain {
         )
     }
 
-    fn open_with_storage_work_min(
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn open_with_storage_work_min(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
@@ -385,32 +488,131 @@ impl Chain {
         .map(Chain::wrap)
     }
 
+    pub(crate) fn prepare_restart_if_below(
+        &mut self,
+        work_min: crate::pow::Work,
+    ) -> Option<StoreCommit> {
+        self.inner.borrow_mut().prepare_restart_if_below(work_min)
+    }
+
+    pub(crate) fn finish_restart(
+        &mut self,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<(), crate::storage::StorageError> {
+        self.inner.borrow_mut().finish_restart(store, result)
+    }
+
+    #[cfg(test)]
     pub(crate) fn restart_if_below(
         &mut self,
         work_min: crate::pow::Work,
     ) -> Result<(), crate::storage::StorageError> {
-        self.inner.borrow_mut().restart_if_below(work_min)
+        if let Some(commit) = self.prepare_restart_if_below(work_min) {
+            let (store, result) = commit.run();
+            self.finish_restart(store, result)?;
+        }
+        Ok(())
     }
 
+    pub(crate) fn prepare_extend(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
+        self.inner.borrow_mut().prepare_extend(headers, clock)
+    }
+
+    pub(crate) fn prepare_extend_headers(
+        &mut self,
+        headers: Vec<crate::block::BlockHeader>,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
+        self.inner
+            .borrow_mut()
+            .prepare_extend_headers(headers, clock)
+    }
+
+    pub(crate) fn prepare_extend_on_locator(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<ChainStep<Extended>>, ExtendError> {
+        self.inner
+            .borrow_mut()
+            .prepare_extend_on_locator(headers, clock, work_min)
+    }
+
+    pub(crate) fn prepare_extend_branch(
+        &mut self,
+        branch: Branch,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ChainStep<Extended>, ExtendError> {
+        self.inner
+            .borrow_mut()
+            .prepare_extend_branch(branch, headers, clock, work_min)
+    }
+
+    pub(crate) fn prepare_extend_low_work_branch(
+        &mut self,
+        start: SyncStart,
+        headers: Vec<crate::block::BlockHeader>,
+        full: bool,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ChainStep<Extended>, ExtendError> {
+        self.inner
+            .borrow_mut()
+            .prepare_extend_low_work_branch(start, headers, full, clock, work_min)
+    }
+
+    pub(crate) fn finish_header_commit<T>(
+        &mut self,
+        token: PendingCommitToken<T>,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<T, ExtendError> {
+        self.inner
+            .borrow_mut()
+            .finish_header_commit(token, store, result)
+    }
+
+    #[cfg(test)]
     pub(crate) fn extend(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
     ) -> Result<(), ExtendError> {
-        self.inner.borrow_mut().extend(headers, clock)
+        match self.prepare_extend(headers, clock)? {
+            ChainStep::Done(()) => Ok(()),
+            ChainStep::Pending(token, commit) => {
+                let (store, result) = commit.run();
+                self.finish_header_commit(token, store, result)
+            }
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn extend_on_locator(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<Option<Extended>, ExtendError> {
-        self.inner
-            .borrow_mut()
-            .extend_on_locator(headers, clock, work_min)
+        match self.prepare_extend_on_locator(headers, clock, work_min)? {
+            None => Ok(None),
+            Some(ChainStep::Done(extended)) => Ok(Some(extended)),
+            Some(ChainStep::Pending(token, commit)) => {
+                let (store, result) = commit.run();
+                self.finish_header_commit(token, store, result).map(Some)
+            }
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn extend_branch(
         &mut self,
         branch: Branch,
@@ -418,11 +620,16 @@ impl Chain {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<Extended, ExtendError> {
-        self.inner
-            .borrow_mut()
-            .extend_branch(branch, headers, clock, work_min)
+        match self.prepare_extend_branch(branch, headers, clock, work_min)? {
+            ChainStep::Done(extended) => Ok(extended),
+            ChainStep::Pending(token, commit) => {
+                let (store, result) = commit.run();
+                self.finish_header_commit(token, store, result)
+            }
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn extend_low_work_branch(
         &mut self,
         start: SyncStart,
@@ -431,9 +638,13 @@ impl Chain {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<Extended, ExtendError> {
-        self.inner
-            .borrow_mut()
-            .extend_low_work_branch(start, headers, full, clock, work_min)
+        match self.prepare_extend_low_work_branch(start, headers, full, clock, work_min)? {
+            ChainStep::Done(extended) => Ok(extended),
+            ChainStep::Pending(token, commit) => {
+                let (store, result) = commit.run();
+                self.finish_header_commit(token, store, result)
+            }
+        }
     }
 
     pub(crate) fn sync_start_on_tip(&self) -> SyncStart {
@@ -695,10 +906,7 @@ impl ChainInner {
         }
     }
 
-    pub(crate) fn restart_if_below(
-        &mut self,
-        work_min: crate::pow::Work,
-    ) -> Result<(), crate::storage::StorageError> {
+    fn prepare_restart_if_below(&mut self, work_min: crate::pow::Work) -> Option<StoreCommit> {
         if self.work < work_min {
             assert_eq!(self.utxo.height(), 0);
             assert_eq!(self.blocks_connected, 0);
@@ -706,26 +914,24 @@ impl ChainInner {
             let network = self.network();
             let assume_valid = self.assume_valid.reset();
             let stored_work_min = self.work_min;
-            let mut store = self.store.take();
+            let store = self.store.take();
             if !self.below_tip.is_empty()
-                && let Some(header_store) = &mut store
+                && let Some(header_store) = store
             {
                 let genesis = network.genesis();
                 let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network)
                 else {
                     panic!("the genesis of {network:?} has no proof of work");
                 };
-                if let Err(error) = header_store.commit(
+                let plan = header_store.prepare_commit(
                     0,
                     &self.below_tip,
                     &self.tip,
                     &[],
                     genesis_hash,
                     genesis_work,
-                ) {
-                    self.store = store;
-                    return Err(error);
-                }
+                );
+                return Some(StoreCommit::new(header_store, plan));
             }
             let script_pool = std::mem::replace(
                 &mut self.script_pool,
@@ -735,32 +941,74 @@ impl ChainInner {
                 ChainInner::from_id(self.id, network, assume_valid, stored_work_min, script_pool);
             self.store = store;
         }
-        Ok(())
+        None
     }
 
-    pub(crate) fn extend(
+    fn finish_restart(
+        &mut self,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<(), crate::storage::StorageError> {
+        assert!(self.store.is_none());
+        match result {
+            Ok(()) => {
+                assert_eq!(self.utxo.height(), 0);
+                assert_eq!(self.blocks_connected, 0);
+                assert_eq!(self.blocks_scripts_skipped, 0);
+                let network = self.network();
+                let assume_valid = self.assume_valid.reset();
+                let stored_work_min = self.work_min;
+                let script_pool = std::mem::replace(
+                    &mut self.script_pool,
+                    crate::script_pool::ScriptPool::single_thread(),
+                );
+                *self = ChainInner::from_id(
+                    self.id,
+                    network,
+                    assume_valid,
+                    stored_work_min,
+                    script_pool,
+                );
+                self.store = Some(store);
+                Ok(())
+            }
+            Err(error) => {
+                self.store = Some(store);
+                Err(error)
+            }
+        }
+    }
+
+    fn prepare_extend(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
-    ) -> Result<(), ExtendError> {
-        let headers = headers.into_vec();
+    ) -> Result<ChainStep<()>, ExtendError> {
+        self.prepare_extend_headers(headers.into_vec(), clock)
+    }
+
+    fn prepare_extend_headers(
+        &mut self,
+        headers: Vec<crate::block::BlockHeader>,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
         let Some(first) = headers.first() else {
-            return Ok(());
+            return Ok(ChainStep::Done(()));
         };
         if first.prev != self.tip.hash() {
             return Err(ExtendError::NotOnTip);
         }
-        self.extend_tip(headers, time_max(clock))
+        self.prepare_extend_tip(headers, time_max(clock))
     }
 
-    pub(crate) fn extend_on_locator(
+    fn prepare_extend_on_locator(
         &mut self,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<Extended>, ExtendError> {
+    ) -> Result<Option<ChainStep<Extended>>, ExtendError> {
         let Some(first) = headers.first() else {
-            return Ok(Some(Extended::Kept));
+            return Ok(Some(ChainStep::Done(Extended::Kept)));
         };
         let tip_height = self.below_tip.len();
         let first_prev = first.prev;
@@ -771,33 +1019,34 @@ impl ChainInner {
         };
         if fork_height == tip_height {
             let full = headers.is_full();
-            self.extend_tip(headers.into_vec(), time_max(clock))?;
-            return Ok(Some(Extended::Tip { full }));
+            return self
+                .prepare_extend_tip(headers.into_vec(), time_max(clock))
+                .map(|step| Some(step.map(|()| Extended::Tip { full })));
         }
         assert!(fork_height < tip_height);
         let branch = self.branch_on_fork(fork_height);
-        self.extend_above(branch, Batch::Answer(headers), clock, work_min)
+        self.prepare_extend_above(branch, Batch::Answer(headers), clock, work_min)
             .map(Some)
     }
 
-    pub(crate) fn extend_branch(
+    fn prepare_extend_branch(
         &mut self,
         branch: Branch,
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Extended, ExtendError> {
-        self.extend_on_branch(branch, Batch::Answer(headers), clock, work_min)
+    ) -> Result<ChainStep<Extended>, ExtendError> {
+        self.prepare_extend_on_branch(branch, Batch::Answer(headers), clock, work_min)
     }
 
-    pub(crate) fn extend_low_work_branch(
+    fn prepare_extend_low_work_branch(
         &mut self,
         start: SyncStart,
         headers: Vec<crate::block::BlockHeader>,
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Extended, ExtendError> {
+    ) -> Result<ChainStep<Extended>, ExtendError> {
         assert!(!headers.is_empty());
         if let Some(first) = headers.first() {
             assert_eq!(first.prev, start.hash);
@@ -809,16 +1058,16 @@ impl ChainInner {
             },
             chain_work: start.chain_work,
         };
-        self.extend_on_branch(branch, Batch::Released { headers, full }, clock, work_min)
+        self.prepare_extend_on_branch(branch, Batch::Released { headers, full }, clock, work_min)
     }
 
-    fn extend_on_branch(
+    fn prepare_extend_on_branch(
         &mut self,
         branch: Branch,
         batch: Batch,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Extended, ExtendError> {
+    ) -> Result<ChainStep<Extended>, ExtendError> {
         assert!(branch.fork_height < self.below_tip.len());
         let fork_hash = self.header_at(branch.fork_height).hash();
         match &branch.above_fork {
@@ -829,7 +1078,7 @@ impl ChainInner {
         }
         assert_eq!(self.work, branch.chain_work);
         if batch.headers().is_empty() {
-            return Ok(match branch.above_fork {
+            return Ok(ChainStep::Done(match branch.above_fork {
                 AboveFork::Empty { .. } => Extended::Kept,
                 AboveFork::Headers {
                     work, last_hash, ..
@@ -838,18 +1087,18 @@ impl ChainInner {
                     work,
                     last_hash,
                 )),
-            });
+            }));
         }
-        self.extend_above(branch, batch, clock, work_min)
+        self.prepare_extend_above(branch, batch, clock, work_min)
     }
 
-    fn extend_above(
+    fn prepare_extend_above(
         &mut self,
         branch: Branch,
         batch: Batch,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Extended, ExtendError> {
+    ) -> Result<ChainStep<Extended>, ExtendError> {
         let full = batch.is_full();
         let Branch {
             mut fork_height,
@@ -882,16 +1131,18 @@ impl ChainInner {
                 let rest = &batch.headers()[shared_count..];
                 if fork_height == tip_height {
                     if !rest.is_empty() {
-                        self.extend_tip(rest.to_vec(), time_max)?;
+                        return self
+                            .prepare_extend_tip(rest.to_vec(), time_max)
+                            .map(|step| step.map(|()| Extended::Tip { full }));
                     }
-                    return Ok(Extended::Tip { full });
+                    return Ok(ChainStep::Done(Extended::Tip { full }));
                 }
                 if rest.is_empty() {
                     if full {
                         let branch = self.branch_on_fork(fork_height);
-                        return Ok(Extended::Branch(branch));
+                        return Ok(ChainStep::Done(Extended::Branch(branch)));
                     }
-                    return Ok(Extended::Kept);
+                    return Ok(ChainStep::Done(Extended::Kept));
                 }
                 (Vec::new(), crate::pow::Work::ZERO, time_max, shared_count)
             }
@@ -909,7 +1160,7 @@ impl ChainInner {
             work_above_fork = work_above_fork.saturating_add(header_work);
             if work_above_fork > work_stop {
                 assert_eq!(branch_count, 0);
-                return Ok(match (full, shared_count) {
+                return Ok(ChainStep::Done(match (full, shared_count) {
                     (false, _) => {
                         let work_at_fork_max = self.work.minus(work_above_fork);
                         Extended::KeptOver(self.branch_tip(
@@ -929,7 +1180,7 @@ impl ChainInner {
                         }
                     },
                     (true, _) => Extended::Branch(self.branch_on_fork(fork_height)),
-                });
+                }));
             }
         }
         assert!(work_above_fork > crate::pow::Work::ZERO);
@@ -937,7 +1188,7 @@ impl ChainInner {
         let work_at_fork = self.work.minus(work_above_fork);
         if work_branch <= work_above_fork {
             if full {
-                return Ok(Extended::Branch(Branch {
+                return Ok(ChainStep::Done(Extended::Branch(Branch {
                     fork_height,
                     above_fork: AboveFork::Headers {
                         headers,
@@ -946,76 +1197,127 @@ impl ChainInner {
                         time_max,
                     },
                     chain_work: self.work,
-                }));
+                })));
             }
-            return Ok(Extended::KeptOver(self.branch_tip(
+            return Ok(ChainStep::Done(Extended::KeptOver(self.branch_tip(
                 work_at_fork,
                 work_branch,
                 last_hash,
-            )));
+            ))));
         }
 
         let new_work = work_at_fork.saturating_add(work_branch);
-        if let Some(store) = &mut self.store {
-            store
-                .commit(
-                    fork_height,
-                    &self.below_tip,
-                    &self.tip,
-                    &headers,
-                    last_hash,
-                    new_work,
-                )
-                .map_err(ExtendError::Storage)?;
-        }
-        self.disconnect_to(fork_height);
-        if let Some(store) = &self.store {
-            assert_eq!(self.utxo.next_out_num(), store.next_out_num());
-        }
-        assert_eq!(
-            self.utxo.best_block(),
-            self.header_at(self.utxo.height()).hash()
-        );
         let count = headers.len();
-        self.tip = self.below_tip[fork_height];
-        self.below_tip.truncate(fork_height);
-        self.assume_valid.truncate(fork_height);
-        self.work = work_at_fork;
-        self.extend_store(headers, time_max, new_work);
-        assert_eq!(self.tip.hash(), last_hash);
-        assert_eq!(self.below_tip.len(), fork_height + count);
-        assert_eq!(
-            self.utxo.best_block(),
-            self.header_at(self.utxo.height()).hash()
-        );
-        Ok(Extended::Reorged { full, fork_height })
+        let validated = ValidatedReorg {
+            fork_height,
+            work_at_fork,
+            headers,
+            time_max,
+            new_work,
+            last_hash,
+            expected_len: fork_height + count,
+        };
+        let outcome = Extended::Reorged { full, fork_height };
+        if let Some(store) = self.store.take() {
+            let plan = store.prepare_commit(
+                fork_height,
+                &self.below_tip,
+                &self.tip,
+                &validated.headers,
+                last_hash,
+                new_work,
+            );
+            return Ok(ChainStep::Pending(
+                PendingCommitToken {
+                    update: Box::new(ValidatedUpdate::Reorg(validated)),
+                    outcome,
+                },
+                StoreCommit::new(store, plan),
+            ));
+        }
+        self.apply_validated(ValidatedUpdate::Reorg(validated));
+        Ok(ChainStep::Done(outcome))
     }
 
-    fn extend_tip(
+    fn prepare_extend_tip(
         &mut self,
         headers: Vec<crate::block::BlockHeader>,
         time_max: u64,
-    ) -> Result<(), ExtendError> {
+    ) -> Result<ChainStep<()>, ExtendError> {
         let tip_height = self.below_tip.len();
         let count = headers.len();
         let (last_hash, work_batch) = self.check(tip_height, &headers, 0, time_max)?;
         let new_work = self.work.saturating_add(work_batch);
-        if let Some(store) = &mut self.store {
-            store
-                .commit(
-                    tip_height,
-                    &self.below_tip,
-                    &self.tip,
-                    &headers,
-                    last_hash,
-                    new_work,
-                )
-                .map_err(ExtendError::Storage)?;
+        let validated = ValidatedTip {
+            headers,
+            time_max,
+            new_work,
+            last_hash,
+            expected_len: tip_height + count,
+        };
+        if let Some(store) = self.store.take() {
+            let plan = store.prepare_commit(
+                tip_height,
+                &self.below_tip,
+                &self.tip,
+                &validated.headers,
+                last_hash,
+                new_work,
+            );
+            return Ok(ChainStep::Pending(
+                PendingCommitToken {
+                    update: Box::new(ValidatedUpdate::Tip(validated)),
+                    outcome: (),
+                },
+                StoreCommit::new(store, plan),
+            ));
         }
-        self.extend_store(headers, time_max, new_work);
-        assert_eq!(self.tip.hash(), last_hash);
-        assert_eq!(self.below_tip.len(), tip_height + count);
-        Ok(())
+        self.apply_validated(ValidatedUpdate::Tip(validated));
+        Ok(ChainStep::Done(()))
+    }
+
+    fn finish_header_commit<T>(
+        &mut self,
+        token: PendingCommitToken<T>,
+        store: crate::storage::HeaderStore,
+        result: Result<(), crate::storage::StorageError>,
+    ) -> Result<T, ExtendError> {
+        assert!(self.store.is_none());
+        self.store = Some(store);
+        result.map_err(ExtendError::Storage)?;
+        self.apply_validated(*token.update);
+        Ok(token.outcome)
+    }
+
+    fn apply_validated(&mut self, update: ValidatedUpdate) {
+        match update {
+            ValidatedUpdate::Tip(validated) => {
+                self.extend_store(validated.headers, validated.time_max, validated.new_work);
+                assert_eq!(self.tip.hash(), validated.last_hash);
+                assert_eq!(self.below_tip.len(), validated.expected_len);
+            }
+            ValidatedUpdate::Reorg(validated) => {
+                self.disconnect_to(validated.fork_height);
+                if let Some(store) = &self.store {
+                    assert_eq!(self.utxo.next_out_num(), store.next_out_num());
+                }
+                assert_eq!(
+                    self.utxo.best_block(),
+                    self.header_at(self.utxo.height()).hash()
+                );
+                self.tip = self.below_tip[validated.fork_height];
+                self.below_tip.truncate(validated.fork_height);
+                self.assume_valid.truncate(validated.fork_height);
+                self.work = validated.work_at_fork;
+                self.extend_store(validated.headers, validated.time_max, validated.new_work);
+                assert_eq!(self.tip.hash(), validated.last_hash);
+                assert_eq!(self.below_tip.len(), validated.expected_len);
+                assert_eq!(
+                    self.utxo.best_block(),
+                    self.header_at(self.utxo.height()).hash()
+                );
+            }
+        }
     }
 
     fn branch_margin(&self, work_min: crate::pow::Work) -> crate::pow::Work {
