@@ -17,6 +17,7 @@ mod serialize;
 mod storage;
 mod transaction;
 mod transport;
+mod utreexo;
 mod utxo;
 
 #[cfg(test)]
