@@ -455,9 +455,7 @@ impl<'a> PendingHandshake<'a> {
         result: Result<(), crate::storage::StorageError>,
     ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
         self.chain.finish_restart(store, result)?;
-        if self.chain.tip().work() < self.work_min {
-            assert_eq!(self.chain.tip().height(), 0);
-        }
+        assert_eq!(self.chain.tip().height(), 0);
         Ok((
             Handshake {
                 state: State::AwaitingVersion,
@@ -5475,6 +5473,44 @@ mod tests {
             panic!("{received:?}");
         };
         assert_eq!(tip, tip_after(&headers));
+    }
+
+    #[test]
+    fn genesis_pending_commit_enforces_minimum_work() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let work_min = tip_after(&headers[..2]).work();
+
+        for (count, expected_synced) in [(1usize, false), (2, true), (3, true)] {
+            let mut chain = crate::chain::Chain::open_with_storage_work_min(
+                crate::chainparams::Network::Regtest,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    crate::storage::test_support::SimDisk::new(),
+                )),
+                crate::fixtures::CLOCK,
+                work_min,
+            )
+            .unwrap();
+            let batch = &headers[..count];
+            let step = asked_with(&mut chain, work_min, start)
+                .receive_step(&headers_message(batch), crate::fixtures::CLOCK)
+                .unwrap();
+            let super::SyncingStep::Commit(pending, commit) = step else {
+                panic!("expected pending commit for count {count}");
+            };
+            let (store, result) = commit.run();
+            let finished = pending.finish(store, result);
+            match finished {
+                Ok(super::SyncingReceived::Synced(_, tip)) => {
+                    assert!(expected_synced, "count {count}");
+                    assert_eq!(tip, tip_after(batch));
+                }
+                Err(super::PeerError::ChainWorkTooLow) => {
+                    assert!(!expected_synced, "count {count}");
+                }
+                other => panic!("count {count}: {other:?}"),
+            }
+        }
     }
 
     #[test]
