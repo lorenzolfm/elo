@@ -60,7 +60,7 @@ const LEGACY_SIGOPS_MAX: usize = SIGOPS_COST_MAX / crate::transaction::WITNESS_S
 const _: () =
     assert!(LEGACY_SIGOPS_MAX * crate::transaction::WITNESS_SCALE_FACTOR == SIGOPS_COST_MAX);
 
-const BLOCK_TRANSACTIONS_COUNT_MAX: usize = (crate::transaction::BLOCK_BASE_SIZE_MAX
+pub(crate) const BLOCK_TRANSACTIONS_COUNT_MAX: usize = (crate::transaction::BLOCK_BASE_SIZE_MAX
     - BLOCK_HEADER_SIZE)
     / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN;
 
@@ -256,14 +256,14 @@ pub(crate) struct DownloadedBlock {
 
 impl DownloadedBlock {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
-        let mut raw = Vec::new();
-        self.block.encode(&mut raw);
-        let checked = Unmutated::check_mutation(self.block, self.position.position())
+        let (checked, raw) = Unmutated::check_mutation(self.block, self.position.position())
             .map_err(CheckError::Mutated)?
             .check_consensus()
             .map_err(CheckError::Invalid)?;
         assert_eq!(checked.header().hash(), self.position.hash());
         assert!(checked.header().time > self.position.prev_median_time_past());
+        assert!(raw.len() > BLOCK_HEADER_SIZE);
+        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
         Ok(CheckedBlock {
             position: self.position,
             checked,
@@ -309,6 +309,8 @@ impl CheckedBlock {
     }
 
     pub(crate) fn raw(&self) -> &[u8] {
+        assert!(self.raw.len() > BLOCK_HEADER_SIZE);
+        assert!(self.raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
         &self.raw
     }
 
@@ -323,7 +325,7 @@ impl CheckedBlock {
         let total = coinbase_outputs + rest_outputs;
         assert!(total >= 1);
         assert!(total <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-        u32::try_from(total).unwrap_or(u32::MAX)
+        u32::try_from(total).expect("block outputs count fits in u32")
     }
 
     pub(crate) fn position(&self) -> crate::chain::BlockPosition {
@@ -372,10 +374,11 @@ impl PositionedBlock {
     }
 
     pub(crate) fn check(self) -> Result<Checked, CheckError> {
-        Unmutated::check_mutation(self.block, self.position)
+        let (checked, _) = Unmutated::check_mutation(self.block, self.position)
             .map_err(CheckError::Mutated)?
             .check_consensus()
-            .map_err(CheckError::Invalid)
+            .map_err(CheckError::Invalid)?;
+        Ok(checked)
     }
 }
 
@@ -581,7 +584,7 @@ impl Unmutated {
         })
     }
 
-    fn check_consensus(self) -> Result<Checked, BlockError> {
+    fn check_consensus(self) -> Result<(Checked, Vec<u8>), BlockError> {
         assert_eq!(self.header.hash(), self.position.hash());
         let Some(transactions) = self.transactions else {
             return Err(BlockError::Empty);
@@ -602,6 +605,15 @@ impl Unmutated {
         {
             return Err(BlockError::MultipleCoinbases);
         }
+
+        let raw_len = base_size + witness_bytes;
+        let mut raw = Vec::with_capacity(raw_len);
+        self.header.encode(&mut raw);
+        crate::serialize::write_compact_size(&mut raw, transactions.len());
+        for transaction in transactions.iter() {
+            transaction.encode(&mut raw);
+        }
+        assert_eq!(raw.len(), raw_len);
 
         let network = self.position.network();
         let (height, lock_time_cutoff, bip34_height) = match self.position {
@@ -653,11 +665,15 @@ impl Unmutated {
         if weight_from_base(base_size, witness_bytes) > crate::transaction::BLOCK_WEIGHT_MAX {
             return Err(BlockError::WeightTooLarge);
         }
-        Ok(Checked {
-            header: self.header,
-            coinbase,
-            rest,
-        })
+        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+        Ok((
+            Checked {
+                header: self.header,
+                coinbase,
+                rest,
+            },
+            raw,
+        ))
     }
 }
 

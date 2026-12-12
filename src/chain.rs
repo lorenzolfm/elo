@@ -160,13 +160,33 @@ impl Chain {
         clock: u64,
     ) -> Result<Chain, crate::storage::OpenError> {
         let storage = crate::storage::PosixStorage::open(dir)?;
-        Chain::open_with_storage(network, Box::new(storage), clock)
+        Chain::open_with_storage_work_min(
+            network,
+            Box::new(storage),
+            clock,
+            crate::pow::chain_work_min(network),
+        )
     }
 
+    #[cfg(test)]
     fn open_with_storage(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        Chain::open_with_storage_work_min(
+            network,
+            storage,
+            clock,
+            crate::pow::chain_work_min(network),
+        )
+    }
+
+    fn open_with_storage_work_min(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+        work_min: crate::pow::Work,
     ) -> Result<Chain, crate::storage::OpenError> {
         let (mut store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
         let mut chain = Chain::from_id(ChainId::next(), network);
@@ -203,14 +223,17 @@ impl Chain {
 
         let stored_blocks = store.blocks_height();
         assert!(stored_blocks <= chain.below_tip.len());
-        for height in 1..=stored_blocks {
-            let height_nz =
-                std::num::NonZeroUsize::new(height).unwrap_or(std::num::NonZeroUsize::MIN);
-            if !chain.replay_stored_block(&store, height_nz)? {
-                store.truncate_blocks_to(height - 1)?;
-                break;
+        if chain.work < work_min {
+            store.truncate_blocks_to(0)?;
+        } else {
+            for height in 1..=stored_blocks {
+                let height_nz = std::num::NonZeroUsize::new(height).expect("height is nonzero");
+                if !chain.replay_stored_block(&store, height_nz)? {
+                    store.truncate_blocks_to(height - 1)?;
+                    break;
+                }
+                chain.blocks_connected += 1;
             }
-            chain.blocks_connected += 1;
         }
         assert_eq!(chain.utxo.height(), store.blocks_height());
         chain.store = Some(store);
@@ -222,29 +245,33 @@ impl Chain {
         store: &crate::storage::HeaderStore,
         height: std::num::NonZeroUsize,
     ) -> Result<bool, crate::storage::OpenError> {
-        let raw = match store.read_block(height) {
-            Ok(raw) => raw,
+        assert_eq!(height.get(), self.utxo.height() + 1);
+        let (meta, raw, stored_undo) = match store.read_block_and_undo(height) {
+            Ok(data) => data,
             Err(crate::storage::ReadBlockError::Io(error)) => {
                 return Err(crate::storage::OpenError::Io(error));
             }
             Err(crate::storage::ReadBlockError::Corrupt) => return Ok(false),
         };
-        match store.read_undo(height) {
-            Ok(_) => {}
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(crate::storage::OpenError::Io(error));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => return Ok(false),
-        }
         let Some(position) = self.block_position(height) else {
             panic!("stored block height {height} exceeds loaded headers");
         };
         let Some(checked) = crate::block::CheckedBlock::decode_raw(position, &raw) else {
             return Ok(false);
         };
+        if meta.tx_count as usize != checked.transactions_count().get()
+            || meta.out_count != checked.outputs_count()
+        {
+            return Ok(false);
+        }
         if self.connect_one(&checked).is_err() {
             return Ok(false);
         }
+        if stored_undo != self.utxo.encode_tip_undo() {
+            self.disconnect_to(height.get() - 1);
+            return Ok(false);
+        }
+        assert_eq!(self.utxo.height(), height.get());
         Ok(true)
     }
 
@@ -895,7 +922,8 @@ impl Chain {
                 records.push(crate::storage::BlockRecord {
                     raw_block: block.raw(),
                     raw_undo: undo,
-                    tx_count: u32::try_from(block.transactions_count().get()).unwrap_or(u32::MAX),
+                    tx_count: u32::try_from(block.transactions_count().get())
+                        .expect("block transactions count fits in u32"),
                     out_count: block.outputs_count(),
                 });
             }
@@ -3533,5 +3561,158 @@ mod tests {
         .unwrap();
         assert_eq!(bad_subsidy_repaired.connected_height(), 1);
         assert_eq!(bad_subsidy_repaired.blocks_connected(), 1);
+
+        let wrong_undo_shared =
+            crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
+        {
+            let (mut raw_store, _) =
+                crate::storage::HeaderStore::open(Box::new(wrong_undo_shared.clone()), network)
+                    .unwrap();
+            let raw_block_2 = raw_store
+                .read_block(std::num::NonZeroUsize::new(2).unwrap())
+                .unwrap();
+            raw_store.truncate_blocks_to(1).unwrap();
+            let wrong_undo = vec![0xEE; 40];
+            raw_store
+                .append_blocks(&[crate::storage::BlockRecord {
+                    raw_block: &raw_block_2,
+                    raw_undo: &wrong_undo,
+                    tx_count: 1,
+                    out_count: 1,
+                }])
+                .unwrap();
+        }
+        let wrong_undo_repaired = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                wrong_undo_shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(wrong_undo_repaired.connected_height(), 1);
+        assert_eq!(wrong_undo_repaired.blocks_connected(), 1);
+
+        for (bad_tx_count, bad_out_count) in [(2u32, 1u32), (1u32, 2u32)] {
+            let bad_meta_shared =
+                crate::storage::test_support::SharedSimStorage::new(shared.disk().reboot());
+            {
+                let (mut raw_store, _) =
+                    crate::storage::HeaderStore::open(Box::new(bad_meta_shared.clone()), network)
+                        .unwrap();
+                let raw_block_2 = raw_store
+                    .read_block(std::num::NonZeroUsize::new(2).unwrap())
+                    .unwrap();
+                let raw_undo_2 = raw_store
+                    .read_undo(std::num::NonZeroUsize::new(2).unwrap())
+                    .unwrap();
+                raw_store.truncate_blocks_to(1).unwrap();
+                raw_store
+                    .append_blocks(&[crate::storage::BlockRecord {
+                        raw_block: &raw_block_2,
+                        raw_undo: &raw_undo_2,
+                        tx_count: bad_tx_count,
+                        out_count: bad_out_count,
+                    }])
+                    .unwrap();
+            }
+            let bad_meta_repaired = super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    bad_meta_shared.disk().reboot(),
+                )),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            assert_eq!(bad_meta_repaired.connected_height(), 1);
+            assert_eq!(bad_meta_repaired.blocks_connected(), 1);
+        }
+
+        let at_exact_work_min = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            chain.tip().work(),
+        )
+        .unwrap();
+        assert_eq!(at_exact_work_min.connected_height(), 3);
+        assert_eq!(at_exact_work_min.blocks_connected(), 3);
+
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let mainnet_block_1_hex = concat!(
+            "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000",
+            "982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e",
+            "61bc6649ffff001d01e36299",
+            "01",
+            "01000000010000000000000000000000000000000000000000000000000000000000000000",
+            "ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a",
+            "2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781",
+            "e62294721166bf621e73a82cbf2342c858eeac00000000",
+        );
+        let mainnet_block_1 = crate::fixtures::block(mainnet_block_1_hex);
+        let mut mainnet_raw_1 = Vec::new();
+        crate::serialize::Encode::encode(&mainnet_block_1, &mut mainnet_raw_1);
+        let mainnet_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        {
+            let genesis = mainnet.genesis();
+            let work = [genesis, mainnet_block_1.header]
+                .iter()
+                .fold(crate::pow::Work::ZERO, |acc, header| {
+                    acc.saturating_add(crate::pow::proven(header, mainnet).unwrap().1)
+                });
+            let (mut raw_store, _) =
+                crate::storage::HeaderStore::open(Box::new(mainnet_shared.clone()), mainnet)
+                    .unwrap();
+            raw_store
+                .commit(
+                    0,
+                    &[],
+                    &genesis,
+                    &[mainnet_block_1.header],
+                    mainnet_block_1.header.hash(),
+                    work,
+                )
+                .unwrap();
+            let mut undo_1 = mainnet_block_1.header.hash().to_byte_array().to_vec();
+            undo_1.extend_from_slice(&[0, 0]);
+            raw_store
+                .append_blocks(&[crate::storage::BlockRecord {
+                    raw_block: &mainnet_raw_1,
+                    raw_undo: &undo_1,
+                    tx_count: 1,
+                    out_count: 1,
+                }])
+                .unwrap();
+        }
+        let mainnet_at_work = super::Chain::open_with_storage_work_min(
+            mainnet,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                mainnet_shared.disk().reboot(),
+            )),
+            u64::from(mainnet_block_1.header.time),
+            crate::pow::Work::ZERO,
+        )
+        .unwrap();
+        assert_eq!(mainnet_at_work.connected_height(), 1);
+        assert_eq!(mainnet_at_work.blocks_connected(), 1);
+
+        let mut mainnet_chain = super::Chain::open_with_storage(
+            mainnet,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                mainnet_shared.disk().reboot(),
+            )),
+            u64::from(mainnet_block_1.header.time),
+        )
+        .unwrap();
+        assert_eq!(mainnet_chain.connected_height(), 0);
+        assert_eq!(mainnet_chain.blocks_connected(), 0);
+        mainnet_chain
+            .restart_if_below(crate::pow::chain_work_min(mainnet))
+            .unwrap();
+        assert_eq!(mainnet_chain.tip().height(), 0);
     }
 }

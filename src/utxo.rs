@@ -162,14 +162,17 @@ struct BlockUndo {
 }
 
 fn encode_undo_coins(out: &mut Vec<u8>, coins: &[(crate::transaction::NonNullOutPoint, Coin)]) {
+    let len_before = out.len();
+    assert!(coins.len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
     crate::serialize::write_compact_size(out, coins.len());
     for (outpoint, coin) in coins {
         outpoint.encode(out);
-        let height = u32::try_from(coin.height.get()).unwrap_or(u32::MAX);
+        let height = u32::try_from(coin.height.get()).expect("coin height fits in u32");
         height.encode(out);
         u8::from(coin.is_coinbase).encode(out);
         coin.output.encode(out);
     }
+    assert!(out.len() > len_before);
 }
 
 impl UtxoSet {
@@ -379,6 +382,7 @@ impl UtxoSet {
         encode_undo_coins(&mut out, &undo.spent);
         encode_undo_coins(&mut out, &undo.overwritten);
         assert!(out.len() >= 34);
+        assert_eq!(&out[..32], undo.block_hash.as_byte_array());
         out
     }
 
