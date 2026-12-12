@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod bip324;
 mod block;
 mod blockfilter;
 pub mod chain;
@@ -29,6 +30,7 @@ mod fixtures;
 
 #[cfg(fuzzing)]
 pub mod fuzz {
+    pub use crate::bip324::fuzz::bip324;
     pub use crate::block::fuzz::block;
     pub use crate::blockfilter::fuzz::blockfilter;
     pub use crate::grid::fuzz::grid;
