@@ -722,14 +722,14 @@ impl<'a, C> ResolvedInputs<'a, C> {
         PrecomputedTransactionData {
             transaction,
             spent_outputs,
-            prevouts_sha256: std::cell::OnceCell::new(),
-            sequences_sha256: std::cell::OnceCell::new(),
-            outputs_sha256: std::cell::OnceCell::new(),
-            spent_amounts_sha256: std::cell::OnceCell::new(),
-            spent_scripts_sha256: std::cell::OnceCell::new(),
-            prevouts_sha256d: std::cell::OnceCell::new(),
-            sequences_sha256d: std::cell::OnceCell::new(),
-            outputs_sha256d: std::cell::OnceCell::new(),
+            prevouts_sha256: std::sync::OnceLock::new(),
+            sequences_sha256: std::sync::OnceLock::new(),
+            outputs_sha256: std::sync::OnceLock::new(),
+            spent_amounts_sha256: std::sync::OnceLock::new(),
+            spent_scripts_sha256: std::sync::OnceLock::new(),
+            prevouts_sha256d: std::sync::OnceLock::new(),
+            sequences_sha256d: std::sync::OnceLock::new(),
+            outputs_sha256d: std::sync::OnceLock::new(),
         }
     }
 }
@@ -750,14 +750,14 @@ fn hash_bytes(engine: &mut bitcoin_hashes::sha256::HashEngine, bytes: &[u8]) {
 pub(crate) struct PrecomputedTransactionData<'a> {
     transaction: &'a CheckedRegularTransaction,
     spent_outputs: Vec<&'a SpendableOutput>,
-    prevouts_sha256: std::cell::OnceCell<[u8; 32]>,
-    sequences_sha256: std::cell::OnceCell<[u8; 32]>,
-    outputs_sha256: std::cell::OnceCell<[u8; 32]>,
-    spent_amounts_sha256: std::cell::OnceCell<[u8; 32]>,
-    spent_scripts_sha256: std::cell::OnceCell<[u8; 32]>,
-    prevouts_sha256d: std::cell::OnceCell<[u8; 32]>,
-    sequences_sha256d: std::cell::OnceCell<[u8; 32]>,
-    outputs_sha256d: std::cell::OnceCell<[u8; 32]>,
+    prevouts_sha256: std::sync::OnceLock<[u8; 32]>,
+    sequences_sha256: std::sync::OnceLock<[u8; 32]>,
+    outputs_sha256: std::sync::OnceLock<[u8; 32]>,
+    spent_amounts_sha256: std::sync::OnceLock<[u8; 32]>,
+    spent_scripts_sha256: std::sync::OnceLock<[u8; 32]>,
+    prevouts_sha256d: std::sync::OnceLock<[u8; 32]>,
+    sequences_sha256d: std::sync::OnceLock<[u8; 32]>,
+    outputs_sha256d: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl<'a> PrecomputedTransactionData<'a> {
@@ -2825,5 +2825,67 @@ mod tests {
             precomputed.outputs_sha256d(),
             bitcoin_hashes::sha256d::Hash::hash(&outputs_bytes).to_byte_array()
         );
+    }
+
+    #[test]
+    fn precomputed_transaction_data_is_send_and_sync_across_worker_threads() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::PrecomputedTransactionData<'_>>();
+        assert_send_sync::<super::SpendingInput<'_>>();
+
+        let inputs = vec![
+            tx_in(outpoint(1, 0), Vec::new(), 0x1122_3344),
+            tx_in(outpoint(2, 1), Vec::new(), 0x5566_7788),
+            tx_in(outpoint(3, 2), Vec::new(), 0x99aa_bbcc),
+            tx_in(outpoint(4, 3), Vec::new(), 0xddee_ff00),
+        ];
+        let outputs = vec![
+            tx_out(5_000, vec![crate::script::OP_1]),
+            tx_out(0, vec![crate::script::OP_RETURN, 1, 0xaa]),
+        ];
+        let transaction = super::Transaction::new(2, inputs, outputs, 0).unwrap();
+        let checked = super::HashedTransaction::new(transaction)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        let spent_outputs = [
+            spent_output(1_000),
+            spent_output(2_000),
+            spent_output(3_000),
+            spent_output(4_000),
+        ];
+        let expected = precompute(&checked, &spent_outputs);
+        let expected_digests = [
+            expected.prevouts_sha256(),
+            expected.sequences_sha256(),
+            expected.outputs_sha256(),
+            expected.spent_amounts_sha256(),
+            expected.spent_scripts_sha256(),
+            expected.prevouts_sha256d(),
+            expected.sequences_sha256d(),
+            expected.outputs_sha256d(),
+        ];
+
+        let shared = precompute(&checked, &spent_outputs);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for spending in shared.spending_inputs() {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let pre = spending.precomputed();
+                    let actual = [
+                        pre.prevouts_sha256(),
+                        pre.sequences_sha256(),
+                        pre.outputs_sha256(),
+                        pre.spent_amounts_sha256(),
+                        pre.spent_scripts_sha256(),
+                        pre.prevouts_sha256d(),
+                        pre.sequences_sha256d(),
+                        pre.outputs_sha256d(),
+                    ];
+                    assert_eq!(actual, expected_digests);
+                });
+            }
+        });
     }
 }
