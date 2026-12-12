@@ -1046,6 +1046,7 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
+    assert!(datadir.0.join("regtest").join("superblock").exists());
 
     {
         let mut elo = Elo::start_with(&[
@@ -1104,6 +1105,7 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
+    assert!(datadir.0.join("regtest").join("superblock").exists());
 
     let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
     let hash_61 = hash_61.trim_end();
@@ -1135,6 +1137,7 @@ fn datadir_persists_headers_across_restart_without_resyncing_from_genesis() {
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
+    assert!(datadir.0.join("regtest").join("superblock").exists());
 }
 
 fn array_string<'a>(object: &'a str, field: &str, index: usize) -> &'a str {

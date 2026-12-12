@@ -26,7 +26,9 @@ const SUPERBLOCK_SLOTS_COUNT: usize = 2;
 
 const SUPERBLOCK_MIRRORS_COUNT: usize = 2;
 
-const SUPERBLOCK_COPIES_COUNT: usize = SUPERBLOCK_SLOTS_COUNT * SUPERBLOCK_MIRRORS_COUNT;
+const SUPERBLOCK_COPIES_COUNT: usize = 4;
+
+const _: () = assert!(SUPERBLOCK_COPIES_COUNT == SUPERBLOCK_SLOTS_COUNT * SUPERBLOCK_MIRRORS_COUNT);
 
 const SUPERBLOCK_COPY_SECTORS: u64 = 2;
 
@@ -40,9 +42,7 @@ const SUPERBLOCK_USED_SIZE: usize = 224;
 
 const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 
-const TAIL_HEADERS_MAX: usize = HEADERS_PER_SECTOR - 1;
-
-const _: () = assert!(TAIL_HEADERS_MAX * crate::block::BLOCK_HEADER_SIZE <= SECTOR_SIZE);
+const _: () = assert!((HEADERS_PER_SECTOR - 1) * crate::block::BLOCK_HEADER_SIZE <= SECTOR_SIZE);
 
 const _: () = assert!(usize::BITS >= u32::BITS);
 
@@ -109,21 +109,6 @@ pub(crate) enum Operation {
     Metadata,
 }
 
-impl Operation {
-    const fn name(self) -> &'static str {
-        match self {
-            Operation::CreateDir => "create directory",
-            Operation::Open => "open",
-            Operation::Lock => "lock",
-            Operation::Read => "read",
-            Operation::Write => "write",
-            Operation::Sync => "sync",
-            Operation::Truncate => "truncate",
-            Operation::Metadata => "metadata",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageError {
     file: FileId,
@@ -153,21 +138,24 @@ impl StorageError {
 
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operation = match self.operation {
+            Operation::CreateDir => "create directory",
+            Operation::Open => "open",
+            Operation::Lock => "lock",
+            Operation::Read => "read",
+            Operation::Write => "write",
+            Operation::Sync => "sync",
+            Operation::Truncate => "truncate",
+            Operation::Metadata => "metadata",
+        };
         match self.os_code {
             Some(code) => write!(
                 f,
-                "{} {}: {} (os error {code})",
+                "{} {operation}: {} (os error {code})",
                 self.file.name(),
-                self.operation.name(),
                 self.kind
             ),
-            None => write!(
-                f,
-                "{} {}: {}",
-                self.file.name(),
-                self.operation.name(),
-                self.kind
-            ),
+            None => write!(f, "{} {operation}: {}", self.file.name(), self.kind),
         }
     }
 }
@@ -328,6 +316,7 @@ impl PosixStorage {
     }
 }
 
+#[cfg_attr(false, mutants::skip)]
 fn open_data_file(path: &std::path::Path, file: FileId) -> Result<std::fs::File, StorageError> {
     #[cfg(target_os = "linux")]
     {
@@ -406,6 +395,7 @@ impl Storage for PosixStorage {
         Ok(())
     }
 
+    #[cfg_attr(false, mutants::skip)]
     fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
         self.file(file)
             .sync_all()
@@ -461,7 +451,7 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
 }
 
 fn encode_tail_sector(tail: &[crate::block::BlockHeader]) -> Sector {
-    assert!(tail.len() <= TAIL_HEADERS_MAX);
+    assert!(tail.len() < HEADERS_PER_SECTOR);
     let mut sector = Sector::ZERO;
     let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
     for (index, header) in tail.iter().enumerate() {
@@ -478,9 +468,7 @@ fn decode_tail_sector(
     sector: &Sector,
     tail_count: usize,
 ) -> Option<Vec<crate::block::BlockHeader>> {
-    if tail_count > TAIL_HEADERS_MAX {
-        return None;
-    }
+    assert!(tail_count < HEADERS_PER_SECTOR);
     let used_bytes = tail_count * crate::block::BLOCK_HEADER_SIZE;
     if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
         return None;
@@ -754,7 +742,7 @@ fn decode_header_sector(
 
 fn slot_for_sequence(sequence: u64) -> usize {
     assert!(sequence >= 1);
-    ((sequence - 1) % SUPERBLOCK_SLOTS_COUNT as u64) as usize
+    (sequence % SUPERBLOCK_SLOTS_COUNT as u64) as usize
 }
 
 fn copy_start_sector(copy_index: u32) -> u64 {
@@ -1029,7 +1017,7 @@ impl HeaderStore {
 
         let tail_start = (new_full_sectors as usize) * HEADERS_PER_SECTOR;
         let tail_len = (new_header_count as usize) - tail_start;
-        assert!(tail_len <= TAIL_HEADERS_MAX);
+        assert!(tail_len < HEADERS_PER_SECTOR);
         let mut new_tail = Vec::with_capacity(tail_len);
         for offset in 0..tail_len {
             new_tail.push(header_at(tail_start + offset));
@@ -1846,21 +1834,43 @@ mod tests {
             )
             .unwrap();
 
-        let mut damaged_mirror = shared.disk().reboot();
-        damaged_mirror.corrupt_bit(super::FileId::Superblock, 0, 0);
-        let (_, reloaded, healed_shared) = open_sim(damaged_mirror, network).unwrap();
+        let mut damaged_slot1_m0 = shared.disk().reboot();
+        damaged_slot1_m0.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
+        let (_, reloaded, healed_shared) = open_sim(damaged_slot1_m0, network).unwrap();
         assert_eq!(reloaded.headers, headers);
 
-        let mut destroy_other_mirror = healed_shared.disk().reboot();
-        destroy_other_mirror.corrupt_bit(super::FileId::Superblock, 2 * super::SECTOR_SIZE, 0);
-        let (_, reloaded_from_healed, _) = open_sim(destroy_other_mirror, network).unwrap();
+        let mut destroy_slot1_m1 = healed_shared.disk().reboot();
+        destroy_slot1_m1.corrupt_bit(super::FileId::Superblock, 6 * super::SECTOR_SIZE, 0);
+        let (_, reloaded_from_healed, healed_again) = open_sim(destroy_slot1_m1, network).unwrap();
         assert_eq!(reloaded_from_healed.headers, headers);
 
+        let mut destroy_slot1_m0_again = healed_again.disk().reboot();
+        destroy_slot1_m0_again.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
+        let (_, reloaded_from_m1, clean_after_heal) =
+            open_sim(destroy_slot1_m0_again, network).unwrap();
+        assert_eq!(reloaded_from_m1.headers, headers);
+
+        let (_, clean_reopen, clean_shared) =
+            open_sim(clean_after_heal.disk().reboot(), network).unwrap();
+        assert_eq!(clean_reopen.headers, headers);
+        assert!(clean_shared.disk().ops().is_empty());
+
         let mut damaged_both_active = shared.disk().reboot();
-        damaged_both_active.corrupt_bit(super::FileId::Superblock, 0, 0);
-        damaged_both_active.corrupt_bit(super::FileId::Superblock, 2 * super::SECTOR_SIZE, 0);
+        damaged_both_active.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
+        damaged_both_active.corrupt_bit(super::FileId::Superblock, 6 * super::SECTOR_SIZE, 0);
         let (_, fell_back, _) = open_sim(damaged_both_active, network).unwrap();
         assert_eq!(fell_back.headers, headers[..=20]);
+
+        let mut damaged_slot0_m0 = shared.disk().reboot();
+        damaged_slot0_m0.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
+        damaged_slot0_m0.corrupt_bit(super::FileId::Superblock, 6 * super::SECTOR_SIZE, 0);
+        damaged_slot0_m0.corrupt_bit(super::FileId::Superblock, 0, 0);
+        let (_, fell_back_healed, slot0_healed) = open_sim(damaged_slot0_m0, network).unwrap();
+        assert_eq!(fell_back_healed.headers, headers[..=20]);
+        let mut destroy_slot0_m1 = slot0_healed.disk().reboot();
+        destroy_slot0_m1.corrupt_bit(super::FileId::Superblock, 2 * super::SECTOR_SIZE, 0);
+        let (_, from_healed_slot0, _) = open_sim(destroy_slot0_m1, network).unwrap();
+        assert_eq!(from_healed_slot0.headers, headers[..=20]);
     }
 
     #[test]
@@ -1891,10 +1901,17 @@ mod tests {
         );
 
         let mut misdirected_sb = clean.clone();
-        misdirected_sb.copy_sector(super::FileId::Superblock, 4, 6);
-        misdirected_sb.corrupt_bit(super::FileId::Superblock, 4 * super::SECTOR_SIZE, 0);
+        misdirected_sb.copy_sector(super::FileId::Superblock, 0, 2);
+        misdirected_sb.corrupt_bit(super::FileId::Superblock, 0, 0);
         let (_, fell_back, _) = open_sim(misdirected_sb, network).unwrap();
         assert_eq!(fell_back.headers.len(), 1);
+
+        let mut io_fail_on_sb = clean.clone();
+        io_fail_on_sb.set_fail_at(0, std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            open_sim(io_fail_on_sb, network),
+            Err(super::OpenError::Io(_))
+        ));
 
         let mut misdirected_hdr = clean.clone();
         misdirected_hdr.copy_sector(super::FileId::Headers, 0, 1);
@@ -2038,6 +2055,22 @@ mod tests {
             super::DecodedSuperblock::Corrupt
         ));
 
+        let mut clean_with_reorg_count = valid_meta;
+        clean_with_reorg_count.0[184..192].copy_from_slice(&1u64.to_le_bytes());
+        resign_superblock_meta(&mut clean_with_reorg_count.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &clean_with_reorg_count, &valid_tail),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut clean_with_reorg_digest = valid_meta;
+        clean_with_reorg_digest.0[192] = 1;
+        resign_superblock_meta(&mut clean_with_reorg_digest.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &clean_with_reorg_digest, &valid_tail),
+            super::DecodedSuperblock::Corrupt
+        ));
+
         let mut bad_flag = valid_meta;
         bad_flag.0[44..48].copy_from_slice(&99u32.to_le_bytes());
         resign_superblock_meta(&mut bad_flag.0);
@@ -2053,6 +2086,30 @@ mod tests {
         resign_superblock_meta(&mut pending_zero_count.0);
         assert!(matches!(
             super::decode_superblock(network, 2, &pending_zero_count, &valid_tail),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut pending_bad_sum = valid_meta;
+        pending_bad_sum.0[44..48]
+            .copy_from_slice(&super::SUPERBLOCK_FLAG_PENDING_REORG.to_le_bytes());
+        pending_bad_sum.0[176..184].copy_from_slice(&1u64.to_le_bytes());
+        pending_bad_sum.0[184..192].copy_from_slice(&2u64.to_le_bytes());
+        pending_bad_sum.0[192..224].copy_from_slice(&digest1);
+        resign_superblock_meta(&mut pending_bad_sum.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &pending_bad_sum, &valid_tail),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut pending_bad_digest = valid_meta;
+        pending_bad_digest.0[44..48]
+            .copy_from_slice(&super::SUPERBLOCK_FLAG_PENDING_REORG.to_le_bytes());
+        pending_bad_digest.0[176..184].copy_from_slice(&0u64.to_le_bytes());
+        pending_bad_digest.0[184..192].copy_from_slice(&2u64.to_le_bytes());
+        pending_bad_digest.0[192..224].copy_from_slice(&digest0);
+        resign_superblock_meta(&mut pending_bad_digest.0);
+        assert!(matches!(
+            super::decode_superblock(network, 2, &pending_bad_digest, &valid_tail),
             super::DecodedSuperblock::Corrupt
         ));
 
@@ -2214,7 +2271,7 @@ mod tests {
             super::OpenError::Corrupt(super::CorruptReason::HeaderSector)
         );
 
-        let mut truncated_prior = pending_disk;
+        let mut truncated_prior = pending_disk.clone();
         truncated_prior
             .durable_bytes_mut(super::FileId::Headers)
             .clear();
@@ -2222,6 +2279,161 @@ mod tests {
             open_sim(truncated_prior, network).unwrap_err(),
             super::OpenError::Corrupt(super::CorruptReason::HeadersTruncated)
         );
+
+        let mut io_err_prior = pending_disk.clone();
+        io_err_prior.set_fail_at(5, std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            open_sim(io_err_prior, network),
+            Err(super::OpenError::Io(_))
+        ));
+
+        let (_, replayed, after_replay) = open_sim(pending_disk, network).unwrap();
+        assert_eq!(replayed.headers, branch);
+        let (_, after_second_reboot, second_shared) =
+            open_sim(after_replay.disk().reboot(), network).unwrap();
+        assert_eq!(after_second_reboot.headers, branch);
+        assert!(second_shared.disk().ops().is_empty());
+    }
+
+    #[test]
+    fn reorg_edge_cases_preserve_slots_boundaries_and_shrink_headers() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(160);
+        let (mut store, _, shared) =
+            open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers[160].hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+
+        let seq_before_deep = store.sequence;
+        let mut shrinking_deep = headers[..=10].to_vec();
+        shrinking_deep.extend(crate::fixtures::branch_on(&headers[10], 100));
+        shared.disk().clear_trace();
+        store
+            .commit(
+                10,
+                &headers[..160],
+                &headers[160],
+                &shrinking_deep[11..],
+                shrinking_deep.last().unwrap().hash(),
+                work_of_chain(network, &shrinking_deep),
+            )
+            .unwrap();
+        assert_eq!(store.sequence, seq_before_deep + 2);
+        assert_eq!(
+            shared.disk().durable_bytes(super::FileId::Headers).len(),
+            2 * super::SECTOR_SIZE
+        );
+        let (_, after_shrink, shrink_reopen) = open_sim(shared.disk().reboot(), network).unwrap();
+        assert_eq!(after_shrink.headers, shrinking_deep);
+        assert!(shrink_reopen.disk().ops().is_empty());
+
+        let mut same_sectors_deep = shrinking_deep[..=10].to_vec();
+        same_sectors_deep.extend(crate::fixtures::branch_on(&shrinking_deep[10], 105));
+        shared.disk().clear_trace();
+        store
+            .commit(
+                10,
+                &shrinking_deep[..110],
+                &shrinking_deep[110],
+                &same_sectors_deep[11..],
+                same_sectors_deep.last().unwrap().hash(),
+                work_of_chain(network, &same_sectors_deep),
+            )
+            .unwrap();
+        assert!(!shared.disk().ops().iter().any(|op| matches!(
+            op,
+            super::test_support::RecordedOp::Truncate {
+                file: super::FileId::Headers,
+                ..
+            }
+        )));
+        let (_, after_same, same_reopen) = open_sim(shared.disk().reboot(), network).unwrap();
+        assert_eq!(after_same.headers, same_sectors_deep);
+        assert!(same_reopen.disk().ops().is_empty());
+
+        let (mut boundary_store, _, boundary_shared) =
+            open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        boundary_store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..=60],
+                headers[60].hash(),
+                work_of_chain(network, &headers[..=60]),
+            )
+            .unwrap();
+        let mut fork_at_49 = headers[..=49].to_vec();
+        fork_at_49.extend(crate::fixtures::branch_on(&headers[49], 15));
+        boundary_shared.disk().clear_trace();
+        boundary_store
+            .commit(
+                49,
+                &headers[..60],
+                &headers[60],
+                &fork_at_49[50..],
+                fork_at_49.last().unwrap().hash(),
+                work_of_chain(network, &fork_at_49),
+            )
+            .unwrap();
+        assert!(!boundary_shared.disk().ops().iter().any(|op| matches!(
+            op,
+            super::test_support::RecordedOp::Write {
+                file: super::FileId::Reorg,
+                ..
+            }
+        )));
+
+        let active_slot = super::slot_for_sequence(boundary_store.sequence);
+        boundary_store
+            .commit(
+                0,
+                &fork_at_49[..64],
+                &fork_at_49[64],
+                &[],
+                headers[0].hash(),
+                work_of_chain(network, &headers[..1]),
+            )
+            .unwrap();
+        let reset_slot = super::slot_for_sequence(boundary_store.sequence);
+        assert_ne!(reset_slot, active_slot);
+        let mut corrupt_reset = boundary_shared.disk().reboot();
+        corrupt_reset.corrupt_bit(
+            super::FileId::Superblock,
+            (reset_slot * 4) * super::SECTOR_SIZE,
+            0,
+        );
+        corrupt_reset.corrupt_bit(
+            super::FileId::Superblock,
+            (reset_slot * 4 + 2) * super::SECTOR_SIZE,
+            0,
+        );
+        assert_eq!(
+            open_sim(corrupt_reset, network).unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::HeadersTruncated)
+        );
+    }
+
+    #[test]
+    fn corrupt_reason_display_is_non_empty() {
+        for reason in [
+            super::CorruptReason::Superblock,
+            super::CorruptReason::HeaderSector,
+            super::CorruptReason::HeadersTruncated,
+            super::CorruptReason::ReorgStaging,
+            super::CorruptReason::GenesisMismatch,
+            super::CorruptReason::TipMismatch,
+        ] {
+            assert!(!reason.to_string().is_empty());
+        }
     }
 
     #[test]

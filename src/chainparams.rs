@@ -607,4 +607,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn each_network_has_a_distinct_directory_name() {
+        for (network, expected) in [
+            (super::Network::Mainnet, "mainnet"),
+            (super::Network::Testnet4, "testnet4"),
+            (super::Network::Signet, "signet"),
+            (super::Network::Regtest, "regtest"),
+        ] {
+            assert_eq!(network.dir_name(), expected);
+        }
+    }
 }
