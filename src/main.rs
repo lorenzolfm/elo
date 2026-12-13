@@ -1,6 +1,64 @@
-const USAGE: &str =
-    "usage: elo [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
-regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie; --blockfilterindex needs --datadir; --nursery-bytes needs --datadir";
+const USAGE: &str = "usage: elo [OPTIONS] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]";
+
+const VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
+
+const HELP: &str = "\
+usage: elo [OPTIONS] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+
+A Bitcoin node daemon.
+
+Arguments:
+  <network>
+      Network to connect to: mainnet (8333), testnet4 (48333), signet (38333),
+      or regtest (18444).
+  <peer>
+      Optional peer as IPv4, [IPv6], or hostname with optional :port.
+      Uses network DNS seeds when omitted; regtest has no seeds and requires a peer.
+
+Options:
+  --datadir <path>
+      Store chain state, blocks, undo data, and anchors under <path>/<network>/.
+      Default: in-memory only.
+  --blockfilterindex
+      Enable BIP157/158 basic block filter index. Requires --datadir.
+  --nursery-bytes <bytes>
+      UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
+      Default: 67108864 (64 MiB).
+  --metrics [<ip>:]<port>
+      Serve Prometheus metrics at GET /metrics. Port alone binds 127.0.0.1:<port>.
+  --rpc [<ip>:]<port>
+      Serve JSON-RPC. Port alone binds 127.0.0.1:<port>.
+      Requires --datadir or --rpc-cookie.
+  --rpc-cookie <path>
+      Path for RPC cookie authentication file. Requires --rpc.
+      Default: <datadir>/[<network>/].cookie.
+  --assumevalid <hash|0>
+      Skip script checks up to the given block hash, or 0 to verify all scripts.
+      Default: network-specific checkpoint.
+  --v1
+      Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
+  --script-threads <count>
+      Number of script verification threads (1..=64).
+      Default: CPUs - 1 clamped to 1..=64.
+  --asmap <path>
+      Load a custom ASMap file. Mutually exclusive with --no-asmap.
+      Default: embedded ASMap.
+  --no-asmap
+      Disable ASMap. Mutually exclusive with --asmap.
+  -h, --help
+      Print this help message and exit.
+  -V, --version
+      Print version information and exit.
+
+Value options accept both --flag value and --flag=value. Options may appear
+before, between, or after positional arguments. Use -- to end option parsing.
+
+Exit codes:
+  0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
+  1    Host, runtime, or storage fault
+  2    Invalid command-line arguments
+  101  Internal panic
+";
 
 const EXIT_USAGE: u8 = 2;
 
@@ -14,9 +72,20 @@ fn main() -> std::process::ExitCode {
     }));
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let Some(options) = parse(&args) else {
-        eprintln!("{USAGE}");
-        return std::process::ExitCode::from(EXIT_USAGE);
+    let options = match parse(&args) {
+        Ok(CliAction::Run(options)) => *options,
+        Ok(CliAction::Help) => {
+            print!("{HELP}");
+            return std::process::ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Version) => {
+            println!("{VERSION}");
+            return std::process::ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("elo: {error}\n{USAGE}\nTry 'elo --help' for more information.");
+            return std::process::ExitCode::from(EXIT_USAGE);
+        }
     };
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -625,7 +694,162 @@ async fn dial(
     }
 }
 
-fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run(Box<Options>),
+    Help,
+    Version,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParseError {
+    UnknownFlag(String),
+    UnexpectedValue(&'static str),
+    DuplicateFlag(&'static str),
+    ConflictingFlags(&'static str, &'static str),
+    MissingValue(&'static str),
+    EmptyPath(&'static str),
+    InvalidAddress { flag: &'static str, value: String },
+    InvalidAssumeValid(String),
+    InvalidNurseryBytes(String),
+    InvalidScriptThreads(String),
+    MissingNetwork,
+    UnknownNetwork(String),
+    UnexpectedPositional(String),
+    InvalidPeer(String),
+    MissingRegtestPeer,
+    RpcRequiresDatadirOrCookie,
+    RpcCookieRequiresRpc,
+    RequiresDatadir(&'static str),
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParseError::UnknownFlag(flag) => write!(f, "unknown flag '{flag}'"),
+            ParseError::UnexpectedValue(flag) => write!(f, "flag '{flag}' does not take a value"),
+            ParseError::DuplicateFlag(flag) => write!(f, "duplicate flag '{flag}'"),
+            ParseError::ConflictingFlags(first, second) => {
+                write!(f, "flags '{first}' and '{second}' cannot be used together")
+            }
+            ParseError::MissingValue(flag) => write!(f, "flag '{flag}' requires a value"),
+            ParseError::EmptyPath(flag) => write!(f, "flag '{flag}' requires a non-empty path"),
+            ParseError::InvalidAddress { flag, value } => write!(
+                f,
+                "invalid address '{value}' for '{flag}' (expected <port> or <ip>:<port>)"
+            ),
+            ParseError::InvalidAssumeValid(value) => write!(
+                f,
+                "invalid value '{value}' for '--assumevalid' (expected 64-hex block hash or 0)"
+            ),
+            ParseError::InvalidNurseryBytes(value) => write!(
+                f,
+                "invalid value '{value}' for '--nursery-bytes' (expected positive integer)"
+            ),
+            ParseError::InvalidScriptThreads(value) => write!(
+                f,
+                "invalid value '{value}' for '--script-threads' (expected 1..={})",
+                elo::script_pool::SCRIPT_THREADS_MAX
+            ),
+            ParseError::MissingNetwork => write!(
+                f,
+                "missing required <network> argument (expected mainnet, testnet4, signet, or regtest)"
+            ),
+            ParseError::UnknownNetwork(network) => write!(
+                f,
+                "unknown network '{network}' (expected mainnet, testnet4, signet, or regtest)"
+            ),
+            ParseError::UnexpectedPositional(arg) => {
+                write!(f, "unexpected positional argument '{arg}'")
+            }
+            ParseError::InvalidPeer(peer) => write!(
+                f,
+                "invalid peer '{peer}' (expected IPv4, [IPv6], or hostname with optional :port)"
+            ),
+            ParseError::MissingRegtestPeer => {
+                write!(f, "regtest has no DNS seeds and requires a <peer> argument")
+            }
+            ParseError::RpcRequiresDatadirOrCookie => {
+                write!(f, "'--rpc' requires '--datadir' or '--rpc-cookie'")
+            }
+            ParseError::RpcCookieRequiresRpc => write!(f, "'--rpc-cookie' requires '--rpc'"),
+            ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
+        }
+    }
+}
+
+fn take_value<'a>(
+    flag: &'static str,
+    inline: Option<&'a std::ffi::OsStr>,
+    args: &'a [std::ffi::OsString],
+    index: &mut usize,
+) -> Result<&'a std::ffi::OsStr, ParseError> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    let Some(value) = args.get(*index) else {
+        return Err(ParseError::MissingValue(flag));
+    };
+    *index += 1;
+    Ok(value.as_os_str())
+}
+
+fn parse_path(
+    flag: &'static str,
+    value: &std::ffi::OsStr,
+) -> Result<std::path::PathBuf, ParseError> {
+    if value.is_empty() {
+        return Err(ParseError::EmptyPath(flag));
+    }
+    Ok(std::path::PathBuf::from(value))
+}
+
+fn parse_bind_address(
+    flag: &'static str,
+    value: &std::ffi::OsStr,
+) -> Result<std::net::SocketAddr, ParseError> {
+    value
+        .to_str()
+        .and_then(bind_address)
+        .ok_or_else(|| ParseError::InvalidAddress {
+            flag,
+            value: value.to_string_lossy().into_owned(),
+        })
+}
+
+fn parse_nursery_bytes(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsize, ParseError> {
+    let invalid = || ParseError::InvalidNurseryBytes(value.to_string_lossy().into_owned());
+    let text = value.to_str().ok_or_else(invalid)?;
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse().map_err(|_| invalid())
+}
+
+fn parse_script_threads(
+    value: &std::ffi::OsStr,
+) -> Result<elo::script_pool::ScriptThreads, ParseError> {
+    let invalid = || ParseError::InvalidScriptThreads(value.to_string_lossy().into_owned());
+    let count: usize = value
+        .to_str()
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    elo::script_pool::ScriptThreads::new(count).ok_or_else(invalid)
+}
+
+fn parse_assume_valid(
+    value: &std::ffi::OsStr,
+) -> Result<elo::chainparams::AssumeValid, ParseError> {
+    value
+        .to_str()
+        .and_then(elo::chainparams::AssumeValid::parse)
+        .ok_or_else(|| ParseError::InvalidAssumeValid(value.to_string_lossy().into_owned()))
+}
+
+fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
+    use std::os::unix::ffi::OsStrExt;
+
     let mut datadir = None;
     let mut blockfilterindex = false;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
@@ -636,109 +860,175 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut force_v1 = false;
     let mut script_threads = None;
     let mut asmap = None;
-    for _ in 0..10 {
-        match args {
-            [flag, path, rest @ ..] if flag == "--datadir" => {
-                if datadir.is_some() || path.is_empty() {
-                    return None;
+    let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut after_double_dash = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        index += 1;
+        if after_double_dash {
+            positionals.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        let bytes = arg.as_bytes();
+        match bytes {
+            b"-h" => return Ok(CliAction::Help),
+            b"-V" => return Ok(CliAction::Version),
+            [b'-', b'-', ..] => {
+                let (name, inline) = match bytes.iter().position(|&byte| byte == b'=') {
+                    Some(eq) => (
+                        &bytes[..eq],
+                        Some(std::ffi::OsStr::from_bytes(&bytes[eq + 1..])),
+                    ),
+                    None => (bytes, None),
+                };
+                match name {
+                    b"--help" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--help"));
+                        }
+                        return Ok(CliAction::Help);
+                    }
+                    b"--version" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--version"));
+                        }
+                        return Ok(CliAction::Version);
+                    }
+                    b"--datadir" => {
+                        if datadir.is_some() {
+                            return Err(ParseError::DuplicateFlag("--datadir"));
+                        }
+                        let value = take_value("--datadir", inline, args, &mut index)?;
+                        datadir = Some(parse_path("--datadir", value)?);
+                    }
+                    b"--blockfilterindex" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--blockfilterindex"));
+                        }
+                        if blockfilterindex {
+                            return Err(ParseError::DuplicateFlag("--blockfilterindex"));
+                        }
+                        blockfilterindex = true;
+                    }
+                    b"--nursery-bytes" => {
+                        if nursery_bytes.is_some() {
+                            return Err(ParseError::DuplicateFlag("--nursery-bytes"));
+                        }
+                        let value = take_value("--nursery-bytes", inline, args, &mut index)?;
+                        nursery_bytes = Some(parse_nursery_bytes(value)?);
+                    }
+                    b"--metrics" => {
+                        if metrics.is_some() {
+                            return Err(ParseError::DuplicateFlag("--metrics"));
+                        }
+                        let value = take_value("--metrics", inline, args, &mut index)?;
+                        metrics = Some(parse_bind_address("--metrics", value)?);
+                    }
+                    b"--rpc" => {
+                        if rpc_address.is_some() {
+                            return Err(ParseError::DuplicateFlag("--rpc"));
+                        }
+                        let value = take_value("--rpc", inline, args, &mut index)?;
+                        rpc_address = Some(parse_bind_address("--rpc", value)?);
+                    }
+                    b"--rpc-cookie" => {
+                        if rpc_cookie.is_some() {
+                            return Err(ParseError::DuplicateFlag("--rpc-cookie"));
+                        }
+                        let value = take_value("--rpc-cookie", inline, args, &mut index)?;
+                        rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
+                    }
+                    b"--assumevalid" => {
+                        if assume_valid.is_some() {
+                            return Err(ParseError::DuplicateFlag("--assumevalid"));
+                        }
+                        let value = take_value("--assumevalid", inline, args, &mut index)?;
+                        assume_valid = Some(parse_assume_valid(value)?);
+                    }
+                    b"--v1" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--v1"));
+                        }
+                        if force_v1 {
+                            return Err(ParseError::DuplicateFlag("--v1"));
+                        }
+                        force_v1 = true;
+                    }
+                    b"--script-threads" => {
+                        if script_threads.is_some() {
+                            return Err(ParseError::DuplicateFlag("--script-threads"));
+                        }
+                        let value = take_value("--script-threads", inline, args, &mut index)?;
+                        script_threads = Some(parse_script_threads(value)?);
+                    }
+                    b"--asmap" => match asmap {
+                        Some(AsmapOption::File(_)) => {
+                            return Err(ParseError::DuplicateFlag("--asmap"));
+                        }
+                        Some(AsmapOption::Disabled) => {
+                            return Err(ParseError::ConflictingFlags("--asmap", "--no-asmap"));
+                        }
+                        Some(AsmapOption::Embedded) | None => {
+                            let value = take_value("--asmap", inline, args, &mut index)?;
+                            asmap = Some(AsmapOption::File(parse_path("--asmap", value)?));
+                        }
+                    },
+                    b"--no-asmap" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-asmap"));
+                        }
+                        match asmap {
+                            Some(AsmapOption::Disabled) => {
+                                return Err(ParseError::DuplicateFlag("--no-asmap"));
+                            }
+                            Some(AsmapOption::File(_)) => {
+                                return Err(ParseError::ConflictingFlags("--asmap", "--no-asmap"));
+                            }
+                            Some(AsmapOption::Embedded) | None => {
+                                asmap = Some(AsmapOption::Disabled);
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(ParseError::UnknownFlag(arg.to_string_lossy().into_owned()));
+                    }
                 }
-                datadir = Some(std::path::PathBuf::from(path));
-                args = rest;
             }
-            [flag, rest @ ..] if flag == "--blockfilterindex" => {
-                if blockfilterindex {
-                    return None;
-                }
-                blockfilterindex = true;
-                args = rest;
+            [b'-', _, ..] => {
+                return Err(ParseError::UnknownFlag(arg.to_string_lossy().into_owned()));
             }
-            [flag, value, rest @ ..] if flag == "--nursery-bytes" => {
-                if nursery_bytes.is_some() {
-                    return None;
-                }
-                let text = value.to_str()?;
-                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return None;
-                }
-                let parsed: std::num::NonZeroUsize = text.parse().ok()?;
-                nursery_bytes = Some(parsed);
-                args = rest;
+            _ => {
+                positionals.push(arg);
             }
-            [flag, address, rest @ ..] if flag == "--metrics" => {
-                if metrics.is_some() {
-                    return None;
-                }
-                metrics = Some(bind_address(address.to_str()?)?);
-                args = rest;
-            }
-            [flag, address, rest @ ..] if flag == "--rpc" => {
-                if rpc_address.is_some() {
-                    return None;
-                }
-                rpc_address = Some(bind_address(address.to_str()?)?);
-                args = rest;
-            }
-            [flag, path, rest @ ..] if flag == "--rpc-cookie" => {
-                if rpc_cookie.is_some() || path.is_empty() {
-                    return None;
-                }
-                rpc_cookie = Some(std::path::PathBuf::from(path));
-                args = rest;
-            }
-            [flag, rest @ ..] if flag.as_encoded_bytes().starts_with(b"--assumevalid=") => {
-                if assume_valid.is_some() {
-                    return None;
-                }
-                let value = flag
-                    .to_str()?
-                    .strip_prefix("--assumevalid=")
-                    .expect("matched --assumevalid= prefix");
-                assume_valid = Some(elo::chainparams::AssumeValid::parse(value)?);
-                args = rest;
-            }
-            [flag, rest @ ..] if flag == "--v1" => {
-                if force_v1 {
-                    return None;
-                }
-                force_v1 = true;
-                args = rest;
-            }
-            [flag, count, rest @ ..] if flag == "--script-threads" => {
-                if script_threads.is_some() {
-                    return None;
-                }
-                let count: usize = count.to_str()?.parse().ok()?;
-                script_threads = Some(elo::script_pool::ScriptThreads::new(count)?);
-                args = rest;
-            }
-            [flag, path, rest @ ..] if flag == "--asmap" => {
-                if asmap.is_some() || path.is_empty() {
-                    return None;
-                }
-                asmap = Some(AsmapOption::File(std::path::PathBuf::from(path)));
-                args = rest;
-            }
-            [flag, rest @ ..] if flag == "--no-asmap" => {
-                if asmap.is_some() {
-                    return None;
-                }
-                asmap = Some(AsmapOption::Disabled);
-                args = rest;
-            }
-            _ => break,
         }
     }
-    let (network, peer) = match args {
-        [network] => (network, None),
-        [network, peer] => (network, Some(peer)),
-        _ => return None,
+
+    let (network, peer) = match positionals.as_slice() {
+        [] => return Err(ParseError::MissingNetwork),
+        [network] => (*network, None),
+        [network, peer] => (*network, Some(*peer)),
+        [_, _, extra, ..] => {
+            return Err(ParseError::UnexpectedPositional(
+                extra.to_string_lossy().into_owned(),
+            ));
+        }
     };
-    let network = match network.to_str()? {
-        "mainnet" => elo::chainparams::Network::Mainnet,
-        "testnet4" => elo::chainparams::Network::Testnet4,
-        "signet" => elo::chainparams::Network::Signet,
-        "regtest" => elo::chainparams::Network::Regtest,
-        _ => return None,
+    let network = match network.to_str() {
+        Some("mainnet") => elo::chainparams::Network::Mainnet,
+        Some("testnet4") => elo::chainparams::Network::Testnet4,
+        Some("signet") => elo::chainparams::Network::Signet,
+        Some("regtest") => elo::chainparams::Network::Regtest,
+        _ => {
+            return Err(ParseError::UnknownNetwork(
+                network.to_string_lossy().into_owned(),
+            ));
+        }
     };
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let storage = match (datadir, blockfilterindex, nursery_bytes) {
@@ -747,24 +1037,38 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
             blockfilterindex,
             nursery_bytes: budget.unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
         }),
-        (None, true, _) | (None, _, Some(_)) => return None,
+        (None, true, _) => return Err(ParseError::RequiresDatadir("--blockfilterindex")),
+        (None, false, Some(_)) => return Err(ParseError::RequiresDatadir("--nursery-bytes")),
         (None, false, None) => None,
     };
     let rpc = match (rpc_address, rpc_cookie) {
         (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
         (Some(address), None) => {
-            let storage = storage.as_ref()?;
+            let Some(storage) = storage.as_ref() else {
+                return Err(ParseError::RpcRequiresDatadirOrCookie);
+            };
             Some(RpcOptions {
                 address,
                 cookie: network.cookie_path(&storage.datadir),
             })
         }
-        (None, Some(_)) => return None,
+        (None, Some(_)) => return Err(ParseError::RpcCookieRequiresRpc),
         (None, None) => None,
     };
     let source = match peer {
-        Some(peer) => elo::net::Source::Destination(destination(peer.to_str()?, network)?),
-        None => elo::net::Source::Seeds(elo::net::Seeds::new(network)?),
+        Some(peer) => {
+            let destination = peer
+                .to_str()
+                .and_then(|text| destination(text, network))
+                .ok_or_else(|| ParseError::InvalidPeer(peer.to_string_lossy().into_owned()))?;
+            elo::net::Source::Destination(destination)
+        }
+        None => {
+            let Some(seeds) = elo::net::Seeds::new(network) else {
+                return Err(ParseError::MissingRegtestPeer);
+            };
+            elo::net::Source::Seeds(seeds)
+        }
     };
     let transport = if force_v1 {
         elo::net::Transport::V1Only
@@ -772,7 +1076,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         elo::net::Transport::V2FallbackV1
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
-    Some(Options {
+    Ok(CliAction::Run(Box::new(Options {
         network,
         source,
         transport,
@@ -783,7 +1087,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
         asmap,
-    })
+    })))
 }
 
 fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
@@ -825,7 +1129,21 @@ fn address(peer: &str, default_port: std::num::NonZeroU16) -> Option<std::net::S
 
 #[cfg(test)]
 mod tests {
-    fn parse(args: &[&str]) -> Option<(elo::chainparams::Network, elo::net::Source)> {
+    fn parse_result(args: &[&str]) -> Result<super::CliAction, super::ParseError> {
+        let args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        super::parse(&args)
+    }
+
+    fn parse_options(args: &[&str]) -> Result<super::Options, super::ParseError> {
+        match parse_result(args)? {
+            super::CliAction::Run(options) => Ok(*options),
+            other => panic!("expected Run action for {args:?}, got {other:?}"),
+        }
+    }
+
+    fn parse(
+        args: &[&str],
+    ) -> Result<(elo::chainparams::Network, elo::net::Source), super::ParseError> {
         let options = parse_options(args)?;
         assert_eq!(
             options.transport,
@@ -841,12 +1159,7 @@ mod tests {
             "{args:?}"
         );
         assert_eq!(options.asmap, super::AsmapOption::Embedded, "{args:?}");
-        Some((options.network, options.source))
-    }
-
-    fn parse_options(args: &[&str]) -> Option<super::Options> {
-        let args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
-        super::parse(&args)
+        Ok((options.network, options.source))
     }
 
     #[test]
@@ -907,7 +1220,7 @@ mod tests {
                 elo::net::Destination::Address(elo::net::PeerAddress::new(address).unwrap());
             assert_eq!(
                 parse(&[name, "127.0.0.1"]),
-                Some((network, elo::net::Source::Destination(destination))),
+                Ok((network, elo::net::Source::Destination(destination))),
                 "{name}"
             );
             let destination = elo::net::Destination::Name {
@@ -916,7 +1229,7 @@ mod tests {
             };
             assert_eq!(
                 parse(&[name, "localhost"]),
-                Some((network, elo::net::Source::Destination(destination))),
+                Ok((network, elo::net::Source::Destination(destination))),
                 "{name}"
             );
         }
@@ -989,17 +1302,29 @@ mod tests {
             ("0x7f.example", name("0x7f.example", 18444)),
             ("", None),
         ] {
-            let parsed = parse(&["regtest", peer]).map(|(_, source)| source);
-            assert_eq!(
-                parsed,
-                expected.map(elo::net::Source::Destination),
-                "{peer}"
-            );
+            let parsed = parse(&["regtest", "--", peer]).map(|(_, source)| source);
+            let expected_result = expected
+                .map(elo::net::Source::Destination)
+                .ok_or_else(|| super::ParseError::InvalidPeer(peer.to_string()));
+            assert_eq!(parsed, expected_result, "{peer}");
+            if !peer.starts_with('-') {
+                assert_eq!(
+                    parse(&["regtest", peer]).map(|(_, source)| source),
+                    expected_result,
+                    "{peer}"
+                );
+            } else {
+                assert_eq!(
+                    parse(&["regtest", peer]),
+                    Err(super::ParseError::UnknownFlag(peer.to_string())),
+                    "{peer}"
+                );
+            }
         }
     }
 
     #[test]
-    fn metrics_flag_before_the_network_takes_a_port_on_localhost_or_an_address() {
+    fn metrics_flag_takes_a_port_on_localhost_or_an_address_anywhere() {
         let localhost = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
         for (address, expected) in [
             ("9332", Some(localhost(9332))),
@@ -1023,11 +1348,25 @@ mod tests {
             (":9332", None),
             ("", None),
         ] {
+            let expected_result =
+                expected
+                    .map(Some)
+                    .ok_or_else(|| super::ParseError::InvalidAddress {
+                        flag: "--metrics",
+                        value: address.to_string(),
+                    });
             let options = parse_options(&["--metrics", address, "regtest", "127.0.0.1"]);
             assert_eq!(
                 options.map(|options| options.metrics),
-                expected.map(Some),
+                expected_result,
                 "{address}"
+            );
+            let inline_flag = format!("--metrics={address}");
+            let inline_options = parse_options(&[&inline_flag, "regtest", "127.0.0.1"]);
+            assert_eq!(
+                inline_options.map(|options| options.metrics),
+                expected_result,
+                "{inline_flag}"
             );
         }
         let options = parse_options(&["--metrics", "9332", "regtest", "127.0.0.1"]).unwrap();
@@ -1038,27 +1377,41 @@ mod tests {
                 elo::net::PeerAddress::new(localhost(18444)).unwrap()
             ))
         );
-        for args in [
-            &["--metrics"][..],
-            &["--metrics", "9332"],
-            &["regtest", "127.0.0.1", "--metrics", "9332"],
-            &["regtest", "--metrics", "9332"],
-            &["--metric", "9332", "regtest", "127.0.0.1"],
-            &[
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--metrics", "9332"]).unwrap(),
+            options
+        );
+        assert_eq!(
+            parse_options(&["regtest", "--metrics=9332", "127.0.0.1"]).unwrap(),
+            options
+        );
+        assert_eq!(
+            parse_options(&["--metrics"]),
+            Err(super::ParseError::MissingValue("--metrics"))
+        );
+        assert_eq!(
+            parse_options(&["--metrics", "9332"]),
+            Err(super::ParseError::MissingNetwork)
+        );
+        assert_eq!(
+            parse_options(&["--metric", "9332", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::UnknownFlag(String::from("--metric")))
+        );
+        assert_eq!(
+            parse_options(&[
                 "--metrics",
                 "9332",
                 "--metrics",
                 "9333",
                 "regtest",
                 "127.0.0.1",
-            ],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+            ]),
+            Err(super::ParseError::DuplicateFlag("--metrics"))
+        );
     }
 
     #[test]
-    fn datadir_flag_works_alone_or_with_metrics_in_either_order() {
+    fn datadir_flag_works_alone_or_with_metrics_in_any_position() {
         let localhost = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let options =
             parse_options(&["--datadir", "/var/lib/elo", "regtest", "127.0.0.1"]).unwrap();
@@ -1072,6 +1425,18 @@ mod tests {
         );
         assert_eq!(options.metrics, None);
         assert_eq!(options.network, elo::chainparams::Network::Regtest);
+        assert_eq!(
+            parse_options(&["--datadir=/var/lib/elo", "regtest", "127.0.0.1"]).unwrap(),
+            options
+        );
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--datadir", "/var/lib/elo"]).unwrap(),
+            options
+        );
+        assert_eq!(
+            parse_options(&["regtest", "--datadir=/var/lib/elo", "127.0.0.1"]).unwrap(),
+            options
+        );
 
         let first = parse_options(&[
             "--datadir",
@@ -1102,23 +1467,33 @@ mod tests {
         );
         assert_eq!(first.metrics, Some(localhost(9332)));
 
-        for args in [
-            &["--datadir"][..],
-            &["--datadir", ""],
-            &["--datadir", "", "regtest", "127.0.0.1"],
-            &[
+        assert_eq!(
+            parse_options(&["--datadir"]),
+            Err(super::ParseError::MissingValue("--datadir"))
+        );
+        assert_eq!(
+            parse_options(&["--datadir", ""]),
+            Err(super::ParseError::EmptyPath("--datadir"))
+        );
+        assert_eq!(
+            parse_options(&["--datadir=", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::EmptyPath("--datadir"))
+        );
+        assert_eq!(
+            parse_options(&["--datadir", "", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::EmptyPath("--datadir"))
+        );
+        assert_eq!(
+            parse_options(&[
                 "--datadir",
                 "/tmp/a",
                 "--datadir",
                 "/tmp/b",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &["regtest", "127.0.0.1", "--datadir", "/tmp/elo"],
-            &["regtest", "--datadir", "/tmp/elo"],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+            ]),
+            Err(super::ParseError::DuplicateFlag("--datadir"))
+        );
     }
 
     #[test]
@@ -1131,7 +1506,7 @@ mod tests {
             let seeds = elo::net::Seeds::new(network).unwrap();
             assert_eq!(
                 parse(&[name]),
-                Some((network, elo::net::Source::Seeds(seeds))),
+                Ok((network, elo::net::Source::Seeds(seeds))),
                 "{name}"
             );
         }
@@ -1139,15 +1514,25 @@ mod tests {
 
     #[test]
     fn usage_is_a_network_name_and_a_peer_and_regtest_needs_the_peer() {
-        for args in [
-            &[][..],
-            &["regtest"],
-            &["testnet3"],
-            &["testnet3", "127.0.0.1"],
-            &["regtest", "127.0.0.1", "127.0.0.1"],
-        ] {
-            assert_eq!(parse(args), None, "{args:?}");
-        }
+        assert_eq!(parse(&[]), Err(super::ParseError::MissingNetwork));
+        assert_eq!(
+            parse(&["regtest"]),
+            Err(super::ParseError::MissingRegtestPeer)
+        );
+        assert_eq!(
+            parse(&["testnet3"]),
+            Err(super::ParseError::UnknownNetwork(String::from("testnet3")))
+        );
+        assert_eq!(
+            parse(&["testnet3", "127.0.0.1"]),
+            Err(super::ParseError::UnknownNetwork(String::from("testnet3")))
+        );
+        assert_eq!(
+            parse(&["regtest", "127.0.0.1", "127.0.0.1"]),
+            Err(super::ParseError::UnexpectedPositional(String::from(
+                "127.0.0.1"
+            )))
+        );
     }
 
     #[test]
@@ -1169,6 +1554,10 @@ mod tests {
                 address: localhost(18443),
                 cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
             })
+        );
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--datadir=/tmp/elo", "--rpc=18443",]).unwrap(),
+            with_datadir
         );
 
         let mainnet_with_datadir =
@@ -1197,6 +1586,16 @@ mod tests {
                 cookie: std::path::PathBuf::from("/tmp/custom.cookie"),
             })
         );
+        assert_eq!(
+            parse_options(&[
+                "regtest",
+                "--rpc=[::1]:18443",
+                "127.0.0.1",
+                "--rpc-cookie=/tmp/custom.cookie",
+            ])
+            .unwrap(),
+            with_cookie
+        );
 
         let override_cookie = parse_options(&[
             "--datadir",
@@ -1220,11 +1619,24 @@ mod tests {
             })
         );
 
-        for args in [
-            &["--rpc", "18443", "regtest", "127.0.0.1"][..],
-            &["--rpc", "18443", "--rpc-cookie", "", "regtest", "127.0.0.1"],
-            &["--rpc-cookie", "/tmp/c", "regtest", "127.0.0.1"],
-            &[
+        assert_eq!(
+            parse_options(&["--rpc", "18443", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::RpcRequiresDatadirOrCookie)
+        );
+        assert_eq!(
+            parse_options(&["--rpc", "18443", "--rpc-cookie", "", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::EmptyPath("--rpc-cookie"))
+        );
+        assert_eq!(
+            parse_options(&["--rpc", "18443", "--rpc-cookie=", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::EmptyPath("--rpc-cookie"))
+        );
+        assert_eq!(
+            parse_options(&["--rpc-cookie", "/tmp/c", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::RpcCookieRequiresRpc)
+        );
+        assert_eq!(
+            parse_options(&[
                 "--datadir",
                 "/tmp/elo",
                 "--rpc",
@@ -1233,8 +1645,11 @@ mod tests {
                 "18444",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &[
+            ]),
+            Err(super::ParseError::DuplicateFlag("--rpc"))
+        );
+        assert_eq!(
+            parse_options(&[
                 "--rpc",
                 "18443",
                 "--rpc-cookie",
@@ -1243,20 +1658,31 @@ mod tests {
                 "/tmp/b",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &[
+            ]),
+            Err(super::ParseError::DuplicateFlag("--rpc-cookie"))
+        );
+        assert_eq!(
+            parse_options(&[
                 "--datadir",
                 "/tmp/elo",
                 "--rpc",
                 "notaport",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &["--rpc"],
-            &["--rpc-cookie"],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+            ]),
+            Err(super::ParseError::InvalidAddress {
+                flag: "--rpc",
+                value: String::from("notaport"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--rpc"]),
+            Err(super::ParseError::MissingValue("--rpc"))
+        );
+        assert_eq!(
+            parse_options(&["--rpc-cookie"]),
+            Err(super::ParseError::MissingValue("--rpc-cookie"))
+        );
     }
 
     #[test]
@@ -1268,9 +1694,23 @@ mod tests {
 
         let mainnet_zero = parse_options(&["--assumevalid=0", "mainnet"]).unwrap();
         assert_eq!(mainnet_zero.assume_valid, disabled);
+        assert_eq!(
+            parse_options(&["--assumevalid", "0", "mainnet"]).unwrap(),
+            mainnet_zero
+        );
 
         let regtest_hash = parse_options(&[&flag, "regtest", "127.0.0.1"]).unwrap();
         assert_eq!(regtest_hash.assume_valid, expected_hash);
+        assert_eq!(
+            parse_options(&["--assumevalid", hash_hex, "regtest", "127.0.0.1"]).unwrap(),
+            regtest_hash
+        );
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--assumevalid=0"])
+                .unwrap()
+                .assume_valid,
+            disabled
+        );
 
         let all_six = parse_options(&[
             "--datadir",
@@ -1298,22 +1738,40 @@ mod tests {
             })
         );
 
-        for args in [
-            &["--assumevalid=", "regtest", "127.0.0.1"][..],
-            &["--assumevalid=xyz", "regtest", "127.0.0.1"],
-            &["--assumevalid=0", "--assumevalid=0", "regtest", "127.0.0.1"],
-            &["--assumevalid=0"],
-            &["regtest", "127.0.0.1", "--assumevalid=0"],
-            &["--assumevalid", hash_hex, "regtest", "127.0.0.1"],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+        assert_eq!(
+            parse_options(&["--assumevalid"]),
+            Err(super::ParseError::MissingValue("--assumevalid"))
+        );
+        assert_eq!(
+            parse_options(&["--assumevalid=", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::InvalidAssumeValid(String::new()))
+        );
+        assert_eq!(
+            parse_options(&["--assumevalid=xyz", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::InvalidAssumeValid(String::from("xyz")))
+        );
+        assert_eq!(
+            parse_options(&["--assumevalid=0", "--assumevalid=0", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::DuplicateFlag("--assumevalid"))
+        );
+        assert_eq!(
+            parse_options(&["--assumevalid=0"]),
+            Err(super::ParseError::MissingNetwork)
+        );
     }
 
     #[test]
     fn v1_flag_forces_v1_transport_and_combines_with_other_flags() {
         let forced = parse_options(&["--v1", "regtest", "127.0.0.1"]).unwrap();
         assert_eq!(forced.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--v1"]).unwrap(),
+            forced
+        );
+        assert_eq!(
+            parse_options(&["regtest", "--v1", "127.0.0.1"]).unwrap(),
+            forced
+        );
 
         let all_flags = parse_options(&[
             "--datadir",
@@ -1342,14 +1800,18 @@ mod tests {
             })
         );
 
-        for args in [
-            &["--v1"][..],
-            &["--v1", "--v1", "regtest", "127.0.0.1"],
-            &["regtest", "127.0.0.1", "--v1"],
-            &["regtest", "--v1", "127.0.0.1"],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+        assert_eq!(
+            parse_options(&["--v1"]),
+            Err(super::ParseError::MissingNetwork)
+        );
+        assert_eq!(
+            parse_options(&["--v1=1", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::UnexpectedValue("--v1"))
+        );
+        assert_eq!(
+            parse_options(&["--v1", "--v1", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::DuplicateFlag("--v1"))
+        );
     }
 
     #[test]
@@ -1374,6 +1836,11 @@ mod tests {
                 options.script_threads,
                 elo::script_pool::ScriptThreads::new(count).unwrap(),
                 "{count_str}"
+            );
+            let inline = format!("--script-threads={count_str}");
+            assert_eq!(
+                parse_options(&["regtest", "127.0.0.1", &inline]).unwrap(),
+                options
             );
         }
 
@@ -1410,31 +1877,34 @@ mod tests {
             })
         );
 
-        for args in [
-            &["--script-threads"][..],
-            &["--script-threads", ""],
-            &["--script-threads", "0", "regtest", "127.0.0.1"],
-            &[
-                "--script-threads",
-                over_max_text.as_str(),
-                "regtest",
-                "127.0.0.1",
-            ],
-            &["--script-threads", "-1", "regtest", "127.0.0.1"],
-            &["--script-threads", "abc", "regtest", "127.0.0.1"],
-            &[
+        assert_eq!(
+            parse_options(&["--script-threads"]),
+            Err(super::ParseError::MissingValue("--script-threads"))
+        );
+        for bad in ["", "0", over_max_text.as_str(), "-1", "abc"] {
+            assert_eq!(
+                parse_options(&["--script-threads", bad, "regtest", "127.0.0.1"]),
+                Err(super::ParseError::InvalidScriptThreads(bad.to_string())),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_options(&[
                 "--script-threads",
                 "2",
                 "--script-threads",
                 "3",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &["regtest", "127.0.0.1", "--script-threads", "2"],
-            &["regtest", "--script-threads", "2"],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+            ]),
+            Err(super::ParseError::DuplicateFlag("--script-threads"))
+        );
+        assert_eq!(
+            parse_options(&["regtest", "--script-threads", "2", "127.0.0.1"])
+                .unwrap()
+                .script_threads,
+            elo::script_pool::ScriptThreads::new(2).unwrap()
+        );
     }
 
     #[test]
@@ -1580,28 +2050,51 @@ mod tests {
             elo::script_pool::ScriptThreads::new(4).unwrap()
         );
 
-        for args in [
-            &["--blockfilterindex", "regtest", "127.0.0.1"][..],
-            &["--blockfilterindex", "mainnet"],
-            &[
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "regtest",
+                "127.0.0.1",
+                "--blockfilterindex",
+            ])
+            .unwrap(),
+            first
+        );
+
+        assert_eq!(
+            parse_options(&["--blockfilterindex", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::RequiresDatadir("--blockfilterindex"))
+        );
+        assert_eq!(
+            parse_options(&["--blockfilterindex", "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--blockfilterindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "--blockfilterindex=true",
+                "regtest",
+                "127.0.0.1",
+            ]),
+            Err(super::ParseError::UnexpectedValue("--blockfilterindex"))
+        );
+        assert_eq!(
+            parse_options(&[
                 "--datadir",
                 "/tmp/elo",
                 "--blockfilterindex",
                 "--blockfilterindex",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "regtest",
-                "127.0.0.1",
-                "--blockfilterindex",
-            ],
-            &["--blockfilterindex"],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+            ]),
+            Err(super::ParseError::DuplicateFlag("--blockfilterindex"))
+        );
+        assert_eq!(
+            parse_options(&["--blockfilterindex"]),
+            Err(super::ParseError::MissingNetwork)
+        );
     }
 
     #[test]
@@ -1638,58 +2131,49 @@ mod tests {
         let reordered = parse_options(&[
             "--datadir",
             "/tmp/elo",
-            "--nursery-bytes",
-            "1048576",
+            "--nursery-bytes=1048576",
             "regtest",
             "127.0.0.1",
         ])
         .unwrap();
         assert_eq!(custom, reordered);
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "regtest",
+                "127.0.0.1",
+                "--nursery-bytes",
+                "1048576",
+            ])
+            .unwrap(),
+            custom
+        );
 
-        for args in [
-            &["--nursery-bytes"][..],
-            &["--nursery-bytes", "1024", "regtest", "127.0.0.1"],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "--nursery-bytes",
-                "",
-                "regtest",
-                "127.0.0.1",
-            ],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "--nursery-bytes",
-                "0",
-                "regtest",
-                "127.0.0.1",
-            ],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "--nursery-bytes",
-                "-1",
-                "regtest",
-                "127.0.0.1",
-            ],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "--nursery-bytes",
-                "+1024",
-                "regtest",
-                "127.0.0.1",
-            ],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "--nursery-bytes",
-                "64MiB",
-                "regtest",
-                "127.0.0.1",
-            ],
-            &[
+        assert_eq!(
+            parse_options(&["--nursery-bytes"]),
+            Err(super::ParseError::MissingValue("--nursery-bytes"))
+        );
+        assert_eq!(
+            parse_options(&["--nursery-bytes", "1024", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::RequiresDatadir("--nursery-bytes"))
+        );
+        for bad in ["", "0", "-1", "+1024", "64MiB"] {
+            assert_eq!(
+                parse_options(&[
+                    "--datadir",
+                    "/tmp/elo",
+                    "--nursery-bytes",
+                    bad,
+                    "regtest",
+                    "127.0.0.1",
+                ]),
+                Err(super::ParseError::InvalidNurseryBytes(bad.to_string())),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_options(&[
                 "--datadir",
                 "/tmp/elo",
                 "--nursery-bytes",
@@ -1698,18 +2182,9 @@ mod tests {
                 "2048",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &[
-                "--datadir",
-                "/tmp/elo",
-                "regtest",
-                "127.0.0.1",
-                "--nursery-bytes",
-                "1024",
-            ],
-        ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
-        }
+            ]),
+            Err(super::ParseError::DuplicateFlag("--nursery-bytes"))
+        );
     }
 
     #[test]
@@ -1723,9 +2198,17 @@ mod tests {
             custom.asmap,
             super::AsmapOption::File(std::path::PathBuf::from("/var/lib/elo/map.dat"))
         );
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--asmap=/var/lib/elo/map.dat"]).unwrap(),
+            custom
+        );
 
         let disabled = parse_options(&["--no-asmap", "regtest", "127.0.0.1"]).unwrap();
         assert_eq!(disabled.asmap, super::AsmapOption::Disabled);
+        assert_eq!(
+            parse_options(&["regtest", "127.0.0.1", "--no-asmap"]).unwrap(),
+            disabled
+        );
 
         let all_nine = parse_options(&[
             "--datadir",
@@ -1799,27 +2282,273 @@ mod tests {
             elo::script_pool::ScriptThreads::new(4).unwrap()
         );
 
-        for args in [
-            &["--asmap"][..],
-            &["--asmap", ""],
-            &["--asmap", "", "regtest", "127.0.0.1"],
-            &["--asmap", "regtest"],
-            &["--no-asmap"],
-            &[
+        assert_eq!(
+            parse_options(&["--asmap"]),
+            Err(super::ParseError::MissingValue("--asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--asmap", ""]),
+            Err(super::ParseError::EmptyPath("--asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--asmap=", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::EmptyPath("--asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--asmap", "", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::EmptyPath("--asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--asmap", "regtest"]),
+            Err(super::ParseError::MissingNetwork)
+        );
+        assert_eq!(
+            parse_options(&["--no-asmap"]),
+            Err(super::ParseError::MissingNetwork)
+        );
+        assert_eq!(
+            parse_options(&["--no-asmap=1", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::UnexpectedValue("--no-asmap"))
+        );
+        assert_eq!(
+            parse_options(&[
                 "--asmap",
                 "/tmp/a",
                 "--asmap",
                 "/tmp/b",
                 "regtest",
                 "127.0.0.1",
-            ],
-            &["--no-asmap", "--no-asmap", "regtest", "127.0.0.1"],
-            &["--asmap", "/tmp/a", "--no-asmap", "regtest", "127.0.0.1"],
-            &["--no-asmap", "--asmap", "/tmp/a", "regtest", "127.0.0.1"],
-            &["regtest", "127.0.0.1", "--no-asmap"],
-            &["regtest", "127.0.0.1", "--asmap", "/tmp/a"],
+            ]),
+            Err(super::ParseError::DuplicateFlag("--asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--no-asmap", "--no-asmap", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::DuplicateFlag("--no-asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--asmap", "/tmp/a", "--no-asmap", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::ConflictingFlags("--asmap", "--no-asmap"))
+        );
+        assert_eq!(
+            parse_options(&["--no-asmap", "--asmap", "/tmp/a", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::ConflictingFlags("--asmap", "--no-asmap"))
+        );
+    }
+
+    #[test]
+    fn help_version_double_dash_and_raw_unix_paths_are_handled() {
+        use std::os::unix::ffi::OsStrExt;
+
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["regtest", "--help"],
+            &["--rpc", "18443", "-h"],
+            &["regtest", "127.0.0.1", "--help"],
         ] {
-            assert_eq!(parse_options(args), None, "{args:?}");
+            assert_eq!(parse_result(args), Ok(super::CliAction::Help), "{args:?}");
+        }
+        for args in [
+            &["--version"][..],
+            &["-V"],
+            &["regtest", "--version"],
+            &["--metrics", "9332", "-V"],
+        ] {
+            assert_eq!(
+                parse_result(args),
+                Ok(super::CliAction::Version),
+                "{args:?}"
+            );
+        }
+
+        assert_eq!(
+            parse_result(&["--help=1"]),
+            Err(super::ParseError::UnexpectedValue("--help"))
+        );
+        assert_eq!(
+            parse_result(&["--version=1"]),
+            Err(super::ParseError::UnexpectedValue("--version"))
+        );
+        assert_eq!(
+            parse_result(&["-x", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::UnknownFlag(String::from("-x")))
+        );
+        assert_eq!(
+            parse_result(&["--unknown=val", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::UnknownFlag(String::from(
+                "--unknown=val"
+            )))
+        );
+        assert_eq!(
+            parse_result(&["-"]),
+            Err(super::ParseError::UnknownNetwork(String::from("-")))
+        );
+
+        let after_dd = parse_options(&["--v1", "--", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(after_dd.transport, elo::net::Transport::V1Only);
+        assert_eq!(after_dd.network, elo::chainparams::Network::Regtest);
+
+        assert_eq!(
+            parse_result(&["regtest", "--", "--help"]),
+            Err(super::ParseError::InvalidPeer(String::from("--help")))
+        );
+        assert_eq!(
+            parse_result(&["--", "--version"]),
+            Err(super::ParseError::UnknownNetwork(String::from("--version")))
+        );
+        assert_eq!(
+            parse_result(&["--", "--"]),
+            Err(super::ParseError::UnknownNetwork(String::from("--")))
+        );
+
+        let datadir_is_help =
+            parse_options(&["--datadir", "--help", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(
+            datadir_is_help.storage.unwrap().datadir,
+            std::path::PathBuf::from("--help")
+        );
+
+        let raw_datadir = std::ffi::OsStr::from_bytes(b"/tmp/elo-\xff/data");
+        let raw_cookie = std::ffi::OsStr::from_bytes(b"/tmp/elo-\xfe/.cookie");
+        let raw_asmap = std::ffi::OsStr::from_bytes(b"/tmp/elo-\xfd/asmap.dat");
+        let space_args = vec![
+            std::ffi::OsString::from("--datadir"),
+            raw_datadir.to_os_string(),
+            std::ffi::OsString::from("--rpc"),
+            std::ffi::OsString::from("18443"),
+            std::ffi::OsString::from("--rpc-cookie"),
+            raw_cookie.to_os_string(),
+            std::ffi::OsString::from("--asmap"),
+            raw_asmap.to_os_string(),
+            std::ffi::OsString::from("regtest"),
+            std::ffi::OsString::from("127.0.0.1"),
+        ];
+        let inline_datadir = std::ffi::OsStr::from_bytes(b"--datadir=/tmp/elo-\xff/data");
+        let inline_cookie = std::ffi::OsStr::from_bytes(b"--rpc-cookie=/tmp/elo-\xfe/.cookie");
+        let inline_asmap = std::ffi::OsStr::from_bytes(b"--asmap=/tmp/elo-\xfd/asmap.dat");
+        let inline_args = vec![
+            inline_datadir.to_os_string(),
+            std::ffi::OsString::from("--rpc=18443"),
+            inline_cookie.to_os_string(),
+            inline_asmap.to_os_string(),
+            std::ffi::OsString::from("regtest"),
+            std::ffi::OsString::from("127.0.0.1"),
+        ];
+        let space_parsed = super::parse(&space_args).unwrap();
+        let inline_parsed = super::parse(&inline_args).unwrap();
+        assert_eq!(space_parsed, inline_parsed);
+        let super::CliAction::Run(raw_opts) = space_parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(raw_opts.storage.unwrap().datadir.as_os_str(), raw_datadir);
+        assert_eq!(raw_opts.rpc.unwrap().cookie.as_os_str(), raw_cookie);
+        assert_eq!(
+            raw_opts.asmap,
+            super::AsmapOption::File(std::path::PathBuf::from(raw_asmap))
+        );
+
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"\xff").to_os_string();
+        let lossy = non_utf8.to_string_lossy().into_owned();
+        assert_eq!(
+            super::parse(&[
+                std::ffi::OsString::from("--metrics"),
+                non_utf8.clone(),
+                std::ffi::OsString::from("regtest"),
+                std::ffi::OsString::from("127.0.0.1"),
+            ]),
+            Err(super::ParseError::InvalidAddress {
+                flag: "--metrics",
+                value: lossy.clone(),
+            })
+        );
+        assert_eq!(
+            super::parse(&[
+                std::ffi::OsString::from("--assumevalid"),
+                non_utf8.clone(),
+                std::ffi::OsString::from("regtest"),
+                std::ffi::OsString::from("127.0.0.1"),
+            ]),
+            Err(super::ParseError::InvalidAssumeValid(lossy.clone()))
+        );
+        assert_eq!(
+            super::parse(&[
+                std::ffi::OsString::from("--nursery-bytes"),
+                non_utf8.clone(),
+                std::ffi::OsString::from("regtest"),
+                std::ffi::OsString::from("127.0.0.1"),
+            ]),
+            Err(super::ParseError::InvalidNurseryBytes(lossy.clone()))
+        );
+        assert_eq!(
+            super::parse(&[
+                std::ffi::OsString::from("--script-threads"),
+                non_utf8.clone(),
+                std::ffi::OsString::from("regtest"),
+                std::ffi::OsString::from("127.0.0.1"),
+            ]),
+            Err(super::ParseError::InvalidScriptThreads(lossy.clone()))
+        );
+        assert_eq!(
+            super::parse(std::slice::from_ref(&non_utf8)),
+            Err(super::ParseError::UnknownNetwork(lossy.clone()))
+        );
+        assert_eq!(
+            super::parse(&[std::ffi::OsString::from("regtest"), non_utf8]),
+            Err(super::ParseError::InvalidPeer(lossy))
+        );
+    }
+
+    #[test]
+    fn help_version_and_parse_error_messages_are_clear_and_complete() {
+        assert_eq!(super::VERSION, format!("elo {}", env!("CARGO_PKG_VERSION")));
+        for needle in [
+            "<network>",
+            "<peer>",
+            "--datadir",
+            "--blockfilterindex",
+            "--nursery-bytes",
+            "--metrics",
+            "--rpc",
+            "--rpc-cookie",
+            "--assumevalid",
+            "--v1",
+            "--script-threads",
+            "--asmap",
+            "--no-asmap",
+            "-h, --help",
+            "-V, --version",
+            "Exit codes:",
+        ] {
+            assert!(super::HELP.contains(needle), "missing {needle} in HELP");
+        }
+        assert!(super::USAGE.contains("<mainnet|testnet4|signet|regtest>"));
+
+        let errors = [
+            super::ParseError::UnknownFlag(String::from("--metric")),
+            super::ParseError::UnexpectedValue("--v1"),
+            super::ParseError::DuplicateFlag("--metrics"),
+            super::ParseError::ConflictingFlags("--asmap", "--no-asmap"),
+            super::ParseError::MissingValue("--datadir"),
+            super::ParseError::EmptyPath("--datadir"),
+            super::ParseError::InvalidAddress {
+                flag: "--rpc",
+                value: String::from("bad"),
+            },
+            super::ParseError::InvalidAssumeValid(String::from("xyz")),
+            super::ParseError::InvalidNurseryBytes(String::from("0")),
+            super::ParseError::InvalidScriptThreads(String::from("0")),
+            super::ParseError::MissingNetwork,
+            super::ParseError::UnknownNetwork(String::from("testnet3")),
+            super::ParseError::UnexpectedPositional(String::from("extra")),
+            super::ParseError::InvalidPeer(String::from("::1:8333")),
+            super::ParseError::MissingRegtestPeer,
+            super::ParseError::RpcRequiresDatadirOrCookie,
+            super::ParseError::RpcCookieRequiresRpc,
+            super::ParseError::RequiresDatadir("--blockfilterindex"),
+        ];
+        for error in errors {
+            let rendered = error.to_string();
+            assert!(!rendered.is_empty(), "{error:?}");
         }
     }
 
