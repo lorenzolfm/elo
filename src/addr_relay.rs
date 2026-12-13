@@ -194,6 +194,338 @@ fn decode_v2(input: &mut &[u8]) -> Result<Vec<std::net::SocketAddr>, AddrError> 
     Ok(addresses)
 }
 
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
+
+    const PAYLOAD_MAX: usize = 64 * 1024;
+
+    const SETTINGS_SIZE: usize = 3 * size_of::<u16>() + 2;
+
+    const WRITTEN_ENTRY_SIZE: usize = size_of::<u32>() + 16 + size_of::<u16>();
+
+    const NETWORK_UNASSIGNED: u8 = 0;
+
+    const CLOCK_START: u64 = u64::MAX / 2;
+
+    const KNOWN_LENGTHS: [(u8, usize); 5] = [
+        (super::NETWORK_IPV4, 4),
+        (super::NETWORK_IPV6, 16),
+        (super::NETWORK_TORV3, super::TORV3_LENGTH),
+        (super::NETWORK_I2P, super::I2P_LENGTH),
+        (super::NETWORK_CJDNS, super::CJDNS_LENGTH),
+    ];
+
+    const BUCKET_TENTHS_MAX: u64 = super::ADDRESS_COST_TENTHS + super::TOKENS_TENTHS_MAX;
+
+    const _: () = assert!(PAYLOAD_MAX <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
+    const _: () = assert!(crate::p2p_bounds::ADDR_COUNT_MAX < u16::MAX as usize);
+    const _: () = assert!(BUCKET_TENTHS_MAX < u16::MAX as u64);
+    const _: () = assert!(u8::MAX as usize * 2 + 2 == super::BIP155_ADDRESS_LENGTH_MAX);
+
+    struct Session {
+        bucket: super::AddrBucket,
+        now: u64,
+        step: i64,
+    }
+
+    impl Session {
+        fn receive(
+            &mut self,
+            msg_type: crate::protocol::MessageType,
+            payload: &[u8],
+            decoded: Result<Vec<std::net::SocketAddr>, super::AddrError>,
+        ) {
+            let before = self.bucket;
+            assert!(before.tokens_tenths <= BUCKET_TENTHS_MAX);
+            let received = self.bucket.receive(&message(msg_type, payload), self.now);
+            match (decoded, received) {
+                (Ok(addresses), Ok(received)) => {
+                    let elapsed = self.now.saturating_sub(before.updated);
+                    let refilled = before.tokens_tenths.max(
+                        (before.tokens_tenths + elapsed * super::REFILL_TENTHS_PER_SECOND)
+                            .min(super::TOKENS_TENTHS_MAX),
+                    );
+                    let kept = received.accepted().len();
+                    assert_eq!(kept + received.rate_limited(), addresses.len());
+                    assert_eq!(received.accepted(), &addresses[..kept]);
+                    let tokens_count = usize::try_from(refilled / super::ADDRESS_COST_TENTHS)
+                        .expect("the bucket holds at most 1001 addresses");
+                    assert_eq!(kept, addresses.len().min(tokens_count));
+                    let kept_tenths = u64::try_from(kept).expect("kept is at most 1000")
+                        * super::ADDRESS_COST_TENTHS;
+                    assert_eq!(self.bucket.tokens_tenths, refilled - kept_tenths);
+                    assert_eq!(self.bucket.updated, before.updated.max(self.now));
+                }
+                (Err(decoded), Err(received)) => {
+                    assert_eq!(decoded, received);
+                    assert_eq!(self.bucket, before);
+                }
+                (decoded, received) => {
+                    panic!("the decode gave {decoded:?}, and the bucket gave {received:?}")
+                }
+            }
+            self.now = self
+                .now
+                .checked_add_signed(self.step)
+                .expect("four steps of 2^15 seconds stay inside the clock");
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Tail {
+        None,
+        TooMany,
+        Dropped { network: u8, length: usize },
+        WrongLength { network: u8, length: usize },
+        TooLong { network: u8 },
+    }
+
+    impl Tail {
+        fn new(mode: u8, choice: u8) -> Tail {
+            match mode % 4 {
+                0 => Tail::None,
+                1 => Tail::TooMany,
+                2 => match KNOWN_LENGTHS.iter().find(|(network, _)| *network == choice) {
+                    Some(&(network, length))
+                        if network != super::NETWORK_IPV4 && network != super::NETWORK_IPV6 =>
+                    {
+                        Tail::Dropped { network, length }
+                    }
+                    Some(_) => Tail::Dropped {
+                        network: NETWORK_UNASSIGNED,
+                        length: usize::from(choice),
+                    },
+                    None => Tail::Dropped {
+                        network: choice,
+                        length: usize::from(choice) * 2 + 2,
+                    },
+                },
+                _ => match KNOWN_LENGTHS.get(usize::from(choice) % (KNOWN_LENGTHS.len() + 1)) {
+                    Some(&(network, length)) => Tail::WrongLength {
+                        network,
+                        length: if choice < 0x80 {
+                            length + 1
+                        } else {
+                            length - 1
+                        },
+                    },
+                    None => Tail::TooLong { network: choice },
+                },
+            }
+        }
+
+        fn entry(self) -> Option<(u8, usize)> {
+            match self {
+                Tail::None | Tail::TooMany => None,
+                Tail::Dropped { network, length } | Tail::WrongLength { network, length } => {
+                    Some((network, length))
+                }
+                Tail::TooLong { network } => Some((network, super::BIP155_ADDRESS_LENGTH_MAX + 1)),
+            }
+        }
+    }
+
+    pub fn addr(data: &[u8]) {
+        let mut settings = [0; SETTINGS_SIZE];
+        for (setting, byte) in settings.iter_mut().zip(data) {
+            *setting = *byte;
+        }
+        let [
+            count_0,
+            count_1,
+            tokens_0,
+            tokens_1,
+            step_0,
+            step_1,
+            mode,
+            choice,
+        ] = settings;
+        let count = usize::from(u16::from_le_bytes([count_0, count_1]))
+            % (crate::p2p_bounds::ADDR_COUNT_MAX + 1);
+        let tokens_tenths =
+            u64::from(u16::from_le_bytes([tokens_0, tokens_1])) % (BUCKET_TENTHS_MAX + 1);
+        let mut session = Session {
+            bucket: super::AddrBucket {
+                tokens_tenths,
+                updated: CLOCK_START,
+            },
+            now: CLOCK_START,
+            step: i64::from(i16::from_le_bytes([step_0, step_1])),
+        };
+
+        let payload = &data[..data.len().min(PAYLOAD_MAX)];
+        for msg_type in [crate::protocol::ADDR, crate::protocol::ADDRV2] {
+            let decoded = decode(msg_type, payload);
+            if let Ok(addresses) = &decoded {
+                check_addresses(addresses);
+            }
+            session.receive(msg_type, payload, decoded);
+        }
+
+        let addresses = written_addresses(data, count);
+        check_addresses(&addresses);
+        let tail = Tail::new(mode, choice);
+
+        let v1_count = match tail {
+            Tail::TooMany => crate::p2p_bounds::ADDR_COUNT_MAX + 1 + count,
+            Tail::None | Tail::Dropped { .. } | Tail::WrongLength { .. } | Tail::TooLong { .. } => {
+                count
+            }
+        };
+        let v1_expected = if v1_count > crate::p2p_bounds::ADDR_COUNT_MAX {
+            Err(super::AddrError::TooMany(v1_count))
+        } else {
+            Ok(addresses.clone())
+        };
+
+        let v2_count = v1_count + usize::from(tail.entry().is_some());
+        let v2_expected = match tail {
+            _ if v2_count > crate::p2p_bounds::ADDR_COUNT_MAX => {
+                Err(super::AddrError::TooMany(v2_count))
+            }
+            Tail::WrongLength { network, length } => {
+                Err(super::AddrError::AddressLength { network, length })
+            }
+            Tail::TooLong { .. } => Err(super::AddrError::AddressTooLong(
+                super::BIP155_ADDRESS_LENGTH_MAX + 1,
+            )),
+            Tail::None | Tail::TooMany | Tail::Dropped { .. } => Ok(addresses.clone()),
+        };
+
+        for (msg_type, payload, expected) in [
+            (
+                crate::protocol::ADDR,
+                v1_payload(&addresses, v1_count),
+                v1_expected,
+            ),
+            (
+                crate::protocol::ADDRV2,
+                v2_payload(&addresses, v2_count, tail.entry()),
+                v2_expected,
+            ),
+        ] {
+            let decoded = decode(msg_type, &payload);
+            assert_eq!(decoded, expected, "{tail:?}");
+            session.receive(msg_type, &payload, decoded);
+        }
+    }
+
+    fn decode(
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> Result<Vec<std::net::SocketAddr>, super::AddrError> {
+        let mut input = payload;
+        if msg_type == crate::protocol::ADDRV2 {
+            super::decode_v2(&mut input)
+        } else {
+            assert_eq!(msg_type, crate::protocol::ADDR);
+            super::decode_v1(&mut input)
+        }
+    }
+
+    fn check_addresses(addresses: &[std::net::SocketAddr]) {
+        assert!(addresses.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
+        for address in addresses {
+            match address.ip() {
+                std::net::IpAddr::V4(_) => {}
+                std::net::IpAddr::V6(ip) => assert_eq!(ip.to_ipv4_mapped(), None, "{address}"),
+            }
+        }
+    }
+
+    fn message(
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> crate::transport::Message {
+        let frame = crate::transport::encode(NETWORK, msg_type, payload);
+        let (header, payload) = frame.split_first_chunk().expect("a frame holds a header");
+        let header =
+            crate::transport::decode_header(NETWORK, header).expect("the encode writes a header");
+        crate::transport::check_payload(header, payload.to_vec())
+            .expect("the encode writes the checksum")
+    }
+
+    fn written_addresses(data: &[u8], count: usize) -> Vec<std::net::SocketAddr> {
+        let mut bytes = data.iter().copied().cycle();
+        (0..count)
+            .map(|_| {
+                let mut entry = [0; WRITTEN_ENTRY_SIZE];
+                for (entry_byte, byte) in entry.iter_mut().zip(&mut bytes) {
+                    *entry_byte = byte;
+                }
+                let (_, rest) = entry
+                    .split_first_chunk::<4>()
+                    .expect("an entry holds a time");
+                let (ip, port) = rest
+                    .split_first_chunk::<16>()
+                    .expect("an entry holds an ip");
+                let port = <[u8; 2]>::try_from(port).expect("an entry holds a port");
+                let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*ip)).to_canonical();
+                std::net::SocketAddr::new(ip, u16::from_be_bytes(port))
+            })
+            .collect()
+    }
+
+    fn v1_payload(addresses: &[std::net::SocketAddr], count: usize) -> Vec<u8> {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(&mut payload, count);
+        for (index, address) in addresses.iter().enumerate() {
+            let ip = match address.ip() {
+                std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+                std::net::IpAddr::V6(ip) => ip,
+            };
+            payload.extend(
+                u32::try_from(index)
+                    .expect("index is at most 1000")
+                    .to_le_bytes(),
+            );
+            payload.extend(u64::MAX.to_le_bytes());
+            payload.extend(ip.octets());
+            payload.extend(address.port().to_be_bytes());
+        }
+        payload
+    }
+
+    fn v2_payload(
+        addresses: &[std::net::SocketAddr],
+        count: usize,
+        tail: Option<(u8, usize)>,
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(&mut payload, count);
+        for (index, address) in addresses.iter().enumerate() {
+            payload.extend(
+                u32::try_from(index)
+                    .expect("index is at most 1000")
+                    .to_le_bytes(),
+            );
+            crate::serialize::write_compact_size(&mut payload, index);
+            match address.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    payload.extend([super::NETWORK_IPV4, 4]);
+                    payload.extend(ip.octets());
+                }
+                std::net::IpAddr::V6(ip) => {
+                    payload.extend([super::NETWORK_IPV6, 16]);
+                    payload.extend(ip.octets());
+                }
+            }
+            payload.extend(address.port().to_be_bytes());
+        }
+        if let Some((network, length)) = tail {
+            payload.extend(u32::MAX.to_le_bytes());
+            crate::serialize::write_compact_size(&mut payload, 0);
+            payload.push(network);
+            crate::serialize::write_compact_size(&mut payload, length);
+            payload.extend(std::iter::repeat_n(network, length));
+            payload.extend(u16::MAX.to_be_bytes());
+        }
+        payload
+    }
+}
+
 #[cfg(test)]
 mod tests {
     const ADDR_V1_CORE_HEX: &str = concat!(
