@@ -473,19 +473,11 @@ pub async fn handshake<'a>(
         .await
         .map_err(HandshakeError::Lookup)?;
     let (address, stream) = connect_first(&addresses).await?;
-    let (connection, version) =
-        handshake_stream(address, stream, transport, None, chain, metrics).await?;
     let addr_relay = match destination {
         Destination::Anchor(_) => false,
         Destination::Address(_) | Destination::Name { .. } | Destination::Seed { .. } => true,
     };
-    Ok((
-        Connection {
-            addr_relay,
-            ..connection
-        },
-        version,
-    ))
+    handshake_stream(address, stream, transport, None, addr_relay, chain, metrics).await
 }
 
 async fn addresses(destination: &Destination) -> Result<Addresses, LookupError> {
@@ -691,6 +683,7 @@ async fn handshake_stream<'a>(
     stream: tokio::net::TcpStream,
     transport: Transport,
     peer_services: Option<crate::protocol::ServiceFlags>,
+    addr_relay: bool,
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
@@ -722,7 +715,16 @@ async fn handshake_stream<'a>(
         address, stream, try_v2, network, metrics, handshake, outbound,
     );
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
-        Ok(result) => result,
+        Ok(result) => {
+            let (socket, peer, theirs) = result?;
+            let connection = Connection {
+                socket,
+                peer,
+                addr_relay,
+                address: address.0,
+            };
+            Ok((connection, theirs))
+        }
         Err(_elapsed) => Err(HandshakeError::HandshakeTimeout),
     }
 }
@@ -735,7 +737,14 @@ async fn handshake_stream_exchange<'a>(
     metrics: &'a crate::metrics::Metrics,
     mut handshake: crate::net_processing::Handshake<'a>,
     outbound: crate::net_processing::HandshakeOutbound,
-) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
+) -> Result<
+    (
+        Socket<'a>,
+        crate::net_processing::SyncingPeer<'a>,
+        crate::protocol::Version,
+    ),
+    HandshakeError,
+> {
     let mut socket = if try_v2 {
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => Socket::v2(stream, v2, metrics),
@@ -773,13 +782,7 @@ async fn handshake_stream_exchange<'a>(
                 handshake = next;
             }
             crate::net_processing::Step::Done(peer, theirs) => {
-                let connection = Connection {
-                    socket,
-                    peer: *peer,
-                    addr_relay: true,
-                    address: address.0,
-                };
-                return Ok((connection, theirs));
+                return Ok((socket, *peer, theirs));
             }
         }
     }
@@ -1617,6 +1620,7 @@ mod tests {
                 stream,
                 super::Transport::V1Only,
                 None,
+                true,
                 &mut chain,
                 &metrics,
             )
@@ -3143,6 +3147,7 @@ mod tests {
                 stream,
                 super::Transport::V2FallbackV1,
                 Some(crate::protocol::ServiceFlags::NETWORK_WITNESS),
+                true,
                 &mut chain,
                 &metrics,
             )
@@ -3169,6 +3174,7 @@ mod tests {
                 stream,
                 super::Transport::V2FallbackV1,
                 Some(crate::protocol::ServiceFlags::P2P_V2),
+                true,
                 &mut chain,
                 &metrics,
             )
