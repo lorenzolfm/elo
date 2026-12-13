@@ -50,6 +50,7 @@ struct Options {
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
+    let started = std::time::Instant::now();
     let mut signals = match Signals::new() {
         Ok(signals) => signals,
         Err(error) => return exit(&format_args!("signals: {error}")),
@@ -81,6 +82,8 @@ async fn run(options: Options) -> std::process::ExitCode {
         }
         None => elo::chain::Chain::with_assume_valid(options.network, options.assume_valid),
     };
+    let peer: std::rc::Rc<std::cell::RefCell<Option<elo::rpc::PeerInfo>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
     let rpc = match options.rpc {
         None => None,
         Some(rpc_options) => {
@@ -88,7 +91,13 @@ async fn run(options: Options) -> std::process::ExitCode {
                 Ok(bound) => bound,
                 Err(error) => return exit(&format_args!("rpc: {error}")),
             };
-            let server = match elo::rpc::Server::start(chain.view(), rpc_options.cookie) {
+            let peer_view = std::rc::Rc::clone(&peer);
+            let server = match elo::rpc::Server::start(
+                chain.view(),
+                rpc_options.cookie,
+                started,
+                move || peer_view.borrow().iter().cloned().collect(),
+            ) {
                 Ok(server) => server,
                 Err(error) => return exit(&format_args!("rpc: {error}")),
             };
@@ -120,6 +129,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                 options.transport,
                 &mut chain,
                 &metrics,
+                &peer,
                 &mut signals,
             ),
         ),
@@ -208,12 +218,21 @@ async fn node(
     transport: elo::net::Transport,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
+    peer: &std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
     signals: &mut Signals,
 ) -> NodeEnd {
+    let mut next_peer_id: u64 = 0;
     loop {
         let destination = source.destination();
         let end = match signals
-            .unless(dial(&destination, transport, chain, metrics))
+            .unless(dial(
+                &destination,
+                transport,
+                chain,
+                metrics,
+                peer,
+                &mut next_peer_id,
+            ))
             .await
         {
             Ok(Ok(end)) => end,
@@ -366,11 +385,45 @@ impl std::fmt::Display for End {
     }
 }
 
+struct ActivePeer<'a>(&'a std::cell::RefCell<Option<elo::rpc::PeerInfo>>);
+
+impl<'a> ActivePeer<'a> {
+    fn new(
+        slot: &'a std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
+        info: elo::rpc::PeerInfo,
+    ) -> ActivePeer<'a> {
+        let previous = slot.borrow_mut().replace(info);
+        assert!(previous.is_none());
+        ActivePeer(slot)
+    }
+
+    fn set_synced_headers(&self, height: usize) {
+        let mut guard = self.0.borrow_mut();
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.set_synced_headers(height);
+    }
+
+    fn set_synced_blocks(&self, height: usize) {
+        let mut guard = self.0.borrow_mut();
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.set_synced_blocks(height);
+    }
+}
+
+impl Drop for ActivePeer<'_> {
+    fn drop(&mut self) {
+        let previous = self.0.borrow_mut().take();
+        assert!(previous.is_some());
+    }
+}
+
 async fn dial(
     destination: &elo::net::Destination,
     transport: elo::net::Transport,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
+    peer: &std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
+    next_peer_id: &mut u64,
 ) -> Result<End, std::io::Error> {
     let (connection, version) =
         match elo::net::handshake(destination, transport, chain, metrics).await {
@@ -379,6 +432,12 @@ async fn dial(
         };
     metrics.peer_sync();
     let address = connection.address();
+    let peer_id = *next_peer_id;
+    *next_peer_id = next_peer_id.saturating_add(1);
+    let active_peer = ActivePeer::new(
+        peer,
+        elo::rpc::PeerInfo::outbound(peer_id, address, &version, clock(), connection.session_id()),
+    );
     log(&elo::logging::Event::Version {
         peer: address,
         version: &version,
@@ -388,6 +447,7 @@ async fn dial(
         Ok(sync) => sync,
         Err(error) => return Ok(End::Run(error)),
     };
+    active_peer.set_synced_headers(tip.height());
     metrics.peer_synced();
     log(&elo::logging::Event::Tip {
         peer: address,
@@ -400,14 +460,20 @@ async fn dial(
             Err(error) => return Ok(End::Run(error)),
         };
         match event {
-            elo::net::Event::Tip(tip) => log(&elo::logging::Event::Tip {
-                peer: address,
-                tip: &tip,
-            })?,
-            elo::net::Event::Block(block) => log(&elo::logging::Event::Block {
-                peer: address,
-                block: &block,
-            })?,
+            elo::net::Event::Tip(tip) => {
+                active_peer.set_synced_headers(tip.height());
+                log(&elo::logging::Event::Tip {
+                    peer: address,
+                    tip: &tip,
+                })?;
+            }
+            elo::net::Event::Block(block) => {
+                active_peer.set_synced_blocks(block.height().get());
+                log(&elo::logging::Event::Block {
+                    peer: address,
+                    block: &block,
+                })?;
+            }
         }
     }
 }

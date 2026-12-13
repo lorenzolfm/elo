@@ -109,6 +109,33 @@ impl AssumeValidState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveChainTip {
+    pub(crate) height: usize,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeadersOnlyChainTip {
+    pub(crate) height: usize,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) branch_len: std::num::NonZeroUsize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTips {
+    pub(crate) headers_only: Option<HeadersOnlyChainTip>,
+    pub(crate) active: ActiveChainTip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadStoredBlockError {
+    NotFound,
+    NoDatadir,
+    NotStored,
+    ReadFailed,
+}
+
 #[derive(Debug)]
 struct ChainInner {
     id: ChainId,
@@ -307,7 +334,7 @@ impl Chain {
     }
 
     #[cfg(test)]
-    fn open_with_storage(
+    pub(crate) fn open_with_storage(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
@@ -482,6 +509,17 @@ impl ChainView {
 
     pub(crate) fn blockchain_info(&self) -> BlockchainInfo {
         self.inner.borrow().blockchain_info()
+    }
+
+    pub(crate) fn chain_tips(&self) -> ChainTips {
+        self.inner.borrow().chain_tips()
+    }
+
+    pub(crate) fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        self.inner.borrow().read_block(hash)
     }
 }
 
@@ -1508,6 +1546,68 @@ impl ChainInner {
             chain_work: self.connected_work,
         }
     }
+
+    fn chain_tips(&self) -> ChainTips {
+        let blocks = self.connected_height();
+        let headers = self.below_tip.len();
+        assert!(blocks <= headers);
+        let headers_only =
+            std::num::NonZeroUsize::new(headers - blocks).map(|branch_len| HeadersOnlyChainTip {
+                height: headers,
+                hash: self.tip.hash(),
+                branch_len,
+            });
+        let active = ActiveChainTip {
+            height: blocks,
+            hash: self.header_at(blocks).hash(),
+        };
+        if let Some(headers_only) = headers_only {
+            assert_eq!(
+                headers_only.height,
+                active.height + headers_only.branch_len.get()
+            );
+        }
+        ChainTips {
+            headers_only,
+            active,
+        }
+    }
+
+    fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        let info = self
+            .header_info(hash)
+            .ok_or(ReadStoredBlockError::NotFound)?;
+        assert_eq!(info.hash, hash);
+        let Some(store) = &self.store else {
+            return Err(ReadStoredBlockError::NoDatadir);
+        };
+        assert_eq!(store.blocks_height(), self.connected_height());
+        let Some(height) = std::num::NonZeroUsize::new(info.height) else {
+            return Err(ReadStoredBlockError::NotStored);
+        };
+        if height.get() > store.blocks_height() {
+            return Err(ReadStoredBlockError::NotStored);
+        }
+        assert!(matches!(info.status, HeaderStatus::Connected { .. }));
+        let raw = match store.read_block(height) {
+            Ok(raw) => raw,
+            Err(
+                crate::storage::ReadBlockError::Corrupt | crate::storage::ReadBlockError::Io(_),
+            ) => return Err(ReadStoredBlockError::ReadFailed),
+        };
+        let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>() else {
+            return Err(ReadStoredBlockError::ReadFailed);
+        };
+        let mut header_input = raw_header.as_slice();
+        if crate::serialize::Decode::decode(&mut header_input) != Ok(info.header) {
+            return Err(ReadStoredBlockError::ReadFailed);
+        }
+        assert!(header_input.is_empty());
+        Ok((info, raw))
+    }
 }
 
 fn header_at<'a>(
@@ -1629,7 +1729,7 @@ impl Tip {
         hash_display(self.hash)
     }
 
-    pub(crate) fn height(&self) -> usize {
+    pub fn height(&self) -> usize {
         self.height
     }
 

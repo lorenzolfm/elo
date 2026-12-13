@@ -19,8 +19,13 @@ const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 const BATCH_REQUESTS_MAX: usize = 64;
 
+const PEERS_COUNT_MAX: usize = 128;
+
+const VERSION_PART_DIGITS_MAX: usize = 9;
+
 const RPC_INVALID_REQUEST: i64 = -32600;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
+const RPC_INTERNAL_ERROR: i64 = -32603;
 const RPC_PARSE_ERROR: i64 = -32700;
 const RPC_MISC_ERROR: i64 = -1;
 const RPC_TYPE_ERROR: i64 = -3;
@@ -28,6 +33,243 @@ const RPC_INVALID_ADDRESS_OR_KEY: i64 = -5;
 const RPC_INVALID_PARAMETER: i64 = -8;
 
 const STOP_RESULT: &str = "elo stopping";
+
+const fn parse_version_part(text: &str) -> u64 {
+    const _: () = assert!(size_of::<u8>() <= size_of::<u64>());
+    let bytes = text.as_bytes();
+    assert!(!bytes.is_empty());
+    assert!(bytes.len() <= VERSION_PART_DIGITS_MAX);
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let digit = bytes[index];
+        assert!(digit >= b'0');
+        assert!(digit <= b'9');
+        value = value * 10 + (digit - b'0') as u64;
+        index += 1;
+    }
+    value
+}
+
+const fn client_version(major: u64, minor: u64, patch: u64) -> u64 {
+    assert!(minor < 100);
+    assert!(patch < 100);
+    assert!(major <= (u64::MAX - 9_999) / 10_000);
+    major * 10_000 + minor * 100 + patch
+}
+
+const CLIENT_VERSION: u64 = client_version(
+    parse_version_part(env!("CARGO_PKG_VERSION_MAJOR")),
+    parse_version_part(env!("CARGO_PKG_VERSION_MINOR")),
+    parse_version_part(env!("CARGO_PKG_VERSION_PATCH")),
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpCategory {
+    Blockchain,
+    Control,
+    Network,
+}
+
+impl HelpCategory {
+    const fn title(self) -> &'static str {
+        match self {
+            HelpCategory::Blockchain => "Blockchain",
+            HelpCategory::Control => "Control",
+            HelpCategory::Network => "Network",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HelpEntry {
+    category: HelpCategory,
+    name: &'static str,
+    synopsis: &'static str,
+    description: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcMethod {
+    GetBestBlockHash,
+    GetBlock,
+    GetBlockchainInfo,
+    GetBlockCount,
+    GetBlockHash,
+    GetBlockHeader,
+    GetChainTips,
+    GetDifficulty,
+    Help,
+    Stop,
+    Uptime,
+    GetConnectionCount,
+    GetNetworkInfo,
+    GetPeerInfo,
+}
+
+impl RpcMethod {
+    const ALL: &[RpcMethod] = &[
+        RpcMethod::GetBestBlockHash,
+        RpcMethod::GetBlock,
+        RpcMethod::GetBlockchainInfo,
+        RpcMethod::GetBlockCount,
+        RpcMethod::GetBlockHash,
+        RpcMethod::GetBlockHeader,
+        RpcMethod::GetChainTips,
+        RpcMethod::GetDifficulty,
+        RpcMethod::Help,
+        RpcMethod::Stop,
+        RpcMethod::Uptime,
+        RpcMethod::GetConnectionCount,
+        RpcMethod::GetNetworkInfo,
+        RpcMethod::GetPeerInfo,
+    ];
+
+    const fn parse(name: &str) -> Option<RpcMethod> {
+        let mut index = 0;
+        while index < RpcMethod::ALL.len() {
+            let method = RpcMethod::ALL[index];
+            if str_eq(method.help().name, name) {
+                return Some(method);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    const fn help(self) -> HelpEntry {
+        match self {
+            RpcMethod::GetBestBlockHash => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getbestblockhash",
+                synopsis: "getbestblockhash",
+                description: "Returns the hash of the best (tip) block in the most-work fully-validated chain.",
+            },
+            RpcMethod::GetBlock => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblock",
+                synopsis: "getblock \"blockhash\" ( verbosity )",
+                description: "If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'.",
+            },
+            RpcMethod::GetBlockchainInfo => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockchaininfo",
+                synopsis: "getblockchaininfo",
+                description: "Returns an object containing various state info regarding blockchain processing.",
+            },
+            RpcMethod::GetBlockCount => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockcount",
+                synopsis: "getblockcount",
+                description: "Returns the height of the most-work fully-validated chain.",
+            },
+            RpcMethod::GetBlockHash => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockhash",
+                synopsis: "getblockhash height",
+                description: "Returns hash of block in best-block-chain at height provided.",
+            },
+            RpcMethod::GetBlockHeader => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockheader",
+                synopsis: "getblockheader \"blockhash\" ( verbose )",
+                description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
+            },
+            RpcMethod::GetChainTips => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getchaintips",
+                synopsis: "getchaintips",
+                description: "Return information about all known tips in the block tree.",
+            },
+            RpcMethod::GetDifficulty => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getdifficulty",
+                synopsis: "getdifficulty",
+                description: "Returns the proof-of-work difficulty as a multiple of the minimum difficulty.",
+            },
+            RpcMethod::Help => HelpEntry {
+                category: HelpCategory::Control,
+                name: "help",
+                synopsis: "help ( \"command\" )",
+                description: "List all commands, or get help for a specified command.",
+            },
+            RpcMethod::Stop => HelpEntry {
+                category: HelpCategory::Control,
+                name: "stop",
+                synopsis: "stop",
+                description: "Request a graceful shutdown of elo.",
+            },
+            RpcMethod::Uptime => HelpEntry {
+                category: HelpCategory::Control,
+                name: "uptime",
+                synopsis: "uptime",
+                description: "Returns the total uptime of the server in seconds.",
+            },
+            RpcMethod::GetConnectionCount => HelpEntry {
+                category: HelpCategory::Network,
+                name: "getconnectioncount",
+                synopsis: "getconnectioncount",
+                description: "Returns the number of connections to other nodes.",
+            },
+            RpcMethod::GetNetworkInfo => HelpEntry {
+                category: HelpCategory::Network,
+                name: "getnetworkinfo",
+                synopsis: "getnetworkinfo",
+                description: "Returns an object containing various state info regarding P2P networking.",
+            },
+            RpcMethod::GetPeerInfo => HelpEntry {
+                category: HelpCategory::Network,
+                name: "getpeerinfo",
+                synopsis: "getpeerinfo",
+                description: "Returns data about each connected network peer as a JSON array of objects.",
+            },
+        }
+    }
+}
+
+const fn str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn validate_methods(methods: &[RpcMethod]) {
+    let mut index = 0;
+    while index < methods.len() {
+        let entry = methods[index].help();
+        assert!(!entry.name.is_empty());
+        assert!(!entry.synopsis.is_empty());
+        assert!(!entry.description.is_empty());
+        let mut other = 0;
+        while other < index {
+            assert!(!str_eq(methods[other].help().name, entry.name));
+            other += 1;
+        }
+        if index > 0 {
+            let previous_category = methods[index - 1].help().category;
+            if previous_category as u8 != entry.category as u8 {
+                let mut earlier = 0;
+                while earlier < index {
+                    assert!(methods[earlier].help().category as u8 != entry.category as u8);
+                    earlier += 1;
+                }
+            }
+        }
+        index += 1;
+    }
+}
+
+const _: () = validate_methods(RpcMethod::ALL);
 
 #[derive(Debug)]
 struct CookieFile {
@@ -84,24 +326,93 @@ impl Drop for CookieFile {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerInfo {
+    id: u64,
+    address: std::net::SocketAddr,
+    services: crate::protocol::ServiceFlags,
+    version: i32,
+    subver: String,
+    conntime: u64,
+    time_offset: i64,
+    session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    synced_headers: Option<usize>,
+    synced_blocks: Option<usize>,
+}
+
+impl PeerInfo {
+    pub fn outbound(
+        id: u64,
+        address: std::net::SocketAddr,
+        version: &crate::protocol::Version,
+        conntime: u64,
+        session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    ) -> PeerInfo {
+        let offset = i128::from(version.timestamp()) - i128::from(conntime);
+        let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
+            .expect("clamped offset fits in i64");
+        PeerInfo {
+            id,
+            address,
+            services: version.services(),
+            version: version.version(),
+            subver: sanitize_subver(version.user_agent().as_bytes()),
+            conntime,
+            time_offset,
+            session_id,
+            synced_headers: None,
+            synced_blocks: None,
+        }
+    }
+
+    pub fn set_synced_headers(&mut self, height: usize) {
+        self.synced_headers = Some(height);
+    }
+
+    pub fn set_synced_blocks(&mut self, height: usize) {
+        assert!(self.synced_headers.is_some());
+        self.synced_blocks = Some(height);
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainView,
     cookie: CookieFile,
+    started: std::time::Instant,
+    peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stop: std::cell::Cell<bool>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("cookie", &self.cookie.path)
+            .field("stop", &self.stop.get())
+            .finish()
+    }
 }
 
 impl Server {
     pub fn start(
         chain: crate::chain::ChainView,
         cookie_path: std::path::PathBuf,
+        started: std::time::Instant,
+        peers: impl Fn() -> Vec<PeerInfo> + 'static,
     ) -> Result<Server, std::io::Error> {
         let cookie = CookieFile::create(cookie_path)?;
         Ok(Server {
             chain,
             cookie,
+            started,
+            peers: Box::new(peers),
             stop: std::cell::Cell::new(false),
         })
+    }
+
+    fn peers(&self) -> Vec<PeerInfo> {
+        let peers = (self.peers)();
+        assert!(peers.len() <= PEERS_COUNT_MAX);
+        peers
     }
 
     pub fn listen(
@@ -271,34 +582,193 @@ impl Server {
     }
 
     fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+        let Some(method) = RpcMethod::parse(method) else {
+            return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
+        };
         match method {
-            "getblockcount" => {
+            RpcMethod::GetBlockCount => {
                 require_no_params(params)?;
-                let count = u64::try_from(self.chain.block_count()).expect("usize fits in u64");
-                Ok(crate::json::Value::unsigned(count))
+                Ok(crate::json::Value::unsigned(usize_to_u64(
+                    self.chain.block_count(),
+                )))
             }
-            "getbestblockhash" => {
+            RpcMethod::GetBestBlockHash => {
                 require_no_params(params)?;
                 let hash = crate::chain::hash_display(self.chain.best_block_hash()).to_string();
                 Ok(crate::json::Value::String(hash))
             }
-            "getblockhash" => self.get_block_hash(params),
-            "getblockheader" => self.get_block_header(params),
-            "getblockchaininfo" => {
+            RpcMethod::GetBlock => self.get_block(params),
+            RpcMethod::GetBlockHash => self.get_block_hash(params),
+            RpcMethod::GetBlockHeader => self.get_block_header(params),
+            RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
                 Ok(self.get_blockchain_info())
             }
-            "stop" => {
+            RpcMethod::GetChainTips => {
+                require_no_params(params)?;
+                Ok(self.get_chain_tips())
+            }
+            RpcMethod::GetDifficulty => {
+                require_no_params(params)?;
+                Ok(self.get_difficulty())
+            }
+            RpcMethod::GetNetworkInfo => {
+                require_no_params(params)?;
+                Ok(self.get_network_info())
+            }
+            RpcMethod::GetConnectionCount => {
+                require_no_params(params)?;
+                Ok(self.get_connection_count())
+            }
+            RpcMethod::GetPeerInfo => {
+                require_no_params(params)?;
+                Ok(self.get_peer_info())
+            }
+            RpcMethod::Uptime => {
+                require_no_params(params)?;
+                Ok(self.uptime())
+            }
+            RpcMethod::Help => self.help(params),
+            RpcMethod::Stop => {
                 require_no_params(params)?;
                 self.stop.set(true);
                 Ok(crate::json::Value::String(String::from(STOP_RESULT)))
             }
-            _ => Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found")),
         }
     }
 
+    fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hash_value, verbosity_value] =
+            take_params(params, &[&["blockhash"], &["verbosity", "verbose"]])?;
+        let hash_value = hash_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
+        let Some(hash_str) = hash_value.as_str() else {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ));
+        };
+        let hash = parse_display_hash(hash_str)?;
+        let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
+        let (info, raw) = match self.chain.read_block(hash) {
+            Ok(data) => data,
+            Err(crate::chain::ReadStoredBlockError::NotFound) => {
+                return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"));
+            }
+            Err(crate::chain::ReadStoredBlockError::NoDatadir) => {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "Block not available (no datadir)",
+                ));
+            }
+            Err(crate::chain::ReadStoredBlockError::NotStored) => {
+                return Err(RpcError::new(
+                    RPC_MISC_ERROR,
+                    "Block not available (not stored)",
+                ));
+            }
+            Err(crate::chain::ReadStoredBlockError::ReadFailed) => {
+                return Err(RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    "Block data could not be read",
+                ));
+            }
+        };
+
+        if verbosity == BlockVerbosity::Hex {
+            return Ok(crate::json::Value::String(hex_lower(&raw)));
+        }
+
+        let Some(block) = crate::block::Block::decode_exact(&raw) else {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data could not be decoded",
+            ));
+        };
+        if block.header.hash() != hash {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data hash mismatch",
+            ));
+        }
+        let Some(transactions) = &block.transactions else {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data has no transactions",
+            ));
+        };
+        let Some(coinbase_in) = transactions.first.coinbase_input() else {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data has no coinbase input",
+            ));
+        };
+        if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
+            && usize_to_u64(transactions.len()) != u64::from(tx_count.get())
+        {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data transaction count mismatch",
+            ));
+        }
+
+        let stripped_size = block.size_without_witness();
+        let size = block.size_with_witness();
+        let weight = block.weight();
+        assert_eq!(size, raw.len());
+
+        let mut coinbase_fields = Vec::with_capacity(5);
+        coinbase_fields.push((
+            String::from("version"),
+            crate::json::Value::unsigned(u64::from(transactions.first.version())),
+        ));
+        coinbase_fields.push((
+            String::from("locktime"),
+            crate::json::Value::unsigned(u64::from(transactions.first.lock_time().to_u32())),
+        ));
+        coinbase_fields.push((
+            String::from("sequence"),
+            crate::json::Value::unsigned(u64::from(coinbase_in.sequence)),
+        ));
+        coinbase_fields.push((
+            String::from("coinbase"),
+            crate::json::Value::String(hex_lower(&coinbase_in.script_sig)),
+        ));
+        if let Some(witness_item) = coinbase_in.witness.single_item() {
+            coinbase_fields.push((
+                String::from("witness"),
+                crate::json::Value::String(hex_lower(witness_item)),
+            ));
+        }
+
+        let txids: Vec<crate::json::Value> = transactions
+            .iter()
+            .map(|tx| crate::json::Value::String(crate::chain::hash_display(tx.txid()).to_string()))
+            .collect();
+
+        let mut fields = header_fields(info);
+        fields.push((
+            String::from("strippedsize"),
+            crate::json::Value::unsigned(usize_to_u64(stripped_size)),
+        ));
+        fields.push((
+            String::from("size"),
+            crate::json::Value::unsigned(usize_to_u64(size)),
+        ));
+        fields.push((
+            String::from("weight"),
+            crate::json::Value::unsigned(usize_to_u64(weight)),
+        ));
+        fields.push((
+            String::from("coinbase_tx"),
+            crate::json::Value::Object(coinbase_fields),
+        ));
+        fields.push((String::from("tx"), crate::json::Value::Array(txids)));
+        Ok(crate::json::Value::Object(fields))
+    }
+
     fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [height_value] = take_params(params, &["height"])?;
+        let [height_value] = take_params(params, &[&["height"]])?;
         let height_value = height_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: height"))?;
         let Some(height) = height_value.as_i64() else {
@@ -317,7 +787,7 @@ impl Server {
     }
 
     fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [hash_value, verbose_value] = take_params(params, &["blockhash", "verbose"])?;
+        let [hash_value, verbose_value] = take_params(params, &[&["blockhash"], &["verbose"]])?;
         let hash_value = hash_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
         let Some(hash_str) = hash_value.as_str() else {
@@ -345,89 +815,7 @@ impl Server {
             return Ok(crate::json::Value::String(hex_lower(&raw)));
         }
 
-        let (confirmations, tx_count, next_hash) = match info.status {
-            crate::chain::HeaderStatus::Connected {
-                confirmations,
-                tx_count,
-                next_hash,
-            } => (
-                crate::json::Value::unsigned(confirmations.get()),
-                tx_count.get(),
-                next_hash,
-            ),
-            crate::chain::HeaderStatus::Unconnected => (crate::json::Value::integer(-1), 0, None),
-        };
-
-        let mut fields = Vec::with_capacity(16);
-        fields.push((
-            String::from("hash"),
-            crate::json::Value::String(crate::chain::hash_display(info.hash).to_string()),
-        ));
-        fields.push((String::from("confirmations"), confirmations));
-        fields.push((
-            String::from("height"),
-            crate::json::Value::unsigned(u64::try_from(info.height).expect("usize fits in u64")),
-        ));
-        fields.push((
-            String::from("version"),
-            crate::json::Value::integer(i64::from(info.header.version)),
-        ));
-        fields.push((
-            String::from("versionHex"),
-            crate::json::Value::String(format!(
-                "{:08x}",
-                u32::from_ne_bytes(info.header.version.to_ne_bytes())
-            )),
-        ));
-        fields.push((
-            String::from("merkleroot"),
-            crate::json::Value::String(hex_lower_reversed(&info.header.merkle_root)),
-        ));
-        fields.push((
-            String::from("time"),
-            crate::json::Value::unsigned(u64::from(info.header.time)),
-        ));
-        fields.push((
-            String::from("mediantime"),
-            crate::json::Value::unsigned(u64::from(info.median_time)),
-        ));
-        fields.push((
-            String::from("nonce"),
-            crate::json::Value::unsigned(u64::from(info.header.nonce)),
-        ));
-        fields.push((
-            String::from("bits"),
-            crate::json::Value::String(format!("{:08x}", info.header.bits)),
-        ));
-        fields.push((
-            String::from("target"),
-            crate::json::Value::String(hex_lower(&info.target)),
-        ));
-        fields.push((
-            String::from("difficulty"),
-            crate::json::Value::float(crate::pow::difficulty(info.header.bits)),
-        ));
-        fields.push((
-            String::from("chainwork"),
-            crate::json::Value::String(info.chain_work.to_string()),
-        ));
-        fields.push((
-            String::from("nTx"),
-            crate::json::Value::unsigned(u64::from(tx_count)),
-        ));
-        if let Some(prev) = info.prev_hash {
-            fields.push((
-                String::from("previousblockhash"),
-                crate::json::Value::String(crate::chain::hash_display(prev).to_string()),
-            ));
-        }
-        if let Some(next) = next_hash {
-            fields.push((
-                String::from("nextblockhash"),
-                crate::json::Value::String(crate::chain::hash_display(next).to_string()),
-            ));
-        }
-        Ok(crate::json::Value::Object(fields))
+        Ok(crate::json::Value::Object(header_fields(info)))
     }
 
     fn get_blockchain_info(&self) -> crate::json::Value {
@@ -439,15 +827,11 @@ impl Server {
             ),
             (
                 String::from("blocks"),
-                crate::json::Value::unsigned(
-                    u64::try_from(info.blocks).expect("usize fits in u64"),
-                ),
+                crate::json::Value::unsigned(usize_to_u64(info.blocks)),
             ),
             (
                 String::from("headers"),
-                crate::json::Value::unsigned(
-                    u64::try_from(info.headers).expect("usize fits in u64"),
-                ),
+                crate::json::Value::unsigned(usize_to_u64(info.headers)),
             ),
             (
                 String::from("bestblockhash"),
@@ -486,6 +870,495 @@ impl Server {
             ),
         ])
     }
+
+    fn get_chain_tips(&self) -> crate::json::Value {
+        let tips = self.chain.chain_tips();
+        let mut items = Vec::with_capacity(2);
+        if let Some(headers_only) = tips.headers_only {
+            items.push(chain_tip_json(
+                headers_only.height,
+                headers_only.hash,
+                headers_only.branch_len.get(),
+                "headers-only",
+            ));
+        }
+        items.push(chain_tip_json(
+            tips.active.height,
+            tips.active.hash,
+            0,
+            "active",
+        ));
+        crate::json::Value::Array(items)
+    }
+
+    fn get_difficulty(&self) -> crate::json::Value {
+        let info = self.chain.blockchain_info();
+        crate::json::Value::float(crate::pow::difficulty(info.bits))
+    }
+
+    fn get_connection_count(&self) -> crate::json::Value {
+        crate::json::Value::unsigned(usize_to_u64(self.peers().len()))
+    }
+
+    fn get_network_info(&self) -> crate::json::Value {
+        let connections = usize_to_u64(self.peers().len());
+        let local_services = crate::protocol::ServiceFlags::NONE;
+        let networks = [
+            ("ipv4", false, true),
+            ("ipv6", false, true),
+            ("onion", true, false),
+            ("i2p", true, false),
+            ("cjdns", true, false),
+        ]
+        .into_iter()
+        .map(|(name, limited, reachable)| {
+            crate::json::Value::Object(vec![
+                (
+                    String::from("name"),
+                    crate::json::Value::String(String::from(name)),
+                ),
+                (String::from("limited"), crate::json::Value::Bool(limited)),
+                (
+                    String::from("reachable"),
+                    crate::json::Value::Bool(reachable),
+                ),
+                (
+                    String::from("proxy"),
+                    crate::json::Value::String(String::new()),
+                ),
+                (
+                    String::from("proxy_randomize_credentials"),
+                    crate::json::Value::Bool(false),
+                ),
+            ])
+        })
+        .collect();
+        crate::json::Value::Object(vec![
+            (
+                String::from("version"),
+                crate::json::Value::unsigned(CLIENT_VERSION),
+            ),
+            (
+                String::from("subversion"),
+                crate::json::Value::String(String::from(crate::protocol::USER_AGENT_ELO)),
+            ),
+            (
+                String::from("protocolversion"),
+                crate::json::Value::integer(i64::from(crate::protocol::PROTOCOL_VERSION)),
+            ),
+            (
+                String::from("localservices"),
+                crate::json::Value::String(format!("{:016x}", local_services)),
+            ),
+            (
+                String::from("localservicesnames"),
+                service_flag_names_json(local_services),
+            ),
+            (String::from("localrelay"), crate::json::Value::Bool(false)),
+            (String::from("timeoffset"), crate::json::Value::integer(0)),
+            (
+                String::from("networkactive"),
+                crate::json::Value::Bool(true),
+            ),
+            (
+                String::from("connections"),
+                crate::json::Value::unsigned(connections),
+            ),
+            (
+                String::from("connections_in"),
+                crate::json::Value::unsigned(0),
+            ),
+            (
+                String::from("connections_out"),
+                crate::json::Value::unsigned(connections),
+            ),
+            (
+                String::from("networks"),
+                crate::json::Value::Array(networks),
+            ),
+            (
+                String::from("localaddresses"),
+                crate::json::Value::Array(Vec::new()),
+            ),
+            (
+                String::from("warnings"),
+                crate::json::Value::Array(Vec::new()),
+            ),
+        ])
+    }
+
+    fn get_peer_info(&self) -> crate::json::Value {
+        let items = self
+            .peers()
+            .into_iter()
+            .map(|peer| {
+                let synced_headers = match peer.synced_headers {
+                    Some(height) => crate::json::Value::unsigned(usize_to_u64(height)),
+                    None => crate::json::Value::integer(-1),
+                };
+                let synced_blocks = match peer.synced_blocks {
+                    Some(height) => crate::json::Value::unsigned(usize_to_u64(height)),
+                    None => crate::json::Value::integer(-1),
+                };
+                let (transport_protocol_type, session_id) = match peer.session_id {
+                    Some(session_id) => ("v2", hex_lower(&session_id)),
+                    None => ("v1", String::new()),
+                };
+                crate::json::Value::Object(vec![
+                    (String::from("id"), crate::json::Value::unsigned(peer.id)),
+                    (
+                        String::from("addr"),
+                        crate::json::Value::String(peer.address.to_string()),
+                    ),
+                    (
+                        String::from("network"),
+                        crate::json::Value::String(String::from(ip_network_name(
+                            peer.address.ip(),
+                        ))),
+                    ),
+                    (
+                        String::from("services"),
+                        crate::json::Value::String(format!("{:016x}", peer.services)),
+                    ),
+                    (
+                        String::from("servicesnames"),
+                        service_flag_names_json(peer.services),
+                    ),
+                    (String::from("relaytxes"), crate::json::Value::Bool(false)),
+                    (
+                        String::from("conntime"),
+                        crate::json::Value::unsigned(peer.conntime),
+                    ),
+                    (
+                        String::from("timeoffset"),
+                        crate::json::Value::integer(peer.time_offset),
+                    ),
+                    (
+                        String::from("version"),
+                        crate::json::Value::integer(i64::from(peer.version)),
+                    ),
+                    (
+                        String::from("subver"),
+                        crate::json::Value::String(peer.subver),
+                    ),
+                    (String::from("inbound"), crate::json::Value::Bool(false)),
+                    (String::from("synced_headers"), synced_headers),
+                    (String::from("synced_blocks"), synced_blocks),
+                    (
+                        String::from("connection_type"),
+                        crate::json::Value::String(String::from("block-relay-only")),
+                    ),
+                    (
+                        String::from("transport_protocol_type"),
+                        crate::json::Value::String(String::from(transport_protocol_type)),
+                    ),
+                    (
+                        String::from("session_id"),
+                        crate::json::Value::String(session_id),
+                    ),
+                ])
+            })
+            .collect();
+        crate::json::Value::Array(items)
+    }
+
+    fn uptime(&self) -> crate::json::Value {
+        crate::json::Value::unsigned(self.started.elapsed().as_secs())
+    }
+
+    fn help(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [command_value] = take_params(params, &[&["command"]])?;
+        let command = match command_value.as_ref() {
+            None => "",
+            Some(value) if value.is_null() => "",
+            Some(value) => value.as_str().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
+            })?,
+        };
+        if command.is_empty() {
+            let mut out = String::new();
+            let mut current_category: Option<HelpCategory> = None;
+            for &method in RpcMethod::ALL {
+                let entry = method.help();
+                if current_category != Some(entry.category) {
+                    if current_category.is_some() {
+                        out.push('\n');
+                    }
+                    current_category = Some(entry.category);
+                    let written = writeln!(out, "== {} ==", entry.category.title());
+                    assert!(written.is_ok());
+                }
+                let written = writeln!(out, "{}", entry.synopsis);
+                assert!(written.is_ok());
+            }
+            if out.ends_with('\n') {
+                out.pop();
+            }
+            return Ok(crate::json::Value::String(out));
+        }
+        if let Some(method) = RpcMethod::parse(command) {
+            let entry = method.help();
+            return Ok(crate::json::Value::String(format!(
+                "{}\n\n{}",
+                entry.synopsis, entry.description
+            )));
+        }
+        Ok(crate::json::Value::String(format!(
+            "help: unknown command: {command}"
+        )))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockVerbosity {
+    Hex,
+    Json,
+}
+
+fn parse_block_verbosity(value: Option<&crate::json::Value>) -> Result<BlockVerbosity, RpcError> {
+    let Some(value) = value else {
+        return Ok(BlockVerbosity::Json);
+    };
+    if value.is_null() {
+        return Ok(BlockVerbosity::Json);
+    }
+    if let Some(flag) = value.as_bool() {
+        return Ok(if flag {
+            BlockVerbosity::Json
+        } else {
+            BlockVerbosity::Hex
+        });
+    }
+    let Some(level) = value.as_i64() else {
+        return Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "JSON value is not an integer as expected",
+        ));
+    };
+    match level {
+        0 => Ok(BlockVerbosity::Hex),
+        1 => Ok(BlockVerbosity::Json),
+        _ => Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "Verbosity must be 0 or 1",
+        )),
+    }
+}
+
+fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
+    let (confirmations, tx_count, next_hash) = match info.status {
+        crate::chain::HeaderStatus::Connected {
+            confirmations,
+            tx_count,
+            next_hash,
+        } => (
+            crate::json::Value::unsigned(confirmations.get()),
+            tx_count.get(),
+            next_hash,
+        ),
+        crate::chain::HeaderStatus::Unconnected => (crate::json::Value::integer(-1), 0, None),
+    };
+
+    let mut fields = Vec::with_capacity(21);
+    fields.push((
+        String::from("hash"),
+        crate::json::Value::String(crate::chain::hash_display(info.hash).to_string()),
+    ));
+    fields.push((String::from("confirmations"), confirmations));
+    fields.push((
+        String::from("height"),
+        crate::json::Value::unsigned(usize_to_u64(info.height)),
+    ));
+    fields.push((
+        String::from("version"),
+        crate::json::Value::integer(i64::from(info.header.version)),
+    ));
+    fields.push((
+        String::from("versionHex"),
+        crate::json::Value::String(format!(
+            "{:08x}",
+            u32::from_ne_bytes(info.header.version.to_ne_bytes())
+        )),
+    ));
+    fields.push((
+        String::from("merkleroot"),
+        crate::json::Value::String(hex_lower_reversed(&info.header.merkle_root)),
+    ));
+    fields.push((
+        String::from("time"),
+        crate::json::Value::unsigned(u64::from(info.header.time)),
+    ));
+    fields.push((
+        String::from("mediantime"),
+        crate::json::Value::unsigned(u64::from(info.median_time)),
+    ));
+    fields.push((
+        String::from("nonce"),
+        crate::json::Value::unsigned(u64::from(info.header.nonce)),
+    ));
+    fields.push((
+        String::from("bits"),
+        crate::json::Value::String(format!("{:08x}", info.header.bits)),
+    ));
+    fields.push((
+        String::from("target"),
+        crate::json::Value::String(hex_lower(&info.target)),
+    ));
+    fields.push((
+        String::from("difficulty"),
+        crate::json::Value::float(crate::pow::difficulty(info.header.bits)),
+    ));
+    fields.push((
+        String::from("chainwork"),
+        crate::json::Value::String(info.chain_work.to_string()),
+    ));
+    fields.push((
+        String::from("nTx"),
+        crate::json::Value::unsigned(u64::from(tx_count)),
+    ));
+    if let Some(prev) = info.prev_hash {
+        fields.push((
+            String::from("previousblockhash"),
+            crate::json::Value::String(crate::chain::hash_display(prev).to_string()),
+        ));
+    }
+    if let Some(next) = next_hash {
+        fields.push((
+            String::from("nextblockhash"),
+            crate::json::Value::String(crate::chain::hash_display(next).to_string()),
+        ));
+    }
+    fields
+}
+
+fn chain_tip_json(
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+    branch_len: usize,
+    status: &'static str,
+) -> crate::json::Value {
+    crate::json::Value::Object(vec![
+        (
+            String::from("height"),
+            crate::json::Value::unsigned(usize_to_u64(height)),
+        ),
+        (
+            String::from("hash"),
+            crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
+        ),
+        (
+            String::from("branchlen"),
+            crate::json::Value::unsigned(usize_to_u64(branch_len)),
+        ),
+        (
+            String::from("status"),
+            crate::json::Value::String(String::from(status)),
+        ),
+    ])
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    const _: () = assert!(size_of::<usize>() <= size_of::<u64>());
+    u64::try_from(value).expect("usize fits in u64")
+}
+
+fn service_flag_names_json(services: crate::protocol::ServiceFlags) -> crate::json::Value {
+    let bits = services.bits();
+    let count = usize::try_from(bits.count_ones()).expect("u32 fits in usize");
+    let mut names = Vec::with_capacity(count);
+    for bit in 0_u32..u64::BITS {
+        if bits & (1_u64 << bit) != 0 {
+            let name = match bit {
+                0 => String::from("NETWORK"),
+                2 => String::from("BLOOM"),
+                3 => String::from("WITNESS"),
+                6 => String::from("COMPACT_FILTERS"),
+                10 => String::from("NETWORK_LIMITED"),
+                11 => String::from("P2P_V2"),
+                _ => format!("UNKNOWN[2^{bit}]"),
+            };
+            names.push(crate::json::Value::String(name));
+        }
+    }
+    assert_eq!(names.len(), count);
+    crate::json::Value::Array(names)
+}
+
+fn sanitize_subver(bytes: &[u8]) -> String {
+    assert!(bytes.len() <= crate::protocol::USER_AGENT_LENGTH_MAX);
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if matches!(
+            byte,
+            b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b'0'..=b'9'
+                | b' '
+                | b'.'
+                | b','
+                | b';'
+                | b'-'
+                | b'_'
+                | b'/'
+                | b':'
+                | b'?'
+                | b'@'
+                | b'('
+                | b')'
+        ) {
+            out.push(char::from(byte));
+        }
+    }
+    assert!(out.len() <= bytes.len());
+    out
+}
+
+fn ip_network_name(ip: std::net::IpAddr) -> &'static str {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            if ipv4_is_routable(v4) {
+                "ipv4"
+            } else {
+                "not_publicly_routable"
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if ipv6_is_routable(v6) {
+                "ipv6"
+            } else {
+                "not_publicly_routable"
+            }
+        }
+    }
+}
+
+fn ipv4_is_routable(ip: std::net::Ipv4Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        [0, ..]
+            | [10, ..]
+            | [100, 64..=127, ..]
+            | [127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 2, _]
+            | [192, 168, ..]
+            | [198, 18..=19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            | [255, 255, 255, 255]
+    )
+}
+
+fn ipv6_is_routable(ip: std::net::Ipv6Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 | 1]
+            | [0x20, 0x01, 0x0d, 0xb8, ..]
+            | [0x20, 0x01, 0x00, 0x10..=0x2f, ..]
+            | [0xfc | 0xfd, ..]
+            | [0xfe, 0x80, 0, 0, 0, 0, 0, 0, ..]
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,8 +1519,9 @@ fn require_no_params(params: Params) -> Result<(), RpcError> {
 
 fn take_params<const N: usize>(
     params: Params,
-    names: &[&str; N],
+    names: &[&[&str]; N],
 ) -> Result<[Option<crate::json::Value>; N], RpcError> {
+    assert!(names.iter().all(|aliases| !aliases.is_empty()));
     let mut slots: [Option<crate::json::Value>; N] = std::array::from_fn(|_| None);
     match params {
         Params::Positional(values) => {
@@ -660,12 +1534,16 @@ fn take_params<const N: usize>(
         }
         Params::Named(entries) => {
             for (key, value) in entries {
-                let Some(index) = names.iter().position(|&name| name == key) else {
+                let Some(index) = names
+                    .iter()
+                    .position(|aliases| aliases.contains(&key.as_str()))
+                else {
                     return Err(RpcError::new(
                         RPC_INVALID_PARAMETER,
                         format!("Unknown named parameter {key}"),
                     ));
                 };
+                assert!(index < N);
                 if slots[index].is_some() {
                     return Err(RpcError::new(
                         RPC_INVALID_PARAMETER,
@@ -874,6 +1752,8 @@ pub(crate) mod fuzz {
                     path: std::path::PathBuf::new(),
                     credentials: String::from(FUZZ_CREDENTIALS),
                 },
+                started: std::time::Instant::now(),
+                peers: Box::new(Vec::new),
                 stop: std::cell::Cell::new(false),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
@@ -1184,6 +2064,13 @@ mod tests {
         (chain, block)
     }
 
+    fn start_server(
+        chain: &crate::chain::Chain,
+        path: std::path::PathBuf,
+    ) -> Result<super::Server, std::io::Error> {
+        super::Server::start(chain.view(), path, std::time::Instant::now(), Vec::new)
+    }
+
     fn post(server: &super::Server, auth: Option<&str>, body: &str) -> crate::http::Response {
         server.answer(crate::http::Request {
             method: "POST",
@@ -1266,7 +2153,7 @@ mod tests {
         let path = temp_cookie("perms");
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         {
-            let server = super::Server::start(chain.view(), path.clone()).unwrap();
+            let server = start_server(&chain, path.clone()).unwrap();
             let contents = std::fs::read_to_string(&path).unwrap();
             assert_eq!(contents, server.cookie.credentials);
             let secret = contents.strip_prefix("__cookie__:").unwrap();
@@ -1286,7 +2173,7 @@ mod tests {
     fn http_method_path_and_auth_are_checked() {
         let path = temp_cookie("auth");
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-        let server = super::Server::start(chain.view(), path).unwrap();
+        let server = start_server(&chain, path).unwrap();
 
         assert_eq!(
             server.answer(crate::http::Request {
@@ -1342,7 +2229,7 @@ mod tests {
     fn rpc_methods_return_chain_state_and_errors() {
         let path = temp_cookie("methods");
         let (mut chain, block_1) = chain_with_connected_block();
-        let server = super::Server::start(chain.view(), path).unwrap();
+        let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())
@@ -1507,7 +2394,7 @@ mod tests {
     fn jsonrpc_v1_errors_batch_and_notifications_follow_protocol() {
         let path = temp_cookie("proto");
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-        let server = super::Server::start(chain.view(), path).unwrap();
+        let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())
@@ -1594,7 +2481,7 @@ mod tests {
     fn param_validation_request_edge_cases_and_batch_limits_are_enforced() {
         let path = temp_cookie("edges");
         let (chain, block_1) = chain_with_connected_block();
-        let server = super::Server::start(chain.view(), path).unwrap();
+        let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())
@@ -1869,7 +2756,7 @@ mod tests {
         std::fs::write(&tmp_path, b"stale").unwrap();
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         {
-            let server = super::Server::start(chain.view(), path.clone()).unwrap();
+            let server = start_server(&chain, path.clone()).unwrap();
             assert!(!tmp_path.exists());
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
@@ -1883,7 +2770,7 @@ mod tests {
         dir_tmp_os.push(".tmp");
         let dir_tmp_path = std::path::PathBuf::from(dir_tmp_os);
         std::fs::create_dir(&dir_tmp_path).unwrap();
-        let dir_error = super::Server::start(chain.view(), dir_tmp).unwrap_err();
+        let dir_error = start_server(&chain, dir_tmp).unwrap_err();
         assert!(
             matches!(
                 dir_error.kind(),
@@ -1898,7 +2785,7 @@ mod tests {
         target_tmp_os.push(".tmp");
         let target_tmp_path = std::path::PathBuf::from(target_tmp_os);
         std::fs::create_dir(&target_dir).unwrap();
-        assert!(super::Server::start(chain.view(), target_dir.clone()).is_err());
+        assert!(start_server(&chain, target_dir.clone()).is_err());
         assert!(!target_tmp_path.exists());
         std::fs::remove_dir(&target_dir).unwrap();
     }
@@ -1913,7 +2800,7 @@ mod tests {
         runtime.block_on(async {
             let path = temp_cookie("serve");
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let server = super::Server::start(chain.view(), path).unwrap();
+            let server = start_server(&chain, path).unwrap();
             let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             let auth = format!(
@@ -1982,5 +2869,830 @@ mod tests {
             })
             .await;
         });
+    }
+
+    fn build_checked_raw_block(
+        chain: &crate::chain::Chain,
+        height: usize,
+        prev: bitcoin_hashes::sha256d::Hash,
+        time: u32,
+        coinbase: crate::transaction::Transaction,
+        rest: Vec<crate::transaction::Transaction>,
+    ) -> (crate::block::Block, crate::block::CheckedBlock, Vec<u8>) {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let txids: Vec<[u8; 32]> = std::iter::once(&coinbase)
+            .chain(&rest)
+            .map(|tx| tx.txid().to_byte_array())
+            .collect();
+        let merkle_root = crate::merkle::root(txids).hash;
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev,
+            merkle_root,
+            time,
+            ..genesis
+        });
+        let block = crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest,
+            }),
+        };
+        let mut raw = Vec::new();
+        crate::serialize::Encode::encode(&block, &mut raw);
+        let position = chain
+            .block_position(std::num::NonZeroUsize::new(height).unwrap())
+            .unwrap();
+        let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
+        (block, checked, raw)
+    }
+
+    fn stored_chain_with_two_blocks() -> (
+        crate::chain::Chain,
+        crate::storage::test_support::SharedSimStorage,
+        crate::block::Block,
+        Vec<u8>,
+        crate::block::Block,
+        Vec<u8>,
+    ) {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(storage.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+
+        let mut script_sig_1 = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig_1.extend_from_slice(&[0x01, 0x02]);
+        let coinbase_1 = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: script_sig_1,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: coinbase_1.txid().to_byte_array(),
+            time: genesis.time + 10,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_1]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let (block_1, checked_1, raw_1) = build_checked_raw_block(
+            &chain,
+            1,
+            genesis.hash(),
+            genesis.time + 10,
+            coinbase_1,
+            Vec::new(),
+        );
+        assert_eq!(block_1.header, header_1);
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+
+        let mut script_sig_2 =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(2).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig_2.push(0x02);
+        let witness_nonce = [0xab_u8; 32];
+        let mut witness_bytes = Vec::new();
+        crate::serialize::Encode::encode(&1_u8, &mut witness_bytes);
+        crate::serialize::Encode::encode(&32_u8, &mut witness_bytes);
+        witness_bytes.extend_from_slice(&witness_nonce);
+        let mut witness_slice = witness_bytes.as_slice();
+        let coinbase_witness: crate::transaction::Witness =
+            crate::serialize::Decode::decode(&mut witness_slice).unwrap();
+        assert!(witness_slice.is_empty());
+
+        let wtxid_root = [0_u8; 32];
+        let mut commit_preimage = [0_u8; 64];
+        commit_preimage[..32].copy_from_slice(&wtxid_root);
+        commit_preimage[32..].copy_from_slice(&witness_nonce);
+        let commit_hash = bitcoin_hashes::sha256d::Hash::hash(&commit_preimage);
+        let mut commit_script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+        commit_script.extend_from_slice(commit_hash.as_byte_array());
+
+        let coinbase_2 = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: script_sig_2,
+                sequence: 0xffff_fffe,
+                witness: coinbase_witness,
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: commit_script,
+                },
+            ],
+            1,
+        )
+        .unwrap();
+        let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_1.header.hash(),
+            merkle_root: coinbase_2.txid().to_byte_array(),
+            time: genesis.time + 20,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_2]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let (block_2, checked_2, raw_2) = build_checked_raw_block(
+            &chain,
+            2,
+            block_1.header.hash(),
+            genesis.time + 20,
+            coinbase_2,
+            Vec::new(),
+        );
+        assert_eq!(block_2.header, header_2);
+        chain.connect_blocks(&checked_2, &[]).unwrap();
+
+        (chain, storage, block_1, raw_1, block_2, raw_2)
+    }
+
+    #[test]
+    fn getblock_reads_stored_blocks_and_handles_verbosity_and_errors() {
+        let path = temp_cookie("getblock");
+        let (mut chain, storage, block_1, raw_1, block_2, raw_2) = stored_chain_with_two_blocks();
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let genesis_hash =
+            crate::chain::hash_display(crate::chainparams::Network::Regtest.genesis().hash())
+                .to_string();
+        let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let hash_2 = crate::chain::hash_display(block_2.header.hash()).to_string();
+
+        for request in [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{hash_1}",0]}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{hash_1}",false]}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":{{"blockhash":"{hash_1}","verbosity":0}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":{{"blockhash":"{hash_1}","verbose":false}}}}"#
+            ),
+        ] {
+            let reply = call(&request);
+            assert_eq!(
+                field(&reply, "result").as_str(),
+                Some(super::hex_lower(&raw_1).as_str()),
+                "{request}"
+            );
+        }
+
+        for request in [
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"getblock","params":["{hash_1}"]}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"getblock","params":["{hash_1}",null]}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"getblock","params":["{hash_1}",1]}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"getblock","params":["{hash_1}",true]}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"getblock","params":{{"blockhash":"{hash_1}","verbosity":1}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"getblock","params":{{"blockhash":"{hash_1}","verbose":true}}}}"#
+            ),
+        ] {
+            let reply = call(&request);
+            let obj = field(&reply, "result");
+            assert_eq!(field(obj, "hash").as_str(), Some(hash_1.as_str()));
+            assert_eq!(field(obj, "confirmations").as_i64(), Some(2));
+            assert_eq!(field(obj, "height").as_i64(), Some(1));
+            assert_eq!(
+                field(obj, "size").as_i64(),
+                Some(i64::try_from(raw_1.len()).unwrap())
+            );
+            assert_eq!(
+                field(obj, "strippedsize").as_i64(),
+                Some(i64::try_from(raw_1.len()).unwrap())
+            );
+            assert_eq!(
+                field(obj, "weight").as_i64(),
+                Some(i64::try_from(raw_1.len() * 4).unwrap())
+            );
+            assert_eq!(
+                field(obj, "previousblockhash").as_str(),
+                Some(genesis_hash.as_str())
+            );
+            assert_eq!(field(obj, "nextblockhash").as_str(), Some(hash_2.as_str()));
+            let cb = field(obj, "coinbase_tx");
+            assert_eq!(field(cb, "version").as_i64(), Some(1));
+            assert_eq!(field(cb, "locktime").as_i64(), Some(0));
+            assert_eq!(field(cb, "sequence").as_i64(), Some(i64::from(u32::MAX)));
+            assert_eq!(field(cb, "coinbase").as_str(), Some("510102"));
+            assert!(!has_field(cb, "witness"));
+            let crate::json::Value::Array(txs) = field(obj, "tx") else {
+                panic!("tx is not array");
+            };
+            assert_eq!(txs.len(), 1);
+            let expected_txid =
+                crate::chain::hash_display(block_1.transactions.as_ref().unwrap().first.txid())
+                    .to_string();
+            assert_eq!(txs[0].as_str(), Some(expected_txid.as_str()));
+        }
+
+        let b2_reply = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{hash_2}",1]}}"#
+        ));
+        let b2 = field(&b2_reply, "result");
+        let b2_size = i64::try_from(raw_2.len()).unwrap();
+        let b2_stripped = i64::try_from(block_2.size_without_witness()).unwrap();
+        assert!(b2_stripped < b2_size);
+        assert_eq!(field(b2, "size").as_i64(), Some(b2_size));
+        assert_eq!(field(b2, "strippedsize").as_i64(), Some(b2_stripped));
+        assert_eq!(
+            field(b2, "weight").as_i64(),
+            Some(b2_stripped * 3 + b2_size)
+        );
+        let cb2 = field(b2, "coinbase_tx");
+        assert_eq!(field(cb2, "version").as_i64(), Some(2));
+        assert_eq!(field(cb2, "locktime").as_i64(), Some(1));
+        assert_eq!(
+            field(cb2, "sequence").as_i64(),
+            Some(i64::from(0xffff_fffe_u32))
+        );
+        assert_eq!(field(cb2, "coinbase").as_str(), Some("5202"));
+        assert_eq!(
+            field(cb2, "witness").as_str(),
+            Some("ab".repeat(32).as_str())
+        );
+        assert!(!has_field(b2, "nextblockhash"));
+
+        let genesis_err = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"getblock","params":["{genesis_hash}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&genesis_err, "error"), "code").as_i64(),
+            Some(-1)
+        );
+
+        let header_3 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_2.header.hash(),
+            merkle_root: [0x33; 32],
+            time: block_2.header.time + 10,
+            ..block_2.header
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_3]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let hash_3 = crate::chain::hash_display(header_3.hash()).to_string();
+        let unstored_err = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"getblock","params":["{hash_3}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&unstored_err, "error"), "code").as_i64(),
+            Some(-1)
+        );
+
+        for (params, expected_code) in [
+            ("[]".to_owned(), -1),
+            (format!("[\"{hash_1}\",1,2]"), -1),
+            ("[123]".to_owned(), -3),
+            (format!("[\"{hash_1}\",\"1\"]"), -3),
+            (format!("[\"{hash_1}\",1.5]"), -3),
+            (format!("[\"{hash_1}\",-1]"), -8),
+            (format!("[\"{hash_1}\",2]"), -8),
+            ("[\"abcd\"]".to_owned(), -8),
+            (
+                format!("{{\"blockhash\":\"{hash_1}\",\"verbosity\":0,\"verbose\":false}}"),
+                -8,
+            ),
+            (format!("[\"{}\"]", "0".repeat(64)), -5),
+        ] {
+            let err = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"getblock","params":{params}}}"#
+            ));
+            assert_eq!(
+                field(field(&err, "error"), "code").as_i64(),
+                Some(expected_code),
+                "getblock {params}"
+            );
+        }
+
+        storage
+            .disk()
+            .corrupt_bit(crate::storage::FileId::BlockSegment(0), 0, 0);
+        let corrupt_err = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"getblock","params":["{hash_1}",0]}}"#
+        ));
+        assert_eq!(
+            field(field(&corrupt_err, "error"), "code").as_i64(),
+            Some(-32603)
+        );
+
+        let no_datadir_path = temp_cookie("getblock-nodatadir");
+        let (mem_chain, mem_block) = chain_with_connected_block();
+        let mem_server = start_server(&mem_chain, no_datadir_path).unwrap();
+        let mem_auth = format!(
+            "Basic {}",
+            encode_base64(mem_server.cookie.credentials.as_bytes())
+        );
+        let mem_hash = crate::chain::hash_display(mem_block.header.hash()).to_string();
+        let no_datadir = ok_json(post(
+            &mem_server,
+            Some(&mem_auth),
+            &format!(r#"{{"jsonrpc":"2.0","id":8,"method":"getblock","params":["{mem_hash}"]}}"#),
+        ));
+        assert_eq!(
+            field(field(&no_datadir, "error"), "code").as_i64(),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn getchaintips_and_getdifficulty_reflect_active_and_headers_only_tips() {
+        let path = temp_cookie("tips");
+        let (mut chain, block_1) = chain_with_connected_block();
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
+
+        let tips_reply = call(r#"{"jsonrpc":"2.0","id":1,"method":"getchaintips","params":[]}"#);
+        let crate::json::Value::Array(tips) = field(&tips_reply, "result") else {
+            panic!("expected array");
+        };
+        assert_eq!(tips.len(), 1);
+        assert_eq!(field(&tips[0], "height").as_i64(), Some(1));
+        assert_eq!(field(&tips[0], "hash").as_str(), Some(hash_1.as_str()));
+        assert_eq!(field(&tips[0], "branchlen").as_i64(), Some(0));
+        assert_eq!(field(&tips[0], "status").as_str(), Some("active"));
+
+        let diff_reply = call(r#"{"jsonrpc":"2.0","id":2,"method":"getdifficulty","params":[]}"#);
+        let diff: f64 = match field(&diff_reply, "result") {
+            crate::json::Value::Number(number) => number.as_str().parse().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!((diff - crate::pow::difficulty(block_1.header.bits)).abs() < 1e-24);
+
+        let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_1.header.hash(),
+            merkle_root: [0x22; 32],
+            time: block_1.header.time + 10,
+            ..block_1.header
+        });
+        let header_3 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: header_2.hash(),
+            merkle_root: [0x33; 32],
+            time: header_2.time + 10,
+            ..header_2
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_2, header_3]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let hash_3 = crate::chain::hash_display(header_3.hash()).to_string();
+
+        let tips_ahead = call(r#"{"jsonrpc":"2.0","id":3,"method":"getchaintips","params":[]}"#);
+        let crate::json::Value::Array(tips) = field(&tips_ahead, "result") else {
+            panic!("expected array");
+        };
+        assert_eq!(tips.len(), 2);
+        assert_eq!(field(&tips[0], "height").as_i64(), Some(3));
+        assert_eq!(field(&tips[0], "hash").as_str(), Some(hash_3.as_str()));
+        assert_eq!(field(&tips[0], "branchlen").as_i64(), Some(2));
+        assert_eq!(field(&tips[0], "status").as_str(), Some("headers-only"));
+        assert_eq!(field(&tips[1], "height").as_i64(), Some(1));
+        assert_eq!(field(&tips[1], "hash").as_str(), Some(hash_1.as_str()));
+        assert_eq!(field(&tips[1], "branchlen").as_i64(), Some(0));
+        assert_eq!(field(&tips[1], "status").as_str(), Some("active"));
+
+        for method in ["getchaintips", "getdifficulty"] {
+            let err = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"{method}","params":[1]}}"#
+            ));
+            assert_eq!(field(field(&err, "error"), "code").as_i64(), Some(-1));
+        }
+    }
+
+    #[test]
+    fn network_peer_uptime_and_help_methods_return_expected_shapes() {
+        let path = temp_cookie("net");
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let peers_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::<super::PeerInfo>::new()));
+        let peers_reader = std::rc::Rc::clone(&peers_cell);
+        let started = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(42))
+            .unwrap();
+        let server = super::Server::start(chain.view(), path, started, move || {
+            peers_reader.borrow().clone()
+        })
+        .unwrap();
+        assert!(format!("{server:?}").contains("Server"));
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let uptime_reply = call(r#"{"jsonrpc":"2.0","id":1,"method":"uptime","params":[]}"#);
+        let uptime_secs = field(&uptime_reply, "result").as_i64().unwrap();
+        assert!(uptime_secs >= 42, "{uptime_secs}");
+
+        let count_0 = call(r#"{"jsonrpc":"2.0","id":2,"method":"getconnectioncount","params":[]}"#);
+        assert_eq!(field(&count_0, "result").as_i64(), Some(0));
+
+        let peers_0 = call(r#"{"jsonrpc":"2.0","id":3,"method":"getpeerinfo","params":[]}"#);
+        assert_eq!(
+            field(&peers_0, "result"),
+            &crate::json::Value::Array(Vec::new())
+        );
+
+        let net_0 = call(r#"{"jsonrpc":"2.0","id":4,"method":"getnetworkinfo","params":[]}"#);
+        let net_obj = field(&net_0, "result");
+        assert_eq!(field(net_obj, "version").as_i64(), Some(100));
+        assert_eq!(field(net_obj, "subversion").as_str(), Some("/elo:0.1.0/"));
+        assert_eq!(field(net_obj, "protocolversion").as_i64(), Some(70016));
+        assert_eq!(
+            field(net_obj, "localservices").as_str(),
+            Some("0000000000000000")
+        );
+        assert_eq!(
+            field(net_obj, "localservicesnames"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        assert_eq!(field(net_obj, "localrelay").as_bool(), Some(false));
+        assert_eq!(field(net_obj, "timeoffset").as_i64(), Some(0));
+        assert_eq!(field(net_obj, "networkactive").as_bool(), Some(true));
+        assert_eq!(field(net_obj, "connections").as_i64(), Some(0));
+        assert_eq!(field(net_obj, "connections_in").as_i64(), Some(0));
+        assert_eq!(field(net_obj, "connections_out").as_i64(), Some(0));
+        assert_eq!(
+            field(net_obj, "localaddresses"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        assert_eq!(
+            field(net_obj, "warnings"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        let crate::json::Value::Array(networks) = field(net_obj, "networks") else {
+            panic!("expected networks array");
+        };
+        assert_eq!(networks.len(), 5);
+        for (entry, (name, limited, reachable)) in networks.iter().zip([
+            ("ipv4", false, true),
+            ("ipv6", false, true),
+            ("onion", true, false),
+            ("i2p", true, false),
+            ("cjdns", true, false),
+        ]) {
+            assert_eq!(field(entry, "name").as_str(), Some(name));
+            assert_eq!(field(entry, "limited").as_bool(), Some(limited));
+            assert_eq!(field(entry, "reachable").as_bool(), Some(reachable));
+            assert_eq!(field(entry, "proxy").as_str(), Some(""));
+            assert_eq!(
+                field(entry, "proxy_randomize_credentials").as_bool(),
+                Some(false)
+            );
+        }
+
+        let addr_1: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let addr_2: std::net::SocketAddr = "[2001:4860:4860::8888]:8333".parse().unwrap();
+        let version_1 = crate::protocol::Version {
+            version: 70016,
+            services: crate::protocol::ServiceFlags::from_bits(0x0c09),
+            timestamp: 1_700_000_010,
+            addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_1),
+            addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_1),
+            nonce: 1,
+            user_agent: crate::protocol::UserAgent::try_from(b"/Satoshi:31.1.0/".to_vec()).unwrap(),
+            start_height: 5,
+            relay: true,
+        };
+        let version_2 = crate::protocol::Version {
+            version: 70015,
+            services: crate::protocol::ServiceFlags::from_bits(0x0045 | (1 << 5)),
+            timestamp: 1_699_999_995,
+            addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_2),
+            addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_2),
+            nonce: 2,
+            user_agent: crate::protocol::UserAgent::try_from(b"/Bad\"Agent\x00\n(v1)/".to_vec())
+                .unwrap(),
+            start_height: 10,
+            relay: false,
+        };
+        let peer_1 = super::PeerInfo::outbound(0, addr_1, &version_1, 1_700_000_000, None);
+        let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
+            std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let mut peer_2 =
+            super::PeerInfo::outbound(1, addr_2, &version_2, 1_700_000_000, Some(session_id));
+        peer_2.set_synced_headers(10);
+        peer_2.set_synced_blocks(8);
+        *peers_cell.borrow_mut() = vec![peer_1, peer_2];
+
+        let count_2 = call(r#"{"jsonrpc":"2.0","id":5,"method":"getconnectioncount","params":[]}"#);
+        assert_eq!(field(&count_2, "result").as_i64(), Some(2));
+
+        let net_2 = call(r#"{"jsonrpc":"2.0","id":6,"method":"getnetworkinfo","params":[]}"#);
+        let net_2_obj = field(&net_2, "result");
+        assert_eq!(field(net_2_obj, "connections").as_i64(), Some(2));
+        assert_eq!(field(net_2_obj, "connections_in").as_i64(), Some(0));
+        assert_eq!(field(net_2_obj, "connections_out").as_i64(), Some(2));
+
+        let peers_2 = call(r#"{"jsonrpc":"2.0","id":7,"method":"getpeerinfo","params":[]}"#);
+        let crate::json::Value::Array(peer_list) = field(&peers_2, "result") else {
+            panic!("expected peer array");
+        };
+        assert_eq!(peer_list.len(), 2);
+
+        let p0 = &peer_list[0];
+        assert_eq!(field(p0, "id").as_i64(), Some(0));
+        assert_eq!(field(p0, "addr").as_str(), Some("127.0.0.1:18444"));
+        assert_eq!(field(p0, "network").as_str(), Some("not_publicly_routable"));
+        assert_eq!(field(p0, "services").as_str(), Some("0000000000000c09"));
+        assert_eq!(
+            field(p0, "servicesnames"),
+            &crate::json::Value::Array(vec![
+                crate::json::Value::String(String::from("NETWORK")),
+                crate::json::Value::String(String::from("WITNESS")),
+                crate::json::Value::String(String::from("NETWORK_LIMITED")),
+                crate::json::Value::String(String::from("P2P_V2")),
+            ])
+        );
+        assert_eq!(field(p0, "relaytxes").as_bool(), Some(false));
+        assert_eq!(field(p0, "conntime").as_i64(), Some(1_700_000_000));
+        assert_eq!(field(p0, "timeoffset").as_i64(), Some(10));
+        assert_eq!(field(p0, "version").as_i64(), Some(70016));
+        assert_eq!(field(p0, "subver").as_str(), Some("/Satoshi:31.1.0/"));
+        assert_eq!(field(p0, "inbound").as_bool(), Some(false));
+        assert_eq!(field(p0, "synced_headers").as_i64(), Some(-1));
+        assert_eq!(field(p0, "synced_blocks").as_i64(), Some(-1));
+        assert_eq!(
+            field(p0, "connection_type").as_str(),
+            Some("block-relay-only")
+        );
+        assert_eq!(field(p0, "transport_protocol_type").as_str(), Some("v1"));
+        assert_eq!(field(p0, "session_id").as_str(), Some(""));
+
+        let p1 = &peer_list[1];
+        assert_eq!(field(p1, "id").as_i64(), Some(1));
+        assert_eq!(
+            field(p1, "addr").as_str(),
+            Some("[2001:4860:4860::8888]:8333")
+        );
+        assert_eq!(field(p1, "network").as_str(), Some("ipv6"));
+        assert_eq!(field(p1, "services").as_str(), Some("0000000000000065"));
+        assert_eq!(
+            field(p1, "servicesnames"),
+            &crate::json::Value::Array(vec![
+                crate::json::Value::String(String::from("NETWORK")),
+                crate::json::Value::String(String::from("BLOOM")),
+                crate::json::Value::String(String::from("UNKNOWN[2^5]")),
+                crate::json::Value::String(String::from("COMPACT_FILTERS")),
+            ])
+        );
+        assert_eq!(field(p1, "timeoffset").as_i64(), Some(-5));
+        assert_eq!(field(p1, "version").as_i64(), Some(70015));
+        assert_eq!(field(p1, "subver").as_str(), Some("/BadAgent(v1)/"));
+        assert_eq!(field(p1, "synced_headers").as_i64(), Some(10));
+        assert_eq!(field(p1, "synced_blocks").as_i64(), Some(8));
+        assert_eq!(field(p1, "transport_protocol_type").as_str(), Some("v2"));
+        assert_eq!(
+            field(p1, "session_id").as_str(),
+            Some("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        );
+
+        let help_all = call(r#"{"jsonrpc":"2.0","id":8,"method":"help","params":[]}"#);
+        let help_text = field(&help_all, "result").as_str().unwrap();
+        assert!(help_text.starts_with("== Blockchain ==\n"), "{help_text:?}");
+        assert!(!help_text.ends_with('\n'));
+        assert!(help_text.contains("\n\n== Control ==\n"), "{help_text:?}");
+        assert!(help_text.contains("\n\n== Network ==\n"), "{help_text:?}");
+        for &method in super::RpcMethod::ALL {
+            let entry = method.help();
+            assert!(help_text.contains(entry.synopsis), "{}", entry.name);
+            let single = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"help","params":["{}"]}}"#,
+                entry.name
+            ));
+            let single_text = field(&single, "result").as_str().unwrap();
+            assert_eq!(
+                single_text,
+                format!("{}\n\n{}", entry.synopsis, entry.description)
+            );
+            if method != super::RpcMethod::Stop {
+                let probe = call(&format!(
+                    r#"{{"jsonrpc":"2.0","id":10,"method":"{}","params":[]}}"#,
+                    entry.name
+                ));
+                if has_field(&probe, "error") {
+                    assert_ne!(
+                        field(field(&probe, "error"), "code").as_i64(),
+                        Some(-32601),
+                        "{}",
+                        entry.name
+                    );
+                }
+            }
+        }
+
+        let help_null = call(r#"{"jsonrpc":"2.0","id":11,"method":"help","params":[null]}"#);
+        assert_eq!(field(&help_null, "result").as_str(), Some(help_text));
+        let help_empty = call(r#"{"jsonrpc":"2.0","id":12,"method":"help","params":[""]}"#);
+        assert_eq!(field(&help_empty, "result").as_str(), Some(help_text));
+
+        let help_unknown =
+            call(r#"{"jsonrpc":"2.0","id":13,"method":"help","params":{"command":"nope"}}"#);
+        assert_eq!(
+            field(&help_unknown, "result").as_str(),
+            Some("help: unknown command: nope")
+        );
+
+        let help_bad_type = call(r#"{"jsonrpc":"2.0","id":14,"method":"help","params":[123]}"#);
+        assert_eq!(
+            field(field(&help_bad_type, "error"), "code").as_i64(),
+            Some(-3)
+        );
+        let help_extra = call(r#"{"jsonrpc":"2.0","id":15,"method":"help","params":["a","b"]}"#);
+        assert_eq!(
+            field(field(&help_extra, "error"), "code").as_i64(),
+            Some(-1)
+        );
+
+        for method in [
+            "getconnectioncount",
+            "getnetworkinfo",
+            "getpeerinfo",
+            "uptime",
+        ] {
+            let err = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":16,"method":"{method}","params":[1]}}"#
+            ));
+            assert_eq!(field(field(&err, "error"), "code").as_i64(), Some(-1));
+        }
+    }
+
+    #[test]
+    fn helpers_classify_networks_sanitize_subver_and_parse_versions() {
+        assert_eq!(super::parse_version_part("0"), 0);
+        assert_eq!(super::parse_version_part("7"), 7);
+        assert_eq!(super::parse_version_part("31"), 31);
+        assert_eq!(super::parse_version_part("205"), 205);
+        assert_eq!(super::client_version(31, 1, 2), 310_102);
+        assert_eq!(super::client_version(0, 1, 0), 100);
+        assert_eq!(super::CLIENT_VERSION, 100);
+
+        let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let version = crate::protocol::Version {
+            version: 70016,
+            services: crate::protocol::ServiceFlags::NONE,
+            timestamp: 10,
+            addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr),
+            addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr),
+            nonce: 1,
+            user_agent: crate::protocol::UserAgent::try_from(b"/test/".to_vec()).unwrap(),
+            start_height: 0,
+            relay: false,
+        };
+        assert_eq!(
+            super::PeerInfo::outbound(0, addr, &version, u64::MAX, None).time_offset,
+            i64::MIN
+        );
+
+        assert_eq!(
+            super::sanitize_subver(b"azAZ09 .,;-_/:?@()\"\\\x00\x7f\x80!#$%&*+=[]{}|<>~`^"),
+            "azAZ09 .,;-_/:?@()"
+        );
+
+        for (ip, expected) in [
+            ("0.0.0.1", "not_publicly_routable"),
+            ("1.1.1.1", "ipv4"),
+            ("9.255.255.255", "ipv4"),
+            ("10.0.0.1", "not_publicly_routable"),
+            ("11.0.0.1", "ipv4"),
+            ("100.63.255.255", "ipv4"),
+            ("100.64.0.1", "not_publicly_routable"),
+            ("100.127.255.254", "not_publicly_routable"),
+            ("100.128.0.1", "ipv4"),
+            ("127.0.0.1", "not_publicly_routable"),
+            ("169.253.255.255", "ipv4"),
+            ("169.254.0.1", "not_publicly_routable"),
+            ("169.255.0.1", "ipv4"),
+            ("172.15.255.255", "ipv4"),
+            ("172.16.0.1", "not_publicly_routable"),
+            ("172.31.255.254", "not_publicly_routable"),
+            ("172.32.0.1", "ipv4"),
+            ("192.0.1.1", "ipv4"),
+            ("192.0.2.1", "not_publicly_routable"),
+            ("192.0.3.1", "ipv4"),
+            ("192.167.1.1", "ipv4"),
+            ("192.168.0.1", "not_publicly_routable"),
+            ("192.169.0.1", "ipv4"),
+            ("198.17.255.255", "ipv4"),
+            ("198.18.0.1", "not_publicly_routable"),
+            ("198.19.255.254", "not_publicly_routable"),
+            ("198.20.0.1", "ipv4"),
+            ("198.51.99.1", "ipv4"),
+            ("198.51.100.1", "not_publicly_routable"),
+            ("198.51.101.1", "ipv4"),
+            ("203.0.112.1", "ipv4"),
+            ("203.0.113.1", "not_publicly_routable"),
+            ("203.0.114.1", "ipv4"),
+            ("255.255.255.254", "ipv4"),
+            ("255.255.255.255", "not_publicly_routable"),
+            ("::ffff:127.0.0.1", "not_publicly_routable"),
+            ("::ffff:1.1.1.1", "ipv4"),
+            ("::", "not_publicly_routable"),
+            ("::1", "not_publicly_routable"),
+            ("::2", "ipv6"),
+            ("2001:db8::1", "not_publicly_routable"),
+            ("2001:db9::1", "ipv6"),
+            ("2001:0:0fff::1", "ipv6"),
+            ("2001:10::1", "not_publicly_routable"),
+            ("2001:20::1", "not_publicly_routable"),
+            ("2001:2f::1", "not_publicly_routable"),
+            ("2001:30::1", "ipv6"),
+            ("fbff::1", "ipv6"),
+            ("fc00::1", "not_publicly_routable"),
+            ("fd00::1", "not_publicly_routable"),
+            ("fe00::1", "ipv6"),
+            ("fe80::1", "not_publicly_routable"),
+            ("fe80:0:0:1::1", "ipv6"),
+            ("2606:4700:4700::1111", "ipv6"),
+        ] {
+            let parsed: std::net::IpAddr = ip.parse().unwrap();
+            assert_eq!(super::ip_network_name(parsed), expected, "{ip}");
+        }
+    }
+
+    #[test]
+    fn validate_methods_rejects_duplicate_names_and_split_categories() {
+        super::validate_methods(super::RpcMethod::ALL);
+
+        let invalid: &[&[super::RpcMethod]] = &[
+            &[super::RpcMethod::Help, super::RpcMethod::Help],
+            &[
+                super::RpcMethod::GetBlock,
+                super::RpcMethod::Help,
+                super::RpcMethod::GetBlockCount,
+            ],
+            &[
+                super::RpcMethod::GetBlock,
+                super::RpcMethod::Help,
+                super::RpcMethod::GetPeerInfo,
+                super::RpcMethod::Stop,
+            ],
+        ];
+        for &methods in invalid {
+            let result = std::panic::catch_unwind(|| super::validate_methods(methods));
+            assert!(result.is_err(), "{methods:?}");
+        }
     }
 }

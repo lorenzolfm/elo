@@ -371,16 +371,22 @@ impl Witness {
     }
 
     pub(crate) fn reserved_value(&self) -> Option<[u8; 32]> {
-        match &self.0 {
-            WitnessStack::NonEmpty { count, bytes } if count.get() == 1 => match bytes.as_slice() {
-                [32, value @ ..] => {
-                    assert_eq!(value.len(), 32);
-                    value.try_into().ok()
-                }
-                _ => None,
-            },
-            _ => None,
+        self.single_item()
+            .and_then(|item| <[u8; 32]>::try_from(item).ok())
+    }
+
+    pub(crate) fn single_item(&self) -> Option<&[u8]> {
+        let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
+            return None;
+        };
+        if count.get() != 1 {
+            return None;
         }
+        let mut input = bytes.as_slice();
+        let item = crate::serialize::read_bytes(&mut input)
+            .expect("WitnessStack::NonEmpty holds count valid items");
+        assert!(input.is_empty());
+        Some(item)
     }
 
     pub(crate) fn encoded_size(&self) -> usize {
@@ -1088,6 +1094,10 @@ impl Transaction {
             Transfers::Empty => &[],
             Transfers::NonEmpty { outputs, .. } => outputs,
         }
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.version
     }
 
     pub(crate) fn lock_time(&self) -> LockTime {
@@ -2998,5 +3008,22 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn witness_single_item_returns_only_a_one_element_stack() {
+        assert_eq!(super::Witness::default().single_item(), None);
+
+        let one_raw = [0x01_u8, 0x03, 0xaa, 0xbb, 0xcc];
+        let mut input = one_raw.as_slice();
+        let one: super::Witness = crate::serialize::Decode::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        assert_eq!(one.single_item(), Some(&[0xaa, 0xbb, 0xcc][..]));
+
+        let two_raw = [0x02_u8, 0x01, 0xaa, 0x01, 0xbb];
+        let mut input = two_raw.as_slice();
+        let two: super::Witness = crate::serialize::Decode::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        assert_eq!(two.single_item(), None);
     }
 }

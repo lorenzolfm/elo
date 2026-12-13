@@ -105,7 +105,7 @@ pub struct ConnectedBlock {
 }
 
 impl ConnectedBlock {
-    pub(crate) fn height(&self) -> std::num::NonZeroUsize {
+    pub fn height(&self) -> std::num::NonZeroUsize {
         self.position.height()
     }
 
