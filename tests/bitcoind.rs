@@ -965,7 +965,9 @@ fn metrics_address_in_use_exits_with_1() {
     let mut elo = Elo::start_with(&["--metrics", &address, "regtest", "127.0.0.1"]);
     let exit = elo.event("exit", END_TIMEOUT);
     assert!(
-        exit.starts_with("level=error event=exit reason=\"metrics: "),
+        exit.starts_with(&format!(
+            "level=error event=exit reason=\"metrics: {address}: "
+        )),
         "{exit}"
     );
     assert_eq!(elo.process.exit_code(), Some(1));
@@ -1287,9 +1289,10 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             .recv_timeout(END_TIMEOUT)
             .expect("second elo on locked datadir wrote no exit line");
         assert!(
-            exit.starts_with(
-                "level=error event=exit reason=\"storage: data directory is locked by another process\""
-            ),
+            exit.starts_with(&format!(
+                "level=error event=exit reason=\"storage: {}: data directory is locked by another process\"",
+                datadir.0.join("regtest").display()
+            )),
             "{exit}"
         );
         assert_eq!(contender.process.exit_code(), Some(1));
@@ -1366,9 +1369,10 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             .recv_timeout(END_TIMEOUT)
             .expect("elo on corrupt utxo_grid wrote no exit line");
         assert!(
-            exit.starts_with(
-                "level=error event=exit reason=\"storage: corrupt store: corrupt utxo grid\""
-            ),
+            exit.starts_with(&format!(
+                "level=error event=exit reason=\"storage: {}: corrupt store: corrupt utxo grid\"",
+                datadir.0.join("regtest").display()
+            )),
             "{exit}"
         );
         assert_eq!(corrupt.process.exit_code(), Some(1));
@@ -1558,12 +1562,14 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
         &peer,
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
-    let rpc_address: std::net::SocketAddr = rpc_event
+    let (rpc_addr, rpc_cookie) = rpc_event
         .strip_prefix("level=info event=rpc address=")
         .unwrap()
-        .parse()
+        .split_once(" cookie=")
         .unwrap();
+    let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
     let cookie_path = datadir.0.join("regtest").join(".cookie");
+    assert_eq!(rpc_cookie.trim_matches('"'), cookie_path.to_str().unwrap());
     assert!(cookie_path.exists());
 
     let best_hash = bitcoind.cli(&["getbestblockhash"]);
@@ -1833,11 +1839,13 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
         &peer,
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
-    let rpc_address: std::net::SocketAddr = rpc_event
+    let (rpc_addr, rpc_cookie) = rpc_event
         .strip_prefix("level=info event=rpc address=")
         .unwrap()
-        .parse()
+        .split_once(" cookie=")
         .unwrap();
+    let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
+    assert_eq!(rpc_cookie.trim_matches('"'), cookie_arg);
     assert!(cookie_path.exists());
 
     let best_hash = bitcoind.cli(&["getbestblockhash"]);
@@ -2840,6 +2848,9 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     let rpc_address: std::net::SocketAddr = rpc_event
         .strip_prefix("level=info event=rpc address=")
         .unwrap()
+        .split_once(" cookie=")
+        .unwrap()
+        .0
         .parse()
         .unwrap();
 
@@ -3809,6 +3820,9 @@ impl GatedElo {
                 rpc_line
                     .strip_prefix("level=info event=rpc address=")
                     .unwrap()
+                    .split_once(" cookie=")
+                    .unwrap()
+                    .0
                     .parse()
                     .unwrap(),
             )

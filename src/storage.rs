@@ -340,6 +340,17 @@ impl FileId {
     }
 }
 
+impl std::fmt::Display for FileId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            FileId::BlockSegment(id) => write!(f, "blocks/blk{id:05}.dat"),
+            FileId::UndoSegment(id) => write!(f, "undo/rev{id:05}.dat"),
+            FileId::FilterSegment(id) => write!(f, "filters/fltr{id:05}.dat"),
+            other => f.write_str(other.name()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     CreateDir,
@@ -415,10 +426,9 @@ impl std::fmt::Display for StorageError {
             Some(code) => write!(
                 f,
                 "{} {operation}: {} (os error {code})",
-                self.file.name(),
-                self.kind
+                self.file, self.kind
             ),
-            None => write!(f, "{} {operation}: {}", self.file.name(), self.kind),
+            None => write!(f, "{} {operation}: {}", self.file, self.kind),
         }
     }
 }
@@ -487,12 +497,22 @@ impl std::fmt::Display for OpenError {
                 f,
                 "data directory has format version {found}, expected {expected}"
             ),
-            OpenError::WrongNetwork { expected, found } => write!(
-                f,
-                "data directory belongs to network {:08x}, not {}",
-                u32::from_be_bytes(*found),
-                expected.dir_name()
-            ),
+            OpenError::WrongNetwork { expected, found } => {
+                match crate::chainparams::Network::from_magic(*found) {
+                    Some(network) => write!(
+                        f,
+                        "data directory belongs to {}, not {}",
+                        network.dir_name(),
+                        expected.dir_name()
+                    ),
+                    None => write!(
+                        f,
+                        "data directory belongs to unknown network {:08x}, not {}",
+                        u32::from_be_bytes(*found),
+                        expected.dir_name()
+                    ),
+                }
+            }
             OpenError::Corrupt(reason) => write!(f, "corrupt store: {reason}"),
             OpenError::InvalidHeader(error) => write!(f, "stored header failed check: {error}"),
         }
@@ -11381,5 +11401,64 @@ mod tests {
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
             .unwrap();
         assert_eq!(store.size_on_disk(), 0);
+    }
+
+    #[test]
+    fn storage_error_display_preserves_segment_filenames() {
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        let block_err = super::StorageError::from_io(
+            super::FileId::BlockSegment(7),
+            super::Operation::Read,
+            &io_err,
+        );
+        assert_eq!(
+            block_err.to_string(),
+            "blocks/blk00007.dat read: entity not found"
+        );
+
+        let undo_err = super::StorageError::from_io(
+            super::FileId::UndoSegment(42),
+            super::Operation::Write,
+            &io_err,
+        );
+        assert_eq!(
+            undo_err.to_string(),
+            "undo/rev00042.dat write: entity not found"
+        );
+
+        let filter_err = super::StorageError::from_io(
+            super::FileId::FilterSegment(3),
+            super::Operation::Sync,
+            &io_err,
+        );
+        assert_eq!(
+            filter_err.to_string(),
+            "filters/fltr00003.dat sync: entity not found"
+        );
+
+        let headers_err =
+            super::StorageError::from_io(super::FileId::Headers, super::Operation::Open, &io_err);
+        assert_eq!(headers_err.to_string(), "headers open: entity not found");
+    }
+
+    #[test]
+    fn open_error_wrong_network_display_names_known_and_unknown_networks() {
+        let known = super::OpenError::WrongNetwork {
+            expected: crate::chainparams::Network::Regtest,
+            found: crate::chainparams::Network::Mainnet.magic(),
+        };
+        assert_eq!(
+            known.to_string(),
+            "data directory belongs to mainnet, not regtest"
+        );
+
+        let unknown = super::OpenError::WrongNetwork {
+            expected: crate::chainparams::Network::Regtest,
+            found: [0xde, 0xad, 0xbe, 0xef],
+        };
+        assert_eq!(
+            unknown.to_string(),
+            "data directory belongs to unknown network deadbeef, not regtest"
+        );
     }
 }

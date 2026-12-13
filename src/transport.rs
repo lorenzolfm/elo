@@ -161,7 +161,10 @@ pub(crate) fn should_try_v2(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    WrongMagic([u8; crate::chainparams::MAGIC_SIZE]),
+    WrongMagic {
+        expected: crate::chainparams::Network,
+        found: [u8; crate::chainparams::MAGIC_SIZE],
+    },
     InvalidMessageType([u8; crate::protocol::MESSAGE_TYPE_SIZE]),
     TooLarge(u32),
     BadChecksum,
@@ -174,7 +177,22 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::WrongMagic(magic) => write!(f, "wrong magic {:08x}", u32::from_be_bytes(*magic)),
+            Error::WrongMagic { expected, found } => {
+                match crate::chainparams::Network::from_magic(*found) {
+                    Some(network) => write!(
+                        f,
+                        "wrong network: peer sent {}, expected {}",
+                        network.dir_name(),
+                        expected.dir_name()
+                    ),
+                    None => write!(
+                        f,
+                        "wrong network: peer sent unknown network {:08x}, expected {}",
+                        u32::from_be_bytes(*found),
+                        expected.dir_name()
+                    ),
+                }
+            }
             Error::InvalidMessageType(bytes) => {
                 write!(f, "invalid message type \"{}\"", bytes.escape_ascii())
             }
@@ -254,7 +272,10 @@ pub(crate) fn decode_header(
     assert!(input.is_empty());
 
     if magic != network.magic() {
-        return Err(Error::WrongMagic(magic));
+        return Err(Error::WrongMagic {
+            expected: network,
+            found: magic,
+        });
     }
     let Some(msg_type) = crate::protocol::MessageType::new(msg_type) else {
         return Err(Error::InvalidMessageType(msg_type));
@@ -1288,11 +1309,26 @@ mod tests {
     fn header_of_another_network_is_wrong_magic() {
         let frame = crate::fixtures::hex(crate::fixtures::VERACK_FRAME);
         let (header, _) = split(&frame);
+        let error = super::decode_header(crate::chainparams::Network::Mainnet, header).unwrap_err();
         assert_eq!(
-            super::decode_header(crate::chainparams::Network::Mainnet, header),
-            Err(super::Error::WrongMagic(
-                crate::chainparams::Network::Regtest.magic()
-            ))
+            error,
+            super::Error::WrongMagic {
+                expected: crate::chainparams::Network::Mainnet,
+                found: crate::chainparams::Network::Regtest.magic(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "wrong network: peer sent regtest, expected mainnet"
+        );
+
+        let unknown = super::Error::WrongMagic {
+            expected: crate::chainparams::Network::Testnet4,
+            found: [0x12, 0x34, 0x56, 0x78],
+        };
+        assert_eq!(
+            unknown.to_string(),
+            "wrong network: peer sent unknown network 12345678, expected testnet4"
         );
     }
 
