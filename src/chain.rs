@@ -2285,7 +2285,7 @@ impl ChainInner {
         assert_eq!(stored_work, Some(self.work));
         let ancestors = self.ancestors_of_tip();
         assert_eq!(self.tip.prev, ancestors.tip.hash());
-        assert!(work_cache.proven(&self.tip).is_some());
+        assert!(crate::pow::proven(&self.tip, network).is_some());
         assert_eq!(
             crate::pow::required_bits(network, ancestors, self.tip.time),
             Some(self.tip.bits)

@@ -456,7 +456,7 @@ pub(crate) fn permits_bits_change(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct WorkCache {
     network: crate::chainparams::Network,
     last: Option<(u32, Target, Work)>,
