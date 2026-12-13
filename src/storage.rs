@@ -64,15 +64,17 @@ const _: () = assert!((BLOCK_METAS_PER_SECTOR - 1) * BLOCK_META_ROW_SIZE <= SECT
 
 const HEADER_COUNT_MAX: u64 = 4_294_967_250;
 
-const OPEN_INITIAL_SECTORS_CAP: usize = 1024;
+const OPEN_INITIAL_SECTORS_MAX: usize = 1024;
 
-const OPEN_INITIAL_HEADERS_CAP: usize = 51_200;
+const OPEN_INITIAL_HEADERS_MAX: usize = 51_200;
 
-const _: () = assert!(OPEN_INITIAL_HEADERS_CAP == OPEN_INITIAL_SECTORS_CAP * HEADERS_PER_SECTOR);
+const _: () = assert!(OPEN_INITIAL_SECTORS_MAX >= 1);
+const _: () = assert!(OPEN_INITIAL_HEADERS_MAX == OPEN_INITIAL_SECTORS_MAX * HEADERS_PER_SECTOR);
 
-const REORG_REPLAY_CHUNK_SECTORS: usize = 64;
+const REORG_REPLAY_CHUNK_SECTORS_MAX: usize = 64;
 
-const _: () = assert!(REORG_REPLAY_CHUNK_SECTORS >= 1);
+const _: () = assert!(REORG_REPLAY_CHUNK_SECTORS_MAX >= 1);
+const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 
 const _: () = assert!(HEADER_COUNT_MAX <= u32::MAX as u64);
@@ -1836,8 +1838,8 @@ impl HeaderStore {
 
         let header_count = active.header_count as usize;
         let full_sectors = active.full_sectors as usize;
-        let mut headers = Vec::with_capacity(header_count.min(OPEN_INITIAL_HEADERS_CAP));
-        let mut sector_digests = Vec::with_capacity(full_sectors.min(OPEN_INITIAL_SECTORS_CAP));
+        let mut headers = Vec::with_capacity(header_count.min(OPEN_INITIAL_HEADERS_MAX));
+        let mut sector_digests = Vec::with_capacity(full_sectors.min(OPEN_INITIAL_SECTORS_MAX));
         let mut prev_digest = [0; DIGEST_SIZE];
         let mut sector_buf = [Sector::ZERO; 1];
 
@@ -1880,7 +1882,7 @@ impl HeaderStore {
 
         let meta_full_sectors = active.blocks.meta_full_sectors as usize;
         let mut block_meta_sector_digests =
-            Vec::with_capacity(meta_full_sectors.min(OPEN_INITIAL_SECTORS_CAP));
+            Vec::with_capacity(meta_full_sectors.min(OPEN_INITIAL_SECTORS_MAX));
         let mut meta_prev_digest = [0; DIGEST_SIZE];
         let mut scratch_metas = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
         let mut cursor_check = BlockMetaCursorCheck::new();
@@ -1907,6 +1909,7 @@ impl HeaderStore {
         if meta_prev_digest != active.blocks.meta_last_digest {
             return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
         }
+        assert_eq!(block_meta_sector_digests.len(), meta_full_sectors);
         for meta in &active.block_meta_tail {
             if !cursor_check.advance(meta) {
                 return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
@@ -2808,6 +2811,38 @@ fn truncate_segment_tail_if_ahead(
     Ok(())
 }
 
+fn reorg_replay_chunk_sectors(remaining_sectors: u64) -> usize {
+    assert!(remaining_sectors >= 1);
+    let bounded = remaining_sectors.min(REORG_REPLAY_CHUNK_SECTORS_MAX as u64);
+    let sectors = usize::try_from(bounded).expect("bounded reorg chunk fits in usize");
+    assert!(sectors >= 1);
+    assert!(sectors <= REORG_REPLAY_CHUNK_SECTORS_MAX);
+    sectors
+}
+
+fn verify_reorg_chunk(
+    network: crate::chainparams::Network,
+    chunk_start_sector: u64,
+    mut prev_digest: [u8; DIGEST_SIZE],
+    chunk: &[Sector],
+    scratch_headers: &mut Vec<crate::block::BlockHeader>,
+) -> Option<[u8; DIGEST_SIZE]> {
+    assert!(!chunk.is_empty());
+    assert!(chunk.len() <= REORG_REPLAY_CHUNK_SECTORS_MAX);
+    for (index, sector) in chunk.iter().enumerate() {
+        scratch_headers.clear();
+        let digest = decode_header_sector(
+            network,
+            chunk_start_sector + index as u64,
+            prev_digest,
+            sector,
+            scratch_headers,
+        )?;
+        prev_digest = digest;
+    }
+    Some(prev_digest)
+}
+
 fn replay_pending_reorg(
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
@@ -2826,7 +2861,7 @@ fn replay_pending_reorg(
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
 
-    let mut prev_digest = if pending.start_sector == 0 {
+    let initial_prev_digest = if pending.start_sector == 0 {
         [0; DIGEST_SIZE]
     } else {
         let mut prior = [Sector::ZERO; 1];
@@ -2845,43 +2880,49 @@ fn replay_pending_reorg(
         stored_digest
     };
 
-    assert!(pending.sector_count <= u64::from(u32::MAX));
-    let chunk_len = usize::try_from(pending.sector_count)
-        .unwrap_or(REORG_REPLAY_CHUNK_SECTORS)
-        .min(REORG_REPLAY_CHUNK_SECTORS);
-    let mut chunk = vec![Sector::ZERO; chunk_len];
+    assert!(pending.sector_count <= HEADER_COUNT_MAX / HEADERS_PER_SECTOR as u64);
+    let buffer_sectors = reorg_replay_chunk_sectors(pending.sector_count);
+    let mut chunk = vec![Sector::ZERO; buffer_sectors];
     let mut scratch_headers = Vec::with_capacity(HEADERS_PER_SECTOR);
-    for offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS) {
-        let len = usize::try_from(pending.sector_count - offset)
-            .unwrap_or(REORG_REPLAY_CHUNK_SECTORS)
-            .min(REORG_REPLAY_CHUNK_SECTORS);
-        let slice = &mut chunk[..len];
-        storage.read_sectors(FileId::Reorg, offset, slice)?;
-        for (index, sector) in slice.iter().enumerate() {
-            scratch_headers.clear();
-            let Some(digest) = decode_header_sector(
-                network,
-                pending.start_sector + offset + index as u64,
-                prev_digest,
-                sector,
-                &mut scratch_headers,
-            ) else {
-                return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
-            };
-            prev_digest = digest;
-        }
+    let mut prev_digest = initial_prev_digest;
+    for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
+        let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
+        let slice = &mut chunk[..chunk_sectors];
+        storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
+        let Some(digest) = verify_reorg_chunk(
+            network,
+            pending.start_sector + sector_offset,
+            prev_digest,
+            slice,
+            &mut scratch_headers,
+        ) else {
+            return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+        };
+        prev_digest = digest;
     }
     if prev_digest != pending.staging_digest {
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
 
-    for offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS) {
-        let len = usize::try_from(pending.sector_count - offset)
-            .unwrap_or(REORG_REPLAY_CHUNK_SECTORS)
-            .min(REORG_REPLAY_CHUNK_SECTORS);
-        let slice = &mut chunk[..len];
-        storage.read_sectors(FileId::Reorg, offset, slice)?;
-        storage.write_sectors(FileId::Headers, pending.start_sector + offset, slice)?;
+    let mut copy_prev_digest = initial_prev_digest;
+    for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
+        let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
+        let slice = &mut chunk[..chunk_sectors];
+        storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
+        let Some(digest) = verify_reorg_chunk(
+            network,
+            pending.start_sector + sector_offset,
+            copy_prev_digest,
+            slice,
+            &mut scratch_headers,
+        ) else {
+            return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+        };
+        copy_prev_digest = digest;
+        storage.write_sectors(FileId::Headers, pending.start_sector + sector_offset, slice)?;
+    }
+    if copy_prev_digest != pending.staging_digest {
+        return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
     storage.truncate_sectors(FileId::Headers, active.full_sectors)?;
     storage.sync(FileId::Headers)?;
@@ -5488,46 +5529,165 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct SparseZeroStorage {
+        inner: super::test_support::SharedSimStorage,
+        sparse_file: super::FileId,
+        sparse_bytes: u64,
+    }
+
+    impl super::Storage for SparseZeroStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert!(!out.is_empty());
+            if file == self.sparse_file {
+                assert!(out.len() <= super::REORG_REPLAY_CHUNK_SECTORS_MAX);
+                let end_sector = start_sector
+                    .checked_add(out.len() as u64)
+                    .expect("sparse read end sector fits in u64");
+                assert!(super::sector_byte_offset(end_sector) <= self.sparse_bytes);
+                out.fill(super::Sector::ZERO);
+                return Ok(());
+            }
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            if file == self.sparse_file {
+                return Ok(self.sparse_bytes);
+            }
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: super::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SecondPassMutatingReorgStorage {
+        inner: super::test_support::SharedSimStorage,
+        reorg_reads: std::cell::Cell<usize>,
+        mutate_on_read: usize,
+        replacement_sector: super::Sector,
+    }
+
+    impl super::Storage for SecondPassMutatingReorgStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)?;
+            if file == super::FileId::Reorg {
+                let read_index = self.reorg_reads.get();
+                self.reorg_reads.set(read_index + 1);
+                if read_index == self.mutate_on_read {
+                    let last = out.last_mut().expect("reorg chunk is non-empty");
+                    *last = self.replacement_sector;
+                }
+            }
+            Ok(())
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: super::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
     #[test]
     fn sparse_max_header_count_superblock_rejects_without_oom() {
         let network = crate::chainparams::Network::Regtest;
         let full_sectors = super::HEADER_COUNT_MAX / super::HEADERS_PER_SECTOR as u64;
         let sparse_bytes = super::sector_byte_offset(full_sectors);
-        let dir =
-            std::env::temp_dir().join(format!("elo-storage-sparse-headers-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let mut writer: Box<dyn super::Storage> = Box::new(shared.clone());
+        let superblock = super::Superblock {
+            state: super::SuperblockState::Clean {
+                sequence: super::SuperblockSequence::INITIAL,
+            },
+            header_count: super::HEADER_COUNT_MAX,
+            full_sectors,
+            last_sector_digest: [0x11; super::DIGEST_SIZE],
+            tip_hash: [0x22; 32],
+            tip_work: crate::pow::Work::ZERO,
+            tail: Vec::new(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+        super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
+        let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let storage = SparseZeroStorage {
+            inner: rebooted,
+            sparse_file: super::FileId::Headers,
+            sparse_bytes,
+        };
 
-        {
-            let mut storage = super::PosixStorage::open(&dir).unwrap();
-            let sb = super::Superblock {
-                state: super::SuperblockState::Clean {
-                    sequence: super::SuperblockSequence::INITIAL,
-                },
-                header_count: super::HEADER_COUNT_MAX,
-                full_sectors,
-                last_sector_digest: [0x11; super::DIGEST_SIZE],
-                tip_hash: [0x22; 32],
-                tip_work: crate::pow::Work::ZERO,
-                tail: Vec::new(),
-                blocks: super::BlockCursor::EMPTY,
-                block_meta_tail: Vec::new(),
-            };
-            super::write_superblock_slot(&mut storage, network, &sb).unwrap();
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join(super::FileId::Headers.name()))
-            .unwrap()
-            .set_len(sparse_bytes)
-            .unwrap();
-
-        let storage = super::PosixStorage::open(&dir).unwrap();
         let err = super::HeaderStore::open(Box::new(storage), network).unwrap_err();
         assert_eq!(
             err,
             super::OpenError::Corrupt(super::CorruptReason::HeaderSector)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5536,51 +5696,45 @@ mod tests {
         let full_sectors = super::HEADER_COUNT_MAX / super::HEADERS_PER_SECTOR as u64;
         let sparse_bytes = super::sector_byte_offset(full_sectors);
         let digest = [0x33; super::DIGEST_SIZE];
-        let dir =
-            std::env::temp_dir().join(format!("elo-storage-sparse-reorg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let mut writer: Box<dyn super::Storage> = Box::new(shared.clone());
+        let superblock = super::Superblock {
+            state: super::SuperblockState::Pending(super::PendingReorg {
+                sequence: super::PendingSuperblockSequence::new(1).unwrap(),
+                start_sector: 0,
+                sector_count: full_sectors,
+                staging_digest: digest,
+            }),
+            header_count: super::HEADER_COUNT_MAX,
+            full_sectors,
+            last_sector_digest: digest,
+            tip_hash: [0x44; 32],
+            tip_work: crate::pow::Work::ZERO,
+            tail: Vec::new(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+        super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
+        let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let storage = SparseZeroStorage {
+            inner: rebooted,
+            sparse_file: super::FileId::Reorg,
+            sparse_bytes,
+        };
 
-        {
-            let mut storage = super::PosixStorage::open(&dir).unwrap();
-            let sb = super::Superblock {
-                state: super::SuperblockState::Pending(super::PendingReorg {
-                    sequence: super::PendingSuperblockSequence::new(1).unwrap(),
-                    start_sector: 0,
-                    sector_count: full_sectors,
-                    staging_digest: digest,
-                }),
-                header_count: super::HEADER_COUNT_MAX,
-                full_sectors,
-                last_sector_digest: digest,
-                tip_hash: [0x44; 32],
-                tip_work: crate::pow::Work::ZERO,
-                tail: Vec::new(),
-                blocks: super::BlockCursor::EMPTY,
-                block_meta_tail: Vec::new(),
-            };
-            super::write_superblock_slot(&mut storage, network, &sb).unwrap();
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join(super::FileId::Reorg.name()))
-            .unwrap()
-            .set_len(sparse_bytes)
-            .unwrap();
-
-        let storage = super::PosixStorage::open(&dir).unwrap();
         let err = super::HeaderStore::open(Box::new(storage), network).unwrap_err();
         assert_eq!(
             err,
             super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn replay_pending_reorg_streams_across_multiple_chunks_and_truncates_tail() {
         let network = crate::chainparams::Network::Regtest;
         let start_sector = 1usize;
-        let staged_sectors = super::REORG_REPLAY_CHUNK_SECTORS + 2;
+        let staged_sectors = super::REORG_REPLAY_CHUNK_SECTORS_MAX + 2;
         let total_full_sectors = start_sector + staged_sectors;
         let total_headers = total_full_sectors * super::HEADERS_PER_SECTOR + 3;
         let genesis = network.genesis();
@@ -5610,10 +5764,14 @@ mod tests {
         storage.sync(super::FileId::Headers).unwrap();
 
         let mut prev_digest = sector0_digest;
+        let mut penultimate_digest = [0; super::DIGEST_SIZE];
         let mut staged = Vec::with_capacity(staged_sectors);
         for offset in 0..staged_sectors {
             let sector_index = start_sector + offset;
             let base = sector_index * super::HEADERS_PER_SECTOR;
+            if offset + 1 == staged_sectors {
+                penultimate_digest = prev_digest;
+            }
             let (sector, digest) = super::encode_header_sector(
                 network,
                 sector_index as u64,
@@ -5631,7 +5789,7 @@ mod tests {
         let tail_start = total_full_sectors * super::HEADERS_PER_SECTOR;
         let tail = headers[tail_start..].to_vec();
         let tip_hash = *headers.last().unwrap().hash().as_byte_array();
-        let sb = super::Superblock {
+        let superblock = super::Superblock {
             state: super::SuperblockState::Pending(super::PendingReorg {
                 sequence: super::PendingSuperblockSequence::new(2).unwrap(),
                 start_sector: start_sector as u64,
@@ -5647,7 +5805,7 @@ mod tests {
             blocks: super::BlockCursor::EMPTY,
             block_meta_tail: Vec::new(),
         };
-        super::write_superblock_slot(storage.as_mut(), network, &sb).unwrap();
+        super::write_superblock_slot(storage.as_mut(), network, &superblock).unwrap();
         disk = shared.disk().reboot();
 
         let mut corrupt_disk = disk.clone();
@@ -5664,6 +5822,42 @@ mod tests {
             corrupt_shared.disk().durable_bytes(super::FileId::Headers),
             disk.durable_bytes(super::FileId::Headers)
         );
+
+        let mut forged_last_headers = headers[(total_full_sectors - 1) * super::HEADERS_PER_SECTOR
+            ..total_full_sectors * super::HEADERS_PER_SECTOR]
+            .to_vec();
+        forged_last_headers[0].nonce ^= 1;
+        let (forged_last_sector, forged_last_digest) = super::encode_header_sector(
+            network,
+            (total_full_sectors - 1) as u64,
+            penultimate_digest,
+            &forged_last_headers,
+        );
+        assert_ne!(forged_last_digest, prev_digest);
+        for replacement_sector in [super::Sector::ZERO, forged_last_sector] {
+            let pass2_shared = super::test_support::SharedSimStorage::new(disk.clone());
+            let pass2_storage = SecondPassMutatingReorgStorage {
+                inner: pass2_shared.clone(),
+                reorg_reads: std::cell::Cell::new(0),
+                mutate_on_read: 3,
+                replacement_sector,
+            };
+            let pass2_err = super::HeaderStore::open(Box::new(pass2_storage), network).unwrap_err();
+            assert_eq!(
+                pass2_err,
+                super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+            );
+            assert_eq!(
+                pass2_shared.disk().durable_bytes(super::FileId::Reorg),
+                disk.durable_bytes(super::FileId::Reorg)
+            );
+            assert_eq!(
+                pass2_shared.disk().durable_bytes(super::FileId::Superblock),
+                disk.durable_bytes(super::FileId::Superblock)
+            );
+            let (_, recovered_loaded, _) = open_sim(pass2_shared.disk().reboot(), network).unwrap();
+            assert_eq!(recovered_loaded.headers, headers);
+        }
 
         let (_, loaded, reopened_shared) = open_sim(disk, network).unwrap();
         assert_eq!(loaded.headers, headers);
