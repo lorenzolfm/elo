@@ -2237,6 +2237,218 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
     }
 }
 
+fn array_strings<'a>(object: &'a str, field: &str) -> Vec<&'a str> {
+    let key = format!("\"{field}\": [");
+    let (_, rest) = object.split_once(&key).unwrap();
+    let (array_body, _) = rest.split_once(']').unwrap();
+    let mut out = Vec::new();
+    let mut cursor = array_body;
+    while let Some((_, after_open)) = cursor.split_once('"') {
+        let (value, after_close) = after_open.split_once('"').unwrap();
+        out.push(value);
+        cursor = after_close;
+    }
+    out
+}
+
+#[test]
+fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() {
+    let bitcoind = Bitcoind::start_with(&["-txindex=1"]);
+    let peer = bitcoind.peer.to_string();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--txindex", "regtest", &peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", hash_1.trim_end(), "1"]);
+    let cb1_txid = array_string(&block_1, "tx", 0);
+    let cb1_txid_le = reverse_hex(cb1_txid);
+    let hash_2 = bitcoind.cli(&["getblockhash", "2"]);
+    let block_2 = bitcoind.cli(&["getblock", hash_2.trim_end(), "1"]);
+    let cb2_txid = array_string(&block_2, "tx", 0);
+    let cb2_txid_le = reverse_hex(cb2_txid);
+
+    let p2wsh_op_true = "00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+    let legacy_spend = format!(
+        "0200000001{cb1_txid_le}0000000000ffffffff0100e1f5050000000022{p2wsh_op_true}00000000"
+    );
+    let block_103_json =
+        bitcoind.cli(&["generateblock", "raw(53)", &format!("[\"{legacy_spend}\"]")]);
+    let block_103_hash = string_field(&block_103_json, "hash");
+    let block_103 = bitcoind.cli(&["getblock", block_103_hash, "1"]);
+    let legacy_txid = array_string(&block_103, "tx", 1);
+    let legacy_txid_le = reverse_hex(legacy_txid);
+
+    let witness_spend = format!(
+        "02000000000101{legacy_txid_le}0000000000ffffffff01c09ee60500000000015101015100000000"
+    );
+    let block_104_json = bitcoind.cli(&[
+        "generateblock",
+        "raw(54)",
+        &format!("[\"{witness_spend}\"]"),
+    ]);
+    let stale_104_hash = string_field(&block_104_json, "hash").to_owned();
+    let stale_104_block = bitcoind.cli(&["getblock", &stale_104_hash, "1"]);
+    let stale_104_txids: Vec<String> = array_strings(&stale_104_block, "tx")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(stale_104_txids.len(), 2);
+
+    bitcoind.cli(&["generatetodescriptor", "1", "raw(54)"]);
+    let stale_105_hash = bitcoind.cli(&["getblockhash", "105"]);
+    let stale_105_hash = stale_105_hash.trim_end().to_owned();
+    let stale_105_block = bitcoind.cli(&["getblock", &stale_105_hash, "1"]);
+    let stale_105_txids: Vec<String> = array_strings(&stale_105_block, "tx")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-txindex-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
+        for expected_height in 1..=105 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
+                bitcoind.peer
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+    for name in [
+        "txpos_meta",
+        "txpos_dir",
+        "txpos_data",
+        "txid_meta",
+        "txid_grid",
+    ] {
+        assert!(
+            !datadir.0.join("regtest").join(name).exists(),
+            "unexpected {name} file when --txindex is disabled"
+        );
+    }
+
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--txindex", "regtest", &peer]);
+        let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
+        let _ = elo.index_at("txpos", 105);
+        let _ = elo.index_at("txid", 105);
+        for name in ["txpos_meta", "txid_meta", "txid_grid"] {
+            assert!(
+                datadir.0.join("regtest").join(name).exists(),
+                "missing {name} file when --txindex is enabled"
+            );
+        }
+
+        bitcoind.cli(&["invalidateblock", &stale_104_hash]);
+        let replacement_spend =
+            format!("0200000001{cb2_txid_le}0000000000ffffffff0100e1f50500000000015200000000");
+        bitcoind.cli(&[
+            "generateblock",
+            "raw(55)",
+            &format!("[\"{replacement_spend}\"]"),
+        ]);
+        bitcoind.cli(&["generatetodescriptor", "2", "raw(55)"]);
+        let hash_106 = bitcoind.cli(&["getblockhash", "106"]);
+        let hash_106 = hash_106.trim_end();
+        let _ = elo.tip_at(bitcoind.peer, 106, hash_106);
+        for expected_height in 104..=106 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
+                bitcoind.peer
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
+        let _ = elo.index_at("txpos", 106);
+        let _ = elo.index_at("txid", 106);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let chain = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &datadir.0.join("regtest"),
+        now,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chain.txpos_height(), Some(106));
+    assert_eq!(chain.txid_height(), Some(106));
+
+    for height in 0..=106 {
+        let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+        let block_hash = block_hash.trim_end();
+        let block_json = bitcoind.cli(&["getblock", block_hash, "1"]);
+        let txids = array_strings(&block_json, "tx");
+        assert!(!txids.is_empty(), "empty tx list at height {height}");
+        for txid_hex in txids {
+            let txid = display_hex_to_bytes(txid_hex);
+            let stored = chain
+                .read_transaction_by_txid(txid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing tx {txid_hex} at height {height}"));
+            assert_eq!(stored.block_height(), height, "tx {txid_hex}");
+            assert_eq!(
+                stored.block_hash_display().to_string(),
+                block_hash,
+                "height {height} tx {txid_hex}"
+            );
+            if height == 0 {
+                let raw_genesis = bitcoind.cli(&["getblock", block_hash, "0"]);
+                let raw_genesis = raw_genesis.trim_end();
+                assert!(
+                    raw_genesis.ends_with(&hex_bytes(stored.bytes())),
+                    "genesis tx bytes mismatch"
+                );
+            } else {
+                let expected_raw = bitcoind.cli(&["getrawtransaction", txid_hex, "false"]);
+                let expected_raw = expected_raw.trim_end();
+                assert_eq!(
+                    hex_bytes(stored.bytes()),
+                    expected_raw,
+                    "raw tx mismatch at height {height} tx {txid_hex}"
+                );
+            }
+        }
+    }
+
+    for stale_txid in stale_104_txids.iter().chain(stale_105_txids.iter()) {
+        assert_eq!(
+            chain
+                .read_transaction_by_txid(display_hex_to_bytes(stale_txid))
+                .unwrap(),
+            None,
+            "stale tx {stale_txid} should be unwound after reorg"
+        );
+    }
+    assert_eq!(chain.read_transaction_by_txid([0xaa; 32]).unwrap(), None);
+}
+
 fn bytes_to_display_hex(bytes: &[u8; 32]) -> String {
     let mut reversed = *bytes;
     reversed.reverse();
@@ -4649,17 +4861,17 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
                 .expect("elo exited before rpc startup");
             if line
                 == format!(
-                    "level=info event=migrate phase=start from=3 to=4 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=start from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_start = true;
-            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=4 height=")
+            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=5 height=")
                 && line.ends_with(&format!(" blocks={FIXTURE_HEIGHT}"))
             {
                 saw_replay = true;
             } else if line
                 == format!(
-                    "level=info event=migrate phase=done from=3 to=4 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=done from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_done = true;
