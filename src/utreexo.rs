@@ -363,7 +363,7 @@ fn forest_rows(num_leaves: u64) -> u8 {
     }
 }
 
-fn max_position_count(rows: u8) -> u64 {
+pub(crate) const fn max_position_count(rows: u8) -> u64 {
     assert!(rows <= FOREST_ROWS_MAX);
     (1u64 << (rows + 1)) - 1
 }
@@ -4579,10 +4579,25 @@ pub(crate) mod fuzz {
         }
     }
 
+    fn check_bridge_messages(data: &[u8]) {
+        if let Ok(req) = crate::protocol::GetUtreexoProof::from_bytes(data) {
+            assert_eq!(req.to_bytes(), data);
+        }
+        if let Ok(proof) = crate::protocol::UtreexoProofMessage::from_bytes(data) {
+            assert_eq!(proof.to_bytes(), data);
+        }
+        if let Ok(not_found) = crate::protocol::NotFound::from_bytes(data) {
+            let mut reencoded = Vec::new();
+            crate::serialize::Encode::encode(&not_found, &mut reencoded);
+            assert_eq!(reencoded, data);
+        }
+    }
+
     pub fn utreexo(data: &[u8]) {
         check_proof(data);
         check_ttl_record(data);
         check_grid_records(data);
+        check_bridge_messages(data);
     }
 }
 

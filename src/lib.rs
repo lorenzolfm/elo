@@ -34,6 +34,7 @@ mod swiftsync;
 mod transaction;
 mod transport;
 mod utreexo;
+mod utreexo_bridge;
 mod utxo;
 mod utxo_forest;
 

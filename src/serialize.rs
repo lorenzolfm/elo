@@ -155,6 +155,59 @@ pub(crate) fn write_compact_size(out: &mut Vec<u8>, value: usize) {
     assert_eq!(out.len() - start, compact_size_length(value));
 }
 
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+pub(crate) const fn compact_u64_length(value: u64) -> usize {
+    let length = match value {
+        0..0xfd => 1,
+        0xfd..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    };
+    assert!(matches!(length, 1 | 3 | 5 | 9));
+    length
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+pub(crate) fn write_compact_u64(out: &mut Vec<u8>, value: u64) {
+    let start = out.len();
+    match value {
+        0..0xfd => out.push(u8::try_from(value).expect("value is below 0xfd")),
+        0xfd..=0xffff => {
+            out.push(0xfd);
+            out.extend_from_slice(
+                &u16::try_from(value)
+                    .expect("value fits in u16")
+                    .to_le_bytes(),
+            );
+        }
+        0x1_0000..=0xffff_ffff => {
+            out.push(0xfe);
+            out.extend_from_slice(
+                &u32::try_from(value)
+                    .expect("value fits in u32")
+                    .to_le_bytes(),
+            );
+        }
+        _ => {
+            out.push(0xff);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    assert_eq!(out.len() - start, compact_u64_length(value));
+}
+
 pub(crate) fn read_compact_u64(input: &mut &[u8]) -> Result<u64, Error> {
     let (value, value_min) = match u8::decode(input)? {
         0xfd => (u64::from(u16::decode(input)?), 0xfd),
@@ -297,9 +350,13 @@ mod tests {
     }
 
     #[test]
-    fn compact_u64_reads_above_compact_size_max_in_the_shortest_form() {
-        let cases: [(u64, &[u8]); 4] = [
+    fn compact_u64_reads_and_writes_in_the_shortest_form() {
+        let cases: [(u64, &[u8]); 8] = [
+            (0, &[0x00]),
             (0xfc, &[0xfc]),
+            (0xfd, &[0xfd, 0xfd, 0x00]),
+            (0xffff, &[0xfd, 0xff, 0xff]),
+            (0x1_0000, &[0xfe, 0x00, 0x00, 0x01, 0x00]),
             (
                 u64::from(super::COMPACT_SIZE_MAX) + 1,
                 &[0xfe, 0x01, 0x00, 0x00, 0x02],
@@ -313,7 +370,13 @@ mod tests {
                 &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
             ),
         ];
-        for (value, mut input) in cases {
+        for (value, bytes) in cases {
+            assert_eq!(super::compact_u64_length(value), bytes.len(), "{value:#x}");
+            let mut out = Vec::new();
+            super::write_compact_u64(&mut out, value);
+            assert_eq!(out, bytes, "write {value:#x}");
+
+            let mut input = bytes;
             assert_eq!(super::read_compact_u64(&mut input), Ok(value), "{value:#x}");
             assert!(input.is_empty());
         }
