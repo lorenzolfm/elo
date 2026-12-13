@@ -859,6 +859,227 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    const FUZZ_CREDENTIALS: &str =
+        "__cookie__:0000000000000000000000000000000000000000000000000000000000000000";
+
+    thread_local! {
+        static SERVER: (super::Server, String) = {
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let server = super::Server {
+                chain: chain.view(),
+                cookie: super::CookieFile {
+                    path: std::path::PathBuf::new(),
+                    credentials: String::from(FUZZ_CREDENTIALS),
+                },
+                stop: std::cell::Cell::new(false),
+            };
+            let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
+            (server, auth)
+        };
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let (chunks, remainder) = input.as_chunks::<3>();
+        for &[a, b, c] in chunks {
+            out.push(char::from(TABLE[usize::from(a >> 2)]));
+            out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+            out.push(char::from(TABLE[usize::from(((b & 0x0f) << 2) | (c >> 6))]));
+            out.push(char::from(TABLE[usize::from(c & 0x3f)]));
+        }
+        match remainder {
+            [] => {}
+            [a] => {
+                out.push(char::from(TABLE[usize::from(a >> 2)]));
+                out.push(char::from(TABLE[usize::from((a & 0x03) << 4)]));
+                out.push('=');
+                out.push('=');
+            }
+            [a, b] => {
+                out.push(char::from(TABLE[usize::from(a >> 2)]));
+                out.push(char::from(TABLE[usize::from(((a & 0x03) << 4) | (b >> 4))]));
+                out.push(char::from(TABLE[usize::from((b & 0x0f) << 2)]));
+                out.push('=');
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(out.len(), input.len().div_ceil(3) * 4);
+        assert!(out.len().is_multiple_of(4));
+        out
+    }
+
+    fn json_container_depth(root: &crate::json::Value) -> usize {
+        let mut max_depth = 0usize;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((value, depth)) = stack.pop() {
+            match value {
+                crate::json::Value::Array(items) => {
+                    let next_depth = depth + 1;
+                    max_depth = max_depth.max(next_depth);
+                    for item in items {
+                        stack.push((item, next_depth));
+                    }
+                }
+                crate::json::Value::Object(entries) => {
+                    let next_depth = depth + 1;
+                    max_depth = max_depth.max(next_depth);
+                    for (_, child) in entries {
+                        stack.push((child, next_depth));
+                    }
+                }
+                crate::json::Value::Null
+                | crate::json::Value::Bool(_)
+                | crate::json::Value::Number(_)
+                | crate::json::Value::String(_) => {}
+            }
+        }
+        assert_eq!(
+            max_depth > 0,
+            matches!(
+                root,
+                crate::json::Value::Array(_) | crate::json::Value::Object(_)
+            )
+        );
+        max_depth
+    }
+
+    fn check_json(data: &[u8]) -> Option<crate::json::Value> {
+        let Ok(value) = crate::json::parse(data) else {
+            return None;
+        };
+        assert!(json_container_depth(&value) <= crate::json::DEPTH_MAX);
+        assert_eq!(value.is_null(), matches!(value, crate::json::Value::Null));
+        assert_eq!(
+            value.as_bool().is_some(),
+            matches!(value, crate::json::Value::Bool(_))
+        );
+        assert_eq!(
+            value.as_str().is_some(),
+            matches!(value, crate::json::Value::String(_))
+        );
+        if !matches!(value, crate::json::Value::Number(_)) {
+            assert!(value.as_i64().is_none());
+        }
+        let encoded = value.to_json();
+        let reparsed = crate::json::parse(encoded.as_bytes());
+        assert_eq!(reparsed, Ok(value.clone()));
+        if let Ok(reparsed_value) = reparsed {
+            assert_eq!(reparsed_value.to_json(), encoded);
+        }
+        Some(value)
+    }
+
+    fn check_response_body(body: &str) {
+        assert!(body.ends_with('\n'));
+        let Ok(reply) = crate::json::parse(body.as_bytes()) else {
+            panic!("RPC response is not valid JSON");
+        };
+        assert!(json_container_depth(&reply) <= crate::json::DEPTH_MAX);
+        let reencoded = reply.to_json();
+        assert_eq!(body.len(), reencoded.len() + 1);
+        assert_eq!(&body[..reencoded.len()], reencoded);
+        assert_eq!(crate::json::parse(reencoded.as_bytes()), Ok(reply));
+    }
+
+    fn check_text_decoders(data: &[u8]) {
+        let encoded = encode_base64(data);
+        assert_eq!(super::decode_base64(&encoded), Some(data.to_vec()));
+
+        let Ok(text) = std::str::from_utf8(data) else {
+            return;
+        };
+        if let Ok(hash) = super::parse_display_hash(text) {
+            assert_eq!(text.len(), 64);
+            let canonical = super::hex_lower_reversed(hash.as_byte_array());
+            assert_eq!(canonical.len(), 64);
+            assert_eq!(super::parse_display_hash(&canonical), Ok(hash));
+            assert!(text.eq_ignore_ascii_case(&canonical));
+        }
+        if let Some(decoded) = super::decode_base64(text) {
+            assert!(text.len().is_multiple_of(4));
+            assert!(decoded.len() <= (text.len() / 4) * 3);
+            assert_eq!(encode_base64(&decoded), text);
+        }
+    }
+
+    pub fn rpc(data: &[u8]) {
+        check_text_decoders(data);
+        let parsed = check_json(data);
+
+        let mut parsed_for_req = parsed.clone();
+        if let Some(crate::json::Value::Object(entries)) = &mut parsed_for_req {
+            match super::parse_rpc_request(std::mem::take(entries)) {
+                Ok(request) => {
+                    if let super::ReplyMode::V2 { id } = &request.reply {
+                        assert!(matches!(
+                            id,
+                            crate::json::Value::Null
+                                | crate::json::Value::Number(_)
+                                | crate::json::Value::String(_)
+                        ));
+                    }
+                }
+                Err((super::JsonRpcVersion::V2, id, _)) => {
+                    assert!(matches!(
+                        id,
+                        crate::json::Value::Null
+                            | crate::json::Value::Number(_)
+                            | crate::json::Value::String(_)
+                    ));
+                }
+                Err((super::JsonRpcVersion::V1, _, _)) => {}
+            }
+        }
+
+        SERVER.with(|(server, auth)| {
+            server.stop.set(false);
+            assert!(server.authorized(Some(auth.as_str())));
+            assert!(!server.authorized(None));
+            if let Ok(text) = std::str::from_utf8(data)
+                && server.authorized(Some(text))
+            {
+                let (scheme, encoded) = text
+                    .split_once(' ')
+                    .expect("authorized header contains Basic scheme");
+                assert!(scheme.eq_ignore_ascii_case("Basic"));
+                assert_eq!(
+                    super::decode_base64(encoded.trim_matches([' ', '\t'])),
+                    Some(FUZZ_CREDENTIALS.as_bytes().to_vec())
+                );
+            }
+            let response = server.answer(crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(auth.as_str()),
+                body: data,
+            });
+            server.stop.set(false);
+            if let Some(crate::json::Value::Array(items)) = &parsed
+                && items.len() > super::BATCH_REQUESTS_MAX
+            {
+                assert!(matches!(
+                    response,
+                    crate::http::Response::JsonError {
+                        status: crate::http::ErrorStatus::BadRequest,
+                        ..
+                    }
+                ));
+            }
+            match response {
+                crate::http::Response::Ok { body, .. }
+                | crate::http::Response::JsonError { body, .. } => check_response_body(&body),
+                crate::http::Response::NoContent => {}
+                other => panic!("unexpected HTTP response for authorized POST /: {other:?}"),
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;

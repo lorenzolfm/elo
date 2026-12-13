@@ -3347,6 +3347,283 @@ pub(crate) mod test_support {
     }
 }
 
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    use crate::serialize::Decode;
+
+    const _: () = assert!(usize::BITS >= u32::BITS);
+    const _: () = assert!(usize::BITS <= u64::BITS);
+    const _: () = assert!(super::SUPERBLOCK_COPIES_COUNT == 4);
+
+    const NETWORKS: [crate::chainparams::Network; 4] = [
+        crate::chainparams::Network::Mainnet,
+        crate::chainparams::Network::Testnet4,
+        crate::chainparams::Network::Signet,
+        crate::chainparams::Network::Regtest,
+    ];
+
+    const _: () = match NETWORKS[0] {
+        crate::chainparams::Network::Mainnet
+        | crate::chainparams::Network::Testnet4
+        | crate::chainparams::Network::Signet
+        | crate::chainparams::Network::Regtest => {}
+    };
+
+    fn u32_to_usize(value: u32) -> usize {
+        usize::try_from(value).expect("u32 fits in usize")
+    }
+
+    fn usize_to_u64(value: usize) -> u64 {
+        u64::try_from(value).expect("usize fits in u64")
+    }
+
+    fn network_from_magic(
+        magic: [u8; crate::chainparams::MAGIC_SIZE],
+    ) -> crate::chainparams::Network {
+        for network in NETWORKS {
+            if network.magic() == magic {
+                return network;
+            }
+        }
+        crate::chainparams::Network::Regtest
+    }
+
+    fn sector_from_bytes(bytes: &[u8]) -> super::Sector {
+        let mut sector = super::Sector::ZERO;
+        let take = bytes.len().min(super::SECTOR_SIZE);
+        sector.0[..take].copy_from_slice(&bytes[..take]);
+        sector
+    }
+
+    fn verify_block_meta(meta: &super::BlockMeta, raw: &[u8; super::BLOCK_META_ROW_SIZE]) {
+        assert!(meta.blk_len >= super::BLOCK_RAW_SIZE_MIN);
+        assert!(u32_to_usize(meta.blk_len) <= crate::transaction::BLOCK_WEIGHT_MAX);
+        assert!(meta.undo_len >= super::UNDO_RAW_SIZE_MIN);
+        assert!(u32_to_usize(meta.undo_len) <= super::UNDO_RAW_SIZE_MAX);
+        assert!(meta.tx_count >= 1);
+        assert!(u32_to_usize(meta.tx_count) <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+        assert!(meta.out_count >= 1);
+        assert!(u32_to_usize(meta.out_count) <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        assert!(meta.blk_end_sector() >= meta.blk_sector);
+        assert!(meta.undo_end_sector() >= meta.undo_sector);
+        assert!(
+            meta.first_tx_num
+                .checked_add(u64::from(meta.tx_count))
+                .is_some()
+        );
+        assert!(
+            meta.first_out_num
+                .checked_add(u64::from(meta.out_count))
+                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        );
+        let mut encoded = [0u8; super::BLOCK_META_ROW_SIZE];
+        meta.encode_into(&mut encoded);
+        assert_eq!(&encoded, raw);
+    }
+
+    fn check_block_meta(data: &[u8]) {
+        let mut row = [0u8; super::BLOCK_META_ROW_SIZE];
+        let take = data.len().min(super::BLOCK_META_ROW_SIZE);
+        row[..take].copy_from_slice(&data[..take]);
+        if let Some(meta) = super::BlockMeta::decode(&row) {
+            verify_block_meta(&meta, &row);
+        }
+    }
+
+    fn check_tail_sectors(data: &[u8]) {
+        let sector = sector_from_bytes(data);
+        let first = usize::from(data.first().copied().unwrap_or(0));
+        let header_counts = [
+            first % super::HEADERS_PER_SECTOR,
+            (data.len() / crate::block::BLOCK_HEADER_SIZE).min(super::HEADERS_PER_SECTOR - 1),
+        ];
+        for tail_count in header_counts {
+            if let Some(headers) = super::decode_tail_sector(&sector, tail_count) {
+                assert_eq!(headers.len(), tail_count);
+                assert_eq!(super::encode_tail_sector(&headers), sector);
+            }
+        }
+        let meta_counts = [
+            first % super::BLOCK_METAS_PER_SECTOR,
+            (data.len() / super::BLOCK_META_ROW_SIZE).min(super::BLOCK_METAS_PER_SECTOR - 1),
+        ];
+        for meta_tail_count in meta_counts {
+            if let Some(metas) = super::decode_block_meta_tail_sector(&sector, meta_tail_count) {
+                assert_eq!(metas.len(), meta_tail_count);
+                assert_eq!(super::encode_block_meta_tail_sector(&metas), sector);
+            }
+        }
+    }
+
+    fn check_full_sector_instance(sector: &super::Sector) {
+        let magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&sector.0[8..12]);
+        let network = network_from_magic(magic);
+        let sector_index = u64::from_le_bytes(super::read_array(&sector.0[16..24]));
+        let prev_digest = if sector_index == 0 {
+            [0u8; super::DIGEST_SIZE]
+        } else {
+            super::read_array::<{ super::DIGEST_SIZE }>(&sector.0[24..56])
+        };
+
+        let mut headers = Vec::with_capacity(super::HEADERS_PER_SECTOR);
+        if let Some(digest) =
+            super::decode_header_sector(network, sector_index, prev_digest, sector, &mut headers)
+        {
+            assert_eq!(headers.len(), super::HEADERS_PER_SECTOR);
+            let (reencoded, reencoded_digest) =
+                super::encode_header_sector(network, sector_index, prev_digest, &headers);
+            assert_eq!(reencoded, *sector);
+            assert_eq!(reencoded_digest, digest);
+        }
+
+        let mut metas = Vec::with_capacity(super::BLOCK_METAS_PER_SECTOR);
+        if let Some(digest) =
+            super::decode_block_meta_sector(network, sector_index, prev_digest, sector, &mut metas)
+        {
+            assert_eq!(metas.len(), super::BLOCK_METAS_PER_SECTOR);
+            let (reencoded, reencoded_digest) =
+                super::encode_block_meta_sector(network, sector_index, prev_digest, &metas);
+            assert_eq!(reencoded, *sector);
+            assert_eq!(reencoded_digest, digest);
+        }
+    }
+
+    fn check_full_sectors(data: &[u8]) {
+        let mut sector = sector_from_bytes(data);
+        check_full_sector_instance(&sector);
+        let body_end = super::SECTOR_SIZE - super::DIGEST_SIZE;
+        let digest = super::sha256_bytes(&sector.0[..body_end]);
+        sector.0[body_end..].copy_from_slice(&digest);
+        check_full_sector_instance(&sector);
+    }
+
+    fn verify_decoded_superblock(
+        network: crate::chainparams::Network,
+        copy_index: u32,
+        sectors: &[super::Sector; 3],
+    ) -> bool {
+        if let super::DecodedSuperblock::Valid(sb) =
+            super::decode_superblock(network, copy_index, sectors)
+        {
+            assert!(sb.sequence().get() >= 1);
+            assert!(sb.header_count >= 1);
+            assert!(sb.header_count <= super::HEADER_COUNT_MAX);
+            assert!(sb.blocks.height < sb.header_count);
+            assert_eq!(
+                sb.full_sectors,
+                sb.header_count / usize_to_u64(super::HEADERS_PER_SECTOR)
+            );
+            assert_eq!(
+                usize_to_u64(sb.tail.len()),
+                sb.header_count % usize_to_u64(super::HEADERS_PER_SECTOR)
+            );
+            if let Some(last) = sb.tail.last() {
+                assert_eq!(*last.hash().as_byte_array(), sb.tip_hash);
+            }
+            assert_eq!(
+                sb.blocks.meta_full_sectors,
+                sb.blocks.height / usize_to_u64(super::BLOCK_METAS_PER_SECTOR)
+            );
+            assert_eq!(
+                usize_to_u64(sb.block_meta_tail.len()),
+                sb.blocks.height % usize_to_u64(super::BLOCK_METAS_PER_SECTOR)
+            );
+            if sb.blocks.height > 0 {
+                assert!(sb.blocks.blk_active_sectors >= 1);
+                assert!(sb.blocks.undo_active_sectors >= 1);
+                assert!(sb.blocks.next_tx_num >= sb.blocks.height);
+                assert!(sb.blocks.next_out_num >= sb.blocks.height);
+                assert!(sb.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+            }
+            let reencoded = super::encode_superblock(network, copy_index, &sb);
+            assert_eq!(reencoded, *sectors);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn check_superblock(data: &[u8]) {
+        let superblock_copies =
+            u32::try_from(super::SUPERBLOCK_COPIES_COUNT).expect("superblock copies fit in u32");
+        let raw_meta = sector_from_bytes(data);
+        let raw_magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&raw_meta.0[8..12]);
+        let raw_network = network_from_magic(raw_magic);
+        let raw_copy =
+            u32::from_le_bytes(super::read_array(&raw_meta.0[12..16])) % superblock_copies;
+        let raw_sectors = [raw_meta, super::Sector::ZERO, super::Sector::ZERO];
+        let _ = verify_decoded_superblock(raw_network, raw_copy, &raw_sectors);
+
+        let Some((&[flags, tail_lo, tail_hi], mut rest)) = data.split_first_chunk::<3>() else {
+            return;
+        };
+        let tail_len = usize::from(u16::from_le_bytes([tail_lo, tail_hi])).min(super::SECTOR_SIZE);
+
+        let mut meta = super::Sector::ZERO;
+        let meta_take = rest.len().min(super::SUPERBLOCK_USED_SIZE);
+        meta.0[..meta_take].copy_from_slice(&rest[..meta_take]);
+        rest = &rest[meta_take..];
+
+        let mut tail_sector = super::Sector::ZERO;
+        let tail_take = rest.len().min(tail_len);
+        tail_sector.0[..tail_take].copy_from_slice(&rest[..tail_take]);
+        rest = &rest[tail_take..];
+
+        let mut meta_tail_sector = super::Sector::ZERO;
+        let meta_tail_take = rest.len().min(super::SECTOR_SIZE);
+        meta_tail_sector.0[..meta_tail_take].copy_from_slice(&rest[..meta_tail_take]);
+
+        let copy_index = u32::from((flags >> 5) & 3);
+        let magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&meta.0[8..12]);
+        let network = if (flags & 0x80) != 0 {
+            network_from_magic(magic)
+        } else {
+            crate::chainparams::Network::Regtest
+        };
+
+        if (flags & 0x08) != 0 {
+            let tail_count = u32_to_usize(u32::from_le_bytes(super::read_array(&meta.0[40..44])));
+            if (1..super::HEADERS_PER_SECTOR).contains(&tail_count) {
+                let start = (tail_count - 1) * crate::block::BLOCK_HEADER_SIZE;
+                let mut slice = &tail_sector.0[start..start + crate::block::BLOCK_HEADER_SIZE];
+                if let Ok(last_header) = crate::block::BlockHeader::decode(&mut slice) {
+                    meta.0[80..112].copy_from_slice(last_header.hash().as_byte_array());
+                }
+            }
+        }
+        if (flags & 0x02) != 0 {
+            let tail_digest = super::sha256_bytes(tail_sector.as_bytes());
+            meta.0[144..176].copy_from_slice(&tail_digest);
+        }
+        if (flags & 0x04) != 0 {
+            let meta_tail_digest = super::sha256_bytes(meta_tail_sector.as_bytes());
+            meta.0[312..344].copy_from_slice(&meta_tail_digest);
+        }
+        let corrupt_padding = (flags & 0x10) != 0;
+        if corrupt_padding {
+            meta.0[super::SUPERBLOCK_USED_SIZE] ^= 1;
+        }
+        if (flags & 0x01) != 0 {
+            let digest = super::sha256_bytes(&meta.0[..super::SUPERBLOCK_BODY_SIZE]);
+            meta.0[super::SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
+        }
+
+        let sectors = [meta, tail_sector, meta_tail_sector];
+        let valid = verify_decoded_superblock(network, copy_index, &sectors);
+        if corrupt_padding {
+            assert!(!valid);
+        }
+    }
+
+    pub fn storage(data: &[u8]) {
+        check_block_meta(data);
+        check_tail_sectors(data);
+        check_full_sectors(data);
+        check_superblock(data);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn regtest_chain_headers(count: usize) -> Vec<crate::block::BlockHeader> {

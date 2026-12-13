@@ -106,7 +106,7 @@ const _: () = assert!(PUBKEY_UNCOMPRESSED_SIZE == 1 + 2 * PUBKEY_X_SIZE);
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE <= crate::script::SCRIPT_SIZE_MAX);
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +156,7 @@ impl std::fmt::Display for EliasFanoError {
 impl std::error::Error for EliasFanoError {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,7 +194,7 @@ impl std::fmt::Display for HintsfileError {
 impl std::error::Error for HintsfileError {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,7 +488,7 @@ pub(crate) struct EliasFano(Option<NonEmptyEliasFano>);
 const _: () = assert!(size_of::<EliasFano>() == size_of::<NonEmptyEliasFano>());
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 impl EliasFano {
@@ -687,7 +687,7 @@ fn validate_elias_fano_values(
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Debug)]
@@ -699,7 +699,7 @@ struct NonEmptyEliasFanoIter<'a> {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Debug)]
@@ -753,7 +753,7 @@ impl Iterator for EliasFanoIter<'_> {
 impl ExactSizeIterator for EliasFanoIter<'_> {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1024,7 +1024,7 @@ fn vout_varint_order(lhs: u32, rhs: u32) -> std::cmp::Ordering {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn encode_varint(out: &mut Vec<u8>, value: u64) {
@@ -1035,7 +1035,7 @@ pub(crate) fn encode_varint(out: &mut Vec<u8>, value: u64) {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn decode_varint(input: &mut &[u8]) -> Result<u64, SnapshotError> {
@@ -1060,7 +1060,7 @@ pub(crate) fn decode_varint(input: &mut &[u8]) -> Result<u64, SnapshotError> {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn compress_amount(amount: u64) -> Result<u64, SnapshotError> {
@@ -1094,7 +1094,7 @@ pub(crate) fn compress_amount(amount: u64) -> Result<u64, SnapshotError> {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn decompress_amount(compressed: u64) -> Result<u64, SnapshotError> {
@@ -1124,7 +1124,7 @@ pub(crate) fn decompress_amount(compressed: u64) -> Result<u64, SnapshotError> {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn compress_script(script: &[u8], out: &mut Vec<u8>) -> Result<(), SnapshotError> {
@@ -1195,7 +1195,7 @@ pub(crate) fn compress_script(script: &[u8], out: &mut Vec<u8>) -> Result<(), Sn
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn decompress_script(input: &mut &[u8]) -> Result<Vec<u8>, SnapshotError> {
@@ -1283,7 +1283,7 @@ pub(crate) fn decompress_script(input: &mut &[u8]) -> Result<Vec<u8>, SnapshotEr
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1366,7 +1366,7 @@ impl SnapshotHeader {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1445,7 +1445,7 @@ impl SnapshotCoin {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 pub(crate) fn encode_snapshot(
@@ -1515,7 +1515,7 @@ enum SnapshotReaderState {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 #[derive(Clone, Debug)]
@@ -1526,7 +1526,7 @@ pub(crate) struct SnapshotReader<'a> {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
 )]
 impl<'a> SnapshotReader<'a> {
@@ -1698,6 +1698,242 @@ impl Iterator for SnapshotReader<'_> {
             return None;
         }
         self.next_coin().transpose()
+    }
+}
+
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    const _: () = assert!(usize::BITS >= u32::BITS);
+    const _: () = assert!(usize::BITS <= u64::BITS);
+
+    fn first_u64(data: &[u8]) -> u64 {
+        let mut bytes = [0u8; 8];
+        for (slot, &byte) in bytes.iter_mut().zip(data) {
+            *slot = byte;
+        }
+        u64::from_le_bytes(bytes)
+    }
+
+    fn check_compact_size(data: &[u8]) {
+        let mut input = data;
+        if let Ok(value) = super::read_compact_size_u64(&mut input) {
+            let consumed = data.len() - input.len();
+            assert!(matches!(consumed, 1 | 3 | 5 | 9));
+            let mut encoded = Vec::new();
+            super::write_compact_size_u64(&mut encoded, value);
+            assert_eq!(encoded, &data[..consumed]);
+        }
+        let sample = first_u64(data);
+        let mut encoded = Vec::new();
+        super::write_compact_size_u64(&mut encoded, sample);
+        let mut cursor = encoded.as_slice();
+        let Ok(decoded) = super::read_compact_size_u64(&mut cursor) else {
+            panic!("written compact size must decode");
+        };
+        assert_eq!(decoded, sample);
+        assert!(cursor.is_empty());
+    }
+
+    fn check_varint(data: &[u8]) {
+        let mut input = data;
+        if let Ok(value) = super::decode_varint(&mut input) {
+            let consumed = data.len() - input.len();
+            assert!((1..=super::VARINT_BYTES_MAX).contains(&consumed));
+            let mut encoded = Vec::new();
+            super::encode_varint(&mut encoded, value);
+            assert_eq!(encoded, &data[..consumed]);
+        }
+        let sample = first_u64(data);
+        let mut encoded = Vec::new();
+        super::encode_varint(&mut encoded, sample);
+        let mut cursor = encoded.as_slice();
+        assert_eq!(super::decode_varint(&mut cursor), Ok(sample));
+        assert!(cursor.is_empty());
+    }
+
+    fn check_amount(data: &[u8]) {
+        let raw = first_u64(data);
+        if let Ok(amount) = super::decompress_amount(raw) {
+            assert!(amount <= super::MONEY_MAX_SATOSHIS);
+            assert_eq!(super::compress_amount(amount), Ok(raw));
+        }
+        let bounded = raw % (super::MONEY_MAX_SATOSHIS + 1);
+        let Ok(compressed) = super::compress_amount(bounded) else {
+            panic!("bounded amount must compress");
+        };
+        assert_eq!(super::decompress_amount(compressed), Ok(bounded));
+        if raw > super::MONEY_MAX_SATOSHIS {
+            assert_eq!(
+                super::compress_amount(raw),
+                Err(super::SnapshotError::AmountOutOfRange(raw))
+            );
+        }
+    }
+
+    fn check_script(data: &[u8]) {
+        let mut input = data;
+        if let Ok(script) = super::decompress_script(&mut input) {
+            let consumed = data.len() - input.len();
+            assert!(consumed >= 1);
+            assert!(script.len() <= crate::script::SCRIPT_SIZE_MAX);
+            let mut reencoded = Vec::new();
+            assert_eq!(super::compress_script(&script, &mut reencoded), Ok(()));
+            assert!(reencoded.len() <= consumed);
+            if u64::from(data[0]) < super::SPECIAL_SCRIPTS_COUNT {
+                assert_eq!(reencoded, &data[..consumed]);
+            }
+            let mut cursor = reencoded.as_slice();
+            assert_eq!(super::decompress_script(&mut cursor), Ok(script));
+            assert!(cursor.is_empty());
+        }
+        if data.len() <= crate::script::SCRIPT_SIZE_MAX {
+            let mut compressed = Vec::new();
+            assert_eq!(super::compress_script(data, &mut compressed), Ok(()));
+            let mut cursor = compressed.as_slice();
+            assert_eq!(super::decompress_script(&mut cursor), Ok(data.to_vec()));
+            assert!(cursor.is_empty());
+        } else {
+            let data_len_u64 = u64::try_from(data.len()).expect("usize fits in u64");
+            assert_eq!(
+                super::compress_script(data, &mut Vec::new()),
+                Err(super::SnapshotError::ScriptTooLarge(data_len_u64))
+            );
+        }
+    }
+
+    fn check_elias_fano(data: &[u8]) {
+        let mut input = data;
+        if let Ok(ef) = super::EliasFano::decode(&mut input) {
+            let consumed = data.len() - input.len();
+            assert!(ef.len() <= super::ELIAS_FANO_COUNT_MAX);
+            assert_eq!(ef.is_empty(), ef.max_value().is_none());
+            let mut encoded = Vec::new();
+            ef.encode(&mut encoded);
+            assert_eq!(encoded, &data[..consumed]);
+            let iter = ef.iter();
+            assert_eq!(iter.len(), ef.len());
+            let values: Vec<u64> = iter.collect();
+            assert_eq!(values.len(), ef.len());
+            assert_eq!(values.last().copied(), ef.max_value());
+            for pair in values.windows(2) {
+                assert!(pair[0] <= pair[1]);
+            }
+            assert_eq!(super::EliasFano::from_sorted(&values), Ok(ef));
+        }
+    }
+
+    fn check_hintsfile(data: &[u8]) {
+        if let Ok(hints) = super::Hintsfile::decode(data) {
+            let stop_height = hints.stop_height();
+            assert!(stop_height <= super::HINTSFILE_HEIGHT_MAX);
+            let mut encoded = Vec::new();
+            hints.encode(&mut encoded);
+            assert_eq!(encoded, data);
+            for height_raw in 1..=stop_height {
+                let height = std::num::NonZeroU32::new(height_raw).expect("height starts at 1");
+                let block = hints
+                    .block_hints(height)
+                    .expect("hintsfile contains every height up to stop_height");
+                assert!(block.len() <= super::ELIAS_FANO_COUNT_MAX);
+            }
+            if let Some(past) = stop_height
+                .checked_add(1)
+                .and_then(std::num::NonZeroU32::new)
+            {
+                assert_eq!(hints.block_hints(past), None);
+            }
+        }
+    }
+
+    fn check_snapshot(data: &[u8]) {
+        let mut header_input = data;
+        if let Ok(header) = super::SnapshotHeader::decode(&mut header_input) {
+            assert_eq!(data.len() - header_input.len(), super::SNAPSHOT_HEADER_SIZE);
+            assert!(header.coins_count() <= super::SNAPSHOT_COINS_COUNT_MAX);
+            let mut encoded = Vec::new();
+            header.encode(&mut encoded);
+            assert_eq!(encoded, &data[..super::SNAPSHOT_HEADER_SIZE]);
+        }
+
+        let Ok(mut reader) = super::SnapshotReader::open(data) else {
+            return;
+        };
+        let header = reader.header();
+        let mut coins = Vec::new();
+        let mut expected_remaining = header.coins_count();
+        let mut finished = false;
+        for _ in 0..=data.len() {
+            assert_eq!(reader.coins_remaining(), expected_remaining);
+            match reader.next_coin() {
+                Ok(Some(coin)) => {
+                    assert!(expected_remaining >= 1);
+                    expected_remaining -= 1;
+                    assert!(coin.height().get() <= super::COIN_HEIGHT_MAX);
+                    assert!(coin.amount() <= super::MONEY_MAX_SATOSHIS);
+                    assert!(coin.script_pubkey().len() <= crate::script::SCRIPT_SIZE_MAX);
+                    let outpoint = crate::transaction::OutPoint {
+                        txid: coin.txid(),
+                        vout: coin.vout(),
+                    };
+                    assert!(!outpoint.is_null());
+                    coins.push(coin);
+                }
+                Ok(None) => {
+                    assert_eq!(expected_remaining, 0);
+                    assert_eq!(reader.coins_remaining(), 0);
+                    let coins_len_u64 = u64::try_from(coins.len()).expect("usize fits in u64");
+                    assert_eq!(coins_len_u64, header.coins_count());
+                    let mut reencoded = Vec::new();
+                    assert_eq!(
+                        super::encode_snapshot(header, &coins, &mut reencoded),
+                        Ok(())
+                    );
+                    assert!(reencoded.len() <= data.len());
+                    let Ok(mut reparsed_reader) = super::SnapshotReader::open(&reencoded) else {
+                        panic!("reencoded snapshot must open");
+                    };
+                    assert_eq!(reparsed_reader.header(), header);
+                    let mut reparsed_coins = Vec::with_capacity(coins.len());
+                    for _ in 0..coins.len() {
+                        let coin = match reparsed_reader.next_coin() {
+                            Ok(Some(item)) => item,
+                            Ok(None) => panic!("reencoded snapshot ended early"),
+                            Err(error) => panic!("reencoded snapshot failed: {error}"),
+                        };
+                        reparsed_coins.push(coin);
+                    }
+                    assert_eq!(reparsed_reader.next_coin(), Ok(None));
+                    assert_eq!(reparsed_coins, coins);
+                    let mut reencoded_second = Vec::new();
+                    assert_eq!(
+                        super::encode_snapshot(header, &reparsed_coins, &mut reencoded_second),
+                        Ok(())
+                    );
+                    assert_eq!(reencoded_second, reencoded);
+                    finished = true;
+                    break;
+                }
+                Err(error) => {
+                    assert_eq!(reader.coins_remaining(), expected_remaining);
+                    assert_eq!(reader.next_coin(), Err(error));
+                    assert_eq!(reader.next(), None);
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        assert!(finished);
+    }
+
+    pub fn swiftsync(data: &[u8]) {
+        check_compact_size(data);
+        check_varint(data);
+        check_amount(data);
+        check_script(data);
+        check_elias_fano(data);
+        check_hintsfile(data);
+        check_snapshot(data);
     }
 }
 
