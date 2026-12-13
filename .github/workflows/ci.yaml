@@ -472,15 +472,21 @@ jobs:
         env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
           echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           head="$(git ls-remote --exit-code origin refs/heads/main)"
-          tags="sha-$GITHUB_SHA"
-          if test "${head%%[[:space:]]*}" = "$GITHUB_SHA"; then tags="$tags main"; fi
-          for tag in $tags; do
+          head_sha="${head%%[[:space:]]*}"
+          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
+          tags=("sha-$GITHUB_SHA")
+          if test "$head_sha" = "$GITHUB_SHA"; then
+            tags+=("main")
+          fi
+          for tag in "${tags[@]}"; do
             docker tag elo:local "ghcr.io/lorenzolfm/elo:$tag"
             docker push "ghcr.io/lorenzolfm/elo:$tag"
           done
-          if test "$tags" != "sha-$GITHUB_SHA"; then
+          if test "$head_sha" = "$GITHUB_SHA"; then
             digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo:sha-$GITHUB_SHA" \
               --format '{{.Manifest.Digest}}')"
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -489,7 +495,7 @@ jobs:
 
   deploy:
     name: deploy
-    if: ${{ github.repository == 'lorenzolfm/elo' && needs.image.outputs.digest != '' }}
+    if: ${{ github.repository == 'lorenzolfm/elo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.image.outputs.digest != '' }}
     needs: image
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -501,6 +507,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
+          ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
 
       - env:
@@ -517,13 +524,15 @@ jobs:
             echo "main moved on to $head_sha, skipping deploy of $GITHUB_SHA"
             exit 0
           fi
+          manifests=(apps/elo/signet.yaml apps/elo/testnet4.yaml)
           pattern='^( +image: ghcr\.io/lorenzolfm/elo:main@)sha256:[0-9a-f]{64}$'
-          for manifest in apps/elo/signet.yaml apps/elo/testnet4.yaml; do
+          updated_pattern="^ +image: ghcr\\.io/lorenzolfm/elo:main@${DIGEST}\$"
+          for manifest in "${manifests[@]}"; do
             test "$(grep --count --extended-regexp "$pattern" "$manifest")" -eq 1
             sed --in-place --regexp-extended "s|$pattern|\\1$DIGEST|" "$manifest"
-            grep --quiet --fixed-strings "image: ghcr.io/lorenzolfm/elo:main@$DIGEST" "$manifest"
+            test "$(grep --count --extended-regexp "$updated_pattern" "$manifest")" -eq 1
           done
-          if git diff --quiet; then
+          if git diff --quiet -- "${manifests[@]}"; then
             echo "signet and testnet4 already run $DIGEST"
             exit 0
           fi
@@ -532,9 +541,11 @@ jobs:
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
           git switch --create elo-deploy
-          git commit --all --message "$title"
+          git commit --message "$title" -- "${manifests[@]}"
+          commit_sha="$(git rev-parse HEAD)"
+          [[ $commit_sha =~ ^[0-9a-f]{40}$ ]]
           git push --force origin elo-deploy
-          open="$(gh pr list --repo lorenzolfm/homelab --base main --head elo-deploy --state open --json number --jq '.[].number')"
+          open="$(gh pr list --repo lorenzolfm/homelab --base main --head elo-deploy --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .number')"
           if test -z "$open"; then
             url="$(gh pr create --repo lorenzolfm/homelab --base main --head elo-deploy --title "$title" --body "$body")"
             echo "$url"
@@ -545,5 +556,12 @@ jobs:
             gh pr edit "$pr" --repo lorenzolfm/homelab --title "$title" --body "$body"
           fi
           [[ $pr =~ ^[0-9]+$ ]]
-          gh pr merge "$pr" --repo lorenzolfm/homelab --auto --squash || \
-            gh pr merge "$pr" --repo lorenzolfm/homelab --squash
+          if ! gh pr merge "$pr" --repo lorenzolfm/homelab --auto --squash --match-head-commit "$commit_sha"; then
+            merge_state="$(gh pr view "$pr" --repo lorenzolfm/homelab --json mergeStateStatus --jq '.mergeStateStatus')"
+            if test "$merge_state" = CLEAN; then
+              gh pr merge "$pr" --repo lorenzolfm/homelab --squash --match-head-commit "$commit_sha"
+            else
+              echo "auto-merge failed for PR #$pr (mergeStateStatus=$merge_state)" >&2
+              exit 1
+            fi
+          fi
