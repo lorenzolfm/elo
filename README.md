@@ -175,7 +175,7 @@ level=info event=stop signal=SIGTERM
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
 | `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there, with the auth cookie at `cookie` |
+| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
@@ -265,6 +265,28 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 nix build          # the binary, at ./result/bin/elo
 nix flake check    # every CI gate: build, clippy, tests, rustfmt, no comments, CI lint, fuzz corpus
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
+```
+
+Entering `nix develop` (or `direnv allow`) automatically runs
+`git config --local core.hooksPath .githooks` in local git worktrees. It skips this when `CI` is
+set, when `core.hooksPath` is already set, or when the repository hooks directory already has an
+executable hook, so it never turns off hooks you already have. In that case, run the
+`git config` command yourself to use the tracked hooks.
+On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
+fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change), and
+`alejandra --check` on staged `.nix` files.
+
+Run the pre-commit hook or individual checks manually inside `nix develop`:
+
+```sh
+.githooks/pre-commit                 # run all pre-commit checks locally
+elo-check-comments                   # ast-grep comment scan and unread-file check
+nix fmt                              # format Nix files with alejandra
+nix build --no-link .#elo-comments   # comment gate
+nix build --no-link .#elo-fmt        # rustfmt gate
+nix build --no-link .#elo-clippy     # clippy gate
+nix build --no-link .#elo-test       # nextest gate
+nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
 To audit dependencies in both lockfiles against the live RustSec advisory database:
