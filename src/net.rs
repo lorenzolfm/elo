@@ -661,12 +661,7 @@ async fn v2_handshake_stream(
     }
 }
 
-async fn run_commit(
-    commit: crate::chain::StoreCommit,
-) -> (
-    crate::storage::HeaderStore,
-    Result<(), crate::storage::StorageError>,
-) {
+async fn run_commit(commit: crate::chain::StoreCommit) -> crate::chain::CompletedStoreCommit {
     tokio::task::spawn_blocking(move || commit.run())
         .await
         .expect("storage commit task panicked")
@@ -693,25 +688,19 @@ async fn handshake_stream<'a>(
         chain,
         work_min,
         salt,
-    ) {
+    )
+    .map_err(HandshakeError::Storage)?
+    {
         crate::net_processing::HandshakeStart::Ready(handshake, outbound) => (handshake, outbound),
         crate::net_processing::HandshakeStart::Pending(pending, commit) => {
-            let (store, result) = run_commit(commit).await;
-            pending
-                .finish(store, result)
-                .map_err(HandshakeError::Storage)?
+            let completed = run_commit(commit).await;
+            pending.finish(completed).map_err(HandshakeError::Storage)?
         }
     };
     metrics.progress(handshake.progress());
+    let try_v2 = crate::transport::should_try_v2(transport, peer_services);
     let exchange = handshake_stream_exchange(
-        address,
-        stream,
-        transport,
-        peer_services,
-        network,
-        metrics,
-        handshake,
-        outbound,
+        address, stream, try_v2, network, metrics, handshake, outbound,
     );
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
         Ok(result) => result,
@@ -719,18 +708,16 @@ async fn handshake_stream<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handshake_stream_exchange<'a>(
     address: PeerAddress,
     stream: tokio::net::TcpStream,
-    transport: Transport,
-    peer_services: Option<crate::protocol::ServiceFlags>,
+    try_v2: bool,
     network: crate::chainparams::Network,
     metrics: &'a crate::metrics::Metrics,
     mut handshake: crate::net_processing::Handshake<'a>,
     outbound: crate::net_processing::HandshakeOutbound,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
-    let mut socket = if crate::transport::should_try_v2(transport, peer_services) {
+    let mut socket = if try_v2 {
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => Socket::v2(stream, v2, metrics),
             V2Attempt::FallbackV1 => {
@@ -818,8 +805,8 @@ impl<'a> Connection<'a> {
             {
                 crate::net_processing::SyncingStep::Done(received) => received,
                 crate::net_processing::SyncingStep::Commit(pending, commit) => {
-                    let (store, result) = run_commit(commit).await;
-                    pending.finish(store, result).map_err(RunError::from)?
+                    let completed = run_commit(commit).await;
+                    pending.finish(completed).map_err(RunError::from)?
                 }
             };
             match received {
@@ -962,8 +949,8 @@ async fn run_synced_exchange<'a>(
     {
         crate::net_processing::SyncedStep::Done(peer, received) => (peer, received),
         crate::net_processing::SyncedStep::Commit(pending, commit) => {
-            let (store, result) = run_commit(commit).await;
-            pending.finish(store, result).map_err(RunError::from)?
+            let completed = run_commit(commit).await;
+            pending.finish(completed).map_err(RunError::from)?
         }
     };
     socket.metrics.progress(peer.progress());
@@ -3535,16 +3522,22 @@ mod tests {
 
         let high_work_min = chain.tip().work().saturating_add(chain.tip().work());
         gate.set_fail_sync(true);
-        let restart = chain.prepare_restart_if_below(high_work_min).unwrap();
-        let (store, result) = restart.run();
-        let finished = chain.finish_restart(store, result);
+        let restart = chain
+            .prepare_restart_if_below(high_work_min)
+            .unwrap()
+            .unwrap();
+        let completed = restart.run();
+        let finished = chain.finish_restart(completed);
         assert!(finished.is_err(), "{finished:?}");
         assert_eq!(chain.tip().height(), 2);
 
         gate.set_fail_sync(false);
-        let restart = chain.prepare_restart_if_below(high_work_min).unwrap();
-        let (store, result) = restart.run();
-        chain.finish_restart(store, result).unwrap();
+        let restart = chain
+            .prepare_restart_if_below(high_work_min)
+            .unwrap()
+            .unwrap();
+        let completed = restart.run();
+        chain.finish_restart(completed).unwrap();
         assert_eq!(chain.tip().height(), 0);
     }
 }

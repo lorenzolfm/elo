@@ -1229,10 +1229,8 @@ mod tests {
                 network_dir.clone(),
                 super::clock(),
                 elo::chainparams::Network::Regtest.default_assume_valid(),
-                elo::script_pool::ScriptPool::new(
-                    elo::script_pool::ScriptThreads::new(1).unwrap(),
-                )
-                .unwrap(),
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
             )
             .await
             .unwrap();
@@ -1279,10 +1277,8 @@ mod tests {
                 dir.clone(),
                 super::clock(),
                 elo::chainparams::Network::Regtest.default_assume_valid(),
-                elo::script_pool::ScriptPool::new(
-                    elo::script_pool::ScriptThreads::new(1).unwrap(),
-                )
-                .unwrap(),
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
             )
             .await
             .unwrap_err()
