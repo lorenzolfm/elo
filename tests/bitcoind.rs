@@ -3047,6 +3047,79 @@ fn wait_for_send_headers(bitcoind: &Bitcoind, elo: &Elo) {
     }
 }
 
+#[test]
+fn asmap_logs_embedded_and_custom_file_and_rejects_bad_files_and_supports_no_asmap() {
+    let dir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-asmap-cli-{}", std::process::id())),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+
+    let embedded = Elo::start_with(&["regtest", "127.0.0.1:1"]);
+    let line = embedded.event("asmap", END_TIMEOUT);
+    assert_eq!(
+        line,
+        "level=info event=asmap source=embedded bytes=1519688 \
+         version=68adb8c892c488e6d6fbd55492a314578ce3ea1376f138fea1ef160fcf6fc049"
+    );
+    drop(embedded);
+
+    let custom_path = dir.0.join("custom.dat");
+    let custom_bytes: [u8; 59] = [
+        0xfb, 0x03, 0xec, 0x0f, 0xb0, 0x3f, 0xc0, 0xfe, 0x00, 0xfb, 0x03, 0xec, 0x0f, 0xb0, 0x3f,
+        0xc0, 0xfe, 0x00, 0xfb, 0x03, 0xec, 0x0f, 0xb0, 0xff, 0xff, 0xfe, 0xff, 0xed, 0xb0, 0xff,
+        0xd4, 0x86, 0xe6, 0x28, 0x29, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x00, 0x40, 0x99, 0x01,
+        0x00, 0x80, 0x01, 0x80, 0x04, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x1c, 0xf0, 0x39,
+    ];
+    std::fs::write(&custom_path, custom_bytes).unwrap();
+    let custom_arg = custom_path.to_str().unwrap();
+    let custom = Elo::start_with(&["--asmap", custom_arg, "regtest", "127.0.0.1:1"]);
+    let line = custom.event("asmap", END_TIMEOUT);
+    assert_eq!(
+        line,
+        format!(
+            "level=info event=asmap source={custom_arg} bytes=59 \
+             version=bafc9da308f45179443bd1d22325400ac9104f741522d003e3fac86700f68895"
+        )
+    );
+    drop(custom);
+
+    let missing_path = dir.0.join("missing.dat");
+    let missing_arg = missing_path.to_str().unwrap();
+    let mut missing = Elo::start_with(&["--asmap", missing_arg, "regtest", "127.0.0.1:1"]);
+    let exit = missing.event("exit", END_TIMEOUT);
+    assert!(
+        exit.starts_with("level=error event=exit reason=\"asmap: "),
+        "{exit}"
+    );
+    assert_eq!(missing.process.exit_code(), Some(1));
+
+    let invalid_path = dir.0.join("invalid.dat");
+    std::fs::write(&invalid_path, b"\xff\xff").unwrap();
+    let invalid_arg = invalid_path.to_str().unwrap();
+    let mut invalid = Elo::start_with(&["--asmap", invalid_arg, "regtest", "127.0.0.1:1"]);
+    let exit = invalid.event("exit", END_TIMEOUT);
+    assert!(
+        exit.starts_with("level=error event=exit reason=\"asmap: "),
+        "{exit}"
+    );
+    assert_eq!(invalid.process.exit_code(), Some(1));
+
+    let cookie_path = dir.0.join(".cookie");
+    let cookie_arg = cookie_path.to_str().unwrap();
+    let disabled = Elo::start_with(&[
+        "--no-asmap",
+        "--rpc",
+        "0",
+        "--rpc-cookie",
+        cookie_arg,
+        "regtest",
+        "127.0.0.1:1",
+    ]);
+    let _ = disabled.event("rpc", END_TIMEOUT);
+    assert!(disabled.events("asmap").is_empty());
+}
+
 struct Elo {
     process: Process,
     stdout: std::sync::mpsc::Receiver<String>,

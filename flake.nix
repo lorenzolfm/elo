@@ -44,7 +44,15 @@
             extensions = toolchainFile.toolchain.components ++ ["rust-src"];
           });
 
-        src = craneLib.cleanCargoSource ./.;
+        asmapFilter = path: type:
+          craneLib.filterCargoSources path type
+          || baseNameOf path == "ip_asn.dat"
+          || (type == "directory" && baseNameOf path == "data");
+
+        src = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = asmapFilter;
+        };
 
         commonArgs = {
           inherit src;
@@ -54,7 +62,7 @@
         fuzzSrc = pkgs.lib.cleanSourceWith {
           src = ./.;
           filter = path: type:
-            craneLib.filterCargoSources path type
+            asmapFilter path type
             || pkgs.lib.hasInfix "/fuzz/corpus/" path;
         };
 
@@ -73,7 +81,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./fuzz/corpus/*"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasPrefix "*" glob

@@ -1,5 +1,5 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--blockfilterindex] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+    "usage: elo [--datadir <path>] [--blockfilterindex] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
 regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie; --blockfilterindex needs --datadir";
 
 const EXIT_USAGE: u8 = 2;
@@ -45,6 +45,13 @@ struct RpcOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum AsmapOption {
+    Embedded,
+    File(std::path::PathBuf),
+    Disabled,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Options {
     network: elo::chainparams::Network,
     source: elo::net::Source,
@@ -54,6 +61,7 @@ struct Options {
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
     script_threads: elo::script_pool::ScriptThreads,
+    asmap: AsmapOption,
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
@@ -105,6 +113,20 @@ async fn run(options: Options) -> std::process::ExitCode {
             elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
             None,
         ),
+    };
+    let _asmap = match load_asmap(&options.asmap) {
+        Ok(Some((map, source))) => {
+            if let Err(error) = log(&elo::logging::Event::Asmap {
+                source,
+                bytes: map.byte_len(),
+                version: map.version(),
+            }) {
+                return exit_stdout(error);
+            }
+            Some(map)
+        }
+        Ok(None) => None,
+        Err(error) => return exit(&format_args!("asmap: {error}")),
     };
     let peer: std::rc::Rc<std::cell::RefCell<Option<elo::rpc::PeerInfo>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -184,6 +206,22 @@ async fn run(options: Options) -> std::process::ExitCode {
         }
         Either::Second(Either::Second(NodeEnd::Stop(signal))) => stop(signal),
         Either::Second(Either::Second(NodeEnd::Exit(code))) => code,
+    }
+}
+
+fn load_asmap(
+    option: &AsmapOption,
+) -> Result<Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>, elo::asmap::LoadError> {
+    match option {
+        AsmapOption::Embedded => {
+            let map = elo::asmap::Asmap::embedded().map_err(elo::asmap::LoadError::Invalid)?;
+            Ok(Some((map, elo::logging::AsmapSource::Embedded)))
+        }
+        AsmapOption::File(path) => {
+            let map = elo::asmap::Asmap::from_file(path)?;
+            Ok(Some((map, elo::logging::AsmapSource::File(path))))
+        }
+        AsmapOption::Disabled => Ok(None),
     }
 }
 
@@ -529,7 +567,8 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut assume_valid = None;
     let mut force_v1 = false;
     let mut script_threads = None;
-    for _ in 0..8 {
+    let mut asmap = None;
+    for _ in 0..9 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
@@ -592,6 +631,20 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                 script_threads = Some(elo::script_pool::ScriptThreads::new(count)?);
                 args = rest;
             }
+            [flag, path, rest @ ..] if flag == "--asmap" => {
+                if asmap.is_some() || path.is_empty() {
+                    return None;
+                }
+                asmap = Some(AsmapOption::File(std::path::PathBuf::from(path)));
+                args = rest;
+            }
+            [flag, rest @ ..] if flag == "--no-asmap" => {
+                if asmap.is_some() {
+                    return None;
+                }
+                asmap = Some(AsmapOption::Disabled);
+                args = rest;
+            }
             _ => break,
         }
     }
@@ -637,6 +690,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     } else {
         elo::net::Transport::V2FallbackV1
     };
+    let asmap = asmap.unwrap_or(AsmapOption::Embedded);
     Some(Options {
         network,
         source,
@@ -647,6 +701,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         assume_valid,
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
+        asmap,
     })
 }
 
@@ -704,6 +759,7 @@ mod tests {
             options.network.default_assume_valid(),
             "{args:?}"
         );
+        assert_eq!(options.asmap, super::AsmapOption::Embedded, "{args:?}");
         Some((options.network, options.source))
     }
 
@@ -1357,5 +1413,143 @@ mod tests {
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }
+    }
+
+    #[test]
+    fn asmap_and_no_asmap_flags_are_mutually_exclusive_and_combine_with_other_flags() {
+        let embedded = parse_options(&["regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(embedded.asmap, super::AsmapOption::Embedded);
+
+        let custom =
+            parse_options(&["--asmap", "/var/lib/elo/map.dat", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(
+            custom.asmap,
+            super::AsmapOption::File(std::path::PathBuf::from("/var/lib/elo/map.dat"))
+        );
+
+        let disabled = parse_options(&["--no-asmap", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(disabled.asmap, super::AsmapOption::Disabled);
+
+        let all_nine = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--blockfilterindex",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/cookie",
+            "--assumevalid=0",
+            "--v1",
+            "--script-threads",
+            "4",
+            "--asmap",
+            "/tmp/ip_asn.dat",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            all_nine.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: true,
+            })
+        );
+        assert_eq!(
+            all_nine.asmap,
+            super::AsmapOption::File(std::path::PathBuf::from("/tmp/ip_asn.dat"))
+        );
+        assert_eq!(all_nine.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            all_nine.script_threads,
+            elo::script_pool::ScriptThreads::new(4).unwrap()
+        );
+
+        let all_nine_no_asmap = parse_options(&[
+            "--no-asmap",
+            "--datadir",
+            "/tmp/elo",
+            "--blockfilterindex",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/cookie",
+            "--assumevalid=0",
+            "--v1",
+            "--script-threads",
+            "4",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            all_nine_no_asmap.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: true,
+            })
+        );
+        assert_eq!(all_nine_no_asmap.asmap, super::AsmapOption::Disabled);
+        assert_eq!(all_nine_no_asmap.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            all_nine_no_asmap.script_threads,
+            elo::script_pool::ScriptThreads::new(4).unwrap()
+        );
+
+        for args in [
+            &["--asmap"][..],
+            &["--asmap", ""],
+            &["--asmap", "", "regtest", "127.0.0.1"],
+            &["--asmap", "regtest"],
+            &["--no-asmap"],
+            &[
+                "--asmap",
+                "/tmp/a",
+                "--asmap",
+                "/tmp/b",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &["--no-asmap", "--no-asmap", "regtest", "127.0.0.1"],
+            &["--asmap", "/tmp/a", "--no-asmap", "regtest", "127.0.0.1"],
+            &["--no-asmap", "--asmap", "/tmp/a", "regtest", "127.0.0.1"],
+            &["regtest", "127.0.0.1", "--no-asmap"],
+            &["regtest", "127.0.0.1", "--asmap", "/tmp/a"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn load_asmap_loads_embedded_custom_file_or_disabled() {
+        let (embedded, source) = super::load_asmap(&super::AsmapOption::Embedded)
+            .unwrap()
+            .unwrap();
+        assert_eq!(embedded.byte_len(), 1_519_688);
+        assert!(matches!(source, elo::logging::AsmapSource::Embedded));
+
+        assert!(
+            super::load_asmap(&super::AsmapOption::Disabled)
+                .unwrap()
+                .is_none()
+        );
+
+        let dir = std::env::temp_dir().join(format!("elo-main-asmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tiny.dat");
+        std::fs::write(&file, [0x00, 0x00, 0x00]).unwrap();
+        let file_option = super::AsmapOption::File(file.clone());
+        let (loaded, source) = super::load_asmap(&file_option).unwrap().unwrap();
+        assert_eq!(loaded.byte_len(), 3);
+        assert!(matches!(source, elo::logging::AsmapSource::File(path) if path == file.as_path()));
+
+        let missing = dir.join("missing.dat");
+        assert!(super::load_asmap(&super::AsmapOption::File(missing)).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

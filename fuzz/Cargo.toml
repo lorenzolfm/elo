@@ -123,4 +123,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "asmap"
+path = "fuzz_targets/asmap.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

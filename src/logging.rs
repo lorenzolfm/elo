@@ -20,7 +20,18 @@ const LINE_LENGTH_MAX: usize = FIELDS_COUNT_MAX * FIELD_LENGTH_MAX;
 const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
 
 #[derive(Clone, Copy)]
+pub enum AsmapSource<'a> {
+    Embedded,
+    File(&'a std::path::Path),
+}
+
+#[derive(Clone, Copy)]
 pub enum Event<'a> {
+    Asmap {
+        source: AsmapSource<'a>,
+        bytes: usize,
+        version: bitcoin_hashes::sha256d::Hash,
+    },
     Version {
         peer: std::net::SocketAddr,
         version: &'a crate::protocol::Version,
@@ -70,6 +81,7 @@ impl Event<'_> {
 
     fn name(&self) -> &'static str {
         match self {
+            Event::Asmap { .. } => "asmap",
             Event::Version { .. } => "version",
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
@@ -82,7 +94,8 @@ impl Event<'_> {
 
     fn level(&self) -> Level {
         match self {
-            Event::Version { .. }
+            Event::Asmap { .. }
+            | Event::Version { .. }
             | Event::Tip { .. }
             | Event::Block { .. }
             | Event::Metrics { .. }
@@ -97,6 +110,18 @@ impl Event<'_> {
         line.field("level", self.level().name());
         line.field("event", self.name());
         match *self {
+            Event::Asmap {
+                source,
+                bytes,
+                version,
+            } => {
+                match source {
+                    AsmapSource::Embedded => line.field("source", "embedded"),
+                    AsmapSource::File(path) => line.field("source", path.display()),
+                }
+                line.field("bytes", bytes);
+                line.field("version", crate::chain::hash_display(version));
+            }
             Event::Version { peer, version } => {
                 line.field("peer", peer);
                 line.field("version", version.version());
@@ -389,7 +414,6 @@ mod tests {
             "level=info event=block peer=127.0.0.1:18444 height=1 hash={} transactions=1",
             block.hash_display()
         );
-
         let mut skipped_headers = vec![block_header];
         for _ in 2..=2_018 {
             let prev = *skipped_headers.last().unwrap();
@@ -433,7 +457,29 @@ mod tests {
             "level=info event=block peer=127.0.0.1:18444 height=1 hash={} transactions=1 scripts=skipped",
             skipped_block.hash_display()
         );
+        let asmap_version = crate::fixtures::hash_from_display_hex(
+            "bafc9da308f45179443bd1d22325400ac9104f741522d003e3fac86700f68895",
+        );
+        let asmap_path = std::path::Path::new("/var/lib/elo/ip_asn.dat");
         for (event, expected) in [
+            (
+                super::Event::Asmap {
+                    source: super::AsmapSource::Embedded,
+                    bytes: 1_519_688,
+                    version: asmap_version,
+                },
+                "level=info event=asmap source=embedded bytes=1519688 \
+                 version=bafc9da308f45179443bd1d22325400ac9104f741522d003e3fac86700f68895",
+            ),
+            (
+                super::Event::Asmap {
+                    source: super::AsmapSource::File(asmap_path),
+                    bytes: 59,
+                    version: asmap_version,
+                },
+                "level=info event=asmap source=/var/lib/elo/ip_asn.dat bytes=59 \
+                 version=bafc9da308f45179443bd1d22325400ac9104f741522d003e3fac86700f68895",
+            ),
             (
                 super::Event::Version {
                     peer: PEER,
