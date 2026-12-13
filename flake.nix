@@ -80,7 +80,7 @@
         commentGlobs = {
           rust = ["*.rs"];
           nix = ["*.nix"];
-          bash = ["*.sh" ".envrc" ".gitignore"];
+          bash = ["*.sh" ".envrc" ".gitignore" "pre-commit"];
           yaml = ["*.yml" "*.yaml"];
           toml = ["*.toml"];
           html = ["*.html" "*.svg"];
@@ -91,7 +91,9 @@
         commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
-            if pkgs.lib.hasPrefix "*" glob
+            if pkgs.lib.hasInfix "/" glob
+            then throw "commentGlobs match file names only, so ${glob} matches no file"
+            else if pkgs.lib.hasPrefix "*" glob
             then glob
             else "*/${glob}")
           (pkgs.lib.concatLists (builtins.attrValues commentGlobs))
@@ -141,6 +143,49 @@
             }
           ];
         });
+
+        checkComments = pkgs.writeShellApplication {
+          name = "elo-check-comments";
+          runtimeInputs = [pkgs.ast-grep pkgs.coreutils pkgs.findutils pkgs.git];
+          text = ''
+            unread() {
+              local file
+              for file in "$@"; do
+                case "$file" in
+                  ${commentRead}) ;;
+                  *) echo "$file" ;;
+                esac
+              done
+            }
+            test "$(unread ./a.rs ./a/.envrc ./Cargo.lock ./fuzz/corpus/a/b ./a.py ./a/Cargo.lock)" \
+              = "$(printf '%s\n' ./a.py ./a/Cargo.lock)"
+            if (( $# > 0 )); then
+              tree=("$@")
+            elif test "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true; then
+              root="$(git rev-parse --show-toplevel)"
+              cd "$root"
+              mapfile -d "" raw_tree < <(git ls-files -z --cached)
+              wait $!
+              tree=()
+              for path in "''${raw_tree[@]}"; do
+                if test -f "$path"; then
+                  tree+=("./$path")
+                fi
+              done
+            else
+              mapfile -d "" tree < <(find . -type f -print0)
+              wait $!
+            fi
+            (( ''${#tree[@]} > 0 ))
+            unread_files="$(unread "''${tree[@]}")"
+            if test -n "$unread_files"; then
+              echo "elo-comments: no rule reads these files: $unread_files" >&2
+              exit 1
+            fi
+            ast-grep test --config ${commentsConfig} --custom-languages allow
+            ast-grep scan --config ${commentsConfig} --custom-languages allow -- "''${tree[@]}"
+          '';
+        };
 
         reproducibleDeps = args:
           craneLib.buildDepsOnly (args
@@ -193,30 +238,12 @@
 
           elo-comments =
             pkgs.runCommand "elo-comments" {
-              nativeBuildInputs = [pkgs.ast-grep];
+              nativeBuildInputs = [checkComments];
             } ''
               cd ${./.}
               mapfile -d "" tree < <(find . -type f -print0)
               wait $!
-              (( ''${#tree[@]} > 0 ))
-              unread() {
-                local file
-                for file in "$@"; do
-                  case "$file" in
-                    ${commentRead}) ;;
-                    *) echo "$file" ;;
-                  esac
-                done
-              }
-              test "$(unread ./a.rs ./a/.envrc ./Cargo.lock ./fuzz/corpus/a/b ./a.py ./a/Cargo.lock)" \
-                = "$(printf '%s\n' ./a.py ./a/Cargo.lock)"
-              unread_files="$(unread "''${tree[@]}")"
-              if test -n "$unread_files"; then
-                echo "elo-comments: no rule reads these files: $unread_files" >&2
-                exit 1
-              fi
-              ast-grep test --config ${commentsConfig} --custom-languages allow
-              ast-grep scan --config ${commentsConfig} --custom-languages allow -- "''${tree[@]}"
+              elo-check-comments "''${tree[@]}"
               touch "$out"
             '';
 
@@ -382,9 +409,26 @@
         };
 
         devShells.default = craneLibDev.devShell {
-          packages = [pkgs.cargo-nextest pkgs.cargo-fuzz pkgs.cargo-mutants pkgs.cargo-audit];
+          packages = [
+            pkgs.alejandra
+            pkgs.ast-grep
+            pkgs.cargo-audit
+            pkgs.cargo-fuzz
+            pkgs.cargo-mutants
+            pkgs.cargo-nextest
+            checkComments
+          ];
           BITCOIND = bitcoind;
           BITCOIN_CLI = bitcoinCli;
+          shellHook = ''
+            if [ -z "''${CI:-}" ] && command -v git >/dev/null 2>&1 \
+              && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] \
+              && [ -x "$(git rev-parse --show-toplevel)/.githooks/pre-commit" ] \
+              && [ -z "$(git config core.hooksPath)" ] \
+              && [ -z "$(find -L "$(git rev-parse --git-path hooks)" -maxdepth 1 -type f -perm -u+x ! -name '*.sample' 2>/dev/null)" ]; then
+              git config --local core.hooksPath .githooks
+            fi
+          '';
         };
 
         formatter = pkgs.alejandra;
