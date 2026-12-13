@@ -298,6 +298,10 @@ impl SegmentKind {
         }
     }
 
+    fn file_name(self, segment: u32) -> String {
+        format!("{}{segment:05}.dat", self.file_prefix())
+    }
+
     const fn file_id(self, segment: u32) -> FileId {
         match self {
             SegmentKind::Block => FileId::BlockSegment(segment),
@@ -342,12 +346,13 @@ impl FileId {
 
 impl std::fmt::Display for FileId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {
-            FileId::BlockSegment(id) => write!(f, "blocks/blk{id:05}.dat"),
-            FileId::UndoSegment(id) => write!(f, "undo/rev{id:05}.dat"),
-            FileId::FilterSegment(id) => write!(f, "filters/fltr{id:05}.dat"),
-            other => f.write_str(other.name()),
-        }
+        let (kind, segment) = match *self {
+            FileId::BlockSegment(segment) => (SegmentKind::Block, segment),
+            FileId::UndoSegment(segment) => (SegmentKind::Undo, segment),
+            FileId::FilterSegment(segment) => (SegmentKind::Filter, segment),
+            other => return f.write_str(other.name()),
+        };
+        write!(f, "{}/{}", kind.dir_name(), kind.file_name(segment))
     }
 }
 
@@ -666,9 +671,7 @@ impl PosixStorage {
     }
 
     fn segment_path(&self, kind: SegmentKind, segment: u32) -> std::path::PathBuf {
-        self.dir
-            .join(kind.dir_name())
-            .join(format!("{}{segment:05}.dat", kind.file_prefix()))
+        self.dir.join(kind.dir_name()).join(kind.file_name(segment))
     }
 
     fn active_segment(&self, kind: SegmentKind) -> Option<&ActiveSegment> {
