@@ -2914,12 +2914,13 @@ impl ChainInner {
             .header_info(hash)
             .ok_or(ReadStoredBlockError::NotFound)?;
         assert_eq!(info.hash, hash);
+        let Some(height) = std::num::NonZeroUsize::new(info.height) else {
+            assert!(matches!(info.status, HeaderStatus::Connected { .. }));
+            return Ok((info, self.network().genesis_block_bytes()));
+        };
         if matches!(self.store, StoreState::Memory) {
             return Err(ReadStoredBlockError::NoDatadir);
         }
-        let Some(height) = std::num::NonZeroUsize::new(info.height) else {
-            return Err(ReadStoredBlockError::NotStored);
-        };
         if height.get() > self.connected_height() {
             return Err(ReadStoredBlockError::NotStored);
         }
@@ -6932,10 +6933,9 @@ mod tests {
         };
 
         let view = chain.view();
-        assert_eq!(
-            view.read_block(genesis.hash()),
-            Err(super::ReadStoredBlockError::NotStored)
-        );
+        let (genesis_info, genesis_raw) = view.read_block(genesis.hash()).unwrap();
+        assert_eq!(genesis_info.height, 0);
+        assert_eq!(genesis_raw, regtest.genesis_block_bytes());
         assert_eq!(
             view.read_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::ReadFailed)

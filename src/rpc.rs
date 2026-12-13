@@ -3163,12 +3163,48 @@ mod tests {
         );
         assert!(!has_field(b2, "nextblockhash"));
 
-        let genesis_err = call(&format!(
-            r#"{{"jsonrpc":"2.0","id":4,"method":"getblock","params":["{genesis_hash}"]}}"#
+        let genesis_raw = crate::chainparams::Network::Regtest.genesis_block_bytes();
+        let genesis_hex = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"getblock","params":["{genesis_hash}",0]}}"#
         ));
         assert_eq!(
-            field(field(&genesis_err, "error"), "code").as_i64(),
-            Some(-1)
+            field(&genesis_hex, "result").as_str(),
+            Some(super::hex_lower(&genesis_raw).as_str())
+        );
+        let genesis_reply = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"getblock","params":["{genesis_hash}"]}}"#
+        ));
+        let genesis_obj = field(&genesis_reply, "result");
+        assert_eq!(
+            field(genesis_obj, "hash").as_str(),
+            Some(genesis_hash.as_str())
+        );
+        assert_eq!(field(genesis_obj, "confirmations").as_i64(), Some(3));
+        assert_eq!(field(genesis_obj, "height").as_i64(), Some(0));
+        assert_eq!(
+            field(genesis_obj, "size").as_i64(),
+            Some(i64::try_from(genesis_raw.len()).unwrap())
+        );
+        assert_eq!(
+            field(genesis_obj, "strippedsize").as_i64(),
+            Some(i64::try_from(genesis_raw.len()).unwrap())
+        );
+        assert_eq!(
+            field(genesis_obj, "weight").as_i64(),
+            Some(i64::try_from(genesis_raw.len() * 4).unwrap())
+        );
+        assert!(!has_field(genesis_obj, "previousblockhash"));
+        assert_eq!(
+            field(genesis_obj, "nextblockhash").as_str(),
+            Some(hash_1.as_str())
+        );
+        let crate::json::Value::Array(genesis_txs) = field(genesis_obj, "tx") else {
+            panic!("genesis tx is not array");
+        };
+        assert_eq!(genesis_txs.len(), 1);
+        assert_eq!(
+            genesis_txs[0].as_str(),
+            field(genesis_obj, "merkleroot").as_str()
         );
 
         let header_3 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
@@ -3238,6 +3274,17 @@ mod tests {
             encode_base64(mem_server.cookie.credentials.as_bytes())
         );
         let mem_hash = crate::chain::hash_display(mem_block.header.hash()).to_string();
+        let mem_genesis = ok_json(post(
+            &mem_server,
+            Some(&mem_auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":8,"method":"getblock","params":["{genesis_hash}",0]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(&mem_genesis, "result").as_str(),
+            Some(super::hex_lower(&genesis_raw).as_str())
+        );
         let no_datadir = ok_json(post(
             &mem_server,
             Some(&mem_auth),
