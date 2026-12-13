@@ -1,7 +1,8 @@
 # elo
 
-A Bitcoin node daemon. Work in progress: the binary dials one peer, does the
-v1 `version`/`verack` handshake (requiring `NODE_NETWORK` and `NODE_WITNESS`)
+A Bitcoin node daemon. Work in progress: the binary dials one peer, tries the
+BIP324 v2 transport first and falls back to v1 (unless `--v1` is set), does the
+`version`/`verack` handshake (requiring `NODE_NETWORK` and `NODE_WITNESS`)
 and logs the peer's `version`. Then it syncs
 the header chain from genesis (or from the stored tip with `--datadir`) to the
 peer's tip and logs the tip: its height,
@@ -100,6 +101,18 @@ process at a time. On start, elo checks every stored header, truncates any torn
 tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
 block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
+With `--rpc [<ip>:]<port>`, elo serves JSON-RPC (port alone binds
+`127.0.0.1:<port>`) and requires `--datadir` or `--rpc-cookie <path>`.
+`--rpc-cookie` requires `--rpc` and defaults to `<datadir>/[<network>/].cookie`.
+`--assumevalid <hash|0>` skips script checks up to that block hash (default: the
+network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
+v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
+`--blockfilterindex` and `--nursery-bytes <bytes>` require `--datadir`.
+`--script-threads <count>` sets the script verification thread count, and
+`--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap. Value
+options accept both `--flag value` and `--flag=value`; `elo --help` lists all
+options.
+
 The peer is an IP address or a name. Before each dial, elo looks up the name
 with the resolver of the OS, within 30 s. It takes at most 256 of its
 addresses, in a random order, and dials them in that order until one takes the
@@ -127,16 +140,18 @@ not dial the same anchors again after each crash. A peer that you name does not
 use anchors.
 
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
-dial. It logs the signal and exits with 0. elo exits with 1 on a fault of
+dial. It logs the signal and exits with 0. The `stop` RPC also stops elo,
+logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
-listen on the address of `--metrics`, a write to stdout fails, a read of
-`/dev/urandom` fails, its storage fails or is locked or corrupt, or the read or
-delete of `anchors.dat` at a start or its write at a stop fails. elo also exits
-with 1 when the peer that you name is on a different network (wrong magic), has
-a protocol version that is too old, or does not serve witness blocks: a new
-dial cannot change these. A seed peer with these faults gives a new dial. A bug panics:
-elo logs the panic and exits with 101. Bad usage exits with 2. `--help` and
-`--version` print to stdout and exit with 0.
+listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
+file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
+script pool or index fails, its storage fails or is locked or corrupt, or the
+read or delete of `anchors.dat` at a start or its write at a stop fails. elo also
+exits with 1 when the peer that you name is on a different network (wrong
+magic), has a protocol version that is too old, or does not serve witness
+blocks: a new dial cannot change these. A seed peer with these faults gives a
+new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits
+with 2. `-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
 
 ## Log
 
@@ -153,15 +168,18 @@ level=info event=stop signal=SIGTERM
 
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
+| `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `dial` | `info` | `destination`: elo starts a lookup and dial. When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
-| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set |
+| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
 | `metrics` | `info` | `address`: elo serves its metrics there |
+| `rpc` | `info` | `address`: elo serves JSON-RPC there |
+| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
-| `stop` | `info` | `signal`: elo exits with 0 |
+| `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
 
 The names of the events and of the fields are an interface, so a rename breaks the dashboards and
@@ -190,7 +208,12 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_header_low_work_download` | gauge | 1 for the download of a low-work sync that runs, and 0 for each other. The `download` label is `presync` or `redownload`. Both are 0 when no such download runs |
 | `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
 | `elo_blocks_connected_total` | counter | The blocks that passed all checks and connected to the UTXO set |
+| `elo_blocks_scripts_skipped_total` | counter | The blocks that connected with script checks skipped under `--assumevalid` |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
+| `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
+| `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
+| `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
+| `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
 | `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
@@ -257,8 +280,9 @@ Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/
 `:sha-<commit>`. CI runs one push at a time and drops a push that waits when a newer one comes, so
 a burst of merges gets an image for its last commit only. Before the push, CI runs the image against
 a regtest `bitcoind` until it prints the `tip`. The arguments of the image are the arguments of
-elo. It runs as user 65534 and needs no port (unless you give `--metrics`) and no volume or
-writable path (unless you give `--datadir`):
+elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
+volume or writable path (unless you give `--datadir`, or a writable directory for the cookie
+file with `--rpc`):
 
 ```sh
 nix build .#elo-image && docker load --input result
