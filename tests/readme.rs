@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+type Events = std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>;
 
 fn manifest_file(relative: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
@@ -26,8 +26,8 @@ fn readme_intro(readme: &str) -> &str {
     }
 }
 
-fn extract_long_flags(text: &str) -> BTreeSet<String> {
-    let mut flags = BTreeSet::new();
+fn extract_long_flags(text: &str) -> std::collections::BTreeSet<String> {
+    let mut flags = std::collections::BTreeSet::new();
     let bytes = text.as_bytes();
     let mut index = 0;
     while index + 2 < bytes.len() {
@@ -76,27 +76,9 @@ fn extract_cli_synopsis(readme: &str) -> Result<String, String> {
     Err("missing CLI synopsis in README.md".to_owned())
 }
 
-fn extract_main_usage(main_rs: &str) -> String {
-    let marker = "const USAGE: &str = \"";
-    let start = main_rs
-        .find(marker)
-        .map(|index| index + marker.len())
-        .expect("const USAGE in src/main.rs");
-    let rest = &main_rs[start..];
-    let end = rest.find("\";").expect("end of USAGE in src/main.rs");
-    rest[..end].to_owned()
-}
-
-fn extract_main_parse_flags(main_rs: &str) -> BTreeSet<String> {
-    let start = main_rs
-        .find("fn parse(args:")
-        .expect("fn parse in src/main.rs");
-    let body = &main_rs[start..];
-    let end = body
-        .find("\nfn bind_address(")
-        .expect("end of fn parse in src/main.rs");
-    let parse_fn = &body[..end];
-    let mut flags = BTreeSet::new();
+fn extract_main_parse_flags(main_rs: &str) -> std::collections::BTreeSet<String> {
+    let parse_fn = find_block(main_rs, "fn parse(args:");
+    let mut flags = std::collections::BTreeSet::new();
     let mut rest = parse_fn;
     while let Some(pos) = rest.find("b\"--") {
         rest = &rest[pos + 2..];
@@ -117,7 +99,7 @@ fn extract_main_parse_flags(main_rs: &str) -> BTreeSet<String> {
     flags
 }
 
-fn extract_help_flags() -> BTreeSet<String> {
+fn run_help() -> String {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
         .arg("--help")
         .output()
@@ -127,16 +109,28 @@ fn extract_help_flags() -> BTreeSet<String> {
         "elo --help failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 --help output");
-    let options_start = stdout
+    String::from_utf8(output.stdout).expect("UTF-8 --help output")
+}
+
+fn help_positionals(help: &str) -> &str {
+    let usage = help.lines().next().expect("usage line in --help");
+    let positionals = usage
+        .strip_prefix("usage: elo [OPTIONS] ")
+        .unwrap_or_else(|| panic!("unexpected usage line in --help: {usage}"));
+    assert!(!positionals.is_empty(), "no positionals in --help usage");
+    positionals
+}
+
+fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
+    let options_start = help
         .find("\nOptions:\n")
         .expect("Options section in --help");
-    let options_end = stdout[options_start..]
+    let options_end = help[options_start..]
         .find("\n\n")
         .map(|offset| options_start + offset)
-        .unwrap_or(stdout.len());
-    let mut flags = BTreeSet::new();
-    for line in stdout[options_start..options_end].lines() {
+        .unwrap_or(help.len());
+    let mut flags = std::collections::BTreeSet::new();
+    for line in help[options_start..options_end].lines() {
         if line.starts_with("  -") {
             flags.extend(extract_long_flags(line));
         }
@@ -144,20 +138,17 @@ fn extract_help_flags() -> BTreeSet<String> {
     flags
 }
 
-fn check_cli_parity(readme: &str, main_rs: &str) -> Result<(), String> {
+fn check_cli_parity(readme: &str, main_rs: &str, help: &str) -> Result<(), String> {
     let synopsis = extract_cli_synopsis(readme)?;
-    let usage = extract_main_usage(main_rs);
-    for token in ["<mainnet|testnet4|signet|regtest>", "[<ip|name>[:port]]"] {
-        if !usage.contains(token) {
-            return Err(format!("USAGE in src/main.rs missing {token}"));
-        }
-        if !synopsis.contains(token) {
-            return Err(format!("README.md CLI synopsis missing {token}"));
-        }
+    let positionals = help_positionals(help);
+    if !synopsis.ends_with(&format!(" {positionals}")) {
+        return Err(format!(
+            "README.md CLI synopsis does not end with the --help positionals {positionals}"
+        ));
     }
 
     let parse_flags = extract_main_parse_flags(main_rs);
-    let help_flags = extract_help_flags();
+    let help_flags = extract_help_flags(help);
     if parse_flags != help_flags {
         return Err(format!(
             "src/main.rs parse() flags {parse_flags:?} differ from elo --help flags {help_flags:?}"
@@ -243,8 +234,8 @@ fn field_key_from_token(token: &str) -> Option<String> {
     }
 }
 
-fn extract_readme_log_fields(cell: &str) -> BTreeSet<String> {
-    let mut fields = BTreeSet::new();
+fn extract_readme_log_fields(cell: &str) -> std::collections::BTreeSet<String> {
+    let mut fields = std::collections::BTreeSet::new();
     let (prefix, description) = match cell.split_once(':') {
         Some((prefix, description)) => (prefix, Some(description)),
         None => (cell, None),
@@ -271,15 +262,13 @@ fn extract_readme_log_fields(cell: &str) -> BTreeSet<String> {
     fields
 }
 
-fn parse_readme_log_table(
-    readme: &str,
-) -> Result<BTreeMap<String, (String, BTreeSet<String>)>, String> {
+fn parse_readme_log_table(readme: &str) -> Result<Events, String> {
     let section = readme_section(readme, "Log");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
         return Err("missing Log table in README.md".to_owned());
     }
-    let mut map = BTreeMap::new();
+    let mut map = std::collections::BTreeMap::new();
     for row in rows {
         if row.len() != 3 {
             return Err(format!("expected 3 columns in Log table row: {row:?}"));
@@ -452,8 +441,8 @@ fn extract_quoted_literal(text: &str) -> String {
     rest[..end].to_owned()
 }
 
-fn extract_field_calls(expr: &str) -> BTreeSet<String> {
-    let mut fields = BTreeSet::new();
+fn extract_field_calls(expr: &str) -> std::collections::BTreeSet<String> {
+    let mut fields = std::collections::BTreeSet::new();
     let mut rest = expr;
     let marker = "line.field(\"";
     while let Some(pos) = rest.find(marker) {
@@ -467,16 +456,12 @@ fn extract_field_calls(expr: &str) -> BTreeSet<String> {
     fields
 }
 
-fn parse_logging_impl(
-    logging_rs: &str,
-    impl_marker: &str,
-    enum_name: &str,
-    out: &mut BTreeMap<String, (String, BTreeSet<String>)>,
-) {
+fn parse_logging_impl(logging_rs: &str, impl_marker: &str, enum_name: &str, out: &mut Events) {
     let impl_block = find_block(logging_rs, impl_marker);
     let name_block = find_block(impl_block, "fn name(&self)");
     let name_match = find_block(name_block, "match self");
-    let mut variant_to_event: BTreeMap<String, String> = BTreeMap::new();
+    let mut variant_to_event: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for (pattern, expr) in split_match_arms(name_match) {
         let event_name = extract_quoted_literal(expr);
         for variant in extract_variant_names(pattern, enum_name) {
@@ -486,7 +471,8 @@ fn parse_logging_impl(
 
     let level_block = find_block(impl_block, "fn level(&self)");
     let level_match = find_block(level_block, "match self");
-    let mut variant_to_level: BTreeMap<String, String> = BTreeMap::new();
+    let mut variant_to_level: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for (pattern, expr) in split_match_arms(level_match) {
         let level = match expr.trim() {
             "Level::Info" => "info",
@@ -514,7 +500,7 @@ fn parse_logging_impl(
                 .clone();
             let entry = out
                 .entry(event_name.clone())
-                .or_insert_with(|| (level.clone(), BTreeSet::new()));
+                .or_insert_with(|| (level.clone(), std::collections::BTreeSet::new()));
             assert_eq!(
                 entry.0, level,
                 "conflicting levels for event '{event_name}'"
@@ -524,8 +510,8 @@ fn parse_logging_impl(
     }
 }
 
-fn parse_logging_rs(logging_rs: &str) -> BTreeMap<String, (String, BTreeSet<String>)> {
-    let mut events = BTreeMap::new();
+fn parse_logging_rs(logging_rs: &str) -> Events {
+    let mut events = std::collections::BTreeMap::new();
     parse_logging_impl(logging_rs, "impl Event<'_>", "Event", &mut events);
     parse_logging_impl(logging_rs, "impl Last<'_>", "Last", &mut events);
     events
@@ -548,7 +534,7 @@ fn parse_readme_metrics_table(readme: &str) -> Result<Vec<(String, String)>, Str
     if rows.is_empty() {
         return Err("missing Metrics table in README.md".to_owned());
     }
-    let mut seen = BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     let mut metrics = Vec::new();
     for row in rows {
         if row.len() != 3 {
@@ -646,7 +632,8 @@ fn check_metrics_parity(readme: &str, live: &[(String, String)]) -> Result<(), S
 fn readme_cli_matches_main() {
     let readme = manifest_file("README.md");
     let main_rs = manifest_file("src/main.rs");
-    check_cli_parity(&readme, &main_rs).unwrap();
+    let help = run_help();
+    check_cli_parity(&readme, &main_rs, &help).unwrap();
 }
 
 #[test]
@@ -668,11 +655,12 @@ fn drift_checks_detect_removed_interfaces() {
     let readme = manifest_file("README.md");
     let main_rs = manifest_file("src/main.rs");
     let logging_rs = manifest_file("src/logging.rs");
+    let help = run_help();
     let live = scrape_live_metrics_families();
 
     let missing_flag = readme.replacen("[--v1] ", "", 1);
     assert_ne!(missing_flag, readme);
-    assert!(check_cli_parity(&missing_flag, &main_rs).is_err());
+    assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
 
     let missing_event = readme.replacen(
         "| `rpc` | `info` | `address`: elo serves JSON-RPC there |\n",
