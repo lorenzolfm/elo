@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod net;
 mod net_processing;
 mod pow;
+mod probes;
 mod protocol;
 pub mod rpc;
 mod script;
