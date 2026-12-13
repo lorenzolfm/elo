@@ -175,7 +175,7 @@ level=info event=stop signal=SIGTERM
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
 | `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address`: elo serves JSON-RPC there |
+| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there, with the auth cookie at `cookie` |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
