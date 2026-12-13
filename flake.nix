@@ -54,6 +54,13 @@
           filter = asmapFilter;
         };
 
+        testSrc = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            asmapFilter path type
+            || baseNameOf path == "README.md";
+        };
+
         commonArgs = {
           inherit src;
           strictDeps = true;
@@ -221,6 +228,7 @@
 
           elo-test = craneLib.cargoNextest (devArgs
             // {
+              src = testSrc;
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
               __darwinAllowLocalNetworking = true;

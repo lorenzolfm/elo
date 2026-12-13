@@ -141,6 +141,8 @@ pub struct ServiceFlags(u64);
 
 impl ServiceFlags {
     pub(crate) const NONE: Self = Self(0);
+    pub(crate) const NETWORK: Self = Self(1);
+    pub(crate) const WITNESS: Self = Self(1 << 3);
     pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
     pub(crate) const P2P_V2: Self = Self(1 << 11);
     #[cfg_attr(
@@ -1821,6 +1823,12 @@ mod tests {
         assert!(!super::ServiceFlags::NETWORK_WITNESS.has(super::ServiceFlags::P2P_V2));
         assert!(super::ServiceFlags::P2P_V2.has(super::ServiceFlags::P2P_V2));
         assert!(core_version().services.has(super::ServiceFlags::P2P_V2));
+        assert_eq!(super::ServiceFlags::NETWORK.bits(), 1);
+        assert_eq!(super::ServiceFlags::WITNESS.bits(), 1 << 3);
+        assert_eq!(
+            super::ServiceFlags::NETWORK_WITNESS.bits(),
+            super::ServiceFlags::NETWORK.bits() | super::ServiceFlags::WITNESS.bits()
+        );
     }
 
     #[test]

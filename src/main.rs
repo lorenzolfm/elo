@@ -181,7 +181,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
                 Some(listener)
             }
-            Err(error) => return exit(&format_args!("metrics: {error}")),
+            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
         },
     };
     let script_pool = match elo::script_pool::ScriptPool::new(options.script_threads) {
@@ -194,7 +194,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             let chain = match signals
                 .unless(elo::chain::Chain::open_async_with_nursery_bytes(
                     options.network,
-                    network_dir,
+                    network_dir.clone(),
                     clock(),
                     options.assume_valid,
                     storage.nursery_bytes,
@@ -203,7 +203,9 @@ async fn run(options: Options) -> std::process::ExitCode {
                 .await
             {
                 Ok(Ok(chain)) => chain,
-                Ok(Err(error)) => return exit(&format_args!("storage: {error}")),
+                Ok(Err(error)) => {
+                    return exit(&format_args!("storage: {}: {error}", network_dir.display()));
+                }
                 Err(signal) => return stop(signal),
             };
             let runner = if storage.blockfilterindex {
@@ -245,19 +247,27 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(rpc_options) => {
             let (rpc_listener, address) = match listen_rpc(rpc_options.address) {
                 Ok(bound) => bound,
-                Err(error) => return exit(&format_args!("rpc: {error}")),
+                Err(error) => return exit(&format_args!("rpc: {}: {error}", rpc_options.address)),
             };
             let peer_view = std::rc::Rc::clone(&peer);
             let server = match elo::rpc::Server::start(
                 chain.view(),
-                rpc_options.cookie,
+                rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().iter().cloned().collect(),
             ) {
                 Ok(server) => server,
-                Err(error) => return exit(&format_args!("rpc: {error}")),
+                Err(error) => {
+                    return exit(&format_args!(
+                        "rpc: {}: {error}",
+                        rpc_options.cookie.display()
+                    ));
+                }
             };
-            if let Err(error) = log(&elo::logging::Event::Rpc { address }) {
+            if let Err(error) = log(&elo::logging::Event::Rpc {
+                address,
+                cookie: &rpc_options.cookie,
+            }) {
                 return exit_stdout(error);
             }
             Some((server, rpc_listener))
@@ -613,7 +623,9 @@ impl End {
             )
             | End::Run(elo::net::RunError::Storage(_)) => false,
             End::Handshake(
-                elo::net::HandshakeError::Transport(elo::net::TransportError::WrongMagic(_))
+                elo::net::HandshakeError::Transport(elo::net::TransportError::WrongMagic {
+                    ..
+                })
                 | elo::net::HandshakeError::NetProcessing(
                     elo::net::PeerHandshakeError::Obsolete(_)
                     | elo::net::PeerHandshakeError::MissingServices(_),
@@ -1305,7 +1317,10 @@ mod tests {
             ),
             (
                 super::End::Handshake(elo::net::HandshakeError::Transport(
-                    elo::net::TransportError::WrongMagic([0, 0, 0, 0]),
+                    elo::net::TransportError::WrongMagic {
+                        expected: elo::chainparams::Network::Regtest,
+                        found: [0, 0, 0, 0],
+                    },
                 )),
                 false,
                 true,

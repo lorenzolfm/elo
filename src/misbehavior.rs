@@ -72,7 +72,7 @@ impl Violation {
             crate::transport::Error::TooLarge(_) | crate::transport::Error::PacketTooLarge(_) => {
                 Some(Violation::OversizedMessage)
             }
-            crate::transport::Error::WrongMagic(_)
+            crate::transport::Error::WrongMagic { .. }
             | crate::transport::Error::InvalidMessageType(_)
             | crate::transport::Error::BadChecksum
             | crate::transport::Error::MissingGarbageTerminator
