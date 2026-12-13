@@ -1,5 +1,14 @@
+[test-groups]
+crash-recovery = { max-threads = 1 }
+
 [profile.default]
 slow-timeout = { period = "35s", terminate-after = 1 }
+
+[[profile.default.overrides]]
+filter = 'kind(test) and test(/sigkill/)'
+slow-timeout = { period = "75s", terminate-after = 1 }
+test-group = "crash-recovery"
+priority = -10
 
 [profile.mutants]
 fail-fast = { max-fail = 1, terminate = "immediate" }
