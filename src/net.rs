@@ -31,7 +31,6 @@ const _: () = assert!(V2_READ_BUF_LEN > 0);
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
 pub use crate::net_processing::HandshakeError as PeerHandshakeError;
-pub use crate::protocol::ServiceFlags;
 pub use crate::transport::Error as TransportError;
 pub use crate::transport::Transport;
 
@@ -651,21 +650,22 @@ pub async fn handshake<'a>(
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
-    handshake_with_progress(destination, transport, discouraged, chain, metrics, |_| {
-        Ok(())
-    })
-    .await
-    .expect("infallible dial progress callback")
+    let Ok(handshake) =
+        handshake_with_progress(destination, transport, discouraged, chain, metrics, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .await;
+    handshake
 }
 
-pub async fn handshake_with_progress<'a>(
+pub async fn handshake_with_progress<'a, E>(
     destination: &Destination,
     transport: Transport,
     discouraged: Option<&'a mut crate::misbehavior::Discouraged>,
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
-    on_dial_failure: impl FnMut(DialAttempt<'_>) -> Result<(), std::io::Error>,
-) -> Result<Result<(Connection<'a>, crate::protocol::Version), HandshakeError>, std::io::Error> {
+    on_dial_failure: impl FnMut(DialAttempt<'_>) -> Result<(), E>,
+) -> Result<Result<(Connection<'a>, crate::protocol::Version), HandshakeError>, E> {
     let addresses = match addresses(destination, discouraged.as_deref()).await {
         Ok(addresses) => addresses,
         Err(error) => return Ok(Err(HandshakeError::Lookup(error))),
@@ -777,10 +777,10 @@ fn dial_order<const COUNT_MAX: usize>(
     Ok(Addresses { before, last })
 }
 
-async fn connect_first(
+async fn connect_first<E>(
     addresses: &Addresses,
-    mut on_failure: impl FnMut(DialAttempt<'_>) -> Result<(), std::io::Error>,
-) -> Result<Result<(PeerAddress, tokio::net::TcpStream), HandshakeError>, std::io::Error> {
+    mut on_failure: impl FnMut(DialAttempt<'_>) -> Result<(), E>,
+) -> Result<Result<(PeerAddress, tokio::net::TcpStream), HandshakeError>, E> {
     let Addresses { before, last } = addresses;
     assert!(before.len() < ADDRESSES_COUNT_MAX, "{}", before.len());
     let addresses_count = before.len() + 1;
@@ -1046,15 +1046,16 @@ impl<'a> Connection<'a> {
     }
 
     pub async fn sync(self) -> Result<(Synced<'a>, crate::chain::Tip), RunError> {
-        self.sync_with_progress(|_| Ok(()))
-            .await
-            .expect("infallible sync progress callback")
+        let Ok(sync) = self
+            .sync_with_progress(|_| Ok::<(), std::convert::Infallible>(()))
+            .await;
+        sync
     }
 
-    pub async fn sync_with_progress(
+    pub async fn sync_with_progress<E>(
         self,
-        on_progress: impl FnMut(SyncProgress) -> Result<(), std::io::Error>,
-    ) -> Result<Result<(Synced<'a>, crate::chain::Tip), RunError>, std::io::Error> {
+        on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+    ) -> Result<Result<(Synced<'a>, crate::chain::Tip), RunError>, E> {
         let Connection {
             socket,
             peer,
@@ -1084,11 +1085,11 @@ impl<'a> Connection<'a> {
     }
 }
 
-async fn sync_turns<'a>(
+async fn sync_turns<'a, E>(
     mut socket: Socket<'a>,
     mut peer: crate::net_processing::SyncingPeer<'a>,
     addr_relay: bool,
-    mut on_progress: impl FnMut(SyncProgress) -> Result<(), std::io::Error>,
+    mut on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
 ) -> Result<
     Result<
         (
@@ -1099,7 +1100,7 @@ async fn sync_turns<'a>(
         ),
         RunError,
     >,
-    std::io::Error,
+    E,
 > {
     let mut addresses = if addr_relay {
         if let Err(error) =
@@ -2903,9 +2904,11 @@ mod tests {
             .local_addr()
             .unwrap();
         for addresses in [[refused, listening], [listening, refused]] {
-            let (address, _stream) = block_on(super::connect_first(&dial(&addresses), |_| Ok(())))
-                .unwrap()
-                .unwrap();
+            let (address, _stream) = block_on(super::connect_first(&dial(&addresses), |_| {
+                Ok::<(), std::io::Error>(())
+            }))
+            .unwrap()
+            .unwrap();
             assert_eq!(address.0, listening, "{addresses:?}");
         }
     }
@@ -2917,7 +2920,10 @@ mod tests {
         let addresses = [first.local_addr().unwrap(), last.local_addr().unwrap()];
         drop((first, last));
 
-        let result = block_on(super::connect_first(&dial(&addresses), |_| Ok(()))).unwrap();
+        let result = block_on(super::connect_first(&dial(&addresses), |_| {
+            Ok::<(), std::io::Error>(())
+        }))
+        .unwrap();
         let Err(error) = result else {
             panic!("{result:?}");
         };
@@ -4387,7 +4393,7 @@ mod tests {
         let mut failures = Vec::new();
         let connected = block_on(super::connect_first(&addresses, |attempt| {
             failures.push((attempt.address, attempt.attempt, attempt.addresses));
-            Ok(())
+            Ok::<(), std::io::Error>(())
         }))
         .unwrap()
         .unwrap();
@@ -4449,7 +4455,7 @@ mod tests {
             let (_synced, tip) = connection
                 .sync_with_progress(|progress| {
                     updates.push(progress);
-                    Ok(())
+                    Ok::<(), std::io::Error>(())
                 })
                 .await
                 .unwrap()

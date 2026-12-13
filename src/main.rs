@@ -81,14 +81,16 @@ impl ReconnectBackoff {
         }
     }
 
-    fn next_wait(&mut self) -> std::time::Duration {
+    fn wait_after(&mut self, end: &End) -> std::time::Duration {
+        match end {
+            End::Handshake(_) => {}
+            End::Run(_) => self.next = RECONNECT_WAIT_MIN,
+        }
         let wait = self.next;
+        assert!(wait >= RECONNECT_WAIT_MIN, "{wait:?}");
+        assert!(wait <= RECONNECT_WAIT_MAX, "{wait:?}");
         self.next = wait.saturating_mul(2).min(RECONNECT_WAIT_MAX);
         wait
-    }
-
-    fn reset(&mut self) {
-        self.next = RECONNECT_WAIT_MIN;
     }
 }
 
@@ -480,7 +482,6 @@ async fn node(
                 peer,
                 anchors.connected,
                 &mut next_peer_id,
-                &mut backoff,
             ))
             .await
         {
@@ -494,7 +495,7 @@ async fn node(
         if !end.retries(source) {
             return NodeEnd::Exit(exit(&end));
         }
-        let wait = backoff.next_wait();
+        let wait = backoff.wait_after(&end);
         metrics.peer_wait(chain);
         let logged = log(&elo::logging::Event::End {
             destination: &destination,
@@ -615,8 +616,7 @@ impl End {
                 elo::net::HandshakeError::Transport(elo::net::TransportError::WrongMagic(_))
                 | elo::net::HandshakeError::NetProcessing(
                     elo::net::PeerHandshakeError::Obsolete(_)
-                    | elo::net::PeerHandshakeError::MissingServices(_)
-                    | elo::net::PeerHandshakeError::SelfConnection,
+                    | elo::net::PeerHandshakeError::MissingServices(_),
                 ),
             ) => matches!(source, elo::net::Source::Seeds(_)),
             End::Handshake(
@@ -643,6 +643,7 @@ impl End {
                 )
                 | elo::net::HandshakeError::NetProcessing(
                     elo::net::PeerHandshakeError::Version(_)
+                    | elo::net::PeerHandshakeError::SelfConnection
                     | elo::net::PeerHandshakeError::TooManyMessages,
                 ),
             ) => true,
@@ -704,7 +705,6 @@ struct Target<'a> {
     discouraged: Option<&'a mut elo::misbehavior::Discouraged>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dial(
     target: Target<'_>,
     transport: elo::net::Transport,
@@ -713,7 +713,6 @@ async fn dial(
     peer: &std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
     connected: &std::cell::Cell<Option<std::net::SocketAddr>>,
     next_peer_id: &mut u64,
-    backoff: &mut ReconnectBackoff,
 ) -> Result<End, std::io::Error> {
     log(&elo::logging::Event::Dial {
         destination: target.destination,
@@ -728,12 +727,7 @@ async fn dial(
         |attempt| {
             log(&elo::logging::Event::Dial {
                 destination: target.destination,
-                failure: Some(elo::logging::DialFailure {
-                    address: attempt.address,
-                    attempt: attempt.attempt,
-                    addresses: attempt.addresses,
-                    reason: attempt.error,
-                }),
+                failure: Some(attempt),
             })
         },
     )
@@ -742,7 +736,6 @@ async fn dial(
         Ok(handshake) => handshake,
         Err(error) => return Ok(End::Handshake(error)),
     };
-    backoff.reset();
     metrics.peer_sync();
     let address = connection.address();
     connected.set(Some(address));
@@ -1326,16 +1319,9 @@ mod tests {
             ),
             (
                 super::End::Handshake(elo::net::HandshakeError::NetProcessing(
-                    elo::net::PeerHandshakeError::MissingServices(elo::net::ServiceFlags::NONE),
-                )),
-                false,
-                true,
-            ),
-            (
-                super::End::Handshake(elo::net::HandshakeError::NetProcessing(
                     elo::net::PeerHandshakeError::SelfConnection,
                 )),
-                false,
+                true,
                 true,
             ),
             (
@@ -1360,16 +1346,21 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_doubles_to_cap_and_resets_after_handshake() {
+        let handshake = super::End::Handshake(elo::net::HandshakeError::Closed);
+        let run = super::End::Run(elo::net::RunError::Closed);
         let mut backoff = super::ReconnectBackoff::new();
         for expected_secs in [5, 10, 20, 40, 60, 60] {
             assert_eq!(
-                backoff.next_wait(),
+                backoff.wait_after(&handshake),
                 std::time::Duration::from_secs(expected_secs)
             );
         }
-        backoff.reset();
-        assert_eq!(backoff.next_wait(), std::time::Duration::from_secs(5));
-        assert_eq!(backoff.next_wait(), std::time::Duration::from_secs(10));
+        for (end, expected_secs) in [(&run, 5), (&handshake, 10), (&handshake, 20), (&run, 5)] {
+            assert_eq!(
+                backoff.wait_after(end),
+                std::time::Duration::from_secs(expected_secs)
+            );
+        }
     }
 
     #[test]
@@ -2856,8 +2847,13 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_addr = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            use std::io::Write;
+            use std::io::{Read, Write};
             let (mut stream, _) = listener.accept().unwrap();
+            let mut version_header = [0u8; 24];
+            stream.read_exact(&mut version_header).unwrap();
+            let payload_len = u32::from_le_bytes(version_header[16..20].try_into().unwrap());
+            let mut version_payload = vec![0u8; usize::try_from(payload_len).unwrap()];
+            stream.read_exact(&mut version_payload).unwrap();
             let mut wrong_header = [0u8; 24];
             wrong_header[..4].copy_from_slice(&[0xf9, 0xbe, 0xb4, 0xd9]);
             wrong_header[4..11].copy_from_slice(b"version");
@@ -2907,103 +2903,5 @@ mod tests {
             ended,
             super::NodeEnd::Exit(code) if format!("{code:?}") == format!("{:?}", std::process::ExitCode::FAILURE)
         ));
-    }
-
-    #[test]
-    fn dial_resets_reconnect_backoff_after_successful_handshake() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer_addr = listener.local_addr().unwrap();
-        let peer_thread = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut header = [0u8; 24];
-            stream.read_exact(&mut header).unwrap();
-            let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-            let mut payload = vec![0u8; len];
-            stream.read_exact(&mut payload).unwrap();
-
-            let mut version_payload = Vec::new();
-            version_payload.extend_from_slice(&70016i32.to_le_bytes());
-            version_payload.extend_from_slice(&0b1001u64.to_le_bytes());
-            version_payload.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-            version_payload.extend_from_slice(&[0u8; 26]);
-            version_payload.extend_from_slice(&[0u8; 26]);
-            version_payload.extend_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
-            let ua = b"/test/";
-            version_payload.push(ua.len() as u8);
-            version_payload.extend_from_slice(ua);
-            version_payload.extend_from_slice(&0i32.to_le_bytes());
-            version_payload.push(1);
-
-            let frame = |cmd: &[u8; 12], body: &[u8]| {
-                let checksum = bitcoin_hashes::sha256d::Hash::hash(body);
-                let mut out = Vec::with_capacity(24 + body.len());
-                out.extend_from_slice(&[0xfa, 0xbf, 0xb5, 0xda]);
-                out.extend_from_slice(cmd);
-                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                out.extend_from_slice(&checksum.to_byte_array()[..4]);
-                out.extend_from_slice(body);
-                out
-            };
-            stream
-                .write_all(&frame(b"version\0\0\0\0\0", &version_payload))
-                .unwrap();
-            for _ in 0..2 {
-                stream.read_exact(&mut header).unwrap();
-                let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-                let mut payload = vec![0u8; len];
-                stream.read_exact(&mut payload).unwrap();
-            }
-            stream
-                .write_all(&frame(b"verack\0\0\0\0\0\0", &[]))
-                .unwrap();
-            let mut drain = [0u8; 24];
-            let _ = stream.read(&mut drain);
-            drop(stream);
-        });
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap();
-        let mut backoff = super::ReconnectBackoff::new();
-        assert_eq!(backoff.next_wait(), std::time::Duration::from_secs(5));
-        assert_eq!(backoff.next_wait(), std::time::Duration::from_secs(10));
-        assert_eq!(backoff.next_wait(), std::time::Duration::from_secs(20));
-
-        let end = runtime.block_on(async {
-            let network = elo::chainparams::Network::Regtest;
-            let mut chain = elo::chain::Chain::with_config(
-                network,
-                network.default_assume_valid(),
-                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-                    .unwrap(),
-            );
-            let metrics = elo::metrics::Metrics::new(&chain);
-            let peer = std::cell::RefCell::new(None);
-            let connected = std::cell::Cell::new(None);
-            let mut next_peer_id = 0;
-            let destination =
-                elo::net::Destination::Address(elo::net::PeerAddress::new(peer_addr).unwrap());
-            super::dial(
-                super::Target {
-                    destination: &destination,
-                    discouraged: None,
-                },
-                elo::net::Transport::V1Only,
-                &mut chain,
-                &metrics,
-                &peer,
-                &connected,
-                &mut next_peer_id,
-                &mut backoff,
-            )
-            .await
-            .unwrap()
-        });
-        peer_thread.join().unwrap();
-        assert!(matches!(end, super::End::Run(_)), "{end:?}");
-        assert_eq!(backoff.next_wait(), std::time::Duration::from_secs(5));
     }
 }

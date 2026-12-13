@@ -26,14 +26,6 @@ pub enum AsmapSource<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct DialFailure<'a> {
-    pub address: std::net::SocketAddr,
-    pub attempt: usize,
-    pub addresses: usize,
-    pub reason: &'a dyn std::fmt::Display,
-}
-
-#[derive(Clone, Copy)]
 pub enum Event<'a> {
     Asmap {
         source: AsmapSource<'a>,
@@ -41,7 +33,7 @@ pub enum Event<'a> {
     },
     Dial {
         destination: &'a crate::net::Destination,
-        failure: Option<DialFailure<'a>>,
+        failure: Option<crate::net::DialAttempt<'a>>,
     },
     Version {
         peer: std::net::SocketAddr,
@@ -146,7 +138,7 @@ impl Event<'_> {
                     line.field("address", failure.address);
                     line.field("attempt", failure.attempt);
                     line.field("addresses", failure.addresses);
-                    line.field("reason", failure.reason);
+                    line.field("reason", failure.error);
                 }
             }
             Event::Version { peer, version } => {
@@ -498,7 +490,6 @@ mod tests {
         let asmap_path = std::path::Path::new("/var/lib/elo/ip_asn.dat");
         let destination =
             crate::net::Destination::Address(crate::net::PeerAddress::new(PEER).unwrap());
-        let dial_reason = "took longer than 5 s";
         for (event, expected) in [
             (
                 super::Event::Asmap {
@@ -526,11 +517,11 @@ mod tests {
             (
                 super::Event::Dial {
                     destination: &destination,
-                    failure: Some(super::DialFailure {
+                    failure: Some(crate::net::DialAttempt {
                         address: PEER,
                         attempt: 1,
                         addresses: 3,
-                        reason: &dial_reason,
+                        error: &crate::net::ConnectError::Timeout,
                     }),
                 },
                 "level=info event=dial destination=127.0.0.1:18444 address=127.0.0.1:18444 \
@@ -769,10 +760,12 @@ mod tests {
             name: crate::net::Name::new(&longest_host).unwrap(),
             port: std::num::NonZeroU16::new(65535).unwrap(),
         };
-        let long_reason = "r".repeat(super::VALUE_LENGTH_MAX + 50);
+        let long_reason = crate::net::ConnectError::Io(std::io::Error::other(
+            "r".repeat(super::VALUE_LENGTH_MAX + 50),
+        ));
         let dial_line = line(super::Event::Dial {
             destination: &destination,
-            failure: Some(super::DialFailure {
+            failure: Some(crate::net::DialAttempt {
                 address: std::net::SocketAddr::from((
                     std::net::Ipv6Addr::new(
                         0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
@@ -781,7 +774,7 @@ mod tests {
                 )),
                 attempt: 255,
                 addresses: 256,
-                reason: &long_reason,
+                error: &long_reason,
             }),
         });
         assert!(dial_line.len() <= super::LINE_LENGTH_MAX);

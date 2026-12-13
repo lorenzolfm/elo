@@ -100,7 +100,7 @@ impl MessageType {
 pub struct ServiceFlags(u64);
 
 impl ServiceFlags {
-    pub const NONE: Self = Self(0);
+    pub(crate) const NONE: Self = Self(0);
     pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
     pub(crate) const P2P_V2: Self = Self(1 << 11);
 
