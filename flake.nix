@@ -247,6 +247,23 @@
               touch "$out"
             '';
 
+          elo-ci-lint = let
+            workflows = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = ./.github/workflows;
+            };
+          in
+            pkgs.runCommand "elo-ci-lint" {
+              nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
+            } ''
+              cd ${workflows}
+              mapfile -d "" files < <(find .github/workflows -type f -print0)
+              wait $!
+              (( ''${#files[@]} > 0 ))
+              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${files[@]}"
+              touch "$out"
+            '';
+
           elo-fuzz = craneLib.mkCargoDerivation (commonArgs
             // {
               src = fuzzSrc;
