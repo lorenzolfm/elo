@@ -1261,8 +1261,13 @@ struct ActivePeer {
     last_activity: SimTime,
     last_poll: SimTime,
     next_poll: PollKind,
-    addr_bucket: Option<crate::addr_relay::AddrBucket>,
-    addresses_accepted: u64,
+    addr_relay: Option<AddrRelay>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AddrRelay {
+    bucket: crate::addr_relay::AddrBucket,
+    accepted: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1364,9 +1369,10 @@ impl SkeletonPeerManager {
                         return;
                     }
                 }
-                let addr_bucket = active_role
-                    .relays_addresses()
-                    .then(|| crate::addr_relay::AddrBucket::getaddr_sent(now.as_secs()));
+                let addr_relay = active_role.relays_addresses().then(|| AddrRelay {
+                    bucket: crate::addr_relay::AddrBucket::getaddr_sent(now.as_secs()),
+                    accepted: 0,
+                });
                 let previous = self.peers.insert(
                     peer,
                     ActivePeer {
@@ -1376,8 +1382,7 @@ impl SkeletonPeerManager {
                         last_activity: now,
                         last_poll: now,
                         next_poll: PollKind::GetHeaders,
-                        addr_bucket,
-                        addresses_accepted: 0,
+                        addr_relay,
                     },
                 );
                 assert!(previous.is_none());
@@ -1387,7 +1392,7 @@ impl SkeletonPeerManager {
                         from_height: self.best_tip_height,
                     },
                 });
-                if addr_bucket.is_some() {
+                if addr_relay.is_some() {
                     actions.push(PeerAction::Send {
                         peer,
                         message: SimMessage::GetAddr,
@@ -1417,18 +1422,19 @@ impl SkeletonPeerManager {
                         });
                     }
                     SimMessage::Addr(batch) => {
-                        let Some(bucket) = active.addr_bucket.as_mut() else {
+                        let Some(relay) = active.addr_relay.as_mut() else {
                             return;
                         };
-                        let Ok(received) = bucket.receive(&batch.message(), now.as_secs()) else {
+                        let Ok(received) = relay.bucket.receive(&batch.message(), now.as_secs())
+                        else {
                             self.peers.remove(&peer);
                             actions.push(PeerAction::Disconnect { peer });
                             return;
                         };
                         let accepted = u64::try_from(received.accepted().len())
                             .expect("a message holds at most ADDR_COUNT_MAX addresses");
-                        active.addresses_accepted = active
-                            .addresses_accepted
+                        relay.accepted = relay
+                            .accepted
                             .checked_add(accepted)
                             .expect("accepted addresses overflow");
                         let source = active.addr.ip();
@@ -1601,7 +1607,7 @@ impl PeerManager for SkeletonPeerManager {
                 .iter()
                 .map(|(&peer, active)| AddressesAccepted {
                     peer,
-                    count: active.addresses_accepted,
+                    count: active.addr_relay.map_or(0, |relay| relay.accepted),
                 })
                 .collect(),
         }
