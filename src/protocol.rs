@@ -12,7 +12,32 @@ const INV_TYPE_BLOCK: u32 = 2;
 
 const INV_TYPE_WITNESS_BLOCK: u32 = 0x4000_0002;
 
+pub(crate) const INV_TYPE_UTREEXO_FLAG: u32 = 1 << 24;
+
+pub(crate) const INV_TYPE_UTREEXO_BLOCK: u32 = 0x0100_0002;
+
+pub(crate) const GETUPROOF_MASK_TARGETS: u8 = 0x01;
+
+pub(crate) const GETUPROOF_MASK_PROOF_HASHES: u8 = 0x02;
+
+pub(crate) const GETUPROOF_MASK_LEAF_DATA: u8 = 0x04;
+
+pub(crate) const GETUPROOF_MASK_ALL: u8 = 0x07;
+
+pub(crate) const PROOF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_HASHES_MAX.div_ceil(8);
+
+pub(crate) const LEAF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_TARGETS_MAX.div_ceil(8);
+
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
+const _: () = assert!(INV_TYPE_UTREEXO_BLOCK == INV_TYPE_BLOCK | INV_TYPE_UTREEXO_FLAG);
+const _: () = assert!(
+    GETUPROOF_MASK_ALL
+        == GETUPROOF_MASK_TARGETS | GETUPROOF_MASK_PROOF_HASHES | GETUPROOF_MASK_LEAF_DATA
+);
+const _: () = assert!(
+    32 + 1 + 5 + PROOF_BITMAP_BYTES_MAX + 5 + LEAF_BITMAP_BYTES_MAX
+        <= crate::transport::PAYLOAD_LENGTH_MAX as usize
+);
 
 const INV_ENTRY_SIZE: usize = crate::p2p_bounds::INV_ENTRY_BYTES;
 
@@ -55,6 +80,10 @@ message_types! {
     GETADDR = "getaddr",
 }
 
+pub(crate) const NOTFOUND: MessageType = MessageType::from_name("notfound");
+pub(crate) const UPROOF: MessageType = MessageType::from_name("uproof");
+pub(crate) const GETUPROOF: MessageType = MessageType::from_name("getuproof");
+
 impl MessageType {
     pub(crate) const EMPTY: Self = Self([0; MESSAGE_TYPE_SIZE]);
 
@@ -94,6 +123,17 @@ impl MessageType {
     pub(crate) const fn as_bytes(&self) -> &[u8; MESSAGE_TYPE_SIZE] {
         &self.0
     }
+
+    pub(crate) const fn const_eq(self, other: Self) -> bool {
+        let mut index = 0;
+        while index < MESSAGE_TYPE_SIZE {
+            if self.0[index] != other.0[index] {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +143,22 @@ impl ServiceFlags {
     pub(crate) const NONE: Self = Self(0);
     pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
     pub(crate) const P2P_V2: Self = Self(1 << 11);
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge handshake in follow-up slices of #123"
+        )
+    )]
+    pub(crate) const UTREEXO: Self = Self(1 << 12);
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge handshake in follow-up slices of #123"
+        )
+    )]
+    pub(crate) const UTREEXO_ARCHIVE: Self = Self(1 << 13);
 
     pub(crate) const fn bits(self) -> u64 {
         self.0
@@ -475,6 +531,1067 @@ impl std::fmt::Display for InvError {
 }
 
 impl std::error::Error for InvError {}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotFoundError {
+    Payload(crate::serialize::Error),
+    TooMany(usize),
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for NotFoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotFoundError::Payload(error) => write!(f, "notfound payload: {error}"),
+            NotFoundError::TooMany(count) => {
+                write!(f, "{count} notfound entries, more than {INV_COUNT_MAX}")
+            }
+            NotFoundError::TrailingBytes(remaining) => {
+                write!(f, "notfound payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NotFoundError {}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InvItem {
+    pub(crate) inv_type: u32,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotFound {
+    items: Vec<InvItem>,
+}
+
+impl NotFound {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self {
+            items: vec![InvItem {
+                inv_type: INV_TYPE_UTREEXO_BLOCK,
+                hash: block_hash,
+            }],
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn items(&self) -> &[InvItem] {
+        &self.items
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, NotFoundError> {
+        let count = crate::serialize::read_compact_size(input).map_err(NotFoundError::Payload)?;
+        if crate::p2p_bounds::check_inv_count(count).is_err() {
+            return Err(NotFoundError::TooMany(count));
+        }
+        let mut items = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            let inv_type = u32::decode(input).map_err(NotFoundError::Payload)?;
+            let hash =
+                bitcoin_hashes::sha256d::Hash::decode(input).map_err(NotFoundError::Payload)?;
+            items.push(InvItem { inv_type, hash });
+        }
+        assert_eq!(items.len(), count);
+        Ok(Self { items })
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, NotFoundError> {
+        let mut input = bytes;
+        let not_found = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(NotFoundError::TrailingBytes(input.len()));
+        }
+        Ok(not_found)
+    }
+}
+
+impl Encode for NotFound {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.items.len() <= INV_COUNT_MAX);
+        let entries_size = self.items.len() * INV_ENTRY_SIZE;
+        crate::serialize::write_compact_size(out, self.items.len());
+        let entries_start = out.len();
+        out.reserve(entries_size);
+        for item in &self.items {
+            item.inv_type.encode(out);
+            item.hash.encode(out);
+        }
+        assert_eq!(out.len() - entries_start, entries_size);
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+pub(crate) fn bitmap_bit_set(bitmap: &[u8], index: usize) -> bool {
+    bitmap
+        .get(index / 8)
+        .is_some_and(|&byte| (byte & (1u8 << (index % 8))) != 0)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+const BITMAP_BITS_MAX: usize =
+    if crate::utreexo::PROOF_HASHES_MAX > crate::utreexo::PROOF_TARGETS_MAX {
+        crate::utreexo::PROOF_HASHES_MAX
+    } else {
+        crate::utreexo::PROOF_TARGETS_MAX
+    };
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+pub(crate) fn bitmap_from_range(start: usize, end: usize) -> Vec<u8> {
+    assert!(start <= end);
+    assert!(end <= BITMAP_BITS_MAX);
+    if start == end {
+        return Vec::new();
+    }
+    let mut bitmap = vec![0u8; end.div_ceil(8)];
+    for index in start..end {
+        bitmap[index / 8] |= 1u8 << (index % 8);
+    }
+    assert_eq!(bitmap.len(), end.div_ceil(8));
+    assert!(bitmap_bit_set(&bitmap, start));
+    assert!(bitmap_bit_set(&bitmap, end - 1));
+    bitmap
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompactScriptBytes(Vec<u8>);
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+impl CompactScriptBytes {
+    pub(crate) fn new(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
+        if script.len() > crate::script::SCRIPT_SIZE_MAX {
+            return Err(UtreexoProofError::ScriptTooLong {
+                length: script.len(),
+                max: crate::script::SCRIPT_SIZE_MAX,
+            });
+        }
+        Ok(Self(script))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        assert!(self.0.len() <= crate::script::SCRIPT_SIZE_MAX);
+        &self.0
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CompactScriptPubKey {
+    Other(CompactScriptBytes),
+    PubKeyHash,
+    WitnessV0PubKeyHash,
+    ScriptHash,
+    WitnessV0ScriptHash,
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+impl CompactScriptPubKey {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn other(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
+        CompactScriptBytes::new(script).map(Self::Other)
+    }
+
+    pub(crate) fn encoded_size(&self) -> usize {
+        match self {
+            CompactScriptPubKey::Other(script) => {
+                let bytes = script.as_slice();
+                1 + crate::serialize::compact_size_length(bytes.len()) + bytes.len()
+            }
+            CompactScriptPubKey::PubKeyHash
+            | CompactScriptPubKey::WitnessV0PubKeyHash
+            | CompactScriptPubKey::ScriptHash
+            | CompactScriptPubKey::WitnessV0ScriptHash => 1,
+        }
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        match self {
+            CompactScriptPubKey::Other(script) => {
+                let bytes = script.as_slice();
+                0x00_u8.encode(out);
+                crate::serialize::write_string(out, bytes);
+            }
+            CompactScriptPubKey::PubKeyHash => 0x01_u8.encode(out),
+            CompactScriptPubKey::WitnessV0PubKeyHash => 0x02_u8.encode(out),
+            CompactScriptPubKey::ScriptHash => 0x03_u8.encode(out),
+            CompactScriptPubKey::WitnessV0ScriptHash => 0x04_u8.encode(out),
+        }
+        assert_eq!(out.len() - start, self.encoded_size());
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
+        let tag = u8::decode(input).map_err(UtreexoProofError::Payload)?;
+        match tag {
+            0x00 => {
+                let length = crate::serialize::read_compact_size(input)
+                    .map_err(UtreexoProofError::Payload)?;
+                if length > crate::script::SCRIPT_SIZE_MAX {
+                    return Err(UtreexoProofError::ScriptTooLong {
+                        length,
+                        max: crate::script::SCRIPT_SIZE_MAX,
+                    });
+                }
+                let (bytes, rest) =
+                    input
+                        .split_at_checked(length)
+                        .ok_or(UtreexoProofError::Payload(
+                            crate::serialize::Error::UnexpectedEnd,
+                        ))?;
+                *input = rest;
+                let bounded = CompactScriptBytes::new(bytes.to_vec())
+                    .expect("length was checked against SCRIPT_SIZE_MAX");
+                Ok(CompactScriptPubKey::Other(bounded))
+            }
+            0x01 => Ok(CompactScriptPubKey::PubKeyHash),
+            0x02 => Ok(CompactScriptPubKey::WitnessV0PubKeyHash),
+            0x03 => Ok(CompactScriptPubKey::ScriptHash),
+            0x04 => Ok(CompactScriptPubKey::WitnessV0ScriptHash),
+            other => Err(UtreexoProofError::InvalidScriptTag(other)),
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompactLeafData {
+    header_code: u32,
+    amount: crate::transaction::Amount,
+    script_pubkey: CompactScriptPubKey,
+}
+
+impl CompactLeafData {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn new(
+        height: u32,
+        is_coinbase: bool,
+        amount: crate::transaction::Amount,
+        script_pubkey: CompactScriptPubKey,
+    ) -> Self {
+        assert!(height <= (u32::MAX >> 1));
+        Self {
+            header_code: (height << 1) | u32::from(is_coinbase),
+            amount,
+            script_pubkey,
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn height(&self) -> u32 {
+        self.header_code >> 1
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn is_coinbase(&self) -> bool {
+        (self.header_code & 1) != 0
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn amount(&self) -> crate::transaction::Amount {
+        self.amount
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn script_pubkey(&self) -> &CompactScriptPubKey {
+        &self.script_pubkey
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn encoded_size(&self) -> usize {
+        size_of::<u32>() + size_of::<i64>() + self.script_pubkey.encoded_size()
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.header_code.encode(out);
+        self.amount.encode(out);
+        self.script_pubkey.encode(out);
+        assert_eq!(out.len() - start, self.encoded_size());
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
+        let header_code = u32::decode(input).map_err(UtreexoProofError::Payload)?;
+        let raw_amount = i64::decode(input).map_err(UtreexoProofError::Payload)?;
+        let amount = crate::transaction::Amount::from_satoshis(raw_amount)
+            .map_err(|_| UtreexoProofError::InvalidAmount(raw_amount))?;
+        let script_pubkey = CompactScriptPubKey::decode(input)?;
+        Ok(Self {
+            header_code,
+            amount,
+            script_pubkey,
+        })
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GetUtreexoProofError {
+    Payload(crate::serialize::Error),
+    ProofBitmapTooLong { length: usize, max: usize },
+    LeafBitmapTooLong { length: usize, max: usize },
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for GetUtreexoProofError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GetUtreexoProofError::Payload(error) => write!(f, "getuproof payload: {error}"),
+            GetUtreexoProofError::ProofBitmapTooLong { length, max } => {
+                write!(f, "proof bitmap of {length} bytes exceeds {max}")
+            }
+            GetUtreexoProofError::LeafBitmapTooLong { length, max } => {
+                write!(f, "leaf bitmap of {length} bytes exceeds {max}")
+            }
+            GetUtreexoProofError::TrailingBytes(remaining) => {
+                write!(f, "getuproof payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GetUtreexoProofError {}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GetUtreexoProof {
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    request_mask: u8,
+    proof_bitmap: Vec<u8>,
+    leaf_bitmap: Vec<u8>,
+}
+
+impl GetUtreexoProof {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn all(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self {
+            block_hash,
+            request_mask: GETUPROOF_MASK_ALL,
+            proof_bitmap: Vec::new(),
+            leaf_bitmap: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn partial(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        request_mask: u8,
+        proof_bitmap: Vec<u8>,
+        leaf_bitmap: Vec<u8>,
+    ) -> Result<Self, GetUtreexoProofError> {
+        if proof_bitmap.len() > PROOF_BITMAP_BYTES_MAX {
+            return Err(GetUtreexoProofError::ProofBitmapTooLong {
+                length: proof_bitmap.len(),
+                max: PROOF_BITMAP_BYTES_MAX,
+            });
+        }
+        if leaf_bitmap.len() > LEAF_BITMAP_BYTES_MAX {
+            return Err(GetUtreexoProofError::LeafBitmapTooLong {
+                length: leaf_bitmap.len(),
+                max: LEAF_BITMAP_BYTES_MAX,
+            });
+        }
+        Ok(Self {
+            block_hash,
+            request_mask,
+            proof_bitmap,
+            leaf_bitmap,
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn request_mask(&self) -> u8 {
+        self.request_mask
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn requests_targets(&self) -> bool {
+        (self.request_mask & GETUPROOF_MASK_TARGETS) != 0
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn requests_all_proof_hashes(&self) -> bool {
+        (self.request_mask & GETUPROOF_MASK_PROOF_HASHES) != 0
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn requests_all_leaf_data(&self) -> bool {
+        (self.request_mask & GETUPROOF_MASK_LEAF_DATA) != 0
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn proof_bitmap(&self) -> &[u8] {
+        &self.proof_bitmap
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn leaf_bitmap(&self) -> &[u8] {
+        &self.leaf_bitmap
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn is_proof_hash_requested(&self, index: usize) -> bool {
+        self.requests_all_proof_hashes() || bitmap_bit_set(&self.proof_bitmap, index)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn is_leaf_data_requested(&self, index: usize) -> bool {
+        self.requests_all_leaf_data() || bitmap_bit_set(&self.leaf_bitmap, index)
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.proof_bitmap.len() <= PROOF_BITMAP_BYTES_MAX);
+        assert!(self.leaf_bitmap.len() <= LEAF_BITMAP_BYTES_MAX);
+        self.block_hash.encode(out);
+        self.request_mask.encode(out);
+        crate::serialize::write_string(out, &self.proof_bitmap);
+        crate::serialize::write_string(out, &self.leaf_bitmap);
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let len = 32
+            + 1
+            + crate::serialize::compact_size_length(self.proof_bitmap.len())
+            + self.proof_bitmap.len()
+            + crate::serialize::compact_size_length(self.leaf_bitmap.len())
+            + self.leaf_bitmap.len();
+        let mut out = Vec::with_capacity(len);
+        self.encode(&mut out);
+        assert_eq!(out.len(), len);
+        out
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, GetUtreexoProofError> {
+        let block_hash =
+            bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetUtreexoProofError::Payload)?;
+        let request_mask = u8::decode(input).map_err(GetUtreexoProofError::Payload)?;
+        let proof_bitmap = read_limited_bitmap(input, PROOF_BITMAP_BYTES_MAX, |length, max| {
+            GetUtreexoProofError::ProofBitmapTooLong { length, max }
+        })?;
+        let leaf_bitmap = read_limited_bitmap(input, LEAF_BITMAP_BYTES_MAX, |length, max| {
+            GetUtreexoProofError::LeafBitmapTooLong { length, max }
+        })?;
+        Ok(Self {
+            block_hash,
+            request_mask,
+            proof_bitmap,
+            leaf_bitmap,
+        })
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, GetUtreexoProofError> {
+        let mut input = bytes;
+        let request = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(GetUtreexoProofError::TrailingBytes(input.len()));
+        }
+        Ok(request)
+    }
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+fn read_limited_bitmap(
+    input: &mut &[u8],
+    max: usize,
+    too_long: impl FnOnce(usize, usize) -> GetUtreexoProofError,
+) -> Result<Vec<u8>, GetUtreexoProofError> {
+    assert!(max <= PROOF_BITMAP_BYTES_MAX.max(LEAF_BITMAP_BYTES_MAX));
+    let length =
+        crate::serialize::read_compact_size(input).map_err(GetUtreexoProofError::Payload)?;
+    if length > max {
+        return Err(too_long(length, max));
+    }
+    let (bytes, rest) = input
+        .split_at_checked(length)
+        .ok_or(GetUtreexoProofError::Payload(
+            crate::serialize::Error::UnexpectedEnd,
+        ))?;
+    assert_eq!(bytes.len(), length);
+    *input = rest;
+    Ok(bytes.to_vec())
+}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UtreexoProofError {
+    Payload(crate::serialize::Error),
+    TooManyProofHashes { count: usize, max: usize },
+    TooManyTargets { count: usize, max: usize },
+    InvalidTargetPosition(u64),
+    TooManyLeafData { count: usize, max: usize },
+    InvalidAmount(i64),
+    InvalidScriptTag(u8),
+    ScriptTooLong { length: usize, max: usize },
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for UtreexoProofError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UtreexoProofError::Payload(error) => write!(f, "uproof payload: {error}"),
+            UtreexoProofError::TooManyProofHashes { count, max } => {
+                write!(f, "uproof has {count} proof hashes, more than {max}")
+            }
+            UtreexoProofError::TooManyTargets { count, max } => {
+                write!(f, "uproof has {count} targets, more than {max}")
+            }
+            UtreexoProofError::InvalidTargetPosition(pos) => {
+                write!(f, "uproof target position {pos} is outside the forest")
+            }
+            UtreexoProofError::TooManyLeafData { count, max } => {
+                write!(f, "uproof has {count} leaf datas, more than {max}")
+            }
+            UtreexoProofError::InvalidAmount(amount) => {
+                write!(f, "uproof leaf amount {amount} is outside money range")
+            }
+            UtreexoProofError::InvalidScriptTag(tag) => {
+                write!(f, "uproof compact script tag {tag:#04x} is invalid")
+            }
+            UtreexoProofError::ScriptTooLong { length, max } => {
+                write!(f, "uproof compact script of {length} bytes exceeds {max}")
+            }
+            UtreexoProofError::TrailingBytes(remaining) => {
+                write!(f, "uproof payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UtreexoProofError {}
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(
+        dead_code,
+        reason = "wired to bridge serving in follow-up slices of #123"
+    )
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UtreexoProofMessage {
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    proof_hashes: Vec<crate::utreexo::Hash>,
+    targets: Vec<u64>,
+    leaf_data: Vec<CompactLeafData>,
+}
+
+impl UtreexoProofMessage {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn new(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        proof_hashes: Vec<crate::utreexo::Hash>,
+        targets: Vec<u64>,
+        leaf_data: Vec<CompactLeafData>,
+    ) -> Result<Self, UtreexoProofError> {
+        if proof_hashes.len() > crate::utreexo::PROOF_HASHES_MAX {
+            return Err(UtreexoProofError::TooManyProofHashes {
+                count: proof_hashes.len(),
+                max: crate::utreexo::PROOF_HASHES_MAX,
+            });
+        }
+        if targets.len() > crate::utreexo::PROOF_TARGETS_MAX {
+            return Err(UtreexoProofError::TooManyTargets {
+                count: targets.len(),
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            });
+        }
+        let pos_max = crate::utreexo::max_position_count(crate::utreexo::FOREST_ROWS_MAX);
+        for &target in &targets {
+            if target >= pos_max {
+                return Err(UtreexoProofError::InvalidTargetPosition(target));
+            }
+        }
+        if leaf_data.len() > crate::utreexo::PROOF_TARGETS_MAX {
+            return Err(UtreexoProofError::TooManyLeafData {
+                count: leaf_data.len(),
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            });
+        }
+        Ok(Self {
+            block_hash,
+            proof_hashes,
+            targets,
+            leaf_data,
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn proof_hashes(&self) -> &[crate::utreexo::Hash] {
+        &self.proof_hashes
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn targets(&self) -> &[u64] {
+        &self.targets
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn leaf_data(&self) -> &[CompactLeafData] {
+        &self.leaf_data
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn encoded_size(&self) -> usize {
+        assert!(self.proof_hashes.len() <= crate::utreexo::PROOF_HASHES_MAX);
+        assert!(self.targets.len() <= crate::utreexo::PROOF_TARGETS_MAX);
+        assert!(self.leaf_data.len() <= crate::utreexo::PROOF_TARGETS_MAX);
+        let targets_bytes: usize = self
+            .targets
+            .iter()
+            .map(|&target| crate::serialize::compact_u64_length(target))
+            .sum();
+        let leaves_bytes: usize = self
+            .leaf_data
+            .iter()
+            .map(CompactLeafData::encoded_size)
+            .sum();
+        32 + crate::serialize::compact_size_length(self.proof_hashes.len())
+            + self.proof_hashes.len() * size_of::<crate::utreexo::Hash>()
+            + crate::serialize::compact_size_length(self.targets.len())
+            + targets_bytes
+            + crate::serialize::compact_size_length(self.leaf_data.len())
+            + leaves_bytes
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.proof_hashes.len() <= crate::utreexo::PROOF_HASHES_MAX);
+        assert!(self.targets.len() <= crate::utreexo::PROOF_TARGETS_MAX);
+        assert!(self.leaf_data.len() <= crate::utreexo::PROOF_TARGETS_MAX);
+        let start = out.len();
+        self.block_hash.encode(out);
+        crate::serialize::write_compact_size(out, self.proof_hashes.len());
+        for hash in &self.proof_hashes {
+            hash.encode(out);
+        }
+        crate::serialize::write_compact_size(out, self.targets.len());
+        for &target in &self.targets {
+            crate::serialize::write_compact_u64(out, target);
+        }
+        crate::serialize::write_compact_size(out, self.leaf_data.len());
+        for leaf in &self.leaf_data {
+            leaf.encode(out);
+        }
+        assert_eq!(out.len() - start, self.encoded_size());
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let size = self.encoded_size();
+        let mut out = Vec::with_capacity(size);
+        self.encode(&mut out);
+        assert_eq!(out.len(), size);
+        out
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
+        let block_hash =
+            bitcoin_hashes::sha256d::Hash::decode(input).map_err(UtreexoProofError::Payload)?;
+        let hashes_count =
+            crate::serialize::read_compact_size(input).map_err(UtreexoProofError::Payload)?;
+        if hashes_count > crate::utreexo::PROOF_HASHES_MAX {
+            return Err(UtreexoProofError::TooManyProofHashes {
+                count: hashes_count,
+                max: crate::utreexo::PROOF_HASHES_MAX,
+            });
+        }
+        let mut proof_hashes = Vec::with_capacity(hashes_count.min(1024));
+        for _ in 0..hashes_count {
+            let hash = crate::utreexo::Hash::decode(input).map_err(UtreexoProofError::Payload)?;
+            proof_hashes.push(hash);
+        }
+        let targets_count =
+            crate::serialize::read_compact_size(input).map_err(UtreexoProofError::Payload)?;
+        if targets_count > crate::utreexo::PROOF_TARGETS_MAX {
+            return Err(UtreexoProofError::TooManyTargets {
+                count: targets_count,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            });
+        }
+        let pos_max = crate::utreexo::max_position_count(crate::utreexo::FOREST_ROWS_MAX);
+        let mut targets = Vec::with_capacity(targets_count.min(1024));
+        for _ in 0..targets_count {
+            let target =
+                crate::serialize::read_compact_u64(input).map_err(UtreexoProofError::Payload)?;
+            if target >= pos_max {
+                return Err(UtreexoProofError::InvalidTargetPosition(target));
+            }
+            targets.push(target);
+        }
+        let leaves_count =
+            crate::serialize::read_compact_size(input).map_err(UtreexoProofError::Payload)?;
+        if leaves_count > crate::utreexo::PROOF_TARGETS_MAX {
+            return Err(UtreexoProofError::TooManyLeafData {
+                count: leaves_count,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            });
+        }
+        let mut leaf_data = Vec::with_capacity(leaves_count.min(1024));
+        for _ in 0..leaves_count {
+            leaf_data.push(CompactLeafData::decode(input)?);
+        }
+        assert_eq!(proof_hashes.len(), hashes_count);
+        assert_eq!(targets.len(), targets_count);
+        assert_eq!(leaf_data.len(), leaves_count);
+        Ok(Self {
+            block_hash,
+            proof_hashes,
+            targets,
+            leaf_data,
+        })
+    }
+
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, UtreexoProofError> {
+        let mut input = bytes;
+        let proof = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(UtreexoProofError::TrailingBytes(input.len()));
+        }
+        Ok(proof)
+    }
+}
 
 #[cfg(fuzzing)]
 #[cfg_attr(false, mutants::skip)]
@@ -982,5 +2099,493 @@ mod tests {
                 bytes.escape_ascii()
             );
         }
+    }
+
+    #[test]
+    fn not_found_utreexo_proof_round_trips_and_checks_bounds() {
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        let msg = super::NotFound::utreexo_proof(hash);
+        assert_eq!(
+            msg.items(),
+            &[super::InvItem {
+                inv_type: super::INV_TYPE_UTREEXO_BLOCK,
+                hash,
+            }]
+        );
+        let mut encoded = Vec::new();
+        msg.encode(&mut encoded);
+        assert_eq!(encoded.len(), 1 + 4 + 32);
+        assert_eq!(super::NotFound::from_bytes(&encoded), Ok(msg.clone()));
+
+        let mut trailing = encoded.clone();
+        trailing.push(0x01);
+        assert_eq!(
+            super::NotFound::from_bytes(&trailing),
+            Err(super::NotFoundError::TrailingBytes(1))
+        );
+
+        let mut too_many = Vec::new();
+        crate::serialize::write_compact_size(&mut too_many, super::INV_COUNT_MAX + 1);
+        assert_eq!(
+            super::NotFound::from_bytes(&too_many),
+            Err(super::NotFoundError::TooMany(super::INV_COUNT_MAX + 1))
+        );
+
+        let truncated = &encoded[..encoded.len() - 1];
+        assert_eq!(
+            super::NotFound::from_bytes(truncated),
+            Err(super::NotFoundError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+    }
+
+    #[test]
+    fn bitmap_helpers_use_lsb_first_bit_order() {
+        assert!(!super::bitmap_bit_set(&[], 0));
+        assert_eq!(super::bitmap_from_range(0, 0), Vec::<u8>::new());
+        assert_eq!(super::bitmap_from_range(5, 5), Vec::<u8>::new());
+
+        let range = super::bitmap_from_range(0, 10);
+        assert_eq!(range, vec![0xff, 0x03]);
+        for index in 0..10 {
+            assert!(super::bitmap_bit_set(&range, index), "{index}");
+        }
+        for index in 10..24 {
+            assert!(!super::bitmap_bit_set(&range, index), "{index}");
+        }
+
+        let offset_range = super::bitmap_from_range(3, 11);
+        assert_eq!(offset_range, vec![0b1111_1000, 0b0000_0111]);
+        for index in 0..16 {
+            assert_eq!(
+                super::bitmap_bit_set(&offset_range, index),
+                (3..11).contains(&index),
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_utreexo_proof_round_trips_and_enforces_limits() {
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        let all = super::GetUtreexoProof::all(hash);
+        assert_eq!(all.block_hash(), hash);
+        assert_eq!(all.request_mask(), 0x07);
+        assert!(all.requests_targets());
+        assert!(all.requests_all_proof_hashes());
+        assert!(all.requests_all_leaf_data());
+        assert!(all.proof_bitmap().is_empty());
+        assert!(all.leaf_bitmap().is_empty());
+        assert!(all.is_proof_hash_requested(0));
+        assert!(all.is_proof_hash_requested(999));
+        assert!(all.is_leaf_data_requested(0));
+        assert!(all.is_leaf_data_requested(999));
+
+        let bytes = all.to_bytes();
+        assert_eq!(bytes.len(), 32 + 1 + 1 + 1);
+        assert_eq!(super::GetUtreexoProof::from_bytes(&bytes), Ok(all));
+
+        let partial = super::GetUtreexoProof::partial(
+            hash,
+            super::GETUPROOF_MASK_TARGETS,
+            vec![0b0000_0101],
+            vec![0b0000_1010],
+        )
+        .unwrap();
+        assert!(partial.requests_targets());
+        assert!(!partial.requests_all_proof_hashes());
+        assert!(!partial.requests_all_leaf_data());
+        assert_eq!(partial.proof_bitmap(), &[0b0000_0101]);
+        assert_eq!(partial.leaf_bitmap(), &[0b0000_1010]);
+        assert!(partial.is_proof_hash_requested(0));
+        assert!(!partial.is_proof_hash_requested(1));
+        assert!(partial.is_proof_hash_requested(2));
+        assert!(!partial.is_proof_hash_requested(8));
+        assert!(!partial.is_leaf_data_requested(0));
+        assert!(partial.is_leaf_data_requested(1));
+        assert!(!partial.is_leaf_data_requested(2));
+        assert!(partial.is_leaf_data_requested(3));
+        assert!(!partial.is_leaf_data_requested(8));
+
+        let partial_bytes = partial.to_bytes();
+        assert_eq!(
+            super::GetUtreexoProof::from_bytes(&partial_bytes),
+            Ok(partial)
+        );
+
+        let mut trailing = partial_bytes.clone();
+        trailing.push(0x99);
+        assert_eq!(
+            super::GetUtreexoProof::from_bytes(&trailing),
+            Err(super::GetUtreexoProofError::TrailingBytes(1))
+        );
+
+        assert_eq!(
+            super::GetUtreexoProof::partial(
+                hash,
+                0,
+                vec![0; super::PROOF_BITMAP_BYTES_MAX + 1],
+                Vec::new()
+            ),
+            Err(super::GetUtreexoProofError::ProofBitmapTooLong {
+                length: super::PROOF_BITMAP_BYTES_MAX + 1,
+                max: super::PROOF_BITMAP_BYTES_MAX,
+            })
+        );
+        assert_eq!(
+            super::GetUtreexoProof::partial(
+                hash,
+                0,
+                Vec::new(),
+                vec![0; super::LEAF_BITMAP_BYTES_MAX + 1]
+            ),
+            Err(super::GetUtreexoProofError::LeafBitmapTooLong {
+                length: super::LEAF_BITMAP_BYTES_MAX + 1,
+                max: super::LEAF_BITMAP_BYTES_MAX,
+            })
+        );
+
+        let max_valid = super::GetUtreexoProof::partial(
+            hash,
+            0,
+            vec![0; super::PROOF_BITMAP_BYTES_MAX],
+            vec![0; super::LEAF_BITMAP_BYTES_MAX],
+        )
+        .unwrap();
+        assert_eq!(
+            super::GetUtreexoProof::from_bytes(&max_valid.to_bytes()),
+            Ok(max_valid)
+        );
+
+        let mut wire_too_big_proof = Vec::new();
+        hash.encode(&mut wire_too_big_proof);
+        0u8.encode(&mut wire_too_big_proof);
+        crate::serialize::write_compact_size(
+            &mut wire_too_big_proof,
+            super::PROOF_BITMAP_BYTES_MAX + 1,
+        );
+        assert_eq!(
+            super::GetUtreexoProof::from_bytes(&wire_too_big_proof),
+            Err(super::GetUtreexoProofError::ProofBitmapTooLong {
+                length: super::PROOF_BITMAP_BYTES_MAX + 1,
+                max: super::PROOF_BITMAP_BYTES_MAX,
+            })
+        );
+
+        let mut wire_too_big_leaf = Vec::new();
+        hash.encode(&mut wire_too_big_leaf);
+        0u8.encode(&mut wire_too_big_leaf);
+        0u8.encode(&mut wire_too_big_leaf);
+        crate::serialize::write_compact_size(
+            &mut wire_too_big_leaf,
+            super::LEAF_BITMAP_BYTES_MAX + 1,
+        );
+        assert_eq!(
+            super::GetUtreexoProof::from_bytes(&wire_too_big_leaf),
+            Err(super::GetUtreexoProofError::LeafBitmapTooLong {
+                length: super::LEAF_BITMAP_BYTES_MAX + 1,
+                max: super::LEAF_BITMAP_BYTES_MAX,
+            })
+        );
+
+        assert_eq!(
+            super::GetUtreexoProof::from_bytes(&partial_bytes[..partial_bytes.len() - 1]),
+            Err(super::GetUtreexoProofError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+    }
+
+    #[test]
+    fn utreexo_proof_message_and_compact_leaf_round_trip_and_check_errors() {
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_2_HASH);
+        let leaves = vec![
+            super::CompactLeafData::new(
+                100,
+                true,
+                crate::transaction::Amount::from_satoshis(5_000_000_000).unwrap(),
+                super::CompactScriptPubKey::PubKeyHash,
+            ),
+            super::CompactLeafData::new(
+                200,
+                false,
+                crate::transaction::Amount::from_satoshis(12_345).unwrap(),
+                super::CompactScriptPubKey::WitnessV0PubKeyHash,
+            ),
+            super::CompactLeafData::new(
+                300,
+                false,
+                crate::transaction::Amount::from_satoshis(67_890).unwrap(),
+                super::CompactScriptPubKey::ScriptHash,
+            ),
+            super::CompactLeafData::new(
+                400,
+                false,
+                crate::transaction::Amount::from_satoshis(99_999).unwrap(),
+                super::CompactScriptPubKey::WitnessV0ScriptHash,
+            ),
+            super::CompactLeafData::new(
+                978_274,
+                false,
+                crate::transaction::Amount::from_satoshis(1_000).unwrap(),
+                super::CompactScriptPubKey::other(vec![0x51, 0x20, 0xab, 0xcd]).unwrap(),
+            ),
+        ];
+        assert_eq!(leaves[0].height(), 100);
+        assert!(leaves[0].is_coinbase());
+        assert_eq!(leaves[0].amount().satoshis(), 5_000_000_000);
+        assert_eq!(
+            leaves[0].script_pubkey(),
+            &super::CompactScriptPubKey::PubKeyHash
+        );
+        assert_eq!(leaves[4].height(), 978_274);
+        assert!(!leaves[4].is_coinbase());
+        assert_eq!(leaves[4].encoded_size(), 4 + 8 + 1 + 1 + 4);
+        assert_eq!(leaves[0].encoded_size(), 4 + 8 + 1);
+        assert_eq!(
+            super::CompactScriptPubKey::other(vec![0x51; crate::script::SCRIPT_SIZE_MAX + 1]),
+            Err(super::UtreexoProofError::ScriptTooLong {
+                length: crate::script::SCRIPT_SIZE_MAX + 1,
+                max: crate::script::SCRIPT_SIZE_MAX,
+            })
+        );
+
+        let msg = super::UtreexoProofMessage::new(
+            hash,
+            vec![[0x11; 32], [0x22; 32]],
+            vec![0, 0xfd, 0x1_0000, 0x1_0000_0000, 7],
+            leaves.clone(),
+        )
+        .unwrap();
+        assert_eq!(msg.block_hash(), hash);
+        assert_eq!(msg.proof_hashes(), &[[0x11; 32], [0x22; 32]]);
+        assert_eq!(msg.targets(), &[0, 0xfd, 0x1_0000, 0x1_0000_0000, 7]);
+        assert_eq!(msg.leaf_data(), leaves.as_slice());
+
+        let bytes = msg.to_bytes();
+        assert_eq!(bytes.len(), msg.encoded_size());
+        assert_eq!(super::UtreexoProofMessage::from_bytes(&bytes), Ok(msg));
+
+        let mut trailing = bytes.clone();
+        trailing.push(0x00);
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&trailing),
+            Err(super::UtreexoProofError::TrailingBytes(1))
+        );
+
+        let pos_max = crate::utreexo::max_position_count(crate::utreexo::FOREST_ROWS_MAX);
+        assert_eq!(
+            super::UtreexoProofMessage::new(hash, Vec::new(), vec![pos_max], Vec::new()),
+            Err(super::UtreexoProofError::InvalidTargetPosition(pos_max))
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::new(
+                hash,
+                vec![[0u8; 32]; crate::utreexo::PROOF_HASHES_MAX + 1],
+                Vec::new(),
+                Vec::new()
+            ),
+            Err(super::UtreexoProofError::TooManyProofHashes {
+                count: crate::utreexo::PROOF_HASHES_MAX + 1,
+                max: crate::utreexo::PROOF_HASHES_MAX,
+            })
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::new(
+                hash,
+                Vec::new(),
+                vec![0u64; crate::utreexo::PROOF_TARGETS_MAX + 1],
+                Vec::new()
+            ),
+            Err(super::UtreexoProofError::TooManyTargets {
+                count: crate::utreexo::PROOF_TARGETS_MAX + 1,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            })
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::new(
+                hash,
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    super::CompactLeafData::new(
+                        1,
+                        false,
+                        crate::transaction::Amount::ZERO,
+                        super::CompactScriptPubKey::PubKeyHash
+                    );
+                    crate::utreexo::PROOF_TARGETS_MAX + 1
+                ]
+            ),
+            Err(super::UtreexoProofError::TooManyLeafData {
+                count: crate::utreexo::PROOF_TARGETS_MAX + 1,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            })
+        );
+
+        let mut bad_tag = Vec::new();
+        hash.encode(&mut bad_tag);
+        0u8.encode(&mut bad_tag);
+        0u8.encode(&mut bad_tag);
+        1u8.encode(&mut bad_tag);
+        0u32.encode(&mut bad_tag);
+        0i64.encode(&mut bad_tag);
+        0x05_u8.encode(&mut bad_tag);
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&bad_tag),
+            Err(super::UtreexoProofError::InvalidScriptTag(0x05))
+        );
+
+        let mut too_long_script = Vec::new();
+        hash.encode(&mut too_long_script);
+        0u8.encode(&mut too_long_script);
+        0u8.encode(&mut too_long_script);
+        1u8.encode(&mut too_long_script);
+        0u32.encode(&mut too_long_script);
+        0i64.encode(&mut too_long_script);
+        0x00_u8.encode(&mut too_long_script);
+        crate::serialize::write_compact_size(
+            &mut too_long_script,
+            crate::script::SCRIPT_SIZE_MAX + 1,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&too_long_script),
+            Err(super::UtreexoProofError::ScriptTooLong {
+                length: crate::script::SCRIPT_SIZE_MAX + 1,
+                max: crate::script::SCRIPT_SIZE_MAX,
+            })
+        );
+
+        let mut wire_too_many_hashes = Vec::new();
+        hash.encode(&mut wire_too_many_hashes);
+        crate::serialize::write_compact_size(
+            &mut wire_too_many_hashes,
+            crate::utreexo::PROOF_HASHES_MAX + 1,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&wire_too_many_hashes),
+            Err(super::UtreexoProofError::TooManyProofHashes {
+                count: crate::utreexo::PROOF_HASHES_MAX + 1,
+                max: crate::utreexo::PROOF_HASHES_MAX,
+            })
+        );
+
+        let mut wire_too_many_targets = Vec::new();
+        hash.encode(&mut wire_too_many_targets);
+        0u8.encode(&mut wire_too_many_targets);
+        crate::serialize::write_compact_size(
+            &mut wire_too_many_targets,
+            crate::utreexo::PROOF_TARGETS_MAX + 1,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&wire_too_many_targets),
+            Err(super::UtreexoProofError::TooManyTargets {
+                count: crate::utreexo::PROOF_TARGETS_MAX + 1,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            })
+        );
+
+        let mut wire_bad_target = Vec::new();
+        hash.encode(&mut wire_bad_target);
+        0u8.encode(&mut wire_bad_target);
+        1u8.encode(&mut wire_bad_target);
+        crate::serialize::write_compact_u64(&mut wire_bad_target, pos_max);
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&wire_bad_target),
+            Err(super::UtreexoProofError::InvalidTargetPosition(pos_max))
+        );
+
+        let mut wire_too_many_leaves = Vec::new();
+        hash.encode(&mut wire_too_many_leaves);
+        0u8.encode(&mut wire_too_many_leaves);
+        0u8.encode(&mut wire_too_many_leaves);
+        crate::serialize::write_compact_size(
+            &mut wire_too_many_leaves,
+            crate::utreexo::PROOF_TARGETS_MAX + 1,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&wire_too_many_leaves),
+            Err(super::UtreexoProofError::TooManyLeafData {
+                count: crate::utreexo::PROOF_TARGETS_MAX + 1,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            })
+        );
+
+        for bad_amount in [-1_i64, crate::transaction::MONEY_MAX + 1] {
+            let mut bad_amount_wire = Vec::new();
+            hash.encode(&mut bad_amount_wire);
+            0u8.encode(&mut bad_amount_wire);
+            0u8.encode(&mut bad_amount_wire);
+            1u8.encode(&mut bad_amount_wire);
+            0u32.encode(&mut bad_amount_wire);
+            bad_amount.encode(&mut bad_amount_wire);
+            0x01_u8.encode(&mut bad_amount_wire);
+            assert_eq!(
+                super::UtreexoProofMessage::from_bytes(&bad_amount_wire),
+                Err(super::UtreexoProofError::InvalidAmount(bad_amount))
+            );
+        }
+
+        let max_script_leaf = super::CompactLeafData::new(
+            1,
+            false,
+            crate::transaction::Amount::ZERO,
+            super::CompactScriptPubKey::other(vec![0x51; crate::script::SCRIPT_SIZE_MAX]).unwrap(),
+        );
+        let max_script_msg =
+            super::UtreexoProofMessage::new(hash, Vec::new(), Vec::new(), vec![max_script_leaf])
+                .unwrap();
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&max_script_msg.to_bytes()),
+            Ok(max_script_msg)
+        );
+
+        let mut max_hashes_boundary = Vec::new();
+        hash.encode(&mut max_hashes_boundary);
+        crate::serialize::write_compact_size(
+            &mut max_hashes_boundary,
+            crate::utreexo::PROOF_HASHES_MAX,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&max_hashes_boundary),
+            Err(super::UtreexoProofError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+
+        let mut max_targets_boundary = Vec::new();
+        hash.encode(&mut max_targets_boundary);
+        0u8.encode(&mut max_targets_boundary);
+        crate::serialize::write_compact_size(
+            &mut max_targets_boundary,
+            crate::utreexo::PROOF_TARGETS_MAX,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&max_targets_boundary),
+            Err(super::UtreexoProofError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+
+        let mut max_leaves_boundary = Vec::new();
+        hash.encode(&mut max_leaves_boundary);
+        0u8.encode(&mut max_leaves_boundary);
+        0u8.encode(&mut max_leaves_boundary);
+        crate::serialize::write_compact_size(
+            &mut max_leaves_boundary,
+            crate::utreexo::PROOF_TARGETS_MAX,
+        );
+        assert_eq!(
+            super::UtreexoProofMessage::from_bytes(&max_leaves_boundary),
+            Err(super::UtreexoProofError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+
+        assert!(super::ServiceFlags::UTREEXO.has(super::ServiceFlags::UTREEXO));
+        assert!(super::ServiceFlags::UTREEXO_ARCHIVE.has(super::ServiceFlags::UTREEXO_ARCHIVE));
+        assert_eq!(super::ServiceFlags::UTREEXO.bits(), 1 << 12);
+        assert_eq!(super::ServiceFlags::UTREEXO_ARCHIVE.bits(), 1 << 13);
     }
 }
