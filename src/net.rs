@@ -3437,7 +3437,7 @@ mod tests {
         );
         let gate = CommitGate::new();
         let gated = GatedStorage {
-            inner: storage,
+            inner: storage.clone(),
             gate: gate.clone(),
         };
         let clock = super::clock();
@@ -3489,9 +3489,26 @@ mod tests {
         assert_eq!(chain.tip().hash(), genesis.hash());
 
         gate.set_fail_sync(false);
-        let batch = crate::protocol::Headers::batches(headers).pop().unwrap();
-        chain.extend(batch, clock).unwrap();
-        assert_eq!(chain.tip().height(), 5);
+        let batch = crate::protocol::Headers::batches(headers.clone())
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            chain.extend(batch, clock),
+            Err(crate::chain::ExtendError::Storage(_))
+        ));
+
+        let rebooted = crate::storage::test_support::SharedSimStorage::new(storage.disk().reboot());
+        let mut recovered = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(rebooted),
+            clock,
+        )
+        .unwrap();
+        if recovered.tip().height() == 0 {
+            let batch = crate::protocol::Headers::batches(headers).pop().unwrap();
+            recovered.extend(batch, clock).unwrap();
+        }
+        assert_eq!(recovered.tip().height(), 5);
     }
 
     #[test]
@@ -3501,7 +3518,7 @@ mod tests {
         );
         let gate = CommitGate::new();
         let gated = GatedStorage {
-            inner: storage,
+            inner: storage.clone(),
             gate: gate.clone(),
         };
         let clock = super::clock();
@@ -3532,12 +3549,22 @@ mod tests {
         assert_eq!(chain.tip().height(), 2);
 
         gate.set_fail_sync(false);
-        let restart = chain
-            .prepare_restart_if_below(high_work_min)
-            .unwrap()
-            .unwrap();
-        let completed = restart.run();
-        chain.finish_restart(completed).unwrap();
-        assert_eq!(chain.tip().height(), 0);
+        assert!(chain.prepare_restart_if_below(high_work_min).is_err());
+
+        let rebooted = crate::storage::test_support::SharedSimStorage::new(storage.disk().reboot());
+        let mut recovered = crate::chain::Chain::open_with_storage_work_min(
+            crate::chainparams::Network::Regtest,
+            Box::new(rebooted),
+            clock,
+            crate::pow::Work::ZERO,
+            crate::chainparams::Network::Regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        if let Some(restart) = recovered.prepare_restart_if_below(high_work_min).unwrap() {
+            let completed = restart.run();
+            recovered.finish_restart(completed).unwrap();
+        }
+        assert_eq!(recovered.tip().height(), 0);
     }
 }

@@ -4597,7 +4597,7 @@ impl HeaderStore {
             .checked_add(added)
             .expect("filter count fits in u64");
         assert!(new_filter_count <= HEADER_COUNT_MAX);
-        assert!(new_filter_count <= self.blocks.height + 1);
+        assert!(new_filter_count <= (self.staged_blocks_height() as u64) + 1);
         if self.filters == FilterCursor::Empty {
             assert_eq!(
                 records[0].block_hash,

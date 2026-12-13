@@ -420,10 +420,10 @@ enum ReorgAction {
         steps: Vec<DisconnectStep>,
     },
     ResetToGenesis {
-        prepared_reset: Option<crate::utxo_forest::PreparedForestReset>,
+        prepared_reset: Option<Box<crate::utxo_forest::PreparedForestReset>>,
     },
     FlushBelowCommitted {
-        prepared_flush: Option<crate::utxo_forest::PreparedForestFlush>,
+        prepared_flush: Option<Box<crate::utxo_forest::PreparedForestFlush>>,
         new_coins_count: u64,
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
@@ -1711,11 +1711,11 @@ impl ChainInner {
                         if fork_height == 0 {
                             let prepared_reset = match (self.store.as_mut(), self.utxo.forest_mut())
                             {
-                                (Some(store), Some(forest)) => forest
-                                    .prepare_reset_empty(store.storage_mut())
-                                    .map_err(|error| {
-                                        ExtendError::Storage(error.to_storage_error())
-                                    })?,
+                                (Some(store), Some(forest)) => {
+                                    forest.prepare_reset_empty(store.storage_mut()).map_err(
+                                        |error| ExtendError::Storage(error.to_storage_error()),
+                                    )?
+                                }
                                 _ => {
                                     assert!(self.store.as_ref().is_some());
                                     assert!(self.utxo.forest().is_some());
@@ -1729,7 +1729,9 @@ impl ChainInner {
                                     .map(|reset| reset.grid_checkpoint().clone()),
                             };
                             (
-                                ReorgAction::ResetToGenesis { prepared_reset },
+                                ReorgAction::ResetToGenesis {
+                                    prepared_reset: prepared_reset.map(Box::new),
+                                },
                                 Some(new_utxo),
                             )
                         } else {
@@ -1803,7 +1805,7 @@ impl ChainInner {
                             };
                             (
                                 ReorgAction::FlushBelowCommitted {
-                                    prepared_flush,
+                                    prepared_flush: prepared_flush.map(Box::new),
                                     new_coins_count,
                                     new_next_out_num,
                                     disconnected_work,
@@ -2003,7 +2005,7 @@ impl ChainInner {
                         if let Some(reset) = prepared_reset
                             && let Some(forest) = self.utxo.forest_mut()
                         {
-                            forest.finish_reset_empty(reset);
+                            forest.finish_reset_empty(*reset);
                         } else {
                             self.utxo.clear_forest_nursery();
                         }
@@ -2021,7 +2023,7 @@ impl ChainInner {
                         if let Some(flush) = prepared_flush
                             && let Some(forest) = self.utxo.forest_mut()
                         {
-                            let (flushes, flush_bytes) = forest.finish_flush(flush);
+                            let (flushes, flush_bytes) = forest.finish_flush(*flush);
                             self.utxo.record_flush(flushes, flush_bytes);
                         } else {
                             self.utxo.clear_forest_nursery();

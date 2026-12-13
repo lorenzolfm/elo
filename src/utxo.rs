@@ -1069,8 +1069,10 @@ impl UtxoSet {
             assert!(overwritten.is_empty());
         }
         created_keys.sort_unstable();
+        created_pairs.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         spent.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         overwritten.sort_unstable_by_key(|(outpoint, _)| *outpoint);
+        overwritten_changes.sort_unstable_by_key(|change| change.outpoint);
         let raw_undo = encode_undo_bytes(block_hash, &spent, &overwritten);
 
         const { assert!(usize::BITS <= u64::BITS) };
