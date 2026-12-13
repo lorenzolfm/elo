@@ -32,6 +32,14 @@ const GENESIS_OUTPUT_SCRIPT_TESTNET4: [u8; 35] = [
     0x00, 0x00, 0xac,
 ];
 
+const GENESIS_SCRIPT_SIG: &[u8] =
+    b"\x04\xff\xff\x00\x1d\x01\x04\x45The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
+
+const GENESIS_SCRIPT_SIG_TESTNET4: &[u8] =
+    b"\x04\xff\xff\x00\x1d\x01\x04\x4c\x4c03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e";
+
+const GENESIS_REWARD: i64 = 5_000_000_000;
+
 const POW_LIMIT: [u8; 32] = [
     0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -419,6 +427,35 @@ impl Network {
             },
         }
     }
+
+    pub(crate) fn genesis_block_bytes(self) -> Vec<u8> {
+        use crate::serialize::Encode;
+
+        let header = self.genesis();
+        let script_sig = match self {
+            Network::Mainnet | Network::Signet | Network::Regtest => GENESIS_SCRIPT_SIG,
+            Network::Testnet4 => GENESIS_SCRIPT_SIG_TESTNET4,
+        };
+        let mut raw = Vec::new();
+        header.encode(&mut raw);
+        crate::serialize::write_compact_size(&mut raw, 1);
+        let tx_start = raw.len();
+        1_u32.encode(&mut raw);
+        crate::serialize::write_compact_size(&mut raw, 1);
+        ZERO_HASH.encode(&mut raw);
+        u32::MAX.encode(&mut raw);
+        crate::serialize::write_string(&mut raw, script_sig);
+        u32::MAX.encode(&mut raw);
+        crate::serialize::write_compact_size(&mut raw, 1);
+        GENESIS_REWARD.encode(&mut raw);
+        crate::serialize::write_string(&mut raw, self.genesis_output_script());
+        0_u32.encode(&mut raw);
+        assert_eq!(
+            *bitcoin_hashes::sha256d::Hash::hash(&raw[tx_start..]).as_byte_array(),
+            header.merkle_root
+        );
+        raw
+    }
 }
 
 const _: () = assert!(Network::Mainnet.genesis().version >= Network::Mainnet.version_min(0));
@@ -790,6 +827,12 @@ mod tests {
                 network.genesis().merkle_root,
                 "{network:?}"
             );
+            let raw = network.genesis_block_bytes();
+            let decoded = crate::block::Block::decode_exact(&raw).unwrap();
+            assert_eq!(decoded.header, network.genesis(), "{network:?}");
+            let transactions = decoded.transactions.as_ref().unwrap();
+            assert_eq!(transactions.len(), 1, "{network:?}");
+            assert_eq!(transactions.first, coinbase, "{network:?}");
         }
     }
 

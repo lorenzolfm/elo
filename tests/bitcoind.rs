@@ -2772,7 +2772,12 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         String::from_utf8(output.stdout).unwrap()
     };
 
-    for (height, hash, has_next) in [(1_usize, hash_1, true), (5_usize, hash_5, false)] {
+    let genesis_hash = bitcoind.cli(&["getblockhash", "0"]);
+    for (height, hash, has_next) in [
+        (0_usize, genesis_hash.trim_end(), true),
+        (1_usize, hash_1, true),
+        (5_usize, hash_5, false),
+    ] {
         assert_eq!(
             elo_cli(&["getblock", hash, "0"]),
             bitcoind.cli(&["getblock", hash, "0"]),
@@ -2810,13 +2815,21 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
             "bits",
             "target",
             "chainwork",
-            "previousblockhash",
         ] {
             assert_eq!(
                 string_field(&elo_blk, key),
                 string_field(&core_blk, key),
                 "height {height} field {key}"
             );
+        }
+        if height > 0 {
+            assert_eq!(
+                string_field(&elo_blk, "previousblockhash"),
+                string_field(&core_blk, "previousblockhash"),
+                "height {height} previousblockhash"
+            );
+        } else {
+            assert!(!elo_blk.contains("\"previousblockhash\""));
         }
         if has_next {
             assert_eq!(
@@ -2884,10 +2897,6 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         );
     }
 
-    let genesis_hash = bitcoind.cli(&["getblockhash", "0"]);
-    let genesis_block = elo_rpc(&["getblock", genesis_hash.trim_end()]);
-    assert!(!genesis_block.status.success());
-    assert!(String::from_utf8_lossy(&genesis_block.stderr).contains("error code: -1"));
     let unknown_block = elo_rpc(&["getblock", &"0".repeat(64)]);
     assert!(!unknown_block.status.success());
     assert!(String::from_utf8_lossy(&unknown_block.stderr).contains("error code: -5"));
