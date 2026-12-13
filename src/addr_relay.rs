@@ -207,6 +207,8 @@ pub(crate) mod fuzz {
 
     const NETWORK_UNASSIGNED: u8 = 0;
 
+    const CLOCK_START: u64 = u64::MAX / 2;
+
     const KNOWN_LENGTHS: [(u8, usize); 5] = [
         (super::NETWORK_IPV4, 4),
         (super::NETWORK_IPV6, 16),
@@ -225,7 +227,7 @@ pub(crate) mod fuzz {
     struct Session {
         bucket: super::AddrBucket,
         now: u64,
-        step: u64,
+        step: i64,
     }
 
     impl Session {
@@ -237,11 +239,10 @@ pub(crate) mod fuzz {
         ) {
             let before = self.bucket;
             assert!(before.tokens_tenths <= BUCKET_TENTHS_MAX);
-            assert!(before.updated <= self.now);
             let received = self.bucket.receive(&message(msg_type, payload), self.now);
             match (decoded, received) {
                 (Ok(addresses), Ok(received)) => {
-                    let elapsed = self.now - before.updated;
+                    let elapsed = self.now.saturating_sub(before.updated);
                     let refilled = before.tokens_tenths.max(
                         (before.tokens_tenths + elapsed * super::REFILL_TENTHS_PER_SECOND)
                             .min(super::TOKENS_TENTHS_MAX),
@@ -255,7 +256,7 @@ pub(crate) mod fuzz {
                     let kept_tenths = u64::try_from(kept).expect("kept is at most 1000")
                         * super::ADDRESS_COST_TENTHS;
                     assert_eq!(self.bucket.tokens_tenths, refilled - kept_tenths);
-                    assert_eq!(self.bucket.updated, self.now);
+                    assert_eq!(self.bucket.updated, before.updated.max(self.now));
                 }
                 (Err(decoded), Err(received)) => {
                     assert_eq!(decoded, received);
@@ -265,7 +266,10 @@ pub(crate) mod fuzz {
                     panic!("the decode gave {decoded:?}, and the bucket gave {received:?}")
                 }
             }
-            self.now += self.step;
+            self.now = self
+                .now
+                .checked_add_signed(self.step)
+                .expect("four steps of 2^15 seconds stay inside the clock");
         }
     }
 
@@ -345,10 +349,10 @@ pub(crate) mod fuzz {
         let mut session = Session {
             bucket: super::AddrBucket {
                 tokens_tenths,
-                updated: 0,
+                updated: CLOCK_START,
             },
-            now: 0,
-            step: u64::from(u16::from_le_bytes([step_0, step_1])),
+            now: CLOCK_START,
+            step: i64::from(i16::from_le_bytes([step_0, step_1])),
         };
 
         let payload = &data[..data.len().min(PAYLOAD_MAX)];
