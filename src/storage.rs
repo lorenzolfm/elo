@@ -1327,6 +1327,13 @@ pub(crate) struct BlockMeta {
 }
 
 impl BlockMeta {
+    pub(crate) fn out_range(&self) -> crate::swiftsync::BlockOutRange {
+        let out_count = std::num::NonZeroU32::new(self.out_count)
+            .expect("stored block meta has nonzero out_count");
+        crate::swiftsync::BlockOutRange::new(self.first_out_num, out_count)
+            .expect("stored block meta out range is valid")
+    }
+
     fn encode_into(&self, out: &mut [u8]) {
         assert_eq!(out.len(), BLOCK_META_ROW_SIZE);
         assert!(self.blk_len >= BLOCK_RAW_SIZE_MIN);
@@ -4269,6 +4276,44 @@ impl HeaderStore {
         let slot = index % BLOCK_METAS_PER_SECTOR;
         let metas = self.read_meta_sector(sector_index)?;
         Ok(metas[slot])
+    }
+
+    pub(crate) fn block_out_ranges(
+        &self,
+        stop_height: usize,
+    ) -> Result<Vec<crate::swiftsync::BlockOutRange>, ReadBlockError> {
+        assert!(stop_height <= self.staged_blocks_height());
+        let mut ranges = Vec::with_capacity(stop_height);
+        let committed_wanted = stop_height.min(self.blocks_height());
+        let full_sectors = usize::try_from(self.blocks.meta_full_sectors)
+            .expect("meta full sectors fits in usize");
+        let full_count = full_sectors
+            .checked_mul(BLOCK_METAS_PER_SECTOR)
+            .expect("full meta count fits in usize");
+        let from_full_sectors = committed_wanted.min(full_count);
+        let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
+        for sector_index in 0..sectors_needed {
+            let sector_index_u64 = u64::try_from(sector_index).expect("usize fits in u64");
+            let metas = self.read_meta_sector(sector_index_u64)?;
+            let remaining = from_full_sectors - ranges.len();
+            let take = remaining.min(metas.len());
+            for meta in &metas[..take] {
+                ranges.push(meta.out_range());
+            }
+        }
+        assert_eq!(ranges.len(), from_full_sectors);
+        let from_tail = committed_wanted - from_full_sectors;
+        for meta in &self.block_meta_tail[..from_tail] {
+            ranges.push(meta.out_range());
+        }
+        assert_eq!(ranges.len(), committed_wanted);
+        let from_staged = stop_height - committed_wanted;
+        for meta in &self.staged.metas[..from_staged] {
+            ranges.push(meta.out_range());
+        }
+        assert_eq!(ranges.len(), stop_height);
+        assert!(ranges.last().map_or(0, |range| range.end_out_num()) <= self.staged_next_out_num());
+        Ok(ranges)
     }
 
     fn read_meta_sector(&self, sector_index: u64) -> Result<Vec<BlockMeta>, ReadBlockError> {
@@ -11462,6 +11507,91 @@ mod tests {
         assert_eq!(
             unknown.to_string(),
             "data directory belongs to unknown network deadbeef, not regtest"
+        );
+    }
+
+    #[test]
+    fn block_out_ranges_reads_full_sectors_tail_staged_and_propagates_errors() {
+        let network = crate::chainparams::Network::Regtest;
+        let committed = 2 * super::BLOCK_METAS_PER_SECTOR + 2;
+        let total = committed + 3;
+        let headers = regtest_chain_headers(total);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers,
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(store.block_out_ranges(0), Ok(Vec::new()));
+
+        let raw_block = vec![0xaa_u8; 128];
+        let raw_undo = vec![0xbb_u8; 64];
+        let out_counts: Vec<u32> = (0..total).map(|index| (index % 4 + 1) as u32).collect();
+        let committed_records: Vec<super::BlockRecord<'_>> = out_counts[..committed]
+            .iter()
+            .map(|&out_count| super::BlockRecord {
+                raw_block: &raw_block,
+                raw_undo: &raw_undo,
+                tx_count: 1,
+                out_count,
+            })
+            .collect();
+        store.stage_blocks(&committed_records).unwrap();
+        let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+
+        let staged_records: Vec<super::BlockRecord<'_>> = out_counts[committed..]
+            .iter()
+            .map(|&out_count| super::BlockRecord {
+                raw_block: &raw_block,
+                raw_undo: &raw_undo,
+                tx_count: 1,
+                out_count,
+            })
+            .collect();
+        store.stage_blocks(&staged_records).unwrap();
+
+        let mut expected_all = Vec::with_capacity(total);
+        let mut cursor = 0u64;
+        for &out_count in &out_counts {
+            expected_all.push(
+                crate::swiftsync::BlockOutRange::new(
+                    cursor,
+                    std::num::NonZeroU32::new(out_count).unwrap(),
+                )
+                .unwrap(),
+            );
+            cursor += u64::from(out_count);
+        }
+
+        for stop_height in [
+            0,
+            1,
+            super::BLOCK_METAS_PER_SECTOR - 5,
+            super::BLOCK_METAS_PER_SECTOR,
+            super::BLOCK_METAS_PER_SECTOR + 5,
+            2 * super::BLOCK_METAS_PER_SECTOR,
+            committed,
+            total,
+        ] {
+            let ranges = store.block_out_ranges(stop_height).unwrap();
+            assert_eq!(ranges, expected_all[..stop_height]);
+        }
+
+        shared.disk().corrupt_bit(super::FileId::BlockMeta, 10, 0);
+        assert_eq!(
+            store.block_out_ranges(total),
+            Err(super::ReadBlockError::Corrupt)
         );
     }
 }

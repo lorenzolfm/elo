@@ -663,7 +663,7 @@ fn drift_checks_detect_removed_interfaces() {
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
 
     let missing_event = readme.replacen(
-        "| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there with the auth cookie at `cookie` |\n",
+        "| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |\n",
         "",
         1,
     );
