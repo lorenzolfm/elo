@@ -189,6 +189,7 @@ fn handshake_with_bitcoind_returns_its_version() {
         .block_on(elo::net::handshake(
             &elo::net::Destination::Address(elo::net::PeerAddress::new(bitcoind.peer).unwrap()),
             elo::net::Transport::V2FallbackV1,
+            None,
             &mut chain,
             &metrics,
         ))
@@ -220,6 +221,7 @@ fn v2_connection_to_bitcoind_uses_bip324_and_matches_session_id() {
         .block_on(elo::net::handshake(
             &elo::net::Destination::Address(elo::net::PeerAddress::new(bitcoind.peer).unwrap()),
             elo::net::Transport::V2FallbackV1,
+            None,
             &mut chain,
             &metrics,
         ))
