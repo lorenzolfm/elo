@@ -182,7 +182,7 @@ fn ipv4_from_segments(high: u16, low: u16) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::new(a, b, c, d)
 }
 
-fn is_reserved(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_reserved(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => is_reserved_v4(ip),
         std::net::IpAddr::V6(ip) => {
