@@ -166,15 +166,28 @@ fn is_reserved_v4(ip: std::net::Ipv4Addr) -> bool {
         || is_reserved_future
 }
 
+fn ipv4_from_segments(high: u16, low: u16) -> std::net::Ipv4Addr {
+    let [a, b] = high.to_be_bytes();
+    let [c, d] = low.to_be_bytes();
+    std::net::Ipv4Addr::new(a, b, c, d)
+}
+
 fn is_reserved(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => is_reserved_v4(ip),
         std::net::IpAddr::V6(ip) => {
             let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
+            assert_ne!([s0, s1, s2, s3, s4, s5], [0, 0, 0, 0, 0, 0xffff]);
             if [s0, s1, s2, s3, s4, s5] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                let [a, b] = s6.to_be_bytes();
-                let [c, d] = s7.to_be_bytes();
-                return is_reserved_v4(std::net::Ipv4Addr::new(a, b, c, d));
+                return is_reserved_v4(ipv4_from_segments(s6, s7));
+            }
+            if [s0, s1] == [0x2001, 0] {
+                let server = ipv4_from_segments(s2, s3);
+                let client = ipv4_from_segments(!s6, !s7);
+                return is_reserved_v4(server) || is_reserved_v4(client);
+            }
+            if s0 == 0x2002 {
+                return is_reserved_v4(ipv4_from_segments(s1, s2));
             }
             let is_ipv4_compatible = [s0, s1, s2, s3, s4, s5] == [0; 6];
             let is_ipv4_translated = [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0xffff, 0];
@@ -2111,7 +2124,13 @@ mod tests {
             (v6("100:0:0:1::"), false),
             (v6("100:0:0:1:ffff:ffff:ffff:ffff"), false),
             (v6("100:0:0:2::"), true),
-            (v6("2001::1"), true),
+            (v6("2001::1"), false),
+            (v6("2001:0:a00:1::fefe:fefe"), false),
+            (v6("2001:0:101:101::f5ff:fffe"), false),
+            (v6("2001:0:101:101::80ff:fffe"), false),
+            (v6("2001:0:101:101::3fff:fdfe"), false),
+            (v6("2001:0:4136:e378:8000:63bf:fefe:fefe"), true),
+            (v6("2001:0:101:101::fefe:fefe"), true),
             (v6("2001:1:ffff:ffff:ffff:ffff:ffff:ffff"), true),
             (v6("2001:2::"), false),
             (v6("2001:2:0:ffff:ffff:ffff:ffff:ffff"), false),
@@ -2124,8 +2143,16 @@ mod tests {
             (v6("2001:db8::"), false),
             (v6("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"), false),
             (v6("2001:db9::"), true),
-            (v6("2002::1"), true),
+            (v6("2002::1"), false),
+            (v6("2002:a00:1::"), false),
+            (v6("2002:7f00:1::"), false),
+            (v6("2002:a9fe:a9fe::"), false),
+            (v6("2002:c000:201::"), false),
+            (v6("2002:e000:1::"), false),
+            (v6("2002:f000:1::"), false),
+            (v6("2002:101:101::1"), true),
             (v6("2002:db8::"), true),
+            (v6("2002:dfff:ffff::"), true),
             (v6("2a01::1"), true),
             (v6("3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true),
             (v6("3fff::"), false),
