@@ -181,7 +181,7 @@ pub(crate) struct Handshake<'a> {
 #[derive(Debug)]
 pub(crate) enum HandshakeOutbound {
     Version(Vec<u8>),
-    Verack,
+    SendAddrV2AndVerack,
 }
 
 #[derive(Debug)]
@@ -189,6 +189,7 @@ pub(crate) enum PeerOutbound {
     Ping(u64),
     Pong(u64),
     SendHeaders,
+    GetAddr,
     GetHeaders(crate::protocol::GetHeaders),
     GetData(crate::protocol::GetData),
 }
@@ -574,7 +575,10 @@ impl<'a> Handshake<'a> {
                         self.timestamp,
                         message_count,
                     )?;
-                    Ok(Step::Reply(handshake, HandshakeOutbound::Verack))
+                    Ok(Step::Reply(
+                        handshake,
+                        HandshakeOutbound::SendAddrV2AndVerack,
+                    ))
                 } else {
                     let state = State::AwaitingVersion;
                     let handshake = next(
@@ -2922,7 +2926,7 @@ pub(crate) mod fuzz {
             match (handshake.receive(&message), model.receive(&message)) {
                 (Ok(super::Step::Wait(next)), Ok(HandshakeExpected::Wait)) => handshake = next,
                 (
-                    Ok(super::Step::Reply(next, super::HandshakeOutbound::Verack)),
+                    Ok(super::Step::Reply(next, super::HandshakeOutbound::SendAddrV2AndVerack)),
                     Ok(HandshakeExpected::Reply),
                 ) => handshake = next,
                 (Ok(super::Step::Done(peer, theirs)), Ok(HandshakeExpected::Done(expected))) => {
@@ -4699,7 +4703,7 @@ mod tests {
         let (mut handshake, outbound) =
             reply(handshake.receive(&core_message(crate::fixtures::VERSION_FRAME)));
         assert!(
-            matches!(outbound, super::HandshakeOutbound::Verack),
+            matches!(outbound, super::HandshakeOutbound::SendAddrV2AndVerack),
             "{outbound:?}"
         );
 

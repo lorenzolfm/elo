@@ -94,6 +94,7 @@ impl std::fmt::Display for Seed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Address(PeerAddress),
+    Anchor(PeerAddress),
     Name {
         name: Name,
         port: std::num::NonZeroU16,
@@ -107,7 +108,9 @@ pub enum Destination {
 impl std::fmt::Display for Destination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Destination::Address(address) => write!(f, "{}", address.0),
+            Destination::Address(address) | Destination::Anchor(address) => {
+                write!(f, "{}", address.0)
+            }
             Destination::Name { name, port } => write!(f, "{name}:{port}"),
             Destination::Seed { seed, port } => write!(f, "{seed}:{port}"),
         }
@@ -357,6 +360,7 @@ pub enum RunError {
     Closed,
     Transport(crate::transport::Error),
     NetProcessing(crate::net_processing::PeerError),
+    Addr(crate::addr_relay::AddrError),
     Storage(crate::storage::StorageError),
 }
 
@@ -370,6 +374,7 @@ impl std::fmt::Display for RunError {
             RunError::Closed => write!(f, "the peer closed the connection"),
             RunError::Transport(error) => write!(f, "frame: {error}"),
             RunError::NetProcessing(error) => write!(f, "peer: {error}"),
+            RunError::Addr(error) => write!(f, "peer: {error}"),
             RunError::Storage(error) => write!(f, "storage: {error}"),
         }
     }
@@ -410,6 +415,7 @@ enum ReceiveError {
 pub struct Connection<'a> {
     socket: Socket<'a>,
     peer: crate::net_processing::SyncingPeer<'a>,
+    addr_relay: bool,
     address: std::net::SocketAddr,
 }
 
@@ -417,6 +423,7 @@ pub struct Connection<'a> {
 pub struct Synced<'a> {
     socket: Socket<'a>,
     peer: crate::net_processing::SyncedPeer<'a>,
+    addresses: Option<crate::addr_relay::AddrBucket>,
     tip: crate::chain::Tip,
     connected_blocks: std::collections::VecDeque<crate::utxo::ConnectedBlock>,
 }
@@ -466,12 +473,24 @@ pub async fn handshake<'a>(
         .await
         .map_err(HandshakeError::Lookup)?;
     let (address, stream) = connect_first(&addresses).await?;
-    handshake_stream(address, stream, transport, None, chain, metrics).await
+    let (connection, version) =
+        handshake_stream(address, stream, transport, None, chain, metrics).await?;
+    let addr_relay = match destination {
+        Destination::Anchor(_) => false,
+        Destination::Address(_) | Destination::Name { .. } | Destination::Seed { .. } => true,
+    };
+    Ok((
+        Connection {
+            addr_relay,
+            ..connection
+        },
+        version,
+    ))
 }
 
 async fn addresses(destination: &Destination) -> Result<Addresses, LookupError> {
     match destination {
-        Destination::Address(address) => Ok(Addresses {
+        Destination::Address(address) | Destination::Anchor(address) => Ok(Addresses {
             before: Vec::new(),
             last: *address,
         }),
@@ -757,6 +776,7 @@ async fn handshake_stream_exchange<'a>(
                 let connection = Connection {
                     socket,
                     peer: *peer,
+                    addr_relay: true,
                     address: address.0,
                 };
                 return Ok((connection, theirs));
@@ -778,8 +798,15 @@ impl<'a> Connection<'a> {
         let Connection {
             mut socket,
             mut peer,
+            addr_relay,
             address: _,
         } = self;
+        let mut addresses = if addr_relay {
+            run_send(&mut socket, &crate::net_processing::PeerOutbound::GetAddr).await?;
+            Some(crate::addr_relay::AddrBucket::getaddr_sent(clock()))
+        } else {
+            None
+        };
         loop {
             let now = tokio::time::Instant::now().into_std();
             let (ticked, tick_outbound, wake) = peer.tick(now, nonce()).map_err(RunError::from)?;
@@ -799,6 +826,10 @@ impl<'a> Connection<'a> {
                     continue;
                 }
             };
+            if receive_addresses(&socket, &mut addresses, &message)? {
+                peer = ticked;
+                continue;
+            }
             let received = match ticked
                 .receive_step(&message, clock())
                 .map_err(RunError::from)?
@@ -830,6 +861,7 @@ impl<'a> Connection<'a> {
                         Synced {
                             socket,
                             peer: *synced,
+                            addresses,
                             tip,
                             connected_blocks: std::collections::VecDeque::with_capacity(
                                 crate::net_processing::BLOCKS_WINDOW_MAX - 1,
@@ -853,6 +885,7 @@ impl<'a> Synced<'a> {
         let Synced {
             mut socket,
             mut peer,
+            mut addresses,
             tip: previous,
             mut connected_blocks,
         } = self;
@@ -863,6 +896,7 @@ impl<'a> Synced<'a> {
                 Synced {
                     socket,
                     peer,
+                    addresses,
                     tip: previous,
                     connected_blocks,
                 },
@@ -871,7 +905,7 @@ impl<'a> Synced<'a> {
         }
         loop {
             assert!(connected_blocks.is_empty());
-            match run_synced_turn(&mut socket, peer).await? {
+            match run_synced_turn(&mut socket, &mut addresses, peer).await? {
                 (next, None) => peer = next,
                 (next, Some(SyncedTurnEvent::Tip(tip))) if tip == previous => peer = next,
                 (peer, Some(SyncedTurnEvent::Tip(tip))) => {
@@ -880,6 +914,7 @@ impl<'a> Synced<'a> {
                         Synced {
                             socket,
                             peer,
+                            addresses,
                             tip,
                             connected_blocks,
                         },
@@ -898,6 +933,7 @@ impl<'a> Synced<'a> {
                         Synced {
                             socket,
                             peer,
+                            addresses,
                             tip: previous,
                             connected_blocks,
                         },
@@ -911,6 +947,7 @@ impl<'a> Synced<'a> {
 
 async fn run_synced_turn<'a>(
     socket: &mut Socket<'_>,
+    addresses: &mut Option<crate::addr_relay::AddrBucket>,
     peer: crate::net_processing::SyncedPeer<'a>,
 ) -> Result<
     (
@@ -927,9 +964,33 @@ async fn run_synced_turn<'a>(
     }
     let receive = socket.receive();
     match tokio::time::timeout_at(tokio::time::Instant::from_std(wake), receive).await {
-        Ok(message) => run_synced_exchange(socket, peer, &message?).await,
+        Ok(message) => {
+            let message = message?;
+            if receive_addresses(socket, addresses, &message)? {
+                Ok((peer, None))
+            } else {
+                run_synced_exchange(socket, peer, &message).await
+            }
+        }
         Err(_elapsed) => Ok((peer, None)),
     }
+}
+
+fn receive_addresses(
+    socket: &Socket<'_>,
+    addresses: &mut Option<crate::addr_relay::AddrBucket>,
+    message: &crate::transport::Message,
+) -> Result<bool, RunError> {
+    if !crate::addr_relay::is_addr(message.msg_type()) {
+        return Ok(false);
+    }
+    if let Some(addresses) = addresses {
+        let received = addresses
+            .receive(message, clock())
+            .map_err(RunError::Addr)?;
+        socket.metrics.addresses(&received);
+    }
+    Ok(true)
 }
 
 async fn run_synced_exchange<'a>(
@@ -1031,7 +1092,8 @@ impl<'a> Socket<'a> {
             crate::net_processing::HandshakeOutbound::Version(payload) => {
                 self.send(crate::protocol::VERSION, payload).await
             }
-            crate::net_processing::HandshakeOutbound::Verack => {
+            crate::net_processing::HandshakeOutbound::SendAddrV2AndVerack => {
+                self.send(crate::protocol::SENDADDRV2, &[]).await?;
                 self.send(crate::protocol::VERACK, &[]).await
             }
         }
@@ -1051,6 +1113,7 @@ impl<'a> Socket<'a> {
             crate::net_processing::PeerOutbound::SendHeaders => {
                 (crate::protocol::SENDHEADERS, Vec::new())
             }
+            crate::net_processing::PeerOutbound::GetAddr => (crate::protocol::GETADDR, Vec::new()),
             crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
                 let mut payload = Vec::new();
                 get_headers.encode(&mut payload);
@@ -1421,11 +1484,24 @@ mod tests {
         stream
             .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
             .unwrap();
-        read_frame(&mut stream);
+        read_empty(&mut stream, crate::protocol::SENDADDRV2);
+        read_empty(&mut stream, crate::protocol::VERACK);
         stream
             .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
             .unwrap();
         stream
+    }
+
+    fn accept_sync(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        let mut stream = accept_handshake(listener);
+        read_empty(&mut stream, crate::protocol::GETADDR);
+        stream
+    }
+
+    fn read_empty(stream: &mut std::net::TcpStream, msg_type: crate::protocol::MessageType) {
+        let message = read_message(stream);
+        assert_eq!(message.msg_type(), msg_type);
+        assert!(message.payload().is_empty());
     }
 
     fn assert_ping(message: &crate::transport::Message) {
@@ -1455,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn their_version_gets_our_verack() {
+    fn their_version_gets_our_sendaddrv2_and_verack() {
         let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let metrics = crate::metrics::Metrics::new(&chain);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1469,6 +1545,7 @@ mod tests {
             stream
                 .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
                 .unwrap();
+            read_empty(&mut stream, crate::protocol::SENDADDRV2);
             let verack = read_frame(&mut stream);
             stream
                 .write_all(&crate::fixtures::hex(crate::fixtures::VERACK_FRAME))
@@ -1560,7 +1637,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             let mut rest = Vec::new();
@@ -1606,7 +1683,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             let genesis = crate::chainparams::Network::Regtest.genesis();
@@ -1668,7 +1745,9 @@ mod tests {
                     crate::protocol::VERSION,
                     &crate::fixtures::version_payload(),
                 )),
+                None,
                 Some(frame(crate::protocol::VERACK, &[])),
+                None,
                 None,
                 Some(frame(crate::protocol::HEADERS, &[0])),
             ];
@@ -1700,7 +1779,9 @@ mod tests {
         });
         let expected = [
             crate::protocol::VERSION,
+            crate::protocol::SENDADDRV2,
             crate::protocol::VERACK,
+            crate::protocol::GETADDR,
             crate::protocol::PING,
             crate::protocol::GETHEADERS,
         ]
@@ -1854,7 +1935,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             stream.write_all(&headers_frame).unwrap();
@@ -1911,7 +1992,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             let ping = read_message(&mut stream);
             read_first_get_headers(&mut stream);
             stream.write_all(&empty_headers_frame()).unwrap();
@@ -1965,7 +2046,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             stream.write_all(&empty_headers_frame()).unwrap();
@@ -2001,13 +2082,132 @@ mod tests {
     }
 
     #[test]
+    fn addresses_in_and_after_the_sync_count_in_the_metrics_until_one_message_has_too_many() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let frame = |msg_type, payload: &[u8]| {
+            crate::transport::encode(crate::chainparams::Network::Regtest, msg_type, payload)
+        };
+        let v1_payload = |count: usize| {
+            let mut payload = Vec::new();
+            crate::serialize::write_compact_size(&mut payload, count);
+            for _ in 0..count {
+                payload.extend([0; size_of::<u32>() + size_of::<u64>()]);
+                payload.extend(
+                    std::net::Ipv4Addr::new(1, 2, 3, 4)
+                        .to_ipv6_mapped()
+                        .octets(),
+                );
+                payload.extend(8333_u16.to_be_bytes());
+            }
+            payload
+        };
+        let mut addrv2 = vec![3];
+        for last in 1..=3 {
+            addrv2.extend([0, 0, 0, 0, 1, 1, 4, 1, 2, 3, last, 0x20, 0x8d]);
+        }
+        let mut in_sync = frame(crate::protocol::ADDR, &v1_payload(1_000));
+        in_sync.extend(frame(crate::protocol::ADDRV2, &addrv2));
+        in_sync.extend(empty_headers_frame());
+        let mut after_sync = frame(crate::protocol::ADDR, &v1_payload(1));
+        after_sync.extend(frame(crate::protocol::ADDR, &[0xfd, 0xe9, 0x03]));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&in_sync).unwrap();
+            read_send_headers(&mut stream);
+            stream.write_all(&after_sync).unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).unwrap();
+            rest
+        });
+
+        let result = block_on(async {
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            let (synced, _tip) = connection.sync().await.unwrap();
+            synced.next().await
+        });
+        let rest = peer_thread.join().unwrap();
+        assert!(rest.is_empty(), "{rest:?}");
+        assert!(
+            matches!(
+                result,
+                Err(super::RunError::Addr(
+                    crate::addr_relay::AddrError::TooMany(1_001)
+                ))
+            ),
+            "{result:?}"
+        );
+        let text = scrape(&metrics);
+        for line in [
+            "elo_peer_addresses_total{outcome=\"accepted\"} 1001\n",
+            "elo_peer_addresses_total{outcome=\"rate_limited\"} 3\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+    }
+
+    #[test]
+    fn anchor_is_block_relay_only_with_no_getaddr_and_its_addresses_ignored() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let mut frames = crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::ADDR,
+            &[0xfd, 0xe9, 0x03],
+        );
+        frames.extend(empty_headers_frame());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_handshake(&listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&frames).unwrap();
+        });
+
+        let result = block_on(async {
+            let (connection, _theirs) = super::handshake(
+                &super::Destination::Anchor(super::PeerAddress::new(peer).unwrap()),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            connection.sync().await
+        });
+        peer_thread.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let text = scrape(&metrics);
+        for line in [
+            "elo_peer_received_messages_total{command=\"addr\"} 1\n",
+            "elo_peer_sent_messages_total{command=\"getaddr\"} 0\n",
+            "elo_peer_addresses_total{outcome=\"accepted\"} 0\n",
+            "elo_peer_addresses_total{outcome=\"rate_limited\"} 0\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+    }
+
+    #[test]
     fn pong_moves_the_next_ping_to_ping_interval_after_the_last() {
         let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let metrics = crate::metrics::Metrics::new(&chain);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             let first = read_message(&mut stream);
             read_first_get_headers(&mut stream);
             let mut frames = crate::transport::encode(
@@ -2175,10 +2375,12 @@ mod tests {
             stream
                 .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
                 .unwrap();
-            read_frame(&mut stream);
+            read_empty(&mut stream, crate::protocol::SENDADDRV2);
+            read_empty(&mut stream, crate::protocol::VERACK);
             let mut frames = crate::fixtures::hex(crate::fixtures::VERACK_FRAME);
             frames.extend(crate::fixtures::hex(crate::fixtures::PING_FRAME));
             stream.write_all(&frames).unwrap();
+            read_empty(&mut stream, crate::protocol::GETADDR);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             read_frame(&mut stream)
@@ -2639,7 +2841,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&listener);
+            let mut stream = accept_sync(&listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             stream.write_all(&headers_frame).unwrap();
@@ -2810,9 +3012,11 @@ mod tests {
                 Some(crate::protocol::VERSION),
                 &crate::fixtures::version_payload(),
             );
-            let verack = v2_recv(&mut stream, &mut cipher);
-            assert_eq!(verack[0], 0);
-            assert_eq!(&verack[1..13], crate::protocol::VERACK.as_bytes());
+            for msg_type in [crate::protocol::SENDADDRV2, crate::protocol::VERACK] {
+                let message = v2_recv(&mut stream, &mut cipher);
+                assert_eq!(message[0], 0);
+                assert_eq!(&message[1..], msg_type.as_bytes());
+            }
             v2_send(
                 &mut stream,
                 &mut cipher,
@@ -2820,6 +3024,8 @@ mod tests {
                 Some(crate::protocol::VERACK),
                 &[],
             );
+            let getaddr = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(&getaddr[1..], crate::protocol::GETADDR.as_bytes());
 
             let ping = v2_recv(&mut stream, &mut cipher);
             assert_eq!(ping[0], 18);
@@ -3247,7 +3453,7 @@ mod tests {
         let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_addr = peer_listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&peer_listener);
+            let mut stream = accept_sync(&peer_listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             stream.write_all(&initial_frame).unwrap();
@@ -3358,7 +3564,7 @@ mod tests {
         let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_addr = peer_listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&peer_listener);
+            let mut stream = accept_sync(&peer_listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             stream.write_all(&headers_frame).unwrap();
@@ -3460,7 +3666,7 @@ mod tests {
         let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_addr = peer_listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
-            let mut stream = accept_handshake(&peer_listener);
+            let mut stream = accept_sync(&peer_listener);
             assert_ping(&read_message(&mut stream));
             read_first_get_headers(&mut stream);
             stream.write_all(&headers_frame).unwrap();

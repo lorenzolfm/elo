@@ -155,7 +155,7 @@ pub(crate) fn write_compact_size(out: &mut Vec<u8>, value: usize) {
     assert_eq!(out.len() - start, compact_size_length(value));
 }
 
-pub(crate) fn read_compact_size(input: &mut &[u8]) -> Result<usize, Error> {
+pub(crate) fn read_compact_u64(input: &mut &[u8]) -> Result<u64, Error> {
     let (value, value_min) = match u8::decode(input)? {
         0xfd => (u64::from(u16::decode(input)?), 0xfd),
         0xfe => (u64::from(u32::decode(input)?), 0x1_0000),
@@ -165,10 +165,15 @@ pub(crate) fn read_compact_size(input: &mut &[u8]) -> Result<usize, Error> {
     if value < value_min {
         Err(Error::NonCanonicalCompactSize)
     } else {
-        match u32::try_from(value) {
-            Ok(narrow) if narrow <= COMPACT_SIZE_MAX => Ok(narrow as usize),
-            _ => Err(Error::CompactSizeTooLarge(value)),
-        }
+        Ok(value)
+    }
+}
+
+pub(crate) fn read_compact_size(input: &mut &[u8]) -> Result<usize, Error> {
+    let value = read_compact_u64(input)?;
+    match u32::try_from(value) {
+        Ok(narrow) if narrow <= COMPACT_SIZE_MAX => Ok(narrow as usize),
+        _ => Err(Error::CompactSizeTooLarge(value)),
     }
 }
 
@@ -288,6 +293,35 @@ mod tests {
         assert_eq!(
             super::read_compact_size(&mut input),
             Err(super::Error::CompactSizeTooLarge(0x1_0000_0000))
+        );
+    }
+
+    #[test]
+    fn compact_u64_reads_above_compact_size_max_in_the_shortest_form() {
+        let cases: [(u64, &[u8]); 4] = [
+            (0xfc, &[0xfc]),
+            (
+                u64::from(super::COMPACT_SIZE_MAX) + 1,
+                &[0xfe, 0x01, 0x00, 0x00, 0x02],
+            ),
+            (
+                0x1_0000_0000,
+                &[0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
+            ),
+            (
+                u64::MAX,
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ];
+        for (value, mut input) in cases {
+            assert_eq!(super::read_compact_u64(&mut input), Ok(value), "{value:#x}");
+            assert!(input.is_empty());
+        }
+
+        let mut input: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            super::read_compact_u64(&mut input),
+            Err(super::Error::NonCanonicalCompactSize)
         );
     }
 

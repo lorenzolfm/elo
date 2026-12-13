@@ -117,6 +117,11 @@ const SENT_BYTES: Definition = Definition::counter(
     "The bytes of the messages to the peer, with their headers, by command.",
 );
 
+const ADDRESSES: Definition = Definition::counter(
+    "elo_peer_addresses_total",
+    "The addresses in addr and addrv2 messages from the peer, by outcome: accepted under the rate limit, or rate_limited and dropped.",
+);
+
 const METRICS_FAILURES: Definition = Definition::counter(
     "elo_metrics_failures_total",
     "The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.",
@@ -131,6 +136,8 @@ pub struct Metrics {
     reconnects: std::cell::Cell<u64>,
     received: Traffic,
     sent: Traffic,
+    addresses_accepted: std::cell::Cell<u64>,
+    addresses_rate_limited: std::cell::Cell<u64>,
     accept_failures: std::cell::Cell<u64>,
     io_failures: std::cell::Cell<u64>,
     timeout_failures: std::cell::Cell<u64>,
@@ -174,6 +181,8 @@ impl Metrics {
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
             sent: Traffic::new(),
+            addresses_accepted: std::cell::Cell::new(0),
+            addresses_rate_limited: std::cell::Cell::new(0),
             accept_failures: std::cell::Cell::new(0),
             io_failures: std::cell::Cell::new(0),
             timeout_failures: std::cell::Cell::new(0),
@@ -269,6 +278,17 @@ impl Metrics {
 
     pub(crate) fn sent(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
         self.sent.count(msg_type, wire_length);
+    }
+
+    pub(crate) fn addresses(&self, received: &crate::addr_relay::Received) {
+        const { assert!(usize::BITS <= u64::BITS) };
+        for (counter, count) in [
+            (&self.addresses_accepted, received.accepted().len()),
+            (&self.addresses_rate_limited, received.rate_limited()),
+        ] {
+            assert!(count <= crate::p2p_bounds::ADDR_COUNT_MAX);
+            counter.set(counter.get().saturating_add(count as u64));
+        }
     }
 
     pub fn listen(
@@ -367,6 +387,13 @@ impl Metrics {
             for (command, count) in command_names().zip(counts) {
                 family.sample_labelled("command", command, count.get());
             }
+        }
+        let mut family = text.family(ADDRESSES);
+        for (outcome, count) in [
+            ("accepted", &self.addresses_accepted),
+            ("rate_limited", &self.addresses_rate_limited),
+        ] {
+            family.sample_labelled("outcome", outcome, count.get());
         }
         let mut family = text.family(METRICS_FAILURES);
         for (kind, failures) in [
@@ -638,6 +665,13 @@ elo_utxo_compaction_bytes_total 0
 # TYPE elo_reconnects_total counter
 ";
 
+    const EXPECTED_ADDRESSES: &str = "\
+# HELP elo_peer_addresses_total The addresses in addr and addrv2 messages from the peer, by outcome: accepted under the rate limit, or rate_limited and dropped.
+# TYPE elo_peer_addresses_total counter
+elo_peer_addresses_total{outcome=\"accepted\"} 0
+elo_peer_addresses_total{outcome=\"rate_limited\"} 0
+";
+
     const EXPECTED_FAILURES_HEAD: &str = "\
 # HELP elo_metrics_failures_total The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.
 # TYPE elo_metrics_failures_total counter
@@ -662,7 +696,7 @@ elo_utxo_compaction_bytes_total 0
 ",
     ];
 
-    const COMMAND_NAMES: [&str; 13] = [
+    const COMMAND_NAMES: [&str; 16] = [
         "version",
         "verack",
         "ping",
@@ -675,6 +709,9 @@ elo_utxo_compaction_bytes_total 0
         "inv",
         "getdata",
         "block",
+        "addr",
+        "addrv2",
+        "getaddr",
         "other",
     ];
 
@@ -826,7 +863,7 @@ elo_utxo_compaction_bytes_total 0
         )
     }
 
-    fn traffic(family: usize, counts: [u64; 13]) -> String {
+    fn traffic(family: usize, counts: [u64; 16]) -> String {
         let name = [
             "elo_peer_received_messages_total",
             "elo_peer_received_bytes_total",
@@ -856,12 +893,12 @@ elo_utxo_compaction_bytes_total 0
     #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{}{}{}{}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
-            traffic(0, [0; 13]),
-            traffic(1, [0; 13]),
-            traffic(2, [0; 13]),
-            traffic(3, [0; 13]),
+            traffic(0, [0; 16]),
+            traffic(1, [0; 16]),
+            traffic(2, [0; 16]),
+            traffic(3, [0; 16]),
             failures(0, 0, 0, 0)
         );
         assert_eq!(metrics().text(), expected);
@@ -1048,14 +1085,14 @@ elo_utxo_compaction_bytes_total 0
     fn text_has_each_message_and_its_bytes_with_the_header_by_its_command_and_other_for_an_unknown_one()
      {
         let metrics = metrics();
-        let none = [0; 13];
+        let none = [0; 16];
         for (step, received, expected) in [
             (
                 (crate::protocol::VERSION, 126),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                     none,
                     none,
                 ],
@@ -1064,8 +1101,8 @@ elo_utxo_compaction_bytes_total 0
                 (message_type("sendcmpct"), 33),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33],
                     none,
                     none,
                 ],
@@ -1074,8 +1111,8 @@ elo_utxo_compaction_bytes_total 0
                 (message_type("feefilter"), 32),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65],
                     none,
                     none,
                 ],
@@ -1084,8 +1121,8 @@ elo_utxo_compaction_bytes_total 0
                 (crate::protocol::INV, 61),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 65],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
                     none,
                     none,
                 ],
@@ -1094,30 +1131,30 @@ elo_utxo_compaction_bytes_total 0
                 (crate::protocol::VERSION, 24),
                 false,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 65],
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 ],
             ),
             (
                 (crate::protocol::GETHEADERS, 1053),
                 false,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 65],
-                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 ],
             ),
             (
                 (crate::protocol::VERSION, 126),
                 true,
                 [
-                    [2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
-                    [252, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 65],
-                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
+                    [252, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 ],
             ),
         ] {

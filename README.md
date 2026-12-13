@@ -71,7 +71,13 @@ It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It drops a peer whose header sync does not end within 15 min plus
 1 ms for each 10 min from the tip of elo to the local clock. It also drops a
 peer that sends `wtxidrelay` or `sendaddrv2` after
-the handshake. When a connection ends, elo logs the reason, waits 5 s and dials
+the handshake. elo sends `sendaddrv2` before its `verack`, and `getaddr` after
+the `verack` of the peer, but not to an anchor. It reads `addr` and `addrv2` and
+keeps IPv4 and IPv6 addresses. It ignores the addresses from an anchor. It drops
+a peer that sends more than 1000 addresses in one message. It accepts 1 address
+each 10 s from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and
+drops the others. elo has no address table yet, so it only counts the
+addresses. When a connection ends, elo logs the reason, waits 5 s and dials
 again. Each connection logs the `version` and the `tip` again. The
 chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
@@ -108,7 +114,8 @@ peer.
 With no peer and `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the address of the connected peer to `<path>/<network>/anchors.dat`. On the
 next start, elo reads that file, deletes it, and dials those addresses first,
-each one time, before it looks up a seed. A missing, torn, corrupt or too large
+each one time, before it looks up a seed. A connection to an anchor relays
+blocks only: no addresses. A missing, torn, corrupt or too large
 file gives no anchors and is not an error. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. A peer that you name does not
 use anchors.
@@ -173,10 +180,11 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
+| `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for 8 newer connections before the answer |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received

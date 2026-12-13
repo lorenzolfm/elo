@@ -274,10 +274,6 @@ impl std::fmt::Display for ReleaseError {
 
 impl std::error::Error for ReleaseError {}
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to address relay in follow-up slice #190")
-)]
 pub(crate) const fn check_addr_count(count: usize) -> Result<(), BoundViolation> {
     if count <= ADDR_COUNT_MAX {
         Ok(())
