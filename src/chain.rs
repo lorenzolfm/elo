@@ -6225,6 +6225,18 @@ mod tests {
         assert_eq!(at_limit.verification_progress, 1.0);
         assert_eq!(at_limit.size_on_disk, 0);
 
+        let at_work_min_chain = super::Chain::with_assume_valid_work_min(
+            regtest,
+            regtest.default_assume_valid(),
+            at_limit.chain_work,
+        );
+        assert!(
+            !at_work_min_chain
+                .view()
+                .blockchain_info(genesis_time)
+                .initial_block_download
+        );
+
         let past_limit = regtest_view.blockchain_info(genesis_time + super::IBD_MAX_TIP_AGE + 1);
         assert!(past_limit.initial_block_download);
         assert_eq!(past_limit.verification_progress, 1.0);
