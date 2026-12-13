@@ -14,7 +14,7 @@ priority = -10
 fail-fast = { max-fail = 1, terminate = "immediate" }
 
 [[profile.mutants.overrides]]
-filter = 'kind(lib) and test(/^(block|chain|grid|headerssync|http|net_processing|storage|utxo)::/)'
+filter = 'kind(lib) and test(/^(block|chain|grid|headerssync|http|net_processing|storage|utreexo|utxo|utxo_forest)::/)'
 priority = -50
 
 [[profile.mutants.overrides]]
