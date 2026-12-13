@@ -26,14 +26,30 @@ pub enum AsmapSource<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub struct DialFailure<'a> {
+    pub address: std::net::SocketAddr,
+    pub attempt: usize,
+    pub addresses: usize,
+    pub reason: &'a dyn std::fmt::Display,
+}
+
+#[derive(Clone, Copy)]
 pub enum Event<'a> {
     Asmap {
         source: AsmapSource<'a>,
         asmap: &'a crate::asmap::Asmap,
     },
+    Dial {
+        destination: &'a crate::net::Destination,
+        failure: Option<DialFailure<'a>>,
+    },
     Version {
         peer: std::net::SocketAddr,
         version: &'a crate::protocol::Version,
+    },
+    Sync {
+        peer: std::net::SocketAddr,
+        progress: crate::net::SyncProgress,
     },
     Tip {
         peer: std::net::SocketAddr,
@@ -81,7 +97,9 @@ impl Event<'_> {
     fn name(&self) -> &'static str {
         match self {
             Event::Asmap { .. } => "asmap",
+            Event::Dial { .. } => "dial",
             Event::Version { .. } => "version",
+            Event::Sync { .. } => "sync",
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
             Event::Metrics { .. } => "metrics",
@@ -94,7 +112,9 @@ impl Event<'_> {
     fn level(&self) -> Level {
         match self {
             Event::Asmap { .. }
+            | Event::Dial { .. }
             | Event::Version { .. }
+            | Event::Sync { .. }
             | Event::Tip { .. }
             | Event::Block { .. }
             | Event::Metrics { .. }
@@ -117,6 +137,18 @@ impl Event<'_> {
                 line.field("bytes", asmap.byte_len());
                 line.field("version", crate::chain::hash_display(asmap.version()));
             }
+            Event::Dial {
+                destination,
+                failure,
+            } => {
+                line.field("destination", destination);
+                if let Some(failure) = failure {
+                    line.field("address", failure.address);
+                    line.field("attempt", failure.attempt);
+                    line.field("addresses", failure.addresses);
+                    line.field("reason", failure.reason);
+                }
+            }
             Event::Version { peer, version } => {
                 line.field("peer", peer);
                 line.field("version", version.version());
@@ -124,6 +156,11 @@ impl Event<'_> {
                 line.field("user_agent", version.user_agent());
                 line.field("start_height", version.start_height());
                 line.field("relay", version.relay());
+            }
+            Event::Sync { peer, progress } => {
+                line.field("peer", peer);
+                line.field("phase", progress.phase.name());
+                line.field("height", progress.height);
             }
             Event::Tip { peer, tip } => {
                 line.field("peer", peer);
@@ -459,6 +496,9 @@ mod tests {
         )))
         .unwrap();
         let asmap_path = std::path::Path::new("/var/lib/elo/ip_asn.dat");
+        let destination =
+            crate::net::Destination::Address(crate::net::PeerAddress::new(PEER).unwrap());
+        let dial_reason = "took longer than 5 s";
         for (event, expected) in [
             (
                 super::Event::Asmap {
@@ -477,12 +517,62 @@ mod tests {
                  version=bafc9da308f45179443bd1d22325400ac9104f741522d003e3fac86700f68895",
             ),
             (
+                super::Event::Dial {
+                    destination: &destination,
+                    failure: None,
+                },
+                "level=info event=dial destination=127.0.0.1:18444",
+            ),
+            (
+                super::Event::Dial {
+                    destination: &destination,
+                    failure: Some(super::DialFailure {
+                        address: PEER,
+                        attempt: 1,
+                        addresses: 3,
+                        reason: &dial_reason,
+                    }),
+                },
+                "level=info event=dial destination=127.0.0.1:18444 address=127.0.0.1:18444 \
+                 attempt=1 addresses=3 reason=\"took longer than 5 s\"",
+            ),
+            (
                 super::Event::Version {
                     peer: PEER,
                     version: &version,
                 },
                 "level=info event=version peer=127.0.0.1:18444 version=70016 \
                  services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true",
+            ),
+            (
+                super::Event::Sync {
+                    peer: PEER,
+                    progress: crate::net::SyncProgress {
+                        phase: crate::net::SyncPhase::Presync,
+                        height: 2000,
+                    },
+                },
+                "level=info event=sync peer=127.0.0.1:18444 phase=presync height=2000",
+            ),
+            (
+                super::Event::Sync {
+                    peer: PEER,
+                    progress: crate::net::SyncProgress {
+                        phase: crate::net::SyncPhase::Redownload,
+                        height: 4000,
+                    },
+                },
+                "level=info event=sync peer=127.0.0.1:18444 phase=redownload height=4000",
+            ),
+            (
+                super::Event::Sync {
+                    peer: PEER,
+                    progress: crate::net::SyncProgress {
+                        phase: crate::net::SyncPhase::Headers,
+                        height: 6000,
+                    },
+                },
+                "level=info event=sync peer=127.0.0.1:18444 phase=headers height=6000",
             ),
             (
                 super::Event::Tip {
@@ -668,5 +758,53 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "level=error event=exit reason=\"stdout: Broken pipe (os error 32)\"\n"
         );
+    }
+
+    #[test]
+    fn dial_and_sync_events_respect_field_and_line_limits() {
+        let label = "a".repeat(63);
+        let long_host = [label.as_str(); 4].join(".");
+        let longest_host = format!("{}.", &long_host[..253]);
+        let destination = crate::net::Destination::Name {
+            name: crate::net::Name::new(&longest_host).unwrap(),
+            port: std::num::NonZeroU16::new(65535).unwrap(),
+        };
+        let long_reason = "r".repeat(super::VALUE_LENGTH_MAX + 50);
+        let dial_line = line(super::Event::Dial {
+            destination: &destination,
+            failure: Some(super::DialFailure {
+                address: std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::new(
+                        0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+                    ),
+                    65535,
+                )),
+                attempt: 255,
+                addresses: 256,
+                reason: &long_reason,
+            }),
+        });
+        assert!(dial_line.len() <= super::LINE_LENGTH_MAX);
+        assert!(dial_line.contains(&format!(
+            "reason={}...",
+            "r".repeat(super::VALUE_LENGTH_MAX)
+        )));
+
+        let sync_line = line(super::Event::Sync {
+            peer: std::net::SocketAddr::from((
+                std::net::Ipv6Addr::new(
+                    0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+                ),
+                65535,
+            )),
+            progress: crate::net::SyncProgress {
+                phase: crate::net::SyncPhase::Redownload,
+                height: usize::MAX,
+            },
+        });
+        assert!(sync_line.len() <= super::LINE_LENGTH_MAX);
+        assert!(sync_line.starts_with(
+            "level=info event=sync peer=[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535 phase=redownload height="
+        ));
     }
 }
