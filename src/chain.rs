@@ -143,6 +143,7 @@ struct ChainInner {
     tip: crate::block::BlockHeader,
     work: crate::pow::Work,
     utxo: crate::utxo::UtxoSet,
+    script_pool: crate::script_pool::ScriptPool,
     connected_work: crate::pow::Work,
     connected_tx_counts: Vec<std::num::NonZeroU32>,
     blocks_connected: u64,
@@ -285,15 +286,28 @@ impl Chain {
         Chain::with_assume_valid(network, network.default_assume_valid())
     }
 
-    pub fn with_assume_valid(
+    pub(crate) fn with_assume_valid(
         network: crate::chainparams::Network,
         assume_valid: crate::chainparams::AssumeValid,
+    ) -> Chain {
+        Chain::with_config(
+            network,
+            assume_valid,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+    }
+
+    pub fn with_config(
+        network: crate::chainparams::Network,
+        assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Chain {
         Chain::wrap(ChainInner::from_id(
             ChainId::next(),
             network,
             AssumeValidState::from_config(assume_valid),
             crate::pow::chain_work_min(network),
+            script_pool,
         ))
     }
 
@@ -308,6 +322,7 @@ impl Chain {
             network,
             AssumeValidState::from_config(assume_valid),
             work_min,
+            crate::script_pool::ScriptPool::single_thread(),
         ))
     }
 
@@ -316,6 +331,7 @@ impl Chain {
         dir: &std::path::Path,
         clock: u64,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
         let storage = crate::storage::PosixStorage::open(dir)?;
         Chain::open_with_storage_work_min(
@@ -324,6 +340,7 @@ impl Chain {
             clock,
             crate::pow::chain_work_min(network),
             assume_valid,
+            script_pool,
         )
     }
 
@@ -345,6 +362,7 @@ impl Chain {
             clock,
             crate::pow::chain_work_min(network),
             network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
     }
 
@@ -354,9 +372,17 @@ impl Chain {
         clock: u64,
         work_min: crate::pow::Work,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
-        ChainInner::open_with_storage_work_min(network, storage, clock, work_min, assume_valid)
-            .map(Chain::wrap)
+        ChainInner::open_with_storage_work_min(
+            network,
+            storage,
+            clock,
+            work_min,
+            assume_valid,
+            script_pool,
+        )
+        .map(Chain::wrap)
     }
 
     pub(crate) fn restart_if_below(
@@ -530,6 +556,7 @@ impl ChainInner {
         clock: u64,
         work_min: crate::pow::Work,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<ChainInner, crate::storage::OpenError> {
         let (mut store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
         let mut chain = ChainInner::from_id(
@@ -537,6 +564,7 @@ impl ChainInner {
             network,
             AssumeValidState::from_config(assume_valid),
             work_min,
+            script_pool,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
             return Err(crate::storage::OpenError::Corrupt(
@@ -643,6 +671,7 @@ impl ChainInner {
         network: crate::chainparams::Network,
         assume_valid: AssumeValidState,
         work_min: crate::pow::Work,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> ChainInner {
         assert!(!matches!(assume_valid, AssumeValidState::Matched { .. }));
         let genesis = network.genesis();
@@ -655,6 +684,7 @@ impl ChainInner {
             tip: genesis,
             work,
             utxo: crate::utxo::UtxoSet::new(network),
+            script_pool,
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             blocks_connected: 0,
@@ -697,7 +727,12 @@ impl ChainInner {
                     return Err(error);
                 }
             }
-            *self = ChainInner::from_id(self.id, network, assume_valid, stored_work_min);
+            let script_pool = std::mem::replace(
+                &mut self.script_pool,
+                crate::script_pool::ScriptPool::single_thread(),
+            );
+            *self =
+                ChainInner::from_id(self.id, network, assume_valid, stored_work_min, script_pool);
             self.store = store;
         }
         Ok(())
@@ -1415,11 +1450,12 @@ impl ChainInner {
         let script_check = self.script_check(height, block_chain_work);
         let below_tip = &self.below_tip;
         let tip = &self.tip;
-        let connected = self
-            .utxo
-            .connect_block(block, script_check, |ancestor_height| {
-                median_time_past_at(below_tip, tip, ancestor_height)
-            })?;
+        let connected = self.utxo.connect_block_with_pool(
+            block,
+            script_check,
+            |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
+            &mut self.script_pool,
+        )?;
         assert_eq!(self.utxo.height(), height.get());
         assert_eq!(self.utxo.best_block(), position.hash());
         self.connected_work = block_chain_work;
@@ -2281,6 +2317,7 @@ mod tests {
             tip,
             work,
             utxo: crate::utxo::UtxoSet::new(network),
+            script_pool: crate::script_pool::ScriptPool::single_thread(),
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             blocks_connected: 0,
@@ -4263,6 +4300,7 @@ mod tests {
             crate::fixtures::CLOCK,
             chain.tip().work(),
             network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(at_exact_work_min.connected_height(), 3);
@@ -4325,6 +4363,7 @@ mod tests {
             u64::from(mainnet_block_1.header.time),
             crate::pow::Work::ZERO,
             mainnet.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(mainnet_at_work.connected_height(), 1);
@@ -5320,7 +5359,6 @@ mod tests {
                 ..genesis
             }));
         }
-
         let shared = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
         );
@@ -5330,6 +5368,7 @@ mod tests {
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
             assume_103,
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         extend_all(&mut stored, &headers);
@@ -5359,6 +5398,7 @@ mod tests {
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
             assume_103,
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(replayed.connected_height(), 103);
@@ -5373,6 +5413,7 @@ mod tests {
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
             crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(replayed_disabled.connected_height(), 101);
@@ -5563,5 +5604,51 @@ mod tests {
             assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
         }
         assert_eq!(restarted_rematch.blocks_scripts_skipped(), 103);
+    }
+
+    #[test]
+    fn with_script_pool_preserves_threads_across_connect_restart_and_open() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let pool =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(4).unwrap())
+                .unwrap();
+        let mut chain = super::Chain::with_config(network, network.default_assume_valid(), pool);
+        assert_eq!(chain.inner.borrow().script_pool.threads_count(), 4);
+
+        let header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x44; 32],
+            time: genesis.time + 10,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_1]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let above_tip_work = chain.tip().work().saturating_add(chain.tip().work());
+        chain.restart_if_below(above_tip_work).unwrap();
+        assert_eq!(chain.tip().height(), 0);
+        assert_eq!(chain.inner.borrow().script_pool.threads_count(), 4);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let pool_open =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(3).unwrap())
+                .unwrap();
+        let opened = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(shared),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            network.default_assume_valid(),
+            pool_open,
+        )
+        .unwrap();
+        assert_eq!(opened.inner.borrow().script_pool.threads_count(), 3);
     }
 }

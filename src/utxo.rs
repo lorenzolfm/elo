@@ -252,11 +252,23 @@ impl UtxoSet {
             .map_or_else(|| self.network.genesis().hash(), |undo| undo.block_hash)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_block(
         &mut self,
         block: &crate::block::CheckedBlock,
         script_check: ScriptCheck,
         ancestor_median_time_past: impl Fn(usize) -> u32,
+    ) -> Result<ConnectedBlock, ConnectError> {
+        let mut pool = crate::script_pool::ScriptPool::single_thread();
+        self.connect_block_with_pool(block, script_check, ancestor_median_time_past, &mut pool)
+    }
+
+    pub(crate) fn connect_block_with_pool(
+        &mut self,
+        block: &crate::block::CheckedBlock,
+        script_check: ScriptCheck,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlock, ConnectError> {
         let position = block.position();
         assert_eq!(position.network(), self.network);
@@ -318,7 +330,9 @@ impl UtxoSet {
         );
 
         let mut fees = crate::transaction::Amount::ZERO;
-        for transaction in rest {
+        let mut script_batch =
+            script_flags.map(|flags| script_pool.begin(block.rest_shared(), flags));
+        for (tx_index, transaction) in rest.iter().enumerate() {
             let resolved = transaction
                 .resolve_inputs(|previous_output| overlay.get(previous_output))
                 .ok_or(ConnectError::MissingInputs)?;
@@ -366,8 +380,8 @@ impl UtxoSet {
                 return Err(ConnectError::SigOpsTooMany);
             }
 
-            if let Some(script_flags) = script_flags {
-                check_scripts(resolved, script_flags)?;
+            if let Some(script_batch) = &mut script_batch {
+                script_batch.enqueue(tx_index, resolved, |coin| &coin.output);
             }
 
             for input in transaction.inputs() {
@@ -389,6 +403,9 @@ impl UtxoSet {
             .expect("block reward fits in MONEY_MAX");
         if coinbase.value_out() > block_reward {
             return Err(ConnectError::CoinbaseAmount);
+        }
+        if let Some(script_batch) = script_batch {
+            script_batch.finish().map_err(ConnectError::Script)?;
         }
 
         let block_hash = position.hash();
@@ -649,17 +666,6 @@ fn block_subsidy(
         _ => 0,
     };
     crate::transaction::Amount::from_satoshis(satoshis).expect("block subsidy fits in MONEY_MAX")
-}
-
-fn check_scripts(
-    resolved: crate::transaction::ResolvedInputs<'_, &Coin>,
-    flags: crate::script::ScriptFlags,
-) -> Result<(), ConnectError> {
-    let precomputed = resolved.precompute(|coin| &coin.output);
-    for spending in precomputed.spending_inputs() {
-        crate::script::verify_script(spending, flags).map_err(ConnectError::Script)?;
-    }
-    Ok(())
 }
 
 fn check_sequence_locks(
@@ -1824,6 +1830,7 @@ pub(crate) mod fuzz {
         let mut fees = crate::transaction::Amount::ZERO;
         let mut spent_coinbase_count: usize = 0;
         let mut spent_by_kind = [0usize; ScriptKind::COUNT];
+        let mut first_script_error = None;
 
         for tx in planned_block.rest {
             let mut resolved = Vec::with_capacity(tx.inputs.len());
@@ -1894,11 +1901,12 @@ pub(crate) mod fuzz {
             }
 
             for &(input, coin) in &resolved {
-                if let Err(script_error) = coin
-                    .script_kind
-                    .expected_script_result(allow_witness, input.bad_script)
+                if first_script_error.is_none()
+                    && let Err(script_error) = coin
+                        .script_kind
+                        .expected_script_result(allow_witness, input.bad_script)
                 {
-                    return Err((super::ConnectError::Script(script_error), fees));
+                    first_script_error = Some(script_error);
                 }
             }
 
@@ -1942,6 +1950,9 @@ pub(crate) mod fuzz {
             .expect("reward limit fits in MONEY_MAX");
         if coinbase_value_out > reward_limit {
             return Err((super::ConnectError::CoinbaseAmount, fees));
+        }
+        if let Some(script_error) = first_script_error {
+            return Err((super::ConnectError::Script(script_error), fees));
         }
 
         Ok(PredictedConnect {
@@ -5265,5 +5276,330 @@ mod tests {
                 .connect_block(&sigops_block, super::ScriptCheck::Skip, |_| prev_mtp),
             Err(super::ConnectError::SigOpsTooMany)
         );
+    }
+
+    #[test]
+    fn parallel_script_pool_matches_single_thread_on_valid_blocks_two_bad_inputs_and_cancel() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let prev_mtp = genesis.time;
+
+        let secret = secp256k1::SecretKey::from_secret_bytes([5; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let mut pay_to_key = vec![u8::try_from(public_key.len()).unwrap()];
+        pay_to_key.extend_from_slice(&public_key);
+        pay_to_key.push(0xac);
+        let mut bad_sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([9; 32]), &secret)
+            .serialize_der()
+            .to_vec();
+        bad_sig.push(0x01);
+        let mut bad_script_sig = vec![u8::try_from(bad_sig.len()).unwrap()];
+        bad_script_sig.extend_from_slice(&bad_sig);
+
+        let out_a = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa1; 32]),
+            vout: 0,
+        };
+        let out_b = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa2; 32]),
+            vout: 0,
+        };
+        let out_c = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa3; 32]),
+            vout: 0,
+        };
+        let out_d = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa4; 32]),
+            vout: 0,
+        };
+        let base_utxo = utxo_at(
+            regtest,
+            1,
+            genesis.hash(),
+            vec![
+                (out_a, coin(500, vec![0x51], 1, false)),
+                (out_b, coin(500, pay_to_key.clone(), 1, false)),
+                (out_c, coin(500, vec![0x51, 0x6a], 1, false)),
+                (out_d, coin(500, vec![0x51], 1, false)),
+            ],
+        );
+
+        let coinbase_ok = || {
+            coinbase_tx(
+                regtest,
+                2,
+                1,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+            )
+        };
+        let tx_parent = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: out_a,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 400,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let tx_child = crate::transaction::Transaction::new(
+            1,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: tx_parent.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: out_d,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: 800,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let valid_block = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase_ok(),
+            vec![tx_parent.clone(), tx_child],
+        );
+
+        let spend_bad_ecdsa = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: out_b,
+                script_sig: bad_script_sig.clone(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 500,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let spend_bad_return = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: out_c,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 500,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let two_bad_txs_block = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase_ok(),
+            vec![
+                tx_parent.clone(),
+                spend_bad_ecdsa.clone(),
+                spend_bad_return.clone(),
+            ],
+        );
+        let two_bad_reversed_block = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase_ok(),
+            vec![spend_bad_return, spend_bad_ecdsa.clone()],
+        );
+        let two_bad_same_tx = crate::transaction::Transaction::new(
+            1,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: out_b,
+                    script_sig: bad_script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: out_c,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: 900,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let two_bad_same_tx_block = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase_ok(),
+            vec![two_bad_same_tx],
+        );
+
+        let spend_missing = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xff; 32]),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 100,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let bad_script_then_missing = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase_ok(),
+            vec![spend_bad_ecdsa.clone(), spend_missing],
+        );
+        let bad_script_and_coinbase_over = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            coinbase_tx(
+                regtest,
+                2,
+                2,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_001,
+                    script_pubkey: vec![0x51],
+                }],
+            ),
+            vec![spend_bad_ecdsa],
+        );
+
+        let mut single_valid = base_utxo.clone();
+        let expected_connected = single_valid
+            .connect_block(&valid_block, super::ScriptCheck::Verify, |_| prev_mtp)
+            .unwrap();
+        let expected_undo = single_valid.encode_tip_undo();
+
+        for threads in [1usize, 2, 4, 8] {
+            let mut pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(threads).unwrap(),
+            )
+            .unwrap();
+
+            let mut utxo_bad = base_utxo.clone();
+            assert_eq!(
+                utxo_bad.connect_block_with_pool(
+                    &two_bad_txs_block,
+                    super::ScriptCheck::Verify,
+                    |_| prev_mtp,
+                    &mut pool,
+                ),
+                Err(super::ConnectError::Script(
+                    crate::script::ScriptError::EvalFalse
+                )),
+                "threads={threads}"
+            );
+            assert_eq!(utxo_bad, base_utxo);
+
+            assert_eq!(
+                utxo_bad.connect_block_with_pool(
+                    &two_bad_reversed_block,
+                    super::ScriptCheck::Verify,
+                    |_| prev_mtp,
+                    &mut pool,
+                ),
+                Err(super::ConnectError::Script(
+                    crate::script::ScriptError::OpReturn
+                )),
+                "threads={threads}"
+            );
+            assert_eq!(utxo_bad, base_utxo);
+
+            assert_eq!(
+                utxo_bad.connect_block_with_pool(
+                    &two_bad_same_tx_block,
+                    super::ScriptCheck::Verify,
+                    |_| prev_mtp,
+                    &mut pool,
+                ),
+                Err(super::ConnectError::Script(
+                    crate::script::ScriptError::EvalFalse
+                )),
+                "threads={threads}"
+            );
+            assert_eq!(utxo_bad, base_utxo);
+
+            assert_eq!(
+                utxo_bad.connect_block_with_pool(
+                    &bad_script_then_missing,
+                    super::ScriptCheck::Verify,
+                    |_| prev_mtp,
+                    &mut pool,
+                ),
+                Err(super::ConnectError::MissingInputs),
+                "threads={threads}"
+            );
+            assert_eq!(utxo_bad, base_utxo);
+
+            assert_eq!(
+                utxo_bad.connect_block_with_pool(
+                    &bad_script_and_coinbase_over,
+                    super::ScriptCheck::Verify,
+                    |_| prev_mtp,
+                    &mut pool,
+                ),
+                Err(super::ConnectError::CoinbaseAmount),
+                "threads={threads}"
+            );
+            assert_eq!(utxo_bad, base_utxo);
+
+            let connected = utxo_bad
+                .connect_block_with_pool(
+                    &valid_block,
+                    super::ScriptCheck::Verify,
+                    |_| prev_mtp,
+                    &mut pool,
+                )
+                .unwrap();
+            assert_eq!(connected, expected_connected);
+            assert_eq!(utxo_bad, single_valid);
+            assert_eq!(utxo_bad.encode_tip_undo(), expected_undo);
+        }
     }
 }

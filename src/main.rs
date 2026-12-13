@@ -1,5 +1,5 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] [--script-threads <count>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
 regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie";
 
 const EXIT_USAGE: u8 = 2;
@@ -47,6 +47,7 @@ struct Options {
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
+    script_threads: elo::script_pool::ScriptThreads,
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
@@ -67,6 +68,10 @@ async fn run(options: Options) -> std::process::ExitCode {
             Err(error) => return exit(&format_args!("metrics: {error}")),
         },
     };
+    let script_pool = match elo::script_pool::ScriptPool::new(options.script_threads) {
+        Ok(pool) => pool,
+        Err(error) => return exit(&format_args!("script threads: {error}")),
+    };
     let mut chain = match &options.datadir {
         Some(datadir) => {
             let network_dir = datadir.join(options.network.dir_name());
@@ -75,12 +80,13 @@ async fn run(options: Options) -> std::process::ExitCode {
                 &network_dir,
                 clock(),
                 options.assume_valid,
+                script_pool,
             ) {
                 Ok(chain) => chain,
                 Err(error) => return exit(&format_args!("storage: {error}")),
             }
         }
-        None => elo::chain::Chain::with_assume_valid(options.network, options.assume_valid),
+        None => elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
     };
     let peer: std::rc::Rc<std::cell::RefCell<Option<elo::rpc::PeerInfo>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -485,7 +491,8 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut rpc_cookie = None;
     let mut assume_valid = None;
     let mut force_v1 = false;
-    for _ in 0..6 {
+    let mut script_threads = None;
+    for _ in 0..7 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
@@ -533,6 +540,14 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                 force_v1 = true;
                 args = rest;
             }
+            [flag, count, rest @ ..] if flag == "--script-threads" => {
+                if script_threads.is_some() {
+                    return None;
+                }
+                let count: usize = count.to_str()?.parse().ok()?;
+                script_threads = Some(elo::script_pool::ScriptThreads::new(count)?);
+                args = rest;
+            }
             _ => break,
         }
     }
@@ -578,6 +593,8 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         metrics,
         rpc,
         assume_valid,
+        script_threads: script_threads
+            .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
     })
 }
 
@@ -1111,6 +1128,81 @@ mod tests {
             &["--v1", "--v1", "regtest", "127.0.0.1"],
             &["regtest", "127.0.0.1", "--v1"],
             &["regtest", "--v1", "127.0.0.1"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn script_threads_flag_sets_pool_size_and_rejects_bad_values() {
+        let default_options = parse_options(&["regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(
+            default_options.script_threads,
+            elo::script_pool::ScriptThreads::default_count()
+        );
+
+        let max_text = elo::script_pool::SCRIPT_THREADS_MAX.to_string();
+        let over_max_text = (elo::script_pool::SCRIPT_THREADS_MAX + 1).to_string();
+
+        for (count_str, count) in [
+            ("1", 1usize),
+            ("4", 4),
+            (max_text.as_str(), elo::script_pool::SCRIPT_THREADS_MAX),
+        ] {
+            let options =
+                parse_options(&["--script-threads", count_str, "regtest", "127.0.0.1"]).unwrap();
+            assert_eq!(
+                options.script_threads,
+                elo::script_pool::ScriptThreads::new(count).unwrap(),
+                "{count_str}"
+            );
+        }
+
+        let all_seven = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/override.cookie",
+            "--assumevalid=0",
+            "--v1",
+            "--script-threads",
+            "4",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            all_seven.script_threads,
+            elo::script_pool::ScriptThreads::new(4).unwrap()
+        );
+        assert_eq!(all_seven.transport, elo::net::Transport::V1Only);
+
+        for args in [
+            &["--script-threads"][..],
+            &["--script-threads", ""],
+            &["--script-threads", "0", "regtest", "127.0.0.1"],
+            &[
+                "--script-threads",
+                over_max_text.as_str(),
+                "regtest",
+                "127.0.0.1",
+            ],
+            &["--script-threads", "-1", "regtest", "127.0.0.1"],
+            &["--script-threads", "abc", "regtest", "127.0.0.1"],
+            &[
+                "--script-threads",
+                "2",
+                "--script-threads",
+                "3",
+                "regtest",
+                "127.0.0.1",
+            ],
+            &["regtest", "127.0.0.1", "--script-threads", "2"],
+            &["regtest", "--script-threads", "2"],
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }

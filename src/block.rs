@@ -193,7 +193,7 @@ struct Unmutated {
 pub(crate) struct Checked {
     header: BlockHeader,
     coinbase: crate::transaction::CheckedCoinbase,
-    rest: Vec<crate::transaction::CheckedRegularTransaction>,
+    rest: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
 }
 
 impl Checked {
@@ -344,6 +344,12 @@ impl CheckedBlock {
 
     pub(crate) fn rest(&self) -> &[crate::transaction::CheckedRegularTransaction] {
         self.checked.rest()
+    }
+
+    pub(crate) fn rest_shared(
+        &self,
+    ) -> std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> {
+        std::sync::Arc::clone(&self.checked.rest)
     }
 
     pub(crate) fn transactions_count(&self) -> std::num::NonZeroUsize {
@@ -674,7 +680,7 @@ impl Unmutated {
             Checked {
                 header: self.header,
                 coinbase,
-                rest,
+                rest: std::sync::Arc::from(rest),
             },
             raw,
         ))
