@@ -88,7 +88,7 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--datadir <path>] [--metrics [<ip>:]<port>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
+elo [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -130,7 +130,8 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics`, a write to stdout fails, a read of
 `/dev/urandom` fails, its storage fails or is locked or corrupt, or the read or
 delete of `anchors.dat` at a start or its write at a stop fails. A bug panics:
-elo logs the panic and exits with 101. Bad usage exits with 2.
+elo logs the panic and exits with 101. Bad usage exits with 2. `--help` and
+`--version` print to stdout and exit with 0.
 
 ## Log
 

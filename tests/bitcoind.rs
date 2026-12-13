@@ -276,6 +276,38 @@ fn v1_flag_forces_v1_against_v2_bitcoind() {
 }
 
 #[test]
+fn help_and_version_print_to_stdout_and_exit_with_0_or_1_when_stdout_fails() {
+    for (flag, first_line) in [
+        ("--help", "usage: elo [OPTIONS]"),
+        ("--version", concat!("elo ", env!("CARGO_PKG_VERSION"))),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.starts_with(first_line), "{flag}: {stdout}");
+        assert!(stdout.ends_with('\n'), "{flag}: {stdout}");
+        assert!(output.stderr.is_empty(), "{flag}");
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg(flag)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{flag}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.starts_with("level=error event=exit reason=\"stdout: "),
+            "{flag}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn stdout_error_after_the_handshake_exits_with_1() {
     let bitcoind = Bitcoind::start();
     let (reader, writer) = std::io::pipe().unwrap();
