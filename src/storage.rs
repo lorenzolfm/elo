@@ -9486,58 +9486,34 @@ mod tests {
         let all_headers = regtest_chain_headers(max_headers);
 
         for sector_count in [63usize, 64, 65] {
-            let dir = std::env::temp_dir().join(format!(
-                "elo-storage-open-boundary-{sector_count}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
             let slice_end = sector_count * super::HEADERS_PER_SECTOR;
             let expected = &all_headers[..=slice_end];
 
-            {
-                let storage = super::PosixStorage::open(&dir).unwrap();
-                let (mut store, _) = super::HeaderStore::open(Box::new(storage), network).unwrap();
-                store
-                    .commit(
-                        0,
-                        &[],
-                        &expected[0],
-                        &expected[1..],
-                        expected[slice_end].hash(),
-                        work_of_chain(network, expected),
-                    )
-                    .unwrap();
-            }
+            let (mut store, _, shared) =
+                open_sim(super::test_support::SimDisk::new(), network).unwrap();
+            store
+                .commit(
+                    0,
+                    &[],
+                    &expected[0],
+                    &expected[1..],
+                    expected[slice_end].hash(),
+                    work_of_chain(network, expected),
+                )
+                .unwrap();
 
-            {
-                let storage = super::PosixStorage::open(&dir).unwrap();
-                let (store, loaded) = super::HeaderStore::open(Box::new(storage), network).unwrap();
-                assert_eq!(store.sector_digests.len(), sector_count);
-                assert_eq!(loaded.headers, expected);
-            }
+            let (reopened, loaded, _) = open_sim(shared.disk().reboot(), network).unwrap();
+            assert_eq!(reopened.sector_digests.len(), sector_count);
+            assert_eq!(loaded.headers, expected);
 
             if sector_count == 65 {
-                let headers_path = dir.join(super::FileId::Headers.name());
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&headers_path)
-                    .unwrap();
-                let mut byte = [0u8; 1];
-                let offset = 64 * super::SECTOR_SIZE as u64 + 64;
-                std::os::unix::fs::FileExt::read_exact_at(&file, &mut byte, offset).unwrap();
-                byte[0] ^= 0xff;
-                std::os::unix::fs::FileExt::write_all_at(&file, &byte, offset).unwrap();
-                file.sync_all().unwrap();
-
-                let storage = super::PosixStorage::open(&dir).unwrap();
+                let mut corrupted = shared.disk().reboot();
+                corrupted.corrupt_bit(super::FileId::Headers, 64 * super::SECTOR_SIZE + 64, 0);
                 assert_eq!(
-                    super::HeaderStore::open(Box::new(storage), network).unwrap_err(),
+                    open_sim(corrupted, network).unwrap_err(),
                     super::OpenError::Corrupt(super::CorruptReason::HeaderSector)
                 );
             }
-
-            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 

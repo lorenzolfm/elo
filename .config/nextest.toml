@@ -1,5 +1,6 @@
 [test-groups]
 crash-recovery = { max-threads = 1 }
+posix-io = { max-threads = 1 }
 
 [profile.default]
 slow-timeout = { period = "35s", terminate-after = 1 }
@@ -9,6 +10,11 @@ filter = 'kind(test) and test(/sigkill/)'
 slow-timeout = { period = "75s", terminate-after = 1 }
 test-group = "crash-recovery"
 priority = -10
+
+[[profile.default.overrides]]
+filter = 'kind(lib) and test(/posix/)'
+slow-timeout = { period = "75s", terminate-after = 1 }
+test-group = "posix-io"
 
 [profile.mutants]
 fail-fast = { max-fail = 1, terminate = "immediate" }
