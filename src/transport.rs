@@ -68,19 +68,21 @@ const _: () = assert!(V2_CIPHERTEXT_OVERHEAD == 17);
 const _: () = assert!(V2_SHORT_IDS.len() < u8::MAX as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub enum Transport {
     V2FallbackV1,
     V1Only,
 }
 
 pub(crate) fn should_try_v2(
-    mode: Mode,
+    transport: Transport,
     peer_services: Option<crate::protocol::ServiceFlags>,
 ) -> bool {
-    match (mode, peer_services) {
-        (Mode::V1Only, _) => false,
-        (Mode::V2FallbackV1, Some(services)) => services.has(crate::protocol::ServiceFlags::P2P_V2),
-        (Mode::V2FallbackV1, None) => true,
+    match (transport, peer_services) {
+        (Transport::V1Only, _) => false,
+        (Transport::V2FallbackV1, Some(services)) => {
+            services.has(crate::protocol::ServiceFlags::P2P_V2)
+        }
+        (Transport::V2FallbackV1, None) => true,
     }
 }
 
@@ -250,7 +252,7 @@ fn short_id(msg_type: crate::protocol::MessageType) -> Option<u8> {
 
 fn encode_v2_contents(msg_type: crate::protocol::MessageType, payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() <= PAYLOAD_LENGTH_MAX as usize);
-    if let Some(id) = short_id(msg_type) {
+    let contents = if let Some(id) = short_id(msg_type) {
         let mut contents = Vec::with_capacity(1 + payload.len());
         contents.push(id);
         contents.extend_from_slice(payload);
@@ -262,10 +264,16 @@ fn encode_v2_contents(msg_type: crate::protocol::MessageType, payload: &[u8]) ->
         contents.extend_from_slice(msg_type.as_bytes());
         contents.extend_from_slice(payload);
         contents
-    }
+    };
+    assert!(!contents.is_empty());
+    assert!(contents.len() <= V2_CONTENTS_LEN_MAX);
+    contents
 }
 
-fn decode_v2_contents(contents: &[u8], wire_length: usize) -> Result<Message, Error> {
+fn decode_v2_contents(contents: &[u8]) -> Result<Message, Error> {
+    assert!(contents.len() <= V2_CONTENTS_LEN_MAX);
+    let wire_length = contents.len() + crate::bip324::PACKET_EXPANSION;
+    assert!(wire_length <= WIRE_MESSAGE_LEN_MAX);
     let Some((&first, rest)) = contents.split_first() else {
         return Err(Error::MalformedV2Message);
     };
@@ -381,10 +389,9 @@ impl PartialV2Packet {
             *input = tail;
             if ciphertext.len() == total {
                 let mut contents = vec![0; *contents_len];
-                let kind = cipher
-                    .decrypt(ciphertext, aad, &mut contents)
-                    .map_err(|_| Error::DecryptionFailed)?;
+                let decrypted = cipher.decrypt(ciphertext, aad, &mut contents);
                 *self = Self::new();
+                let kind = decrypted.map_err(|_| Error::DecryptionFailed)?;
                 return Ok(Some((kind, contents)));
             }
         }
@@ -431,6 +438,23 @@ pub(crate) enum V2HandshakeStep {
     Ready(Box<V2Transport>),
 }
 
+impl V2VersionRecv {
+    fn feed(mut self, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
+        assert!(self.aad.len() <= GARBAGE_LEN_MAX);
+        while !input.is_empty() {
+            if let Some((kind, _contents)) = self.packet.feed(&mut self.cipher, &self.aad, input)? {
+                self.aad = Vec::new();
+                if kind == crate::bip324::PacketKind::Genuine {
+                    return Ok(V2HandshakeStep::Ready(Box::new(V2Transport::new(
+                        self.cipher,
+                    ))));
+                }
+            }
+        }
+        Ok(V2HandshakeStep::NeedMore(V2Handshake::Version(self)))
+    }
+}
+
 impl V2Handshake {
     pub(crate) fn start(
         network: crate::chainparams::Network,
@@ -442,6 +466,8 @@ impl V2Handshake {
         let mut initial = Vec::with_capacity(pubkey.len() + garbage.len());
         initial.extend_from_slice(&pubkey);
         initial.extend_from_slice(&garbage);
+        assert!(initial.len() >= crate::bip324::ELLSWIFT_PUBKEY_LEN);
+        assert!(initial.len() <= crate::bip324::ELLSWIFT_PUBKEY_LEN + GARBAGE_LEN_MAX);
         (
             Self::Key(V2KeyExchange {
                 network,
@@ -458,102 +484,92 @@ impl V2Handshake {
         sent_bytes >= MESSAGE_HEADER_SIZE && matches!(self, Self::Key(key) if key.filled == 0)
     }
 
-    pub(crate) fn feed(mut self, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
-        loop {
-            match self {
-                Self::Key(mut key) => {
-                    assert!(key.filled < crate::bip324::ELLSWIFT_PUBKEY_LEN);
-                    let need = crate::bip324::ELLSWIFT_PUBKEY_LEN - key.filled;
-                    let take = need.min(input.len());
-                    let (head, tail) = input.split_at(take);
-                    key.their_key[key.filled..key.filled + take].copy_from_slice(head);
-                    key.filled += take;
+    pub(crate) fn feed(self, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
+        match self {
+            Self::Key(mut key) => {
+                assert!(key.filled < crate::bip324::ELLSWIFT_PUBKEY_LEN);
+                let need = crate::bip324::ELLSWIFT_PUBKEY_LEN - key.filled;
+                let take = need.min(input.len());
+                let (head, tail) = input.split_at(take);
+                key.their_key[key.filled..key.filled + take].copy_from_slice(head);
+                key.filled += take;
+                *input = tail;
+                if key.filled < crate::bip324::ELLSWIFT_PUBKEY_LEN {
+                    return Ok(V2HandshakeStep::NeedMore(Self::Key(key)));
+                }
+                assert_eq!(key.filled, crate::bip324::ELLSWIFT_PUBKEY_LEN);
+                let mut cipher = key.key_pair.derive_cipher(
+                    &key.their_key,
+                    key.network,
+                    crate::bip324::Role::Initiator,
+                );
+                let mut reply = [0u8; V2_HANDSHAKE_REPLY_LEN];
+                let (term_out, version_out) =
+                    reply.split_at_mut(crate::bip324::GARBAGE_TERMINATOR_LEN);
+                term_out.copy_from_slice(cipher.send_garbage_terminator());
+                let encrypted = cipher.encrypt(
+                    &[],
+                    &key.our_garbage,
+                    crate::bip324::PacketKind::Genuine,
+                    version_out,
+                );
+                assert_eq!(encrypted, Ok(()));
+                Ok(V2HandshakeStep::SendReply {
+                    reply,
+                    next: Self::Garbage(V2GarbageScan {
+                        cipher,
+                        buffer: Vec::new(),
+                    }),
+                })
+            }
+            Self::Garbage(mut scan) => {
+                assert!(scan.buffer.len() < V2_GARBAGE_BUFFER_MAX);
+                let terminator = *scan.cipher.recv_garbage_terminator();
+                let mut matched = false;
+                while let Some((&byte, tail)) = input.split_first() {
                     *input = tail;
-                    if key.filled < crate::bip324::ELLSWIFT_PUBKEY_LEN {
-                        return Ok(V2HandshakeStep::NeedMore(Self::Key(key)));
-                    }
-                    let mut cipher = key.key_pair.derive_cipher(
-                        &key.their_key,
-                        key.network,
-                        crate::bip324::Role::Initiator,
-                    );
-                    let mut reply = [0u8; V2_HANDSHAKE_REPLY_LEN];
-                    let (term_out, version_out) =
-                        reply.split_at_mut(crate::bip324::GARBAGE_TERMINATOR_LEN);
-                    term_out.copy_from_slice(cipher.send_garbage_terminator());
-                    let encrypted = cipher.encrypt(
-                        &[],
-                        &key.our_garbage,
-                        crate::bip324::PacketKind::Genuine,
-                        version_out,
-                    );
-                    assert_eq!(encrypted, Ok(()));
-                    return Ok(V2HandshakeStep::SendReply {
-                        reply,
-                        next: Self::Garbage(V2GarbageScan {
-                            cipher,
-                            buffer: Vec::new(),
-                        }),
-                    });
-                }
-                Self::Garbage(mut scan) => {
-                    let terminator = *scan.cipher.recv_garbage_terminator();
-                    let mut matched = false;
-                    while let Some((&byte, tail)) = input.split_first() {
-                        *input = tail;
-                        scan.buffer.push(byte);
-                        assert!(scan.buffer.len() <= V2_GARBAGE_BUFFER_MAX);
-                        if scan.buffer.len() >= crate::bip324::GARBAGE_TERMINATOR_LEN {
-                            if scan.buffer.ends_with(&terminator) {
-                                let aad_len =
-                                    scan.buffer.len() - crate::bip324::GARBAGE_TERMINATOR_LEN;
-                                scan.buffer.truncate(aad_len);
-                                matched = true;
-                                break;
-                            }
-                            if scan.buffer.len() == V2_GARBAGE_BUFFER_MAX {
-                                return Err(Error::MissingGarbageTerminator);
-                            }
+                    scan.buffer.push(byte);
+                    assert!(scan.buffer.len() <= V2_GARBAGE_BUFFER_MAX);
+                    if scan.buffer.len() >= crate::bip324::GARBAGE_TERMINATOR_LEN {
+                        if scan.buffer.ends_with(&terminator) {
+                            let aad_len = scan.buffer.len() - crate::bip324::GARBAGE_TERMINATOR_LEN;
+                            scan.buffer.truncate(aad_len);
+                            assert!(scan.buffer.len() <= GARBAGE_LEN_MAX);
+                            matched = true;
+                            break;
+                        }
+                        if scan.buffer.len() == V2_GARBAGE_BUFFER_MAX {
+                            return Err(Error::MissingGarbageTerminator);
                         }
                     }
-                    if matched {
-                        self = Self::Version(V2VersionRecv {
-                            cipher: scan.cipher,
-                            aad: scan.buffer,
-                            packet: PartialV2Packet::new(),
-                        });
-                    } else {
-                        return Ok(V2HandshakeStep::NeedMore(Self::Garbage(scan)));
-                    }
                 }
-                Self::Version(mut version) => {
-                    while !input.is_empty() {
-                        if let Some((kind, _contents)) =
-                            version
-                                .packet
-                                .feed(&mut version.cipher, &version.aad, input)?
-                        {
-                            version.aad = Vec::new();
-                            if kind == crate::bip324::PacketKind::Genuine {
-                                return Ok(V2HandshakeStep::Ready(Box::new(V2Transport::new(
-                                    version.cipher,
-                                ))));
-                            }
-                        }
+                if matched {
+                    V2VersionRecv {
+                        cipher: scan.cipher,
+                        aad: scan.buffer,
+                        packet: PartialV2Packet::new(),
                     }
-                    return Ok(V2HandshakeStep::NeedMore(Self::Version(version)));
+                    .feed(input)
+                } else {
+                    Ok(V2HandshakeStep::NeedMore(Self::Garbage(scan)))
                 }
             }
+            Self::Version(version) => version.feed(input),
         }
     }
+}
+
+#[derive(Debug)]
+enum Unread {
+    Empty,
+    Buffered { bytes: Vec<u8>, pos: usize },
 }
 
 #[derive(Debug)]
 pub(crate) struct V2Transport {
     cipher: crate::bip324::Bip324Cipher,
     packet: PartialV2Packet,
-    unread: Vec<u8>,
-    unread_pos: usize,
+    unread: Unread,
 }
 
 impl V2Transport {
@@ -561,14 +577,17 @@ impl V2Transport {
         Self {
             cipher,
             packet: PartialV2Packet::new(),
-            unread: Vec::new(),
-            unread_pos: 0,
+            unread: Unread::Empty,
         }
     }
 
     pub(crate) fn push_unread(&mut self, bytes: &[u8]) {
+        assert!(matches!(self.unread, Unread::Empty));
         if !bytes.is_empty() {
-            self.unread.extend_from_slice(bytes);
+            self.unread = Unread::Buffered {
+                bytes: bytes.to_vec(),
+                pos: 0,
+            };
         }
     }
 
@@ -583,6 +602,7 @@ impl V2Transport {
     ) -> Vec<u8> {
         let contents = encode_v2_contents(msg_type, payload);
         let mut packet = vec![0; contents.len() + crate::bip324::PACKET_EXPANSION];
+        assert!(packet.len() <= WIRE_MESSAGE_LEN_MAX);
         let encrypted = self.cipher.encrypt(
             &contents,
             &[],
@@ -594,26 +614,28 @@ impl V2Transport {
     }
 
     pub(crate) fn next_read_len(&self) -> usize {
+        assert!(matches!(self.unread, Unread::Empty));
         self.packet.next_read_len()
     }
 
     pub(crate) fn next_message(&mut self) -> Result<Option<Message>, Error> {
-        if self.unread_pos == self.unread.len() {
+        let Unread::Buffered { bytes, pos } = &mut self.unread else {
             return Ok(None);
-        }
-        let mut slice = &self.unread[self.unread_pos..];
+        };
+        assert!(*pos < bytes.len());
+        let mut slice = &bytes[*pos..];
         let start_len = slice.len();
         let result = feed_app(&mut self.cipher, &mut self.packet, &mut slice);
         let consumed = start_len - slice.len();
-        self.unread_pos += consumed;
-        if self.unread_pos == self.unread.len() {
-            self.unread = Vec::new();
-            self.unread_pos = 0;
+        *pos += consumed;
+        if *pos == bytes.len() {
+            self.unread = Unread::Empty;
         }
         result
     }
 
     pub(crate) fn feed(&mut self, input: &mut &[u8]) -> Result<Option<Message>, Error> {
+        assert!(matches!(self.unread, Unread::Empty));
         feed_app(&mut self.cipher, &mut self.packet, input)
     }
 }
@@ -627,8 +649,7 @@ fn feed_app(
         if let Some((kind, contents)) = packet.feed(cipher, &[], input)?
             && kind == crate::bip324::PacketKind::Genuine
         {
-            let wire_length = contents.len() + crate::bip324::PACKET_EXPANSION;
-            return decode_v2_contents(&contents, wire_length).map(Some);
+            return decode_v2_contents(&contents).map(Some);
         }
     }
     Ok(None)
@@ -834,11 +855,18 @@ pub(crate) mod fuzz {
             resp_kp.derive_cipher(&init_pub, NETWORK, crate::bip324::Role::Responder);
 
         let garb_len = usize::from(flags & 0x3f);
-        let resp_garbage: Vec<u8> = rest.iter().copied().take(garb_len).collect();
+        let mut resp_garbage: Vec<u8> = rest.iter().copied().take(garb_len).collect();
+        let term = resp_cipher.send_garbage_terminator();
+        if resp_garbage
+            .windows(crate::bip324::GARBAGE_TERMINATOR_LEN)
+            .any(|window| window == term)
+        {
+            resp_garbage.clear();
+        }
         let mut wire = Vec::new();
         wire.extend_from_slice(&resp_pub);
         wire.extend_from_slice(&resp_garbage);
-        wire.extend_from_slice(resp_cipher.send_garbage_terminator());
+        wire.extend_from_slice(term);
 
         let mut aad_used = false;
         if (flags & 0x40) != 0 {
@@ -1162,22 +1190,22 @@ mod tests {
 
     #[test]
     fn should_try_v2_checks_mode_and_node_p2p_v2() {
-        assert!(!super::should_try_v2(super::Mode::V1Only, None));
+        assert!(!super::should_try_v2(super::Transport::V1Only, None));
         assert!(!super::should_try_v2(
-            super::Mode::V1Only,
+            super::Transport::V1Only,
             Some(crate::protocol::ServiceFlags::P2P_V2),
         ));
-        assert!(super::should_try_v2(super::Mode::V2FallbackV1, None));
+        assert!(super::should_try_v2(super::Transport::V2FallbackV1, None));
         assert!(!super::should_try_v2(
-            super::Mode::V2FallbackV1,
+            super::Transport::V2FallbackV1,
             Some(crate::protocol::ServiceFlags::NETWORK_WITNESS),
         ));
         assert!(super::should_try_v2(
-            super::Mode::V2FallbackV1,
+            super::Transport::V2FallbackV1,
             Some(crate::protocol::ServiceFlags::P2P_V2),
         ));
         assert!(super::should_try_v2(
-            super::Mode::V2FallbackV1,
+            super::Transport::V2FallbackV1,
             Some(crate::protocol::ServiceFlags::from_bits(0x0c09)),
         ));
     }
@@ -1219,7 +1247,7 @@ mod tests {
             assert_eq!(super::short_id(msg_type), Some(id), "{name}");
             let contents = super::encode_v2_contents(msg_type, b"xy");
             assert_eq!(contents, vec![id, b'x', b'y']);
-            let decoded = super::decode_v2_contents(&contents, contents.len() + 20).unwrap();
+            let decoded = super::decode_v2_contents(&contents).unwrap();
             assert_eq!(decoded.msg_type(), msg_type);
             assert_eq!(decoded.payload(), b"xy");
             assert_eq!(decoded.wire_length(), 23);
@@ -1240,13 +1268,13 @@ mod tests {
                 &contents[1..1 + crate::protocol::MESSAGE_TYPE_SIZE],
                 long_type.as_bytes()
             );
-            let decoded = super::decode_v2_contents(&contents, contents.len() + 20).unwrap();
+            let decoded = super::decode_v2_contents(&contents).unwrap();
             assert_eq!(decoded.msg_type(), long_type);
             assert_eq!(decoded.payload(), b"z");
         }
 
         for unknown_id in [29u8, 32, 33, 255] {
-            let decoded = super::decode_v2_contents(&[unknown_id, 1, 2], 23).unwrap();
+            let decoded = super::decode_v2_contents(&[unknown_id, 1, 2]).unwrap();
             assert_eq!(decoded.msg_type(), crate::protocol::MessageType::EMPTY);
             assert_eq!(decoded.payload(), &[1, 2]);
             assert_eq!(decoded.wire_length(), 23);
@@ -1256,24 +1284,24 @@ mod tests {
     #[test]
     fn v2_contents_rejects_malformed_and_oversized() {
         assert_eq!(
-            super::decode_v2_contents(&[], 20),
+            super::decode_v2_contents(&[]),
             Err(super::Error::MalformedV2Message)
         );
         assert_eq!(
-            super::decode_v2_contents(&[0; 12], 32),
+            super::decode_v2_contents(&[0; 12]),
             Err(super::Error::MalformedV2Message)
         );
         let mut bad_long = [0u8; 13];
         bad_long[1..13].copy_from_slice(b"ver\0ck\0\0\0\0\0\0");
         assert_eq!(
-            super::decode_v2_contents(&bad_long, 33),
+            super::decode_v2_contents(&bad_long),
             Err(super::Error::InvalidMessageType(*b"ver\0ck\0\0\0\0\0\0"))
         );
 
         let mut max_short = vec![0u8; 1 + super::PAYLOAD_LENGTH_MAX as usize];
         max_short[0] = 2;
         assert_eq!(
-            super::decode_v2_contents(&max_short, max_short.len() + 20)
+            super::decode_v2_contents(&max_short)
                 .unwrap()
                 .payload()
                 .len(),
@@ -1283,7 +1311,7 @@ mod tests {
         let mut too_big_short = vec![0u8; 2 + super::PAYLOAD_LENGTH_MAX as usize];
         too_big_short[0] = 2;
         assert_eq!(
-            super::decode_v2_contents(&too_big_short, too_big_short.len() + 20),
+            super::decode_v2_contents(&too_big_short),
             Err(super::Error::TooLarge(super::PAYLOAD_LENGTH_MAX + 1))
         );
     }
@@ -1553,6 +1581,7 @@ mod tests {
             transport.feed(&mut slice),
             Err(super::Error::DecryptionFailed)
         );
+        assert_eq!(transport.next_read_len(), crate::bip324::LENGTH_LEN);
     }
 
     #[test]
@@ -1700,5 +1729,34 @@ mod tests {
         ] {
             assert!(!format!("{err}").is_empty());
         }
+    }
+
+    #[cfg(fuzzing)]
+    #[test]
+    fn v2_frame_fuzz_handles_garbage_containing_terminator() {
+        let init_seed = 0u8;
+        let resp_seed = 0u8;
+        let init_kp = {
+            let mut sk_bytes = [init_seed; crate::bip324::KEY_LEN];
+            sk_bytes[0] = (init_seed & 0x7f) | 1;
+            let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).unwrap();
+            crate::bip324::KeyPair::new(sk, [init_seed.wrapping_add(17); crate::bip324::KEY_LEN])
+        };
+        let resp_kp = {
+            let seed = resp_seed.wrapping_add(1);
+            let mut sk_bytes = [seed; crate::bip324::KEY_LEN];
+            sk_bytes[0] = (seed & 0x7f) | 1;
+            let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).unwrap();
+            crate::bip324::KeyPair::new(sk, [seed.wrapping_add(17); crate::bip324::KEY_LEN])
+        };
+        let cipher = resp_kp.derive_cipher(
+            &init_kp.pubkey(),
+            crate::chainparams::Network::Regtest,
+            crate::bip324::Role::Responder,
+        );
+        let mut input = vec![0x20, init_seed, resp_seed, 0];
+        input.extend_from_slice(cipher.send_garbage_terminator());
+        input.extend_from_slice(&[0xaa; 16]);
+        super::fuzz::v2_frame(&input);
     }
 }

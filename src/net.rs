@@ -23,20 +23,10 @@ pub(crate) const DESTINATION_LENGTH_MAX: usize = NAME_LENGTH_MAX + ".".len() + "
 
 const V2_READ_BUF_LEN: usize = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Transport {
-    V2FallbackV1,
-    V1Only,
-}
+const _: () = assert!(V2_READ_BUF_LEN > 0);
+const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
-impl Transport {
-    fn mode(self) -> crate::transport::Mode {
-        match self {
-            Transport::V2FallbackV1 => crate::transport::Mode::V2FallbackV1,
-            Transport::V1Only => crate::transport::Mode::V1Only,
-        }
-    }
-}
+pub use crate::transport::Transport;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Source {
@@ -555,16 +545,16 @@ fn dial_order<const COUNT_MAX: usize>(
 
 async fn connect_first(
     addresses: &Addresses,
-) -> Result<(std::net::SocketAddr, tokio::net::TcpStream), HandshakeError> {
+) -> Result<(PeerAddress, tokio::net::TcpStream), HandshakeError> {
     let Addresses { before, last } = addresses;
     assert!(before.len() < ADDRESSES_COUNT_MAX, "{}", before.len());
     for &address in before {
         if let Ok(stream) = connect(address).await {
-            return Ok((address.0, stream));
+            return Ok((address, stream));
         }
     }
     match connect(*last).await {
-        Ok(stream) => Ok((last.0, stream)),
+        Ok(stream) => Ok((*last, stream)),
         Err(error) => Err(HandshakeError::Connect {
             address: last.0,
             addresses_count: before.len() + 1,
@@ -628,6 +618,8 @@ async fn v2_handshake_stream(
             }
         }
     }
+    assert_eq!(sent, initial.len());
+    assert!(sent >= crate::transport::MESSAGE_HEADER_SIZE);
 
     let mut buf = [0u8; V2_READ_BUF_LEN];
     loop {
@@ -670,7 +662,7 @@ async fn v2_handshake_stream(
 }
 
 async fn handshake_stream<'a>(
-    address: std::net::SocketAddr,
+    address: PeerAddress,
     stream: tokio::net::TcpStream,
     transport: Transport,
     peer_services: Option<crate::protocol::ServiceFlags>,
@@ -686,7 +678,7 @@ async fn handshake_stream<'a>(
 }
 
 async fn handshake_stream_exchange<'a>(
-    address: std::net::SocketAddr,
+    address: PeerAddress,
     stream: tokio::net::TcpStream,
     transport: Transport,
     peer_services: Option<crate::protocol::ServiceFlags>,
@@ -694,18 +686,15 @@ async fn handshake_stream_exchange<'a>(
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
     let network = chain.network();
-    let mut socket = if crate::transport::should_try_v2(transport.mode(), peer_services) {
+    let mut socket = if crate::transport::should_try_v2(transport, peer_services) {
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => Socket::v2(stream, v2, metrics),
             V2Attempt::FallbackV1 => {
-                let Some(peer_address) = PeerAddress::new(address) else {
-                    return Err(HandshakeError::Closed);
-                };
                 let v1_stream =
-                    connect(peer_address)
+                    connect(address)
                         .await
                         .map_err(|error| HandshakeError::Connect {
-                            address,
+                            address: address.0,
                             addresses_count: 1,
                             error,
                         })?;
@@ -718,7 +707,7 @@ async fn handshake_stream_exchange<'a>(
     let work_min = crate::pow::chain_work_min(network);
     let salt = salt().map_err(HandshakeError::Salt)?;
     let (mut handshake, outbound) = crate::net_processing::Handshake::start(
-        address,
+        address.0,
         timestamp(),
         nonce(),
         chain,
@@ -749,7 +738,7 @@ async fn handshake_stream_exchange<'a>(
                 let connection = Connection {
                     socket,
                     peer: *peer,
-                    address,
+                    address: address.0,
                 };
                 return Ok((connection, theirs));
             }
@@ -1203,6 +1192,7 @@ fn v2_entropy() -> std::io::Result<(crate::bip324::KeyPair, Vec<u8>)> {
     source.read_exact(&mut len_bytes)?;
     let garbage_len =
         usize::from(u16::from_le_bytes(len_bytes)) & crate::transport::GARBAGE_LEN_MAX;
+    assert!(garbage_len <= crate::transport::GARBAGE_LEN_MAX);
     let mut garbage = vec![0u8; garbage_len];
     source.read_exact(&mut garbage)?;
     Ok((crate::bip324::KeyPair::new(secret_key, entropy), garbage))
@@ -1509,7 +1499,7 @@ mod tests {
             tokio::time::pause();
             let start = tokio::time::Instant::now();
             let result = super::handshake_stream(
-                peer,
+                super::PeerAddress::new(peer).unwrap(),
                 stream,
                 super::Transport::V1Only,
                 None,
@@ -2220,7 +2210,7 @@ mod tests {
             .unwrap();
         for addresses in [[refused, listening], [listening, refused]] {
             let (address, _stream) = block_on(super::connect_first(&dial(&addresses))).unwrap();
-            assert_eq!(address, listening, "{addresses:?}");
+            assert_eq!(address.0, listening, "{addresses:?}");
         }
     }
 
@@ -2906,7 +2896,7 @@ mod tests {
         let (connection, version) = block_on(async {
             let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
             super::handshake_stream(
-                peer,
+                super::PeerAddress::new(peer).unwrap(),
                 stream,
                 super::Transport::V2FallbackV1,
                 Some(crate::protocol::ServiceFlags::NETWORK_WITNESS),
@@ -2932,7 +2922,7 @@ mod tests {
             tokio::time::pause();
             let start = tokio::time::Instant::now();
             let result = super::handshake_stream(
-                peer,
+                super::PeerAddress::new(peer).unwrap(),
                 stream,
                 super::Transport::V2FallbackV1,
                 Some(crate::protocol::ServiceFlags::P2P_V2),
