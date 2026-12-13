@@ -56,6 +56,31 @@ const BLOCK_META_SECTOR_MAGIC: [u8; 4] = *b"ELOM";
 
 const FILTER_META_SECTOR_MAGIC: [u8; 4] = *b"ELOF";
 
+#[derive(Clone, Copy)]
+struct ChainedSectorLayout {
+    magic: [u8; 4],
+    entry_count: u32,
+    payload_len: usize,
+}
+
+const HEADER_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout {
+    magic: HEADER_SECTOR_MAGIC,
+    entry_count: HEADERS_PER_SECTOR as u32,
+    payload_len: HEADERS_PER_SECTOR * crate::block::BLOCK_HEADER_SIZE,
+};
+
+const BLOCK_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout {
+    magic: BLOCK_META_SECTOR_MAGIC,
+    entry_count: BLOCK_METAS_PER_SECTOR as u32,
+    payload_len: BLOCK_METAS_PER_SECTOR * BLOCK_META_ROW_SIZE,
+};
+
+const FILTER_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout {
+    magic: FILTER_META_SECTOR_MAGIC,
+    entry_count: FILTER_METAS_PER_SECTOR_U32,
+    payload_len: FILTER_METAS_PER_SECTOR * FILTER_META_ROW_SIZE,
+};
+
 const SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOS";
 
 pub(crate) const FORMAT_VERSION: u32 = 4;
@@ -2356,45 +2381,39 @@ fn decode_superblock(
     }))
 }
 
-fn encode_header_sector(
+fn encode_chained_sector(
+    layout: ChainedSectorLayout,
     network: crate::chainparams::Network,
     sector_index: u64,
     prev_sector_digest: [u8; DIGEST_SIZE],
-    headers: &[crate::block::BlockHeader],
+    write_payload: impl FnOnce(&mut [u8]),
 ) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(headers.len(), HEADERS_PER_SECTOR);
     if sector_index == 0 {
         assert_eq!(prev_sector_digest, [0; DIGEST_SIZE]);
     }
     let mut sector = Sector::ZERO;
-    sector.0[0..4].copy_from_slice(&HEADER_SECTOR_MAGIC);
+    sector.0[0..4].copy_from_slice(&layout.magic);
     sector.0[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     sector.0[8..12].copy_from_slice(&network.magic());
-    sector.0[12..16].copy_from_slice(&(HEADERS_PER_SECTOR as u32).to_le_bytes());
+    sector.0[12..16].copy_from_slice(&layout.entry_count.to_le_bytes());
     sector.0[16..24].copy_from_slice(&sector_index.to_le_bytes());
     sector.0[24..56].copy_from_slice(&prev_sector_digest);
-    let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
-    for (index, header) in headers.iter().enumerate() {
-        encoded.clear();
-        header.encode(&mut encoded);
-        assert_eq!(encoded.len(), crate::block::BLOCK_HEADER_SIZE);
-        let start = HEADER_SECTOR_HEADER_SIZE + index * crate::block::BLOCK_HEADER_SIZE;
-        sector.0[start..start + crate::block::BLOCK_HEADER_SIZE].copy_from_slice(&encoded);
-    }
+    let payload_end = HEADER_SECTOR_HEADER_SIZE + layout.payload_len;
+    write_payload(&mut sector.0[HEADER_SECTOR_HEADER_SIZE..payload_end]);
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     let digest = sha256_bytes(&sector.0[..body_end]);
     sector.0[body_end..].copy_from_slice(&digest);
     (sector, digest)
 }
 
-fn decode_header_sector(
+fn decode_chained_sector(
+    layout: ChainedSectorLayout,
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &Sector,
-    out_headers: &mut Vec<crate::block::BlockHeader>,
-) -> Option<[u8; DIGEST_SIZE]> {
-    if sector.0[0..4] != HEADER_SECTOR_MAGIC {
+) -> Option<(&[u8], [u8; DIGEST_SIZE])> {
+    if sector.0[0..4] != layout.magic {
         return None;
     }
     let version = u32::from_le_bytes(read_array(&sector.0[4..8]));
@@ -2406,7 +2425,7 @@ fn decode_header_sector(
         return None;
     }
     let count = u32::from_le_bytes(read_array(&sector.0[12..16]));
-    if count as usize != HEADERS_PER_SECTOR {
+    if count != layout.entry_count {
         return None;
     }
     let sector_index = u64::from_le_bytes(read_array(&sector.0[16..24]));
@@ -2417,19 +2436,69 @@ fn decode_header_sector(
     if prev_digest != expected_prev_digest {
         return None;
     }
+    let payload_end = HEADER_SECTOR_HEADER_SIZE + layout.payload_len;
+    let body_end = SECTOR_SIZE - DIGEST_SIZE;
     if !sector.0[56..HEADER_SECTOR_HEADER_SIZE]
         .iter()
         .all(|&byte| byte == 0)
+        || !sector.0[payload_end..body_end]
+            .iter()
+            .all(|&byte| byte == 0)
     {
         return None;
     }
-    let body_end = SECTOR_SIZE - DIGEST_SIZE;
     let stored_digest = read_array::<DIGEST_SIZE>(&sector.0[body_end..]);
-    let computed_digest = sha256_bytes(&sector.0[..body_end]);
-    if computed_digest != stored_digest {
+    if sha256_bytes(&sector.0[..body_end]) != stored_digest {
         return None;
     }
-    let mut slice = &sector.0[HEADER_SECTOR_HEADER_SIZE..body_end];
+    Some((
+        &sector.0[HEADER_SECTOR_HEADER_SIZE..payload_end],
+        stored_digest,
+    ))
+}
+
+fn encode_header_sector(
+    network: crate::chainparams::Network,
+    sector_index: u64,
+    prev_sector_digest: [u8; DIGEST_SIZE],
+    headers: &[crate::block::BlockHeader],
+) -> (Sector, [u8; DIGEST_SIZE]) {
+    assert_eq!(headers.len(), HEADERS_PER_SECTOR);
+    encode_chained_sector(
+        HEADER_SECTOR_LAYOUT,
+        network,
+        sector_index,
+        prev_sector_digest,
+        |payload| {
+            let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
+            for (header, slot) in headers.iter().zip(
+                payload
+                    .as_chunks_mut::<{ crate::block::BLOCK_HEADER_SIZE }>()
+                    .0,
+            ) {
+                encoded.clear();
+                header.encode(&mut encoded);
+                assert_eq!(encoded.len(), crate::block::BLOCK_HEADER_SIZE);
+                slot.copy_from_slice(&encoded);
+            }
+        },
+    )
+}
+
+fn decode_header_sector(
+    network: crate::chainparams::Network,
+    expected_sector_index: u64,
+    expected_prev_digest: [u8; DIGEST_SIZE],
+    sector: &Sector,
+    out_headers: &mut Vec<crate::block::BlockHeader>,
+) -> Option<[u8; DIGEST_SIZE]> {
+    let (mut slice, stored_digest) = decode_chained_sector(
+        HEADER_SECTOR_LAYOUT,
+        network,
+        expected_sector_index,
+        expected_prev_digest,
+        sector,
+    )?;
     for _ in 0..HEADERS_PER_SECTOR {
         let header = crate::block::BlockHeader::decode(&mut slice).ok()?;
         out_headers.push(header);
@@ -2445,24 +2514,20 @@ fn encode_block_meta_sector(
     metas: &[BlockMeta],
 ) -> (Sector, [u8; DIGEST_SIZE]) {
     assert_eq!(metas.len(), BLOCK_METAS_PER_SECTOR);
-    if sector_index == 0 {
-        assert_eq!(prev_sector_digest, [0; DIGEST_SIZE]);
-    }
-    let mut sector = Sector::ZERO;
-    sector.0[0..4].copy_from_slice(&BLOCK_META_SECTOR_MAGIC);
-    sector.0[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    sector.0[8..12].copy_from_slice(&network.magic());
-    sector.0[12..16].copy_from_slice(&(BLOCK_METAS_PER_SECTOR as u32).to_le_bytes());
-    sector.0[16..24].copy_from_slice(&sector_index.to_le_bytes());
-    sector.0[24..56].copy_from_slice(&prev_sector_digest);
-    for (index, meta) in metas.iter().enumerate() {
-        let start = HEADER_SECTOR_HEADER_SIZE + index * BLOCK_META_ROW_SIZE;
-        meta.encode_into(&mut sector.0[start..start + BLOCK_META_ROW_SIZE]);
-    }
-    let body_end = SECTOR_SIZE - DIGEST_SIZE;
-    let digest = sha256_bytes(&sector.0[..body_end]);
-    sector.0[body_end..].copy_from_slice(&digest);
-    (sector, digest)
+    encode_chained_sector(
+        BLOCK_META_SECTOR_LAYOUT,
+        network,
+        sector_index,
+        prev_sector_digest,
+        |payload| {
+            for (meta, slot) in metas
+                .iter()
+                .zip(payload.as_chunks_mut::<BLOCK_META_ROW_SIZE>().0)
+            {
+                meta.encode_into(slot);
+            }
+        },
+    )
 }
 
 fn decode_block_meta_sector(
@@ -2472,45 +2537,15 @@ fn decode_block_meta_sector(
     sector: &Sector,
     out_metas: &mut Vec<BlockMeta>,
 ) -> Option<[u8; DIGEST_SIZE]> {
-    if sector.0[0..4] != BLOCK_META_SECTOR_MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(read_array(&sector.0[4..8]));
-    if version != FORMAT_VERSION {
-        return None;
-    }
-    let network_magic = read_array::<{ crate::chainparams::MAGIC_SIZE }>(&sector.0[8..12]);
-    if network_magic != network.magic() {
-        return None;
-    }
-    let count = u32::from_le_bytes(read_array(&sector.0[12..16]));
-    if count as usize != BLOCK_METAS_PER_SECTOR {
-        return None;
-    }
-    let sector_index = u64::from_le_bytes(read_array(&sector.0[16..24]));
-    if sector_index != expected_sector_index {
-        return None;
-    }
-    let prev_digest = read_array::<DIGEST_SIZE>(&sector.0[24..56]);
-    if prev_digest != expected_prev_digest {
-        return None;
-    }
-    let pad_start = HEADER_SECTOR_HEADER_SIZE + BLOCK_METAS_PER_SECTOR * BLOCK_META_ROW_SIZE;
-    let body_end = SECTOR_SIZE - DIGEST_SIZE;
-    if !sector.0[56..HEADER_SECTOR_HEADER_SIZE]
-        .iter()
-        .all(|&byte| byte == 0)
-        || !sector.0[pad_start..body_end].iter().all(|&byte| byte == 0)
-    {
-        return None;
-    }
-    let stored_digest = read_array::<DIGEST_SIZE>(&sector.0[body_end..]);
-    if sha256_bytes(&sector.0[..body_end]) != stored_digest {
-        return None;
-    }
-    for index in 0..BLOCK_METAS_PER_SECTOR {
-        let start = HEADER_SECTOR_HEADER_SIZE + index * BLOCK_META_ROW_SIZE;
-        let meta = BlockMeta::decode(&sector.0[start..start + BLOCK_META_ROW_SIZE])?;
+    let (payload, stored_digest) = decode_chained_sector(
+        BLOCK_META_SECTOR_LAYOUT,
+        network,
+        expected_sector_index,
+        expected_prev_digest,
+        sector,
+    )?;
+    for row in payload.as_chunks::<BLOCK_META_ROW_SIZE>().0 {
+        let meta = BlockMeta::decode(row)?;
         out_metas.push(meta);
     }
     Some(stored_digest)
@@ -2523,24 +2558,20 @@ fn encode_filter_meta_sector(
     metas: &[FilterMeta],
 ) -> (Sector, [u8; DIGEST_SIZE]) {
     assert_eq!(metas.len(), FILTER_METAS_PER_SECTOR);
-    if sector_index == 0 {
-        assert_eq!(prev_sector_digest, [0; DIGEST_SIZE]);
-    }
-    let mut sector = Sector::ZERO;
-    sector.0[0..4].copy_from_slice(&FILTER_META_SECTOR_MAGIC);
-    sector.0[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    sector.0[8..12].copy_from_slice(&network.magic());
-    sector.0[12..16].copy_from_slice(&FILTER_METAS_PER_SECTOR_U32.to_le_bytes());
-    sector.0[16..24].copy_from_slice(&sector_index.to_le_bytes());
-    sector.0[24..56].copy_from_slice(&prev_sector_digest);
-    for (index, meta) in metas.iter().enumerate() {
-        let start = HEADER_SECTOR_HEADER_SIZE + index * FILTER_META_ROW_SIZE;
-        meta.encode_into(&mut sector.0[start..start + FILTER_META_ROW_SIZE]);
-    }
-    let body_end = SECTOR_SIZE - DIGEST_SIZE;
-    let digest = sha256_bytes(&sector.0[..body_end]);
-    sector.0[body_end..].copy_from_slice(&digest);
-    (sector, digest)
+    encode_chained_sector(
+        FILTER_META_SECTOR_LAYOUT,
+        network,
+        sector_index,
+        prev_sector_digest,
+        |payload| {
+            for (meta, slot) in metas
+                .iter()
+                .zip(payload.as_chunks_mut::<FILTER_META_ROW_SIZE>().0)
+            {
+                meta.encode_into(slot);
+            }
+        },
+    )
 }
 
 fn decode_filter_meta_sector(
@@ -2550,45 +2581,15 @@ fn decode_filter_meta_sector(
     sector: &Sector,
     out_metas: &mut Vec<FilterMeta>,
 ) -> Option<[u8; DIGEST_SIZE]> {
-    if sector.0[0..4] != FILTER_META_SECTOR_MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(read_array(&sector.0[4..8]));
-    if version != FORMAT_VERSION {
-        return None;
-    }
-    let network_magic = read_array::<{ crate::chainparams::MAGIC_SIZE }>(&sector.0[8..12]);
-    if network_magic != network.magic() {
-        return None;
-    }
-    let count = u32::from_le_bytes(read_array(&sector.0[12..16]));
-    if count as usize != FILTER_METAS_PER_SECTOR {
-        return None;
-    }
-    let sector_index = u64::from_le_bytes(read_array(&sector.0[16..24]));
-    if sector_index != expected_sector_index {
-        return None;
-    }
-    let prev_digest = read_array::<DIGEST_SIZE>(&sector.0[24..56]);
-    if prev_digest != expected_prev_digest {
-        return None;
-    }
-    let pad_start = HEADER_SECTOR_HEADER_SIZE + FILTER_METAS_PER_SECTOR * FILTER_META_ROW_SIZE;
-    let body_end = SECTOR_SIZE - DIGEST_SIZE;
-    if !sector.0[56..HEADER_SECTOR_HEADER_SIZE]
-        .iter()
-        .all(|&byte| byte == 0)
-        || !sector.0[pad_start..body_end].iter().all(|&byte| byte == 0)
-    {
-        return None;
-    }
-    let stored_digest = read_array::<DIGEST_SIZE>(&sector.0[body_end..]);
-    if sha256_bytes(&sector.0[..body_end]) != stored_digest {
-        return None;
-    }
-    for index in 0..FILTER_METAS_PER_SECTOR {
-        let start = HEADER_SECTOR_HEADER_SIZE + index * FILTER_META_ROW_SIZE;
-        let meta = FilterMeta::decode(&sector.0[start..start + FILTER_META_ROW_SIZE])?;
+    let (payload, stored_digest) = decode_chained_sector(
+        FILTER_META_SECTOR_LAYOUT,
+        network,
+        expected_sector_index,
+        expected_prev_digest,
+        sector,
+    )?;
+    for row in payload.as_chunks::<FILTER_META_ROW_SIZE>().0 {
+        let meta = FilterMeta::decode(row)?;
         out_metas.push(meta);
     }
     Some(stored_digest)
