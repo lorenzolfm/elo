@@ -1138,6 +1138,8 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
             .join("rev00000.dat")
             .exists()
     );
+    assert!(!datadir.0.join("regtest").join("filter_meta").exists());
+    assert!(!datadir.0.join("regtest").join("filters").exists());
 
     {
         let mut elo = Elo::start_with(&[
@@ -1854,6 +1856,149 @@ fn hex_bytes(bytes: &[u8]) -> String {
         write!(out, "{byte:02x}").unwrap();
     }
     out
+}
+
+#[test]
+fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_reorg() {
+    let bitcoind = Bitcoind::start_with(&["-blockfilterindex=1"]);
+    let peer = bitcoind.peer.to_string();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--blockfilterindex", "regtest", &peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", hash_1.trim_end()]);
+    let cb1_txid = array_string(&block_1, "tx", 0);
+
+    let desc_info = bitcoind.cli(&[
+        "getdescriptorinfo",
+        "wpkh(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)",
+    ]);
+    let descriptor = string_field(&desc_info, "descriptor");
+    let derived = bitcoind.cli(&["deriveaddresses", descriptor]);
+    let (_, rest) = derived.split_once('"').unwrap();
+    let spend_address = rest.split_once('"').unwrap().0;
+    let inputs = format!("[{{\"txid\":\"{cb1_txid}\",\"vout\":0}}]");
+    let outputs = format!("[{{\"data\":\"deadbeef\"}},{{\"{spend_address}\":49.999}}]");
+    let raw_tx = bitcoind.cli(&["createrawtransaction", &inputs, &outputs]);
+    let txs_arg = format!("[\"{}\"]", raw_tx.trim_end());
+    bitcoind.cli(&["generateblock", "raw(53)", &txs_arg]);
+    bitcoind.cli(&["generatetodescriptor", "2", "raw(54)"]);
+    let hash_105 = bitcoind.cli(&["getblockhash", "105"]);
+    let hash_105 = hash_105.trim_end();
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-blockfilter-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let _ = elo.tip_at(bitcoind.peer, 105, hash_105);
+        for expected_height in 1..=105 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
+                bitcoind.peer
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+    assert!(!datadir.0.join("regtest").join("filter_meta").exists());
+    assert!(!datadir.0.join("regtest").join("filters").exists());
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--blockfilterindex",
+            "regtest",
+            &peer,
+        ]);
+        let _ = elo.tip_at(bitcoind.peer, 105, hash_105);
+        let _ = elo.index_at("blockfilter", 105);
+        assert!(datadir.0.join("regtest").join("filter_meta").exists());
+        assert!(
+            datadir
+                .0
+                .join("regtest")
+                .join("filters")
+                .join("fltr00000.dat")
+                .exists()
+        );
+
+        let stale_104 = bitcoind.cli(&["getblockhash", "104"]);
+        bitcoind.cli(&["invalidateblock", stale_104.trim_end()]);
+        bitcoind.cli(&["generatetodescriptor", "3", "raw(55)"]);
+        let hash_106 = bitcoind.cli(&["getblockhash", "106"]);
+        let hash_106 = hash_106.trim_end();
+        let _ = elo.tip_at(bitcoind.peer, 106, hash_106);
+        for expected_height in 104..=106 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let prefix = format!(
+                "level=info event=block peer={} height={expected_height} ",
+                bitcoind.peer
+            );
+            assert!(line.starts_with(&prefix), "{line}");
+        }
+        let _ = elo.index_at("blockfilter", 106);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let chain = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &datadir.0.join("regtest"),
+        now,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chain.filter_height(), Some(106));
+    for height in 0..=106 {
+        let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+        let block_hash = block_hash.trim_end();
+        let rpc_filter = bitcoind.cli(&["getblockfilter", block_hash, "basic"]);
+        let expected_filter = string_field(&rpc_filter, "filter");
+        let expected_header = string_field(&rpc_filter, "header");
+
+        let stored = chain
+            .read_block_filter(height)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing filter at height {height}"));
+        assert_eq!(
+            stored.block_hash_display().to_string(),
+            block_hash,
+            "height {height}"
+        );
+        assert_eq!(
+            hex_bytes(stored.bytes()),
+            expected_filter,
+            "filter mismatch at height {height}"
+        );
+        assert_eq!(
+            stored.filter_header_display().to_string(),
+            expected_header,
+            "filter header mismatch at height {height}"
+        );
+    }
 }
 
 fn bytes_to_display_hex(bytes: &[u8; 32]) -> String {
@@ -2988,6 +3133,26 @@ impl Elo {
                 tip_height(&tip) < height,
                 "elo logged a tip at or past {prefix}: {tip}"
             );
+        }
+    }
+
+    fn index_at(&self, name: &str, height: u32) -> String {
+        let expected = format!("level=info event=index name={name} height={height}");
+        if self.events("index").iter().any(|line| line == &expected) {
+            return expected;
+        }
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        loop {
+            let Some(line) = self.event_by("index", deadline) else {
+                panic!(
+                    "elo logged no index event {expected} within {} s: {:?}",
+                    SYNC_TIMEOUT.as_secs(),
+                    self.read.borrow()
+                )
+            };
+            if line == expected {
+                return line;
+            }
         }
     }
 

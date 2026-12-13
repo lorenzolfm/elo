@@ -8,6 +8,7 @@ pub mod chainparams;
 mod grid;
 mod headerssync;
 mod http;
+pub mod index;
 mod json;
 pub mod logging;
 mod merkle;

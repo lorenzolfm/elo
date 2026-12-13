@@ -136,6 +136,8 @@ pub(crate) enum ReadStoredBlockError {
     ReadFailed,
 }
 
+const CHANGE_WAKERS_MAX: usize = 16;
+
 #[derive(Debug)]
 struct ChainInner {
     id: ChainId,
@@ -151,6 +153,8 @@ struct ChainInner {
     assume_valid: AssumeValidState,
     work_min: crate::pow::Work,
     store: Option<crate::storage::HeaderStore>,
+    change_generation: u64,
+    change_wakers: Vec<std::task::Waker>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,6 +370,22 @@ impl Chain {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn replace_store_for_test(&mut self, store: crate::storage::HeaderStore) {
+        self.inner.borrow_mut().store = Some(store);
+    }
+
+    pub fn filter_height(&self) -> Option<usize> {
+        self.inner.borrow().filter_height()
+    }
+
+    pub fn read_block_filter(
+        &self,
+        height: usize,
+    ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
+        self.inner.borrow().read_block_filter(height)
+    }
+
     fn open_with_storage_work_min(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -547,6 +567,67 @@ impl ChainView {
     ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
         self.inner.borrow().read_block(hash)
     }
+
+    pub(crate) fn network(&self) -> crate::chainparams::Network {
+        self.inner.borrow().network()
+    }
+
+    pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
+        self.inner
+            .borrow()
+            .store
+            .as_ref()
+            .map(crate::storage::HeaderStore::blocks_height)
+    }
+
+    pub(crate) fn committed_block_hash(
+        &self,
+        height: usize,
+    ) -> Option<bitcoin_hashes::sha256d::Hash> {
+        let inner = self.inner.borrow();
+        let store = inner.store.as_ref()?;
+        (height <= store.blocks_height()).then(|| inner.header_at(height).hash())
+    }
+
+    pub(crate) fn change_generation(&self) -> u64 {
+        self.inner.borrow().change_generation
+    }
+
+    pub(crate) async fn wait_change(&self, seen_generation: u64) {
+        std::future::poll_fn(|context| {
+            let mut inner = self.inner.borrow_mut();
+            if inner.change_generation != seen_generation {
+                return std::task::Poll::Ready(());
+            }
+            let waker = context.waker();
+            if !inner
+                .change_wakers
+                .iter()
+                .any(|existing| existing.will_wake(waker))
+            {
+                assert!(inner.change_wakers.len() < CHANGE_WAKERS_MAX);
+                inner.change_wakers.push(waker.clone());
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+
+    pub(crate) fn with_store<R>(
+        &self,
+        f: impl FnOnce(&crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        let inner = self.inner.borrow();
+        inner.store.as_ref().map(f)
+    }
+
+    pub(crate) fn with_store_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        let mut inner = self.inner.borrow_mut();
+        inner.store.as_mut().map(f)
+    }
 }
 
 impl ChainInner {
@@ -692,7 +773,72 @@ impl ChainInner {
             assume_valid,
             work_min,
             store: None,
+            change_generation: 0,
+            change_wakers: Vec::new(),
         }
+    }
+
+    fn notify_change(&mut self) {
+        self.change_generation = self.change_generation.wrapping_add(1);
+        for waker in self.change_wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    fn filter_height(&self) -> Option<usize> {
+        let store = self.store.as_ref()?;
+        let tip = store.filter_tip()?;
+        (tip.height <= self.connected_height()
+            && self.header_at(tip.height).hash() == tip.block_hash)
+            .then_some(tip.height)
+    }
+
+    fn read_block_filter(
+        &self,
+        height: usize,
+    ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        if height > self.connected_height() || height >= store.filter_count() {
+            return Ok(None);
+        }
+        let meta = match store.filter_meta(height) {
+            Ok(meta) => meta,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptFilterMeta { height },
+                ));
+            }
+        };
+        let expected_hash = self.header_at(height).hash();
+        if meta.block_hash != *expected_hash.as_byte_array() {
+            return Ok(None);
+        }
+        let bytes = match store.read_filter_payload(&meta) {
+            Ok(bytes) => bytes,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptFilter { height },
+                ));
+            }
+        };
+        Ok(Some(crate::index::StoredFilter {
+            block_hash: expected_hash,
+            filter_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(meta.filter_hash),
+            filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(meta.filter_header),
+            bytes,
+        }))
     }
 
     pub(crate) fn restart_if_below(
@@ -731,9 +877,14 @@ impl ChainInner {
                 &mut self.script_pool,
                 crate::script_pool::ScriptPool::single_thread(),
             );
+            let change_generation = self.change_generation;
+            let change_wakers = std::mem::take(&mut self.change_wakers);
             *self =
                 ChainInner::from_id(self.id, network, assume_valid, stored_work_min, script_pool);
             self.store = store;
+            self.change_generation = change_generation;
+            self.change_wakers = change_wakers;
+            self.notify_change();
         }
         Ok(())
     }
@@ -988,6 +1139,7 @@ impl ChainInner {
             self.utxo.best_block(),
             self.header_at(self.utxo.height()).hash()
         );
+        self.notify_change();
         Ok(Extended::Reorged { full, fork_height })
     }
 
@@ -1432,6 +1584,7 @@ impl ChainInner {
         assert!(
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
         );
+        self.notify_change();
         Ok((first_connected, rest_connected))
     }
 
@@ -2325,6 +2478,8 @@ mod tests {
             assume_valid: super::AssumeValidState::from_config(network.default_assume_valid()),
             work_min: crate::pow::chain_work_min(network),
             store: None,
+            change_generation: 0,
+            change_wakers: Vec::new(),
         })
     }
 
@@ -4799,7 +4954,9 @@ mod tests {
         let sb_bytes = old_disk.durable_bytes_mut(crate::storage::FileId::Superblock);
         let body_end = crate::storage::SECTOR_SIZE - 32;
         for copy in 0..4usize {
-            let offset = copy * 3 * crate::storage::SECTOR_SIZE;
+            let offset = copy
+                * (crate::storage::SUPERBLOCK_COPY_SECTORS as usize)
+                * crate::storage::SECTOR_SIZE;
             if sb_bytes.len() >= offset + crate::storage::SECTOR_SIZE {
                 let sector = &mut sb_bytes[offset..offset + crate::storage::SECTOR_SIZE];
                 if &sector[0..4] == b"ELOS" {
@@ -4820,13 +4977,16 @@ mod tests {
         assert_eq!(
             open_err,
             crate::storage::OpenError::UnsupportedFormatVersion {
-                expected: 2,
+                expected: crate::storage::FORMAT_VERSION,
                 found: 1,
             }
         );
         assert_eq!(
             open_err.to_string(),
-            "data directory has format version 1, expected 2"
+            format!(
+                "data directory has format version 1, expected {}",
+                crate::storage::FORMAT_VERSION
+            )
         );
     }
 

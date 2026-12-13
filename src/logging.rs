@@ -39,6 +39,10 @@ pub enum Event<'a> {
     Rpc {
         address: std::net::SocketAddr,
     },
+    Index {
+        name: &'static str,
+        height: usize,
+    },
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -71,6 +75,7 @@ impl Event<'_> {
             Event::Block { .. } => "block",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
+            Event::Index { .. } => "index",
             Event::End { .. } => "end",
         }
     }
@@ -81,7 +86,8 @@ impl Event<'_> {
             | Event::Tip { .. }
             | Event::Block { .. }
             | Event::Metrics { .. }
-            | Event::Rpc { .. } => Level::Info,
+            | Event::Rpc { .. }
+            | Event::Index { .. } => Level::Info,
             Event::End { .. } => Level::Warn,
         }
     }
@@ -117,6 +123,10 @@ impl Event<'_> {
             }
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address } => line.field("address", address),
+            Event::Index { name, height } => {
+                line.field("name", name);
+                line.field("height", height);
+            }
             Event::End {
                 destination,
                 reason,
@@ -462,6 +472,13 @@ mod tests {
             (
                 super::Event::Rpc { address: PEER },
                 "level=info event=rpc address=127.0.0.1:18444",
+            ),
+            (
+                super::Event::Index {
+                    name: "blockfilter",
+                    height: 7,
+                },
+                "level=info event=index name=blockfilter height=7",
             ),
             (
                 super::Event::End {
