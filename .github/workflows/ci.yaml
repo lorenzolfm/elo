@@ -212,10 +212,10 @@ jobs:
             fallback = true
 
       - name: audit Cargo.lock
-        run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo audit --deny yanked --file Cargo.lock
+        run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --deny yanked --file Cargo.lock
 
       - name: audit fuzz/Cargo.lock
-        run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo audit --deny yanked --file fuzz/Cargo.lock
+        run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --deny yanked --file fuzz/Cargo.lock
 
   mutants-plan:
     name: mutants plan
