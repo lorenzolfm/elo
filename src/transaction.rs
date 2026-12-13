@@ -1211,7 +1211,6 @@ impl Transaction {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }

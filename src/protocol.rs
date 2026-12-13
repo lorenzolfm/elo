@@ -673,7 +673,7 @@ impl Encode for NotFound {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -781,7 +781,7 @@ pub(crate) enum CompactScriptPubKey {
 )]
 impl CompactScriptPubKey {
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -868,7 +868,7 @@ pub(crate) struct CompactLeafData {
 
 impl CompactLeafData {
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1046,7 +1046,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1079,7 +1079,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1101,7 +1101,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1112,7 +1112,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1123,7 +1123,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1134,7 +1134,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1145,7 +1145,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1156,7 +1156,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1167,7 +1167,7 @@ impl GetUtreexoProof {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1354,7 +1354,7 @@ pub(crate) struct UtreexoProofMessage {
 
 impl UtreexoProofMessage {
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1399,7 +1399,7 @@ impl UtreexoProofMessage {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1410,7 +1410,7 @@ impl UtreexoProofMessage {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1421,7 +1421,7 @@ impl UtreexoProofMessage {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"
@@ -1432,7 +1432,7 @@ impl UtreexoProofMessage {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(
             dead_code,
             reason = "wired to bridge serving in follow-up slices of #123"

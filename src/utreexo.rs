@@ -277,7 +277,7 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8; SHA512_BLOCK_SIZE]) {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge consumer in follow-up slices of #123"
@@ -315,7 +315,7 @@ pub(crate) fn sha512_256(data: &[u8]) -> Hash {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge consumer in follow-up slices of #123"
@@ -351,7 +351,7 @@ const fn row_ancestors_max(targets_count: usize, nodes_log2: u8) -> usize {
     }
 }
 
-fn forest_rows(num_leaves: u64) -> u8 {
+pub(crate) fn forest_rows(num_leaves: u64) -> u8 {
     assert!(num_leaves <= LEAVES_MAX);
     if num_leaves <= 1 {
         0
@@ -368,7 +368,7 @@ pub(crate) const fn max_position_count(rows: u8) -> u64 {
     (1u64 << (rows + 1)) - 1
 }
 
-fn row_offset(row: u8, rows: u8) -> u64 {
+pub(crate) fn row_offset(row: u8, rows: u8) -> u64 {
     assert!(row <= rows);
     assert!(rows <= FOREST_ROWS_MAX);
     (1u64 << (rows + 1)) - (1u64 << (rows + 1 - row))
@@ -382,7 +382,7 @@ fn detect_row(pos: u64, rows: u8) -> u8 {
     row
 }
 
-fn pos_to_row_col(pos: u64, num_leaves: u64) -> Option<(u8, u64)> {
+pub(crate) fn pos_to_row_col(pos: u64, num_leaves: u64) -> Option<(u8, u64)> {
     assert!(num_leaves <= LEAVES_MAX);
     if num_leaves == 0 {
         return None;
@@ -400,7 +400,7 @@ fn pos_to_row_col(pos: u64, num_leaves: u64) -> Option<(u8, u64)> {
     }
 }
 
-fn row_col_to_pos(row: u8, col: u64, rows: u8) -> u64 {
+pub(crate) fn row_col_to_pos(row: u8, col: u64, rows: u8) -> u64 {
     assert!(row <= rows);
     assert!(rows <= FOREST_ROWS_MAX);
     assert!(col < (1u64 << (rows - row)));
@@ -409,7 +409,7 @@ fn row_col_to_pos(row: u8, col: u64, rows: u8) -> u64 {
     pos
 }
 
-fn parent_pos(pos: u64, rows: u8) -> u64 {
+pub(crate) fn parent_pos(pos: u64, rows: u8) -> u64 {
     assert!(rows <= FOREST_ROWS_MAX);
     assert!(pos < max_position_count(rows));
     assert!(detect_row(pos, rows) < rows);
@@ -425,7 +425,7 @@ fn left_child_pos(pos: u64, rows: u8) -> u64 {
     left
 }
 
-fn check_add_capacity(num_leaves: u64, adds_len: usize) -> Result<u64, Error> {
+pub(crate) fn check_add_capacity(num_leaves: u64, adds_len: usize) -> Result<u64, Error> {
     assert!(num_leaves <= LEAVES_MAX);
     let adds_u64 = u64::try_from(adds_len).expect("adds length fits in u64");
     match num_leaves.checked_add(adds_u64) {
@@ -434,7 +434,7 @@ fn check_add_capacity(num_leaves: u64, adds_len: usize) -> Result<u64, Error> {
     }
 }
 
-fn root_position(num_leaves: u64, row: u8, rows: u8) -> u64 {
+pub(crate) fn root_position(num_leaves: u64, row: u8, rows: u8) -> u64 {
     assert!(num_leaves <= LEAVES_MAX);
     assert!(row <= rows);
     assert_eq!((num_leaves >> row) & 1, 1);
@@ -448,7 +448,7 @@ fn root_index_for_row(num_leaves: u64, row: u8) -> usize {
     usize::try_from((num_leaves >> (row + 1)).count_ones()).expect("root index fits in usize")
 }
 
-fn root_count_for_leaves(num_leaves: u64) -> usize {
+pub(crate) fn root_count_for_leaves(num_leaves: u64) -> usize {
     assert!(num_leaves <= LEAVES_MAX);
     usize::try_from(num_leaves.count_ones()).expect("root count fits in usize")
 }
@@ -478,7 +478,7 @@ fn validate_proof_hash_count(targets_count: usize, hashes_count: usize) -> Resul
     Ok(())
 }
 
-fn validate_strictly_increasing(targets: &[u64]) -> Result<(), Error> {
+pub(crate) fn validate_strictly_increasing(targets: &[u64]) -> Result<(), Error> {
     let mut prev: Option<u64> = None;
     for &pos in targets {
         if let Some(previous) = prev
@@ -491,7 +491,7 @@ fn validate_strictly_increasing(targets: &[u64]) -> Result<(), Error> {
     Ok(())
 }
 
-fn merge_sorted_pos_values<T>(
+pub(crate) fn merge_sorted_pos_values<T>(
     left: Vec<(u64, T)>,
     right: Vec<(u64, T)>,
 ) -> Result<Vec<(u64, T)>, Error> {
