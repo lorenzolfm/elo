@@ -361,7 +361,7 @@ async fn node(
     let mut next_peer_id: u64 = 0;
     loop {
         let destination = match anchors.dial_first.next() {
-            Some(anchor) => std::borrow::Cow::Owned(elo::net::Destination::Address(anchor)),
+            Some(anchor) => std::borrow::Cow::Owned(elo::net::Destination::Anchor(anchor)),
             None => source.destination(),
         };
         let end = match signals
@@ -514,7 +514,8 @@ impl End {
                 | elo::net::RunError::Io(_)
                 | elo::net::RunError::Closed
                 | elo::net::RunError::Transport(_)
-                | elo::net::RunError::NetProcessing(_),
+                | elo::net::RunError::NetProcessing(_)
+                | elo::net::RunError::Addr(_),
             ) => true,
         }
     }

@@ -50,6 +50,9 @@ message_types! {
     INV = "inv",
     GETDATA = "getdata",
     BLOCK = "block",
+    ADDR = "addr",
+    ADDRV2 = "addrv2",
+    GETADDR = "getaddr",
 }
 
 impl MessageType {

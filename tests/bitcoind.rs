@@ -880,6 +880,51 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
 }
 
 #[test]
+fn getaddr_to_bitcoind_gets_23_percent_of_its_addresses_under_the_rate_limit() {
+    let bitcoind = Bitcoind::start_with(&["-discover=0"]);
+    let mut added = 0;
+    for first in [
+        1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    ] {
+        let result = bitcoind.cli(&["addpeeraddress", &format!("{first}.{first}.0.1"), "8333"]);
+        if result.contains("\"success\": true") {
+            added += 1;
+        }
+    }
+    let expected = added * 23 / 100;
+    assert!(expected >= 3, "{added}");
+    let peer = bitcoind.peer.to_string();
+    let elo = Elo::start_with(&["--metrics", "127.0.0.1:0", "regtest", &peer]);
+    let listen = elo.event("metrics", SYNC_TIMEOUT);
+    let address: std::net::SocketAddr = listen
+        .strip_prefix("level=info event=metrics address=")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let accepted = format!("elo_peer_addresses_total{{outcome=\"accepted\"}} {expected}\n");
+    let start = std::time::Instant::now();
+    let metrics = loop {
+        let metrics = scrape(address);
+        if metrics.contains(&accepted) {
+            break metrics;
+        }
+        assert!(start.elapsed() < SYNC_TIMEOUT, "{accepted}: {metrics}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    for line in [
+        "elo_peer_addresses_total{outcome=\"rate_limited\"} 0\n",
+        "elo_peer_sent_messages_total{command=\"sendaddrv2\"} 1\n",
+        "elo_peer_sent_messages_total{command=\"getaddr\"} 1\n",
+        "elo_peer_received_messages_total{command=\"addrv2\"} 1\n",
+        "elo_peer_received_messages_total{command=\"addr\"} 0\n",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
+    assert!(elo.events("end").is_empty());
+}
+
+#[test]
 fn metrics_address_in_use_exits_with_1() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap().to_string();
@@ -3214,7 +3259,7 @@ fn pong_from(bitcoind: &Bitcoind, elo: &Elo, ends: usize) {
     assert_eq!(all.len(), ends, "elo ended the connection: {all:?}");
 }
 
-const COMMANDS: [&str; 12] = [
+const COMMANDS: [&str; 15] = [
     "version",
     "verack",
     "ping",
@@ -3227,6 +3272,9 @@ const COMMANDS: [&str; 12] = [
     "inv",
     "getdata",
     "block",
+    "addr",
+    "addrv2",
+    "getaddr",
 ];
 
 fn per_message_bytes(bitcoind: &Bitcoind, field: &str) -> Vec<(String, u64)> {

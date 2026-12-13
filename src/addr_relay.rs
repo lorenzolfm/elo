@@ -1,0 +1,529 @@
+use crate::serialize::Decode;
+
+const BIP155_ADDRESS_LENGTH_MAX: usize = 512;
+
+const NETWORK_IPV4: u8 = 1;
+const NETWORK_IPV6: u8 = 2;
+const NETWORK_TORV3: u8 = 4;
+const NETWORK_I2P: u8 = 5;
+const NETWORK_CJDNS: u8 = 6;
+
+const TORV3_LENGTH: usize = 32;
+const I2P_LENGTH: usize = 32;
+const CJDNS_LENGTH: usize = 16;
+
+const IPV4_IN_IPV6_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+
+const ADDRESS_COST_TENTHS: u64 = 10;
+
+const REFILL_TENTHS_PER_SECOND: u64 = 1;
+
+const TOKENS_TENTHS_MAX: u64 = 10_000;
+
+const _: () = assert!(usize::BITS <= u64::BITS);
+const _: () =
+    assert!(TOKENS_TENTHS_MAX == crate::p2p_bounds::ADDR_COUNT_MAX as u64 * ADDRESS_COST_TENTHS);
+const _: () = assert!(REFILL_TENTHS_PER_SECOND * 10 == ADDRESS_COST_TENTHS);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddrError {
+    Payload(crate::serialize::Error),
+    TooMany(usize),
+    AddressTooLong(usize),
+    AddressLength { network: u8, length: usize },
+}
+
+impl std::fmt::Display for AddrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AddrError::Payload(error) => write!(f, "addr payload: {error}"),
+            AddrError::TooMany(count) => write!(
+                f,
+                "{count} addresses, more than {}",
+                crate::p2p_bounds::ADDR_COUNT_MAX
+            ),
+            AddrError::AddressTooLong(length) => write!(
+                f,
+                "an address of {length} bytes, more than {BIP155_ADDRESS_LENGTH_MAX}"
+            ),
+            AddrError::AddressLength { network, length } => {
+                write!(f, "an address of network {network} with {length} bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AddrError {}
+
+#[derive(Debug)]
+pub(crate) struct Received {
+    accepted: Vec<std::net::SocketAddr>,
+    rate_limited: usize,
+}
+
+impl Received {
+    pub(crate) fn accepted(&self) -> &[std::net::SocketAddr] {
+        &self.accepted
+    }
+
+    pub(crate) fn rate_limited(&self) -> usize {
+        self.rate_limited
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AddrBucket {
+    tokens_tenths: u64,
+    updated: u64,
+}
+
+impl AddrBucket {
+    pub(crate) fn getaddr_sent(now: u64) -> AddrBucket {
+        AddrBucket {
+            tokens_tenths: ADDRESS_COST_TENTHS + TOKENS_TENTHS_MAX,
+            updated: now,
+        }
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        message: &crate::transport::Message,
+        now: u64,
+    ) -> Result<Received, AddrError> {
+        let mut input = message.payload();
+        let mut accepted = if message.msg_type() == crate::protocol::ADDRV2 {
+            decode_v2(&mut input)?
+        } else {
+            assert_eq!(message.msg_type(), crate::protocol::ADDR);
+            decode_v1(&mut input)?
+        };
+        assert!(accepted.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
+
+        let elapsed = now.saturating_sub(self.updated);
+        let refilled = self
+            .tokens_tenths
+            .saturating_add(elapsed.saturating_mul(REFILL_TENTHS_PER_SECOND))
+            .min(TOKENS_TENTHS_MAX);
+        self.tokens_tenths = self.tokens_tenths.max(refilled);
+        self.updated = self.updated.max(now);
+
+        let mut kept = 0;
+        while kept < accepted.len() && self.tokens_tenths >= ADDRESS_COST_TENTHS {
+            self.tokens_tenths -= ADDRESS_COST_TENTHS;
+            kept += 1;
+        }
+        let rate_limited = accepted.len() - kept;
+        accepted.truncate(kept);
+        assert!(self.tokens_tenths <= ADDRESS_COST_TENTHS + TOKENS_TENTHS_MAX);
+        Ok(Received {
+            accepted,
+            rate_limited,
+        })
+    }
+}
+
+pub(crate) fn is_addr(msg_type: crate::protocol::MessageType) -> bool {
+    msg_type == crate::protocol::ADDR || msg_type == crate::protocol::ADDRV2
+}
+
+fn read_count(input: &mut &[u8]) -> Result<usize, AddrError> {
+    let count = crate::serialize::read_compact_size(input).map_err(AddrError::Payload)?;
+    match crate::p2p_bounds::check_addr_count(count) {
+        Ok(()) => Ok(count),
+        Err(_) => Err(AddrError::TooMany(count)),
+    }
+}
+
+fn read_port(input: &mut &[u8]) -> Result<u16, AddrError> {
+    let port = <[u8; 2]>::decode(input).map_err(AddrError::Payload)?;
+    Ok(u16::from_be_bytes(port))
+}
+
+fn decode_v1(input: &mut &[u8]) -> Result<Vec<std::net::SocketAddr>, AddrError> {
+    let count = read_count(input)?;
+    let mut addresses = Vec::with_capacity(count);
+    for _ in 0..count {
+        u32::decode(input).map_err(AddrError::Payload)?;
+        u64::decode(input).map_err(AddrError::Payload)?;
+        let ip = <[u8; 16]>::decode(input).map_err(AddrError::Payload)?;
+        let port = read_port(input)?;
+        let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)).to_canonical();
+        addresses.push(std::net::SocketAddr::new(ip, port));
+    }
+    Ok(addresses)
+}
+
+fn decode_v2(input: &mut &[u8]) -> Result<Vec<std::net::SocketAddr>, AddrError> {
+    let count = read_count(input)?;
+    let mut addresses = Vec::with_capacity(count);
+    for _ in 0..count {
+        u32::decode(input).map_err(AddrError::Payload)?;
+        crate::serialize::read_compact_u64(input).map_err(AddrError::Payload)?;
+        let network = u8::decode(input).map_err(AddrError::Payload)?;
+        let length = crate::serialize::read_compact_size(input).map_err(AddrError::Payload)?;
+        if length > BIP155_ADDRESS_LENGTH_MAX {
+            return Err(AddrError::AddressTooLong(length));
+        }
+        let (bytes, rest) = input
+            .split_at_checked(length)
+            .ok_or(AddrError::Payload(crate::serialize::Error::UnexpectedEnd))?;
+        *input = rest;
+        let port = read_port(input)?;
+        let ip = match network {
+            NETWORK_IPV4 => match *bytes {
+                [a, b, c, d] => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))),
+                _ => return Err(AddrError::AddressLength { network, length }),
+            },
+            NETWORK_IPV6 => match <[u8; 16]>::try_from(bytes) {
+                Ok(octets) if octets[..12] == IPV4_IN_IPV6_PREFIX => None,
+                Ok(octets) => Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))),
+                Err(_) => return Err(AddrError::AddressLength { network, length }),
+            },
+            NETWORK_TORV3 if length == TORV3_LENGTH => None,
+            NETWORK_I2P if length == I2P_LENGTH => None,
+            NETWORK_CJDNS if length == CJDNS_LENGTH => None,
+            NETWORK_TORV3 | NETWORK_I2P | NETWORK_CJDNS => {
+                return Err(AddrError::AddressLength { network, length });
+            }
+            _ => None,
+        };
+        if let Some(ip) = ip {
+            addresses.push(std::net::SocketAddr::new(ip, port));
+        }
+    }
+    Ok(addresses)
+}
+
+#[cfg(test)]
+mod tests {
+    const ADDR_V1_CORE_HEX: &str = concat!(
+        "03",
+        "61bc6649",
+        "0000000000000000",
+        "00000000000000000000000000000001",
+        "0000",
+        "79627683",
+        "0100000000000000",
+        "00000000000000000000000000000001",
+        "00f1",
+        "ffffffff",
+        "4804000000000000",
+        "00000000000000000000000000000001",
+        "f1f2",
+    );
+
+    const ADDR_V2_CORE_HEX: &str = concat!(
+        "03",
+        "61bc6649",
+        "00",
+        "02",
+        "10",
+        "00000000000000000000000000000001",
+        "0000",
+        "79627683",
+        "01",
+        "02",
+        "10",
+        "00000000000000000000000000000001",
+        "00f1",
+        "ffffffff",
+        "fd4804",
+        "02",
+        "10",
+        "00000000000000000000000000000001",
+        "f1f2",
+    );
+
+    fn message(
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> crate::transport::Message {
+        let network = crate::chainparams::Network::Regtest;
+        let frame = crate::transport::encode(network, msg_type, payload);
+        let (header, payload) = frame.split_first_chunk().unwrap();
+        let header = crate::transport::decode_header(network, header).unwrap();
+        crate::transport::check_payload(header, payload.to_vec()).unwrap()
+    }
+
+    fn localhost(port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+    }
+
+    fn v4(last: u8) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([198, 51, 100, last], 8333))
+    }
+
+    fn v1_entry(address: std::net::SocketAddr) -> Vec<u8> {
+        let ip = match address.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            std::net::IpAddr::V6(ip) => ip,
+        };
+        let mut entry = Vec::new();
+        entry.extend(0x4966_bc61_u32.to_le_bytes());
+        entry.extend(1_u64.to_le_bytes());
+        entry.extend(ip.octets());
+        entry.extend(address.port().to_be_bytes());
+        entry
+    }
+
+    fn v1_payload(addresses: &[std::net::SocketAddr]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(&mut payload, addresses.len());
+        for address in addresses {
+            payload.extend(v1_entry(*address));
+        }
+        payload
+    }
+
+    fn v2_entry(network: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut entry = Vec::new();
+        entry.extend(0x4966_bc61_u32.to_le_bytes());
+        entry.push(1);
+        entry.push(network);
+        crate::serialize::write_compact_size(&mut entry, bytes.len());
+        entry.extend(bytes);
+        entry.extend(8333_u16.to_be_bytes());
+        entry
+    }
+
+    fn v2_payload(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(&mut payload, entries.len());
+        for entry in entries {
+            payload.extend(entry);
+        }
+        payload
+    }
+
+    fn receive_at(
+        bucket: &mut super::AddrBucket,
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<super::Received, super::AddrError> {
+        bucket.receive(&message(msg_type, payload), now)
+    }
+
+    fn accept_all(
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> Result<Vec<std::net::SocketAddr>, super::AddrError> {
+        let mut bucket = super::AddrBucket {
+            tokens_tenths: super::TOKENS_TENTHS_MAX,
+            updated: 0,
+        };
+        let received = receive_at(&mut bucket, msg_type, payload, 0)?;
+        assert_eq!(received.rate_limited(), 0);
+        Ok(received.accepted().to_vec())
+    }
+
+    #[test]
+    fn core_addr_and_addrv2_vectors_decode_to_the_same_addresses() {
+        let expected = vec![localhost(0), localhost(0x00f1), localhost(0xf1f2)];
+        assert_eq!(
+            accept_all(
+                crate::protocol::ADDR,
+                &crate::fixtures::hex(ADDR_V1_CORE_HEX)
+            ),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            accept_all(
+                crate::protocol::ADDRV2,
+                &crate::fixtures::hex(ADDR_V2_CORE_HEX)
+            ),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn addr_maps_ipv4_in_ipv6_to_ipv4() {
+        let addresses = [v4(7), localhost(8333)];
+        assert_eq!(
+            accept_all(crate::protocol::ADDR, &v1_payload(&addresses)),
+            Ok(addresses.to_vec())
+        );
+    }
+
+    #[test]
+    fn addrv2_keeps_ipv4_and_ipv6_and_drops_the_other_networks() {
+        let mut mapped = super::IPV4_IN_IPV6_PREFIX.to_vec();
+        mapped.extend([5, 6, 7, 8]);
+        let payload = v2_payload(&[
+            v2_entry(super::NETWORK_IPV4, &[1, 2, 3, 4]),
+            v2_entry(super::NETWORK_IPV6, &mapped),
+            v2_entry(3, &[0xab; 10]),
+            v2_entry(super::NETWORK_TORV3, &[0xaa; 32]),
+            v2_entry(super::NETWORK_I2P, &[0xbb; 32]),
+            v2_entry(super::NETWORK_CJDNS, &[0xfc; 16]),
+            v2_entry(99, &[0x42; super::BIP155_ADDRESS_LENGTH_MAX]),
+            v2_entry(super::NETWORK_IPV6, &std::net::Ipv6Addr::LOCALHOST.octets()),
+        ]);
+        assert_eq!(
+            accept_all(crate::protocol::ADDRV2, &payload),
+            Ok(vec![
+                std::net::SocketAddr::from(([1, 2, 3, 4], 8333)),
+                localhost(8333),
+            ])
+        );
+    }
+
+    #[test]
+    fn addrv2_refuses_a_known_network_with_the_wrong_length() {
+        for (network, length) in [
+            (super::NETWORK_IPV4, 3),
+            (super::NETWORK_IPV4, 5),
+            (super::NETWORK_IPV6, 15),
+            (super::NETWORK_TORV3, 31),
+            (super::NETWORK_I2P, 33),
+            (super::NETWORK_CJDNS, 15),
+        ] {
+            let payload = v2_payload(&[v2_entry(network, &vec![0; length])]);
+            assert_eq!(
+                accept_all(crate::protocol::ADDRV2, &payload),
+                Err(super::AddrError::AddressLength { network, length }),
+                "{network} {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn addrv2_refuses_an_address_above_512_bytes() {
+        let payload = v2_payload(&[v2_entry(99, &[0; super::BIP155_ADDRESS_LENGTH_MAX + 1])]);
+        assert_eq!(
+            accept_all(crate::protocol::ADDRV2, &payload),
+            Err(super::AddrError::AddressTooLong(
+                super::BIP155_ADDRESS_LENGTH_MAX + 1
+            ))
+        );
+    }
+
+    #[test]
+    fn addrv2_reads_services_above_the_compact_size_max() {
+        let mut payload = vec![1];
+        payload.extend(0x4966_bc61_u32.to_le_bytes());
+        payload.push(0xff);
+        payload.extend(u64::MAX.to_le_bytes());
+        payload.extend([super::NETWORK_IPV4, 4, 1, 2, 3, 4]);
+        payload.extend(8333_u16.to_be_bytes());
+        assert_eq!(
+            accept_all(crate::protocol::ADDRV2, &payload),
+            Ok(vec![std::net::SocketAddr::from(([1, 2, 3, 4], 8333))])
+        );
+    }
+
+    #[test]
+    fn a_truncated_entry_is_a_payload_error() {
+        let full = v2_payload(&[v2_entry(super::NETWORK_IPV4, &[1, 2, 3, 4])]);
+        for end in [9, full.len() - 3, full.len() - 1] {
+            assert_eq!(
+                accept_all(crate::protocol::ADDRV2, &full[..end]),
+                Err(super::AddrError::Payload(
+                    crate::serialize::Error::UnexpectedEnd
+                )),
+                "{end}"
+            );
+        }
+        let full = v1_payload(&[v4(1)]);
+        assert_eq!(
+            accept_all(crate::protocol::ADDR, &full[..full.len() - 1]),
+            Err(super::AddrError::Payload(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+    }
+
+    #[test]
+    fn a_message_holds_at_most_1000_addresses() {
+        let full = vec![v4(1); crate::p2p_bounds::ADDR_COUNT_MAX];
+        assert_eq!(
+            accept_all(crate::protocol::ADDR, &v1_payload(&full)),
+            Ok(full)
+        );
+        let entries =
+            vec![v2_entry(super::NETWORK_IPV4, &[1, 2, 3, 4]); crate::p2p_bounds::ADDR_COUNT_MAX];
+        assert_eq!(
+            accept_all(crate::protocol::ADDRV2, &v2_payload(&entries))
+                .unwrap()
+                .len(),
+            crate::p2p_bounds::ADDR_COUNT_MAX
+        );
+
+        let mut over = Vec::new();
+        crate::serialize::write_compact_size(&mut over, crate::p2p_bounds::ADDR_COUNT_MAX + 1);
+        for msg_type in [crate::protocol::ADDR, crate::protocol::ADDRV2] {
+            assert_eq!(
+                accept_all(msg_type, &over),
+                Err(super::AddrError::TooMany(
+                    crate::p2p_bounds::ADDR_COUNT_MAX + 1
+                ))
+            );
+        }
+    }
+
+    fn drain(bucket: &mut super::AddrBucket, now: u64) {
+        let full = v1_payload(&vec![v4(1); crate::p2p_bounds::ADDR_COUNT_MAX]);
+        let received = receive_at(bucket, crate::protocol::ADDR, &full, now).unwrap();
+        assert_eq!(received.rate_limited(), 0);
+        let received = receive_at(bucket, crate::protocol::ADDR, &v1_payload(&[v4(2)]), now);
+        assert_eq!(received.unwrap().accepted(), [v4(2)]);
+        assert_eq!(bucket.tokens_tenths, 0);
+    }
+
+    #[test]
+    fn after_getaddr_the_bucket_takes_1001_addresses_then_one_a_10_seconds() {
+        let mut bucket = super::AddrBucket::getaddr_sent(1_000);
+        drain(&mut bucket, 1_000);
+        let three = v1_payload(&[v4(1), v4(2), v4(3)]);
+
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &three, 1_009).unwrap();
+        assert_eq!(received.accepted(), []);
+        assert_eq!(received.rate_limited(), 3);
+
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &three, 1_010).unwrap();
+        assert_eq!(received.accepted(), [v4(1)]);
+        assert_eq!(received.rate_limited(), 2);
+
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &three, 1_040).unwrap();
+        assert_eq!(received.accepted(), [v4(1), v4(2), v4(3)]);
+        assert_eq!(received.rate_limited(), 0);
+    }
+
+    #[test]
+    fn the_bucket_refills_to_at_most_1000_addresses() {
+        let mut bucket = super::AddrBucket::getaddr_sent(0);
+        drain(&mut bucket, 0);
+        let full = v1_payload(&vec![v4(1); crate::p2p_bounds::ADDR_COUNT_MAX]);
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &full, u64::MAX).unwrap();
+        assert_eq!(received.rate_limited(), 0);
+        let one = v1_payload(&[v4(2)]);
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &one, u64::MAX).unwrap();
+        assert_eq!(received.rate_limited(), 1);
+    }
+
+    #[test]
+    fn the_bucket_does_not_count_time_twice_when_the_clock_goes_back() {
+        let mut bucket = super::AddrBucket::getaddr_sent(1_000);
+        drain(&mut bucket, 1_000);
+        let one = v1_payload(&[v4(1)]);
+
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &one, 990).unwrap();
+        assert_eq!(received.rate_limited(), 1);
+
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &one, 1_009).unwrap();
+        assert_eq!(received.rate_limited(), 1);
+
+        let received = receive_at(&mut bucket, crate::protocol::ADDR, &one, 1_010).unwrap();
+        assert_eq!(received.accepted(), [v4(1)]);
+    }
+
+    #[test]
+    fn a_refused_message_leaves_the_bucket() {
+        let mut bucket = super::AddrBucket::getaddr_sent(1_000);
+        let before = bucket;
+        let mut over = Vec::new();
+        crate::serialize::write_compact_size(&mut over, crate::p2p_bounds::ADDR_COUNT_MAX + 1);
+        assert!(receive_at(&mut bucket, crate::protocol::ADDR, &over, 2_000).is_err());
+        assert_eq!(bucket, before);
+    }
+}
