@@ -134,7 +134,10 @@ async fn run(options: Options) -> std::process::ExitCode {
     }
     let anchors_dir = anchors_dir(&options);
     let anchors = match &anchors_dir {
-        Some(dir) => elo::anchors::load(dir, options.network),
+        Some(dir) => match elo::anchors::load(dir, options.network) {
+            Ok(anchors) => anchors,
+            Err(error) => return exit(&format_args!("anchors: {error}")),
+        },
         None => Vec::new(),
     };
     let connected = std::cell::Cell::new(None);
@@ -1881,16 +1884,16 @@ mod tests {
         let connected = std::cell::Cell::new(Some(peer));
 
         super::save_anchors(None, network, &connected).unwrap();
-        assert!(elo::anchors::load(&dir, network).is_empty());
+        assert_eq!(elo::anchors::load(&dir, network).unwrap(), Vec::new());
 
         super::save_anchors(Some(&dir), network, &connected).unwrap();
         assert_eq!(
-            elo::anchors::load(&dir, network),
+            elo::anchors::load(&dir, network).unwrap(),
             vec![elo::net::PeerAddress::new(peer).unwrap()]
         );
 
         super::save_anchors(Some(&dir), network, &std::cell::Cell::new(None)).unwrap();
-        assert!(elo::anchors::load(&dir, network).is_empty());
+        assert_eq!(elo::anchors::load(&dir, network).unwrap(), Vec::new());
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(super::save_anchors(Some(&dir), network, &connected).is_err());
