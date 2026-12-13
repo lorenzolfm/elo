@@ -272,7 +272,13 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let rpc_serve = async {
         match rpc {
-            Some((server, listener)) => server.serve(listener).await,
+            Some((server, listener)) => {
+                server
+                    .serve(listener, |kind| {
+                        let _ = log(&elo::logging::Event::RpcFailure { kind });
+                    })
+                    .await
+            }
             None => std::future::pending().await,
         }
     };

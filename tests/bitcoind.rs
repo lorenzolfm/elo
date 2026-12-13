@@ -3252,7 +3252,7 @@ fn scrape(address: std::net::SocketAddr) -> String {
     let mut stream = std::net::TcpStream::connect(address).unwrap();
     std::io::Write::write_all(
         &mut stream,
-        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .unwrap();
     let mut response = String::new();
@@ -4335,7 +4335,7 @@ fn scrape_or_dump(address: std::net::SocketAddr, elo: &Elo, seed: u64) -> String
         .expect("set metrics write timeout");
     if let Err(error) = std::io::Write::write_all(
         &mut stream,
-        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     ) {
         let (stdout, stderr) = elo.snapshot_output();
         panic!("seed={seed}: write metrics {address}: {error}; stdout={stdout:?} stderr={stderr}");

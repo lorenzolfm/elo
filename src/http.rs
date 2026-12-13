@@ -49,6 +49,8 @@ pub(crate) enum Response {
         allow: &'static str,
     },
     PayloadTooLarge,
+    RequestHeaderFieldsTooLarge,
+    NotImplemented,
     JsonError {
         status: ErrorStatus,
         body: String,
@@ -56,11 +58,22 @@ pub(crate) enum Response {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Accept,
     Io,
     Timeout,
     Evicted,
+}
+
+impl Failure {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Failure::Accept => "accept",
+            Failure::Io => "io",
+            Failure::Timeout => "timeout",
+            Failure::Evicted => "evicted",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,17 +90,39 @@ enum BodyError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpVersion {
+    Http10,
+    Http11,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedHead<'a> {
     method: &'a str,
     target: &'a str,
+    version: HttpVersion,
     authorization: Option<&'a str>,
     content_length: usize,
+    keep_alive: bool,
+    expect_continue: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeadParseError {
     BadRequest,
     PayloadTooLarge,
+    NotImplemented,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepAlive {
+    Continue,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExchangeError {
+    Io,
+    Timeout,
 }
 
 pub(crate) fn listen(
@@ -123,8 +158,9 @@ pub(crate) async fn serve_until(
     should_stop: impl Fn() -> bool,
 ) {
     let answer = &answer;
-    let mut exchanges: [Option<_>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
-    let mut next: usize = 0;
+    let should_stop = &should_stop;
+    let mut exchanges: [Option<(u64, _)>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
+    let mut next_sequence: u64 = 0;
     let mut accept_wait = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
     let mut accept_waits = false;
     let mut stop_slot: Option<usize> = None;
@@ -139,15 +175,28 @@ pub(crate) async fn serve_until(
                 }
                 match listener.poll_accept(context) {
                     std::task::Poll::Ready(Ok((mut stream, _))) => {
-                        let slot = &mut exchanges[next];
-                        if slot.is_some() {
-                            failed(Failure::Evicted);
-                        }
-                        *slot = Some(Box::pin(tokio::time::timeout(
-                            config.exchange_timeout,
-                            async move { exchange(&mut stream, config, answer).await },
-                        )));
-                        next = (next + 1) % EXCHANGES_MAX;
+                        let slot_index = match exchanges.iter().position(Option::is_none) {
+                            Some(index) => index,
+                            None => {
+                                failed(Failure::Evicted);
+                                exchanges
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, slot)| {
+                                        slot.as_ref().expect("all slots occupied").0
+                                    })
+                                    .map(|(index, _)| index)
+                                    .expect("EXCHANGES_MAX > 0")
+                            }
+                        };
+                        let sequence = next_sequence;
+                        next_sequence = next_sequence.wrapping_add(1);
+                        exchanges[slot_index] = Some((
+                            sequence,
+                            Box::pin(async move {
+                                exchange(&mut stream, config, answer, should_stop).await
+                            }),
+                        ));
                     }
                     std::task::Poll::Ready(Err(_)) => {
                         failed(Failure::Accept);
@@ -160,7 +209,7 @@ pub(crate) async fn serve_until(
         }
         let mut stop_finished = false;
         for (index, slot) in exchanges.iter_mut().enumerate() {
-            let Some(exchange) = slot else {
+            let Some((_, exchange)) = slot else {
                 continue;
             };
             let was_stopped = should_stop();
@@ -173,9 +222,9 @@ pub(crate) async fn serve_until(
                 continue;
             };
             match exchanged {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => failed(Failure::Io),
-                Err(_) => failed(Failure::Timeout),
+                Ok(()) => {}
+                Err(ExchangeError::Io) => failed(Failure::Io),
+                Err(ExchangeError::Timeout) => failed(Failure::Timeout),
             }
             *slot = None;
             if stop_slot == Some(index) {
@@ -196,49 +245,134 @@ async fn exchange(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     answer: impl Fn(Request<'_>) -> Response,
-) -> Result<(), std::io::Error> {
-    let response = match read_head(stream).await {
-        Ok((head, leftover)) => match parse_head(&head) {
+    should_stop: impl Fn() -> bool,
+) -> Result<(), ExchangeError> {
+    let mut pending = Vec::new();
+    let mut handled_any = false;
+    loop {
+        let mut started = false;
+        let step = tokio::time::timeout(
+            config.exchange_timeout,
+            exchange_once(
+                stream,
+                config,
+                &answer,
+                &should_stop,
+                &mut pending,
+                &mut started,
+            ),
+        )
+        .await;
+        match step {
+            Ok(Ok(KeepAlive::Continue)) => {
+                handled_any = true;
+            }
+            Ok(Ok(KeepAlive::Close)) => return Ok(()),
+            Ok(Err(_)) => return Err(ExchangeError::Io),
+            Err(_) => {
+                return if handled_any && !started {
+                    Ok(())
+                } else {
+                    Err(ExchangeError::Timeout)
+                };
+            }
+        }
+    }
+}
+
+async fn exchange_once(
+    stream: &mut tokio::net::TcpStream,
+    config: Config,
+    answer: &impl Fn(Request<'_>) -> Response,
+    should_stop: &impl Fn() -> bool,
+    pending: &mut Vec<u8>,
+    started: &mut bool,
+) -> Result<KeepAlive, std::io::Error> {
+    let (response, keep_alive) = match read_head(stream, pending, started).await {
+        Ok(head) => match parse_head(&head) {
             Ok(parsed) => {
                 if parsed.content_length > config.body_length_max {
-                    Response::PayloadTooLarge
+                    (Response::PayloadTooLarge, false)
                 } else {
                     assert!(parsed.content_length <= config.body_length_max);
-                    match read_body(stream, &leftover, parsed.content_length).await {
-                        Ok(body) => answer(Request {
-                            method: parsed.method,
-                            target: parsed.target,
-                            authorization: parsed.authorization,
-                            body: &body,
-                        }),
-                        Err(BodyError::Closed) => return Ok(()),
+                    if parsed.version == HttpVersion::Http11
+                        && parsed.expect_continue
+                        && parsed.content_length > 0
+                        && pending.is_empty()
+                    {
+                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    }
+                    match read_body(stream, pending, parsed.content_length).await {
+                        Ok(body) => (
+                            answer(Request {
+                                method: parsed.method,
+                                target: parsed.target,
+                                authorization: parsed.authorization,
+                                body: &body,
+                            }),
+                            parsed.keep_alive,
+                        ),
+                        Err(BodyError::Closed) => return Ok(KeepAlive::Close),
                         Err(BodyError::Io(error)) => return Err(error),
                     }
                 }
             }
-            Err(HeadParseError::BadRequest) => Response::BadRequest,
-            Err(HeadParseError::PayloadTooLarge) => Response::PayloadTooLarge,
+            Err(HeadParseError::BadRequest) => (Response::BadRequest, false),
+            Err(HeadParseError::PayloadTooLarge) => (Response::PayloadTooLarge, false),
+            Err(HeadParseError::NotImplemented) => (Response::NotImplemented, false),
         },
-        Err(HeadError::TooLong) => Response::BadRequest,
-        Err(HeadError::Closed) => return Ok(()),
+        Err(HeadError::TooLong) => (Response::RequestHeaderFieldsTooLarge, false),
+        Err(HeadError::Closed) => return Ok(KeepAlive::Close),
         Err(HeadError::Io(error)) => return Err(error),
     };
-    write_response(stream, &response).await
+    let close = !keep_alive || response.is_error() || should_stop();
+    write_response(stream, &response, close).await?;
+    if close {
+        Ok(KeepAlive::Close)
+    } else {
+        Ok(KeepAlive::Continue)
+    }
 }
 
 async fn write_response(
     stream: &mut tokio::net::TcpStream,
     response: &Response,
+    close: bool,
 ) -> Result<(), std::io::Error> {
-    stream.write_all(&response.bytes()).await?;
-    stream.shutdown().await
+    let close = close || response.is_error();
+    stream.write_all(&response.bytes(close)).await?;
+    if close {
+        stream.shutdown().await?;
+    }
+    Ok(())
 }
 
 async fn read_head(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(Vec<u8>, Vec<u8>), HeadError> {
+    pending: &mut Vec<u8>,
+    started: &mut bool,
+) -> Result<Vec<u8>, HeadError> {
     let mut buffer = vec![0; HEAD_LENGTH_MAX];
     let mut filled: usize = 0;
+    if !pending.is_empty() {
+        *started = true;
+        let copied = pending.len().min(HEAD_LENGTH_MAX);
+        buffer[..copied].copy_from_slice(&pending[..copied]);
+        filled = copied;
+        let found = buffer[..filled]
+            .windows(HEAD_END.len())
+            .position(|window| window == HEAD_END);
+        if let Some(position) = found {
+            let head_end = position + HEAD_END.len();
+            pending.drain(..head_end);
+            buffer.truncate(head_end);
+            return Ok(buffer);
+        }
+        if filled == HEAD_LENGTH_MAX {
+            return Err(HeadError::TooLong);
+        }
+        pending.clear();
+    }
     loop {
         let read = stream
             .read(&mut buffer[filled..])
@@ -247,6 +381,7 @@ async fn read_head(
         if read == 0 {
             return Err(HeadError::Closed);
         }
+        *started = true;
         let search_start = filled.saturating_sub(HEAD_END.len());
         filled += read;
         assert!(filled <= HEAD_LENGTH_MAX);
@@ -255,9 +390,9 @@ async fn read_head(
             .position(|window| window == HEAD_END);
         if let Some(position) = found {
             let head_end = search_start + position + HEAD_END.len();
-            let leftover = buffer[head_end..filled].to_vec();
+            pending.extend_from_slice(&buffer[head_end..filled]);
             buffer.truncate(head_end);
-            return Ok((buffer, leftover));
+            return Ok(buffer);
         }
         if filled == HEAD_LENGTH_MAX {
             return Err(HeadError::TooLong);
@@ -267,15 +402,16 @@ async fn read_head(
 
 async fn read_body(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
-    leftover: &[u8],
+    pending: &mut Vec<u8>,
     content_length: usize,
 ) -> Result<Vec<u8>, BodyError> {
     if content_length == 0 {
         return Ok(Vec::new());
     }
     let mut body = vec![0; content_length];
-    let copied = leftover.len().min(content_length);
-    body[..copied].copy_from_slice(&leftover[..copied]);
+    let copied = pending.len().min(content_length);
+    body[..copied].copy_from_slice(&pending[..copied]);
+    pending.drain(..copied);
     let mut filled = copied;
     while filled < content_length {
         let read = stream
@@ -311,12 +447,17 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     if target.is_empty() || !target.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(HeadParseError::BadRequest);
     }
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return Err(HeadParseError::BadRequest);
-    }
+    let version = match version {
+        "HTTP/1.1" => HttpVersion::Http11,
+        "HTTP/1.0" => HttpVersion::Http10,
+        _ => return Err(HeadParseError::BadRequest),
+    };
 
     let mut authorization = None;
     let mut content_length = None;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
+    let mut expect_continue = false;
     let headers_start = line_end + 2;
     let headers_end = head.len() - HEAD_END.len();
     if let Some(headers_bytes) = head.get(headers_start..headers_end)
@@ -353,16 +494,38 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
                 let parsed: usize = value.parse().map_err(|_| HeadParseError::PayloadTooLarge)?;
                 content_length = Some(parsed);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                return Err(HeadParseError::BadRequest);
+                return Err(HeadParseError::NotImplemented);
+            } else if name.eq_ignore_ascii_case("connection") {
+                for token in value.split(',') {
+                    let token = token.trim_matches([' ', '\t']);
+                    if token.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    } else if token.eq_ignore_ascii_case("keep-alive") {
+                        connection_keep_alive = true;
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("expect")
+                && value.eq_ignore_ascii_case("100-continue")
+            {
+                expect_continue = true;
             }
         }
     }
 
+    let keep_alive = !connection_close
+        && match version {
+            HttpVersion::Http11 => true,
+            HttpVersion::Http10 => connection_keep_alive,
+        };
+
     Ok(ParsedHead {
         method,
         target,
+        version,
         authorization,
         content_length: content_length.unwrap_or(0),
+        keep_alive,
+        expect_continue,
     })
 }
 
@@ -371,7 +534,13 @@ fn token_byte(byte: u8) -> bool {
 }
 
 impl Response {
-    fn bytes(&self) -> Vec<u8> {
+    fn is_error(&self) -> bool {
+        !matches!(self, Response::Ok { .. } | Response::NoContent)
+    }
+
+    fn bytes(&self, close: bool) -> Vec<u8> {
+        let close = close || self.is_error();
+        let connection = if close { "Connection: close\r\n" } else { "" };
         let (status, headers, body) = match self {
             Response::Ok { content_type, body } => {
                 assert!(!content_type.contains(['\r', '\n']), "{content_type:?}");
@@ -382,9 +551,13 @@ impl Response {
                 )
             }
             Response::NoContent => {
-                return b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec();
+                return format!("HTTP/1.1 204 No Content\r\n{connection}\r\n").into_bytes();
             }
-            Response::BadRequest => ("400 Bad Request", String::new(), ""),
+            Response::BadRequest => (
+                "400 Bad Request",
+                String::from("Content-Type: text/plain\r\n"),
+                "bad request\n",
+            ),
             Response::Unauthorized { authenticate } => {
                 assert!(!authenticate.contains(['\r', '\n']), "{authenticate:?}");
                 (
@@ -398,7 +571,21 @@ impl Response {
                 assert!(!allow.contains(['\r', '\n']), "{allow:?}");
                 ("405 Method Not Allowed", format!("Allow: {allow}\r\n"), "")
             }
-            Response::PayloadTooLarge => ("413 Payload Too Large", String::new(), ""),
+            Response::PayloadTooLarge => (
+                "413 Payload Too Large",
+                String::from("Content-Type: text/plain\r\n"),
+                "payload too large\n",
+            ),
+            Response::RequestHeaderFieldsTooLarge => (
+                "431 Request Header Fields Too Large",
+                String::from("Content-Type: text/plain\r\n"),
+                "request headers too large\n",
+            ),
+            Response::NotImplemented => (
+                "501 Not Implemented",
+                String::from("Content-Type: text/plain\r\n"),
+                "transfer-encoding is not supported\n",
+            ),
             Response::JsonError { status, body } => {
                 let status_text = match status {
                     ErrorStatus::BadRequest => "400 Bad Request",
@@ -413,7 +600,7 @@ impl Response {
             }
         };
         format!(
-            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n{connection}\r\n{body}",
             body.len()
         )
         .into_bytes()
@@ -458,7 +645,7 @@ mod tests {
         client.write_all(sent).await.unwrap();
         client.shutdown().await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let result = super::exchange(&mut server, config, handler).await;
+        let result = super::exchange(&mut server, config, handler, || false).await;
         result.unwrap();
         drop(server);
         let mut received = Vec::new();
@@ -502,17 +689,33 @@ mod tests {
     #[test]
     fn headers_extract_authorization_and_content_length_and_reject_malformed() {
         let ok = super::parse_head(
-            b"POST / HTTP/1.1\r\nhost: 127.0.0.1\r\naUtHoRiZaTiOn: \t Basic abc= \t\r\nCONTENT-LENGTH: 12\r\n\r\n",
+            b"POST / HTTP/1.1\r\nhost: 127.0.0.1\r\naUtHoRiZaTiOn: \t Basic abc= \t\r\nCONTENT-LENGTH: 12\r\nExpect: 100-Continue\r\n\r\n",
         );
         assert_eq!(
             ok,
             Ok(super::ParsedHead {
                 method: "POST",
                 target: "/",
+                version: super::HttpVersion::Http11,
                 authorization: Some("Basic abc="),
                 content_length: 12,
+                keep_alive: true,
+                expect_continue: true,
             })
         );
+
+        let close_11 =
+            super::parse_head(b"GET / HTTP/1.1\r\nConnection: keep-alive, Close\r\n\r\n").unwrap();
+        assert!(!close_11.keep_alive);
+        assert!(!close_11.expect_continue);
+
+        let default_10 = super::parse_head(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        assert_eq!(default_10.version, super::HttpVersion::Http10);
+        assert!(!default_10.keep_alive);
+
+        let keep_10 =
+            super::parse_head(b"GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n").unwrap();
+        assert!(keep_10.keep_alive);
 
         for bad in [
             &b"POST / HTTP/1.1\r\nNoColon\r\n\r\n"[..],
@@ -525,7 +728,6 @@ mod tests {
             b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
             b"POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n",
             b"POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
-            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
         ] {
             assert_eq!(
                 super::parse_head(bad),
@@ -534,6 +736,11 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+
+        assert_eq!(
+            super::parse_head(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Err(super::HeadParseError::NotImplemented)
+        );
 
         let huge = b"POST / HTTP/1.1\r\nContent-Length: 999999999999999999999999999999\r\n\r\n";
         assert_eq!(
@@ -544,48 +751,83 @@ mod tests {
 
     #[test]
     fn each_response_has_its_status_its_headers_and_a_length() {
-        for (response, expected) in [
+        for (response, close, expected) in [
             (
                 super::Response::Ok {
                     content_type: "text/plain",
                     body: String::from("ab"),
                 },
+                false,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nab",
+            ),
+            (
+                super::Response::Ok {
+                    content_type: "text/plain",
+                    body: String::from("ab"),
+                },
+                true,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
                  Connection: close\r\n\r\nab",
             ),
             (
                 super::Response::NoContent,
+                false,
+                "HTTP/1.1 204 No Content\r\n\r\n",
+            ),
+            (
+                super::Response::NoContent,
+                true,
                 "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
             ),
             (
                 super::Response::BadRequest,
-                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\
+                 Content-Length: 12\r\nConnection: close\r\n\r\nbad request\n",
             ),
             (
                 super::Response::Unauthorized {
                     authenticate: "Basic realm=\"jsonrpc\"",
                 },
+                false,
                 "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"jsonrpc\"\r\n\
                  Content-Length: 0\r\nConnection: close\r\n\r\n",
             ),
             (
                 super::Response::NotFound,
+                false,
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ),
             (
                 super::Response::MethodNotAllowed { allow: "GET" },
+                false,
                 "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\n\
                  Connection: close\r\n\r\n",
             ),
             (
                 super::Response::PayloadTooLarge,
-                "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\n\
+                 Content-Length: 18\r\nConnection: close\r\n\r\npayload too large\n",
+            ),
+            (
+                super::Response::RequestHeaderFieldsTooLarge,
+                false,
+                "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\n\
+                 Content-Length: 26\r\nConnection: close\r\n\r\nrequest headers too large\n",
+            ),
+            (
+                super::Response::NotImplemented,
+                false,
+                "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\n\
+                 Content-Length: 35\r\nConnection: close\r\n\r\ntransfer-encoding is not supported\n",
             ),
             (
                 super::Response::JsonError {
                     status: super::ErrorStatus::BadRequest,
                     body: String::from("{}"),
                 },
+                false,
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
             ),
@@ -594,6 +836,7 @@ mod tests {
                     status: super::ErrorStatus::NotFound,
                     body: String::from("{}"),
                 },
+                false,
                 "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\
                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
             ),
@@ -602,11 +845,12 @@ mod tests {
                     status: super::ErrorStatus::InternalServerError,
                     body: String::from("{}"),
                 },
+                false,
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
             ),
         ] {
-            assert_eq!(String::from_utf8(response.bytes()).unwrap(), expected);
+            assert_eq!(String::from_utf8(response.bytes(close)).unwrap(), expected);
         }
     }
 
@@ -623,7 +867,7 @@ mod tests {
                     authenticate: value,
                 },
             ] {
-                let written = std::panic::catch_unwind(|| response.bytes());
+                let written = std::panic::catch_unwind(|| response.bytes(true));
                 assert!(written.is_err(), "{value:?}");
             }
         }
@@ -642,20 +886,30 @@ mod tests {
         );
         let ok = |body: &str| {
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         };
-        let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\
+                   Content-Length: 12\r\nConnection: close\r\n\r\nbad request\n";
+        let headers_too_large = "HTTP/1.1 431 Request Header Fields Too Large\r\n\
+                                 Content-Type: text/plain\r\nContent-Length: 26\r\n\
+                                 Connection: close\r\n\r\nrequest headers too large\n";
+        let not_implemented = "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\n\
+                               Content-Length: 35\r\nConnection: close\r\n\r\n\
+                               transfer-encoding is not supported\n";
         block_on(async {
             let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             for (sent, expected) in [
                 (&b"GET /metrics HTTP/1.1\r\n\r\n"[..], ok("GET /metrics")),
                 (b"GET /metrics HTTP/1.1\r\n\r\nbody", ok("GET /metrics")),
                 (fits.as_bytes(), ok("GET /")),
-                (long.as_bytes(), String::from(bad)),
+                (long.as_bytes(), String::from(headers_too_large)),
                 (b"GET /metrics\r\n\r\n", String::from(bad)),
+                (
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    String::from(not_implemented),
+                ),
                 (b"GET /metrics HTTP/1.1\r\n", String::new()),
                 (b"", String::new()),
             ] {
@@ -720,8 +974,12 @@ mod tests {
     fn body_split_across_reads_is_reassembled() {
         block_on(async {
             let mut reader = AsyncReadExt::chain(&b"cd"[..], &b"ef"[..]);
-            let body = super::read_body(&mut reader, b"ab", 6).await.unwrap();
+            let mut pending = b"ab".to_vec();
+            let body = super::read_body(&mut reader, &mut pending, 6)
+                .await
+                .unwrap();
             assert_eq!(body, b"abcdef");
+            assert!(pending.is_empty());
         });
     }
 
@@ -755,7 +1013,10 @@ mod tests {
 
     async fn scrape(address: std::net::SocketAddr) -> String {
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
         let mut received = String::new();
         client.read_to_string(&mut received).await.unwrap();
         received
@@ -881,7 +1142,9 @@ mod tests {
                     .await
                     .unwrap();
                 other_stream
-                    .write_all(b"POST /other HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+                    .write_all(
+                        b"POST /other HTTP/1.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .await
                     .unwrap();
                 let mut other_reply = String::new();
@@ -957,10 +1220,227 @@ mod tests {
             for split in 1..super::HEAD_END.len() {
                 let (first, second) = head.split_at(head.len() - split);
                 let mut reader = AsyncReadExt::chain(first, second);
-                let (read, leftover) = super::read_head(&mut reader).await.unwrap();
+                let mut pending = Vec::new();
+                let mut started = false;
+                let read = super::read_head(&mut reader, &mut pending, &mut started)
+                    .await
+                    .unwrap();
                 assert_eq!(read, head, "{split}");
-                assert!(leftover.is_empty(), "{split}");
+                assert!(pending.is_empty(), "{split}");
+                assert!(started, "{split}");
             }
+        });
+    }
+
+    #[test]
+    fn wrap_around_reuses_free_slots_without_evicting_active_connection() {
+        let ((slow_still_open, oldest_evicted, newer_still_open), failures) =
+            served(async |address| {
+                let mut slow = tokio::net::TcpStream::connect(address).await.unwrap();
+                for _ in 0..(super::EXCHANGES_MAX * 2) {
+                    let reply = scrape(address).await;
+                    assert!(reply.ends_with("\r\n\r\nGET /"), "{reply}");
+                }
+                let wait = super::EXCHANGE_TIMEOUT / 10;
+                let slow_still_open = tokio::time::timeout(wait, slow.read(&mut [0; 1]))
+                    .await
+                    .is_err();
+
+                let mut others = Vec::new();
+                for _ in 0..(super::EXCHANGES_MAX - 1) {
+                    others.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                }
+                let reply = scrape(address).await;
+                assert!(reply.ends_with("\r\n\r\nGET /"), "{reply}");
+                let oldest_evicted = tokio::time::timeout(wait, slow.read(&mut [0; 1]))
+                    .await
+                    .map(Result::unwrap);
+                let newer_still_open = tokio::time::timeout(wait, others[0].read(&mut [0; 1]))
+                    .await
+                    .is_err();
+                (slow_still_open, oldest_evicted, newer_still_open)
+            });
+        assert!(slow_still_open);
+        assert_eq!(oldest_evicted, Ok(0));
+        assert!(newer_still_open);
+        assert_eq!(failures, [super::Failure::Evicted]);
+    }
+
+    #[test]
+    fn expect_100_continue_writes_interim_response_only_when_appropriate() {
+        let config = super::Config {
+            body_length_max: 8,
+            exchange_timeout: super::EXCHANGE_TIMEOUT,
+        };
+        let echo = |request: super::Request<'_>| super::Response::Ok {
+            content_type: "text/plain",
+            body: String::from_utf8_lossy(request.body).into_owned(),
+        };
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let server_task = super::exchange(&mut server, config, echo, || false);
+            let client_task = async {
+                client
+                    .write_all(
+                        b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\
+                          Connection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut interim = [0_u8; 25];
+                client.read_exact(&mut interim).await.unwrap();
+                assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+                client.write_all(b"hello").await.unwrap();
+                let mut final_reply = String::new();
+                client.read_to_string(&mut final_reply).await.unwrap();
+                final_reply
+            };
+            let mut server_task = std::pin::pin!(server_task);
+            let mut client_task = std::pin::pin!(client_task);
+            let mut server_done = false;
+            let mut reply = None;
+            std::future::poll_fn(|context| {
+                if reply.is_none()
+                    && let std::task::Poll::Ready(text) = client_task.as_mut().poll(context)
+                {
+                    reply = Some(text);
+                }
+                if !server_done
+                    && let std::task::Poll::Ready(result) = server_task.as_mut().poll(context)
+                {
+                    result.unwrap();
+                    server_done = true;
+                }
+                if server_done && reply.is_some() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            let reply = reply.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+            assert!(reply.ends_with("\r\n\r\nhello"), "{reply}");
+
+            let with_leftover = exchange_with(
+                &listener,
+                config,
+                echo,
+                b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\
+                  Connection: close\r\n\r\nhello",
+            )
+            .await;
+            assert!(!with_leftover.contains("100 Continue"), "{with_leftover}");
+            assert!(
+                with_leftover.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{with_leftover}"
+            );
+            assert!(with_leftover.ends_with("\r\n\r\nhello"), "{with_leftover}");
+
+            let too_large = exchange_with(
+                &listener,
+                config,
+                echo,
+                b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n",
+            )
+            .await;
+            assert!(!too_large.contains("100 Continue"), "{too_large}");
+            assert!(
+                too_large.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                "{too_large}"
+            );
+            assert!(
+                too_large.ends_with("\r\n\r\npayload too large\n"),
+                "{too_large}"
+            );
+
+            let http10 = exchange_with(
+                &listener,
+                config,
+                echo,
+                b"POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi",
+            )
+            .await;
+            assert!(!http10.contains("100 Continue"), "{http10}");
+            assert!(http10.contains("Connection: close\r\n"), "{http10}");
+            assert!(http10.ends_with("\r\n\r\nhi"), "{http10}");
+        });
+    }
+
+    #[test]
+    fn keep_alive_serves_multiple_requests_and_bounds_idle_wait() {
+        let config = super::Config {
+            body_length_max: 64,
+            exchange_timeout: std::time::Duration::from_millis(150),
+        };
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let failures = std::cell::RefCell::new(Vec::new());
+            {
+                let serve = super::serve_until(
+                    listener,
+                    config,
+                    answer,
+                    |failure| failures.borrow_mut().push(failure),
+                    || false,
+                );
+                let client = async {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    stream
+                        .write_all(b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let expected_first = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n\
+                         GET /first";
+                    let mut first = vec![0_u8; expected_first.len()];
+                    stream.read_exact(&mut first).await.unwrap();
+                    assert_eq!(String::from_utf8(first).unwrap(), expected_first);
+
+                    stream
+                        .write_all(
+                            b"GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    let mut second = String::new();
+                    stream.read_to_string(&mut second).await.unwrap();
+                    assert_eq!(
+                        second,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\
+                         Connection: close\r\n\r\nGET /second"
+                    );
+
+                    let mut idle = tokio::net::TcpStream::connect(address).await.unwrap();
+                    idle.write_all(b"GET /idle HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let expected_idle = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\n\
+                         GET /idle";
+                    let mut idle_reply = vec![0_u8; expected_idle.len()];
+                    idle.read_exact(&mut idle_reply).await.unwrap();
+                    assert_eq!(String::from_utf8(idle_reply).unwrap(), expected_idle);
+                    let start = std::time::Instant::now();
+                    let eof = idle.read(&mut [0; 1]).await.unwrap();
+                    assert_eq!(eof, 0);
+                    assert!(start.elapsed() >= config.exchange_timeout);
+                };
+                let mut serve = std::pin::pin!(serve);
+                let mut client = std::pin::pin!(client);
+                std::future::poll_fn(|context| {
+                    if client.as_mut().poll(context).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    let _ = serve.as_mut().poll(context);
+                    std::task::Poll::Pending
+                })
+                .await;
+            }
+            assert_eq!(failures.into_inner(), []);
         });
     }
 }
