@@ -18,6 +18,7 @@ pub mod net;
 mod net_processing;
 mod p2p_bounds;
 mod pow;
+mod probes;
 mod protocol;
 pub mod rpc;
 mod script;
