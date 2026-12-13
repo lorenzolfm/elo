@@ -190,7 +190,7 @@
           <article class="card">
             <h3>Rootless PID 1 container</h3>
             <p>
-              Handles <code>SIGTERM</code> and <code>SIGINT</code> at any step, including during the 5 s reconnect wait, and exits cleanly with status <code>0</code>. The Nix-built OCI image runs as UID <code>65534</code> with <code>--read-only</code> and <code>--cap-drop ALL</code>, needing no writable path unless <code>--datadir</code> is passed.
+              Handles <code>SIGTERM</code> and <code>SIGINT</code> at any step, including during the reconnect wait (5 s, doubling up to 60 s), and exits cleanly with status <code>0</code>. The Nix-built OCI image runs as UID <code>65534</code> with <code>--read-only</code> and <code>--cap-drop ALL</code>, needing no writable path unless <code>--datadir</code> is passed.
             </p>
           </article>
         </div>

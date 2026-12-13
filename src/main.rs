@@ -62,7 +62,37 @@ Exit codes:
 
 const EXIT_USAGE: u8 = 2;
 
-const RECONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const RECONNECT_WAIT_MIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+const _: () = assert!(RECONNECT_WAIT_MIN.as_secs() > 0);
+const _: () = assert!(RECONNECT_WAIT_MIN.as_secs() <= RECONNECT_WAIT_MAX.as_secs());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReconnectBackoff {
+    next: std::time::Duration,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            next: RECONNECT_WAIT_MIN,
+        }
+    }
+
+    fn wait_after(&mut self, end: &End) -> std::time::Duration {
+        match end {
+            End::Handshake(_) => {}
+            End::Run(_) => self.next = RECONNECT_WAIT_MIN,
+        }
+        let wait = self.next;
+        assert!(wait >= RECONNECT_WAIT_MIN, "{wait:?}");
+        assert!(wait <= RECONNECT_WAIT_MAX, "{wait:?}");
+        self.next = wait.saturating_mul(2).min(RECONNECT_WAIT_MAX);
+        wait
+    }
+}
 
 fn main() -> std::process::ExitCode {
     let default_hook = std::panic::take_hook();
@@ -426,6 +456,7 @@ async fn node(
     signals: &mut Signals,
 ) -> NodeEnd {
     let mut next_peer_id: u64 = 0;
+    let mut backoff = ReconnectBackoff::new();
     let mut discouraged = elo::misbehavior::Discouraged::new();
     loop {
         let (destination, discouraging) = match (anchors.dial_first.next(), source) {
@@ -461,19 +492,20 @@ async fn node(
             Ok(Err(error)) => return NodeEnd::Exit(exit_stdout(error)),
             Err(signal) => return NodeEnd::Stop(signal),
         };
-        if !end.retries() {
+        if !end.retries(source) {
             return NodeEnd::Exit(exit(&end));
         }
+        let wait = backoff.wait_after(&end);
         metrics.peer_wait(chain);
         let logged = log(&elo::logging::Event::End {
             destination: &destination,
             reason: &end,
-            wait: RECONNECT_WAIT,
+            wait,
         });
         if let Err(error) = logged {
             return NodeEnd::Exit(exit_stdout(error));
         }
-        if let Err(signal) = signals.unless(tokio::time::sleep(RECONNECT_WAIT)).await {
+        if let Err(signal) = signals.unless(tokio::time::sleep(wait)).await {
             return NodeEnd::Stop(signal);
         }
         metrics.peer_dial();
@@ -572,7 +604,7 @@ enum End {
 }
 
 impl End {
-    fn retries(&self) -> bool {
+    fn retries(&self, source: &elo::net::Source) -> bool {
         match self {
             End::Handshake(
                 elo::net::HandshakeError::Salt(_)
@@ -580,6 +612,13 @@ impl End {
                 | elo::net::HandshakeError::Storage(_),
             )
             | End::Run(elo::net::RunError::Storage(_)) => false,
+            End::Handshake(
+                elo::net::HandshakeError::Transport(elo::net::TransportError::WrongMagic(_))
+                | elo::net::HandshakeError::NetProcessing(
+                    elo::net::PeerHandshakeError::Obsolete(_)
+                    | elo::net::PeerHandshakeError::MissingServices(_),
+                ),
+            ) => matches!(source, elo::net::Source::Seeds(_)),
             End::Handshake(
                 elo::net::HandshakeError::Lookup(
                     elo::net::LookupError::Failed(_)
@@ -593,8 +632,20 @@ impl End {
                 | elo::net::HandshakeError::HandshakeTimeout
                 | elo::net::HandshakeError::Io(_)
                 | elo::net::HandshakeError::Closed
-                | elo::net::HandshakeError::Transport(_)
-                | elo::net::HandshakeError::NetProcessing(_),
+                | elo::net::HandshakeError::Transport(
+                    elo::net::TransportError::InvalidMessageType(_)
+                    | elo::net::TransportError::TooLarge(_)
+                    | elo::net::TransportError::BadChecksum
+                    | elo::net::TransportError::MissingGarbageTerminator
+                    | elo::net::TransportError::PacketTooLarge(_)
+                    | elo::net::TransportError::DecryptionFailed
+                    | elo::net::TransportError::MalformedV2Message,
+                )
+                | elo::net::HandshakeError::NetProcessing(
+                    elo::net::PeerHandshakeError::Version(_)
+                    | elo::net::PeerHandshakeError::SelfConnection
+                    | elo::net::PeerHandshakeError::TooManyMessages,
+                ),
             ) => true,
             End::Run(
                 elo::net::RunError::SendTimeout
@@ -663,14 +714,24 @@ async fn dial(
     connected: &std::cell::Cell<Option<std::net::SocketAddr>>,
     next_peer_id: &mut u64,
 ) -> Result<End, std::io::Error> {
-    let (connection, version) = match elo::net::handshake(
+    log(&elo::logging::Event::Dial {
+        destination: target.destination,
+        failure: None,
+    })?;
+    let (connection, version) = match elo::net::handshake_with_progress(
         target.destination,
         transport,
         target.discouraged,
         chain,
         metrics,
+        |attempt| {
+            log(&elo::logging::Event::Dial {
+                destination: target.destination,
+                failure: Some(attempt),
+            })
+        },
     )
-    .await
+    .await?
     {
         Ok(handshake) => handshake,
         Err(error) => return Ok(End::Handshake(error)),
@@ -689,7 +750,15 @@ async fn dial(
         version: &version,
     })?;
 
-    let (mut synced, tip) = match connection.sync().await {
+    let (mut synced, tip) = match connection
+        .sync_with_progress(|progress| {
+            log(&elo::logging::Event::Sync {
+                peer: address,
+                progress,
+            })
+        })
+        .await?
+    {
         Ok(sync) => sync,
         Err(error) => return Ok(End::Run(error)),
     };
@@ -1194,17 +1263,26 @@ mod tests {
 
     #[test]
     fn a_fault_of_this_host_ends_elo_and_a_failed_connect_or_lookup_retries() {
-        for (end, retries) in [
+        let explicit = elo::net::Source::Destination(elo::net::Destination::Address(
+            elo::net::PeerAddress::new(std::net::SocketAddr::from(([127, 0, 0, 1], 18444)))
+                .unwrap(),
+        ));
+        let seeds = elo::net::Source::Seeds(
+            elo::net::Seeds::new(elo::chainparams::Network::Mainnet).unwrap(),
+        );
+        for (end, retries_explicit, retries_seeds) in [
             (
                 super::End::Handshake(elo::net::HandshakeError::Salt(std::io::Error::other(
                     "salt",
                 ))),
+                false,
                 false,
             ),
             (
                 super::End::Handshake(elo::net::HandshakeError::Entropy(std::io::Error::other(
                     "entropy",
                 ))),
+                false,
                 false,
             ),
             (
@@ -1214,6 +1292,7 @@ mod tests {
                     error: elo::net::ConnectError::Timeout,
                 }),
                 true,
+                true,
             ),
             (
                 super::End::Handshake(elo::net::HandshakeError::Lookup(
@@ -1222,9 +1301,65 @@ mod tests {
                     },
                 )),
                 true,
+                true,
+            ),
+            (
+                super::End::Handshake(elo::net::HandshakeError::Transport(
+                    elo::net::TransportError::WrongMagic([0, 0, 0, 0]),
+                )),
+                false,
+                true,
+            ),
+            (
+                super::End::Handshake(elo::net::HandshakeError::NetProcessing(
+                    elo::net::PeerHandshakeError::Obsolete(70015),
+                )),
+                false,
+                true,
+            ),
+            (
+                super::End::Handshake(elo::net::HandshakeError::NetProcessing(
+                    elo::net::PeerHandshakeError::SelfConnection,
+                )),
+                true,
+                true,
+            ),
+            (
+                super::End::Handshake(elo::net::HandshakeError::Transport(
+                    elo::net::TransportError::BadChecksum,
+                )),
+                true,
+                true,
+            ),
+            (
+                super::End::Handshake(elo::net::HandshakeError::NetProcessing(
+                    elo::net::PeerHandshakeError::TooManyMessages,
+                )),
+                true,
+                true,
             ),
         ] {
-            assert_eq!(end.retries(), retries, "{end}");
+            assert_eq!(end.retries(&explicit), retries_explicit, "{end} explicit");
+            assert_eq!(end.retries(&seeds), retries_seeds, "{end} seeds");
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_to_cap_and_resets_after_handshake() {
+        let handshake = super::End::Handshake(elo::net::HandshakeError::Closed);
+        let run = super::End::Run(elo::net::RunError::Closed);
+        let mut backoff = super::ReconnectBackoff::new();
+        for expected_secs in [5, 10, 20, 40, 60, 60] {
+            assert_eq!(
+                backoff.wait_after(&handshake),
+                std::time::Duration::from_secs(expected_secs)
+            );
+        }
+        for (end, expected_secs) in [(&run, 5), (&handshake, 10), (&handshake, 20), (&run, 5)] {
+            assert_eq!(
+                backoff.wait_after(end),
+                std::time::Duration::from_secs(expected_secs)
+            );
         }
     }
 
@@ -2705,5 +2840,68 @@ mod tests {
             assert!(matches!(first, super::Either::Second(Ok(_))));
             assert_eq!(connected.get(), None);
         });
+    }
+
+    #[test]
+    fn explicit_destination_wrong_magic_exits_immediately_with_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut version_header = [0u8; 24];
+            stream.read_exact(&mut version_header).unwrap();
+            let payload_len = u32::from_le_bytes(version_header[16..20].try_into().unwrap());
+            let mut version_payload = vec![0u8; usize::try_from(payload_len).unwrap()];
+            stream.read_exact(&mut version_payload).unwrap();
+            let mut wrong_header = [0u8; 24];
+            wrong_header[..4].copy_from_slice(&[0xf9, 0xbe, 0xb4, 0xd9]);
+            wrong_header[4..11].copy_from_slice(b"version");
+            let _ = stream.write_all(&wrong_header);
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let ended = runtime.block_on(async {
+            let network = elo::chainparams::Network::Regtest;
+            let mut chain = elo::chain::Chain::with_config(
+                network,
+                network.default_assume_valid(),
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
+            );
+            let metrics = elo::metrics::Metrics::new(&chain);
+            let peer = std::cell::RefCell::new(None);
+            let connected = std::cell::Cell::new(None);
+            let mut signals = super::Signals::new().unwrap();
+            let source = elo::net::Source::Destination(elo::net::Destination::Address(
+                elo::net::PeerAddress::new(peer_addr).unwrap(),
+            ));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::node(
+                    &source,
+                    super::Anchors {
+                        dial_first: Vec::new().into_iter(),
+                        connected: &connected,
+                    },
+                    elo::net::Transport::V1Only,
+                    &mut chain,
+                    &metrics,
+                    &peer,
+                    &mut signals,
+                ),
+            )
+            .await
+            .unwrap()
+        });
+        peer_thread.join().unwrap();
+        assert!(matches!(
+            ended,
+            super::NodeEnd::Exit(code) if format!("{code:?}") == format!("{:?}", std::process::ExitCode::FAILURE)
+        ));
     }
 }

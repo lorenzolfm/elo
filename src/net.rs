@@ -5,6 +5,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+const DIAL_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+const SYNC_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
@@ -26,7 +30,98 @@ const V2_READ_BUF_LEN: usize = 4096;
 const _: () = assert!(V2_READ_BUF_LEN > 0);
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
+pub use crate::net_processing::HandshakeError as PeerHandshakeError;
+pub use crate::transport::Error as TransportError;
 pub use crate::transport::Transport;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPhase {
+    Presync,
+    Redownload,
+    Headers,
+}
+
+impl SyncPhase {
+    pub fn name(self) -> &'static str {
+        match self {
+            SyncPhase::Presync => "presync",
+            SyncPhase::Redownload => "redownload",
+            SyncPhase::Headers => "headers",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncProgress {
+    pub phase: SyncPhase,
+    pub height: usize,
+}
+
+impl SyncProgress {
+    pub(crate) fn from_progress(progress: crate::net_processing::Progress) -> SyncProgress {
+        match progress.low_work_download() {
+            Some(crate::net_processing::LowWorkDownload::Presync(height)) => SyncProgress {
+                phase: SyncPhase::Presync,
+                height: height.get(),
+            },
+            Some(crate::net_processing::LowWorkDownload::Redownload(height)) => SyncProgress {
+                phase: SyncPhase::Redownload,
+                height,
+            },
+            None => SyncProgress {
+                phase: SyncPhase::Headers,
+                height: progress.tip().height(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DialAttempt<'a> {
+    pub address: std::net::SocketAddr,
+    pub attempt: usize,
+    pub addresses: usize,
+    pub error: &'a ConnectError,
+}
+
+#[derive(Default)]
+struct DialProgressThrottle {
+    last: Option<tokio::time::Instant>,
+}
+
+impl DialProgressThrottle {
+    fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
+        let emit = match self.last {
+            None => true,
+            Some(last_time) => now.saturating_duration_since(last_time) >= DIAL_PROGRESS_INTERVAL,
+        };
+        if emit {
+            self.last = Some(now);
+        }
+        emit
+    }
+}
+
+#[derive(Default)]
+struct SyncProgressThrottle {
+    last: Option<(SyncPhase, tokio::time::Instant)>,
+}
+
+impl SyncProgressThrottle {
+    fn should_emit(&mut self, progress: SyncProgress, now: tokio::time::Instant) -> bool {
+        let emit = match self.last {
+            None => true,
+            Some((last_phase, last_time)) => {
+                progress.phase != last_phase
+                    || now.saturating_duration_since(last_time) >= SYNC_PROGRESS_INTERVAL
+            }
+        };
+        if emit {
+            self.last = Some((progress.phase, now));
+        }
+        emit
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Source {
@@ -555,10 +650,30 @@ pub async fn handshake<'a>(
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
-    let addresses = addresses(destination, discouraged.as_deref())
-        .await
-        .map_err(HandshakeError::Lookup)?;
-    let (address, stream) = connect_first(&addresses).await?;
+    let Ok(handshake) =
+        handshake_with_progress(destination, transport, discouraged, chain, metrics, |_| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .await;
+    handshake
+}
+
+pub async fn handshake_with_progress<'a, E>(
+    destination: &Destination,
+    transport: Transport,
+    discouraged: Option<&'a mut crate::misbehavior::Discouraged>,
+    chain: &'a mut crate::chain::Chain,
+    metrics: &'a crate::metrics::Metrics,
+    on_dial_failure: impl FnMut(DialAttempt<'_>) -> Result<(), E>,
+) -> Result<Result<(Connection<'a>, crate::protocol::Version), HandshakeError>, E> {
+    let addresses = match addresses(destination, discouraged.as_deref()).await {
+        Ok(addresses) => addresses,
+        Err(error) => return Ok(Err(HandshakeError::Lookup(error))),
+    };
+    let (address, stream) = match connect_first(&addresses, on_dial_failure).await? {
+        Ok(connected) => connected,
+        Err(error) => return Ok(Err(error)),
+    };
     let addr_relay = match destination {
         Destination::Anchor(_) => false,
         Destination::Address(_) | Destination::Name { .. } | Destination::Seed { .. } => true,
@@ -570,7 +685,7 @@ pub async fn handshake<'a>(
         },
         None => Misbehavior::Manual,
     };
-    handshake_stream(
+    Ok(handshake_stream(
         address,
         stream,
         transport,
@@ -580,7 +695,7 @@ pub async fn handshake<'a>(
         chain,
         metrics,
     )
-    .await
+    .await)
 }
 
 async fn addresses(
@@ -662,23 +777,36 @@ fn dial_order<const COUNT_MAX: usize>(
     Ok(Addresses { before, last })
 }
 
-async fn connect_first(
+async fn connect_first<E>(
     addresses: &Addresses,
-) -> Result<(PeerAddress, tokio::net::TcpStream), HandshakeError> {
+    mut on_failure: impl FnMut(DialAttempt<'_>) -> Result<(), E>,
+) -> Result<Result<(PeerAddress, tokio::net::TcpStream), HandshakeError>, E> {
     let Addresses { before, last } = addresses;
     assert!(before.len() < ADDRESSES_COUNT_MAX, "{}", before.len());
-    for &address in before {
-        if let Ok(stream) = connect(address).await {
-            return Ok((address, stream));
+    let addresses_count = before.len() + 1;
+    let mut throttle = DialProgressThrottle::default();
+    for (index, &address) in before.iter().enumerate() {
+        match connect(address).await {
+            Ok(stream) => return Ok(Ok((address, stream))),
+            Err(error) => {
+                if throttle.should_emit(tokio::time::Instant::now()) {
+                    on_failure(DialAttempt {
+                        address: address.0,
+                        attempt: index + 1,
+                        addresses: addresses_count,
+                        error: &error,
+                    })?;
+                }
+            }
         }
     }
     match connect(*last).await {
-        Ok(stream) => Ok((*last, stream)),
-        Err(error) => Err(HandshakeError::Connect {
+        Ok(stream) => Ok(Ok((*last, stream))),
+        Err(error) => Ok(Err(HandshakeError::Connect {
             address: last.0,
-            addresses_count: before.len() + 1,
+            addresses_count,
             error,
-        }),
+        })),
     }
 }
 
@@ -918,6 +1046,16 @@ impl<'a> Connection<'a> {
     }
 
     pub async fn sync(self) -> Result<(Synced<'a>, crate::chain::Tip), RunError> {
+        let Ok(sync) = self
+            .sync_with_progress(|_| Ok::<(), std::convert::Infallible>(()))
+            .await;
+        sync
+    }
+
+    pub async fn sync_with_progress<E>(
+        self,
+        on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+    ) -> Result<Result<(Synced<'a>, crate::chain::Tip), RunError>, E> {
         let Connection {
             socket,
             peer,
@@ -925,8 +1063,8 @@ impl<'a> Connection<'a> {
             address: _,
             mut misbehavior,
         } = self;
-        match sync_turns(socket, peer, addr_relay).await {
-            Ok((socket, peer, addresses, tip)) => Ok((
+        match sync_turns(socket, peer, addr_relay, on_progress).await? {
+            Ok((socket, peer, addresses, tip)) => Ok(Ok((
                 Synced {
                     socket,
                     peer,
@@ -938,81 +1076,113 @@ impl<'a> Connection<'a> {
                     misbehavior,
                 },
                 tip,
-            )),
+            ))),
             Err(error) => {
                 misbehavior.run(&error);
-                Err(error)
+                Ok(Err(error))
             }
         }
     }
 }
 
-async fn sync_turns<'a>(
+async fn sync_turns<'a, E>(
     mut socket: Socket<'a>,
     mut peer: crate::net_processing::SyncingPeer<'a>,
     addr_relay: bool,
+    mut on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
 ) -> Result<
-    (
-        Socket<'a>,
-        crate::net_processing::SyncedPeer<'a>,
-        Option<crate::addr_relay::AddrBucket>,
-        crate::chain::Tip,
-    ),
-    RunError,
+    Result<
+        (
+            Socket<'a>,
+            crate::net_processing::SyncedPeer<'a>,
+            Option<crate::addr_relay::AddrBucket>,
+            crate::chain::Tip,
+        ),
+        RunError,
+    >,
+    E,
 > {
     let mut addresses = if addr_relay {
-        run_send(&mut socket, &crate::net_processing::PeerOutbound::GetAddr).await?;
+        if let Err(error) =
+            run_send(&mut socket, &crate::net_processing::PeerOutbound::GetAddr).await
+        {
+            return Ok(Err(error));
+        }
         Some(crate::addr_relay::AddrBucket::getaddr_sent(clock()))
     } else {
         None
     };
+    let mut throttle = SyncProgressThrottle::default();
     loop {
         let now = tokio::time::Instant::now().into_std();
-        let (ticked, tick_outbound, wake) = peer.tick(now, nonce()).map_err(RunError::from)?;
+        let (ticked, tick_outbound, wake) = match peer.tick(now, nonce()).map_err(RunError::from) {
+            Ok(ticked) => ticked,
+            Err(error) => return Ok(Err(error)),
+        };
         for outbound in tick_outbound.into_outbounds() {
-            run_send(&mut socket, &outbound).await?;
+            if let Err(error) = run_send(&mut socket, &outbound).await {
+                return Ok(Err(error));
+            }
         }
         let receive = socket.receive();
         let message =
             match tokio::time::timeout_at(tokio::time::Instant::from_std(wake), receive).await {
-                Ok(message) => message?,
+                Ok(Ok(message)) => message,
+                Ok(Err(error)) => return Ok(Err(RunError::from(error))),
                 Err(_elapsed) => {
                     peer = ticked;
                     continue;
                 }
             };
-        if receive_addresses(&socket, &mut addresses, &message)? {
-            peer = ticked;
-            continue;
+        match receive_addresses(&socket, &mut addresses, &message) {
+            Ok(true) => {
+                peer = ticked;
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => return Ok(Err(error)),
         }
         let received = match ticked
             .receive_step(&message, clock())
-            .map_err(RunError::from)?
+            .map_err(RunError::from)
         {
-            crate::net_processing::SyncingStep::Done(received) => received,
-            crate::net_processing::SyncingStep::Commit(pending, commit) => {
+            Ok(crate::net_processing::SyncingStep::Done(received)) => received,
+            Ok(crate::net_processing::SyncingStep::Commit(pending, commit)) => {
                 let completed = run_commit(commit).await;
-                pending.finish(completed).map_err(RunError::from)?
+                match pending.finish(completed).map_err(RunError::from) {
+                    Ok(received) => received,
+                    Err(error) => return Ok(Err(error)),
+                }
             }
+            Err(error) => return Ok(Err(error)),
         };
         match received {
             crate::net_processing::SyncingReceived::NoReply(next) => {
                 assert_ne!(message.msg_type(), crate::protocol::PING);
-                socket.metrics.progress(next.progress());
+                let progress = next.progress();
+                socket.metrics.progress(progress);
+                if message.msg_type() == crate::protocol::HEADERS {
+                    let sync_progress = SyncProgress::from_progress(progress);
+                    if throttle.should_emit(sync_progress, tokio::time::Instant::now()) {
+                        on_progress(sync_progress)?;
+                    }
+                }
                 peer = next;
             }
             crate::net_processing::SyncingReceived::Pong(next, nonce) => {
                 assert_eq!(message.msg_type(), crate::protocol::PING);
                 socket.metrics.progress(next.progress());
                 let pong = crate::net_processing::PeerOutbound::Pong(nonce);
-                run_send(&mut socket, &pong).await?;
+                if let Err(error) = run_send(&mut socket, &pong).await {
+                    return Ok(Err(error));
+                }
                 peer = next;
             }
             crate::net_processing::SyncingReceived::Synced(synced, tip) => {
                 assert_eq!(message.msg_type(), crate::protocol::HEADERS);
                 socket.metrics.progress(synced.progress());
                 socket.metrics.synced();
-                return Ok((socket, *synced, addresses, tip));
+                return Ok(Ok((socket, *synced, addresses, tip)));
             }
         }
     }
@@ -2734,7 +2904,11 @@ mod tests {
             .local_addr()
             .unwrap();
         for addresses in [[refused, listening], [listening, refused]] {
-            let (address, _stream) = block_on(super::connect_first(&dial(&addresses))).unwrap();
+            let (address, _stream) = block_on(super::connect_first(&dial(&addresses), |_| {
+                Ok::<(), std::io::Error>(())
+            }))
+            .unwrap()
+            .unwrap();
             assert_eq!(address.0, listening, "{addresses:?}");
         }
     }
@@ -2746,7 +2920,10 @@ mod tests {
         let addresses = [first.local_addr().unwrap(), last.local_addr().unwrap()];
         drop((first, last));
 
-        let result = block_on(super::connect_first(&dial(&addresses)));
+        let result = block_on(super::connect_first(&dial(&addresses), |_| {
+            Ok::<(), std::io::Error>(())
+        }))
+        .unwrap();
         let Err(error) = result else {
             panic!("{result:?}");
         };
@@ -4087,5 +4264,212 @@ mod tests {
             recovered.finish_restart(completed).unwrap();
         }
         assert_eq!(recovered.tip().height(), 0);
+    }
+
+    #[test]
+    fn dial_progress_throttle_emits_first_and_after_interval() {
+        block_on(async {
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let mut throttle = super::DialProgressThrottle::default();
+            assert!(throttle.should_emit(start));
+            assert!(!throttle.should_emit(start + std::time::Duration::from_secs(4)));
+            assert!(!throttle.should_emit(
+                start + super::DIAL_PROGRESS_INTERVAL - std::time::Duration::from_millis(1)
+            ));
+            assert!(throttle.should_emit(start + super::DIAL_PROGRESS_INTERVAL));
+            assert!(!throttle.should_emit(
+                start + super::DIAL_PROGRESS_INTERVAL + std::time::Duration::from_secs(4)
+            ));
+            assert!(throttle.should_emit(start + super::DIAL_PROGRESS_INTERVAL * 2));
+        });
+    }
+
+    #[test]
+    fn sync_progress_throttle_throttles_same_phase_and_emits_on_phase_change() {
+        block_on(async {
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let mut throttle = super::SyncProgressThrottle::default();
+            let presync = |height| super::SyncProgress {
+                phase: super::SyncPhase::Presync,
+                height,
+            };
+            let redownload = |height| super::SyncProgress {
+                phase: super::SyncPhase::Redownload,
+                height,
+            };
+            let headers = |height| super::SyncProgress {
+                phase: super::SyncPhase::Headers,
+                height,
+            };
+            assert!(throttle.should_emit(presync(2000), start));
+            assert!(
+                !throttle.should_emit(presync(4000), start + std::time::Duration::from_secs(4))
+            );
+            assert!(!throttle.should_emit(
+                presync(4000),
+                start + super::SYNC_PROGRESS_INTERVAL - std::time::Duration::from_millis(1),
+            ));
+            assert!(throttle.should_emit(presync(6000), start + super::SYNC_PROGRESS_INTERVAL));
+            let phase_change_at =
+                start + super::SYNC_PROGRESS_INTERVAL + std::time::Duration::from_secs(1);
+            assert!(throttle.should_emit(redownload(0), phase_change_at));
+            assert!(!throttle.should_emit(
+                redownload(2000),
+                phase_change_at + std::time::Duration::from_secs(1)
+            ));
+            assert!(throttle.should_emit(
+                redownload(4000),
+                phase_change_at + super::SYNC_PROGRESS_INTERVAL
+            ));
+            assert!(throttle.should_emit(
+                headers(6000),
+                phase_change_at + super::SYNC_PROGRESS_INTERVAL + std::time::Duration::from_secs(1),
+            ));
+        });
+    }
+
+    #[test]
+    fn sync_progress_maps_presync_redownload_and_headers_phases() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let headers =
+            super::SyncProgress::from_progress(crate::net_processing::Progress::on_chain(&chain));
+        assert_eq!(
+            headers,
+            super::SyncProgress {
+                phase: super::SyncPhase::Headers,
+                height: 0,
+            }
+        );
+        let presync =
+            super::SyncProgress::from_progress(crate::net_processing::Progress::from_chain(
+                &chain,
+                Some(crate::net_processing::LowWorkDownload::Presync(
+                    std::num::NonZeroUsize::new(2000).unwrap(),
+                )),
+            ));
+        assert_eq!(
+            presync,
+            super::SyncProgress {
+                phase: super::SyncPhase::Presync,
+                height: 2000,
+            }
+        );
+        let redownload =
+            super::SyncProgress::from_progress(crate::net_processing::Progress::from_chain(
+                &chain,
+                Some(crate::net_processing::LowWorkDownload::Redownload(4000)),
+            ));
+        assert_eq!(
+            redownload,
+            super::SyncProgress {
+                phase: super::SyncPhase::Redownload,
+                height: 4000,
+            }
+        );
+    }
+
+    #[test]
+    fn connect_first_emits_throttled_dial_progress_updates_for_failed_addresses() {
+        let dead_first = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let dead_second = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let alive_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let alive = alive_listener.local_addr().unwrap();
+        let addresses = super::Addresses {
+            before: vec![
+                super::PeerAddress::new(dead_first).unwrap(),
+                super::PeerAddress::new(dead_second).unwrap(),
+            ],
+            last: super::PeerAddress::new(alive).unwrap(),
+        };
+
+        let mut failures = Vec::new();
+        let connected = block_on(super::connect_first(&addresses, |attempt| {
+            failures.push((attempt.address, attempt.attempt, attempt.addresses));
+            Ok::<(), std::io::Error>(())
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(connected.0.0, alive);
+        assert_eq!(failures, vec![(dead_first, 1, 3)]);
+
+        let io_error = block_on(super::connect_first(&addresses, |_attempt| {
+            Err(std::io::Error::other("stdout"))
+        }))
+        .unwrap_err();
+        assert_eq!(io_error.to_string(), "stdout");
+    }
+
+    #[test]
+    fn sync_with_progress_emits_periodic_sync_updates_before_tip() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let headers = mine_regtest_headers(genesis, 2_005);
+        let first_batch = crate::transport::encode(
+            network,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&headers[..2_000]),
+        );
+        let second_batch = crate::transport::encode(
+            network,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&headers[2_000..]),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let sendheaders = crate::transport::encode(network, crate::protocol::SENDHEADERS, &[]);
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&sendheaders).unwrap();
+            stream.write_all(&first_batch).unwrap();
+            let second_request = read_message(&mut stream);
+            assert_eq!(second_request.msg_type(), crate::protocol::GETHEADERS);
+            stream.write_all(&second_batch).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+
+        let mut chain = crate::chain::Chain::new(network);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let mut updates = Vec::new();
+        let tip = block_on(async {
+            let (connection, _version) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            let (_synced, tip) = connection
+                .sync_with_progress(|progress| {
+                    updates.push(progress);
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            tip
+        });
+        peer_thread.join().unwrap();
+        assert_eq!(tip.height(), 2_005);
+        assert_eq!(
+            updates,
+            vec![super::SyncProgress {
+                phase: super::SyncPhase::Headers,
+                height: 2_000,
+            }]
+        );
     }
 }

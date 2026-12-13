@@ -81,8 +81,10 @@ IPv6 addresses. It ignores the addresses from an anchor. It drops a peer that
 sends more than 1000 addresses in one message. It accepts 1 address each 10 s
 from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
 others. elo has no address table yet, so it only counts the addresses. When a
-connection ends, elo logs the reason, waits 5 s and dials
-again. Each connection logs the `version` and the `tip` again. The
+connection ends, elo logs the reason, waits and dials
+again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
+the next wait, up to 60 s. A connection that completes the handshake sets the
+next wait back to 5 s. Each connection logs the `version` and the `tip` again. The
 chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
@@ -103,7 +105,7 @@ with the resolver of the OS, within 30 s. It takes at most 256 of its
 addresses, in a random order, and dials them in that order until one takes the
 connect. So a name with many addresses, such as a DNS seed, gives a new peer
 on each dial. A failed lookup is an `end`, and elo looks up the name again
-after 5 s.
+after the wait.
 
 With no peer, each dial looks up one DNS seed of the network, at random, as
 `x9.<seed>`: a seed answers that name with nodes that serve each block and its
@@ -125,11 +127,14 @@ not dial the same anchors again after each crash. A peer that you name does not
 use anchors.
 
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
-dial. It logs the signal and exits with 0. elo exits with 1 only on a fault of
+dial. It logs the signal and exits with 0. elo exits with 1 on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics`, a write to stdout fails, a read of
 `/dev/urandom` fails, its storage fails or is locked or corrupt, or the read or
-delete of `anchors.dat` at a start or its write at a stop fails. A bug panics:
+delete of `anchors.dat` at a start or its write at a stop fails. elo also exits
+with 1 when the peer that you name is on a different network (wrong magic), has
+a protocol version that is too old, or does not serve witness blocks: a new
+dial cannot change these. A seed peer with these faults gives a new dial. A bug panics:
 elo logs the panic and exits with 101. Bad usage exits with 2. `--help` and
 `--version` print to stdout and exit with 0.
 
@@ -139,6 +144,7 @@ elo writes one line to stdout for each event, in logfmt. A collector of the log,
 container runtime, reads stdout and adds the time. elo sends nothing to a log server.
 
 ```text
+level=info event=dial destination=127.0.0.1:18444
 level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true
 level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
 level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
@@ -147,12 +153,14 @@ level=info event=stop signal=SIGTERM
 
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
+| `dial` | `info` | `destination`: elo starts a lookup and dial. When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
+| `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `exit` | `error` | `reason`: a fault of this host, and elo exits with 1 |
+| `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
 
