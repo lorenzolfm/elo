@@ -114,45 +114,14 @@ jobs:
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
 
-      - name: Update image tag in homelab
+      - name: Deploy through a homelab pull request
         if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        working-directory: homelab
         env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
-          [[ $IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
-          cd homelab
-          manifest="apps/elo-site/app.yaml"
-          test -f "$manifest" \
-            || { echo "::error::$manifest does not exist"; exit 1; }
-          image_pattern='^[[:space:]]*image: docker\.io/lorenzolfm/elo-site:[^[:space:]]+$'
-          match_count="$(grep --count --extended-regexp "$image_pattern" "$manifest" || true)"
-          test "$match_count" -eq 1 \
-            || { echo "::error::expected 1 elo-site image line in $manifest, found $match_count"; exit 1; }
-          sed --in-place --regexp-extended \
-            "s|^([[:space:]]*image: )docker\\.io/lorenzolfm/elo-site:[^[:space:]]+$|\\1docker.io/lorenzolfm/elo-site:${GITHUB_SHA}@${IMAGE_DIGEST}|" \
-            "$manifest"
-          updated_pattern="^[[:space:]]*image: docker\\.io/lorenzolfm/elo-site:${GITHUB_SHA}@${IMAGE_DIGEST}$"
-          test "$(grep --count --extended-regexp "$updated_pattern" "$manifest")" -eq 1 \
-            || { echo "::error::failed to pin elo-site image to ${GITHUB_SHA}@${IMAGE_DIGEST}"; exit 1; }
-
-      - name: Commit and push to homelab
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        run: |
-          set -euo pipefail
-          cd homelab
-          git diff --quiet && { echo "image tag already up to date"; exit 0; }
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          git add apps/elo-site/app.yaml
-          git commit --message "Update elo-site image to ${GITHUB_SHA}"
-          for attempt in 1 2 3; do
-            if git push; then
-              exit 0
-            fi
-            if test "$attempt" -eq 3; then
-              exit 1
-            fi
-            git pull --rebase
-          done
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          SHA: ${{ github.sha }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: >-
+          python3 .github/scripts/image_deploy.py
+          --app elo-site --source lorenzolfm/elo --sha "$SHA"
+          --pin "apps/elo-site/app.yaml=docker.io/lorenzolfm/elo-site@${DIGEST}"
