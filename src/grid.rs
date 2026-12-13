@@ -493,6 +493,7 @@ fn encode_free_set_words(
     chunks
 }
 
+#[derive(Debug)]
 struct PreparedFreeSet {
     new_addresses: Vec<BlockAddress>,
     next_committed: Vec<u64>,
@@ -1631,6 +1632,7 @@ pub(crate) struct GridCheckpoint {
 }
 
 #[must_use]
+#[derive(Debug)]
 pub(crate) struct PreparedGridCheckpoint {
     prepared: PreparedFreeSet,
     checkpoint: GridCheckpoint,

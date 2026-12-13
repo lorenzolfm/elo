@@ -182,6 +182,7 @@ impl StoreState {
     }
 }
 
+#[derive(Debug)]
 struct DisconnectStep {
     decoded: crate::utxo::DecodedBlockDisconnect,
     prev_hash: bitcoin_hashes::sha256d::Hash,
@@ -409,6 +410,7 @@ struct ValidatedTip {
     expected_len: usize,
 }
 
+#[derive(Debug)]
 enum ReorgAction {
     Memory,
     None,
@@ -428,43 +430,6 @@ enum ReorgAction {
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
     },
-}
-
-impl std::fmt::Debug for ReorgAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReorgAction::Memory => write!(f, "ReorgAction::Memory"),
-            ReorgAction::None => write!(f, "ReorgAction::None"),
-            ReorgAction::ToCommitted {
-                committed_coins,
-                committed_next_out,
-            } => f
-                .debug_struct("ToCommitted")
-                .field("committed_coins", committed_coins)
-                .field("committed_next_out", committed_next_out)
-                .finish(),
-            ReorgAction::Staged { steps } => f
-                .debug_struct("Staged")
-                .field("steps_len", &steps.len())
-                .finish(),
-            ReorgAction::ResetToGenesis { prepared_reset } => f
-                .debug_struct("ResetToGenesis")
-                .field("has_reset", &prepared_reset.is_some())
-                .finish(),
-            ReorgAction::FlushBelowCommitted {
-                prepared_flush,
-                new_coins_count,
-                new_next_out_num,
-                disconnected_work,
-            } => f
-                .debug_struct("FlushBelowCommitted")
-                .field("has_flush", &prepared_flush.is_some())
-                .field("new_coins_count", new_coins_count)
-                .field("new_next_out_num", new_next_out_num)
-                .field("disconnected_work", disconnected_work)
-                .finish(),
-        }
-    }
 }
 
 #[derive(Debug)]

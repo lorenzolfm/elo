@@ -4674,6 +4674,7 @@ fn for_each_coin_from_reader<G: GridReader>(
 }
 
 #[must_use]
+#[derive(Debug)]
 pub(crate) struct PreparedForestFlush {
     prepared_grid: crate::grid::PreparedGridCheckpoint,
     next_manifest: LevelManifest,
@@ -4689,6 +4690,7 @@ impl PreparedForestFlush {
 }
 
 #[must_use]
+#[derive(Debug)]
 pub(crate) struct PreparedForestCompaction {
     prepared_grid: crate::grid::PreparedGridCheckpoint,
     next_manifest: LevelManifest,
@@ -4703,6 +4705,7 @@ impl PreparedForestCompaction {
 }
 
 #[must_use]
+#[derive(Debug)]
 pub(crate) struct PreparedForestReset {
     prepared_grid: crate::grid::PreparedGridCheckpoint,
 }

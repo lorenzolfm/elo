@@ -270,6 +270,7 @@ pub(crate) struct BatchBlockRollback {
     nursery_undo: crate::utxo_forest::NurseryBlockUndo,
 }
 
+#[derive(Debug)]
 pub(crate) struct DecodedBlockDisconnect {
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) created: Vec<crate::transaction::NonNullOutPoint>,

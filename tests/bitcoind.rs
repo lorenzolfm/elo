@@ -12,6 +12,8 @@ const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+const BITCOIND_START_ATTEMPTS: usize = 8;
+
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
@@ -79,55 +81,77 @@ impl Bitcoind {
         let lock = std::fs::File::create(std::env::temp_dir().join("elo-bitcoind.lock")).unwrap();
         lock.lock().unwrap();
 
-        let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = peer_listener.local_addr().unwrap();
-        let rpc_port = rpc_listener.local_addr().unwrap().port();
-        drop(peer_listener);
-        drop(rpc_listener);
+        for attempt in 0..BITCOIND_START_ATTEMPTS {
+            let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = peer_listener.local_addr().unwrap();
+            let rpc_port = rpc_listener.local_addr().unwrap().port();
+            drop(peer_listener);
+            drop(rpc_listener);
 
-        let datadir = TempDir(
-            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-                "elo-bitcoind-{}-{}",
-                std::process::id(),
-                peer.port()
-            )),
-        );
-        std::fs::create_dir(&datadir.0).unwrap();
+            let datadir = TempDir(
+                std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                    "elo-bitcoind-{}-{}-{}",
+                    std::process::id(),
+                    peer.port(),
+                    attempt
+                )),
+            );
+            std::fs::create_dir(&datadir.0).unwrap();
+            let stderr_path = datadir.0.join("stderr.log");
+            let stderr_file = std::fs::File::create(&stderr_path).unwrap();
 
-        let child = std::process::Command::new(path)
-            .arg("-regtest")
-            .arg(format!("-datadir={}", datadir.0.display()))
-            .arg(format!("-bind={peer}"))
-            .arg("-listenonion=0")
-            .arg("-natpmp=0")
-            .arg("-server=1")
-            .arg("-rpcallowip=127.0.0.1")
-            .arg("-rpcbind=127.0.0.1")
-            .arg(format!("-rpcport={rpc_port}"))
-            .arg("-printtoconsole=0")
-            .args(extra_args)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut bitcoind = Self {
-            process: Process(child),
-            peer,
-            rpc_port,
-            datadir,
-        };
-        bitcoind.wait_until_ready();
-        drop(lock);
-        bitcoind
+            let child = std::process::Command::new(&path)
+                .arg("-regtest")
+                .arg(format!("-datadir={}", datadir.0.display()))
+                .arg(format!("-bind={peer}"))
+                .arg("-listenonion=0")
+                .arg("-natpmp=0")
+                .arg("-server=1")
+                .arg("-rpcallowip=127.0.0.1")
+                .arg("-rpcbind=127.0.0.1")
+                .arg(format!("-rpcport={rpc_port}"))
+                .arg("-printtoconsole=0")
+                .args(extra_args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(stderr_file))
+                .spawn()
+                .unwrap();
+            let mut bitcoind = Self {
+                process: Process(child),
+                peer,
+                rpc_port,
+                datadir,
+            };
+            match bitcoind.wait_until_ready() {
+                Ok(()) => {
+                    drop(lock);
+                    return bitcoind;
+                }
+                Err(status) => {
+                    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                    let port_busy = stderr.contains("Unable to bind to ")
+                        || stderr.contains("Unable to start HTTP server.");
+                    assert!(
+                        port_busy && attempt + 1 < BITCOIND_START_ATTEMPTS,
+                        "bitcoind exited with {status}: {stderr}"
+                    );
+                }
+            }
+        }
+        unreachable!()
     }
 
-    fn wait_until_ready(&mut self) {
+    fn wait_until_ready(&mut self) -> Result<(), std::process::ExitStatus> {
         let start = std::time::Instant::now();
         while !self.rpc(&["uptime"]).status.success() {
-            assert_eq!(self.process.0.try_wait().unwrap(), None, "bitcoind exited");
+            if let Some(status) = self.process.0.try_wait().unwrap() {
+                return Err(status);
+            }
             assert!(start.elapsed() < READY_TIMEOUT, "bitcoind is not ready");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        Ok(())
     }
 
     fn cli(&self, command: &[&str]) -> String {
