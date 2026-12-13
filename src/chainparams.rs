@@ -32,13 +32,11 @@ const GENESIS_OUTPUT_SCRIPT_TESTNET4: [u8; 35] = [
     0x00, 0x00, 0xac,
 ];
 
-const GENESIS_TIMESTAMP: &[u8] =
-    b"The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
+const GENESIS_SCRIPT_SIG: &[u8] =
+    b"\x04\xff\xff\x00\x1d\x01\x04\x45The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
 
-const GENESIS_TIMESTAMP_TESTNET4: &[u8] =
-    b"03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e";
-
-const GENESIS_COINBASE_PREFIX: [u8; 7] = [0x04, 0xff, 0xff, 0x00, 0x1d, 0x01, 0x04];
+const GENESIS_SCRIPT_SIG_TESTNET4: &[u8] =
+    b"\x04\xff\xff\x00\x1d\x01\x04\x4c\x4c03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e";
 
 const GENESIS_REWARD: i64 = 5_000_000_000;
 
@@ -434,23 +432,10 @@ impl Network {
         use crate::serialize::Encode;
 
         let header = self.genesis();
-        let mut script_sig = GENESIS_COINBASE_PREFIX.to_vec();
-        match self {
-            Network::Mainnet | Network::Signet | Network::Regtest => {
-                script_sig.push(
-                    u8::try_from(GENESIS_TIMESTAMP.len()).expect("genesis timestamp fits in u8"),
-                );
-                script_sig.extend_from_slice(GENESIS_TIMESTAMP);
-            }
-            Network::Testnet4 => {
-                script_sig.push(crate::script::OP_PUSHDATA1);
-                script_sig.push(
-                    u8::try_from(GENESIS_TIMESTAMP_TESTNET4.len())
-                        .expect("genesis timestamp fits in u8"),
-                );
-                script_sig.extend_from_slice(GENESIS_TIMESTAMP_TESTNET4);
-            }
-        }
+        let script_sig = match self {
+            Network::Mainnet | Network::Signet | Network::Regtest => GENESIS_SCRIPT_SIG,
+            Network::Testnet4 => GENESIS_SCRIPT_SIG_TESTNET4,
+        };
         let mut raw = Vec::new();
         header.encode(&mut raw);
         crate::serialize::write_compact_size(&mut raw, 1);
@@ -459,7 +444,7 @@ impl Network {
         crate::serialize::write_compact_size(&mut raw, 1);
         ZERO_HASH.encode(&mut raw);
         u32::MAX.encode(&mut raw);
-        crate::serialize::write_string(&mut raw, &script_sig);
+        crate::serialize::write_string(&mut raw, script_sig);
         u32::MAX.encode(&mut raw);
         crate::serialize::write_compact_size(&mut raw, 1);
         GENESIS_REWARD.encode(&mut raw);
