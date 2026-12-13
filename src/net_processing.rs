@@ -2023,10 +2023,10 @@ impl PingState {
 }
 
 fn headers_sync_timeout(timestamp: i64, tip_time: u32) -> std::time::Duration {
-    let behind = u64::try_from(timestamp.saturating_sub(i64::from(tip_time))).unwrap_or(0);
-    let headers = behind / crate::pow::TARGET_SPACING_SECONDS;
-    let headers = u32::try_from(headers).unwrap_or(u32::MAX);
-    HEADERS_SYNC_TIMEOUT_BASE + HEADERS_SYNC_TIMEOUT_PER_HEADER * headers
+    let behind_seconds = u64::try_from(timestamp.saturating_sub(i64::from(tip_time))).unwrap_or(0);
+    let behind_count =
+        u32::try_from(behind_seconds / crate::pow::TARGET_SPACING_SECONDS).unwrap_or(u32::MAX);
+    HEADERS_SYNC_TIMEOUT_BASE + HEADERS_SYNC_TIMEOUT_PER_HEADER * behind_count
 }
 
 impl HeadersSyncTimer {
