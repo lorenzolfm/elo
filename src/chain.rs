@@ -2041,18 +2041,21 @@ impl ChainInner {
             .header_info(hash)
             .ok_or(ReadStoredBlockError::NotFound)?;
         assert_eq!(info.hash, hash);
-        let store = match &self.store {
-            StoreState::Persistent(store) => store,
-            StoreState::Memory => return Err(ReadStoredBlockError::NoDatadir),
-            StoreState::CommitInFlight => return Err(ReadStoredBlockError::ReadFailed),
-        };
-        assert_eq!(store.blocks_height(), self.connected_height());
+        if matches!(self.store, StoreState::Memory) {
+            return Err(ReadStoredBlockError::NoDatadir);
+        }
         let Some(height) = std::num::NonZeroUsize::new(info.height) else {
             return Err(ReadStoredBlockError::NotStored);
         };
-        if height.get() > store.blocks_height() {
+        if height.get() > self.connected_height() {
             return Err(ReadStoredBlockError::NotStored);
         }
+        let store = match &self.store {
+            StoreState::Persistent(store) => store,
+            StoreState::CommitInFlight => return Err(ReadStoredBlockError::ReadFailed),
+            StoreState::Memory => unreachable!("checked above"),
+        };
+        assert_eq!(store.blocks_height(), self.connected_height());
         assert!(matches!(info.status, HeaderStatus::Connected { .. }));
         let raw = match store.read_block(height) {
             Ok(raw) => raw,
@@ -6159,5 +6162,69 @@ mod tests {
             let _ = memory_chain.finish_header_commit(token_a, completed_b);
         }));
         assert!(wrong_chain.is_err());
+    }
+
+    #[test]
+    fn read_block_during_commit_in_flight_checks_height_and_reports_read_failed() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let block_1 = make_regtest_block(1, genesis, 1, vec![0x51], Vec::new());
+        let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_1.header.hash(),
+            merkle_root: [0x22; 32],
+            time: block_1.header.time + 1,
+            ..genesis
+        });
+        let header_3 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: header_2.hash(),
+            merkle_root: [0x33; 32],
+            time: header_2.time + 1,
+            ..genesis
+        });
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(regtest, Box::new(shared), crate::fixtures::CLOCK)
+                .unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header, header_2]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let checked_1 = checked_block_in(&chain, 1, &block_1);
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+
+        let step = chain
+            .prepare_extend(
+                crate::fixtures::headers_batch(&[header_3]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let super::ChainStep::Pending(token, commit) = step else {
+            panic!("expected pending commit for persistent chain");
+        };
+
+        let view = chain.view();
+        assert_eq!(
+            view.read_block(genesis.hash()),
+            Err(super::ReadStoredBlockError::NotStored)
+        );
+        assert_eq!(
+            view.read_block(block_1.header.hash()),
+            Err(super::ReadStoredBlockError::ReadFailed)
+        );
+        assert_eq!(
+            view.read_block(header_2.hash()),
+            Err(super::ReadStoredBlockError::NotStored)
+        );
+
+        let completed = commit.run();
+        chain.finish_header_commit(token, completed).unwrap();
+        let (info, _raw) = view.read_block(block_1.header.hash()).unwrap();
+        assert_eq!(info.height, 1);
     }
 }
