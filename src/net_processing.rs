@@ -16,7 +16,7 @@ const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
 const _: () = assert!(!HEADERS_TIMEOUT.is_zero());
 
-pub(crate) const BLOCKS_WINDOW_MAX: usize = 16;
+pub(crate) const BLOCKS_WINDOW_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
 
 const _: () = assert!(BLOCKS_WINDOW_MAX >= 1);
 const _: () = assert!(BLOCKS_WINDOW_MAX <= crate::protocol::INV_COUNT_MAX);
@@ -5473,6 +5473,7 @@ mod tests {
                 crate::fixtures::CLOCK,
                 work_min,
                 crate::chainparams::Network::Regtest.default_assume_valid(),
+                crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();
             let batch = &headers[..count];
@@ -5917,6 +5918,41 @@ mod tests {
             Some(super::PeerError::Inv(crate::protocol::InvError::Payload(
                 crate::serialize::Error::UnexpectedEnd
             )))
+        );
+    }
+
+    #[test]
+    fn inv_above_max_count_ends_the_connection() {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(&mut payload, crate::p2p_bounds::INV_COUNT_MAX + 1);
+        let mut chain = regtest();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            asked(&mut chain, start, 7)
+                .receive(&inv_payload_message(&payload), crate::fixtures::CLOCK)
+                .err(),
+            Some(super::PeerError::Inv(crate::protocol::InvError::TooMany(
+                crate::p2p_bounds::INV_COUNT_MAX + 1
+            )))
+        );
+    }
+
+    #[test]
+    fn headers_above_max_count_ends_the_connection() {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(
+            &mut payload,
+            crate::p2p_bounds::HEADERS_COUNT_MAX + 1,
+        );
+        let mut chain = regtest();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            asked(&mut chain, start, 7)
+                .receive(&headers_payload_message(&payload), crate::fixtures::CLOCK)
+                .err(),
+            Some(super::PeerError::Headers(
+                crate::protocol::HeadersError::TooMany(crate::p2p_bounds::HEADERS_COUNT_MAX + 1)
+            ))
         );
     }
 

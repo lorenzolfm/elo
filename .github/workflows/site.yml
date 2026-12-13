@@ -1,0 +1,158 @@
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    name: check site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: site-check-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout elo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
+        with:
+          extra_nix_config: |
+            connect-timeout = 5
+            fallback = true
+
+      - name: elo-comments
+        run: nix build --no-link --print-build-logs .#elo-comments
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Build site image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: site
+          file: site/Dockerfile
+          platforms: linux/arm64
+          push: false
+
+  deploy:
+    name: build and deploy site
+    needs: check
+    if: ${{ github.repository == 'lorenzolfm/elo' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: site-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout elo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check deploy freshness
+        id: freshness
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          latest_site_sha="$(git log --max-count=1 --format=%H origin/main -- site .github/workflows/site.yml)"
+          [[ $latest_site_sha =~ ^[0-9a-f]{40}$ ]]
+          if ! git merge-base --is-ancestor "$latest_site_sha" "$GITHUB_SHA"; then
+            echo "::notice::skipping stale deploy: origin/main has newer site commit $latest_site_sha"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Login to Docker Hub
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        id: build
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: site
+          file: site/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: docker.io/lorenzolfm/elo-site:${{ github.sha }}
+
+      - name: Checkout homelab
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          path: homelab
+
+      - name: Update image tag in homelab
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          cd homelab
+          manifest="apps/elo-site/app.yaml"
+          test -f "$manifest" \
+            || { echo "::error::$manifest does not exist"; exit 1; }
+          image_pattern='^[[:space:]]*image: docker\.io/lorenzolfm/elo-site:[^[:space:]]+$'
+          match_count="$(grep --count --extended-regexp "$image_pattern" "$manifest" || true)"
+          test "$match_count" -eq 1 \
+            || { echo "::error::expected 1 elo-site image line in $manifest, found $match_count"; exit 1; }
+          sed --in-place --regexp-extended \
+            "s|^([[:space:]]*image: )docker\\.io/lorenzolfm/elo-site:[^[:space:]]+$|\\1docker.io/lorenzolfm/elo-site:${GITHUB_SHA}@${IMAGE_DIGEST}|" \
+            "$manifest"
+          updated_pattern="^[[:space:]]*image: docker\\.io/lorenzolfm/elo-site:${GITHUB_SHA}@${IMAGE_DIGEST}$"
+          test "$(grep --count --extended-regexp "$updated_pattern" "$manifest")" -eq 1 \
+            || { echo "::error::failed to pin elo-site image to ${GITHUB_SHA}@${IMAGE_DIGEST}"; exit 1; }
+
+      - name: Commit and push to homelab
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        run: |
+          set -euo pipefail
+          cd homelab
+          git diff --quiet && { echo "image tag already up to date"; exit 0; }
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add apps/elo-site/app.yaml
+          git commit --message "Update elo-site image to ${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            if test "$attempt" -eq 3; then
+              exit 1
+            fi
+            git pull --rebase
+          done

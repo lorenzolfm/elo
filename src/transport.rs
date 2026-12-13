@@ -7,7 +7,7 @@ pub(crate) const MESSAGE_HEADER_SIZE: usize = crate::chainparams::MAGIC_SIZE
     + size_of::<u32>()
     + CHECKSUM_SIZE;
 
-pub(crate) const PAYLOAD_LENGTH_MAX: u32 = 4_000_000;
+pub(crate) const PAYLOAD_LENGTH_MAX: u32 = crate::p2p_bounds::PAYLOAD_LENGTH_MAX;
 
 pub(crate) const GARBAGE_LEN_MAX: usize = 4095;
 

@@ -1,0 +1,7 @@
+id: no-css-comments
+valid:
+  - "body { color: red; }"
+  - 'a::after { content: "/* a */"; }'
+invalid:
+  - "/* a */ body { color: red; }"
+  - "body {\n  /* a */\n  color: red;\n}"

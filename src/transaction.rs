@@ -371,16 +371,22 @@ impl Witness {
     }
 
     pub(crate) fn reserved_value(&self) -> Option<[u8; 32]> {
-        match &self.0 {
-            WitnessStack::NonEmpty { count, bytes } if count.get() == 1 => match bytes.as_slice() {
-                [32, value @ ..] => {
-                    assert_eq!(value.len(), 32);
-                    value.try_into().ok()
-                }
-                _ => None,
-            },
-            _ => None,
+        self.single_item()
+            .and_then(|item| <[u8; 32]>::try_from(item).ok())
+    }
+
+    pub(crate) fn single_item(&self) -> Option<&[u8]> {
+        let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
+            return None;
+        };
+        if count.get() != 1 {
+            return None;
         }
+        let mut input = bytes.as_slice();
+        let item = crate::serialize::read_bytes(&mut input)
+            .expect("WitnessStack::NonEmpty holds count valid items");
+        assert!(input.is_empty());
+        Some(item)
     }
 
     pub(crate) fn encoded_size(&self) -> usize {
@@ -725,12 +731,121 @@ impl<'a, C> ResolvedInputs<'a, C> {
         assert_eq!(spent_outputs.len(), inputs_count);
         PrecomputedTransactionData {
             transaction,
+            spent_outputs: SpentOutputs::Borrowed(spent_outputs),
+            cache: CacheStorage::Owned(Box::new(PrecomputedCache::new())),
+        }
+    }
+
+    pub(crate) fn precompute_shared(
+        self,
+        transactions: std::sync::Arc<[CheckedRegularTransaction]>,
+        tx_index: usize,
+        spent_output: impl Fn(C) -> SpendableOutput,
+    ) -> SharedTransactionData {
+        assert!(tx_index < transactions.len());
+        assert!(std::ptr::eq(&transactions[tx_index], self.transaction));
+        assert_eq!(transactions[tx_index].txid(), self.transaction.txid());
+        let inputs_count = self.transaction.inputs_count().get();
+        assert_eq!(self.coins.len(), inputs_count);
+        assert!(inputs_count <= TX_INPUTS_COUNT_MAX);
+        assert!(self.transaction.outputs().len().get() <= TX_OUTPUTS_COUNT_MAX);
+        let spent_outputs: Vec<SpendableOutput> =
+            self.coins.into_iter().map(spent_output).collect();
+        assert_eq!(spent_outputs.len(), inputs_count);
+        SharedTransactionData {
+            transactions,
+            tx_index,
             spent_outputs,
+            cache: PrecomputedCache::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PrecomputedCache {
+    prevouts: CachedSha256,
+    sequences: CachedSha256,
+    outputs: CachedSha256,
+    spent_amounts_sha256: std::sync::OnceLock<[u8; 32]>,
+    spent_scripts_sha256: std::sync::OnceLock<[u8; 32]>,
+}
+
+impl PrecomputedCache {
+    fn new() -> PrecomputedCache {
+        PrecomputedCache {
             prevouts: CachedSha256::new(),
             sequences: CachedSha256::new(),
             outputs: CachedSha256::new(),
             spent_amounts_sha256: std::sync::OnceLock::new(),
             spent_scripts_sha256: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CacheStorage<'a> {
+    Owned(Box<PrecomputedCache>),
+    Shared(&'a PrecomputedCache),
+}
+
+impl CacheStorage<'_> {
+    fn as_ref(&self) -> &PrecomputedCache {
+        match self {
+            CacheStorage::Owned(cache) => cache,
+            CacheStorage::Shared(cache) => cache,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SharedTransactionData {
+    transactions: std::sync::Arc<[CheckedRegularTransaction]>,
+    tx_index: usize,
+    spent_outputs: Vec<SpendableOutput>,
+    cache: PrecomputedCache,
+}
+
+impl SharedTransactionData {
+    pub(crate) fn inputs_count(&self) -> std::num::NonZeroUsize {
+        assert!(self.tx_index < self.transactions.len());
+        let inputs_count = self.transactions[self.tx_index].inputs_count();
+        assert_eq!(self.spent_outputs.len(), inputs_count.get());
+        inputs_count
+    }
+
+    pub(crate) fn precomputed(&self) -> PrecomputedTransactionData<'_> {
+        assert!(self.tx_index < self.transactions.len());
+        assert_eq!(
+            self.spent_outputs.len(),
+            self.transactions[self.tx_index].inputs_count().get()
+        );
+        PrecomputedTransactionData {
+            transaction: &self.transactions[self.tx_index],
+            spent_outputs: SpentOutputs::Slice(&self.spent_outputs),
+            cache: CacheStorage::Shared(&self.cache),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SpentOutputs<'a> {
+    Borrowed(Vec<&'a SpendableOutput>),
+    Slice(&'a [SpendableOutput]),
+}
+
+impl<'a> SpentOutputs<'a> {
+    fn len(&self) -> usize {
+        match self {
+            SpentOutputs::Borrowed(outputs) => outputs.len(),
+            SpentOutputs::Slice(outputs) => outputs.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> &'a SpendableOutput {
+        assert!(index < self.len());
+        match self {
+            SpentOutputs::Borrowed(outputs) => outputs[index],
+            SpentOutputs::Slice(outputs) => &outputs[index],
         }
     }
 }
@@ -856,32 +971,35 @@ fn hash_outputs(outputs: &CheckedOutputs) -> [u8; 32] {
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-fn hash_spent_amounts(spent_outputs: &[&SpendableOutput]) -> [u8; 32] {
-    assert!(!spent_outputs.is_empty());
-    assert!(spent_outputs.len() <= TX_INPUTS_COUNT_MAX);
+fn hash_spent_amounts(spent_outputs: &SpentOutputs<'_>) -> [u8; 32] {
+    let count = spent_outputs.len();
+    assert!(count >= 1);
+    assert!(count <= TX_INPUTS_COUNT_MAX);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-    for spent in spent_outputs {
-        hash_amount(&mut engine, spent.value());
+    for index in 0..count {
+        hash_amount(&mut engine, spent_outputs.get(index).value());
     }
     assert_eq!(
         engine.n_bytes_hashed(),
-        u64::try_from(spent_outputs.len() * size_of::<i64>())
-            .expect("spent amounts byte count fits in u64")
+        u64::try_from(count * size_of::<i64>()).expect("spent amounts byte count fits in u64")
     );
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-fn hash_spent_scripts(spent_outputs: &[&SpendableOutput]) -> [u8; 32] {
-    assert!(!spent_outputs.is_empty());
-    assert!(spent_outputs.len() <= TX_INPUTS_COUNT_MAX);
+fn hash_spent_scripts(spent_outputs: &SpentOutputs<'_>) -> [u8; 32] {
+    let count = spent_outputs.len();
+    assert!(count >= 1);
+    assert!(count <= TX_INPUTS_COUNT_MAX);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
-    for spent in spent_outputs {
-        hash_script(&mut engine, spent.script_pubkey().as_slice());
+    for index in 0..count {
+        hash_script(
+            &mut engine,
+            spent_outputs.get(index).script_pubkey().as_slice(),
+        );
     }
     assert!(
         engine.n_bytes_hashed()
-            >= u64::try_from(spent_outputs.len())
-                .expect("spent scripts minimum byte count fits in u64")
+            >= u64::try_from(count).expect("spent scripts minimum byte count fits in u64")
     );
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
@@ -889,12 +1007,8 @@ fn hash_spent_scripts(spent_outputs: &[&SpendableOutput]) -> [u8; 32] {
 #[derive(Debug)]
 pub(crate) struct PrecomputedTransactionData<'a> {
     transaction: &'a CheckedRegularTransaction,
-    spent_outputs: Vec<&'a SpendableOutput>,
-    prevouts: CachedSha256,
-    sequences: CachedSha256,
-    outputs: CachedSha256,
-    spent_amounts_sha256: std::sync::OnceLock<[u8; 32]>,
-    spent_scripts_sha256: std::sync::OnceLock<[u8; 32]>,
+    spent_outputs: SpentOutputs<'a>,
+    cache: CacheStorage<'a>,
 }
 
 impl<'a> PrecomputedTransactionData<'a> {
@@ -903,6 +1017,18 @@ impl<'a> PrecomputedTransactionData<'a> {
             precomputed: self,
             index,
         })
+    }
+
+    pub(crate) fn spending_input_at(&self, index: usize) -> SpendingInput<'_> {
+        assert_eq!(
+            self.spent_outputs.len(),
+            self.transaction.inputs_count().get()
+        );
+        assert!(index < self.spent_outputs.len());
+        SpendingInput {
+            precomputed: self,
+            index,
+        }
     }
 
     #[cfg(test)]
@@ -914,20 +1040,28 @@ impl<'a> PrecomputedTransactionData<'a> {
     }
 
     pub(crate) fn prevouts_sha256(&self) -> [u8; 32] {
-        self.prevouts.sha256(|| hash_prevouts(self.transaction))
+        self.cache
+            .as_ref()
+            .prevouts
+            .sha256(|| hash_prevouts(self.transaction))
     }
 
     pub(crate) fn sequences_sha256(&self) -> [u8; 32] {
-        self.sequences.sha256(|| hash_sequences(self.transaction))
+        self.cache
+            .as_ref()
+            .sequences
+            .sha256(|| hash_sequences(self.transaction))
     }
 
     pub(crate) fn outputs_sha256(&self) -> [u8; 32] {
-        self.outputs
+        self.cache
+            .as_ref()
+            .outputs
             .sha256(|| hash_outputs(self.transaction.outputs()))
     }
 
     pub(crate) fn spent_amounts_sha256(&self) -> [u8; 32] {
-        *self.spent_amounts_sha256.get_or_init(|| {
+        *self.cache.as_ref().spent_amounts_sha256.get_or_init(|| {
             assert_eq!(
                 self.spent_outputs.len(),
                 self.transaction.inputs_count().get()
@@ -937,7 +1071,7 @@ impl<'a> PrecomputedTransactionData<'a> {
     }
 
     pub(crate) fn spent_scripts_sha256(&self) -> [u8; 32] {
-        *self.spent_scripts_sha256.get_or_init(|| {
+        *self.cache.as_ref().spent_scripts_sha256.get_or_init(|| {
             assert_eq!(
                 self.spent_outputs.len(),
                 self.transaction.inputs_count().get()
@@ -947,15 +1081,23 @@ impl<'a> PrecomputedTransactionData<'a> {
     }
 
     pub(crate) fn prevouts_sha256d(&self) -> [u8; 32] {
-        self.prevouts.sha256d(|| hash_prevouts(self.transaction))
+        self.cache
+            .as_ref()
+            .prevouts
+            .sha256d(|| hash_prevouts(self.transaction))
     }
 
     pub(crate) fn sequences_sha256d(&self) -> [u8; 32] {
-        self.sequences.sha256d(|| hash_sequences(self.transaction))
+        self.cache
+            .as_ref()
+            .sequences
+            .sha256d(|| hash_sequences(self.transaction))
     }
 
     pub(crate) fn outputs_sha256d(&self) -> [u8; 32] {
-        self.outputs
+        self.cache
+            .as_ref()
+            .outputs
             .sha256d(|| hash_outputs(self.transaction.outputs()))
     }
 }
@@ -992,7 +1134,7 @@ impl<'a> SpendingInput<'a> {
     }
 
     pub(crate) fn spent_output(self) -> &'a SpendableOutput {
-        self.precomputed.spent_outputs[self.index()]
+        self.precomputed.spent_outputs.get(self.index())
     }
 
     pub(crate) fn check_lock_time(self, required: LockTime) -> bool {
@@ -1088,6 +1230,10 @@ impl Transaction {
             Transfers::Empty => &[],
             Transfers::NonEmpty { outputs, .. } => outputs,
         }
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.version
     }
 
     pub(crate) fn lock_time(&self) -> LockTime {
@@ -2819,37 +2965,35 @@ mod tests {
         let transaction = spending(2, 0, &[10, 11, 12]);
         let outputs = [spent_output(7), spent_output(8), spent_output(9)];
         let precomputed = precompute(&transaction, &outputs);
+        let cache = precomputed.cache.as_ref();
 
-        assert!(precomputed.prevouts.single_cached().is_none());
-        assert!(precomputed.sequences.single_cached().is_none());
-        assert!(precomputed.outputs.single_cached().is_none());
-        assert!(precomputed.spent_amounts_sha256.get().is_none());
-        assert!(precomputed.spent_scripts_sha256.get().is_none());
-        assert!(precomputed.prevouts.double_cached().is_none());
-        assert!(precomputed.sequences.double_cached().is_none());
-        assert!(precomputed.outputs.double_cached().is_none());
+        assert!(cache.prevouts.single_cached().is_none());
+        assert!(cache.sequences.single_cached().is_none());
+        assert!(cache.outputs.single_cached().is_none());
+        assert!(cache.spent_amounts_sha256.get().is_none());
+        assert!(cache.spent_scripts_sha256.get().is_none());
+        assert!(cache.prevouts.double_cached().is_none());
+        assert!(cache.sequences.double_cached().is_none());
+        assert!(cache.outputs.double_cached().is_none());
 
         let prevouts_sha256 = precomputed.prevouts_sha256();
-        assert_eq!(precomputed.prevouts.single_cached(), Some(prevouts_sha256));
-        assert!(precomputed.prevouts.double_cached().is_none());
-        assert!(precomputed.sequences.single_cached().is_none());
-        assert!(precomputed.outputs.single_cached().is_none());
+        assert_eq!(cache.prevouts.single_cached(), Some(prevouts_sha256));
+        assert!(cache.prevouts.double_cached().is_none());
+        assert!(cache.sequences.single_cached().is_none());
+        assert!(cache.outputs.single_cached().is_none());
 
         let prevouts_sha256d = precomputed.prevouts_sha256d();
         let sequences_sha256d = precomputed.sequences_sha256d();
         let outputs_sha256d = precomputed.outputs_sha256d();
 
-        assert_eq!(precomputed.prevouts.single_cached(), Some(prevouts_sha256));
-        assert!(precomputed.sequences.single_cached().is_some());
-        assert!(precomputed.outputs.single_cached().is_some());
-        assert_eq!(precomputed.prevouts.double_cached(), Some(prevouts_sha256d));
-        assert_eq!(
-            precomputed.sequences.double_cached(),
-            Some(sequences_sha256d)
-        );
-        assert_eq!(precomputed.outputs.double_cached(), Some(outputs_sha256d));
-        assert!(precomputed.spent_amounts_sha256.get().is_none());
-        assert!(precomputed.spent_scripts_sha256.get().is_none());
+        assert_eq!(cache.prevouts.single_cached(), Some(prevouts_sha256));
+        assert!(cache.sequences.single_cached().is_some());
+        assert!(cache.outputs.single_cached().is_some());
+        assert_eq!(cache.prevouts.double_cached(), Some(prevouts_sha256d));
+        assert_eq!(cache.sequences.double_cached(), Some(sequences_sha256d));
+        assert_eq!(cache.outputs.double_cached(), Some(outputs_sha256d));
+        assert!(cache.spent_amounts_sha256.get().is_none());
+        assert!(cache.spent_scripts_sha256.get().is_none());
 
         assert_eq!(precomputed.prevouts_sha256d(), prevouts_sha256d);
         assert_eq!(precomputed.sequences_sha256d(), sequences_sha256d);
@@ -2857,8 +3001,8 @@ mod tests {
 
         let spent_amounts = precomputed.spent_amounts_sha256();
         let spent_scripts = precomputed.spent_scripts_sha256();
-        assert_eq!(precomputed.spent_amounts_sha256.get(), Some(&spent_amounts));
-        assert_eq!(precomputed.spent_scripts_sha256.get(), Some(&spent_scripts));
+        assert_eq!(cache.spent_amounts_sha256.get(), Some(&spent_amounts));
+        assert_eq!(cache.spent_scripts_sha256.get(), Some(&spent_scripts));
         assert_eq!(precomputed.spent_amounts_sha256(), spent_amounts);
         assert_eq!(precomputed.spent_scripts_sha256(), spent_scripts);
     }
@@ -2998,5 +3142,22 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn witness_single_item_returns_only_a_one_element_stack() {
+        assert_eq!(super::Witness::default().single_item(), None);
+
+        let one_raw = [0x01_u8, 0x03, 0xaa, 0xbb, 0xcc];
+        let mut input = one_raw.as_slice();
+        let one: super::Witness = crate::serialize::Decode::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        assert_eq!(one.single_item(), Some(&[0xaa, 0xbb, 0xcc][..]));
+
+        let two_raw = [0x02_u8, 0x01, 0xaa, 0x01, 0xbb];
+        let mut input = two_raw.as_slice();
+        let two: super::Witness = crate::serialize::Decode::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        assert_eq!(two.single_item(), None);
     }
 }

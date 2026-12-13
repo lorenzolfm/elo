@@ -3199,6 +3199,7 @@ mod tests {
             clock,
             crate::pow::Work::ZERO,
             crate::chainparams::Network::Regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         let genesis = crate::chainparams::Network::Regtest.genesis();

@@ -109,6 +109,33 @@ impl AssumeValidState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveChainTip {
+    pub(crate) height: usize,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeadersOnlyChainTip {
+    pub(crate) height: usize,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) branch_len: std::num::NonZeroUsize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTips {
+    pub(crate) headers_only: Option<HeadersOnlyChainTip>,
+    pub(crate) active: ActiveChainTip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadStoredBlockError {
+    NotFound,
+    NoDatadir,
+    NotStored,
+    ReadFailed,
+}
+
 #[derive(Debug)]
 enum StoreState {
     Memory,
@@ -133,6 +160,7 @@ struct ChainInner {
     tip: crate::block::BlockHeader,
     work: crate::pow::Work,
     utxo: crate::utxo::UtxoSet,
+    script_pool: crate::script_pool::ScriptPool,
     connected_work: crate::pow::Work,
     connected_tx_counts: Vec<std::num::NonZeroU32>,
     blocks_connected: u64,
@@ -412,15 +440,28 @@ impl Chain {
         Chain::with_assume_valid(network, network.default_assume_valid())
     }
 
-    pub fn with_assume_valid(
+    pub(crate) fn with_assume_valid(
         network: crate::chainparams::Network,
         assume_valid: crate::chainparams::AssumeValid,
+    ) -> Chain {
+        Chain::with_config(
+            network,
+            assume_valid,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+    }
+
+    pub fn with_config(
+        network: crate::chainparams::Network,
+        assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Chain {
         Chain::wrap(ChainInner::from_id(
             ChainId::next(),
             network,
             AssumeValidState::from_config(assume_valid),
             crate::pow::chain_work_min(network),
+            script_pool,
         ))
     }
 
@@ -435,6 +476,7 @@ impl Chain {
             network,
             AssumeValidState::from_config(assume_valid),
             work_min,
+            crate::script_pool::ScriptPool::single_thread(),
         ))
     }
 
@@ -443,6 +485,7 @@ impl Chain {
         dir: &std::path::Path,
         clock: u64,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
         let storage = crate::storage::PosixStorage::open(dir)?;
         Chain::open_with_storage_work_min(
@@ -451,6 +494,7 @@ impl Chain {
             clock,
             crate::pow::chain_work_min(network),
             assume_valid,
+            script_pool,
         )
     }
 
@@ -459,6 +503,7 @@ impl Chain {
         dir: std::path::PathBuf,
         clock: u64,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
         let inner = tokio::task::spawn_blocking(move || {
             let storage = crate::storage::PosixStorage::open(&dir)?;
@@ -468,6 +513,7 @@ impl Chain {
                 clock,
                 crate::pow::chain_work_min(network),
                 assume_valid,
+                script_pool,
             )
         })
         .await
@@ -493,6 +539,7 @@ impl Chain {
             clock,
             crate::pow::chain_work_min(network),
             network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
     }
 
@@ -502,9 +549,17 @@ impl Chain {
         clock: u64,
         work_min: crate::pow::Work,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
-        ChainInner::open_with_storage_work_min(network, storage, clock, work_min, assume_valid)
-            .map(Chain::wrap)
+        ChainInner::open_with_storage_work_min(
+            network,
+            storage,
+            clock,
+            work_min,
+            assume_valid,
+            script_pool,
+        )
+        .map(Chain::wrap)
     }
 
     pub(crate) fn prepare_restart_if_below(
@@ -767,6 +822,17 @@ impl ChainView {
     pub(crate) fn blockchain_info(&self) -> BlockchainInfo {
         self.inner.borrow().blockchain_info()
     }
+
+    pub(crate) fn chain_tips(&self) -> ChainTips {
+        self.inner.borrow().chain_tips()
+    }
+
+    pub(crate) fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        self.inner.borrow().read_block(hash)
+    }
 }
 
 impl ChainInner {
@@ -776,6 +842,7 @@ impl ChainInner {
         clock: u64,
         work_min: crate::pow::Work,
         assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> Result<ChainInner, crate::storage::OpenError> {
         let (mut store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
         let mut chain = ChainInner::from_id(
@@ -783,6 +850,7 @@ impl ChainInner {
             network,
             AssumeValidState::from_config(assume_valid),
             work_min,
+            script_pool,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
             return Err(crate::storage::OpenError::Corrupt(
@@ -889,6 +957,7 @@ impl ChainInner {
         network: crate::chainparams::Network,
         assume_valid: AssumeValidState,
         work_min: crate::pow::Work,
+        script_pool: crate::script_pool::ScriptPool,
     ) -> ChainInner {
         assert!(!matches!(assume_valid, AssumeValidState::Matched { .. }));
         let genesis = network.genesis();
@@ -901,6 +970,7 @@ impl ChainInner {
             tip: genesis,
             work,
             utxo: crate::utxo::UtxoSet::new(network),
+            script_pool,
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             blocks_connected: 0,
@@ -948,7 +1018,12 @@ impl ChainInner {
                 )));
             }
             let store = std::mem::replace(&mut self.store, StoreState::Memory);
-            *self = ChainInner::from_id(self.id, network, assume_valid, stored_work_min);
+            let script_pool = std::mem::replace(
+                &mut self.script_pool,
+                crate::script_pool::ScriptPool::single_thread(),
+            );
+            *self =
+                ChainInner::from_id(self.id, network, assume_valid, stored_work_min, script_pool);
             self.store = store;
         }
         Ok(None)
@@ -970,7 +1045,17 @@ impl ChainInner {
                 let network = self.network();
                 let assume_valid = self.assume_valid.reset();
                 let stored_work_min = self.work_min;
-                *self = ChainInner::from_id(self.id, network, assume_valid, stored_work_min);
+                let script_pool = std::mem::replace(
+                    &mut self.script_pool,
+                    crate::script_pool::ScriptPool::single_thread(),
+                );
+                *self = ChainInner::from_id(
+                    self.id,
+                    network,
+                    assume_valid,
+                    stored_work_min,
+                    script_pool,
+                );
                 self.store = StoreState::Persistent(completed.store);
                 assert!(self.below_tip.is_empty());
                 Ok(())
@@ -1789,11 +1874,12 @@ impl ChainInner {
         let script_check = self.script_check(height, block_chain_work);
         let below_tip = &self.below_tip;
         let tip = &self.tip;
-        let connected = self
-            .utxo
-            .connect_block(block, script_check, |ancestor_height| {
-                median_time_past_at(below_tip, tip, ancestor_height)
-            })?;
+        let connected = self.utxo.connect_block_with_pool(
+            block,
+            script_check,
+            |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
+            &mut self.script_pool,
+        )?;
         assert_eq!(self.utxo.height(), height.get());
         assert_eq!(self.utxo.best_block(), position.hash());
         self.connected_work = block_chain_work;
@@ -1920,6 +2006,75 @@ impl ChainInner {
             chain_work: self.connected_work,
         }
     }
+
+    fn chain_tips(&self) -> ChainTips {
+        let blocks = self.connected_height();
+        let headers = self.below_tip.len();
+        assert!(blocks <= headers);
+        let headers_only =
+            std::num::NonZeroUsize::new(headers - blocks).map(|branch_len| HeadersOnlyChainTip {
+                height: headers,
+                hash: self.tip.hash(),
+                branch_len,
+            });
+        let active = ActiveChainTip {
+            height: blocks,
+            hash: self.header_at(blocks).hash(),
+        };
+        if let Some(headers_only) = headers_only {
+            assert_eq!(
+                headers_only.height,
+                active.height + headers_only.branch_len.get()
+            );
+        }
+        ChainTips {
+            headers_only,
+            active,
+        }
+    }
+
+    fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        let info = self
+            .header_info(hash)
+            .ok_or(ReadStoredBlockError::NotFound)?;
+        assert_eq!(info.hash, hash);
+        let store = match &self.store {
+            StoreState::Memory => return Err(ReadStoredBlockError::NoDatadir),
+            StoreState::CommitInFlight => {
+                if info.height == 0 || info.height > self.connected_height() {
+                    return Err(ReadStoredBlockError::NotStored);
+                }
+                return Err(ReadStoredBlockError::ReadFailed);
+            }
+            StoreState::Persistent(store) => store,
+        };
+        assert_eq!(store.blocks_height(), self.connected_height());
+        let Some(height) = std::num::NonZeroUsize::new(info.height) else {
+            return Err(ReadStoredBlockError::NotStored);
+        };
+        if height.get() > store.blocks_height() {
+            return Err(ReadStoredBlockError::NotStored);
+        }
+        assert!(matches!(info.status, HeaderStatus::Connected { .. }));
+        let raw = match store.read_block(height) {
+            Ok(raw) => raw,
+            Err(
+                crate::storage::ReadBlockError::Corrupt | crate::storage::ReadBlockError::Io(_),
+            ) => return Err(ReadStoredBlockError::ReadFailed),
+        };
+        let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>() else {
+            return Err(ReadStoredBlockError::ReadFailed);
+        };
+        let mut header_input = raw_header.as_slice();
+        if crate::serialize::Decode::decode(&mut header_input) != Ok(info.header) {
+            return Err(ReadStoredBlockError::ReadFailed);
+        }
+        assert!(header_input.is_empty());
+        Ok((info, raw))
+    }
 }
 
 fn header_at<'a>(
@@ -2041,7 +2196,7 @@ impl Tip {
         hash_display(self.hash)
     }
 
-    pub(crate) fn height(&self) -> usize {
+    pub fn height(&self) -> usize {
         self.height
     }
 
@@ -2593,6 +2748,7 @@ mod tests {
             tip,
             work,
             utxo: crate::utxo::UtxoSet::new(network),
+            script_pool: crate::script_pool::ScriptPool::single_thread(),
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             blocks_connected: 0,
@@ -4575,6 +4731,7 @@ mod tests {
             crate::fixtures::CLOCK,
             chain.tip().work(),
             network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(at_exact_work_min.connected_height(), 3);
@@ -4637,6 +4794,7 @@ mod tests {
             u64::from(mainnet_block_1.header.time),
             crate::pow::Work::ZERO,
             mainnet.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(mainnet_at_work.connected_height(), 1);
@@ -5632,7 +5790,6 @@ mod tests {
                 ..genesis
             }));
         }
-
         let shared = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
         );
@@ -5642,6 +5799,7 @@ mod tests {
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
             assume_103,
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         extend_all(&mut stored, &headers);
@@ -5671,6 +5829,7 @@ mod tests {
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
             assume_103,
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(replayed.connected_height(), 103);
@@ -5685,6 +5844,7 @@ mod tests {
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
             crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(replayed_disabled.connected_height(), 101);
@@ -5958,5 +6118,51 @@ mod tests {
             let _ = memory_chain.finish_header_commit(token_a, completed_b);
         }));
         assert!(wrong_chain.is_err());
+    }
+
+    #[test]
+    fn with_script_pool_preserves_threads_across_connect_restart_and_open() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let pool =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(4).unwrap())
+                .unwrap();
+        let mut chain = super::Chain::with_config(network, network.default_assume_valid(), pool);
+        assert_eq!(chain.inner.borrow().script_pool.threads_count(), 4);
+
+        let header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x44; 32],
+            time: genesis.time + 10,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_1]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let above_tip_work = chain.tip().work().saturating_add(chain.tip().work());
+        chain.restart_if_below(above_tip_work).unwrap();
+        assert_eq!(chain.tip().height(), 0);
+        assert_eq!(chain.inner.borrow().script_pool.threads_count(), 4);
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let pool_open =
+            crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(3).unwrap())
+                .unwrap();
+        let opened = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(shared),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            network.default_assume_valid(),
+            pool_open,
+        )
+        .unwrap();
+        assert_eq!(opened.inner.borrow().script_pool.threads_count(), 3);
     }
 }

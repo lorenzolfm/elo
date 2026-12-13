@@ -1562,6 +1562,21 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
         elo_cli(&["getbestblockhash"]),
         bitcoind.cli(&["getbestblockhash"])
     );
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let no_datadir_block = cli_command(
+        &[
+            "-regtest",
+            &format!("-rpccookiefile={cookie_arg}"),
+            &format!("-rpcport={}", rpc_address.port()),
+        ],
+        &["getblock", hash_1.trim_end()],
+    );
+    assert!(!no_datadir_block.status.success());
+    let no_datadir_err = String::from_utf8_lossy(&no_datadir_block.stderr);
+    assert!(
+        no_datadir_err.contains("error code: -1"),
+        "{no_datadir_err}"
+    );
     assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
     assert_eq!(elo.process.exit_code(), Some(0));
     assert!(!cookie_path.exists());
@@ -2336,6 +2351,399 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
         );
         run.stop_cleanly(seed);
     }
+}
+
+#[test]
+fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
+    let bitcoind = Bitcoind::start();
+    bitcoind.cli(&["generatetodescriptor", "5", "raw(51)"]);
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let hash_1 = hash_1.trim_end();
+    let hash_5 = bitcoind.cli(&["getblockhash", "5"]);
+    let hash_5 = hash_5.trim_end();
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-rpc-extra-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let peer = bitcoind.peer.to_string();
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        datadir_arg,
+        "--rpc",
+        "127.0.0.1:0",
+        "regtest",
+        &peer,
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let _ = elo.tip_at(bitcoind.peer, 5, hash_5);
+    for expected_height in 1..=5 {
+        let line = elo.event("block", SYNC_TIMEOUT);
+        let prefix = format!(
+            "level=info event=block peer={} height={expected_height} ",
+            bitcoind.peer
+        );
+        assert!(line.starts_with(&prefix), "{line}");
+    }
+
+    let elo_rpc = |args: &[&str]| {
+        cli_command(
+            &[
+                "-regtest",
+                &format!("-datadir={}", datadir.0.display()),
+                &format!("-rpcport={}", rpc_address.port()),
+            ],
+            args,
+        )
+    };
+    let elo_cli = |args: &[&str]| {
+        let output = elo_rpc(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for (height, hash, has_next) in [(1_usize, hash_1, true), (5_usize, hash_5, false)] {
+        assert_eq!(
+            elo_cli(&["getblock", hash, "0"]),
+            bitcoind.cli(&["getblock", hash, "0"]),
+            "getblock hex height {height}"
+        );
+        assert_eq!(
+            elo_cli(&[
+                "-named",
+                "getblock",
+                &format!("blockhash={hash}"),
+                "verbosity=0",
+            ]),
+            bitcoind.cli(&["getblock", hash, "0"]),
+            "getblock named verbosity=0 height {height}"
+        );
+        assert_eq!(
+            elo_cli(&[
+                "-named",
+                "getblock",
+                &format!("blockhash={hash}"),
+                "verbose=false",
+            ]),
+            bitcoind.cli(&["getblock", hash, "0"]),
+            "getblock named verbose=false height {height}"
+        );
+
+        let elo_blk = elo_cli(&["getblock", hash, "1"]);
+        let core_blk = bitcoind.cli(&["getblock", hash, "1"]);
+        assert_eq!(elo_cli(&["getblock", hash]), elo_blk);
+
+        for key in [
+            "hash",
+            "versionHex",
+            "merkleroot",
+            "bits",
+            "target",
+            "chainwork",
+            "previousblockhash",
+        ] {
+            assert_eq!(
+                string_field(&elo_blk, key),
+                string_field(&core_blk, key),
+                "height {height} field {key}"
+            );
+        }
+        if has_next {
+            assert_eq!(
+                string_field(&elo_blk, "nextblockhash"),
+                string_field(&core_blk, "nextblockhash"),
+                "height {height} nextblockhash"
+            );
+        } else {
+            assert!(!elo_blk.contains("\"nextblockhash\""));
+        }
+        for key in [
+            "confirmations",
+            "height",
+            "version",
+            "time",
+            "mediantime",
+            "nonce",
+            "nTx",
+            "strippedsize",
+            "size",
+            "weight",
+        ] {
+            assert_eq!(
+                raw_field(&elo_blk, key),
+                raw_field(&core_blk, key),
+                "height {height} field {key}"
+            );
+        }
+        let elo_diff: f64 = raw_field(&elo_blk, "difficulty").parse().unwrap();
+        let core_diff: f64 = raw_field(&core_blk, "difficulty").parse().unwrap();
+        assert!((elo_diff - core_diff).abs() < 1e-24);
+
+        let elo_cb = object_text(&elo_blk, "coinbase_tx");
+        let core_cb = object_text(&core_blk, "coinbase_tx");
+        for key in ["version", "locktime", "sequence"] {
+            assert_eq!(
+                raw_field(elo_cb, key),
+                raw_field(core_cb, key),
+                "height {height} coinbase_tx.{key}"
+            );
+        }
+        assert_eq!(
+            string_field(elo_cb, "coinbase"),
+            string_field(core_cb, "coinbase"),
+            "height {height} coinbase_tx.coinbase"
+        );
+        assert_eq!(
+            elo_cb.contains("\"witness\""),
+            core_cb.contains("\"witness\""),
+            "height {height} coinbase_tx.witness presence"
+        );
+        if core_cb.contains("\"witness\"") {
+            assert_eq!(
+                string_field(elo_cb, "witness"),
+                string_field(core_cb, "witness"),
+                "height {height} coinbase_tx.witness"
+            );
+            let stripped: u64 = raw_field(&elo_blk, "strippedsize").parse().unwrap();
+            let size: u64 = raw_field(&elo_blk, "size").parse().unwrap();
+            assert!(stripped < size, "{stripped} {size}");
+        }
+        assert_eq!(
+            array_string(&elo_blk, "tx", 0),
+            array_string(&core_blk, "tx", 0)
+        );
+    }
+
+    let genesis_hash = bitcoind.cli(&["getblockhash", "0"]);
+    let genesis_block = elo_rpc(&["getblock", genesis_hash.trim_end()]);
+    assert!(!genesis_block.status.success());
+    assert!(String::from_utf8_lossy(&genesis_block.stderr).contains("error code: -1"));
+    let unknown_block = elo_rpc(&["getblock", &"0".repeat(64)]);
+    assert!(!unknown_block.status.success());
+    assert!(String::from_utf8_lossy(&unknown_block.stderr).contains("error code: -5"));
+
+    assert_eq!(elo_cli(&["getchaintips"]), bitcoind.cli(&["getchaintips"]));
+
+    let elo_diff: f64 = elo_cli(&["getdifficulty"]).trim().parse().unwrap();
+    let core_diff: f64 = bitcoind.cli(&["getdifficulty"]).trim().parse().unwrap();
+    assert!((elo_diff - core_diff).abs() < 1e-24);
+
+    assert_eq!(
+        elo_cli(&["getconnectioncount"]),
+        bitcoind.cli(&["getconnectioncount"])
+    );
+    assert_eq!(elo_cli(&["getconnectioncount"]), "1\n");
+
+    let elo_net = elo_cli(&["getnetworkinfo"]);
+    let core_net = bitcoind.cli(&["getnetworkinfo"]);
+    let elo_peers = elo_cli(&["getpeerinfo"]);
+    let core_peers = bitcoind.cli(&["getpeerinfo"]);
+
+    for key in [
+        "protocolversion",
+        "networkactive",
+        "connections",
+        "timeoffset",
+    ] {
+        assert_eq!(
+            raw_field(&elo_net, key),
+            raw_field(&core_net, key),
+            "getnetworkinfo {key}"
+        );
+    }
+    assert_eq!(raw_field(&elo_net, "version"), "100");
+    assert_eq!(raw_field(&elo_net, "connections_in"), "0");
+    assert_eq!(raw_field(&elo_net, "connections_out"), "1");
+    assert_eq!(raw_field(&elo_net, "localrelay"), "false");
+    assert_eq!(
+        string_field(&elo_net, "subversion"),
+        string_field(&core_peers, "subver")
+    );
+    assert_eq!(
+        string_field(&elo_net, "localservices"),
+        string_field(&core_peers, "services")
+    );
+    assert_eq!(
+        raw_field(&elo_net, "protocolversion"),
+        raw_field(&core_peers, "version")
+    );
+    assert!(
+        elo_net.contains("\"localservicesnames\": [\n  ]"),
+        "{elo_net}"
+    );
+    assert!(elo_net.contains("\"localaddresses\": [\n  ]"), "{elo_net}");
+    assert!(elo_net.contains("\"warnings\": [\n  ]"), "{elo_net}");
+
+    assert_eq!(raw_field(&elo_peers, "id"), "0");
+    assert_eq!(string_field(&elo_peers, "addr"), peer);
+    assert_eq!(
+        string_field(&elo_peers, "network"),
+        string_field(&core_peers, "network")
+    );
+    assert_eq!(
+        string_field(&elo_peers, "services"),
+        string_field(&core_net, "localservices")
+    );
+    assert_eq!(
+        raw_field(&elo_peers, "version"),
+        raw_field(&core_net, "protocolversion")
+    );
+    assert_eq!(
+        string_field(&elo_peers, "subver"),
+        string_field(&core_net, "subversion")
+    );
+    assert_eq!(raw_field(&elo_peers, "inbound"), "false");
+    assert_eq!(raw_field(&elo_peers, "relaytxes"), "false");
+    assert_eq!(raw_field(&elo_peers, "synced_headers"), "5");
+    assert_eq!(raw_field(&elo_peers, "synced_blocks"), "5");
+    assert_eq!(
+        string_field(&elo_peers, "connection_type"),
+        "block-relay-only"
+    );
+    assert_eq!(
+        string_field(&elo_peers, "transport_protocol_type"),
+        string_field(&core_peers, "transport_protocol_type")
+    );
+    assert_eq!(
+        string_field(&elo_peers, "session_id"),
+        string_field(&core_peers, "session_id")
+    );
+    let conntime: u64 = raw_field(&elo_peers, "conntime").parse().unwrap();
+    assert!(conntime > 0);
+    assert!(elo_peers.contains("\"NETWORK\""), "{elo_peers}");
+    assert!(elo_peers.contains("\"WITNESS\""), "{elo_peers}");
+
+    let elo_uptime: u64 = elo_cli(&["uptime"]).trim().parse().unwrap();
+    let core_uptime: u64 = bitcoind.cli(&["uptime"]).trim().parse().unwrap();
+    assert!(elo_uptime <= core_uptime + 5, "{elo_uptime} {core_uptime}");
+
+    let help = elo_cli(&["help"]);
+    for expected in [
+        "== Blockchain ==",
+        "== Control ==",
+        "== Network ==",
+        "getblock \"blockhash\" ( verbosity )",
+        "getchaintips",
+        "getdifficulty",
+        "getnetworkinfo",
+        "getconnectioncount",
+        "getpeerinfo",
+        "uptime",
+        "help ( \"command\" )",
+    ] {
+        assert!(help.contains(expected), "missing {expected} in {help}");
+    }
+    assert!(elo_cli(&["help", "getblock"]).starts_with("getblock \"blockhash\" ( verbosity )\n\n"));
+    assert_eq!(
+        elo_cli(&["help", "unknown_rpc"]),
+        bitcoind.cli(&["help", "unknown_rpc"])
+    );
+
+    bitcoind.cli(&["-named", "disconnectnode", "nodeid=0"]);
+    elo.event("end", END_TIMEOUT);
+    assert_eq!(elo_cli(&["getconnectioncount"]), "0\n");
+    assert_eq!(elo_cli(&["getpeerinfo"]), "[\n]\n");
+    let net_after = elo_cli(&["getnetworkinfo"]);
+    assert_eq!(raw_field(&net_after, "connections"), "0");
+    assert_eq!(raw_field(&net_after, "connections_out"), "0");
+
+    assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}
+
+#[test]
+fn script_threads_flag_syncs_signed_blocks_on_one_and_four_threads() {
+    let bitcoind = Bitcoind::start();
+    let peer = bitcoind.peer.to_string();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--script-threads", "0", "regtest", &peer])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let block_1_hash = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", block_1_hash.trim_end(), "1"]);
+    let cb_1_txid_le = reverse_hex(array_string(&block_1, "tx", 0));
+    let block_2_hash = bitcoind.cli(&["getblockhash", "2"]);
+    let block_2 = bitcoind.cli(&["getblock", block_2_hash.trim_end(), "1"]);
+    let cb_2_txid_le = reverse_hex(array_string(&block_2, "tx", 0));
+
+    let p2sh_op_true = "a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87";
+    let p2wsh_op_true = "00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+    let tx_1 = format!(
+        "0200000001{cb_1_txid_le}0000000000ffffffff\
+         02\
+         009435770000000017{p2sh_op_true}\
+         009435770000000022{p2wsh_op_true}\
+         00000000"
+    );
+    let tx_1_decoded = bitcoind.cli(&["decoderawtransaction", &tx_1]);
+    let tx_1_txid_le = reverse_hex(string_field(&tx_1_decoded, "txid"));
+    let tx_2 = format!(
+        "02000000000102\
+         {tx_1_txid_le}00000000020151ffffffff\
+         {tx_1_txid_le}0100000000ffffffff\
+         01\
+         00286bee000000000151\
+         00\
+         010151\
+         00000000"
+    );
+    let tx_3 = format!(
+        "0200000001{cb_2_txid_le}0000000000ffffffff\
+         01\
+         00286bee000000000151\
+         00000000"
+    );
+    let block_103_json = bitcoind.cli(&[
+        "generateblock",
+        "raw(51)",
+        &format!("[\"{tx_1}\",\"{tx_2}\",\"{tx_3}\"]"),
+    ]);
+    let best_hash = string_field(&block_103_json, "hash");
+    let total_height = 103u32;
+
+    let mut collected = Vec::new();
+    for threads in ["1", "4"] {
+        let elo = Elo::start_with(&["--script-threads", threads, "regtest", &peer]);
+        let _ = elo.tip_at(bitcoind.peer, total_height, best_hash);
+        let mut blocks = Vec::with_capacity(usize::try_from(total_height).unwrap());
+        for height in 1..=total_height {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            assert!(
+                line.starts_with(&format!(
+                    "level=info event=block peer={} height={height} ",
+                    bitcoind.peer
+                )),
+                "threads={threads} {line}"
+            );
+            blocks.push(line);
+        }
+        assert!(
+            blocks[102].ends_with(" transactions=4"),
+            "threads={threads} {}",
+            blocks[102]
+        );
+        collected.push(blocks);
+    }
+    assert_eq!(collected[0], collected[1]);
 }
 
 fn cli_command(base_args: &[&str], command: &[&str]) -> std::process::Output {
