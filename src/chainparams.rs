@@ -18,6 +18,20 @@ const GENESIS_MERKLE_ROOT_TESTNET4: [u8; 32] = [
     0x67, 0xe6, 0x57, 0xcd, 0x40, 0x7e, 0x80, 0xcb, 0x14, 0x34, 0x22, 0x1e, 0xae, 0xa7, 0xa0, 0x7a,
 ];
 
+const GENESIS_OUTPUT_SCRIPT: [u8; 67] = [
+    0x41, 0x04, 0x67, 0x8a, 0xfd, 0xb0, 0xfe, 0x55, 0x48, 0x27, 0x19, 0x67, 0xf1, 0xa6, 0x71, 0x30,
+    0xb7, 0x10, 0x5c, 0xd6, 0xa8, 0x28, 0xe0, 0x39, 0x09, 0xa6, 0x79, 0x62, 0xe0, 0xea, 0x1f, 0x61,
+    0xde, 0xb6, 0x49, 0xf6, 0xbc, 0x3f, 0x4c, 0xef, 0x38, 0xc4, 0xf3, 0x55, 0x04, 0xe5, 0x1e, 0xc1,
+    0x12, 0xde, 0x5c, 0x38, 0x4d, 0xf7, 0xba, 0x0b, 0x8d, 0x57, 0x8a, 0x4c, 0x70, 0x2b, 0x6b, 0xf1,
+    0x1d, 0x5f, 0xac,
+];
+
+const GENESIS_OUTPUT_SCRIPT_TESTNET4: [u8; 35] = [
+    0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xac,
+];
+
 const POW_LIMIT: [u8; 32] = [
     0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -358,6 +372,13 @@ impl Network {
                 SUBSIDY_HALVING_INTERVAL_MAINNET
             }
             Network::Regtest => SUBSIDY_HALVING_INTERVAL_REGTEST,
+        }
+    }
+
+    pub(crate) const fn genesis_output_script(self) -> &'static [u8] {
+        match self {
+            Network::Mainnet | Network::Signet | Network::Regtest => &GENESIS_OUTPUT_SCRIPT,
+            Network::Testnet4 => &GENESIS_OUTPUT_SCRIPT_TESTNET4,
         }
     }
 
@@ -725,6 +746,50 @@ mod tests {
             (super::Network::Regtest, "regtest"),
         ] {
             assert_eq!(network.dir_name(), expected);
+        }
+    }
+
+    #[test]
+    fn genesis_output_script_matches_genesis_coinbase_merkle_root() {
+        let standard_timestamp =
+            b"The Times 03/Jan/2009 Chancellor on brink of second bailout for banks";
+        let testnet4_timestamp =
+            b"03/May/2024 000000000000000000001ebd58c244970b3aa9d783bb001011fbe8ea8e98e00e";
+        for (network, timestamp) in [
+            (super::Network::Mainnet, standard_timestamp.as_slice()),
+            (super::Network::Signet, standard_timestamp.as_slice()),
+            (super::Network::Regtest, standard_timestamp.as_slice()),
+            (super::Network::Testnet4, testnet4_timestamp.as_slice()),
+        ] {
+            let mut script_sig = vec![0x04, 0xff, 0xff, 0x00, 0x1d, 0x01, 0x04];
+            if timestamp.len() >= 0x4c {
+                script_sig.push(0x4c);
+            }
+            script_sig.push(u8::try_from(timestamp.len()).unwrap());
+            script_sig.extend_from_slice(timestamp);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: network.genesis_output_script().to_vec(),
+                }],
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                coinbase.txid().to_byte_array(),
+                network.genesis().merkle_root,
+                "{network:?}"
+            );
         }
     }
 
