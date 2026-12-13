@@ -6,6 +6,9 @@ const GROUP_TAG_LOCAL: u8 = 4;
 pub const NET_GROUP_BYTES: usize = 5;
 
 const _: () = assert!(NET_GROUP_BYTES == 1 + size_of::<u32>());
+const _: () = assert!(GROUP_TAG_ASN < GROUP_TAG_IPV4);
+const _: () = assert!(GROUP_TAG_IPV4 < GROUP_TAG_IPV6);
+const _: () = assert!(GROUP_TAG_IPV6 < GROUP_TAG_LOCAL);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NetGroup {
@@ -40,46 +43,15 @@ pub trait GroupMapper {
     fn group(&self, ip: std::net::IpAddr) -> NetGroup;
 }
 
-#[derive(Clone, Copy)]
-enum RoutableIp {
-    V4(std::net::Ipv4Addr),
-    V6(std::net::Ipv6Addr),
-}
-
-impl RoutableIp {
-    fn from_ip(ip: std::net::IpAddr) -> Option<Self> {
-        let canonical = ip.to_canonical();
-        if crate::net::is_reserved(canonical) {
-            return None;
+const fn prefix_group(routable: crate::net::RoutableIp) -> NetGroup {
+    match routable {
+        crate::net::RoutableIp::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            NetGroup::Ipv4Prefix16([a, b])
         }
-        let routable = match canonical {
-            std::net::IpAddr::V4(v4) => Self::V4(v4),
-            std::net::IpAddr::V6(v6) => match crate::net::linked_ipv4(canonical) {
-                Some(v4) => Self::V4(v4),
-                None => Self::V6(v6),
-            },
-        };
-        assert!(!crate::net::is_reserved(routable.as_ip_addr()));
-        Some(routable)
-    }
-
-    const fn as_ip_addr(self) -> std::net::IpAddr {
-        match self {
-            Self::V4(v4) => std::net::IpAddr::V4(v4),
-            Self::V6(v6) => std::net::IpAddr::V6(v6),
-        }
-    }
-
-    const fn prefix_group(self) -> NetGroup {
-        match self {
-            Self::V4(v4) => {
-                let [a, b, _, _] = v4.octets();
-                NetGroup::Ipv4Prefix16([a, b])
-            }
-            Self::V6(v6) => {
-                let [a, b, c, d, ..] = v6.octets();
-                NetGroup::Ipv6Prefix32([a, b, c, d])
-            }
+        crate::net::RoutableIp::V6(v6) => {
+            let [a, b, c, d, ..] = v6.octets();
+            NetGroup::Ipv6Prefix32([a, b, c, d])
         }
     }
 }
@@ -90,46 +62,38 @@ pub struct NetGroupManager {
 }
 
 impl NetGroupManager {
-    pub fn new(asmap: Option<crate::asmap::Asmap>) -> Self {
+    pub const fn new(asmap: Option<crate::asmap::Asmap>) -> Self {
         Self { asmap }
     }
 
     pub fn embedded() -> Result<Self, crate::asmap::AsmapError> {
-        let manager = Self {
+        Ok(Self {
             asmap: Some(crate::asmap::Asmap::embedded()?),
-        };
-        assert!(manager.asmap.is_some());
-        Ok(manager)
+        })
     }
 
     pub const fn disabled() -> Self {
         Self { asmap: None }
     }
 
-    pub fn asmap(&self) -> Option<&crate::asmap::Asmap> {
+    pub const fn asmap(&self) -> Option<&crate::asmap::Asmap> {
         self.asmap.as_ref()
     }
 
     pub fn mapped_asn(&self, ip: std::net::IpAddr) -> Option<std::num::NonZeroU32> {
-        let routable = RoutableIp::from_ip(ip)?;
-        let map = self.asmap.as_ref()?;
-        map.lookup(routable.as_ip_addr())
+        self.group(ip).asn()
     }
 
     pub fn group(&self, ip: std::net::IpAddr) -> NetGroup {
-        let Some(routable) = RoutableIp::from_ip(ip) else {
+        let Some(routable) = crate::net::RoutableIp::from_ip(ip) else {
             return NetGroup::Local;
         };
         if let Some(map) = &self.asmap
             && let Some(asn) = map.lookup(routable.as_ip_addr())
         {
-            let group = NetGroup::Asn(asn);
-            assert_eq!(group.asn(), Some(asn));
-            return group;
+            return NetGroup::Asn(asn);
         }
-        let group = routable.prefix_group();
-        assert!(group.asn().is_none());
-        group
+        prefix_group(routable)
     }
 }
 
@@ -356,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_ipv4_extracts_canonical_and_transition_addresses() {
+    fn routable_ip_normalizes_canonical_and_transition_addresses_and_rejects_reserved() {
         let one = std::net::Ipv4Addr::new(1, 1, 1, 1);
         for text in [
             "1.1.1.1",
@@ -365,9 +329,31 @@ mod tests {
             "2002:0101:0101::1",
             "2001:0:4136:e378:8000:63bf:fefe:fefe",
         ] {
-            assert_eq!(crate::net::linked_ipv4(ip(text)), Some(one), "{text}");
+            assert_eq!(
+                crate::net::RoutableIp::from_ip(ip(text)),
+                Some(crate::net::RoutableIp::V4(one)),
+                "{text}"
+            );
         }
-        assert_eq!(crate::net::linked_ipv4(ip("2606:4700:4700::1111")), None);
-        assert_eq!(crate::net::linked_ipv4(ip("::1")), None);
+        let native_v6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        assert_eq!(
+            crate::net::RoutableIp::from_ip(std::net::IpAddr::V6(native_v6)),
+            Some(crate::net::RoutableIp::V6(native_v6))
+        );
+        for reserved in [
+            "::1",
+            "10.0.0.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "2002:7f00:1::1",
+            "2001:0:a00:1::fefe:fefe",
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+        ] {
+            assert_eq!(
+                crate::net::RoutableIp::from_ip(ip(reserved)),
+                None,
+                "{reserved}"
+            );
+        }
     }
 }

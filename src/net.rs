@@ -208,54 +208,82 @@ fn transition_ipv4(ip: std::net::Ipv6Addr) -> Option<TransitionIpv4> {
     None
 }
 
-pub(crate) fn linked_ipv4(ip: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => Some(v4),
-        std::net::IpAddr::V6(v6) => match transition_ipv4(v6)? {
-            TransitionIpv4::Direct(v4) => Some(v4),
-            TransitionIpv4::Teredo { client, .. } => Some(client),
-        },
+fn is_reserved_native_v6(ip: std::net::Ipv6Addr) -> bool {
+    let [s0, s1, s2, s3, s4, s5, _, _] = ip.segments();
+    let is_ipv4_compatible = [s0, s1, s2, s3, s4, s5] == [0; 6];
+    let is_ipv4_translated = [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0xffff, 0];
+    let is_nat64_local = [s0, s1, s2] == [0x0064, 0xff9b, 0x0001];
+    let is_discard = [s0, s1, s2, s3] == [0x0100, 0, 0, 0];
+    let is_dummy = [s0, s1, s2, s3] == [0x0100, 0, 0, 1];
+    let is_benchmarking = [s0, s1, s2] == [0x2001, 0x0002, 0];
+    let is_documentation = (s0 == 0x2001 && s1 == 0x0db8) || (s0 == 0x3fff && s1 <= 0x0fff);
+    let is_orchid = s0 == 0x2001 && (s1 & 0xfff0 == 0x0010 || s1 & 0xfff0 == 0x0020);
+    let is_srv6 = s0 == 0x5f00;
+    let is_site_local = s0 & 0xffc0 == 0xfec0;
+    is_ipv4_compatible
+        || is_ipv4_translated
+        || is_nat64_local
+        || is_discard
+        || is_dummy
+        || is_benchmarking
+        || is_documentation
+        || is_orchid
+        || is_srv6
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || is_site_local
+        || ip.is_multicast()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoutableIp {
+    V4(std::net::Ipv4Addr),
+    V6(std::net::Ipv6Addr),
+}
+
+impl RoutableIp {
+    pub(crate) fn from_ip(ip: std::net::IpAddr) -> Option<Self> {
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) => {
+                if is_reserved_v4(v4) {
+                    return None;
+                }
+                Some(Self::V4(v4))
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(embedded) = transition_ipv4(v6) {
+                    let v4 = match embedded {
+                        TransitionIpv4::Direct(v4) => v4,
+                        TransitionIpv4::Teredo { server, client } => {
+                            if is_reserved_v4(server) {
+                                return None;
+                            }
+                            client
+                        }
+                    };
+                    if is_reserved_v4(v4) {
+                        return None;
+                    }
+                    return Some(Self::V4(v4));
+                }
+                if is_reserved_native_v6(v6) {
+                    return None;
+                }
+                Some(Self::V6(v6))
+            }
+        }
+    }
+
+    pub(crate) const fn as_ip_addr(self) -> std::net::IpAddr {
+        match self {
+            Self::V4(v4) => std::net::IpAddr::V4(v4),
+            Self::V6(v6) => std::net::IpAddr::V6(v6),
+        }
     }
 }
 
 pub(crate) fn is_reserved(ip: std::net::IpAddr) -> bool {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(ip) => is_reserved_v4(ip),
-        std::net::IpAddr::V6(ip) => {
-            if let Some(embedded) = transition_ipv4(ip) {
-                return match embedded {
-                    TransitionIpv4::Direct(v4) => is_reserved_v4(v4),
-                    TransitionIpv4::Teredo { server, client } => {
-                        is_reserved_v4(server) || is_reserved_v4(client)
-                    }
-                };
-            }
-            let [s0, s1, s2, s3, s4, s5, _, _] = ip.segments();
-            let is_ipv4_compatible = [s0, s1, s2, s3, s4, s5] == [0; 6];
-            let is_ipv4_translated = [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0xffff, 0];
-            let is_nat64_local = [s0, s1, s2] == [0x0064, 0xff9b, 0x0001];
-            let is_discard = [s0, s1, s2, s3] == [0x0100, 0, 0, 0];
-            let is_dummy = [s0, s1, s2, s3] == [0x0100, 0, 0, 1];
-            let is_benchmarking = [s0, s1, s2] == [0x2001, 0x0002, 0];
-            let is_documentation = (s0 == 0x2001 && s1 == 0x0db8) || (s0 == 0x3fff && s1 <= 0x0fff);
-            let is_orchid = s0 == 0x2001 && (s1 & 0xfff0 == 0x0010 || s1 & 0xfff0 == 0x0020);
-            let is_srv6 = s0 == 0x5f00;
-            let is_site_local = s0 & 0xffc0 == 0xfec0;
-            is_ipv4_compatible
-                || is_ipv4_translated
-                || is_nat64_local
-                || is_discard
-                || is_dummy
-                || is_benchmarking
-                || is_documentation
-                || is_orchid
-                || is_srv6
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || is_site_local
-                || ip.is_multicast()
-        }
-    }
+    RoutableIp::from_ip(ip).is_none()
 }
 
 fn is_label(label: &str) -> bool {

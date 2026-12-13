@@ -505,13 +505,35 @@ pub(crate) mod fuzz {
                 combined.extend_from_slice(&IPV4_PREFIX_ASMAP);
                 combined.extend_from_slice(raw);
                 if let Ok(map) = super::Asmap::from_bytes(combined) {
+                    let [a, b, c, d] = v4_octets;
                     let v4 = std::net::Ipv4Addr::from(v4_octets);
                     let v4_ip = std::net::IpAddr::V4(v4);
                     let mapped_v6 = std::net::IpAddr::V6(v4.to_ipv6_mapped());
+                    let nat64 = std::net::IpAddr::V6(std::net::Ipv6Addr::from([
+                        0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d,
+                    ]));
+                    let six_to_four = std::net::IpAddr::V6(std::net::Ipv6Addr::from([
+                        0x20, 0x02, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]));
+                    let teredo = std::net::IpAddr::V6(std::net::Ipv6Addr::from([
+                        0x20, 0x01, 0, 0, 0x41, 0x36, 0xe3, 0x78, 0x80, 0, 0x63, 0xbf, !a, !b, !c,
+                        !d,
+                    ]));
+                    let teredo_reserved_server = std::net::IpAddr::V6(std::net::Ipv6Addr::from([
+                        0x20, 0x01, 0, 0, 10, 0, 0, 1, 0x80, 0, 0x63, 0xbf, !a, !b, !c, !d,
+                    ]));
                     assert_eq!(map.lookup(v4_ip), map.lookup(mapped_v6));
                     let manager = crate::netgroup::NetGroupManager::new(Some(map));
-                    assert_eq!(manager.group(v4_ip), manager.group(mapped_v6));
-                    assert_eq!(manager.group(v4_ip).asn(), manager.mapped_asn(v4_ip));
+                    let expected = manager.group(v4_ip);
+                    assert_eq!(manager.group(mapped_v6), expected);
+                    assert_eq!(manager.group(nat64), expected);
+                    assert_eq!(manager.group(six_to_four), expected);
+                    assert_eq!(manager.group(teredo), expected);
+                    assert_eq!(
+                        manager.group(teredo_reserved_server),
+                        crate::netgroup::NetGroup::Local
+                    );
+                    assert_eq!(expected.asn(), manager.mapped_asn(v4_ip));
                 }
             }
             2 => {
