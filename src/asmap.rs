@@ -142,10 +142,6 @@ impl Asmap {
         bitcoin_hashes::sha256d::Hash::hash(&self.data)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to network group bucketing in #187")
-    )]
     pub(crate) fn lookup(&self, ip: std::net::IpAddr) -> Option<std::num::NonZeroU32> {
         let octets = match ip {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
@@ -154,10 +150,6 @@ impl Asmap {
         self.lookup_ipv6_bytes(&octets)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to network group bucketing in #187")
-    )]
     pub(crate) fn lookup_ipv6_bytes(&self, ip: &[u8; 16]) -> Option<std::num::NonZeroU32> {
         interpret_raw(&self.data, ip, IP_BITS_STANDARD)
             .expect("sanity-checked asmap must interpret")
@@ -178,10 +170,6 @@ fn read_bounded(reader: impl std::io::Read, max_bytes: usize) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to network group bucketing in #187")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Malformed;
 
@@ -207,10 +195,6 @@ fn consume_bit_le(bitpos: &mut usize, data: &[u8]) -> Option<bool> {
     Some((byte >> (pos % 8)) & 1 != 0)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to network group bucketing in #187")
-)]
 fn consume_bit_be(bitpos: &mut u8, data: &[u8]) -> Option<bool> {
     let pos = *bitpos;
     assert!(pos < u8::MAX);
@@ -381,10 +365,6 @@ fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to network group bucketing in #187")
-)]
 fn interpret_raw(
     asmap: &[u8],
     ip: &[u8],
@@ -488,16 +468,33 @@ pub(crate) mod fuzz {
                 };
                 if let Ok(map) = super::Asmap::from_bytes(raw.to_vec()) {
                     assert_strict_prefixes_invalid(raw, super::IP_BITS_STANDARD);
+                    let v6 = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip));
                     let direct = map.lookup_ipv6_bytes(&ip);
-                    let via_v6 = map.lookup(std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)));
+                    let via_v6 = map.lookup(v6);
                     assert_eq!(direct, via_v6);
                     let v4 = std::net::Ipv4Addr::from([ip[12], ip[13], ip[14], ip[15]]);
-                    let _ = map.lookup(std::net::IpAddr::V4(v4));
+                    let v4_ip = std::net::IpAddr::V4(v4);
+                    let mapped_v6_ip = std::net::IpAddr::V6(v4.to_ipv6_mapped());
                     assert_eq!(map.byte_len(), raw.len());
                     assert_ne!(
                         map.version(),
                         bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32])
                     );
+                    let manager = crate::netgroup::NetGroupManager::new(Some(map));
+                    assert_eq!(manager.group(v6).asn(), manager.mapped_asn(v6));
+                    assert_eq!(
+                        manager.group(v6) == crate::netgroup::NetGroup::Local,
+                        crate::net::is_reserved(v6)
+                    );
+                    assert_eq!(manager.group(v4_ip), manager.group(mapped_v6_ip));
+                    let disabled = crate::netgroup::NetGroupManager::disabled();
+                    assert_eq!(disabled.mapped_asn(v6), None);
+                    assert_eq!(disabled.group(v6).asn(), None);
+                    assert_eq!(
+                        disabled.group(v6) == crate::netgroup::NetGroup::Local,
+                        crate::net::is_reserved(v6)
+                    );
+                    assert_eq!(disabled.group(v4_ip), disabled.group(mapped_v6_ip));
                 }
             }
             1 => {
@@ -509,11 +506,12 @@ pub(crate) mod fuzz {
                 combined.extend_from_slice(raw);
                 if let Ok(map) = super::Asmap::from_bytes(combined) {
                     let v4 = std::net::Ipv4Addr::from(v4_octets);
-                    let mapped_v6 = v4.to_ipv6_mapped();
-                    assert_eq!(
-                        map.lookup(std::net::IpAddr::V4(v4)),
-                        map.lookup(std::net::IpAddr::V6(mapped_v6))
-                    );
+                    let v4_ip = std::net::IpAddr::V4(v4);
+                    let mapped_v6 = std::net::IpAddr::V6(v4.to_ipv6_mapped());
+                    assert_eq!(map.lookup(v4_ip), map.lookup(mapped_v6));
+                    let manager = crate::netgroup::NetGroupManager::new(Some(map));
+                    assert_eq!(manager.group(v4_ip), manager.group(mapped_v6));
+                    assert_eq!(manager.group(v4_ip).asn(), manager.mapped_asn(v4_ip));
                 }
             }
             2 => {

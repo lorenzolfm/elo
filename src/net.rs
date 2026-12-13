@@ -182,23 +182,55 @@ fn ipv4_from_segments(high: u16, low: u16) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::new(a, b, c, d)
 }
 
+enum TransitionIpv4 {
+    Direct(std::net::Ipv4Addr),
+    Teredo {
+        server: std::net::Ipv4Addr,
+        client: std::net::Ipv4Addr,
+    },
+}
+
+fn transition_ipv4(ip: std::net::Ipv6Addr) -> Option<TransitionIpv4> {
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
+    assert_ne!([s0, s1, s2, s3, s4, s5], [0, 0, 0, 0, 0, 0xffff]);
+    if [s0, s1, s2, s3, s4, s5] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return Some(TransitionIpv4::Direct(ipv4_from_segments(s6, s7)));
+    }
+    if [s0, s1] == [0x2001, 0] {
+        return Some(TransitionIpv4::Teredo {
+            server: ipv4_from_segments(s2, s3),
+            client: ipv4_from_segments(!s6, !s7),
+        });
+    }
+    if s0 == 0x2002 {
+        return Some(TransitionIpv4::Direct(ipv4_from_segments(s1, s2)));
+    }
+    None
+}
+
+pub(crate) fn linked_ipv4(ip: std::net::IpAddr) -> Option<std::net::Ipv4Addr> {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => Some(v4),
+        std::net::IpAddr::V6(v6) => match transition_ipv4(v6)? {
+            TransitionIpv4::Direct(v4) => Some(v4),
+            TransitionIpv4::Teredo { client, .. } => Some(client),
+        },
+    }
+}
+
 pub(crate) fn is_reserved(ip: std::net::IpAddr) -> bool {
     match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => is_reserved_v4(ip),
         std::net::IpAddr::V6(ip) => {
-            let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
-            assert_ne!([s0, s1, s2, s3, s4, s5], [0, 0, 0, 0, 0, 0xffff]);
-            if [s0, s1, s2, s3, s4, s5] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                return is_reserved_v4(ipv4_from_segments(s6, s7));
+            if let Some(embedded) = transition_ipv4(ip) {
+                return match embedded {
+                    TransitionIpv4::Direct(v4) => is_reserved_v4(v4),
+                    TransitionIpv4::Teredo { server, client } => {
+                        is_reserved_v4(server) || is_reserved_v4(client)
+                    }
+                };
             }
-            if [s0, s1] == [0x2001, 0] {
-                let server = ipv4_from_segments(s2, s3);
-                let client = ipv4_from_segments(!s6, !s7);
-                return is_reserved_v4(server) || is_reserved_v4(client);
-            }
-            if s0 == 0x2002 {
-                return is_reserved_v4(ipv4_from_segments(s1, s2));
-            }
+            let [s0, s1, s2, s3, s4, s5, _, _] = ip.segments();
             let is_ipv4_compatible = [s0, s1, s2, s3, s4, s5] == [0; 6];
             let is_ipv4_translated = [s0, s1, s2, s3, s4, s5] == [0, 0, 0, 0, 0xffff, 0];
             let is_nat64_local = [s0, s1, s2] == [0x0064, 0xff9b, 0x0001];
