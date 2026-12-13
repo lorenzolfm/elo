@@ -1580,6 +1580,7 @@ mod tests {
         let (first, rest) = checked_fork.split_first().unwrap();
         let rest_refs: Vec<_> = rest.iter().collect();
         chain.connect_blocks(first, &rest_refs).unwrap();
+        assert_eq!(chain.filter_height(), None);
 
         let stale_meta = view
             .with_store(|store| store.filter_meta(32).unwrap())

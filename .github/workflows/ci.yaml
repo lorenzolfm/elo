@@ -233,7 +233,7 @@ jobs:
     if: ${{ needs.mutants-plan.outputs.shards != '[]' }}
     needs: mutants-plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -270,7 +270,6 @@ jobs:
           cp "$vendor/config.toml" "$RUNNER_TEMP/cargo-home/config.toml"
           trap '"$sccache" --stop-server || true' EXIT
           git -c core.quotePath=false diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
-          cp .config/nextest.toml "$RUNNER_TEMP/nextest.toml"
           changed_files="$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)"
           prioritized=()
           while IFS= read -r path; do
@@ -290,8 +289,20 @@ jobs:
           done <<< "$changed_files"
           if (( ${#prioritized[@]} > 0 )); then
             filter="$(printf '%s | ' "${prioritized[@]}")"
-            printf '\n[[profile.mutants.overrides]]\nfilter = "%s"\npriority = 100\n' \
-              "${filter% | }" >> "$RUNNER_TEMP/nextest.toml"
+            awk -v filter="${filter% | }" '
+              !inserted && $0 == "[[profile.mutants.overrides]]" {
+                printf "[[profile.mutants.overrides]]\nfilter = \"%s\"\npriority = 100\n\n", filter
+                inserted = 1
+              }
+              { print }
+              END {
+                if (!inserted) {
+                  printf "\n[[profile.mutants.overrides]]\nfilter = \"%s\"\npriority = 100\n", filter
+                }
+              }
+            ' .config/nextest.toml > "$RUNNER_TEMP/nextest.toml"
+          else
+            cp .config/nextest.toml "$RUNNER_TEMP/nextest.toml"
           fi
           env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
             CARGO_HOME="$RUNNER_TEMP/cargo-home" \

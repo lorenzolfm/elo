@@ -631,6 +631,17 @@ impl PosixStorage {
         Ok(self.filter_meta.as_ref().expect("filter_meta checked open"))
     }
 
+    fn ensure_segment_dir(&self, kind: SegmentKind) -> Result<std::path::PathBuf, StorageError> {
+        let dir_path = self.dir.join(kind.dir_name());
+        if kind == SegmentKind::Filter {
+            std::fs::create_dir_all(&dir_path).map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
+            })?;
+            sync_dir(&self.dir)?;
+        }
+        Ok(dir_path)
+    }
+
     fn ensure_segment_open_for_write(
         &mut self,
         kind: SegmentKind,
@@ -643,13 +654,7 @@ impl PosixStorage {
         if needs_open {
             let _flushed = self.flush_active_segment_if_dirty(kind)?;
             let path = self.segment_path(kind, segment);
-            let dir_path = self.dir.join(kind.dir_name());
-            if kind == SegmentKind::Filter {
-                std::fs::create_dir_all(&dir_path).map_err(|error| {
-                    StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
-                })?;
-                sync_dir(&self.dir)?;
-            }
+            let dir_path = self.ensure_segment_dir(kind)?;
             let handle = open_segment_file(&path, &dir_path, kind.file_id(segment))?;
             *self.active_segment_mut(kind) = Some(ActiveSegment {
                 segment,
@@ -679,13 +684,7 @@ impl PosixStorage {
             return Ok(());
         }
         let path = self.segment_path(kind, segment);
-        let dir_path = self.dir.join(kind.dir_name());
-        if kind == SegmentKind::Filter {
-            std::fs::create_dir_all(&dir_path).map_err(|error| {
-                StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
-            })?;
-            sync_dir(&self.dir)?;
-        }
+        let dir_path = self.ensure_segment_dir(kind)?;
         let handle = open_segment_file(&path, &dir_path, file)?;
         handle
             .sync_all()
@@ -9616,6 +9615,66 @@ mod tests {
         assert_eq!(store.filter_tip(), None);
         let (reopened_empty, _, _) = open_sim_limit(shared.disk().reboot(), network, 4).unwrap();
         assert_eq!(reopened_empty.filter_count(), 0);
+
+        let deep_headers = regtest_chain_headers(64);
+        let (mut multi_sector_store, _, _) =
+            open_sim_limit(super::test_support::SimDisk::new(), network, 64).unwrap();
+        multi_sector_store
+            .commit(
+                0,
+                &[],
+                &deep_headers[0],
+                &deep_headers[1..],
+                deep_headers[64].hash(),
+                work_of_chain(network, &deep_headers),
+            )
+            .unwrap();
+        let multi_blks: Vec<(Vec<u8>, Vec<u8>)> = (1..=63)
+            .map(|h| {
+                (
+                    synthetic_payload(h as u8, 128),
+                    synthetic_payload((h + 64) as u8, 64),
+                )
+            })
+            .collect();
+        let multi_blk_recs: Vec<_> = multi_blks
+            .iter()
+            .map(|(b, u)| super::BlockRecord {
+                raw_block: b,
+                raw_undo: u,
+                tx_count: 1,
+                out_count: 1,
+            })
+            .collect();
+        multi_sector_store.append_blocks(&multi_blk_recs).unwrap();
+        let mut multi_payloads = Vec::with_capacity(64);
+        let mut multi_hashes = Vec::with_capacity(64);
+        let mut multi_fheaders = Vec::with_capacity(64);
+        let mut multi_prev = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
+        for h in 0..=63 {
+            let raw = synthetic_payload((h as u8).wrapping_add(19), 32 + h);
+            let fh = bitcoin_hashes::sha256d::Hash::hash(&raw);
+            let fhdr = crate::blockfilter::filter_header(fh, multi_prev);
+            multi_prev = fhdr;
+            multi_payloads.push(raw);
+            multi_hashes.push(*fh.as_byte_array());
+            multi_fheaders.push(*fhdr.as_byte_array());
+        }
+        let multi_frecs: Vec<_> = (0..=63)
+            .map(|h| super::FilterRecord {
+                block_hash: *deep_headers[h].hash().as_byte_array(),
+                filter_hash: multi_hashes[h],
+                filter_header: multi_fheaders[h],
+                raw_filter: &multi_payloads[h],
+            })
+            .collect();
+        multi_sector_store.append_filters(&multi_frecs).unwrap();
+        let (meta31, raw31) = multi_sector_store.read_filter(31).unwrap();
+        assert_eq!(meta31.filter_hash, multi_hashes[31]);
+        assert_eq!(raw31, multi_payloads[31]);
+        let (meta61, raw61) = multi_sector_store.read_filter(61).unwrap();
+        assert_eq!(meta61.filter_hash, multi_hashes[61]);
+        assert_eq!(raw61, multi_payloads[61]);
     }
 
     #[test]
@@ -9702,7 +9761,8 @@ mod tests {
             std::fs::create_dir(&blocks_dir).unwrap();
 
             let (mut store, _) =
-                super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 2).unwrap();
+                super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 20)
+                    .unwrap();
             assert!(!dir.join("filter_meta").exists());
             assert!(!dir.join("filters").exists());
 
@@ -9772,7 +9832,8 @@ mod tests {
         {
             let storage = super::PosixStorage::open(&dir).unwrap();
             let (mut store, _) =
-                super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 2).unwrap();
+                super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 20)
+                    .unwrap();
             assert_eq!(store.filter_count(), 35);
             let (_, got0) = store.read_filter(0).unwrap();
             assert_eq!(got0, synthetic_payload(0, 100));
