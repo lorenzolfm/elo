@@ -37,7 +37,7 @@ const V2_FRAME_BYTES_MAX: usize = PAYLOAD_LENGTH_MAX as usize
 
 const ADDR_V1_ENTRY_BYTES: usize = size_of::<u32>() + size_of::<u64>() + 16 + size_of::<u16>();
 
-const ADDR_V2_ENTRY_BYTES_MAX: usize = size_of::<u32>() + 9 + 1 + 1 + 512 + size_of::<u16>();
+const ADDR_V2_ENTRY_BYTES_MAX: usize = size_of::<u32>() + 9 + 1 + 3 + 512 + size_of::<u16>();
 
 const HEADER_ENTRY_BYTES: usize = crate::block::BLOCK_HEADER_SIZE + 1;
 
@@ -46,6 +46,9 @@ const _: () = assert!(PAYLOAD_LENGTH_MAX as usize == crate::transaction::BLOCK_W
 
 const _: () = assert!(MESSAGE_FRAME_BYTES_MAX == 4_000_024);
 const _: () = assert!(V2_FRAME_BYTES_MAX == 4_000_033);
+const _: () = assert!(
+    V2_FRAME_BYTES_MAX - crate::bip324::PACKET_EXPANSION <= crate::bip324::PACKET_CONTENTS_MAX
+);
 const _: () = assert!(PEER_MEMORY_BYTES_MAX == 10_036_000);
 
 const _: () = assert!(RECEIVE_BUFFER_BYTES_MAX == 5_000_000);
@@ -73,7 +76,7 @@ const _: () = assert!(3 + PENDING_GETDATA_BYTES_MAX <= PAYLOAD_LENGTH_MAX as usi
 const _: () = assert!(ADDR_COUNT_MAX == 1_000);
 const _: () = assert!(ADDR_COUNT_MAX >= 1);
 const _: () = assert!(ADDR_V1_ENTRY_BYTES == 30);
-const _: () = assert!(ADDR_V2_ENTRY_BYTES_MAX == 529);
+const _: () = assert!(ADDR_V2_ENTRY_BYTES_MAX == 531);
 const _: () = assert!(3 + ADDR_COUNT_MAX * ADDR_V1_ENTRY_BYTES <= PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(3 + ADDR_COUNT_MAX * ADDR_V2_ENTRY_BYTES_MAX <= PAYLOAD_LENGTH_MAX as usize);
 
@@ -323,26 +326,35 @@ pub(crate) struct PeerUsage {
 )]
 impl PeerUsage {
     pub(crate) const fn receive_buffer_bytes(self) -> usize {
+        assert!(self.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         self.receive_buffer_bytes
     }
 
     pub(crate) const fn send_queue_bytes(self) -> usize {
+        assert!(self.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
         self.send_queue_bytes
     }
 
     pub(crate) const fn blocks_in_flight(self) -> usize {
+        assert!(self.blocks_in_flight <= BLOCKS_IN_FLIGHT_MAX);
         self.blocks_in_flight
     }
 
     pub(crate) const fn pending_getdata(self) -> usize {
+        assert!(self.pending_getdata <= PENDING_GETDATA_MAX);
         self.pending_getdata
     }
 
     pub(crate) const fn memory_bytes(self) -> usize {
         assert!(self.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         assert!(self.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
+        assert!(self.blocks_in_flight <= BLOCKS_IN_FLIGHT_MAX);
         assert!(self.pending_getdata <= PENDING_GETDATA_MAX);
-        self.receive_buffer_bytes + self.send_queue_bytes + self.pending_getdata * INV_ENTRY_BYTES
+        let total = self.receive_buffer_bytes
+            + self.send_queue_bytes
+            + self.pending_getdata * INV_ENTRY_BYTES;
+        assert!(total <= PEER_MEMORY_BYTES_MAX);
+        total
     }
 }
 
@@ -371,43 +383,85 @@ impl ResourceTracker {
         Self::default()
     }
 
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_invariants(&self) {
+        assert!(self.peers.len() <= PEERS_COUNT_MAX);
+        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
+        if self.peers.is_empty() {
+            assert_eq!(self.global_memory_bytes, 0);
+        }
+        debug_assert_eq!(
+            self.global_memory_bytes,
+            self.peers
+                .values()
+                .copied()
+                .map(PeerUsage::memory_bytes)
+                .sum::<usize>()
+        );
+    }
+
     pub(crate) fn register(&mut self, peer: PeerId) -> Result<(), RegisterError> {
+        self.assert_invariants();
         if self.peers.contains_key(&peer) {
             return Err(RegisterError::AlreadyTracked(peer));
         }
-        if self.peers.len() >= PEERS_COUNT_MAX {
+        if self.peers.len() == PEERS_COUNT_MAX {
             return Err(RegisterError::TooManyPeers);
         }
-        self.peers.insert(peer, PeerUsage::default());
-        assert!(self.peers.len() <= PEERS_COUNT_MAX);
+        let previous = self.peers.insert(peer, PeerUsage::default());
+        assert!(previous.is_none());
+        assert!(self.peers.contains_key(&peer));
+        self.assert_invariants();
         Ok(())
     }
 
     pub(crate) fn remove(&mut self, peer: PeerId) -> Option<PeerUsage> {
+        self.assert_invariants();
         let usage = self.peers.remove(&peer)?;
         let bytes = usage.memory_bytes();
         assert!(self.global_memory_bytes >= bytes);
         self.global_memory_bytes -= bytes;
-        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
+        assert!(!self.peers.contains_key(&peer));
+        self.assert_invariants();
         Some(usage)
     }
 
     pub(crate) fn peer_usage(&self, peer: PeerId) -> Option<PeerUsage> {
+        self.assert_invariants();
         self.peers.get(&peer).copied()
     }
 
     pub(crate) fn peer_count(&self) -> usize {
+        assert!(self.peers.len() <= PEERS_COUNT_MAX);
         self.peers.len()
     }
 
     pub(crate) fn global_memory_bytes(&self) -> usize {
+        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
         self.global_memory_bytes
     }
 
     fn cut(&mut self, peer: PeerId, violation: BoundViolation) -> Result<(), PeerBoundError> {
         let removed = self.remove(peer);
         assert!(removed.is_some());
+        assert!(!self.peers.contains_key(&peer));
         Err(PeerBoundError::Cut(violation))
+    }
+
+    fn check_message_bound(
+        &mut self,
+        peer: PeerId,
+        check: Result<(), BoundViolation>,
+    ) -> Result<(), PeerBoundError> {
+        self.assert_invariants();
+        if self.peers.contains_key(&peer) {
+            match check {
+                Ok(()) => Ok(()),
+                Err(violation) => self.cut(peer, violation),
+            }
+        } else {
+            Err(PeerBoundError::UnknownPeer(peer))
+        }
     }
 
     pub(crate) fn charge_receive_buffer(
@@ -415,10 +469,12 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), PeerBoundError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
         let used = slot.receive_buffer_bytes;
+        assert!(used <= RECEIVE_BUFFER_BYTES_MAX);
         let Some(next_peer) = used
             .checked_add(bytes)
             .filter(|&total| total <= RECEIVE_BUFFER_BYTES_MAX)
@@ -445,7 +501,8 @@ impl ResourceTracker {
         slot.receive_buffer_bytes = next_peer;
         self.global_memory_bytes = next_global;
         assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
-        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
         Ok(())
     }
 
@@ -454,9 +511,11 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), ReleaseError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(ReleaseError::UnknownPeer(peer));
         };
+        assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         let Some(next_peer) = slot.receive_buffer_bytes.checked_sub(bytes) else {
             return Err(ReleaseError::Underflow {
                 held: slot.receive_buffer_bytes,
@@ -466,6 +525,8 @@ impl ResourceTracker {
         assert!(self.global_memory_bytes >= bytes);
         slot.receive_buffer_bytes = next_peer;
         self.global_memory_bytes -= bytes;
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
         Ok(())
     }
 
@@ -474,10 +535,12 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), PeerBoundError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
         let used = slot.send_queue_bytes;
+        assert!(used <= SEND_QUEUE_BYTES_MAX);
         let Some(next_peer) = used
             .checked_add(bytes)
             .filter(|&total| total <= SEND_QUEUE_BYTES_MAX)
@@ -504,7 +567,8 @@ impl ResourceTracker {
         slot.send_queue_bytes = next_peer;
         self.global_memory_bytes = next_global;
         assert!(slot.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
-        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
         Ok(())
     }
 
@@ -513,9 +577,11 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), ReleaseError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(ReleaseError::UnknownPeer(peer));
         };
+        assert!(slot.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
         let Some(next_peer) = slot.send_queue_bytes.checked_sub(bytes) else {
             return Err(ReleaseError::Underflow {
                 held: slot.send_queue_bytes,
@@ -525,6 +591,8 @@ impl ResourceTracker {
         assert!(self.global_memory_bytes >= bytes);
         slot.send_queue_bytes = next_peer;
         self.global_memory_bytes -= bytes;
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
         Ok(())
     }
 
@@ -533,10 +601,12 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), PeerBoundError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
         let in_flight = slot.blocks_in_flight;
+        assert!(in_flight <= BLOCKS_IN_FLIGHT_MAX);
         let Some(next) = in_flight
             .checked_add(count)
             .filter(|&total| total <= BLOCKS_IN_FLIGHT_MAX)
@@ -551,6 +621,7 @@ impl ResourceTracker {
         };
         slot.blocks_in_flight = next;
         assert!(slot.blocks_in_flight <= BLOCKS_IN_FLIGHT_MAX);
+        self.assert_invariants();
         Ok(())
     }
 
@@ -559,9 +630,11 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), ReleaseError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(ReleaseError::UnknownPeer(peer));
         };
+        assert!(slot.blocks_in_flight <= BLOCKS_IN_FLIGHT_MAX);
         let Some(next) = slot.blocks_in_flight.checked_sub(count) else {
             return Err(ReleaseError::Underflow {
                 held: slot.blocks_in_flight,
@@ -569,6 +642,8 @@ impl ResourceTracker {
             });
         };
         slot.blocks_in_flight = next;
+        assert!(slot.blocks_in_flight <= BLOCKS_IN_FLIGHT_MAX);
+        self.assert_invariants();
         Ok(())
     }
 
@@ -577,10 +652,12 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), PeerBoundError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
         let pending = slot.pending_getdata;
+        assert!(pending <= PENDING_GETDATA_MAX);
         let Some(next_count) = pending
             .checked_add(count)
             .filter(|&total| total <= PENDING_GETDATA_MAX)
@@ -608,7 +685,8 @@ impl ResourceTracker {
         slot.pending_getdata = next_count;
         self.global_memory_bytes = next_global;
         assert!(slot.pending_getdata <= PENDING_GETDATA_MAX);
-        assert!(self.global_memory_bytes <= GLOBAL_MEMORY_BYTES_MAX);
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
         Ok(())
     }
 
@@ -617,9 +695,11 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), ReleaseError> {
+        self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(ReleaseError::UnknownPeer(peer));
         };
+        assert!(slot.pending_getdata <= PENDING_GETDATA_MAX);
         let Some(next_count) = slot.pending_getdata.checked_sub(count) else {
             return Err(ReleaseError::Underflow {
                 held: slot.pending_getdata,
@@ -630,6 +710,8 @@ impl ResourceTracker {
         assert!(self.global_memory_bytes >= delta_bytes);
         slot.pending_getdata = next_count;
         self.global_memory_bytes -= delta_bytes;
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
         Ok(())
     }
 
@@ -638,13 +720,7 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), PeerBoundError> {
-        if !self.peers.contains_key(&peer) {
-            return Err(PeerBoundError::UnknownPeer(peer));
-        }
-        match check_addr_count(count) {
-            Ok(()) => Ok(()),
-            Err(violation) => self.cut(peer, violation),
-        }
+        self.check_message_bound(peer, check_addr_count(count))
     }
 
     pub(crate) fn check_message_inv(
@@ -652,13 +728,7 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), PeerBoundError> {
-        if !self.peers.contains_key(&peer) {
-            return Err(PeerBoundError::UnknownPeer(peer));
-        }
-        match check_inv_count(count) {
-            Ok(()) => Ok(()),
-            Err(violation) => self.cut(peer, violation),
-        }
+        self.check_message_bound(peer, check_inv_count(count))
     }
 
     pub(crate) fn check_message_headers(
@@ -666,13 +736,7 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), PeerBoundError> {
-        if !self.peers.contains_key(&peer) {
-            return Err(PeerBoundError::UnknownPeer(peer));
-        }
-        match check_headers_count(count) {
-            Ok(()) => Ok(()),
-            Err(violation) => self.cut(peer, violation),
-        }
+        self.check_message_bound(peer, check_headers_count(count))
     }
 }
 
@@ -1247,22 +1311,63 @@ mod tests {
     }
 
     #[test]
+    fn zero_delta_charges_and_releases_succeed_at_saturation() {
+        let mut tracker = super::ResourceTracker::new();
+        let next_id = fill_global_leaving(&mut tracker, super::PEER_MEMORY_BYTES_MAX);
+        let peer = super::PeerId::new(next_id);
+        tracker.register(peer).unwrap();
+        tracker
+            .charge_receive_buffer(peer, super::RECEIVE_BUFFER_BYTES_MAX)
+            .unwrap();
+        tracker
+            .charge_send_queue(peer, super::SEND_QUEUE_BYTES_MAX)
+            .unwrap();
+        tracker
+            .add_blocks_in_flight(peer, super::BLOCKS_IN_FLIGHT_MAX)
+            .unwrap();
+        tracker
+            .add_pending_getdata(peer, super::PENDING_GETDATA_MAX)
+            .unwrap();
+        assert_eq!(
+            tracker.global_memory_bytes(),
+            super::GLOBAL_MEMORY_BYTES_MAX
+        );
+
+        assert_eq!(tracker.charge_receive_buffer(peer, 0), Ok(()));
+        assert_eq!(tracker.release_receive_buffer(peer, 0), Ok(()));
+        assert_eq!(tracker.charge_send_queue(peer, 0), Ok(()));
+        assert_eq!(tracker.release_send_queue(peer, 0), Ok(()));
+        assert_eq!(tracker.add_blocks_in_flight(peer, 0), Ok(()));
+        assert_eq!(tracker.release_blocks_in_flight(peer, 0), Ok(()));
+        assert_eq!(tracker.add_pending_getdata(peer, 0), Ok(()));
+        assert_eq!(tracker.release_pending_getdata(peer, 0), Ok(()));
+        assert_eq!(
+            tracker.peer_usage(peer).unwrap().memory_bytes(),
+            super::PEER_MEMORY_BYTES_MAX
+        );
+        assert_eq!(
+            tracker.global_memory_bytes(),
+            super::GLOBAL_MEMORY_BYTES_MAX
+        );
+    }
+
+    #[test]
     fn error_display_messages_include_bounds() {
         assert_eq!(
             super::BoundViolation::ReceiveBuffer {
-                used: 10,
-                requested: 5,
+                used: super::RECEIVE_BUFFER_BYTES_MAX,
+                requested: 1,
             }
             .to_string(),
-            "receive buffer 10 + 5 bytes exceeds 5000000"
+            "receive buffer 5000000 + 1 bytes exceeds 5000000"
         );
         assert_eq!(
             super::BoundViolation::SendQueue {
-                used: 20,
+                used: super::SEND_QUEUE_BYTES_MAX - 5,
                 requested: 6,
             }
             .to_string(),
-            "send queue 20 + 6 bytes exceeds 5000000"
+            "send queue 4999995 + 6 bytes exceeds 5000000"
         );
         assert_eq!(
             super::BoundViolation::BlocksInFlight {
