@@ -16,6 +16,14 @@ const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
 const _: () = assert!(!HEADERS_TIMEOUT.is_zero());
 
+const HEADERS_SYNC_TIMEOUT_BASE: std::time::Duration = std::time::Duration::from_mins(15);
+
+const HEADERS_SYNC_TIMEOUT_PER_HEADER: std::time::Duration = std::time::Duration::from_millis(1);
+
+const _: () = assert!(HEADERS_SYNC_TIMEOUT_BASE.as_secs() == 900);
+const _: () = assert!(HEADERS_SYNC_TIMEOUT_PER_HEADER.as_millis() == 1);
+const _: () = assert!(HEADERS_TIMEOUT.as_secs() < HEADERS_SYNC_TIMEOUT_BASE.as_secs());
+
 pub(crate) const BLOCKS_WINDOW_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
 
 const _: () = assert!(BLOCKS_WINDOW_MAX >= 1);
@@ -79,6 +87,7 @@ pub enum PeerError {
     HeadersSync(crate::headerssync::HeadersSyncError),
     UnsolicitedHeaders,
     HeadersTimeout,
+    HeadersSyncTimeout,
     ChainWorkTooLow,
     SecondLowWorkSync,
     Block(crate::serialize::Error),
@@ -107,6 +116,14 @@ impl std::fmt::Display for PeerError {
             PeerError::UnsolicitedHeaders => write!(f, "headers before our due getheaders"),
             PeerError::HeadersTimeout => {
                 write!(f, "no headers within {} s", HEADERS_TIMEOUT.as_secs())
+            }
+            PeerError::HeadersSyncTimeout => {
+                write!(
+                    f,
+                    "headers sync not done within {} s plus {} ms a header behind",
+                    HEADERS_SYNC_TIMEOUT_BASE.as_secs(),
+                    HEADERS_SYNC_TIMEOUT_PER_HEADER.as_millis()
+                )
             }
             PeerError::ChainWorkTooLow => {
                 write!(f, "the sync ended on a chain below the minimum work")
@@ -157,6 +174,7 @@ pub(crate) struct Handshake<'a> {
     work_min: crate::pow::Work,
     salt: crate::headerssync::Salt,
     nonce: u64,
+    timestamp: i64,
     message_count: u32,
 }
 
@@ -260,6 +278,7 @@ enum SyncingCommitKind {
 #[derive(Debug)]
 pub(crate) struct PendingSyncingCommit<'a> {
     ping: PingState,
+    sync_timer: HeadersSyncTimer,
     chain: &'a mut crate::chain::Chain,
     work_min: crate::pow::Work,
     salt: Option<crate::headerssync::Salt>,
@@ -310,6 +329,7 @@ impl<'a> PendingSyncingCommit<'a> {
         };
         Ok(finish_syncing_headers(
             self.ping,
+            self.sync_timer,
             self.chain,
             self.work_min,
             self.salt,
@@ -430,6 +450,7 @@ pub(crate) struct PendingHandshake<'a> {
     work_min: crate::pow::Work,
     salt: crate::headerssync::Salt,
     nonce: u64,
+    timestamp: i64,
     outbound: HandshakeOutbound,
 }
 
@@ -447,6 +468,7 @@ impl<'a> PendingHandshake<'a> {
                 work_min: self.work_min,
                 salt: self.salt,
                 nonce: self.nonce,
+                timestamp: self.timestamp,
                 message_count: 0,
             },
             self.outbound,
@@ -485,6 +507,7 @@ impl<'a> Handshake<'a> {
                     work_min,
                     salt,
                     nonce,
+                    timestamp,
                     outbound,
                 },
                 commit,
@@ -501,6 +524,7 @@ impl<'a> Handshake<'a> {
                 work_min,
                 salt,
                 nonce,
+                timestamp,
                 message_count: 0,
             },
             outbound,
@@ -547,6 +571,7 @@ impl<'a> Handshake<'a> {
                         self.work_min,
                         self.salt,
                         self.nonce,
+                        self.timestamp,
                         message_count,
                     )?;
                     Ok(Step::Reply(handshake, HandshakeOutbound::Verack))
@@ -558,6 +583,7 @@ impl<'a> Handshake<'a> {
                         self.work_min,
                         self.salt,
                         self.nonce,
+                        self.timestamp,
                         message_count,
                     )?;
                     Ok(Step::Wait(handshake))
@@ -584,9 +610,14 @@ impl<'a> Handshake<'a> {
                             Some(self.salt),
                         )
                     };
+                    let sync_timer = HeadersSyncTimer::Unstarted(headers_sync_timeout(
+                        self.timestamp,
+                        self.chain.tip_time(),
+                    ));
                     let peer = SyncingPeer {
                         ping: PingState::Unsent,
                         sync: InitialSync::Due(download),
+                        sync_timer,
                         chain: self.chain,
                         work_min: self.work_min,
                         salt,
@@ -601,6 +632,7 @@ impl<'a> Handshake<'a> {
                         self.work_min,
                         self.salt,
                         self.nonce,
+                        self.timestamp,
                         message_count,
                     )?;
                     Ok(Step::Wait(handshake))
@@ -616,6 +648,7 @@ fn next(
     work_min: crate::pow::Work,
     salt: crate::headerssync::Salt,
     nonce: u64,
+    timestamp: i64,
     message_count: u32,
 ) -> Result<Handshake<'_>, HandshakeError> {
     if message_count < MESSAGE_COUNT_MAX {
@@ -625,6 +658,7 @@ fn next(
             work_min,
             salt,
             nonce,
+            timestamp,
             message_count,
         })
     } else {
@@ -658,6 +692,7 @@ fn receive_version(
 pub(crate) struct SyncingPeer<'a> {
     ping: PingState,
     sync: InitialSync,
+    sync_timer: HeadersSyncTimer,
     chain: &'a mut crate::chain::Chain,
     work_min: crate::pow::Work,
     salt: Option<crate::headerssync::Salt>,
@@ -715,6 +750,12 @@ enum PingState {
     Answered {
         sent: std::time::Instant,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HeadersSyncTimer {
+    Unstarted(std::time::Duration),
+    Running(std::time::Instant),
 }
 
 #[derive(Debug)]
@@ -1257,6 +1298,7 @@ impl<'a> SyncingPeer<'a> {
         let SyncingPeer {
             ping,
             sync,
+            sync_timer,
             chain,
             work_min,
             mut salt,
@@ -1287,6 +1329,7 @@ impl<'a> SyncingPeer<'a> {
                                 sent,
                                 tip,
                             },
+                            sync_timer,
                             chain,
                             work_min,
                             salt,
@@ -1298,6 +1341,7 @@ impl<'a> SyncingPeer<'a> {
                         return Ok(SyncingStep::Commit(
                             PendingSyncingCommit {
                                 ping,
+                                sync_timer,
                                 chain,
                                 work_min,
                                 salt,
@@ -1312,7 +1356,7 @@ impl<'a> SyncingPeer<'a> {
             InitialSync::Due(_) => return Err(PeerError::UnsolicitedHeaders),
         };
         Ok(SyncingStep::Done(finish_syncing_headers(
-            ping, chain, work_min, salt, branch_tip, next,
+            ping, sync_timer, chain, work_min, salt, branch_tip, next,
         )))
     }
 
@@ -1324,12 +1368,14 @@ impl<'a> SyncingPeer<'a> {
         let SyncingPeer {
             ping,
             sync,
+            sync_timer,
             chain,
             work_min,
             salt,
             branch_tip,
         } = self;
         let (ping, ping_nonce, ping_wake) = ping.tick(now, nonce)?;
+        let (sync_timer, sync_wake) = sync_timer.tick(now)?;
         let (sync, get_headers, headers_wake) = match sync {
             InitialSync::Due(download) => {
                 let get_headers = crate::protocol::GetHeaders::new(download.locator(chain));
@@ -1350,7 +1396,7 @@ impl<'a> SyncingPeer<'a> {
                 }
             }
         };
-        let wake = headers_wake.min(ping_wake);
+        let wake = headers_wake.min(ping_wake).min(sync_wake);
         assert!(!matches!(sync, InitialSync::Due(_)));
         assert!(wake > now);
         let outbound = SyncingOutbound {
@@ -1360,6 +1406,7 @@ impl<'a> SyncingPeer<'a> {
         let peer = SyncingPeer {
             ping,
             sync,
+            sync_timer,
             chain,
             work_min,
             salt,
@@ -1975,8 +2022,33 @@ impl PingState {
     }
 }
 
+fn headers_sync_timeout(timestamp: i64, tip_time: u32) -> std::time::Duration {
+    let behind = u64::try_from(timestamp.saturating_sub(i64::from(tip_time))).unwrap_or(0);
+    let headers = behind / crate::pow::TARGET_SPACING_SECONDS;
+    let headers = u32::try_from(headers).unwrap_or(u32::MAX);
+    HEADERS_SYNC_TIMEOUT_BASE + HEADERS_SYNC_TIMEOUT_PER_HEADER * headers
+}
+
+impl HeadersSyncTimer {
+    fn tick(
+        self,
+        now: std::time::Instant,
+    ) -> Result<(HeadersSyncTimer, std::time::Instant), PeerError> {
+        match self {
+            HeadersSyncTimer::Unstarted(timeout) => {
+                assert!(timeout >= HEADERS_SYNC_TIMEOUT_BASE);
+                let deadline = now + timeout;
+                Ok((HeadersSyncTimer::Running(deadline), deadline))
+            }
+            HeadersSyncTimer::Running(deadline) if now < deadline => Ok((self, deadline)),
+            HeadersSyncTimer::Running(_) => Err(PeerError::HeadersSyncTimeout),
+        }
+    }
+}
+
 fn finish_syncing_headers<'a>(
     ping: PingState,
+    sync_timer: HeadersSyncTimer,
     chain: &'a mut crate::chain::Chain,
     work_min: crate::pow::Work,
     salt: Option<crate::headerssync::Salt>,
@@ -1988,6 +2060,7 @@ fn finish_syncing_headers<'a>(
             let peer = SyncingPeer {
                 ping,
                 sync: InitialSync::Due(download),
+                sync_timer,
                 chain,
                 work_min,
                 salt,
@@ -2735,7 +2808,7 @@ pub(crate) mod fuzz {
         };
         machines_start_check(&outbound, timestamp, nonce);
         match handshake_run(&mut script, handshake, nonce) {
-            Ok(peer) => peer_run(&mut script, peer, network, work_min_model),
+            Ok(peer) => peer_run(&mut script, peer, network, work_min_model, timestamp),
             Err(end) => end,
         }
     }
@@ -2871,11 +2944,12 @@ pub(crate) mod fuzz {
         peer: super::SyncingPeer<'_>,
         network: crate::chainparams::Network,
         work_min: u128,
+        timestamp: i64,
     ) -> ScriptEnd {
         let mut peer = FuzzPeer::Syncing(peer);
         let mut now = std::time::Instant::now();
         let clock = u64::from(script_header_time(SCRIPT_HEADERS_COUNT_MAX));
-        let mut model = PeerModel::new(now, network, work_min);
+        let mut model = PeerModel::new(now, network, work_min, timestamp);
         while !script.unread.is_empty() {
             let unread_count = script.unread.len();
             let nonce = script.nonce();
@@ -3433,6 +3507,7 @@ pub(crate) mod fuzz {
         ping_deadline: std::time::Instant,
         ping_nonce: u64,
         ping_outstanding: bool,
+        sync_deadline: Option<std::time::Instant>,
         get_headers: GetHeadersModel,
         send_headers: SendHeadersModel,
         chain: Vec<bitcoin_hashes::sha256d::Hash>,
@@ -3522,11 +3597,17 @@ pub(crate) mod fuzz {
             now: std::time::Instant,
             network: crate::chainparams::Network,
             work_min: u128,
+            timestamp: i64,
         ) -> PeerModel {
+            let genesis_time = i128::from(network.genesis().time);
+            let behind_count = (i128::from(timestamp) - genesis_time).max(0) / 600;
+            let behind_ms = u64::try_from(behind_count.min(i128::from(u32::MAX))).unwrap();
+            let sync_timeout = std::time::Duration::from_millis(900_000 + behind_ms);
             PeerModel {
                 ping_deadline: now,
                 ping_nonce: 0,
                 ping_outstanding: false,
+                sync_deadline: Some(now + sync_timeout),
                 get_headers: GetHeadersModel::Due,
                 send_headers: SendHeadersModel::Unsent,
                 chain: vec![network.genesis().hash()],
@@ -3629,6 +3710,11 @@ pub(crate) mod fuzz {
             } else {
                 true
             };
+            if let Some(deadline) = self.sync_deadline
+                && now >= deadline
+            {
+                return Err(super::PeerError::HeadersSyncTimeout);
+            }
             let (get_headers, headers_deadline) = match self.get_headers {
                 GetHeadersModel::Due => (true, Some(now + super::HEADERS_TIMEOUT)),
                 GetHeadersModel::Outstanding(deadline) if now < deadline => (false, Some(deadline)),
@@ -3676,6 +3762,9 @@ pub(crate) mod fuzz {
             });
             let wake = self
                 .block_deadline
+                .map_or(wake, |deadline| deadline.min(wake));
+            let wake = self
+                .sync_deadline
                 .map_or(wake, |deadline| deadline.min(wake));
             assert!(now < wake);
             Ok(TickExpected {
@@ -3873,6 +3962,7 @@ pub(crate) mod fuzz {
                 None if self.work() < self.work_min => Err(super::PeerError::ChainWorkTooLow),
                 None => {
                     self.get_headers = GetHeadersModel::Ended;
+                    self.sync_deadline = None;
                     Ok(ReceivedExpected::Synced)
                 }
             }
@@ -6075,6 +6165,77 @@ mod tests {
         assert_eq!(
             peer.tick(timeout, 8).err(),
             Some(super::PeerError::HeadersTimeout)
+        );
+    }
+
+    #[test]
+    fn headers_sync_timeout_is_fifteen_minutes_plus_one_millisecond_a_header_behind() {
+        let genesis = i64::from(crate::chainparams::Network::Regtest.genesis().time);
+        let tip = crate::chainparams::Network::Regtest.genesis().time;
+        let base = std::time::Duration::from_mins(15);
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(super::headers_sync_timeout(0, tip), base);
+        assert_eq!(super::headers_sync_timeout(genesis, tip), base);
+        assert_eq!(super::headers_sync_timeout(genesis + 599, tip), base);
+        assert_eq!(
+            super::headers_sync_timeout(genesis + 600, tip),
+            base + ms(1)
+        );
+        assert_eq!(
+            super::headers_sync_timeout(genesis + 600 * 930_000 + 599, tip),
+            base + ms(930_000)
+        );
+        assert_eq!(
+            super::headers_sync_timeout(i64::MAX, 0),
+            base + ms(u64::from(u32::MAX))
+        );
+        assert_eq!(super::headers_sync_timeout(i64::MIN, u32::MAX), base);
+    }
+
+    #[test]
+    fn sync_that_answers_each_getheaders_but_does_not_end_in_its_timeout_is_headers_sync_timeout() {
+        let behind_count: u32 = 120_000;
+        let timestamp = i64::from(crate::chainparams::Network::Regtest.genesis().time)
+            + 600 * i64::from(behind_count);
+        let mut chain = regtest();
+        let work_min = crate::pow::chain_work_min(chain.network());
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
+        let (handshake, _) =
+            super::Handshake::start(address, timestamp, 0, &mut chain, work_min, SALT).unwrap();
+        let start = std::time::Instant::now();
+        let mut peer = asked_from(peer_with(handshake), start, 7);
+        let headers = crate::fixtures::headers_on_genesis(16_000);
+        let answer = super::HEADERS_TIMEOUT - std::time::Duration::from_secs(1);
+        let mut now = start;
+        let mut wake = start;
+        for batch in headers.chunks(crate::protocol::HEADERS_COUNT_MAX) {
+            now += answer;
+            let peer_next = accept_syncing(peer, &headers_message(batch));
+            let ticked = peer_next.tick(now, 8);
+            let Ok((
+                peer_ticked,
+                super::SyncingOutbound {
+                    ping: None,
+                    get_headers: Some(_),
+                },
+                wake_ticked,
+            )) = ticked
+            else {
+                panic!("{ticked:?}");
+            };
+            peer = peer_ticked;
+            wake = wake_ticked;
+        }
+        let deadline = start
+            + std::time::Duration::from_mins(15)
+            + std::time::Duration::from_millis(u64::from(behind_count));
+        assert!(now + super::HEADERS_TIMEOUT > deadline);
+        assert_eq!(wake, deadline);
+        let (peer, wake) = idle_syncing(peer, deadline - NANOSECOND);
+        assert_eq!(wake, deadline);
+        assert_eq!(
+            peer.tick(deadline, 8).err(),
+            Some(super::PeerError::HeadersSyncTimeout)
         );
     }
 

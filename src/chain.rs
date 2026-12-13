@@ -977,6 +977,10 @@ impl Chain {
     pub(crate) fn tip(&self) -> Tip {
         self.inner.borrow().tip()
     }
+
+    pub(crate) fn tip_time(&self) -> u32 {
+        self.inner.borrow().tip.time
+    }
 }
 
 impl ChainView {

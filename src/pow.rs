@@ -2,7 +2,7 @@ const PERIOD_HEADERS_COUNT: usize = 2016;
 
 const PERIOD_TIMESPAN_SECONDS: u32 = 14 * 24 * 60 * 60;
 
-const TARGET_SPACING_SECONDS: u64 = 10 * 60;
+pub(crate) const TARGET_SPACING_SECONDS: u64 = 10 * 60;
 
 const TARGET_SPACING_BITS: u32 = u64::BITS - TARGET_SPACING_SECONDS.leading_zeros();
 
