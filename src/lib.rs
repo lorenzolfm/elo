@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod misbehavior;
 pub mod net;
 mod net_processing;
+pub mod netgroup;
 mod p2p_bounds;
 mod pow;
 mod probes;
