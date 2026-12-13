@@ -104,13 +104,11 @@ impl Work {
 
     pub(crate) fn saturating_add(self, other: Work) -> Work {
         let (low, carry) = self.low.overflowing_add(other.low);
-        let sum = match self
-            .high
-            .checked_add(other.high)
-            .and_then(|high| high.checked_add(u128::from(carry)))
-        {
-            Some(high) => Work { high, low },
-            None => Work::MAX,
+        let (high, overflow) = self.high.carrying_add(other.high, carry);
+        let sum = if overflow {
+            Work::MAX
+        } else {
+            Work { high, low }
         };
         assert!(sum >= self);
         assert!(sum >= other);
@@ -120,25 +118,20 @@ impl Work {
     pub(crate) fn minus(self, other: Work) -> Work {
         assert!(other <= self);
         let (low, borrow) = self.low.overflowing_sub(other.low);
-        Work {
-            high: self.high - other.high - u128::from(borrow),
-            low,
-        }
+        let (high, underflow) = self.high.borrowing_sub(other.high, borrow);
+        assert!(!underflow);
+        Work { high, low }
     }
 
     fn overflowing_add(self, other: Work) -> (Work, bool) {
-        let (low, carry_low) = self.low.overflowing_add(other.low);
-        let (high_mid, carry_high_1) = self.high.overflowing_add(other.high);
-        let (high, carry_high_2) = high_mid.overflowing_add(u128::from(carry_low));
-        (Work { high, low }, carry_high_1 || carry_high_2)
+        let (low, carry) = self.low.overflowing_add(other.low);
+        let (high, overflow) = self.high.carrying_add(other.high, carry);
+        (Work { high, low }, overflow)
     }
 
     fn wrapping_sub(self, other: Work) -> Work {
         let (low, borrow) = self.low.overflowing_sub(other.low);
-        let high = self
-            .high
-            .wrapping_sub(other.high)
-            .wrapping_sub(u128::from(borrow));
+        let (high, _) = self.high.borrowing_sub(other.high, borrow);
         Work { high, low }
     }
 
@@ -1183,9 +1176,38 @@ mod tests {
             (work(u128::MAX, 0), work(0, u128::MAX), super::Work::MAX),
             (super::Work::MAX, work(0, 1), super::Work::MAX),
             (work(u128::MAX, 0), work(1, 0), super::Work::MAX),
+            (work(u128::MAX - 1, u128::MAX), work(1, 1), super::Work::MAX),
         ] {
             assert_eq!(left.saturating_add(right), expected, "{left} {right}");
         }
+    }
+
+    #[test]
+    fn work_subtracts_across_low_limb_borrow_boundaries() {
+        let work = |high, low| super::Work { high, low };
+        for (left, right, expected) in [
+            (work(1, 0), work(0, 1), work(0, u128::MAX)),
+            (work(2, 5), work(1, 6), work(0, u128::MAX)),
+            (super::Work::MAX, work(0, u128::MAX), work(u128::MAX, 0)),
+            (super::Work::MAX, super::Work::MAX, super::Work::ZERO),
+        ] {
+            assert_eq!(left.minus(right), expected, "{left} {right}");
+            assert_eq!(left.wrapping_sub(right), expected, "{left} {right}");
+        }
+        for (left, right, expected) in [
+            (super::Work::ZERO, super::Work::ONE, super::Work::MAX),
+            (super::Work::ZERO, super::Work::MAX, super::Work::ONE),
+            (work(0, 5), work(0, 6), work(u128::MAX, u128::MAX)),
+            (work(1, 0), work(1, 1), work(u128::MAX, u128::MAX)),
+        ] {
+            assert_eq!(left.wrapping_sub(right), expected, "{left} {right}");
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn work_minus_panics_when_subtrahend_exceeds_minuend() {
+        let _ = super::Work::ZERO.minus(super::Work::ONE);
     }
 
     #[test]
