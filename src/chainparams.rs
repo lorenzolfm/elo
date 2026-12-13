@@ -85,27 +85,27 @@ pub(crate) struct ChainTxData {
 }
 
 const CHAIN_TX_DATA_MAINNET: ChainTxData = ChainTxData {
-    time: 1_741_017_141,
-    tx_count: 1_161_875_261,
-    tx_rate: 4.620_728_156_243_148,
+    time: 1_772_055_173,
+    tx_count: 1_315_805_869,
+    tx_rate: 5.401_110_064_961_22,
 };
 
 const CHAIN_TX_DATA_TESTNET4: ChainTxData = ChainTxData {
-    time: 1_741_070_246,
-    tx_count: 1_721_627,
-    tx_rate: 0.015_523_199_015_984_31,
+    time: 1_772_013_387,
+    tx_count: 14_191_421,
+    tx_rate: 0.018_485_795_795_284_12,
 };
 
 const CHAIN_TX_DATA_SIGNET: ChainTxData = ChainTxData {
-    time: 1_741_019_645,
-    tx_count: 11_789_013,
-    tx_rate: 0.312_518_061_430_133_4,
+    time: 1_772_055_248,
+    tx_count: 28_676_833,
+    tx_rate: 0.067_366_234_363_389_29,
 };
 
 const CHAIN_TX_DATA_REGTEST: ChainTxData = ChainTxData {
     time: 0,
     tx_count: 0,
-    tx_rate: 0.0,
+    tx_rate: 0.001,
 };
 
 const ZERO_HASH: [u8; 32] = [0; 32];
@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn chain_tx_data_has_checkpoints_for_live_networks_and_zeros_for_regtest() {
+    fn chain_tx_data_has_checkpoints_for_live_networks_and_a_rate_only_for_regtest() {
         for network in [
             super::Network::Mainnet,
             super::Network::Testnet4,
@@ -942,14 +942,12 @@ mod tests {
             let data = network.chain_tx_data();
             assert!(data.time > 0, "{network:?}");
             assert!(data.tx_count > 0, "{network:?}");
-            assert!(
-                data.tx_rate.is_finite() && data.tx_rate > 0.0,
-                "{network:?}"
-            );
+            assert!(data.tx_rate.is_finite(), "{network:?}");
+            assert!(data.tx_rate > 0.0, "{network:?}");
         }
         let regtest = super::Network::Regtest.chain_tx_data();
         assert_eq!(regtest.time, 0);
         assert_eq!(regtest.tx_count, 0);
-        assert_eq!(regtest.tx_rate, 0.0);
+        assert_eq!(regtest.tx_rate, 0.001);
     }
 }

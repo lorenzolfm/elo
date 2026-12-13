@@ -392,12 +392,6 @@ impl std::fmt::Debug for Server {
     }
 }
 
-fn clock() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
 impl Server {
     pub fn start(
         chain: crate::chain::ChainView,
@@ -825,7 +819,7 @@ impl Server {
     }
 
     fn get_blockchain_info(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info(clock());
+        let info = self.chain.blockchain_info(crate::net::clock());
         crate::json::Value::Object(vec![
             (
                 String::from("chain"),
@@ -910,7 +904,7 @@ impl Server {
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info(clock());
+        let info = self.chain.blockchain_info(crate::net::clock());
         crate::json::Value::float(crate::pow::difficulty(info.bits))
     }
 
@@ -2366,7 +2360,8 @@ mod tests {
             .to_json()
             .parse()
             .unwrap();
-        assert_eq!(progress, 1.0);
+        assert!(progress > 0.0, "{progress}");
+        assert!(progress < 1.0, "{progress}");
         assert_eq!(
             field(info_obj, "initialblockdownload").as_bool(),
             Some(true)
@@ -3734,7 +3729,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let now = super::clock();
+        let now = crate::net::clock();
         let block_time = u32::try_from(now).unwrap();
         let mut chain = crate::chain::Chain::open(
             regtest,

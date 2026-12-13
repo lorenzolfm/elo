@@ -59,24 +59,43 @@ pub(crate) struct HeaderInfo {
     pub(crate) prev_hash: Option<bitcoin_hashes::sha256d::Hash>,
 }
 
-const IBD_MAX_TIP_AGE: u64 = 86_400;
+const IBD_TIP_AGE_SECONDS_MAX: u64 = 24 * 60 * 60;
+
+const PROGRESS_TIP_RECENT_SECONDS_MAX: u64 = 2 * 60 * 60;
 
 fn verification_progress(
     data: crate::chainparams::ChainTxData,
     tx_count: u64,
-    block_time: u32,
+    tip_time: u32,
+    headers_ahead: usize,
     clock: u64,
 ) -> f64 {
-    let (ref_tx, ref_time) = if tx_count <= data.tx_count {
-        (data.tx_count, data.time)
+    assert!(tx_count >= 1);
+    assert!(data.tx_rate.is_finite());
+    assert!(data.tx_rate >= 0.0);
+    let (tx_known, age_seconds) = if tx_count <= data.tx_count {
+        (data.tx_count, clock.saturating_sub(data.time))
     } else {
-        (tx_count, u64::from(block_time))
+        let tip_time = u64::from(tip_time);
+        if clock.abs_diff(tip_time) <= PROGRESS_TIP_RECENT_SECONDS_MAX {
+            const { assert!(usize::BITS <= u64::BITS) };
+            let spacing_seconds = crate::pow::TARGET_SPACING_SECONDS;
+            (
+                tx_count,
+                (headers_ahead as u64).saturating_mul(spacing_seconds),
+            )
+        } else {
+            (tx_count, clock.saturating_sub(tip_time))
+        }
     };
-    let tx_total = (ref_tx as f64) + ((clock as f64) - (ref_time as f64)) * data.tx_rate;
-    if tx_total <= 0.0 {
-        return 1.0;
-    }
-    ((tx_count as f64) / tx_total).clamp(0.0, 1.0)
+    assert!(tx_count <= tx_known);
+    let tx_total = (tx_known as f64) + (age_seconds as f64) * data.tx_rate;
+    assert!(tx_total.is_finite());
+    assert!(tx_total >= tx_count as f64);
+    let progress = (tx_count as f64) / tx_total;
+    assert!(progress > 0.0);
+    assert!(progress <= 1.0);
+    progress
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1229,14 +1248,8 @@ impl ChainInner {
             assert!(connected_work <= chain.work);
             assert_eq!(loaded.block_tx_counts.len(), stored_blocks);
             chain.connected_work = connected_work;
-            chain
-                .connected_tx_counts
-                .extend_from_slice(&loaded.block_tx_counts);
             for &tx_count in &loaded.block_tx_counts {
-                chain.connected_tx_total = chain
-                    .connected_tx_total
-                    .checked_add(u64::from(tx_count.get()))
-                    .expect("connected tx total fits in u64");
+                chain.push_connected_tx_count(tx_count);
             }
             const { assert!(usize::BITS <= u64::BITS) };
             chain.blocks_connected = stored_blocks as u64;
@@ -2916,11 +2929,14 @@ impl ChainInner {
             .expect("a header of the chain has bits with no target");
         let median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
         let initial_block_download = self.connected_work < self.work_min
-            || u64::from(header.time) < clock.saturating_sub(IBD_MAX_TIP_AGE);
+            || u64::from(header.time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX);
+        const { assert!(usize::BITS <= u64::BITS) };
+        assert!(self.connected_tx_total >= self.connected_tx_counts.len() as u64);
         let verification_progress = verification_progress(
             network.chain_tx_data(),
             self.connected_tx_total,
             header.time,
+            headers - blocks,
             clock,
         );
         let size_on_disk = match &self.store {
@@ -6107,7 +6123,10 @@ mod tests {
         assert_eq!(info_before.time, genesis.time);
         assert_eq!(info_before.median_time, genesis.time);
         assert!(!info_before.initial_block_download);
-        assert_eq!(info_before.verification_progress, 1.0);
+        assert_eq!(
+            info_before.verification_progress,
+            1.0 / (1.0 + 1_200.0 * 0.001)
+        );
         assert_eq!(info_before.size_on_disk, 0);
 
         let pos_1 = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
@@ -6167,7 +6186,10 @@ mod tests {
         assert_eq!(info_after.median_time, block_1.header.time);
         assert_eq!(info_after.chain_work, header_1_info.chain_work);
         assert!(!info_after.initial_block_download);
-        assert_eq!(info_after.verification_progress, 1.0);
+        assert_eq!(
+            info_after.verification_progress,
+            2.0 / (2.0 + 600.0 * 0.001)
+        );
         assert_eq!(info_after.size_on_disk, 0);
 
         let alt_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
@@ -6208,7 +6230,10 @@ mod tests {
         assert_eq!(info_reorg.best_block_hash, genesis.hash());
         assert_eq!(info_reorg.chain_work, info_before.chain_work);
         assert!(!info_reorg.initial_block_download);
-        assert_eq!(info_reorg.verification_progress, 1.0);
+        assert_eq!(
+            info_reorg.verification_progress,
+            1.0 / (1.0 + 1_800.0 * 0.001)
+        );
         assert_eq!(info_reorg.size_on_disk, 0);
     }
 
@@ -6220,9 +6245,12 @@ mod tests {
         let regtest_chain = super::Chain::new(regtest);
         let regtest_view = regtest_chain.view();
 
-        let at_limit = regtest_view.blockchain_info(genesis_time + super::IBD_MAX_TIP_AGE);
+        let at_limit = regtest_view.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX);
         assert!(!at_limit.initial_block_download);
-        assert_eq!(at_limit.verification_progress, 1.0);
+        assert_eq!(
+            at_limit.verification_progress,
+            1.0 / (1.0 + 86_400.0 * 0.001)
+        );
         assert_eq!(at_limit.size_on_disk, 0);
 
         let at_work_min_chain = super::Chain::with_assume_valid_work_min(
@@ -6237,35 +6265,62 @@ mod tests {
                 .initial_block_download
         );
 
-        let past_limit = regtest_view.blockchain_info(genesis_time + super::IBD_MAX_TIP_AGE + 1);
+        let past_limit =
+            regtest_view.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX + 1);
         assert!(past_limit.initial_block_download);
-        assert_eq!(past_limit.verification_progress, 1.0);
+        assert_eq!(
+            past_limit.verification_progress,
+            1.0 / (1.0 + 86_401.0 * 0.001)
+        );
 
         let mainnet = crate::chainparams::Network::Mainnet;
         let mainnet_chain = super::Chain::new(mainnet);
         let mainnet_view = mainnet_chain.view();
+        let mainnet_data = mainnet.chain_tx_data();
         let mainnet_info = mainnet_view.blockchain_info(u64::from(mainnet.genesis().time));
         assert!(mainnet_info.initial_block_download);
-        assert!(mainnet_info.verification_progress > 0.0);
-        assert!(mainnet_info.verification_progress <= 1.0);
+        assert_eq!(
+            mainnet_info.verification_progress,
+            1.0 / (mainnet_data.tx_count as f64)
+        );
 
-        let mainnet_current = mainnet_view.blockchain_info(1_750_000_000);
+        let mainnet_current = mainnet_view.blockchain_info(mainnet_data.time + 1_000);
         assert!(mainnet_current.initial_block_download);
-        assert!(mainnet_current.verification_progress > 0.0);
-        assert!(mainnet_current.verification_progress < 1.0);
+        assert_eq!(
+            mainnet_current.verification_progress,
+            1.0 / ((mainnet_data.tx_count as f64) + 1_000.0 * mainnet_data.tx_rate)
+        );
 
         let data = crate::chainparams::ChainTxData {
             time: 1_000,
             tx_count: 1_000,
             tx_rate: 2.0,
         };
-        assert_eq!(super::verification_progress(data, 500, 1_000, 1_000), 0.5);
-        assert!((super::verification_progress(data, 500, 1_000, 1_500) - 0.25).abs() < 1e-12);
-        assert_eq!(super::verification_progress(data, 500, 1_000, 0), 1.0);
-        assert!(
-            (super::verification_progress(data, 2_000, 1_000, 1_500) - (2.0 / 3.0)).abs() < 1e-12
+        assert_eq!(
+            super::verification_progress(data, 500, 1_000, 0, 1_000),
+            0.5
         );
-        assert_eq!(super::verification_progress(data, 2_000, 1_000, 900), 1.0);
+        assert_eq!(
+            super::verification_progress(data, 500, 1_000, 0, 1_500),
+            0.25
+        );
+        assert_eq!(super::verification_progress(data, 500, 1_000, 0, 0), 0.5);
+        assert_eq!(
+            super::verification_progress(data, 2_000, 1_000, 0, 8_200),
+            1.0
+        );
+        assert_eq!(
+            super::verification_progress(data, 2_000, 1_000, 3, 1_500),
+            2_000.0 / (2_000.0 + 1_800.0 * 2.0)
+        );
+        assert_eq!(
+            super::verification_progress(data, 2_000, 1_000, 0, 8_201),
+            2_000.0 / (2_000.0 + 7_201.0 * 2.0)
+        );
+        assert_eq!(
+            super::verification_progress(data, 2_000, 100_000, 0, 1_000),
+            1.0
+        );
 
         let dir = std::env::temp_dir().join(format!("elo-chain-info-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
