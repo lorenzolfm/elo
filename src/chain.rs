@@ -189,6 +189,33 @@ pub(crate) enum ReadStoredBlockError {
     ReadFailed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProduceHintsError {
+    HeightMismatch { requested: usize, connected: usize },
+    Hintsfile(crate::swiftsync::HintsfileError),
+    Storage(crate::storage::StorageError),
+    CorruptBlockMeta,
+}
+
+impl std::fmt::Display for ProduceHintsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProduceHintsError::HeightMismatch {
+                requested,
+                connected,
+            } => write!(
+                f,
+                "cannot produce hints for height {requested} while connected height is {connected}"
+            ),
+            ProduceHintsError::Hintsfile(error) => write!(f, "hintsfile: {error}"),
+            ProduceHintsError::Storage(error) => write!(f, "storage: {error}"),
+            ProduceHintsError::CorruptBlockMeta => write!(f, "corrupt block metadata"),
+        }
+    }
+}
+
+impl std::error::Error for ProduceHintsError {}
+
 const CHANGE_WAKERS_MAX: usize = 16;
 
 #[derive(Debug)]
@@ -231,6 +258,22 @@ struct DisconnectStep {
     first_out_num: u64,
     out_count: u32,
     block_work: crate::pow::Work,
+}
+
+impl DisconnectStep {
+    fn to_bitset_disconnect(&self) -> crate::utxo::BitsetDisconnect {
+        crate::utxo::BitsetDisconnect {
+            first_out_num: self.first_out_num,
+            out_count: self.out_count,
+            restored_out_nums: self
+                .decoded
+                .spent
+                .iter()
+                .chain(&self.decoded.overwritten)
+                .map(|(_, coin)| coin.out_num())
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -461,6 +504,7 @@ enum ReorgAction {
     ToCommitted {
         committed_coins: u64,
         committed_next_out: u64,
+        bitset_disconnects: Vec<crate::utxo::BitsetDisconnect>,
     },
     Staged {
         steps: Vec<DisconnectStep>,
@@ -473,6 +517,7 @@ enum ReorgAction {
         new_coins_count: u64,
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
+        bitset_disconnects: Vec<crate::utxo::BitsetDisconnect>,
     },
 }
 
@@ -680,6 +725,31 @@ impl Chain {
 
     pub fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
         self.inner.borrow().utxo_stats()
+    }
+
+    pub fn produce_hintsfile(
+        &self,
+        height: usize,
+    ) -> Result<crate::swiftsync::Hintsfile, ProduceHintsError> {
+        self.inner.borrow().produce_hintsfile(height)
+    }
+
+    pub fn write_hintsfile(
+        &self,
+        height: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProduceHintsError> {
+        let hintsfile = self.produce_hintsfile(height)?;
+        hintsfile.encode(out);
+        Ok(())
+    }
+
+    pub fn with_spent_bitset<R>(
+        &self,
+        f: impl FnOnce(&crate::swiftsync::SpentBitset) -> R,
+    ) -> Option<R> {
+        let inner = self.inner.borrow();
+        inner.utxo.spent_bitset().map(f)
     }
 
     pub fn view(&self) -> ChainView {
@@ -1243,6 +1313,7 @@ impl ChainInner {
                 network.genesis().hash(),
                 0,
                 0,
+                Some(crate::swiftsync::SpentBitset::new()),
                 forest,
             );
         } else {
@@ -1260,12 +1331,14 @@ impl ChainInner {
             const { assert!(usize::BITS <= u64::BITS) };
             chain.blocks_connected = stored_blocks as u64;
             let best_block = chain.header_at(stored_blocks).hash();
+            let spent_bitset = (stored_blocks == 0).then(crate::swiftsync::SpentBitset::new);
             chain.utxo = crate::utxo::UtxoSet::from_forest(
                 network,
                 stored_blocks,
                 best_block,
                 store.utxo_checkpoint().coins_count,
                 store.next_out_num(),
+                spent_bitset,
                 forest,
             );
         }
@@ -1721,6 +1794,16 @@ impl ChainInner {
             } else {
                 match fork_height.cmp(&committed_height) {
                     std::cmp::Ordering::Equal => {
+                        let bitset_disconnects =
+                            if fork_height > 0 && self.utxo.spent_bitset().is_some() {
+                                self.read_disconnect_steps(current_height, fork_height)
+                                    .map_err(ExtendError::Storage)?
+                                    .iter()
+                                    .map(DisconnectStep::to_bitset_disconnect)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                         let StoreState::Persistent(store) = &self.store else {
                             unreachable!("committed_height implies persistent store");
                         };
@@ -1728,6 +1811,7 @@ impl ChainInner {
                             ReorgAction::ToCommitted {
                                 committed_coins: store.utxo_checkpoint().coins_count,
                                 committed_next_out: store.next_out_num(),
+                                bitset_disconnects,
                             },
                             None,
                         )
@@ -1770,6 +1854,8 @@ impl ChainInner {
                             let mut new_coins_count = self.utxo.coins_count();
                             let mut new_next_out_num = self.utxo.next_out_num();
                             let mut disconnected_work = crate::pow::Work::ZERO;
+                            let mut bitset_disconnects =
+                                Vec::with_capacity(current_height - fork_height);
                             for prev_height in (fork_height..current_height).rev() {
                                 let height_nz =
                                     std::num::NonZeroUsize::MIN.saturating_add(prev_height);
@@ -1800,6 +1886,9 @@ impl ChainInner {
                                 new_next_out_num = step.first_out_num;
                                 disconnected_work =
                                     disconnected_work.saturating_add(step.block_work);
+                                if self.utxo.spent_bitset().is_some() {
+                                    bitset_disconnects.push(step.to_bitset_disconnect());
+                                }
                                 temp_nursery.disconnect_undo_delta(
                                     &step.decoded.created,
                                     &step.decoded.spent,
@@ -1840,6 +1929,7 @@ impl ChainInner {
                                     new_coins_count,
                                     new_next_out_num,
                                     disconnected_work,
+                                    bitset_disconnects,
                                 },
                                 Some(new_utxo),
                             )
@@ -2024,6 +2114,7 @@ impl ChainInner {
                     ReorgAction::ToCommitted {
                         committed_coins,
                         committed_next_out,
+                        bitset_disconnects,
                     } => {
                         if let StoreState::Persistent(store) = &self.store {
                             assert_eq!(store.staged_blocks_height(), validated.fork_height);
@@ -2035,6 +2126,7 @@ impl ChainInner {
                             fork_hash,
                             committed_coins,
                             committed_next_out,
+                            &bitset_disconnects,
                         );
                         self.connected_work = validated.work_at_fork;
                         self.truncate_connected_tx_counts(validated.fork_height + 1);
@@ -2054,7 +2146,7 @@ impl ChainInner {
                             self.utxo.clear_forest_nursery();
                         }
                         let genesis_hash = self.network().genesis().hash();
-                        self.utxo.set_tip_after_reorg(0, genesis_hash, 0, 0);
+                        self.utxo.set_tip_after_reorg(0, genesis_hash, 0, 0, &[]);
                         self.connected_work = self.work_at(0);
                         self.truncate_connected_tx_counts(1);
                     }
@@ -2063,6 +2155,7 @@ impl ChainInner {
                         new_coins_count,
                         new_next_out_num,
                         disconnected_work,
+                        bitset_disconnects,
                     } => {
                         if let Some(flush) = prepared_flush
                             && let Some(forest) = self.utxo.forest_mut()
@@ -2079,6 +2172,7 @@ impl ChainInner {
                             fork_hash,
                             new_coins_count,
                             new_next_out_num,
+                            &bitset_disconnects,
                         );
                         self.connected_work = self.connected_work.minus(disconnected_work);
                         self.truncate_connected_tx_counts(validated.fork_height + 1);
@@ -2406,6 +2500,54 @@ impl ChainInner {
             .as_ref()
             .map(crate::storage::HeaderStore::storage);
         self.utxo.stats(storage)
+    }
+
+    fn produce_hintsfile(
+        &self,
+        height: usize,
+    ) -> Result<crate::swiftsync::Hintsfile, ProduceHintsError> {
+        let connected = self.connected_height();
+        if height != connected {
+            return Err(ProduceHintsError::HeightMismatch {
+                requested: height,
+                connected,
+            });
+        }
+        let ranges = match &self.store {
+            StoreState::Memory => self
+                .utxo
+                .nursery_block_out_ranges()
+                .expect("in-memory chain uses NurseryOnly backend"),
+            StoreState::Persistent(store) => {
+                assert_eq!(store.staged_blocks_height(), connected);
+                assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
+                store
+                    .block_out_ranges(height)
+                    .map_err(|error| match error {
+                        crate::storage::ReadBlockError::Io(io) => ProduceHintsError::Storage(io),
+                        crate::storage::ReadBlockError::Corrupt => {
+                            ProduceHintsError::CorruptBlockMeta
+                        }
+                    })?
+            }
+            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
+        };
+        assert_eq!(ranges.len(), height);
+        match self.utxo.spent_bitset() {
+            Some(bitset) => crate::swiftsync::Hintsfile::from_spent_bitset(bitset, &ranges)
+                .map_err(ProduceHintsError::Hintsfile),
+            None => {
+                let StoreState::Persistent(store) = &self.store else {
+                    unreachable!("in-memory chain always tracks spent bitset");
+                };
+                let rebuilt = self
+                    .utxo
+                    .rebuild_spent_bitset(store.storage())
+                    .map_err(ProduceHintsError::Storage)?;
+                crate::swiftsync::Hintsfile::from_spent_bitset(&rebuilt, &ranges)
+                    .map_err(ProduceHintsError::Hintsfile)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -7687,98 +7829,98 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct ToggleFailStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        fail: std::sync::Arc<
+            std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
+        >,
+    }
+
+    impl ToggleFailStorage {
+        fn new(
+            inner: crate::storage::test_support::SharedSimStorage,
+            fail: std::sync::Arc<
+                std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
+            >,
+        ) -> ToggleFailStorage {
+            ToggleFailStorage { inner, fail }
+        }
+
+        fn maybe_fail(
+            &self,
+            file: crate::storage::FileId,
+            op: crate::storage::Operation,
+        ) -> Result<(), crate::storage::StorageError> {
+            if *self.fail.lock().unwrap() == Some((file, op)) {
+                let io = std::io::Error::other("injected");
+                return Err(crate::storage::StorageError::from_io(file, op, &io));
+            }
+            Ok(())
+        }
+    }
+
+    impl crate::storage::Storage for ToggleFailStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.maybe_fail(file, crate::storage::Operation::Read)?;
+            crate::storage::Storage::read_sectors(&self.inner, file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.maybe_fail(file, crate::storage::Operation::Write)?;
+            crate::storage::Storage::write_sectors(&mut self.inner, file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.maybe_fail(file, crate::storage::Operation::Sync)?;
+            crate::storage::Storage::sync(&mut self.inner, file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.maybe_fail(file, crate::storage::Operation::Truncate)?;
+            crate::storage::Storage::truncate_sectors(&mut self.inner, file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.maybe_fail(file, crate::storage::Operation::Metadata)?;
+            crate::storage::Storage::file_bytes(&self.inner, file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
+        }
+    }
+
     #[test]
     fn utxo_open_io_corrupt_work_min_clean_flush_and_auto_flush_error_paths() {
         assert_eq!(
             super::UTXO_GRID_BLOCKS_MAX,
             crate::grid::FREE_SET_CHUNK_BITS_MAX + crate::grid::FREE_SET_CHUNK_BITS_MAX
         );
-
-        #[derive(Clone, Debug)]
-        struct ToggleFailStorage {
-            inner: crate::storage::test_support::SharedSimStorage,
-            fail: std::sync::Arc<
-                std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
-            >,
-        }
-
-        impl ToggleFailStorage {
-            fn new(
-                inner: crate::storage::test_support::SharedSimStorage,
-                fail: std::sync::Arc<
-                    std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
-                >,
-            ) -> ToggleFailStorage {
-                ToggleFailStorage { inner, fail }
-            }
-
-            fn maybe_fail(
-                &self,
-                file: crate::storage::FileId,
-                op: crate::storage::Operation,
-            ) -> Result<(), crate::storage::StorageError> {
-                if *self.fail.lock().unwrap() == Some((file, op)) {
-                    let io = std::io::Error::other("injected");
-                    return Err(crate::storage::StorageError::from_io(file, op, &io));
-                }
-                Ok(())
-            }
-        }
-
-        impl crate::storage::Storage for ToggleFailStorage {
-            fn read_sectors(
-                &self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                out: &mut [crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.maybe_fail(file, crate::storage::Operation::Read)?;
-                crate::storage::Storage::read_sectors(&self.inner, file, start_sector, out)
-            }
-
-            fn write_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.maybe_fail(file, crate::storage::Operation::Write)?;
-                crate::storage::Storage::write_sectors(&mut self.inner, file, start_sector, data)
-            }
-
-            fn sync(
-                &mut self,
-                file: crate::storage::FileId,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.maybe_fail(file, crate::storage::Operation::Sync)?;
-                crate::storage::Storage::sync(&mut self.inner, file)
-            }
-
-            fn truncate_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                sector_count: u64,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.maybe_fail(file, crate::storage::Operation::Truncate)?;
-                crate::storage::Storage::truncate_sectors(&mut self.inner, file, sector_count)
-            }
-
-            fn file_bytes(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Result<u64, crate::storage::StorageError> {
-                self.maybe_fail(file, crate::storage::Operation::Metadata)?;
-                crate::storage::Storage::file_bytes(&self.inner, file)
-            }
-
-            fn remove_segments_above(
-                &mut self,
-                kind: crate::storage::SegmentKind,
-                max_segment: u32,
-            ) -> Result<(), crate::storage::StorageError> {
-                crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
-            }
-        }
 
         let network = crate::chainparams::Network::Regtest;
         let make_block = |height: usize,
@@ -8399,5 +8541,681 @@ mod tests {
         assert_eq!(chain.forest_metrics().nursery_bytes, 0);
         assert_eq!(chain.utxo_stats().unwrap(), stats_at_1);
         chain.flush().unwrap();
+    }
+
+    #[test]
+    fn swiftsync_hintsfile_tracks_spends_reorgs_and_restart() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          nonce_tag: u32,
+                          coinbase_outputs: Vec<crate::transaction::TxOut>,
+                          rest: Vec<crate::transaction::Transaction>|
+         -> crate::block::Block {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&nonce_tag.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                coinbase_outputs,
+                0,
+            )
+            .unwrap();
+            let mut txids = Vec::with_capacity(1 + rest.len());
+            txids.push(coinbase.txid().to_byte_array());
+            for tx in &rest {
+                txids.push(tx.txid().to_byte_array());
+            }
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                bits: network.genesis().bits,
+                nonce: 0,
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest,
+                }),
+            }
+        };
+        let decode_checked = |chain: &super::Chain,
+                              height: usize,
+                              block: &crate::block::Block|
+         -> crate::block::CheckedBlock {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+        };
+        let spend_tx = |inputs: Vec<(bitcoin_hashes::sha256d::Hash, u32)>,
+                        outputs: Vec<crate::transaction::TxOut>|
+         -> crate::transaction::Transaction {
+            crate::transaction::Transaction::new(
+                1,
+                inputs
+                    .into_iter()
+                    .map(|(txid, vout)| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint { txid, vout },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                outputs,
+                0,
+            )
+            .unwrap()
+        };
+        let op_true = |value: i64| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        };
+        let op_return = |tag: u8| crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: vec![crate::script::OP_RETURN, 0x01, tag],
+        };
+
+        let mut base_blocks: Vec<crate::block::Block> = Vec::with_capacity(101);
+        let mut prev = genesis;
+        for height in 1..=101usize {
+            let outputs = match height {
+                1 => vec![op_true(5_000_000_000), op_return(0x01)],
+                2 => vec![op_true(3_000_000_000), op_true(2_000_000_000)],
+                _ => vec![op_true(5_000_000_000)],
+            };
+            let block = make_block(height, prev, height as u32, outputs, Vec::new());
+            prev = block.header;
+            base_blocks.push(block);
+        }
+        let cb1_txid = base_blocks[0].transactions.as_ref().unwrap().first.txid();
+        let cb2_txid = base_blocks[1].transactions.as_ref().unwrap().first.txid();
+        let cb3_txid = base_blocks[2].transactions.as_ref().unwrap().first.txid();
+        let cb4_txid = base_blocks[3].transactions.as_ref().unwrap().first.txid();
+
+        let tx_102a = spend_tx(
+            vec![(cb1_txid, 0)],
+            vec![op_true(2_000_000_000), op_true(2_500_000_000)],
+        );
+        let tx_102b = spend_tx(
+            vec![(tx_102a.txid(), 0)],
+            vec![op_true(1_900_000_000), op_return(0x02)],
+        );
+        let b102 = make_block(
+            102,
+            base_blocks[100].header,
+            102,
+            vec![op_true(5_000_000_000)],
+            vec![tx_102a.clone(), tx_102b.clone()],
+        );
+        let tx_103 = spend_tx(
+            vec![(cb2_txid, 0), (tx_102a.txid(), 1)],
+            vec![op_true(5_400_000_000)],
+        );
+        let b103 = make_block(
+            103,
+            b102.header,
+            103,
+            vec![op_true(5_000_000_000)],
+            vec![tx_103],
+        );
+        let tx_104 = spend_tx(
+            vec![(cb3_txid, 0), (tx_102b.txid(), 0)],
+            vec![op_true(6_800_000_000)],
+        );
+        let b104 = make_block(
+            104,
+            b103.header,
+            104,
+            vec![op_true(5_000_000_000)],
+            vec![tx_104],
+        );
+        let main_tail = [b102, b103, b104];
+
+        let tx_102_alt = spend_tx(
+            vec![(cb2_txid, 1)],
+            vec![op_true(1_000_000_000), op_true(900_000_000)],
+        );
+        let b102_alt = make_block(
+            102,
+            base_blocks[100].header,
+            202,
+            vec![op_true(5_000_000_000)],
+            vec![tx_102_alt.clone()],
+        );
+        let tx_103_alt = spend_tx(
+            vec![(tx_102_alt.txid(), 0)],
+            vec![op_true(950_000_000), op_return(0x03)],
+        );
+        let b103_alt = make_block(
+            103,
+            b102_alt.header,
+            203,
+            vec![op_true(5_000_000_000)],
+            vec![tx_103_alt],
+        );
+        let tx_104_alt = spend_tx(vec![(cb4_txid, 0)], vec![op_true(4_900_000_000)]);
+        let b104_alt = make_block(
+            104,
+            b103_alt.header,
+            204,
+            vec![op_true(5_000_000_000)],
+            vec![tx_104_alt],
+        );
+        let tx_105_alt = spend_tx(vec![(cb1_txid, 0)], vec![op_true(4_950_000_000)]);
+        let b105_alt = make_block(
+            105,
+            b104_alt.header,
+            205,
+            vec![op_true(5_000_000_000)],
+            vec![tx_105_alt],
+        );
+        let fork_tail = [b102_alt, b103_alt, b104_alt, b105_alt];
+
+        let sync_fresh = |tail: &[crate::block::Block]| -> super::Chain {
+            let mut chain = super::Chain::new(network);
+            let headers: Vec<_> = base_blocks
+                .iter()
+                .chain(tail)
+                .map(|block| block.header)
+                .collect();
+            chain
+                .extend(
+                    crate::fixtures::headers_batch(&headers),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let checked: Vec<_> = base_blocks
+                .iter()
+                .chain(tail)
+                .enumerate()
+                .map(|(index, block)| decode_checked(&chain, index + 1, block))
+                .collect();
+            let rest: Vec<_> = checked[1..].iter().collect();
+            chain.connect_blocks(&checked[0], &rest).unwrap();
+            chain
+        };
+
+        let mut mem_chain = sync_fresh(&main_tail);
+        assert_eq!(mem_chain.connected_height(), 104);
+        assert_eq!(
+            mem_chain.produce_hintsfile(103),
+            Err(super::ProduceHintsError::HeightMismatch {
+                requested: 103,
+                connected: 104,
+            })
+        );
+        assert_eq!(
+            mem_chain.produce_hintsfile(105),
+            Err(super::ProduceHintsError::HeightMismatch {
+                requested: 105,
+                connected: 104,
+            })
+        );
+
+        let main_hints = mem_chain.produce_hintsfile(104).unwrap();
+        assert_eq!(main_hints.stop_height(), 104);
+        let mut main_hints_bytes = Vec::new();
+        mem_chain
+            .write_hintsfile(104, &mut main_hints_bytes)
+            .unwrap();
+        assert_eq!(
+            crate::swiftsync::Hintsfile::decode(&main_hints_bytes),
+            Ok(main_hints.clone())
+        );
+
+        let nz = |height: u32| std::num::NonZeroU32::new(height).unwrap();
+        let collect = |hints: &crate::swiftsync::Hintsfile, height: u32| -> Vec<u64> {
+            hints.block_hints(nz(height)).unwrap().iter().collect()
+        };
+        assert_eq!(collect(&main_hints, 1), Vec::<u64>::new());
+        assert_eq!(collect(&main_hints, 2), vec![1]);
+        assert_eq!(collect(&main_hints, 3), Vec::<u64>::new());
+        for h in 4..=101u32 {
+            assert_eq!(collect(&main_hints, h), vec![0]);
+        }
+        assert_eq!(collect(&main_hints, 102), vec![0]);
+        assert_eq!(collect(&main_hints, 103), vec![0, 1]);
+        assert_eq!(collect(&main_hints, 104), vec![0, 1]);
+
+        let mut all_main_blocks: Vec<&crate::block::Block> = base_blocks.iter().collect();
+        all_main_blocks.extend(main_tail.iter());
+        let mut live_by_outpoint: std::collections::BTreeMap<
+            (bitcoin_hashes::sha256d::Hash, u32),
+            crate::swiftsync::SnapshotCoin,
+        > = std::collections::BTreeMap::new();
+        let mut per_block_created: Vec<Vec<(usize, crate::swiftsync::SnapshotCoin)>> = Vec::new();
+        let mut per_block_spent: Vec<Vec<crate::swiftsync::SnapshotCoin>> = Vec::new();
+        for (index, block) in all_main_blocks.iter().enumerate() {
+            let height_u32 = nz((index + 1) as u32);
+            let txs = block.transactions.as_ref().unwrap();
+            let mut created = Vec::new();
+            let mut spent = Vec::new();
+            let mut local_idx = 0usize;
+            for (tx_pos, tx) in std::iter::once(&txs.first).chain(&txs.rest).enumerate() {
+                let is_coinbase = tx_pos == 0;
+                if !is_coinbase {
+                    for input in tx.inputs() {
+                        let coin = live_by_outpoint
+                            .remove(&(input.previous_output.txid, input.previous_output.vout))
+                            .unwrap();
+                        spent.push(coin);
+                    }
+                }
+                let txid = tx.txid();
+                for (vout, output) in (0u32..).zip(tx.outputs()) {
+                    if !output
+                        .script_pubkey
+                        .starts_with(&[crate::script::OP_RETURN])
+                    {
+                        let coin = crate::swiftsync::SnapshotCoin::new(
+                            txid,
+                            vout,
+                            height_u32,
+                            is_coinbase,
+                            output.value as u64,
+                            output.script_pubkey.clone(),
+                        )
+                        .unwrap();
+                        live_by_outpoint.insert((txid, vout), coin.clone());
+                        created.push((local_idx, coin));
+                    }
+                    local_idx += 1;
+                }
+            }
+            per_block_created.push(created);
+            per_block_spent.push(spent);
+        }
+        let mut acc = crate::swiftsync::SwiftSyncAccumulator::new([0x42; 32]);
+        let mut hinted_live = std::collections::BTreeMap::new();
+        for height_index in (0..all_main_blocks.len()).rev() {
+            let hinted: std::collections::BTreeSet<u64> = main_hints
+                .block_hints(nz((height_index + 1) as u32))
+                .unwrap()
+                .iter()
+                .collect();
+            for (local_idx, coin) in &per_block_created[height_index] {
+                if hinted.contains(&(*local_idx as u64)) {
+                    hinted_live.insert((coin.txid(), coin.vout()), coin.clone());
+                } else {
+                    acc.add_coin(coin);
+                }
+            }
+            for coin in &per_block_spent[height_index] {
+                acc.sub_coin(coin);
+            }
+        }
+        assert!(acc.is_zero());
+        assert_eq!(hinted_live, live_by_outpoint);
+
+        let good_105 = make_block(
+            105,
+            main_tail[2].header,
+            105,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let bad_106 = make_block(
+            106,
+            good_105.header,
+            106,
+            vec![op_true(5_000_000_000)],
+            vec![spend_tx(vec![(cb1_txid, 0)], vec![op_true(1_000)])],
+        );
+        let bitset_before_bad_batch = mem_chain.with_spent_bitset(Clone::clone).unwrap();
+        let mut rollback_chain = sync_fresh(&main_tail);
+        rollback_chain
+            .extend(
+                crate::fixtures::headers_batch(&[good_105.header, bad_106.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let c_good_105 = decode_checked(&rollback_chain, 105, &good_105);
+        let c_bad_106 = decode_checked(&rollback_chain, 106, &bad_106);
+        assert_eq!(
+            rollback_chain.connect_blocks(&c_good_105, &[&c_bad_106]),
+            Err(crate::utxo::ConnectError::MissingInputs)
+        );
+        assert_eq!(
+            rollback_chain.with_spent_bitset(Clone::clone).unwrap(),
+            bitset_before_bad_batch
+        );
+
+        let fresh_fork = sync_fresh(&fork_tail);
+        let expected_fork_hints = fresh_fork.produce_hintsfile(105).unwrap();
+        let mut expected_fork_bytes = Vec::new();
+        fresh_fork
+            .write_hintsfile(105, &mut expected_fork_bytes)
+            .unwrap();
+        let expected_fork_bitset = fresh_fork.with_spent_bitset(Clone::clone).unwrap();
+        assert_eq!(
+            crate::swiftsync::Hintsfile::decode(&expected_fork_bytes),
+            Ok(expected_fork_hints.clone())
+        );
+
+        let fork_headers: Vec<_> = fork_tail.iter().map(|block| block.header).collect();
+        let reorged = mem_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            reorged,
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height: 101,
+            })
+        );
+        let checked_fork: Vec<_> = fork_tail
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| decode_checked(&mem_chain, 102 + offset, block))
+            .collect();
+        let rest_fork: Vec<_> = checked_fork[1..].iter().collect();
+        mem_chain
+            .connect_blocks(&checked_fork[0], &rest_fork)
+            .unwrap();
+        let mut mem_reorg_bytes = Vec::new();
+        mem_chain
+            .write_hintsfile(105, &mut mem_reorg_bytes)
+            .unwrap();
+        assert_eq!(
+            mem_chain.produce_hintsfile(105),
+            Ok(expected_fork_hints.clone())
+        );
+        assert_eq!(mem_reorg_bytes, expected_fork_bytes);
+        assert_eq!(
+            mem_chain.with_spent_bitset(Clone::clone).unwrap(),
+            expected_fork_bitset
+        );
+
+        for flush_height in [100usize, 101, 103] {
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let mut disk_chain = super::Chain::open_with_storage(
+                network,
+                Box::new(shared.clone()),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let empty_hints = disk_chain.produce_hintsfile(0).unwrap();
+            assert_eq!(empty_hints.stop_height(), 0);
+            let all_main_headers: Vec<_> = base_blocks
+                .iter()
+                .chain(&main_tail)
+                .map(|block| block.header)
+                .collect();
+            disk_chain
+                .extend(
+                    crate::fixtures::headers_batch(&all_main_headers),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let checked_main: Vec<_> = base_blocks
+                .iter()
+                .chain(&main_tail)
+                .enumerate()
+                .map(|(index, block)| decode_checked(&disk_chain, index + 1, block))
+                .collect();
+            let first_batch_rest: Vec<_> = checked_main[1..flush_height].iter().collect();
+            disk_chain
+                .connect_blocks(&checked_main[0], &first_batch_rest)
+                .unwrap();
+            disk_chain.flush().unwrap();
+            let second_batch_rest: Vec<_> = checked_main[flush_height + 1..].iter().collect();
+            disk_chain
+                .connect_blocks(&checked_main[flush_height], &second_batch_rest)
+                .unwrap();
+            assert_eq!(disk_chain.produce_hintsfile(104), Ok(main_hints.clone()));
+
+            let disk_reorg = disk_chain
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&fork_headers),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap();
+            assert_eq!(
+                disk_reorg,
+                Some(super::Extended::Reorged {
+                    full: false,
+                    fork_height: 101,
+                })
+            );
+            let disk_fork_checked: Vec<_> = fork_tail
+                .iter()
+                .enumerate()
+                .map(|(offset, block)| decode_checked(&disk_chain, 102 + offset, block))
+                .collect();
+            let disk_fork_rest: Vec<_> = disk_fork_checked[1..].iter().collect();
+            disk_chain
+                .connect_blocks(&disk_fork_checked[0], &disk_fork_rest)
+                .unwrap();
+            let mut disk_reorg_bytes = Vec::new();
+            disk_chain
+                .write_hintsfile(105, &mut disk_reorg_bytes)
+                .unwrap();
+            assert_eq!(disk_reorg_bytes, expected_fork_bytes);
+            assert_eq!(
+                disk_chain.with_spent_bitset(Clone::clone).unwrap(),
+                expected_fork_bitset
+            );
+
+            if flush_height == 103 {
+                disk_chain.flush().unwrap();
+                let reopened_disk = shared.disk().reboot();
+                let mut reopened = super::Chain::open_with_storage(
+                    network,
+                    Box::new(crate::storage::test_support::SharedSimStorage::new(
+                        reopened_disk.clone(),
+                    )),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+                assert_eq!(reopened.with_spent_bitset(|b| b.len()), None);
+                assert_eq!(
+                    reopened.produce_hintsfile(105),
+                    Ok(expected_fork_hints.clone())
+                );
+                let extra_106 = make_block(
+                    106,
+                    fork_tail[3].header,
+                    306,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                reopened
+                    .extend(
+                        crate::fixtures::headers_batch(&[extra_106.header]),
+                        crate::fixtures::CLOCK,
+                    )
+                    .unwrap();
+                let c_extra_106 = decode_checked(&reopened, 106, &extra_106);
+                reopened.connect_blocks(&c_extra_106, &[]).unwrap();
+                let reopened_106 = reopened.produce_hintsfile(106).unwrap();
+                assert_eq!(reopened_106.stop_height(), 106);
+                assert_eq!(collect(&reopened_106, 106), vec![0]);
+
+                let alt_106 = make_block(
+                    106,
+                    fork_tail[3].header,
+                    406,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                let alt_107 = make_block(
+                    107,
+                    alt_106.header,
+                    407,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                let to_committed = reopened
+                    .extend_on_locator(
+                        crate::fixtures::headers_batch(&[alt_106.header, alt_107.header]),
+                        crate::fixtures::CLOCK,
+                        crate::pow::Work::ZERO,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    to_committed,
+                    Some(super::Extended::Reorged {
+                        full: false,
+                        fork_height: 105,
+                    })
+                );
+                assert_eq!(
+                    reopened.produce_hintsfile(105),
+                    Ok(expected_fork_hints.clone())
+                );
+
+                let mut corrupt_meta_disk = reopened_disk.clone();
+                corrupt_meta_disk.corrupt_bit(crate::storage::FileId::BlockMeta, 10, 0);
+                let corrupt_meta_chain = super::Chain::open_with_storage(
+                    network,
+                    Box::new(crate::storage::test_support::SharedSimStorage::new(
+                        corrupt_meta_disk,
+                    )),
+                    crate::fixtures::CLOCK,
+                );
+                assert!(corrupt_meta_chain.is_err());
+
+                let bitrot_meta_chain = super::Chain::open_with_storage(
+                    network,
+                    Box::new(shared.clone()),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+                shared
+                    .disk()
+                    .corrupt_bit(crate::storage::FileId::BlockMeta, 10, 0);
+                assert_eq!(
+                    bitrot_meta_chain.produce_hintsfile(105),
+                    Err(super::ProduceHintsError::CorruptBlockMeta)
+                );
+
+                let mut grid_bitrot_disk = reopened_disk.clone();
+                grid_bitrot_disk.corrupt_bit(
+                    crate::storage::FileId::UtxoGrid,
+                    crate::grid::BLOCK_SIZE + 10,
+                    0,
+                );
+                let grid_bitrot_chain = super::Chain::open_with_storage(
+                    network,
+                    Box::new(crate::storage::test_support::SharedSimStorage::new(
+                        grid_bitrot_disk,
+                    )),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+                assert!(matches!(
+                    grid_bitrot_chain.produce_hintsfile(105),
+                    Err(super::ProduceHintsError::Storage(_))
+                ));
+
+                let fail_read = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let fault_chain = super::Chain::open_with_storage(
+                    network,
+                    Box::new(ToggleFailStorage::new(
+                        crate::storage::test_support::SharedSimStorage::new(reopened_disk),
+                        std::sync::Arc::clone(&fail_read),
+                    )),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+                *fail_read.lock().unwrap() = Some((
+                    crate::storage::FileId::BlockMeta,
+                    crate::storage::Operation::Read,
+                ));
+                assert!(matches!(
+                    fault_chain.produce_hintsfile(105),
+                    Err(super::ProduceHintsError::Storage(_))
+                ));
+            }
+        }
+
+        for flush_before_reset in [false, true] {
+            let reset_shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let mut reset_chain = super::Chain::open_with_storage(
+                network,
+                Box::new(reset_shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let r1 = make_block(1, genesis, 501, vec![op_true(5_000_000_000)], Vec::new());
+            reset_chain
+                .extend(
+                    crate::fixtures::headers_batch(&[r1.header]),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let c_r1 = decode_checked(&reset_chain, 1, &r1);
+            reset_chain.connect_blocks(&c_r1, &[]).unwrap();
+            if flush_before_reset {
+                reset_chain.flush().unwrap();
+            }
+            let alt1 = make_block(1, genesis, 601, vec![op_true(5_000_000_000)], Vec::new());
+            let alt2 = make_block(
+                2,
+                alt1.header,
+                602,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            reset_chain
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&[alt1.header, alt2.header]),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap();
+            assert_eq!(reset_chain.connected_height(), 0);
+            assert_eq!(reset_chain.with_spent_bitset(|b| b.len()), Some(0));
+            assert_eq!(reset_chain.produce_hintsfile(0).unwrap().stop_height(), 0);
+        }
+
+        let io = std::io::Error::other("read failed");
+        let errors = [
+            super::ProduceHintsError::HeightMismatch {
+                requested: 1,
+                connected: 2,
+            },
+            super::ProduceHintsError::Hintsfile(crate::swiftsync::HintsfileError::HeightTooLarge(
+                99,
+            )),
+            super::ProduceHintsError::Storage(crate::storage::StorageError::from_io(
+                crate::storage::FileId::BlockMeta,
+                crate::storage::Operation::Read,
+                &io,
+            )),
+            super::ProduceHintsError::CorruptBlockMeta,
+        ];
+        let strings: std::collections::BTreeSet<String> =
+            errors.iter().map(ToString::to_string).collect();
+        assert_eq!(strings.len(), errors.len());
+        assert!(strings.iter().all(|s| !s.is_empty()));
     }
 }
