@@ -235,12 +235,12 @@ impl Metrics {
         self.progress(progress);
     }
 
-    pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, payload_length: usize) {
-        self.received.count(msg_type, payload_length);
+    pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
+        self.received.count(msg_type, wire_length);
     }
 
-    pub(crate) fn sent(&self, msg_type: crate::protocol::MessageType, payload_length: usize) {
-        self.sent.count(msg_type, payload_length);
+    pub(crate) fn sent(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
+        self.sent.count(msg_type, wire_length);
     }
 
     pub fn listen(
@@ -360,17 +360,17 @@ impl Traffic {
         }
     }
 
-    fn count(&self, msg_type: crate::protocol::MessageType, payload_length: usize) {
+    fn count(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
         let index = crate::protocol::MESSAGE_TYPES
             .iter()
             .position(|(known, _)| *known == msg_type)
             .unwrap_or(COMMAND_OTHER_INDEX);
-        let payload_length = payload_length as u64;
+        const { assert!(usize::BITS <= u64::BITS) };
+        let length = wire_length as u64;
         assert!(
-            payload_length <= u64::from(crate::transport::PAYLOAD_LENGTH_MAX),
-            "{payload_length}"
+            length <= crate::transport::WIRE_MESSAGE_LEN_MAX as u64,
+            "{length}"
         );
-        let length = crate::transport::MESSAGE_HEADER_SIZE as u64 + payload_length;
         let messages = &self.messages[index];
         messages.set(messages.get().saturating_add(1));
         let bytes = &self.bytes[index];
@@ -1004,7 +1004,7 @@ elo_utxo_coins 0
         let none = [0; 13];
         for (step, received, expected) in [
             (
-                (crate::protocol::VERSION, 102),
+                (crate::protocol::VERSION, 126),
                 true,
                 [
                     [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -1014,7 +1014,7 @@ elo_utxo_coins 0
                 ],
             ),
             (
-                (message_type("sendcmpct"), 9),
+                (message_type("sendcmpct"), 33),
                 true,
                 [
                     [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
@@ -1024,7 +1024,7 @@ elo_utxo_coins 0
                 ],
             ),
             (
-                (message_type("feefilter"), 8),
+                (message_type("feefilter"), 32),
                 true,
                 [
                     [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
@@ -1034,7 +1034,7 @@ elo_utxo_coins 0
                 ],
             ),
             (
-                (crate::protocol::INV, 37),
+                (crate::protocol::INV, 61),
                 true,
                 [
                     [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
@@ -1044,7 +1044,7 @@ elo_utxo_coins 0
                 ],
             ),
             (
-                (crate::protocol::VERSION, 0),
+                (crate::protocol::VERSION, 24),
                 false,
                 [
                     [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
@@ -1054,7 +1054,7 @@ elo_utxo_coins 0
                 ],
             ),
             (
-                (crate::protocol::GETHEADERS, 1029),
+                (crate::protocol::GETHEADERS, 1053),
                 false,
                 [
                     [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
@@ -1064,7 +1064,7 @@ elo_utxo_coins 0
                 ],
             ),
             (
-                (crate::protocol::VERSION, 102),
+                (crate::protocol::VERSION, 126),
                 true,
                 [
                     [2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2],
@@ -1074,11 +1074,11 @@ elo_utxo_coins 0
                 ],
             ),
         ] {
-            let (msg_type, payload_length) = step;
+            let (msg_type, wire_length) = step;
             if received {
-                metrics.received(msg_type, payload_length);
+                metrics.received(msg_type, wire_length);
             } else {
-                metrics.sent(msg_type, payload_length);
+                metrics.sent(msg_type, wire_length);
             }
             let text = metrics.text();
             let expected: String = (0..4)

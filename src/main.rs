@@ -1,5 +1,5 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] [--v1] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
 regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie";
 
 const EXIT_USAGE: u8 = 2;
@@ -42,6 +42,7 @@ struct RpcOptions {
 struct Options {
     network: elo::chainparams::Network,
     source: elo::net::Source,
+    transport: elo::net::Transport,
     datadir: Option<std::path::PathBuf>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
@@ -114,7 +115,13 @@ async fn run(options: Options) -> std::process::ExitCode {
         serve,
         either(
             rpc_serve,
-            node(&options.source, &mut chain, &metrics, &mut signals),
+            node(
+                &options.source,
+                options.transport,
+                &mut chain,
+                &metrics,
+                &mut signals,
+            ),
         ),
     )
     .await;
@@ -198,13 +205,17 @@ enum NodeEnd {
 
 async fn node(
     source: &elo::net::Source,
+    transport: elo::net::Transport,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
     signals: &mut Signals,
 ) -> NodeEnd {
     loop {
         let destination = source.destination();
-        let end = match signals.unless(dial(&destination, chain, metrics)).await {
+        let end = match signals
+            .unless(dial(&destination, transport, chain, metrics))
+            .await
+        {
             Ok(Ok(end)) => end,
             Ok(Err(error)) => return NodeEnd::Exit(exit_stdout(error)),
             Err(signal) => return NodeEnd::Stop(signal),
@@ -314,7 +325,9 @@ impl End {
     fn retries(&self) -> bool {
         match self {
             End::Handshake(
-                elo::net::HandshakeError::Salt(_) | elo::net::HandshakeError::Storage(_),
+                elo::net::HandshakeError::Salt(_)
+                | elo::net::HandshakeError::Entropy(_)
+                | elo::net::HandshakeError::Storage(_),
             )
             | End::Run(elo::net::RunError::Storage(_)) => false,
             End::Handshake(
@@ -355,13 +368,15 @@ impl std::fmt::Display for End {
 
 async fn dial(
     destination: &elo::net::Destination,
+    transport: elo::net::Transport,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
 ) -> Result<End, std::io::Error> {
-    let (connection, version) = match elo::net::handshake(destination, chain, metrics).await {
-        Ok(handshake) => handshake,
-        Err(error) => return Ok(End::Handshake(error)),
-    };
+    let (connection, version) =
+        match elo::net::handshake(destination, transport, chain, metrics).await {
+            Ok(handshake) => handshake,
+            Err(error) => return Ok(End::Handshake(error)),
+        };
     metrics.peer_sync();
     let address = connection.address();
     log(&elo::logging::Event::Version {
@@ -403,7 +418,8 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut rpc_address = None;
     let mut rpc_cookie = None;
     let mut assume_valid = None;
-    for _ in 0..5 {
+    let mut force_v1 = false;
+    for _ in 0..6 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
@@ -444,6 +460,13 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                 assume_valid = Some(elo::chainparams::AssumeValid::parse(value)?);
                 args = rest;
             }
+            [flag, rest @ ..] if flag == "--v1" => {
+                if force_v1 {
+                    return None;
+                }
+                force_v1 = true;
+                args = rest;
+            }
             _ => break,
         }
     }
@@ -476,9 +499,15 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         Some(peer) => elo::net::Source::Destination(destination(peer.to_str()?, network)?),
         None => elo::net::Source::Seeds(elo::net::Seeds::new(network)?),
     };
+    let transport = if force_v1 {
+        elo::net::Transport::V1Only
+    } else {
+        elo::net::Transport::V2FallbackV1
+    };
     Some(Options {
         network,
         source,
+        transport,
         datadir,
         metrics,
         rpc,
@@ -527,6 +556,11 @@ fn address(peer: &str, default_port: std::num::NonZeroU16) -> Option<std::net::S
 mod tests {
     fn parse(args: &[&str]) -> Option<(elo::chainparams::Network, elo::net::Source)> {
         let options = parse_options(args)?;
+        assert_eq!(
+            options.transport,
+            elo::net::Transport::V2FallbackV1,
+            "{args:?}"
+        );
         assert_eq!(options.datadir, None, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
         assert_eq!(options.rpc, None, "{args:?}");
@@ -549,6 +583,12 @@ mod tests {
             (
                 super::End::Handshake(elo::net::HandshakeError::Salt(std::io::Error::other(
                     "salt",
+                ))),
+                false,
+            ),
+            (
+                super::End::Handshake(elo::net::HandshakeError::Entropy(std::io::Error::other(
+                    "entropy",
                 ))),
                 false,
             ),
@@ -973,6 +1013,38 @@ mod tests {
             &["--assumevalid=0"],
             &["regtest", "127.0.0.1", "--assumevalid=0"],
             &["--assumevalid", hash_hex, "regtest", "127.0.0.1"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn v1_flag_forces_v1_transport_and_combines_with_other_flags() {
+        let forced = parse_options(&["--v1", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(forced.transport, elo::net::Transport::V1Only);
+
+        let all_flags = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/c",
+            "--assumevalid=0",
+            "--v1",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(all_flags.transport, elo::net::Transport::V1Only);
+
+        for args in [
+            &["--v1"][..],
+            &["--v1", "--v1", "regtest", "127.0.0.1"],
+            &["regtest", "127.0.0.1", "--v1"],
+            &["regtest", "--v1", "127.0.0.1"],
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }

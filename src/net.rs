@@ -21,6 +21,13 @@ const LABEL_LENGTH_MAX: usize = 63;
 
 pub(crate) const DESTINATION_LENGTH_MAX: usize = NAME_LENGTH_MAX + ".".len() + ":65535".len();
 
+const V2_READ_BUF_LEN: usize = 4096;
+
+const _: () = assert!(V2_READ_BUF_LEN > 0);
+const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
+
+pub use crate::transport::Transport;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Source {
     Destination(Destination),
@@ -292,6 +299,7 @@ pub enum HandshakeError {
     Transport(crate::transport::Error),
     NetProcessing(crate::net_processing::HandshakeError),
     Salt(std::io::Error),
+    Entropy(std::io::Error),
     Storage(crate::storage::StorageError),
 }
 
@@ -324,6 +332,7 @@ impl std::fmt::Display for HandshakeError {
             HandshakeError::Transport(error) => write!(f, "frame: {error}"),
             HandshakeError::NetProcessing(error) => write!(f, "peer: {error}"),
             HandshakeError::Salt(error) => write!(f, "salt: {RANDOM_SOURCE}: {error}"),
+            HandshakeError::Entropy(error) => write!(f, "entropy: {RANDOM_SOURCE}: {error}"),
             HandshakeError::Storage(error) => write!(f, "storage: {error}"),
         }
     }
@@ -421,9 +430,17 @@ pub enum Event {
 #[derive(Debug)]
 struct Socket<'a> {
     stream: tokio::net::TcpStream,
-    network: crate::chainparams::Network,
-    frame: PartialFrame,
+    framing: Framing,
     metrics: &'a crate::metrics::Metrics,
+}
+
+#[derive(Debug)]
+enum Framing {
+    V1 {
+        network: crate::chainparams::Network,
+        frame: PartialFrame,
+    },
+    V2(Box<crate::transport::V2Transport>),
 }
 
 #[derive(Debug)]
@@ -441,6 +458,7 @@ enum PartialFrame {
 
 pub async fn handshake<'a>(
     destination: &Destination,
+    transport: Transport,
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
@@ -448,7 +466,7 @@ pub async fn handshake<'a>(
         .await
         .map_err(HandshakeError::Lookup)?;
     let (address, stream) = connect_first(&addresses).await?;
-    handshake_stream(address, stream, chain, metrics).await
+    handshake_stream(address, stream, transport, None, chain, metrics).await
 }
 
 async fn addresses(destination: &Destination) -> Result<Addresses, LookupError> {
@@ -527,16 +545,16 @@ fn dial_order<const COUNT_MAX: usize>(
 
 async fn connect_first(
     addresses: &Addresses,
-) -> Result<(std::net::SocketAddr, tokio::net::TcpStream), HandshakeError> {
+) -> Result<(PeerAddress, tokio::net::TcpStream), HandshakeError> {
     let Addresses { before, last } = addresses;
     assert!(before.len() < ADDRESSES_COUNT_MAX, "{}", before.len());
     for &address in before {
         if let Ok(stream) = connect(address).await {
-            return Ok((address.0, stream));
+            return Ok((address, stream));
         }
     }
     match connect(*last).await {
-        Ok(stream) => Ok((last.0, stream)),
+        Ok(stream) => Ok((*last, stream)),
         Err(error) => Err(HandshakeError::Connect {
             address: last.0,
             addresses_count: before.len() + 1,
@@ -554,13 +572,105 @@ async fn connect(address: PeerAddress) -> Result<tokio::net::TcpStream, ConnectE
     }
 }
 
+enum V2Attempt {
+    Ready(tokio::net::TcpStream, Box<crate::transport::V2Transport>),
+    FallbackV1,
+}
+
+fn is_peer_disconnect(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn should_fallback_v1_on_io(
+    error: &std::io::Error,
+    handshake: &crate::transport::V2Handshake,
+    sent: usize,
+) -> bool {
+    is_peer_disconnect(error) && handshake.should_reconnect_v1(sent)
+}
+
+async fn v2_handshake_stream(
+    mut stream: tokio::net::TcpStream,
+    network: crate::chainparams::Network,
+) -> Result<V2Attempt, HandshakeError> {
+    let (key_pair, garbage) = v2_entropy().map_err(HandshakeError::Entropy)?;
+    let (mut handshake, initial) = crate::transport::V2Handshake::start(network, key_pair, garbage);
+    let mut sent = 0;
+    while sent < initial.len() {
+        match stream.write(&initial[sent..]).await {
+            Ok(0) => {
+                if handshake.should_reconnect_v1(sent) {
+                    return Ok(V2Attempt::FallbackV1);
+                }
+                return Err(HandshakeError::Closed);
+            }
+            Ok(written) => sent += written,
+            Err(error) => {
+                if should_fallback_v1_on_io(&error, &handshake, sent) {
+                    return Ok(V2Attempt::FallbackV1);
+                }
+                return Err(HandshakeError::Io(error));
+            }
+        }
+    }
+    assert_eq!(sent, initial.len());
+    assert!(sent >= crate::transport::MESSAGE_HEADER_SIZE);
+
+    let mut buf = [0u8; V2_READ_BUF_LEN];
+    loop {
+        let count = match stream.read(&mut buf).await {
+            Ok(0) => {
+                if handshake.should_reconnect_v1(sent) {
+                    return Ok(V2Attempt::FallbackV1);
+                }
+                return Err(HandshakeError::Closed);
+            }
+            Ok(count) => count,
+            Err(error) => {
+                if should_fallback_v1_on_io(&error, &handshake, sent) {
+                    return Ok(V2Attempt::FallbackV1);
+                }
+                return Err(HandshakeError::Io(error));
+            }
+        };
+        let mut slice = &buf[..count];
+        while !slice.is_empty() {
+            match handshake
+                .feed(&mut slice)
+                .map_err(HandshakeError::Transport)?
+            {
+                crate::transport::V2HandshakeStep::NeedMore(next) => {
+                    assert!(slice.is_empty());
+                    handshake = next;
+                }
+                crate::transport::V2HandshakeStep::SendReply { reply, next } => {
+                    stream.write_all(&reply).await.map_err(HandshakeError::Io)?;
+                    handshake = next;
+                }
+                crate::transport::V2HandshakeStep::Ready(mut transport) => {
+                    transport.push_unread(slice);
+                    return Ok(V2Attempt::Ready(stream, transport));
+                }
+            }
+        }
+    }
+}
+
 async fn handshake_stream<'a>(
-    address: std::net::SocketAddr,
+    address: PeerAddress,
     stream: tokio::net::TcpStream,
+    transport: Transport,
+    peer_services: Option<crate::protocol::ServiceFlags>,
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
-    let exchange = handshake_stream_exchange(address, stream, chain, metrics);
+    let exchange =
+        handshake_stream_exchange(address, stream, transport, peer_services, chain, metrics);
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
         Ok(result) => result,
         Err(_elapsed) => Err(HandshakeError::HandshakeTimeout),
@@ -568,17 +678,36 @@ async fn handshake_stream<'a>(
 }
 
 async fn handshake_stream_exchange<'a>(
-    address: std::net::SocketAddr,
+    address: PeerAddress,
     stream: tokio::net::TcpStream,
+    transport: Transport,
+    peer_services: Option<crate::protocol::ServiceFlags>,
     chain: &'a mut crate::chain::Chain,
     metrics: &'a crate::metrics::Metrics,
 ) -> Result<(Connection<'a>, crate::protocol::Version), HandshakeError> {
     let network = chain.network();
-    let mut socket = Socket::new(stream, network, metrics);
+    let mut socket = if crate::transport::should_try_v2(transport, peer_services) {
+        match v2_handshake_stream(stream, network).await? {
+            V2Attempt::Ready(stream, v2) => Socket::v2(stream, v2, metrics),
+            V2Attempt::FallbackV1 => {
+                let v1_stream =
+                    connect(address)
+                        .await
+                        .map_err(|error| HandshakeError::Connect {
+                            address: address.0,
+                            addresses_count: 1,
+                            error,
+                        })?;
+                Socket::v1(v1_stream, network, metrics)
+            }
+        }
+    } else {
+        Socket::v1(stream, network, metrics)
+    };
     let work_min = crate::pow::chain_work_min(network);
     let salt = salt().map_err(HandshakeError::Salt)?;
     let (mut handshake, outbound) = crate::net_processing::Handshake::start(
-        address,
+        address.0,
         timestamp(),
         nonce(),
         chain,
@@ -609,7 +738,7 @@ async fn handshake_stream_exchange<'a>(
                 let connection = Connection {
                     socket,
                     peer: *peer,
-                    address,
+                    address: address.0,
                 };
                 return Ok((connection, theirs));
             }
@@ -620,6 +749,10 @@ async fn handshake_stream_exchange<'a>(
 impl<'a> Connection<'a> {
     pub fn address(&self) -> std::net::SocketAddr {
         self.address
+    }
+
+    pub fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
+        self.socket.session_id()
     }
 
     pub async fn sync(self) -> Result<(Synced<'a>, crate::chain::Tip), RunError> {
@@ -819,16 +952,37 @@ async fn run_send(
 }
 
 impl<'a> Socket<'a> {
-    fn new(
+    fn v1(
         stream: tokio::net::TcpStream,
         network: crate::chainparams::Network,
         metrics: &'a crate::metrics::Metrics,
     ) -> Socket<'a> {
         Socket {
             stream,
-            network,
-            frame: PartialFrame::new(),
+            framing: Framing::V1 {
+                network,
+                frame: PartialFrame::new(),
+            },
             metrics,
+        }
+    }
+
+    fn v2(
+        stream: tokio::net::TcpStream,
+        transport: Box<crate::transport::V2Transport>,
+        metrics: &'a crate::metrics::Metrics,
+    ) -> Socket<'a> {
+        Socket {
+            stream,
+            framing: Framing::V2(transport),
+            metrics,
+        }
+    }
+
+    fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
+        match &self.framing {
+            Framing::V1 { .. } => None,
+            Framing::V2(transport) => Some(*transport.session_id()),
         }
     }
 
@@ -879,37 +1033,66 @@ impl<'a> Socket<'a> {
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
     ) -> Result<(), std::io::Error> {
-        let frame = crate::transport::encode(self.network, msg_type, payload);
+        let frame = match &mut self.framing {
+            Framing::V1 { network, .. } => crate::transport::encode(*network, msg_type, payload),
+            Framing::V2(transport) => transport.encode(msg_type, payload),
+        };
         self.stream.write_all(&frame).await?;
-        self.metrics.sent(msg_type, payload.len());
+        self.metrics.sent(msg_type, frame.len());
         Ok(())
     }
 
     async fn receive(&mut self) -> Result<crate::transport::Message, ReceiveError> {
-        loop {
-            if let Some(message) = self
-                .frame
-                .cut(self.network)
-                .map_err(ReceiveError::Transport)?
-            {
-                assert!(matches!(self.frame, PartialFrame::Header { filled: 0, .. }));
-                self.metrics
-                    .received(message.msg_type(), message.payload().len());
-                return Ok(message);
+        let message = match &mut self.framing {
+            Framing::V1 { network, frame } => {
+                let network = *network;
+                loop {
+                    if let Some(message) = frame.cut(network).map_err(ReceiveError::Transport)? {
+                        assert!(matches!(frame, PartialFrame::Header { filled: 0, .. }));
+                        break message;
+                    }
+                    let (missing, filled) = frame.missing();
+                    assert!(!missing.is_empty());
+                    let count = self.stream.read(missing).await.map_err(ReceiveError::Io)?;
+                    if count == 0 {
+                        return Err(ReceiveError::Closed);
+                    }
+                    *filled += count;
+                }
             }
-            self.read().await?;
-        }
-    }
-
-    async fn read(&mut self) -> Result<(), ReceiveError> {
-        let (missing, filled) = self.frame.missing();
-        assert!(!missing.is_empty());
-        let count = self.stream.read(missing).await.map_err(ReceiveError::Io)?;
-        if count == 0 {
-            return Err(ReceiveError::Closed);
-        }
-        *filled += count;
-        Ok(())
+            Framing::V2(transport) => {
+                let mut buf = [0u8; V2_READ_BUF_LEN];
+                loop {
+                    if let Some(message) =
+                        transport.next_message().map_err(ReceiveError::Transport)?
+                    {
+                        break message;
+                    }
+                    let want = transport.next_read_len().min(buf.len());
+                    assert!(want > 0);
+                    let count = self
+                        .stream
+                        .read(&mut buf[..want])
+                        .await
+                        .map_err(ReceiveError::Io)?;
+                    if count == 0 {
+                        return Err(ReceiveError::Closed);
+                    }
+                    let mut slice = &buf[..count];
+                    if let Some(message) = transport
+                        .feed(&mut slice)
+                        .map_err(ReceiveError::Transport)?
+                    {
+                        assert!(slice.is_empty());
+                        break message;
+                    }
+                    assert!(slice.is_empty());
+                }
+            }
+        };
+        self.metrics
+            .received(message.msg_type(), message.wire_length());
+        Ok(message)
     }
 }
 
@@ -986,6 +1169,34 @@ fn nonce() -> u64 {
 }
 
 const RANDOM_SOURCE: &str = "/dev/urandom";
+
+const V2_KEY_ATTEMPTS_MAX: usize = 64;
+
+fn v2_entropy() -> std::io::Result<(crate::bip324::KeyPair, Vec<u8>)> {
+    let mut source = std::fs::File::open(RANDOM_SOURCE)?;
+    let mut secret_key = None;
+    for _ in 0..V2_KEY_ATTEMPTS_MAX {
+        let mut key_bytes = [0u8; crate::bip324::KEY_LEN];
+        source.read_exact(&mut key_bytes)?;
+        if let Ok(key) = secp256k1::SecretKey::from_secret_bytes(key_bytes) {
+            secret_key = Some(key);
+            break;
+        }
+    }
+    let Some(secret_key) = secret_key else {
+        return Err(std::io::Error::other("no valid secp256k1 secret key"));
+    };
+    let mut entropy = [0u8; crate::bip324::KEY_LEN];
+    source.read_exact(&mut entropy)?;
+    let mut len_bytes = [0u8; size_of::<u16>()];
+    source.read_exact(&mut len_bytes)?;
+    let garbage_len =
+        usize::from(u16::from_le_bytes(len_bytes)) & crate::transport::GARBAGE_LEN_MAX;
+    assert!(garbage_len <= crate::transport::GARBAGE_LEN_MAX);
+    let mut garbage = vec![0u8; garbage_len];
+    source.read_exact(&mut garbage)?;
+    Ok((crate::bip324::KeyPair::new(secret_key, entropy), garbage))
+}
 
 fn salt() -> std::io::Result<crate::headerssync::Salt> {
     let (keys, offset) = salt_words()?;
@@ -1228,7 +1439,12 @@ mod tests {
             verack
         });
 
-        let result = block_on(super::handshake(&destination(peer), &mut chain, &metrics));
+        let result = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V1Only,
+            &mut chain,
+            &metrics,
+        ));
         let verack = peer_thread.join().unwrap();
         assert_eq!(verack, crate::fixtures::hex(crate::fixtures::VERACK_FRAME));
         assert!(result.is_ok(), "{result:?}");
@@ -1255,7 +1471,12 @@ mod tests {
             i64::try_from(elapsed.as_secs()).unwrap()
         };
         let before = seconds();
-        let _closed = block_on(super::handshake(&destination(peer), &mut chain, &metrics));
+        let _closed = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V1Only,
+            &mut chain,
+            &metrics,
+        ));
         let after = seconds();
         let message = peer_thread.join().unwrap();
         assert_eq!(message.msg_type(), crate::protocol::VERSION);
@@ -1277,7 +1498,15 @@ mod tests {
             let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
             tokio::time::pause();
             let start = tokio::time::Instant::now();
-            let result = super::handshake_stream(peer, stream, &mut chain, &metrics).await;
+            let result = super::handshake_stream(
+                super::PeerAddress::new(peer).unwrap(),
+                stream,
+                super::Transport::V1Only,
+                None,
+                &mut chain,
+                &metrics,
+            )
+            .await;
             (result, start.elapsed())
         });
         assert!(
@@ -1303,9 +1532,14 @@ mod tests {
         });
 
         let (result, elapsed) = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             tokio::time::pause();
             let start = tokio::time::Instant::now();
             let result = connection.sync().await;
@@ -1356,9 +1590,14 @@ mod tests {
         });
 
         let result = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             connection.sync().await
         });
         peer_thread.join().unwrap();
@@ -1412,9 +1651,14 @@ mod tests {
         });
 
         let result = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             connection.sync().await
         });
         let expected = [
@@ -1487,7 +1731,12 @@ mod tests {
             read_frame_on(&mut stream, network);
         });
 
-        let result = block_on(super::handshake(&destination(peer), &mut chain, &metrics));
+        let result = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V1Only,
+            &mut chain,
+            &metrics,
+        ));
         peer_thread.join().unwrap();
         assert!(result.is_err(), "{result:?}");
         let text = scrape(&metrics);
@@ -1581,9 +1830,14 @@ mod tests {
         });
 
         let (event, error, elapsed) = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             let (synced, _tip) = connection.sync().await.unwrap();
             let (synced, event) = synced.next().await.unwrap();
             tokio::time::pause();
@@ -1631,9 +1885,14 @@ mod tests {
         });
 
         let (error, elapsed) = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             let start = tokio::time::Instant::now();
             let (synced, _tip) = connection.sync().await.unwrap();
             tokio::time::pause();
@@ -1683,9 +1942,14 @@ mod tests {
         });
 
         let (synced_tip, next_tip) = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             let (synced, synced_tip) = connection.sync().await.unwrap();
             let (_synced, super::Event::Tip(next_tip)) = synced.next().await.unwrap() else {
                 panic!("not a tip");
@@ -1724,9 +1988,14 @@ mod tests {
         });
 
         let (error, elapsed) = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             let start = tokio::time::Instant::now();
             let (synced, _tip) = connection.sync().await.unwrap();
             tokio::time::pause();
@@ -1760,9 +2029,14 @@ mod tests {
         let peer_thread = std::thread::spawn(move || accept_handshake(&listener));
 
         let (result, elapsed) = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             let _stream = peer_thread.join().unwrap();
             let stream = &connection.socket.stream;
             stream.writable().await.unwrap();
@@ -1799,7 +2073,12 @@ mod tests {
             stream.write_all(&frame[..frame.len() - 1]).unwrap();
         });
 
-        let result = block_on(super::handshake(&destination(peer), &mut chain, &metrics));
+        let result = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V1Only,
+            &mut chain,
+            &metrics,
+        ));
         peer_thread.join().unwrap();
         assert!(
             matches!(result, Err(super::HandshakeError::Closed)),
@@ -1828,7 +2107,7 @@ mod tests {
         let (timeout, message) = block_on(async {
             let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
             let mut socket =
-                super::Socket::new(stream, crate::chainparams::Network::Regtest, &metrics);
+                super::Socket::v1(stream, crate::chainparams::Network::Regtest, &metrics);
             first_sent_receiver.recv().unwrap();
             tokio::time::pause();
             let receive = socket.receive();
@@ -1869,9 +2148,14 @@ mod tests {
         });
 
         let result = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             connection.sync().await
         });
         let pong = peer_thread.join().unwrap();
@@ -1892,7 +2176,12 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let result = block_on(super::handshake(&destination(peer), &mut chain, &metrics));
+        let result = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V1Only,
+            &mut chain,
+            &metrics,
+        ));
         let Err(error) = result else {
             panic!("{result:?}");
         };
@@ -1921,7 +2210,7 @@ mod tests {
             .unwrap();
         for addresses in [[refused, listening], [listening, refused]] {
             let (address, _stream) = block_on(super::connect_first(&dial(&addresses))).unwrap();
-            assert_eq!(address, listening, "{addresses:?}");
+            assert_eq!(address.0, listening, "{addresses:?}");
         }
     }
 
@@ -2327,9 +2616,14 @@ mod tests {
         });
 
         let yielded = block_on(async {
-            let (connection, _theirs) = super::handshake(&destination(peer), &mut chain, &metrics)
-                .await
-                .unwrap();
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
             let (mut synced, _tip) = connection.sync().await.unwrap();
             let mut yielded = Vec::new();
             for _ in 0..3 {
@@ -2359,5 +2653,325 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
+    }
+
+    fn v2_responder_handshake(
+        stream: &mut std::net::TcpStream,
+        network: crate::chainparams::Network,
+        resp_garbage: &[u8],
+    ) -> crate::bip324::Bip324Cipher {
+        let sk = secp256k1::SecretKey::from_secret_bytes([0x77; crate::bip324::KEY_LEN]).unwrap();
+        let resp_kp = crate::bip324::KeyPair::new(sk, [0x88; crate::bip324::KEY_LEN]);
+        let resp_pub = resp_kp.pubkey();
+        let mut init_pub = [0u8; crate::bip324::ELLSWIFT_PUBKEY_LEN];
+        stream.read_exact(&mut init_pub).unwrap();
+        let mut cipher = resp_kp.derive_cipher(&init_pub, network, crate::bip324::Role::Responder);
+
+        let mut resp_wire = Vec::new();
+        resp_wire.extend_from_slice(&resp_pub);
+        resp_wire.extend_from_slice(resp_garbage);
+        resp_wire.extend_from_slice(cipher.send_garbage_terminator());
+        let mut version_pkt = [0u8; crate::bip324::PACKET_EXPANSION];
+        cipher
+            .encrypt(
+                &[],
+                resp_garbage,
+                crate::bip324::PacketKind::Genuine,
+                &mut version_pkt,
+            )
+            .unwrap();
+        resp_wire.extend_from_slice(&version_pkt);
+        stream.write_all(&resp_wire).unwrap();
+
+        let term = *cipher.recv_garbage_terminator();
+        let mut init_garbage = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            init_garbage.push(byte[0]);
+            if init_garbage.len() >= crate::bip324::GARBAGE_TERMINATOR_LEN
+                && init_garbage.ends_with(&term)
+            {
+                let aad_len = init_garbage.len() - crate::bip324::GARBAGE_TERMINATOR_LEN;
+                init_garbage.truncate(aad_len);
+                break;
+            }
+        }
+        let mut enc_len = [0u8; crate::bip324::LENGTH_LEN];
+        stream.read_exact(&mut enc_len).unwrap();
+        let len = cipher.decrypt_length(&enc_len);
+        let mut ct = vec![0u8; len + crate::bip324::HEADER_LEN + crate::bip324::TAG_LEN];
+        stream.read_exact(&mut ct).unwrap();
+        let mut plain = vec![0u8; len];
+        assert_eq!(
+            cipher.decrypt(&ct, &init_garbage, &mut plain),
+            Ok(crate::bip324::PacketKind::Genuine)
+        );
+        cipher
+    }
+
+    fn v2_send(
+        stream: &mut std::net::TcpStream,
+        cipher: &mut crate::bip324::Bip324Cipher,
+        short_id: u8,
+        long_type: Option<crate::protocol::MessageType>,
+        payload: &[u8],
+    ) {
+        let mut contents = Vec::new();
+        if let Some(msg_type) = long_type {
+            contents.push(0);
+            contents.extend_from_slice(msg_type.as_bytes());
+        } else {
+            contents.push(short_id);
+        }
+        contents.extend_from_slice(payload);
+        let mut pkt = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
+        cipher
+            .encrypt(&contents, &[], crate::bip324::PacketKind::Genuine, &mut pkt)
+            .unwrap();
+        stream.write_all(&pkt).unwrap();
+    }
+
+    fn v2_recv(
+        stream: &mut std::net::TcpStream,
+        cipher: &mut crate::bip324::Bip324Cipher,
+    ) -> Vec<u8> {
+        let mut enc_len = [0u8; crate::bip324::LENGTH_LEN];
+        stream.read_exact(&mut enc_len).unwrap();
+        let len = cipher.decrypt_length(&enc_len);
+        let mut ct = vec![0u8; len + crate::bip324::HEADER_LEN + crate::bip324::TAG_LEN];
+        stream.read_exact(&mut ct).unwrap();
+        let mut plain = vec![0u8; len];
+        assert_eq!(
+            cipher.decrypt(&ct, &[], &mut plain),
+            Ok(crate::bip324::PacketKind::Genuine)
+        );
+        plain
+    }
+
+    #[test]
+    fn v2_handshake_and_sync_work_over_encrypted_transport() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut cipher =
+                v2_responder_handshake(&mut stream, crate::chainparams::Network::Regtest, b"garb");
+            let expected_sid = *cipher.session_id();
+            let version = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(version[0], 0);
+            assert_eq!(&version[1..13], crate::protocol::VERSION.as_bytes());
+            v2_send(
+                &mut stream,
+                &mut cipher,
+                0,
+                Some(crate::protocol::VERSION),
+                &crate::fixtures::version_payload(),
+            );
+            let verack = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(verack[0], 0);
+            assert_eq!(&verack[1..13], crate::protocol::VERACK.as_bytes());
+            v2_send(
+                &mut stream,
+                &mut cipher,
+                0,
+                Some(crate::protocol::VERACK),
+                &[],
+            );
+
+            let ping = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(ping[0], 18);
+            assert_eq!(ping.len(), 1 + size_of::<u64>());
+            let getheaders = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(getheaders[0], 12);
+
+            let mut decoy = [0u8; crate::bip324::PACKET_EXPANSION + 3];
+            cipher
+                .encrypt(b"dec", &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            stream.write_all(&decoy).unwrap();
+
+            v2_send(&mut stream, &mut cipher, 13, None, &[0]);
+            expected_sid
+        });
+
+        let (session_id, tip) = block_on(async {
+            let (connection, version) = super::handshake(
+                &destination(peer),
+                super::Transport::V2FallbackV1,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            assert_eq!(version.version(), 70016);
+            let sid = connection.session_id().unwrap();
+            let (_synced, tip) = connection.sync().await.unwrap();
+            (sid, tip)
+        });
+        let expected_sid = peer_thread.join().unwrap();
+        assert_eq!(session_id, expected_sid);
+        assert_eq!(tip.height(), 0);
+    }
+
+    #[test]
+    fn v2_falls_back_to_v1_when_peer_closes_before_replying() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut header = [0u8; crate::transport::MESSAGE_HEADER_SIZE];
+            first.read_exact(&mut header).unwrap();
+            assert_ne!(&header[..4], &crate::chainparams::Network::Regtest.magic());
+            drop(first);
+
+            let mut second = accept_handshake(&listener);
+            let mut rest = Vec::new();
+            let _ = second.read_to_end(&mut rest);
+        });
+
+        let (connection, version) = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V2FallbackV1,
+            &mut chain,
+            &metrics,
+        ))
+        .unwrap();
+        assert_eq!(connection.session_id(), None);
+        assert_eq!(version.version(), 70016);
+        drop(connection);
+        peer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn v2_does_not_fall_back_after_receiving_bytes() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 64];
+            stream.read_exact(&mut buf).unwrap();
+            stream.write_all(&[0x42]).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+        });
+
+        let result = block_on(super::handshake(
+            &destination(peer),
+            super::Transport::V2FallbackV1,
+            &mut chain,
+            &metrics,
+        ));
+        peer_thread.join().unwrap();
+        assert!(
+            matches!(result, Err(super::HandshakeError::Closed)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn peer_without_node_p2p_v2_uses_v1_directly() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || accept_handshake(&listener));
+
+        let (connection, version) = block_on(async {
+            let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
+            super::handshake_stream(
+                super::PeerAddress::new(peer).unwrap(),
+                stream,
+                super::Transport::V2FallbackV1,
+                Some(crate::protocol::ServiceFlags::NETWORK_WITNESS),
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap()
+        });
+        let _stream = peer_thread.join().unwrap();
+        assert_eq!(connection.session_id(), None);
+        assert_eq!(version.version(), 70016);
+    }
+
+    #[test]
+    fn silent_v2_peer_hits_handshake_timeout() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (result, elapsed) = block_on(async {
+            let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let result = super::handshake_stream(
+                super::PeerAddress::new(peer).unwrap(),
+                stream,
+                super::Transport::V2FallbackV1,
+                Some(crate::protocol::ServiceFlags::P2P_V2),
+                &mut chain,
+                &metrics,
+            )
+            .await;
+            (result, start.elapsed())
+        });
+        assert!(
+            matches!(result, Err(super::HandshakeError::HandshakeTimeout)),
+            "{result:?}"
+        );
+        assert_eq!(elapsed.as_secs(), super::HANDSHAKE_TIMEOUT.as_secs());
+    }
+
+    #[test]
+    fn io_disconnect_fallback_requires_peer_disconnect_and_v1_reconnect_state() {
+        let sk = secp256k1::SecretKey::from_secret_bytes([0x41; crate::bip324::KEY_LEN]).unwrap();
+        let kp = crate::bip324::KeyPair::new(sk, [0x42; crate::bip324::KEY_LEN]);
+        let (handshake, _) = crate::transport::V2Handshake::start(
+            crate::chainparams::Network::Regtest,
+            kp,
+            Vec::new(),
+        );
+
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let aborted = std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
+        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+
+        assert!(super::is_peer_disconnect(&reset));
+        assert!(super::is_peer_disconnect(&pipe));
+        assert!(super::is_peer_disconnect(&aborted));
+        assert!(!super::is_peer_disconnect(&timed_out));
+        assert!(!super::is_peer_disconnect(&refused));
+
+        assert!(super::should_fallback_v1_on_io(&reset, &handshake, 24));
+        assert!(!super::should_fallback_v1_on_io(&reset, &handshake, 23));
+        assert!(!super::should_fallback_v1_on_io(&timed_out, &handshake, 24));
+        assert!(!super::should_fallback_v1_on_io(&timed_out, &handshake, 0));
+
+        let mut one = &[0x01u8][..];
+        let crate::transport::V2HandshakeStep::NeedMore(after_one) =
+            handshake.feed(&mut one).unwrap()
+        else {
+            panic!("expected NeedMore");
+        };
+        assert!(!super::should_fallback_v1_on_io(&reset, &after_one, 64));
     }
 }
