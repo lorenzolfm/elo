@@ -302,9 +302,10 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
+    let in_flight_addrman_save: InFlightAddrmanSave = std::cell::RefCell::new(None);
     let addrman_save = async {
         match &addrman_dir {
-            Some(dir) => save_addrman_periodically(dir, &addrman).await,
+            Some(dir) => save_addrman_periodically(dir, &addrman, &in_flight_addrman_save).await,
             None => std::future::pending().await,
         }
     };
@@ -354,23 +355,36 @@ async fn run(options: Options) -> std::process::ExitCode {
     )
     .await;
     match done {
-        Either::First(Err(error)) => exit(&format_args!("addrman: {error}")),
+        Either::First(Err(error)) => {
+            drain_in_flight_addrman_save(&in_flight_addrman_save).await;
+            exit(&format_args!("addrman: {error}"))
+        }
         Either::First(Ok(never)) => match never {},
         Either::Second(Either::First(Err(elo::index::RunError::Index(error)))) => {
+            drain_in_flight_addrman_save(&in_flight_addrman_save).await;
             exit(&format_args!("index: {error}"))
         }
         Either::Second(Either::First(Err(elo::index::RunError::Stdout(error)))) => {
+            drain_in_flight_addrman_save(&in_flight_addrman_save).await;
             exit_stdout(error)
         }
         Either::Second(Either::First(Ok(never))) => match never {},
         Either::Second(Either::Second(Either::First(()))) => {
             if let Err(error) = chain.flush() {
+                drain_in_flight_addrman_save(&in_flight_addrman_save).await;
                 return exit(&format_args!("storage: {error}"));
             }
             if let Err(error) = save_anchors(anchors_dir.as_deref(), options.network, &connected) {
+                drain_in_flight_addrman_save(&in_flight_addrman_save).await;
                 return exit(&format_args!("anchors: {error}"));
             }
-            if let Err(error) = save_addrman(addrman_dir.as_deref(), &addrman) {
+            if let Some(connected_addr) = connected.get() {
+                addrman.borrow_mut().connected(connected_addr, clock());
+            }
+            if let Err(error) =
+                finish_and_save_addrman(addrman_dir.as_deref(), &addrman, &in_flight_addrman_save)
+                    .await
+            {
                 return exit(&format_args!("addrman: {error}"));
             }
             last(&elo::logging::Last::StopRpc);
@@ -378,19 +392,34 @@ async fn run(options: Options) -> std::process::ExitCode {
         }
         Either::Second(Either::Second(Either::Second(NodeEnd::Stop(signal)))) => {
             if let Err(error) = chain.flush() {
+                drain_in_flight_addrman_save(&in_flight_addrman_save).await;
                 return exit(&format_args!("storage: {error}"));
             }
             if let Err(error) = save_anchors(anchors_dir.as_deref(), options.network, &connected) {
+                drain_in_flight_addrman_save(&in_flight_addrman_save).await;
                 return exit(&format_args!("anchors: {error}"));
             }
-            if let Err(error) = save_addrman(addrman_dir.as_deref(), &addrman) {
+            if let Some(connected_addr) = connected.get() {
+                addrman.borrow_mut().connected(connected_addr, clock());
+            }
+            if let Err(error) =
+                finish_and_save_addrman(addrman_dir.as_deref(), &addrman, &in_flight_addrman_save)
+                    .await
+            {
                 return exit(&format_args!("addrman: {error}"));
             }
             stop(signal)
         }
-        Either::Second(Either::Second(Either::Second(NodeEnd::Exit(code)))) => code,
+        Either::Second(Either::Second(Either::Second(NodeEnd::Exit(code)))) => {
+            drain_in_flight_addrman_save(&in_flight_addrman_save).await;
+            code
+        }
     }
 }
+
+type InFlightAddrmanSave = std::cell::RefCell<
+    Option<tokio::task::JoinHandle<Result<elo::addrman::SavedGeneration, std::io::Error>>>,
+>;
 
 fn addrman_dir(options: &Options) -> Option<std::path::PathBuf> {
     options
@@ -406,39 +435,80 @@ fn save_addrman(
     let Some(dir) = dir else {
         return Ok(());
     };
-    let Some((encoded, generation)) = addrman.borrow().snapshot_if_dirty() else {
+    let Some(snapshot) = addrman.borrow().snapshot_if_dirty() else {
         return Ok(());
     };
-    elo::addrman::write_encoded(dir, &encoded)?;
-    addrman.borrow_mut().mark_saved(generation);
+    let saved = snapshot.write(dir)?;
+    addrman.borrow_mut().mark_saved(saved);
     Ok(())
+}
+
+async fn await_in_flight_addrman_save(
+    in_flight: &InFlightAddrmanSave,
+) -> Result<elo::addrman::SavedGeneration, std::io::Error> {
+    std::future::poll_fn(|context| {
+        let mut guard = in_flight.borrow_mut();
+        let handle = guard.as_mut().expect("in-flight addrman save handle");
+        match std::pin::Pin::new(handle).poll(context) {
+            std::task::Poll::Ready(joined) => {
+                let _ = guard.take();
+                std::task::Poll::Ready(joined.expect("addrman save task panicked"))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+async fn finish_and_save_addrman(
+    dir: Option<&std::path::Path>,
+    addrman: &std::cell::RefCell<elo::addrman::AddrMan<elo::netgroup::NetGroupManager>>,
+    in_flight: &InFlightAddrmanSave,
+) -> Result<(), std::io::Error> {
+    let pending = in_flight.borrow_mut().take();
+    if let Some(handle) = pending {
+        let saved = handle.await.expect("addrman save task panicked")?;
+        addrman.borrow_mut().mark_saved(saved);
+    }
+    save_addrman(dir, addrman)
+}
+
+async fn drain_in_flight_addrman_save(in_flight: &InFlightAddrmanSave) {
+    let pending = in_flight.borrow_mut().take();
+    if let Some(handle) = pending {
+        let _ = handle.await;
+    }
 }
 
 async fn save_addrman_async(
     dir: &std::path::Path,
     addrman: &std::cell::RefCell<elo::addrman::AddrMan<elo::netgroup::NetGroupManager>>,
+    in_flight: &InFlightAddrmanSave,
 ) -> Result<(), std::io::Error> {
-    let Some((encoded, generation)) = addrman.borrow().snapshot_if_dirty() else {
+    assert!(in_flight.borrow().is_none());
+    let Some(snapshot) = addrman.borrow().snapshot_if_dirty() else {
         return Ok(());
     };
     let save_dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || elo::addrman::write_encoded(&save_dir, &encoded))
-        .await
-        .expect("addrman save task panicked")?;
-    addrman.borrow_mut().mark_saved(generation);
+    let handle = tokio::task::spawn_blocking(move || snapshot.write(&save_dir));
+    let replaced = in_flight.borrow_mut().replace(handle);
+    assert!(replaced.is_none());
+    let saved = await_in_flight_addrman_save(in_flight).await?;
+    addrman.borrow_mut().mark_saved(saved);
     Ok(())
 }
 
 async fn save_addrman_periodically(
     dir: &std::path::Path,
     addrman: &std::cell::RefCell<elo::addrman::AddrMan<elo::netgroup::NetGroupManager>>,
+    in_flight: &InFlightAddrmanSave,
 ) -> Result<std::convert::Infallible, std::io::Error> {
     let mut interval = tokio::time::interval(elo::addrman::SAVE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await;
     loop {
         interval.tick().await;
-        save_addrman_async(dir, addrman).await?;
+        save_addrman_async(dir, addrman, in_flight).await?;
     }
 }
 
@@ -567,9 +637,9 @@ impl AddressBook<'_> {
         }
         for _ in 0..ADDRMAN_SELECT_ATTEMPTS_MAX {
             let selected = am.select(false, now, &mut self.rng)?;
-            if !discouraged.contains(selected.addr.ip())
-                && let Some(peer) = elo::net::PeerAddress::new(selected.addr)
-            {
+            if !discouraged.contains(selected.addr.ip()) {
+                let peer = elo::net::PeerAddress::new(selected.addr)
+                    .expect("addrman entries are acceptable peer addresses");
                 return Some(peer);
             }
         }
@@ -644,6 +714,8 @@ impl AddressBook<'_> {
         let mut am = self.addrman.borrow_mut();
         if am.get(addr).is_none() {
             am.add(addr, services, now, addr.ip(), 0, now, &mut self.rng);
+        } else {
+            am.set_services(addr, services);
         }
         am.good(addr, true, now);
         am.resolve_collisions(now);
@@ -685,10 +757,13 @@ async fn node(
         std::collections::VecDeque::new();
     loop {
         let (destination, discouraging) = match (anchors.dial_first.next(), source) {
-            (Some(anchor), _) => (
-                std::borrow::Cow::Owned(elo::net::Destination::Anchor(anchor)),
-                Some(&mut discouraged),
-            ),
+            (Some(anchor), _) => {
+                addresses.record_attempt(anchor.socket_addr(), clock());
+                (
+                    std::borrow::Cow::Owned(elo::net::Destination::Anchor(anchor)),
+                    Some(&mut discouraged),
+                )
+            }
             (None, elo::net::Source::Destination(destination)) => {
                 (std::borrow::Cow::Borrowed(destination), None)
             }
@@ -708,10 +783,13 @@ async fn node(
                     )
                 } else {
                     let now = clock();
-                    let selected = addresses.select_dialable(&discouraged, now);
-                    match seed_fallback.next_action(addresses.len(), selected.is_some(), now) {
-                        elo::seeds::SeedAction::DialAddrMan => {
-                            let peer = selected.expect("DialAddrMan requires a dialable address");
+                    let table_len = addresses.len();
+                    match seed_fallback.next_action(
+                        table_len,
+                        || addresses.select_dialable(&discouraged, now),
+                        now,
+                    ) {
+                        elo::seeds::SeedAction::DialAddrMan(peer) => {
                             addresses.record_attempt(peer.socket_addr(), now);
                             (
                                 std::borrow::Cow::Owned(elo::net::Destination::Address(peer)),
@@ -731,6 +809,8 @@ async fn node(
                                 .await
                             {
                                 Ok(Ok(resolved)) => {
+                                    assert!(!resolved.is_empty());
+                                    assert!(priority_candidates.is_empty());
                                     let resolved_count = resolved.len();
                                     let resolved_now = clock();
                                     addresses.record_seed_addresses(
@@ -742,7 +822,16 @@ async fn node(
                                     seed_fallback.on_dns_result(resolved_count, resolved_now);
                                     continue;
                                 }
-                                Ok(Err(_error)) => {
+                                Ok(Err(error)) => {
+                                    let reason =
+                                        End::Handshake(elo::net::HandshakeError::Lookup(error));
+                                    if let Err(stdout_error) = log(&elo::logging::Event::End {
+                                        destination: &seed_dest,
+                                        reason: &reason,
+                                        wait: std::time::Duration::ZERO,
+                                    }) {
+                                        return NodeEnd::Exit(exit_stdout(stdout_error));
+                                    }
                                     seed_fallback.on_dns_result(0, clock());
                                     continue;
                                 }
@@ -750,6 +839,7 @@ async fn node(
                             }
                         }
                         elo::seeds::SeedAction::UseFixedSeeds(fixed_seeds) => {
+                            assert!(priority_candidates.is_empty());
                             let candidates =
                                 addresses.record_fixed_seeds(fixed_seeds, &discouraged, now);
                             priority_candidates.extend(candidates);
@@ -802,6 +892,7 @@ async fn node(
                     let now = clock();
                     addresses.record_connected(connected_addr, now);
                     seed_fallback.on_disconnected(now);
+                    priority_candidates.clear();
                 }
                 end
             }
@@ -3315,13 +3406,62 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
+        let in_flight: super::InFlightAddrmanSave = std::cell::RefCell::new(None);
         runtime.block_on(async {
-            super::save_addrman_async(&dir, &addrman).await.unwrap();
+            super::save_addrman_async(&dir, &addrman, &in_flight)
+                .await
+                .unwrap();
             assert!(!addrman.borrow().is_dirty());
+            assert!(in_flight.borrow().is_none());
             assert!(dir.join("addrman.dat").exists());
             std::fs::remove_file(dir.join("addrman.dat")).unwrap();
-            super::save_addrman_async(&dir, &addrman).await.unwrap();
+            super::save_addrman_async(&dir, &addrman, &in_flight)
+                .await
+                .unwrap();
             assert!(!dir.join("addrman.dat").exists());
+
+            let extra_addr = std::net::SocketAddr::from(([45, 2, 3, 4], 48333));
+            assert!(addrman.borrow_mut().add(
+                extra_addr,
+                elo::seeds::SEED_SERVICES,
+                1_700_000_010,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(70, 1, 1, 1)),
+                0,
+                1_700_000_010,
+                &mut rng,
+            ));
+            let snapshot = addrman.borrow().snapshot_if_dirty().unwrap();
+            let save_dir = dir.clone();
+            in_flight
+                .borrow_mut()
+                .replace(tokio::task::spawn_blocking(move || {
+                    snapshot.write(&save_dir)
+                }));
+            let after_addr = std::net::SocketAddr::from(([46, 3, 4, 5], 48333));
+            assert!(addrman.borrow_mut().add(
+                after_addr,
+                elo::seeds::SEED_SERVICES,
+                1_700_000_020,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(70, 1, 1, 1)),
+                0,
+                1_700_000_020,
+                &mut rng,
+            ));
+            super::finish_and_save_addrman(Some(&dir), &addrman, &in_flight)
+                .await
+                .unwrap();
+            assert!(in_flight.borrow().is_none());
+            assert!(!addrman.borrow().is_dirty());
+            let (reloaded, outcome) = elo::addrman::AddrMan::load(
+                &dir,
+                elo::chainparams::Network::Testnet4,
+                elo::netgroup::NetGroupManager::disabled(),
+                [0x99; 32],
+            )
+            .unwrap();
+            assert_eq!(outcome, elo::addrman::LoadOutcome::Loaded);
+            assert!(reloaded.get(extra_addr).is_some());
+            assert!(reloaded.get(after_addr).is_some());
         });
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3381,6 +3521,10 @@ mod tests {
         assert_eq!(
             addrman.borrow().get(a2).unwrap().table,
             elo::addrman::Table::Tried
+        );
+        assert_eq!(
+            addrman.borrow().get(a2).unwrap().services,
+            elo::seeds::SEED_SERVICES
         );
         book.record_connected(a2, now + 5_000);
         assert_eq!(addrman.borrow().get(a2).unwrap().last_seen, now + 5_000);

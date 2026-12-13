@@ -203,6 +203,7 @@ pub enum Destination {
 
 impl Destination {
     pub fn seed(seed: &'static str, port: std::num::NonZeroU16) -> Destination {
+        assert!(!seed.is_empty());
         Destination::Seed {
             seed: Seed(seed),
             port,
@@ -717,6 +718,7 @@ pub async fn lookup_seed(
     port: std::num::NonZeroU16,
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Vec<PeerAddress>, LookupError> {
+    assert!(!seed.is_empty());
     lookup_seed_addresses(&Seed(seed), port, discouraged)
         .await
         .map(Addresses::into_vec)
@@ -778,6 +780,8 @@ struct Addresses {
 impl Addresses {
     fn into_vec(mut self) -> Vec<PeerAddress> {
         self.before.push(self.last);
+        assert!(!self.before.is_empty());
+        assert!(self.before.len() <= ADDRESSES_COUNT_MAX);
         self.before
     }
 }

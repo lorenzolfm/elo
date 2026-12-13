@@ -13,8 +13,8 @@ const _: () = assert!(FIXED_SEED_AGE_SECS < crate::addrman::HORIZON_SECS);
 const _: () = assert!(DNS_SEED_AGE_SECS < FIXED_SEED_AGE_SECS);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeedAction {
-    DialAddrMan,
+pub enum SeedAction<T> {
+    DialAddrMan(T),
     QueryDnsSeed {
         seed: &'static str,
         port: std::num::NonZeroU16,
@@ -52,7 +52,9 @@ impl SeedFallback {
             0
         } else {
             let bound = u64::try_from(seeds_len).expect("seeds count fits in u64");
-            usize::try_from(draw % bound).expect("remainder fits in usize")
+            let offset = usize::try_from(draw % bound).expect("remainder fits in usize");
+            assert!(offset < seeds_len);
+            offset
         };
         Self {
             network,
@@ -79,12 +81,12 @@ impl SeedFallback {
         }
     }
 
-    pub fn next_action(
+    pub fn next_action<T>(
         &mut self,
         table_len: usize,
-        has_dialable_addr: bool,
+        select_dialable: impl FnOnce() -> Option<T>,
         now_secs: u64,
-    ) -> SeedAction {
+    ) -> SeedAction<T> {
         let dns_seeds = self.network.seeds();
         let fixed_seeds = self.network.fixed_seeds();
 
@@ -117,8 +119,8 @@ impl SeedFallback {
             }
         }
 
-        if has_dialable_addr {
-            return SeedAction::DialAddrMan;
+        if let Some(peer) = select_dialable() {
+            return SeedAction::DialAddrMan(peer);
         }
         if !self.fixed_seeds_used && !fixed_seeds.is_empty() {
             self.fixed_seeds_used = true;
@@ -130,6 +132,10 @@ impl SeedFallback {
     pub fn on_dns_result(&mut self, added_count: usize, now_secs: u64) {
         let dns_seeds_len = self.network.seeds().len();
         assert!(dns_seeds_len > 0);
+        let DnsRoundState::InProgress { tried } = self.dns else {
+            panic!("on_dns_result called outside an in-progress DNS round");
+        };
+        assert!(tried < dns_seeds_len);
         if added_count > 0 {
             self.dns = DnsRoundState::Idle {
                 last_completed_secs: Some(now_secs),
@@ -137,9 +143,6 @@ impl SeedFallback {
             self.fixed_seeds_used = false;
             return;
         }
-        let DnsRoundState::InProgress { tried } = self.dns else {
-            panic!("on_dns_result called outside an in-progress DNS round");
-        };
         let next_tried = tried + 1;
         if next_tried < dns_seeds_len {
             self.dns = DnsRoundState::InProgress { tried: next_tried };
@@ -153,6 +156,11 @@ impl SeedFallback {
     pub fn on_connected(&mut self) {
         self.connection = ConnectionState::Connected;
         self.fixed_seeds_used = false;
+        if matches!(self.dns, DnsRoundState::InProgress { .. }) {
+            self.dns = DnsRoundState::Idle {
+                last_completed_secs: None,
+            };
+        }
     }
 
     pub fn on_disconnected(&mut self, now_secs: u64) {
@@ -161,9 +169,11 @@ impl SeedFallback {
         };
     }
 
-    fn dns_action(&self, tried: usize) -> SeedAction {
+    fn dns_action<T>(&self, tried: usize) -> SeedAction<T> {
         let dns_seeds = self.network.seeds();
+        assert!(tried < dns_seeds.len());
         let index = (self.seed_offset + tried) % dns_seeds.len();
+        assert!(index < dns_seeds.len());
         SeedAction::QueryDnsSeed {
             seed: dns_seeds[index],
             port: self.network.default_port(),
@@ -186,16 +196,20 @@ mod tests {
         assert_eq!(
             fallback.next_action(
                 super::TABLE_SMALL_THRESHOLD,
-                true,
+                || Some(1_u32),
                 1_000 + super::DNS_SEED_NO_CONNECTION_TIMEOUT_SECS - 1
             ),
-            super::SeedAction::DialAddrMan
+            super::SeedAction::DialAddrMan(1)
         );
 
         let at_timeout = 1_000 + super::DNS_SEED_NO_CONNECTION_TIMEOUT_SECS;
         assert!(fallback.is_dns_eligible(super::TABLE_SMALL_THRESHOLD, at_timeout));
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD, true, at_timeout),
+            fallback.next_action(
+                super::TABLE_SMALL_THRESHOLD,
+                || -> Option<u32> { panic!("must not select when DNS query takes precedence") },
+                at_timeout
+            ),
             super::SeedAction::QueryDnsSeed {
                 seed: net.seeds()[0],
                 port: net.default_port(),
@@ -204,15 +218,19 @@ mod tests {
 
         fallback.on_dns_result(5, at_timeout);
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD, true, at_timeout + 1),
-            super::SeedAction::DialAddrMan
+            fallback.next_action(super::TABLE_SMALL_THRESHOLD, || Some(2_u32), at_timeout + 1),
+            super::SeedAction::DialAddrMan(2)
         );
 
         fallback.on_connected();
         assert!(!fallback.is_dns_eligible(super::TABLE_SMALL_THRESHOLD, at_timeout + 10_000));
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD, true, at_timeout + 10_000),
-            super::SeedAction::DialAddrMan
+            fallback.next_action(
+                super::TABLE_SMALL_THRESHOLD,
+                || Some(3_u32),
+                at_timeout + 10_000
+            ),
+            super::SeedAction::DialAddrMan(3)
         );
 
         fallback.on_disconnected(at_timeout + 10_000);
@@ -235,14 +253,14 @@ mod tests {
         assert!(fallback.is_dns_eligible(super::TABLE_SMALL_THRESHOLD - 1, 500));
 
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD - 1, true, 500),
+            fallback.next_action(super::TABLE_SMALL_THRESHOLD - 1, || Some(()), 500),
             super::SeedAction::QueryDnsSeed {
                 seed: net.seeds()[1],
                 port: net.default_port(),
             }
         );
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD - 1, true, 500),
+            fallback.next_action(super::TABLE_SMALL_THRESHOLD - 1, || Some(()), 500),
             super::SeedAction::QueryDnsSeed {
                 seed: net.seeds()[1],
                 port: net.default_port(),
@@ -253,15 +271,15 @@ mod tests {
         assert_eq!(
             fallback.next_action(
                 super::TABLE_SMALL_THRESHOLD - 1,
-                true,
+                || Some(()),
                 501 + super::DNS_SEED_COOLDOWN_SECS - 1
             ),
-            super::SeedAction::DialAddrMan
+            super::SeedAction::DialAddrMan(())
         );
         assert_eq!(
             fallback.next_action(
                 super::TABLE_SMALL_THRESHOLD - 1,
-                true,
+                || Some(()),
                 501 + super::DNS_SEED_COOLDOWN_SECS
             ),
             super::SeedAction::QueryDnsSeed {
@@ -279,7 +297,7 @@ mod tests {
         let mut seen = Vec::new();
         for step in 0..net.seeds().len() {
             let super::SeedAction::QueryDnsSeed { seed, port } =
-                fallback.next_action(0, false, 100 + u64::try_from(step).unwrap())
+                fallback.next_action(0, || None::<()>, 100 + u64::try_from(step).unwrap())
             else {
                 panic!("expected QueryDnsSeed at step {step}");
             };
@@ -290,23 +308,26 @@ mod tests {
         assert_eq!(seen, vec![net.seeds()[1], net.seeds()[0]]);
 
         assert_eq!(
-            fallback.next_action(0, false, 105),
+            fallback.next_action(0, || None::<()>, 105),
             super::SeedAction::UseFixedSeeds(net.fixed_seeds())
         );
 
         assert_eq!(
-            fallback.next_action(24, true, 106),
-            super::SeedAction::DialAddrMan
+            fallback.next_action(24, || Some(()), 106),
+            super::SeedAction::DialAddrMan(())
         );
-        assert_eq!(fallback.next_action(0, false, 107), super::SeedAction::Wait);
+        assert_eq!(
+            fallback.next_action(0, || None::<()>, 107),
+            super::SeedAction::Wait
+        );
 
         let after_cooldown = 101 + super::DNS_SEED_COOLDOWN_SECS;
         assert_eq!(
-            fallback.next_action(0, false, after_cooldown - 1),
+            fallback.next_action(0, || None::<()>, after_cooldown - 1),
             super::SeedAction::Wait
         );
         assert_eq!(
-            fallback.next_action(0, false, after_cooldown),
+            fallback.next_action(0, || None::<()>, after_cooldown),
             super::SeedAction::QueryDnsSeed {
                 seed: net.seeds()[1],
                 port: net.default_port(),
@@ -324,7 +345,7 @@ mod tests {
             assert_eq!(
                 fallback.next_action(
                     super::TABLE_SMALL_THRESHOLD,
-                    true,
+                    || Some(()),
                     at_timeout + u64::try_from(step).unwrap()
                 ),
                 super::SeedAction::QueryDnsSeed {
@@ -336,12 +357,12 @@ mod tests {
         }
 
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD, true, at_timeout + 10),
+            fallback.next_action(super::TABLE_SMALL_THRESHOLD, || Some(()), at_timeout + 10),
             super::SeedAction::UseFixedSeeds(net.fixed_seeds())
         );
         assert_eq!(
-            fallback.next_action(super::TABLE_SMALL_THRESHOLD, true, at_timeout + 11),
-            super::SeedAction::DialAddrMan
+            fallback.next_action(super::TABLE_SMALL_THRESHOLD, || Some(()), at_timeout + 11),
+            super::SeedAction::DialAddrMan(())
         );
 
         fallback.on_connected();
@@ -349,7 +370,7 @@ mod tests {
         assert_eq!(
             fallback.next_action(
                 super::TABLE_SMALL_THRESHOLD,
-                true,
+                || Some(()),
                 at_timeout + 20 + super::DNS_SEED_NO_CONNECTION_TIMEOUT_SECS
             ),
             super::SeedAction::UseFixedSeeds(net.fixed_seeds())
@@ -361,26 +382,59 @@ mod tests {
         let net = crate::chainparams::Network::Testnet4;
         let mut fallback = super::SeedFallback::new(net, 100, 0);
         assert!(matches!(
-            fallback.next_action(0, false, 100),
+            fallback.next_action(0, || None::<()>, 100),
             super::SeedAction::QueryDnsSeed { .. }
         ));
         fallback.on_dns_result(3, 100);
 
         assert_eq!(
-            fallback.next_action(3, false, 110),
+            fallback.next_action(3, || None::<()>, 110),
             super::SeedAction::UseFixedSeeds(net.fixed_seeds())
         );
-        assert_eq!(fallback.next_action(3, false, 111), super::SeedAction::Wait);
+        assert_eq!(
+            fallback.next_action(3, || None::<()>, 111),
+            super::SeedAction::Wait
+        );
 
         let regtest = crate::chainparams::Network::Regtest;
         let mut regtest_fallback = super::SeedFallback::new(regtest, 100, 42);
         assert_eq!(
-            regtest_fallback.next_action(0, false, 100),
+            regtest_fallback.next_action(0, || None::<()>, 100),
             super::SeedAction::Wait
         );
         assert_eq!(
-            regtest_fallback.next_action(1, true, 100),
-            super::SeedAction::DialAddrMan
+            regtest_fallback.next_action(1, || Some(()), 100),
+            super::SeedAction::DialAddrMan(())
         );
+    }
+
+    #[test]
+    fn connecting_resets_an_interrupted_dns_round() {
+        let net = crate::chainparams::Network::Signet;
+        let mut fallback = super::SeedFallback::new(net, 100, 0);
+        assert_eq!(
+            fallback.next_action(0, || None::<()>, 100),
+            super::SeedAction::QueryDnsSeed {
+                seed: net.seeds()[0],
+                port: net.default_port(),
+            }
+        );
+        fallback.on_dns_result(0, 101);
+        fallback.on_connected();
+        fallback.on_disconnected(200);
+        assert_eq!(
+            fallback.next_action(0, || None::<()>, 200),
+            super::SeedAction::QueryDnsSeed {
+                seed: net.seeds()[0],
+                port: net.default_port(),
+            }
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "on_dns_result called outside an in-progress DNS round")]
+    fn on_dns_result_panics_when_called_outside_round_even_with_positive_count() {
+        let mut fallback = super::SeedFallback::new(crate::chainparams::Network::Mainnet, 100, 0);
+        fallback.on_dns_result(5, 101);
     }
 }

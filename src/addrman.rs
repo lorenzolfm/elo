@@ -326,6 +326,26 @@ pub enum LoadOutcome {
     Corrupt,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+impl Snapshot {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn write(&self, dir: &std::path::Path) -> Result<SavedGeneration, std::io::Error> {
+        write_encoded(dir, &self.bytes)?;
+        Ok(SavedGeneration(self.generation))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedGeneration(u64);
+
 pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     secret_key: [u8; 32],
     network: crate::chainparams::Network,
@@ -403,16 +423,19 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.generation != self.saved_generation
     }
 
-    pub fn snapshot_if_dirty(&self) -> Option<(Vec<u8>, u64)> {
+    pub fn snapshot_if_dirty(&self) -> Option<Snapshot> {
         if !self.is_dirty() {
             return None;
         }
-        Some((self.encode(), self.generation))
+        Some(Snapshot {
+            bytes: self.encode(),
+            generation: self.generation,
+        })
     }
 
-    pub fn mark_saved(&mut self, generation: u64) {
-        assert!(generation <= self.generation);
-        self.saved_generation = self.saved_generation.max(generation);
+    pub fn mark_saved(&mut self, saved: SavedGeneration) {
+        assert!(saved.0 <= self.generation);
+        self.saved_generation = self.saved_generation.max(saved.0);
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -466,9 +489,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         out.extend_from_slice(&new_u32.to_le_bytes());
 
         for entry in tried_entries {
+            assert!(is_acceptable(entry.addr, self.network));
             encode_entry_common(&mut out, entry);
         }
         for (entry, buckets) in new_entries {
+            assert!(is_acceptable(entry.addr, self.network));
+            assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
             encode_entry_common(&mut out, entry);
             let refs = u8::try_from(buckets.len()).expect("refs fits in u8");
             out.push(refs);
@@ -562,10 +588,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let pos = bucket_position(&am.secret_key, false, bucket, entry.addr);
             if am.tried_buckets[bucket][pos].is_none() {
                 let id = AddrId(am.next_id);
-                am.next_id = am.next_id.saturating_add(1);
+                am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
                 am.tried_buckets[bucket][pos] = Some(id);
-                am.entries.insert(id, entry);
-                am.addr_to_id.insert(entry.addr, id);
+                assert!(am.entries.insert(id, entry).is_none());
+                assert!(am.addr_to_id.insert(entry.addr, id).is_none());
                 am.tried_count += 1;
             } else {
                 demoted.push(entry);
@@ -612,12 +638,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             }
 
             let id = AddrId(am.next_id);
-            am.next_id = am.next_id.saturating_add(1);
+            am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
             for (bucket, pos) in placements {
                 am.new_buckets[bucket][pos] = Some(id);
             }
-            am.entries.insert(id, entry);
-            am.addr_to_id.insert(entry.addr, id);
+            assert!(am.entries.insert(id, entry).is_none());
+            assert!(am.addr_to_id.insert(entry.addr, id).is_none());
             am.new_count += 1;
         }
 
@@ -636,13 +662,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 let pos = bucket_position(&am.secret_key, true, bucket, entry.addr);
                 if am.new_buckets[bucket][pos].is_none() {
                     let id = AddrId(am.next_id);
-                    am.next_id = am.next_id.saturating_add(1);
+                    am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
                     entry.table = Table::New {
                         refs: std::num::NonZeroU8::MIN,
                     };
                     am.new_buckets[bucket][pos] = Some(id);
-                    am.entries.insert(id, entry);
-                    am.addr_to_id.insert(entry.addr, id);
+                    assert!(am.entries.insert(id, entry).is_none());
+                    assert!(am.addr_to_id.insert(entry.addr, id).is_none());
                     am.new_count += 1;
                 }
             }
@@ -656,7 +682,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     fn mark_dirty(&mut self) {
-        self.generation = self.generation.saturating_add(1);
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("addrman generation overflow");
     }
 
     pub fn secret_key(&self) -> &[u8; 32] {
@@ -881,6 +910,21 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         };
         if now.saturating_sub(entry.last_seen) > CONNECTED_UPDATE_INTERVAL_SECS {
             entry.last_seen = now;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn set_services(&mut self, addr: std::net::SocketAddr, services: u64) {
+        let canonical = canonical_socket(addr);
+        let Some(&id) = self.addr_to_id.get(&canonical) else {
+            return;
+        };
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .expect("addr_to_id matches entries");
+        if entry.services != services {
+            entry.services = services;
             self.mark_dirty();
         }
     }
@@ -1119,11 +1163,18 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 }
 
-pub fn write_encoded(dir: &std::path::Path, encoded: &[u8]) -> Result<(), std::io::Error> {
+fn write_encoded(dir: &std::path::Path, encoded: &[u8]) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     assert!(encoded.len() >= FILE_BYTES_MIN, "{}", encoded.len());
     assert!(encoded.len() <= FILE_BYTES_MAX, "{}", encoded.len());
     let tmp_path = dir.join(FILENAME_TMP);
-    let mut file = std::fs::File::create(&tmp_path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     std::io::Write::write_all(&mut file, encoded)?;
     file.sync_all()?;
     drop(file);
@@ -1168,6 +1219,7 @@ fn encode_entry_common(out: &mut Vec<u8>, entry: &AddrEntry) {
     if entry.last_success.is_some() {
         flags |= FLAG_LAST_SUCCESS;
     }
+    assert_eq!(flags & !FLAGS_KNOWN_MASK, 0);
     out.push(flags);
     if let Some(ts) = entry.last_try {
         out.extend_from_slice(&ts.to_le_bytes());
@@ -2936,6 +2988,10 @@ mod tests {
         assert!(!am.is_dirty());
         assert!(path.exists());
         assert!(!dir.join(super::FILENAME_TMP).exists());
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path).unwrap().permissions(),
+        ) & 0o777;
+        assert_eq!(mode, 0o600);
 
         let (loaded, outcome) =
             super::AddrMan::load(&dir, net, mapper.clone(), [0xbb; 32]).unwrap();
@@ -2998,41 +3054,53 @@ mod tests {
         let mut rng = super::SystemAddrRng::from_seed(1);
 
         let mut am = super::AddrMan::new(secret, net, mapper);
+        let dir = temp_dir("dirty");
         assert!(am.is_dirty());
-        let (snap1, gen1) = am.snapshot_if_dirty().unwrap();
-        assert_eq!(snap1.len(), super::FILE_BYTES_MIN);
+        let snap1 = am.snapshot_if_dirty().unwrap();
+        assert_eq!(snap1.bytes().len(), super::FILE_BYTES_MIN);
+        let gen1 = snap1.write(&dir).unwrap();
         am.mark_saved(gen1);
         assert!(!am.is_dirty());
         assert!(am.snapshot_if_dirty().is_none());
 
         assert!(am.add(a1, 1, now - 10_000, src, 0, now, &mut rng));
         assert!(am.is_dirty());
-        let (_, gen2) = am.snapshot_if_dirty().unwrap();
+        let snap2 = am.snapshot_if_dirty().unwrap();
         assert!(am.add(a2, 1, now, src, 0, now, &mut rng));
+        let gen2 = snap2.write(&dir).unwrap();
         am.mark_saved(gen2);
         assert!(am.is_dirty());
-        let (_, gen3) = am.snapshot_if_dirty().unwrap();
+        let gen3 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
         am.mark_saved(gen3);
         assert!(!am.is_dirty());
 
         assert!(!am.add(a1, 2, now - 10_000, src, 0, now, &mut rng));
         assert!(am.is_dirty());
-        let (_, gen4) = am.snapshot_if_dirty().unwrap();
+        let gen4 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
         am.mark_saved(gen4);
         assert!(!am.is_dirty());
 
         assert!(!am.add(a1, 2, now - 10_000, src, 0, now, &mut rng));
         assert!(!am.is_dirty());
 
+        am.set_services(a1, 9);
+        assert_eq!(am.get(a1).unwrap().services, 9);
+        assert!(am.is_dirty());
+        let gen_svc = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(gen_svc);
+        assert!(!am.is_dirty());
+        am.set_services(a1, 9);
+        assert!(!am.is_dirty());
+
         am.attempt(a1, true, now);
         assert!(am.is_dirty());
-        let (_, gen5) = am.snapshot_if_dirty().unwrap();
+        let gen5 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
         am.mark_saved(gen5);
         assert!(!am.is_dirty());
 
         am.connected(a1, now);
         assert!(am.is_dirty());
-        let (_, gen6) = am.snapshot_if_dirty().unwrap();
+        let gen6 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
         am.mark_saved(gen6);
         assert!(!am.is_dirty());
 
@@ -3041,6 +3109,8 @@ mod tests {
 
         assert!(am.good(a1, true, now + 10));
         assert!(am.is_dirty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
