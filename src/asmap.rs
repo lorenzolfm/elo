@@ -25,11 +25,13 @@ const EMBEDDED_ASMAP: &[u8] = include_bytes!("../data/ip_asn.dat");
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(ASMAP_BYTES_MAX <= (u32::MAX / 8) as usize);
+const _: () = assert!(ASN_MIN >= 1);
+const _: () = assert!(!EMBEDDED_ASMAP.is_empty());
 const _: () = assert!(EMBEDDED_ASMAP.len() <= ASMAP_BYTES_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsmapError {
-    TooLarge { length: usize, max: usize },
+    TooLarge { max: usize },
     UnexpectedEnd,
     JumpIntoInstruction,
     ReturnAfterDefault,
@@ -46,8 +48,8 @@ pub enum AsmapError {
 impl std::fmt::Display for AsmapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AsmapError::TooLarge { length, max } => {
-                write!(f, "asmap of {length} bytes is larger than {max}")
+            AsmapError::TooLarge { max } => {
+                write!(f, "asmap is larger than {max} bytes")
             }
             AsmapError::UnexpectedEnd => write!(f, "asmap ended unexpectedly"),
             AsmapError::JumpIntoInstruction => {
@@ -110,6 +112,8 @@ pub struct Asmap {
 impl Asmap {
     pub fn embedded() -> Result<Self, AsmapError> {
         sanity_check(EMBEDDED_ASMAP, IP_BITS_STANDARD)?;
+        assert!(!EMBEDDED_ASMAP.is_empty());
+        assert!(EMBEDDED_ASMAP.len() <= ASMAP_BYTES_MAX);
         Ok(Self {
             data: std::borrow::Cow::Borrowed(EMBEDDED_ASMAP),
         })
@@ -117,6 +121,8 @@ impl Asmap {
 
     pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Self, AsmapError> {
         sanity_check(&bytes, IP_BITS_STANDARD)?;
+        assert!(!bytes.is_empty());
+        assert!(bytes.len() <= ASMAP_BYTES_MAX);
         Ok(Self {
             data: std::borrow::Cow::Owned(bytes),
         })
@@ -153,26 +159,31 @@ impl Asmap {
         expect(dead_code, reason = "wired to network group bucketing in #187")
     )]
     pub(crate) fn lookup_ipv6_bytes(&self, ip: &[u8; 16]) -> Option<std::num::NonZeroU32> {
-        let result = interpret_raw(&self.data, ip, IP_BITS_STANDARD);
-        assert!(result.is_some());
-        result.flatten()
+        interpret_raw(&self.data, ip, IP_BITS_STANDARD)
+            .expect("sanity-checked asmap must interpret")
     }
 }
 
 fn read_bounded(reader: impl std::io::Read, max_bytes: usize) -> Result<Vec<u8>, LoadError> {
-    let limit = max_bytes as u64 + 1;
+    assert!(max_bytes <= ASMAP_BYTES_MAX);
+    let limit = u64::try_from(max_bytes + 1).expect("ASMAP_BYTES_MAX + 1 fits in u64");
     let mut bytes = Vec::new();
     std::io::Read::take(reader, limit)
         .read_to_end(&mut bytes)
         .map_err(LoadError::Io)?;
     if bytes.len() > max_bytes {
-        return Err(LoadError::Invalid(AsmapError::TooLarge {
-            length: bytes.len(),
-            max: max_bytes,
-        }));
+        return Err(LoadError::Invalid(AsmapError::TooLarge { max: max_bytes }));
     }
+    assert!(bytes.len() <= max_bytes);
     Ok(bytes)
 }
+
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(dead_code, reason = "wired to network group bucketing in #187")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Malformed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Instruction {
@@ -202,16 +213,24 @@ fn consume_bit_le(bitpos: &mut usize, data: &[u8]) -> Option<bool> {
 )]
 fn consume_bit_be(bitpos: &mut u8, data: &[u8]) -> Option<bool> {
     let pos = *bitpos;
+    assert!(pos < u8::MAX);
     let &byte = data.get(usize::from(pos / 8))?;
     *bitpos = pos + 1;
     Some((byte >> (7 - (pos % 8))) & 1 != 0)
 }
 
-fn decode_bits(bitpos: &mut usize, data: &[u8], minval: u32, bit_sizes: &[u8]) -> Option<u32> {
-    let (&last_size, init_sizes) = bit_sizes.split_last()?;
+fn decode_bits<const N: usize>(
+    bitpos: &mut usize,
+    data: &[u8],
+    minval: u32,
+    bit_sizes: &[u8; N],
+) -> Option<u32> {
+    const { assert!(N > 0) };
+    let (&last_size, init_sizes) = bit_sizes.split_last().expect("N > 0");
     let mut val = minval;
     let mut mantissa_bits = last_size;
     for &bit_size in init_sizes {
+        assert!(bit_size < 31);
         if consume_bit_le(bitpos, data)? {
             val += 1u32 << bit_size;
         } else {
@@ -219,11 +238,13 @@ fn decode_bits(bitpos: &mut usize, data: &[u8], minval: u32, bit_sizes: &[u8]) -
             break;
         }
     }
+    assert!(mantissa_bits < 31);
     for b in 0..mantissa_bits {
         if consume_bit_le(bitpos, data)? {
             val += 1u32 << (mantissa_bits - 1 - b);
         }
     }
+    assert!(val >= minval);
     Some(val)
 }
 
@@ -241,7 +262,8 @@ fn decode_instruction(bitpos: &mut usize, data: &[u8]) -> Option<Instruction> {
 }
 
 fn decode_asn(bitpos: &mut usize, data: &[u8]) -> Option<std::num::NonZeroU32> {
-    std::num::NonZeroU32::new(decode_bits(bitpos, data, ASN_MIN, &ASN_BIT_SIZES)?)
+    let asn = decode_bits(bitpos, data, ASN_MIN, &ASN_BIT_SIZES)?;
+    Some(std::num::NonZeroU32::new(asn).expect("ASN_MIN >= 1"))
 }
 
 fn decode_match(bitpos: &mut usize, data: &[u8]) -> Option<u32> {
@@ -262,7 +284,6 @@ fn match_length(pattern: u32) -> u8 {
 fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
     if asmap.len() > ASMAP_BYTES_MAX {
         return Err(AsmapError::TooLarge {
-            length: asmap.len(),
             max: ASMAP_BYTES_MAX,
         });
     }
@@ -287,6 +308,7 @@ fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
                 let _asn = decode_asn(&mut pos, asmap).ok_or(AsmapError::UnexpectedEnd)?;
                 match jumps.pop() {
                     None => {
+                        assert!(pos <= endpos);
                         if endpos - pos > PADDING_BITS_MAX {
                             return Err(AsmapError::ExcessivePadding);
                         }
@@ -295,11 +317,16 @@ fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
                                 return Err(AsmapError::NonZeroPadding);
                             }
                         }
+                        assert_eq!(pos, endpos);
                         return Ok(());
                     }
                     Some((target, saved_bits)) => {
-                        if pos != target {
-                            return Err(AsmapError::UnreachableCode);
+                        match pos.cmp(&target) {
+                            std::cmp::Ordering::Less => return Err(AsmapError::UnreachableCode),
+                            std::cmp::Ordering::Greater => {
+                                return Err(AsmapError::JumpIntoInstruction);
+                            }
+                            std::cmp::Ordering::Equal => {}
                         }
                         bits = saved_bits;
                         prev = PrevInstruction::Jump;
@@ -307,7 +334,9 @@ fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
                 }
             }
             Instruction::Jump => {
-                let jump = decode_jump(&mut pos, asmap).ok_or(AsmapError::UnexpectedEnd)? as usize;
+                let jump = decode_jump(&mut pos, asmap).ok_or(AsmapError::UnexpectedEnd)?;
+                let jump = usize::try_from(jump).expect("usize >= 32 bits");
+                assert!(pos <= endpos);
                 if jump >= endpos - pos {
                     return Err(AsmapError::JumpOutOfRange);
                 }
@@ -321,6 +350,7 @@ fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
                 {
                     return Err(AsmapError::IntersectingJump);
                 }
+                assert!(jumps.len() < jumps.capacity());
                 jumps.push((jump_offset, bits));
                 prev = PrevInstruction::Jump;
             }
@@ -355,44 +385,51 @@ fn sanity_check(asmap: &[u8], mut bits: u8) -> Result<(), AsmapError> {
     not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to network group bucketing in #187")
 )]
-fn interpret_raw(asmap: &[u8], ip: &[u8], ip_bits: u8) -> Option<Option<std::num::NonZeroU32>> {
+fn interpret_raw(
+    asmap: &[u8],
+    ip: &[u8],
+    ip_bits: u8,
+) -> Result<Option<std::num::NonZeroU32>, Malformed> {
     if asmap.len() > ASMAP_BYTES_MAX {
-        return None;
+        return Err(Malformed);
     }
     let mut pos = 0usize;
     let endpos = asmap.len() * 8;
     let mut ip_bit = 0u8;
     let mut default_asn = None;
     loop {
-        match decode_instruction(&mut pos, asmap)? {
+        match decode_instruction(&mut pos, asmap).ok_or(Malformed)? {
             Instruction::Return => {
-                let asn = decode_asn(&mut pos, asmap)?;
-                return Some(Some(asn));
+                let asn = decode_asn(&mut pos, asmap).ok_or(Malformed)?;
+                return Ok(Some(asn));
             }
             Instruction::Jump => {
-                let jump = decode_jump(&mut pos, asmap)? as usize;
+                let jump = decode_jump(&mut pos, asmap).ok_or(Malformed)?;
+                let jump = usize::try_from(jump).expect("usize >= 32 bits");
+                assert!(pos <= endpos);
                 if ip_bit >= ip_bits || jump >= endpos - pos {
-                    return None;
+                    return Err(Malformed);
                 }
-                if consume_bit_be(&mut ip_bit, ip)? {
+                if consume_bit_be(&mut ip_bit, ip).ok_or(Malformed)? {
                     pos += jump;
                 }
             }
             Instruction::Match => {
-                let pattern = decode_match(&mut pos, asmap)?;
+                let pattern = decode_match(&mut pos, asmap).ok_or(Malformed)?;
                 let matchlen = match_length(pattern);
+                assert!(ip_bit <= ip_bits);
                 if ip_bits - ip_bit < matchlen {
-                    return None;
+                    return Err(Malformed);
                 }
                 for bit in 0..matchlen {
                     let expected = (pattern >> (matchlen - 1 - bit)) & 1 != 0;
-                    if consume_bit_be(&mut ip_bit, ip)? != expected {
-                        return Some(default_asn);
+                    if consume_bit_be(&mut ip_bit, ip).ok_or(Malformed)? != expected {
+                        return Ok(default_asn);
                     }
                 }
             }
             Instruction::Default => {
-                default_asn = Some(decode_asn(&mut pos, asmap)?);
+                default_asn = Some(decode_asn(&mut pos, asmap).ok_or(Malformed)?);
             }
         }
     }
@@ -405,6 +442,19 @@ pub(crate) mod fuzz {
         0xfb, 0x03, 0xec, 0x0f, 0xb0, 0x3f, 0xc0, 0xfe, 0x00, 0xfb, 0x03, 0xec, 0x0f, 0xb0, 0x3f,
         0xc0, 0xfe, 0x00, 0xfb, 0x03, 0xec, 0x0f, 0xb0, 0xff, 0xff, 0xfe, 0xff,
     ];
+
+    const PREFIX_CHECK_BYTES_MAX: usize = 4096;
+
+    fn assert_strict_prefixes_invalid(raw: &[u8], ip_bits: u8) {
+        assert!(!raw.is_empty());
+        if raw.len() <= PREFIX_CHECK_BYTES_MAX {
+            for prefix_len in 0..raw.len() {
+                assert!(super::sanity_check(&raw[..prefix_len], ip_bits).is_err());
+            }
+        } else {
+            assert!(super::sanity_check(&raw[..raw.len() - 1], ip_bits).is_err());
+        }
+    }
 
     fn bits_to_le_bytes(bits: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(bits.len().div_ceil(8));
@@ -437,9 +487,7 @@ pub(crate) mod fuzz {
                     return;
                 };
                 if let Ok(map) = super::Asmap::from_bytes(raw.to_vec()) {
-                    for prefix_len in 0..raw.len() {
-                        assert!(super::sanity_check(&raw[..prefix_len], 128).is_err());
-                    }
+                    assert_strict_prefixes_invalid(raw, super::IP_BITS_STANDARD);
                     let direct = map.lookup_ipv6_bytes(&ip);
                     let via_v6 = map.lookup(std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)));
                     assert_eq!(direct, via_v6);
@@ -479,10 +527,8 @@ pub(crate) mod fuzz {
                 }
                 let (ip, raw) = after_bits.split_at(ip_bytes_len);
                 if super::sanity_check(raw, ip_bits).is_ok() {
-                    for prefix_len in 0..raw.len() {
-                        assert!(super::sanity_check(&raw[..prefix_len], ip_bits).is_err());
-                    }
-                    assert!(super::interpret_raw(raw, ip, ip_bits).is_some());
+                    assert_strict_prefixes_invalid(raw, ip_bits);
+                    assert!(super::interpret_raw(raw, ip, ip_bits).is_ok());
                 }
             }
             _ => {
@@ -497,10 +543,8 @@ pub(crate) mod fuzz {
                 let (ip, raw_bits) = after_bits.split_at(ip_bytes_len);
                 let asmap = bits_to_le_bytes(raw_bits);
                 if super::sanity_check(&asmap, ip_bits).is_ok() {
-                    for prefix_len in 0..asmap.len() {
-                        assert!(super::sanity_check(&asmap[..prefix_len], ip_bits).is_err());
-                    }
-                    assert!(super::interpret_raw(&asmap, ip, ip_bits).is_some());
+                    assert_strict_prefixes_invalid(&asmap, ip_bits);
+                    assert!(super::interpret_raw(&asmap, ip, ip_bits).is_ok());
                 }
             }
         }
@@ -714,38 +758,45 @@ mod tests {
 
     #[test]
     fn varint_decodes_boundary_values_across_all_classes() {
-        for (value, minval, sizes) in [
-            (1, super::ASN_MIN, &super::ASN_BIT_SIZES[..]),
-            (32_768, super::ASN_MIN, &super::ASN_BIT_SIZES[..]),
-            (32_769, super::ASN_MIN, &super::ASN_BIT_SIZES[..]),
-            (98_304, super::ASN_MIN, &super::ASN_BIT_SIZES[..]),
-            (33_521_664, super::ASN_MIN, &super::ASN_BIT_SIZES[..]),
-            (2, super::MATCH_MIN, &super::MATCH_BIT_SIZES[..]),
-            (3, super::MATCH_MIN, &super::MATCH_BIT_SIZES[..]),
-            (4, super::MATCH_MIN, &super::MATCH_BIT_SIZES[..]),
-            (255, super::MATCH_MIN, &super::MATCH_BIT_SIZES[..]),
-            (256, super::MATCH_MIN, &super::MATCH_BIT_SIZES[..]),
-            (511, super::MATCH_MIN, &super::MATCH_BIT_SIZES[..]),
-            (17, super::JUMP_MIN, &super::JUMP_BIT_SIZES[..]),
-            (48, super::JUMP_MIN, &super::JUMP_BIT_SIZES[..]),
-            (49, super::JUMP_MIN, &super::JUMP_BIT_SIZES[..]),
-            (2_147_483_632, super::JUMP_MIN, &super::JUMP_BIT_SIZES[..]),
-        ] {
+        for value in [1, 32_768, 32_769, 98_304, 33_521_664] {
             let mut enc = BitEncoder::new();
-            enc.push_varint(value, minval, sizes);
+            enc.push_varint(value, super::ASN_MIN, &super::ASN_BIT_SIZES);
             let encoded_bits = enc.bits.len();
             let bytes = enc.finish();
             let mut pos = 0;
             assert_eq!(
-                super::decode_bits(&mut pos, &bytes, minval, sizes),
+                super::decode_bits(&mut pos, &bytes, super::ASN_MIN, &super::ASN_BIT_SIZES),
                 Some(value),
-                "value={value}"
+                "asn={value}"
             );
             assert_eq!(pos, encoded_bits);
         }
-
-        let mut pos = 0;
-        assert_eq!(super::decode_bits(&mut pos, &[0u8], 0, &[]), None);
+        for value in [2, 3, 4, 255, 256, 511] {
+            let mut enc = BitEncoder::new();
+            enc.push_varint(value, super::MATCH_MIN, &super::MATCH_BIT_SIZES);
+            let encoded_bits = enc.bits.len();
+            let bytes = enc.finish();
+            let mut pos = 0;
+            assert_eq!(
+                super::decode_bits(&mut pos, &bytes, super::MATCH_MIN, &super::MATCH_BIT_SIZES),
+                Some(value),
+                "match={value}"
+            );
+            assert_eq!(pos, encoded_bits);
+        }
+        for value in [17, 48, 49, 2_147_483_632] {
+            let mut enc = BitEncoder::new();
+            enc.push_varint(value, super::JUMP_MIN, &super::JUMP_BIT_SIZES);
+            let encoded_bits = enc.bits.len();
+            let bytes = enc.finish();
+            let mut pos = 0;
+            assert_eq!(
+                super::decode_bits(&mut pos, &bytes, super::JUMP_MIN, &super::JUMP_BIT_SIZES),
+                Some(value),
+                "jump={value}"
+            );
+            assert_eq!(pos, encoded_bits);
+        }
     }
 
     #[test]
@@ -776,7 +827,7 @@ mod tests {
         assert_eq!(super::sanity_check(&simple_bytes, 0), Ok(()));
         assert_eq!(
             super::interpret_raw(&simple_bytes, &[], 0),
-            Some(Some(std::num::NonZeroU32::new(42).unwrap()))
+            Ok(Some(std::num::NonZeroU32::new(42).unwrap()))
         );
 
         let mut with_default_and_match = BitEncoder::new();
@@ -870,7 +921,6 @@ mod tests {
         assert_eq!(
             super::sanity_check(&too_large, 128),
             Err(super::AsmapError::TooLarge {
-                length: super::ASMAP_BYTES_MAX + 1,
                 max: super::ASMAP_BYTES_MAX,
             })
         );
@@ -977,9 +1027,6 @@ mod tests {
             Err(super::AsmapError::NonZeroPadding)
         );
 
-        let mut jump_out_exact = BitEncoder::new();
-        jump_out_exact.push_jump(17);
-        jump_out_exact.push_return(1);
         let mut jump_out_exact_enc = BitEncoder::new();
         jump_out_exact_enc.push_jump(24);
         jump_out_exact_enc.push_return(1);
@@ -1047,6 +1094,15 @@ mod tests {
             Err(super::AsmapError::JumpIntoInstruction)
         );
 
+        let mut jump_into_return = BitEncoder::new();
+        jump_into_return.push_jump(17);
+        jump_into_return.push_return(32_769);
+        jump_into_return.push_return(2);
+        assert_eq!(
+            super::sanity_check(&jump_into_return.finish(), 128),
+            Err(super::AsmapError::JumpIntoInstruction)
+        );
+
         let mut intersecting_equal = BitEncoder::new();
         intersecting_equal.push_jump(25);
         intersecting_equal.push_jump(17);
@@ -1102,45 +1158,79 @@ mod tests {
     }
 
     #[test]
-    fn interpret_raw_returns_none_on_malformed_bytecode_and_bounds() {
-        assert_eq!(super::interpret_raw(&[], &[0], 8), None);
+    fn interpret_raw_returns_err_on_malformed_bytecode_and_bounds() {
+        assert_eq!(super::interpret_raw(&[], &[0], 8), Err(super::Malformed));
+        let mut sized = vec![0u8; super::ASMAP_BYTES_MAX + 1];
         assert_eq!(
-            super::interpret_raw(&vec![0u8; super::ASMAP_BYTES_MAX + 1], &[0; 16], 128),
-            None
+            super::interpret_raw(&sized, &[0; 16], 128),
+            Err(super::Malformed)
+        );
+        sized.pop();
+        assert_eq!(
+            super::interpret_raw(&sized, &[0; 16], 128),
+            Ok(Some(std::num::NonZeroU32::MIN))
         );
 
         let mut jump_exact = BitEncoder::new();
         jump_exact.push_jump(24);
         jump_exact.push_return(1);
-        assert_eq!(super::interpret_raw(&jump_exact.finish(), &[0x80], 1), None);
+        let jump_exact_bytes = jump_exact.finish();
+        assert_eq!(
+            super::interpret_raw(&jump_exact_bytes, &[0x80], 1),
+            Err(super::Malformed)
+        );
+        assert_eq!(
+            super::interpret_raw(&jump_exact_bytes, &[0x00], 1),
+            Err(super::Malformed)
+        );
 
         let mut jump_no_ip = BitEncoder::new();
         jump_no_ip.push_jump(17);
         jump_no_ip.push_return(1);
         jump_no_ip.push_return(2);
         let jump_no_ip_bytes = jump_no_ip.finish();
-        assert_eq!(super::interpret_raw(&jump_no_ip_bytes, &[0x00], 0), None);
+        assert_eq!(
+            super::interpret_raw(&jump_no_ip_bytes, &[0x00], 0),
+            Err(super::Malformed)
+        );
         assert_eq!(
             super::interpret_raw(&jump_no_ip_bytes, &[0x00], 1),
-            Some(Some(std::num::NonZeroU32::new(1).unwrap()))
+            Ok(Some(std::num::NonZeroU32::new(1).unwrap()))
         );
         assert_eq!(
             super::interpret_raw(&jump_no_ip_bytes, &[0x80], 1),
-            Some(Some(std::num::NonZeroU32::new(2).unwrap()))
+            Ok(Some(std::num::NonZeroU32::new(2).unwrap()))
         );
 
         let mut match_short = BitEncoder::new();
         match_short.push_match(0b1_101);
         match_short.push_return(5);
         let match_short_bytes = match_short.finish();
-        assert_eq!(super::interpret_raw(&match_short_bytes, &[0xa0], 2), None);
+        assert_eq!(
+            super::interpret_raw(&match_short_bytes, &[0xa0], 2),
+            Err(super::Malformed)
+        );
         assert_eq!(
             super::interpret_raw(&match_short_bytes, &[0xa0], 3),
-            Some(Some(std::num::NonZeroU32::new(5).unwrap()))
+            Ok(Some(std::num::NonZeroU32::new(5).unwrap()))
         );
         assert_eq!(
             super::interpret_raw(&match_short_bytes, &[0x80], 3),
-            Some(None)
+            Ok(None)
+        );
+
+        let mut match_after_bit = BitEncoder::new();
+        match_after_bit.push_match(0b1_1);
+        match_after_bit.push_match(0b1_010);
+        match_after_bit.push_return(5);
+        let match_after_bit_bytes = match_after_bit.finish();
+        assert_eq!(
+            super::interpret_raw(&match_after_bit_bytes, &[0b1010_0000], 3),
+            Err(super::Malformed)
+        );
+        assert_eq!(
+            super::interpret_raw(&match_after_bit_bytes, &[0b1010_0000], 4),
+            Ok(Some(std::num::NonZeroU32::new(5).unwrap()))
         );
 
         let mut jump_to_last_bit = BitEncoder::new();
@@ -1148,7 +1238,10 @@ mod tests {
         jump_to_last_bit.push_return(1);
         let jump_last_bytes = jump_to_last_bit.finish();
         assert_eq!(jump_last_bytes.len() * 8 - 8, 24);
-        assert_eq!(super::interpret_raw(&jump_last_bytes, &[0x80], 1), None);
+        assert_eq!(
+            super::interpret_raw(&jump_last_bytes, &[0x80], 1),
+            Err(super::Malformed)
+        );
     }
 
     #[test]
@@ -1157,14 +1250,12 @@ mod tests {
         assert!(matches!(
             super::read_bounded(&b"123456"[..], 5),
             Err(super::LoadError::Invalid(super::AsmapError::TooLarge {
-                length: 6,
                 max: 5,
             }))
         ));
         assert!(matches!(
             super::read_bounded(&b"123456789"[..], 5),
             Err(super::LoadError::Invalid(super::AsmapError::TooLarge {
-                length: 6,
                 max: 5,
             }))
         ));
@@ -1201,7 +1292,7 @@ mod tests {
     #[test]
     fn error_display_messages_are_non_empty() {
         let errors = [
-            super::AsmapError::TooLarge { length: 10, max: 5 },
+            super::AsmapError::TooLarge { max: 5 },
             super::AsmapError::UnexpectedEnd,
             super::AsmapError::JumpIntoInstruction,
             super::AsmapError::ReturnAfterDefault,

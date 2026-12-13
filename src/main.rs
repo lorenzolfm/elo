@@ -70,6 +70,10 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(signals) => signals,
         Err(error) => return exit(&format_args!("signals: {error}")),
     };
+    let asmap = match load_asmap(&options.asmap) {
+        Ok(asmap) => asmap,
+        Err(error) => return exit(&format_args!("asmap: {error}")),
+    };
     let listener = match options.metrics {
         None => None,
         Some(address) => match listen(address) {
@@ -114,20 +118,14 @@ async fn run(options: Options) -> std::process::ExitCode {
             None,
         ),
     };
-    let _asmap = match load_asmap(&options.asmap) {
-        Ok(Some((map, source))) => {
-            if let Err(error) = log(&elo::logging::Event::Asmap {
-                source,
-                bytes: map.byte_len(),
-                version: map.version(),
-            }) {
-                return exit_stdout(error);
-            }
-            Some(map)
-        }
-        Ok(None) => None,
-        Err(error) => return exit(&format_args!("asmap: {error}")),
-    };
+    if let Some((map, source)) = &asmap
+        && let Err(error) = log(&elo::logging::Event::Asmap {
+            source: *source,
+            asmap: map,
+        })
+    {
+        return exit_stdout(error);
+    }
     let peer: std::rc::Rc<std::cell::RefCell<Option<elo::rpc::PeerInfo>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let rpc = match options.rpc {
