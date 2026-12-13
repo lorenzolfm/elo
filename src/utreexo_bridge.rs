@@ -18,6 +18,7 @@ pub(crate) enum BridgeError {
     TooManyTargets { count: usize, max: usize },
     TooManyProofHashes { count: usize, max: usize },
     InvalidTargetPosition(u64),
+    DuplicateTargetPosition(u64),
 }
 
 impl std::fmt::Display for BridgeError {
@@ -34,6 +35,9 @@ impl std::fmt::Display for BridgeError {
             }
             BridgeError::InvalidTargetPosition(pos) => {
                 write!(f, "block proof target position {pos} is outside the forest")
+            }
+            BridgeError::DuplicateTargetPosition(pos) => {
+                write!(f, "block proof contains duplicate target position {pos}")
             }
         }
     }
@@ -94,6 +98,13 @@ impl BlockProof {
                 return Err(BridgeError::InvalidTargetPosition(target));
             }
         }
+        let mut sorted_targets = targets.clone();
+        sorted_targets.sort_unstable();
+        for pair in sorted_targets.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(BridgeError::DuplicateTargetPosition(pair[0]));
+            }
+        }
         Ok(Self {
             block_hash,
             targets,
@@ -122,6 +133,7 @@ impl BlockProof {
         &self,
         request: &crate::protocol::GetUtreexoProof,
     ) -> usize {
+        assert_eq!(request.block_hash(), self.block_hash);
         assert_eq!(self.targets.len(), self.leaf_data.len());
         let hashes_count = if request.requests_all_proof_hashes() {
             self.proof_hashes.len()
@@ -174,6 +186,7 @@ impl BlockProof {
         &self,
         request: &crate::protocol::GetUtreexoProof,
     ) -> crate::protocol::UtreexoProofMessage {
+        assert_eq!(request.block_hash(), self.block_hash);
         assert_eq!(self.targets.len(), self.leaf_data.len());
         let proof_hashes = if request.requests_all_proof_hashes() {
             self.proof_hashes.clone()
@@ -218,6 +231,7 @@ impl BlockProof {
         stump: &crate::utreexo::Stump,
         leaf_hashes: &[crate::utreexo::Hash],
     ) -> Result<(), crate::utreexo::Error> {
+        assert_eq!(self.targets.len(), self.leaf_data.len());
         if self.targets.len() != leaf_hashes.len() {
             return Err(crate::utreexo::Error::TargetHashCountMismatch {
                 targets: self.targets.len(),
@@ -234,6 +248,7 @@ impl BlockProof {
         let sorted_targets: Vec<u64> = pairs.iter().map(|&(target, _)| target).collect();
         let sorted_hashes: Vec<crate::utreexo::Hash> =
             pairs.iter().map(|&(_, hash)| hash).collect();
+        assert_eq!(sorted_targets.len(), sorted_hashes.len());
         let proof = crate::utreexo::Proof::new(sorted_targets, self.proof_hashes.clone())?;
         stump.verify(&proof, &sorted_hashes)
     }
@@ -278,15 +293,28 @@ impl ProofStore {
     }
 
     pub(crate) fn insert(&mut self, height: u32, proof: BlockProof) {
+        assert_eq!(self.by_hash.len(), self.by_height.len());
         if height < self.pruned_below {
             return;
         }
         if let Some(previous) = self.by_height.remove(&height) {
-            self.by_hash.remove(&previous.block_hash);
+            let removed_height = self
+                .by_hash
+                .remove(&previous.block_hash)
+                .expect("by_hash and by_height stay synchronized");
+            assert_eq!(removed_height, height);
         }
         let hash = proof.block_hash;
+        if let Some(previous_height) = self.by_hash.remove(&hash) {
+            let removed = self
+                .by_height
+                .remove(&previous_height)
+                .expect("by_hash and by_height stay synchronized");
+            assert_eq!(removed.block_hash, hash);
+        }
         self.by_hash.insert(hash, height);
         self.by_height.insert(height, proof);
+        assert_eq!(self.by_hash.len(), self.by_height.len());
     }
 
     pub(crate) fn set_bridge_tip(&mut self, tip: Option<u32>) {
@@ -298,15 +326,27 @@ impl ProofStore {
     }
 
     pub(crate) fn prune_below(&mut self, min_height: u32) {
+        assert_eq!(self.by_hash.len(), self.by_height.len());
         if min_height <= self.pruned_below {
             return;
         }
         self.pruned_below = min_height;
         let kept = self.by_height.split_off(&self.pruned_below);
-        for removed in self.by_height.values() {
-            self.by_hash.remove(&removed.block_hash);
+        for (&height, removed) in &self.by_height {
+            let removed_height = self
+                .by_hash
+                .remove(&removed.block_hash)
+                .expect("by_hash and by_height stay synchronized");
+            assert_eq!(removed_height, height);
         }
         self.by_height = kept;
+        assert_eq!(self.by_hash.len(), self.by_height.len());
+        assert!(
+            self.by_height
+                .keys()
+                .next()
+                .is_none_or(|&height| height >= self.pruned_below)
+        );
     }
 
     pub(crate) fn pruned_below(&self) -> u32 {
@@ -316,12 +356,19 @@ impl ProofStore {
 
 impl ProofLookup for ProofStore {
     fn lookup_proof(&self, block_hash: &bitcoin_hashes::sha256d::Hash) -> Option<&BlockProof> {
+        assert_eq!(self.by_hash.len(), self.by_height.len());
         let tip = self.bridge_tip?;
         let &height = self.by_hash.get(block_hash)?;
-        if height > tip || height < self.pruned_below {
+        assert!(height >= self.pruned_below);
+        if height > tip {
             return None;
         }
-        self.by_height.get(&height)
+        let proof = self
+            .by_height
+            .get(&height)
+            .expect("by_hash and by_height stay synchronized");
+        assert_eq!(proof.block_hash(), *block_hash);
+        Some(proof)
     }
 }
 
@@ -401,6 +448,7 @@ pub(crate) fn serve_getuproof_with_limit(
             request.block_hash(),
         ));
     };
+    assert_eq!(proof.block_hash(), request.block_hash());
     let encoded_size = proof.selected_encoded_size(request);
     if encoded_size > max_payload_len {
         return BridgeReply::NotFound(crate::protocol::NotFound::utreexo_proof(
@@ -409,6 +457,7 @@ pub(crate) fn serve_getuproof_with_limit(
     }
     let reply = proof.select(request);
     assert_eq!(reply.encoded_size(), encoded_size);
+    assert!(reply.encoded_size() <= max_payload_len);
     BridgeReply::Proof(reply)
 }
 
@@ -452,20 +501,40 @@ pub(crate) fn handle_bridge_message(
     wire: crate::transport::WireVersion,
     message: &crate::transport::Message,
 ) -> Result<Option<(crate::protocol::MessageType, Vec<u8>)>, ConnectionError> {
+    handle_bridge_message_with_limit(
+        store,
+        wire.max_payload_len(crate::protocol::UPROOF),
+        message,
+    )
+}
+
+fn handle_bridge_message_with_limit(
+    store: &impl ProofLookup,
+    uproof_payload_len_max: usize,
+    message: &crate::transport::Message,
+) -> Result<Option<(crate::protocol::MessageType, Vec<u8>)>, ConnectionError> {
+    assert!(uproof_payload_len_max >= crate::transport::PAYLOAD_LENGTH_MAX as usize);
+    assert!(uproof_payload_len_max <= crate::transport::V2_UPROOF_PAYLOAD_LENGTH_MAX);
     let msg_type = message.msg_type();
     if msg_type == crate::protocol::GETUPROOF {
         let request = crate::protocol::GetUtreexoProof::from_bytes(message.payload())
             .map_err(ConnectionError::GetUtreexoProof)?;
-        let reply = serve_getuproof(store, wire, &request);
+        let reply = serve_getuproof_with_limit(store, uproof_payload_len_max, &request);
         let reply_type = reply.msg_type();
         let payload = reply.encode_payload();
-        assert!(payload.len() <= wire.max_payload_len(reply_type));
+        let reply_limit = if reply_type == crate::protocol::UPROOF {
+            uproof_payload_len_max
+        } else {
+            crate::transport::PAYLOAD_LENGTH_MAX as usize
+        };
+        assert!(payload.len() <= reply_limit);
         Ok(Some((reply_type, payload)))
     } else if msg_type == crate::protocol::PING {
         let mut input = message.payload();
         let nonce = u64::decode(&mut input).map_err(ConnectionError::Ping)?;
         let mut payload = Vec::with_capacity(size_of::<u64>());
         nonce.encode(&mut payload);
+        assert_eq!(payload.len(), size_of::<u64>());
         Ok(Some((crate::protocol::PONG, payload)))
     } else {
         Ok(None)
@@ -488,10 +557,10 @@ pub(crate) enum BridgeFraming {
 }
 
 impl BridgeFraming {
-    fn wire_version(&self) -> crate::transport::WireVersion {
+    fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
         match self {
-            BridgeFraming::V1 { .. } => crate::transport::WireVersion::V1,
-            BridgeFraming::V2(_) => crate::transport::WireVersion::V2,
+            BridgeFraming::V1 { .. } => crate::transport::PAYLOAD_LENGTH_MAX as usize,
+            BridgeFraming::V2(transport) => transport.max_payload_len(msg_type),
         }
     }
 
@@ -546,7 +615,9 @@ where
             )));
         }
         filled += count;
+        assert!(filled <= header_bytes.len());
     }
+    assert_eq!(filled, header_bytes.len());
     let header = crate::transport::decode_header(network, &header_bytes)
         .map_err(ConnectionError::Transport)?;
     let mut payload = vec![0u8; header.payload_length()];
@@ -567,7 +638,6 @@ where
     S: tokio::io::AsyncRead + Unpin,
 {
     let mut buf = [0u8; V2_READ_BUF_LEN];
-    let mut started_packet = false;
     loop {
         if let Some(message) = transport
             .next_message()
@@ -582,7 +652,7 @@ where
             .await
             .map_err(ConnectionError::Io)?;
         if count == 0 {
-            if !started_packet {
+            if transport.at_packet_boundary() {
                 return Ok(None);
             }
             return Err(ConnectionError::Io(std::io::Error::new(
@@ -590,7 +660,6 @@ where
                 "truncated v2 packet",
             )));
         }
-        started_packet = true;
         let mut slice = &buf[..count];
         if let Some(message) = transport
             .feed(&mut slice)
@@ -618,9 +687,11 @@ pub(crate) async fn serve_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let wire = framing.wire_version();
+    let uproof_payload_len_max = framing.max_payload_len(crate::protocol::UPROOF);
     while let Some(message) = framing.read_message(&mut stream).await? {
-        if let Some((reply_type, payload)) = handle_bridge_message(store, wire, &message)? {
+        if let Some((reply_type, payload)) =
+            handle_bridge_message_with_limit(store, uproof_payload_len_max, &message)?
+        {
             let frame = framing
                 .encode(reply_type, &payload)
                 .expect("bridge reply fits transport payload limit");
@@ -749,14 +820,25 @@ impl PartialProofAssembler {
         if request.block_hash() != self.block_hash || reply.block_hash() != self.block_hash {
             return Err(AssemblyError::BlockHashMismatch);
         }
-        if request.requests_targets() {
+        let incoming_targets = if request.requests_targets() {
             if self.targets.is_some() {
                 return Err(AssemblyError::TargetsAlreadySet);
             }
-            self.targets = Some(reply.targets().to_vec());
-        } else if !reply.targets().is_empty() {
-            return Err(AssemblyError::UnexpectedTargets);
-        }
+            if reply.targets().len() != self.leaf_data.len() {
+                return Err(AssemblyError::InvalidProof(
+                    BridgeError::LeafCountMismatch {
+                        targets: reply.targets().len(),
+                        leaves: self.leaf_data.len(),
+                    },
+                ));
+            }
+            Some(reply.targets())
+        } else {
+            if !reply.targets().is_empty() {
+                return Err(AssemblyError::UnexpectedTargets);
+            }
+            None
+        };
 
         let requested_hash_indices: Vec<usize> = (0..self.proof_hashes.len())
             .filter(|&index| request.is_proof_hash_requested(index))
@@ -767,11 +849,11 @@ impl PartialProofAssembler {
                 actual: reply.proof_hashes().len(),
             });
         }
-        for (index, &hash) in requested_hash_indices.into_iter().zip(reply.proof_hashes()) {
-            match self.proof_hashes[index] {
-                None => self.proof_hashes[index] = Some(hash),
-                Some(existing) if existing == hash => {}
-                Some(_) => return Err(AssemblyError::ConflictingProofHash { index }),
+        for (&index, &hash) in requested_hash_indices.iter().zip(reply.proof_hashes()) {
+            if let Some(existing) = self.proof_hashes[index]
+                && existing != hash
+            {
+                return Err(AssemblyError::ConflictingProofHash { index });
             }
         }
 
@@ -784,12 +866,23 @@ impl PartialProofAssembler {
                 actual: reply.leaf_data().len(),
             });
         }
-        for (index, leaf) in requested_leaf_indices.into_iter().zip(reply.leaf_data()) {
-            match &self.leaf_data[index] {
-                None => self.leaf_data[index] = Some(leaf.clone()),
-                Some(existing) if existing == leaf => {}
-                Some(_) => return Err(AssemblyError::ConflictingLeafData { index }),
+        for (&index, leaf) in requested_leaf_indices.iter().zip(reply.leaf_data()) {
+            if let Some(existing) = &self.leaf_data[index]
+                && existing != leaf
+            {
+                return Err(AssemblyError::ConflictingLeafData { index });
             }
+        }
+
+        if let Some(targets) = incoming_targets {
+            assert!(self.targets.is_none());
+            self.targets = Some(targets.to_vec());
+        }
+        for (index, &hash) in requested_hash_indices.into_iter().zip(reply.proof_hashes()) {
+            self.proof_hashes[index] = Some(hash);
+        }
+        for (index, leaf) in requested_leaf_indices.into_iter().zip(reply.leaf_data()) {
+            self.leaf_data[index] = Some(leaf.clone());
         }
         Ok(())
     }
@@ -987,16 +1080,17 @@ mod tests {
         let mut leaf_data = Vec::with_capacity(BLOCK_978274_TARGETS_COUNT);
         for index in 0..BLOCK_978274_TARGETS_COUNT {
             let script = if index < 1_883 {
-                crate::protocol::CompactScriptPubKey::Other(vec![0x51; 34])
+                crate::protocol::CompactScriptPubKey::other(vec![0x51; 34]).unwrap()
             } else if index == 1_883 {
-                crate::protocol::CompactScriptPubKey::Other(vec![0x51; 37])
+                crate::protocol::CompactScriptPubKey::other(vec![0x51; 37]).unwrap()
             } else {
                 crate::protocol::CompactScriptPubKey::WitnessV0PubKeyHash
             };
             leaf_data.push(crate::protocol::CompactLeafData::new(
                 BLOCK_978274_HEIGHT - 1 - u32::try_from(index % 1000).unwrap(),
                 index == 0,
-                10_000 + i64::try_from(index).unwrap(),
+                crate::transaction::Amount::from_satoshis(10_000 + i64::try_from(index).unwrap())
+                    .unwrap(),
                 script,
             ));
         }
@@ -1052,26 +1146,26 @@ mod tests {
             crate::protocol::CompactLeafData::new(
                 10,
                 true,
-                5_000_000_000,
+                crate::transaction::Amount::from_satoshis(5_000_000_000).unwrap(),
                 crate::protocol::CompactScriptPubKey::PubKeyHash,
             ),
             crate::protocol::CompactLeafData::new(
                 11,
                 false,
-                25_000,
+                crate::transaction::Amount::from_satoshis(25_000).unwrap(),
                 crate::protocol::CompactScriptPubKey::WitnessV0PubKeyHash,
             ),
             crate::protocol::CompactLeafData::new(
                 12,
                 false,
-                40_000,
+                crate::transaction::Amount::from_satoshis(40_000).unwrap(),
                 crate::protocol::CompactScriptPubKey::ScriptHash,
             ),
             crate::protocol::CompactLeafData::new(
                 13,
                 false,
-                80_000,
-                crate::protocol::CompactScriptPubKey::Other(vec![0x51, 0x20, 0x01, 0x02]),
+                crate::transaction::Amount::from_satoshis(80_000).unwrap(),
+                crate::protocol::CompactScriptPubKey::other(vec![0x51, 0x20, 0x01, 0x02]).unwrap(),
             ),
         ];
 
@@ -1641,7 +1735,7 @@ mod tests {
         let leaf = crate::protocol::CompactLeafData::new(
             1,
             false,
-            100,
+            crate::transaction::Amount::from_satoshis(100).unwrap(),
             crate::protocol::CompactScriptPubKey::PubKeyHash,
         );
         let pos_max = crate::utreexo::max_position_count(crate::utreexo::FOREST_ROWS_MAX);
@@ -1680,6 +1774,15 @@ mod tests {
         assert_eq!(
             super::BlockProof::new(hash, vec![pos_max], Vec::new(), vec![leaf.clone()]),
             Err(super::BridgeError::InvalidTargetPosition(pos_max))
+        );
+        assert_eq!(
+            super::BlockProof::new(
+                hash,
+                vec![5, 2, 5],
+                Vec::new(),
+                vec![leaf.clone(), leaf.clone(), leaf.clone()]
+            ),
+            Err(super::BridgeError::DuplicateTargetPosition(5))
         );
 
         let (proof, stump, leaf_hashes) = small_forest_proof(hash);
@@ -1785,7 +1888,7 @@ mod tests {
         let leaf_other = crate::protocol::CompactLeafData::new(
             2,
             false,
-            200,
+            crate::transaction::Amount::from_satoshis(200).unwrap(),
             crate::protocol::CompactScriptPubKey::ScriptHash,
         );
         let leaf0_a = crate::protocol::UtreexoProofMessage::new(
@@ -1917,7 +2020,7 @@ mod tests {
             vec![crate::protocol::CompactLeafData::new(
                 978_275,
                 false,
-                50_000,
+                crate::transaction::Amount::from_satoshis(50_000).unwrap(),
                 crate::protocol::CompactScriptPubKey::WitnessV0PubKeyHash,
             )],
         )
@@ -1965,5 +2068,217 @@ mod tests {
         assert_eq!(reply_1.leaf_data().len(), 1);
         assert!(reply_2.targets().is_empty());
         assert!(reply_2.leaf_data().is_empty());
+    }
+
+    #[test]
+    fn standard_v2_transport_enforces_4mb_limit_without_panicking() {
+        let (block_proof, _, _) = block_978274_fixture();
+        let block_hash = block_proof.block_hash();
+
+        let mut store = super::ProofStore::new();
+        store.insert(BLOCK_978274_HEIGHT, block_proof);
+        store.set_bridge_tip(Some(BLOCK_978274_HEIGHT));
+
+        let network = crate::chainparams::Network::Mainnet;
+        let init_kp = test_key_pair(0x31, 0x32);
+        let resp_kp = test_key_pair(0x33, 0x34);
+        let init_pub = init_kp.pubkey();
+        let resp_pub = resp_kp.pubkey();
+        let mut client_v2 = crate::transport::V2Transport::new(init_kp.derive_cipher(
+            &resp_pub,
+            network,
+            crate::bip324::Role::Initiator,
+        ));
+        let server_v2 = crate::transport::V2Transport::new(resp_kp.derive_cipher(
+            &init_pub,
+            network,
+            crate::bip324::Role::Responder,
+        ));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server_store = store.clone();
+            let server_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                super::serve_connection(
+                    stream,
+                    super::BridgeFraming::V2(Box::new(server_v2)),
+                    &server_store,
+                )
+                .await
+            });
+
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            send_v2_request(
+                &mut client,
+                &mut client_v2,
+                crate::protocol::GETUPROOF,
+                &crate::protocol::GetUtreexoProof::all(block_hash).to_bytes(),
+            )
+            .await;
+
+            let reply = recv_v2_reply(&mut client, &mut client_v2).await;
+            assert_eq!(reply.msg_type(), crate::protocol::NOTFOUND);
+            assert_eq!(
+                crate::protocol::NotFound::from_bytes(reply.payload()),
+                Ok(crate::protocol::NotFound::utreexo_proof(block_hash))
+            );
+
+            drop(client);
+            server_task.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn proof_store_reindexing_same_hash_at_new_height_preserves_lookup() {
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        let (proof, _, _) = small_forest_proof(hash);
+
+        let mut store = super::ProofStore::new();
+        store.set_bridge_tip(Some(20));
+        store.insert(10, proof.clone());
+        store.insert(15, proof.clone());
+
+        store.prune_below(12);
+        assert_eq!(
+            super::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V1,
+                &crate::protocol::GetUtreexoProof::all(hash)
+            ),
+            super::BridgeReply::Proof(proof.select(&crate::protocol::GetUtreexoProof::all(hash)))
+        );
+    }
+
+    #[test]
+    fn partial_assembler_apply_is_atomic_on_rejection() {
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        let leaf_0 = crate::protocol::CompactLeafData::new(
+            1,
+            false,
+            crate::transaction::Amount::from_satoshis(100).unwrap(),
+            crate::protocol::CompactScriptPubKey::PubKeyHash,
+        );
+        let leaf_1 = crate::protocol::CompactLeafData::new(
+            2,
+            false,
+            crate::transaction::Amount::from_satoshis(200).unwrap(),
+            crate::protocol::CompactScriptPubKey::ScriptHash,
+        );
+
+        let mut assembler = super::PartialProofAssembler::new(hash, 2, 2);
+        let wrong_targets_req = crate::protocol::GetUtreexoProof::partial(
+            hash,
+            crate::protocol::GETUPROOF_MASK_TARGETS,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let wrong_targets_reply =
+            crate::protocol::UtreexoProofMessage::new(hash, Vec::new(), vec![0], Vec::new())
+                .unwrap();
+        assert_eq!(
+            assembler.apply(&wrong_targets_req, &wrong_targets_reply),
+            Err(super::AssemblyError::InvalidProof(
+                super::BridgeError::LeafCountMismatch {
+                    targets: 1,
+                    leaves: 2,
+                }
+            ))
+        );
+
+        let hash0_req =
+            crate::protocol::GetUtreexoProof::partial(hash, 0, vec![0b01], Vec::new()).unwrap();
+        let hash0_reply = crate::protocol::UtreexoProofMessage::new(
+            hash,
+            vec![[0x11; 32]],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assembler.apply(&hash0_req, &hash0_reply).unwrap();
+
+        let bad_combined_req = crate::protocol::GetUtreexoProof::all(hash);
+        let bad_combined_reply = crate::protocol::UtreexoProofMessage::new(
+            hash,
+            vec![[0x11; 32], [0x22; 32]],
+            vec![3, 7],
+            vec![leaf_0.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            assembler.apply(&bad_combined_req, &bad_combined_reply),
+            Err(super::AssemblyError::LeafDataCountMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+
+        let good_combined_reply = crate::protocol::UtreexoProofMessage::new(
+            hash,
+            vec![[0x11; 32], [0x22; 32]],
+            vec![3, 7],
+            vec![leaf_0, leaf_1],
+        )
+        .unwrap();
+        assembler
+            .apply(&bad_combined_req, &good_combined_reply)
+            .unwrap();
+        let assembled = assembler.finish().unwrap();
+        assert_eq!(assembled.targets(), &[3, 7]);
+        assert_eq!(assembled.proof_hashes(), &[[0x11; 32], [0x22; 32]]);
+    }
+
+    #[test]
+    fn read_v2_message_handles_decoy_then_eof_and_truncated_unread() {
+        let network = crate::chainparams::Network::Regtest;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let init_kp = test_key_pair(0x41, 0x42);
+            let resp_kp = test_key_pair(0x43, 0x44);
+            let init_pub = init_kp.pubkey();
+            let resp_pub = resp_kp.pubkey();
+            let mut client_cipher =
+                init_kp.derive_cipher(&resp_pub, network, crate::bip324::Role::Initiator);
+            let mut server_v2 = crate::transport::V2Transport::with_utreexo(resp_kp.derive_cipher(
+                &init_pub,
+                network,
+                crate::bip324::Role::Responder,
+            ));
+
+            let mut decoy = vec![0u8; crate::bip324::PACKET_EXPANSION + 3];
+            client_cipher
+                .encrypt(b"pad", &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            let mut stream = decoy.as_slice();
+            assert_eq!(
+                super::read_v2_message(&mut stream, &mut server_v2)
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            let (mut client_v2, mut server_v2) = v2_utreexo_pair(network);
+            let pkt = client_v2.encode(crate::protocol::PING, &7u64.to_le_bytes());
+            server_v2.push_unread(&pkt[..5]);
+            let mut empty: &[u8] = &[];
+            assert!(matches!(
+                super::read_v2_message(&mut empty, &mut server_v2).await,
+                Err(super::ConnectionError::Io(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+            ));
+        });
     }
 }
