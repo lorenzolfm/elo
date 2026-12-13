@@ -381,7 +381,7 @@ impl UtxoSet {
             }
 
             if let Some(script_batch) = &mut script_batch {
-                script_batch.enqueue(tx_index, resolved, |coin| coin.output.clone());
+                script_batch.enqueue(tx_index, resolved, |coin| &coin.output);
             }
 
             for input in transaction.inputs() {

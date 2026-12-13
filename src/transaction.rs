@@ -717,7 +717,6 @@ impl<'a, C> ResolvedInputs<'a, C> {
         self.transaction.inputs().zip(&self.coins)
     }
 
-    #[cfg(test)]
     pub(crate) fn precompute(
         self,
         spent_output: impl Fn(C) -> &'a SpendableOutput,
@@ -744,6 +743,7 @@ impl<'a, C> ResolvedInputs<'a, C> {
         spent_output: impl Fn(C) -> SpendableOutput,
     ) -> SharedTransactionData {
         assert!(tx_index < transactions.len());
+        assert!(std::ptr::eq(&transactions[tx_index], self.transaction));
         assert_eq!(transactions[tx_index].txid(), self.transaction.txid());
         let inputs_count = self.transaction.inputs_count().get();
         assert_eq!(self.coins.len(), inputs_count);
@@ -784,7 +784,6 @@ impl PrecomputedCache {
 
 #[derive(Debug)]
 enum CacheStorage<'a> {
-    #[cfg(test)]
     Owned(Box<PrecomputedCache>),
     Shared(&'a PrecomputedCache),
 }
@@ -792,7 +791,6 @@ enum CacheStorage<'a> {
 impl CacheStorage<'_> {
     fn as_ref(&self) -> &PrecomputedCache {
         match self {
-            #[cfg(test)]
             CacheStorage::Owned(cache) => cache,
             CacheStorage::Shared(cache) => cache,
         }
@@ -808,15 +806,19 @@ pub(crate) struct SharedTransactionData {
 }
 
 impl SharedTransactionData {
-    pub(crate) fn inputs_count(&self) -> usize {
+    pub(crate) fn inputs_count(&self) -> std::num::NonZeroUsize {
+        assert!(self.tx_index < self.transactions.len());
+        let inputs_count = self.transactions[self.tx_index].inputs_count();
+        assert_eq!(self.spent_outputs.len(), inputs_count.get());
+        inputs_count
+    }
+
+    pub(crate) fn precomputed(&self) -> PrecomputedTransactionData<'_> {
+        assert!(self.tx_index < self.transactions.len());
         assert_eq!(
             self.spent_outputs.len(),
             self.transactions[self.tx_index].inputs_count().get()
         );
-        self.spent_outputs.len()
-    }
-
-    pub(crate) fn precomputed(&self) -> PrecomputedTransactionData<'_> {
         PrecomputedTransactionData {
             transaction: &self.transactions[self.tx_index],
             spent_outputs: SpentOutputs::Slice(&self.spent_outputs),
@@ -827,7 +829,6 @@ impl SharedTransactionData {
 
 #[derive(Clone, Debug)]
 enum SpentOutputs<'a> {
-    #[cfg(test)]
     Borrowed(Vec<&'a SpendableOutput>),
     Slice(&'a [SpendableOutput]),
 }
@@ -835,15 +836,14 @@ enum SpentOutputs<'a> {
 impl<'a> SpentOutputs<'a> {
     fn len(&self) -> usize {
         match self {
-            #[cfg(test)]
             SpentOutputs::Borrowed(outputs) => outputs.len(),
             SpentOutputs::Slice(outputs) => outputs.len(),
         }
     }
 
     fn get(&self, index: usize) -> &'a SpendableOutput {
+        assert!(index < self.len());
         match self {
-            #[cfg(test)]
             SpentOutputs::Borrowed(outputs) => outputs[index],
             SpentOutputs::Slice(outputs) => &outputs[index],
         }
@@ -1020,6 +1020,10 @@ impl<'a> PrecomputedTransactionData<'a> {
     }
 
     pub(crate) fn spending_input_at(&self, index: usize) -> SpendingInput<'_> {
+        assert_eq!(
+            self.spent_outputs.len(),
+            self.transaction.inputs_count().get()
+        );
         assert!(index < self.spent_outputs.len());
         SpendingInput {
             precomputed: self,

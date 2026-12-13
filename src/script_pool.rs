@@ -2,8 +2,12 @@ pub const SCRIPT_THREADS_MAX: usize = 64;
 
 const WORKER_BATCH_SIZE_MAX: usize = 64;
 
+const BLOCK_INPUTS_COUNT_MAX: usize = crate::transaction::TX_INPUTS_COUNT_MAX;
+
 const _: () = assert!(SCRIPT_THREADS_MAX >= 1);
 const _: () = assert!(WORKER_BATCH_SIZE_MAX >= 1);
+const _: () = assert!(BLOCK_INPUTS_COUNT_MAX >= 1);
+const _: () = assert!(BLOCK_INPUTS_COUNT_MAX < usize::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScriptThreads(std::num::NonZeroUsize);
@@ -23,7 +27,7 @@ impl ScriptThreads {
         let count = cpus.saturating_sub(1).clamp(1, SCRIPT_THREADS_MAX);
         assert!(count >= 1);
         assert!(count <= SCRIPT_THREADS_MAX);
-        ScriptThreads(std::num::NonZeroUsize::MIN.saturating_add(count - 1))
+        ScriptThreads(std::num::NonZeroUsize::new(count).expect("clamped script threads nonzero"))
     }
 
     pub(crate) fn get(self) -> usize {
@@ -38,15 +42,31 @@ struct ScriptJob {
     job_id: usize,
 }
 
-struct QueueState {
-    jobs: std::collections::VecDeque<ScriptJob>,
+enum BatchRun {
+    Running {
+        jobs: std::collections::VecDeque<ScriptJob>,
+        earliest_failure: Option<(usize, crate::script::ScriptError)>,
+    },
+    Cancelled,
+}
+
+struct ActiveBatch {
     flags: crate::script::ScriptFlags,
     in_flight: usize,
+    run: BatchRun,
+}
+
+enum PoolState {
+    Idle,
+    Active(ActiveBatch),
+    Panicked,
+    Stopped,
+}
+
+struct QueueState {
+    phase: PoolState,
     idle_workers: usize,
     worker_count: usize,
-    earliest_failure: Option<(usize, crate::script::ScriptError)>,
-    cancelled: bool,
-    stop: bool,
 }
 
 struct SharedPool {
@@ -54,6 +74,19 @@ struct SharedPool {
     worker_cv: std::sync::Condvar,
     caller_cv: std::sync::Condvar,
     stop_at: std::sync::atomic::AtomicUsize,
+}
+
+struct PanicGuard<'a> {
+    shared: &'a SharedPool,
+    armed: bool,
+}
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            mark_panicked(self.shared);
+        }
+    }
 }
 
 struct WorkerPool {
@@ -75,22 +108,9 @@ impl WorkerPool {
         assert!(worker_count < SCRIPT_THREADS_MAX);
         let shared = std::sync::Arc::new(SharedPool {
             state: std::sync::Mutex::new(QueueState {
-                jobs: std::collections::VecDeque::new(),
-                flags: crate::script::ScriptFlags {
-                    redeem: crate::script::Redeem::Bare,
-                    eval: crate::script::EvalFlags {
-                        dersig: false,
-                        nulldummy: false,
-                        checklocktimeverify: false,
-                        checksequenceverify: false,
-                    },
-                },
-                in_flight: 0,
+                phase: PoolState::Idle,
                 idle_workers: 0,
                 worker_count,
-                earliest_failure: None,
-                cancelled: false,
-                stop: false,
             }),
             worker_cv: std::sync::Condvar::new(),
             caller_cv: std::sync::Condvar::new(),
@@ -115,14 +135,30 @@ impl WorkerPool {
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         {
-            let mut state = lock_state(&self.shared.state);
-            assert!(state.jobs.is_empty());
-            assert_eq!(state.in_flight, 0);
-            state.stop = true;
+            let mut state = lock_for_cleanup(&self.shared.state);
+            match state.phase {
+                PoolState::Idle => {
+                    state.phase = PoolState::Stopped;
+                }
+                PoolState::Panicked => {
+                    assert!(std::thread::panicking(), "script worker thread panicked");
+                }
+                PoolState::Active(_) | PoolState::Stopped => {
+                    assert!(
+                        std::thread::panicking(),
+                        "script pool dropped in unexpected state"
+                    );
+                    state.phase = PoolState::Stopped;
+                }
+            }
         }
         self.shared.worker_cv.notify_all();
         for handle in self.workers.drain(..) {
-            let _ = handle.join();
+            let joined = handle.join();
+            assert!(
+                std::thread::panicking() || joined.is_ok(),
+                "script worker thread panicked"
+            );
         }
     }
 }
@@ -161,22 +197,23 @@ impl ScriptPool {
         flags: crate::script::ScriptFlags,
     ) -> BlockScriptBatch<'a> {
         let mode = match &self.workers {
-            None => BatchMode::SingleThread {
-                pending: Vec::new(),
-            },
+            None => BatchMode::SingleThread { first_error: None },
             Some(pool) => {
                 {
                     let mut state = lock_state(&pool.shared.state);
-                    assert!(state.jobs.is_empty());
-                    assert_eq!(state.in_flight, 0);
-                    assert!(state.earliest_failure.is_none());
-                    assert!(!state.cancelled);
-                    assert!(!state.stop);
-                    state.flags = flags;
+                    assert!(matches!(state.phase, PoolState::Idle));
+                    pool.shared
+                        .stop_at
+                        .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+                    state.phase = PoolState::Active(ActiveBatch {
+                        flags,
+                        in_flight: 0,
+                        run: BatchRun::Running {
+                            jobs: std::collections::VecDeque::new(),
+                            earliest_failure: None,
+                        },
+                    });
                 }
-                pool.shared
-                    .stop_at
-                    .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
                 BatchMode::Parallel {
                     shared: &pool.shared,
                     next_job_id: 0,
@@ -193,7 +230,7 @@ impl ScriptPool {
 
 enum BatchMode<'a> {
     SingleThread {
-        pending: Vec<crate::transaction::SharedTransactionData>,
+        first_error: Option<crate::script::ScriptError>,
     },
     Parallel {
         shared: &'a SharedPool,
@@ -208,33 +245,58 @@ pub(crate) struct BlockScriptBatch<'a> {
 }
 
 impl BlockScriptBatch<'_> {
-    pub(crate) fn enqueue<C>(
+    pub(crate) fn enqueue<'tx, C>(
         &mut self,
         tx_index: usize,
-        resolved: crate::transaction::ResolvedInputs<'_, C>,
-        spent_output: impl Fn(C) -> crate::transaction::SpendableOutput,
+        resolved: crate::transaction::ResolvedInputs<'tx, C>,
+        spent_output: impl Fn(C) -> &'tx crate::transaction::SpendableOutput,
     ) {
-        let tx_data = resolved.precompute_shared(
-            std::sync::Arc::clone(&self.transactions),
-            tx_index,
-            spent_output,
-        );
+        assert!(tx_index < self.transactions.len());
         match &mut self.mode {
-            BatchMode::SingleThread { pending } => {
-                pending.push(tx_data);
+            BatchMode::SingleThread { first_error } => {
+                if first_error.is_none() {
+                    let precomputed = resolved.precompute(spent_output);
+                    for spending in precomputed.spending_inputs() {
+                        if let Err(error) = crate::script::verify_script(spending, self.flags) {
+                            *first_error = Some(error);
+                            break;
+                        }
+                    }
+                }
             }
             BatchMode::Parallel {
                 shared,
                 next_job_id,
             } => {
-                let inputs_count = tx_data.inputs_count();
-                let shared_tx = std::sync::Arc::new(tx_data);
                 let base_job_id = *next_job_id;
-                *next_job_id = base_job_id.saturating_add(inputs_count);
+                let inputs_count = resolved.transaction().inputs_count();
+                let next_id = base_job_id
+                    .checked_add(inputs_count.get())
+                    .expect("block script job count fits in usize");
+                assert!(next_id <= BLOCK_INPUTS_COUNT_MAX);
+                *next_job_id = next_id;
+                if base_job_id >= shared.stop_at.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let tx_data = resolved.precompute_shared(
+                    std::sync::Arc::clone(&self.transactions),
+                    tx_index,
+                    |coin| spent_output(coin).clone(),
+                );
+                assert_eq!(tx_data.inputs_count(), inputs_count);
+                let shared_tx = std::sync::Arc::new(tx_data);
                 let wake = {
                     let mut state = lock_state(&shared.state);
-                    for input_index in 0..inputs_count {
-                        state.jobs.push_back(ScriptJob {
+                    let batch = active_batch_mut(&mut state.phase);
+                    let BatchRun::Running { jobs, .. } = &mut batch.run else {
+                        unreachable!("parallel script batch cannot be cancelled during enqueue");
+                    };
+                    if let Some(last) = jobs.back() {
+                        assert!(last.job_id < base_job_id);
+                    }
+                    assert!(jobs.len() + inputs_count.get() <= BLOCK_INPUTS_COUNT_MAX);
+                    for input_index in 0..inputs_count.get() {
+                        jobs.push_back(ScriptJob {
                             tx_data: std::sync::Arc::clone(&shared_tx),
                             input_index,
                             job_id: base_job_id + input_index,
@@ -254,20 +316,13 @@ impl BlockScriptBatch<'_> {
     pub(crate) fn finish(mut self) -> Result<(), crate::script::ScriptError> {
         let mode = std::mem::replace(
             &mut self.mode,
-            BatchMode::SingleThread {
-                pending: Vec::new(),
-            },
+            BatchMode::SingleThread { first_error: None },
         );
         match mode {
-            BatchMode::SingleThread { pending } => {
-                for tx_data in pending {
-                    let precomputed = tx_data.precomputed();
-                    for spending in precomputed.spending_inputs() {
-                        crate::script::verify_script(spending, self.flags)?;
-                    }
-                }
-                Ok(())
-            }
+            BatchMode::SingleThread { first_error } => match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
             BatchMode::Parallel { shared, .. } => finish_parallel(shared),
         }
     }
@@ -282,19 +337,60 @@ impl Drop for BlockScriptBatch<'_> {
 }
 
 fn lock_state(mutex: &std::sync::Mutex<QueueState>) -> std::sync::MutexGuard<'_, QueueState> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    mutex.lock().expect("script pool mutex poisoned")
 }
 
 fn wait_condvar<'a>(
     condvar: &std::sync::Condvar,
     guard: std::sync::MutexGuard<'a, QueueState>,
 ) -> std::sync::MutexGuard<'a, QueueState> {
+    condvar.wait(guard).expect("script pool mutex poisoned")
+}
+
+fn lock_for_cleanup(mutex: &std::sync::Mutex<QueueState>) -> std::sync::MutexGuard<'_, QueueState> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn wait_for_cleanup<'a>(
+    condvar: &std::sync::Condvar,
+    guard: std::sync::MutexGuard<'a, QueueState>,
+) -> std::sync::MutexGuard<'a, QueueState> {
     match condvar.wait(guard) {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn mark_panicked(shared: &SharedPool) {
+    shared
+        .stop_at
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let mut state = lock_for_cleanup(&shared.state);
+    state.phase = PoolState::Panicked;
+    shared.worker_cv.notify_all();
+    shared.caller_cv.notify_all();
+}
+
+fn active_batch_mut(phase: &mut PoolState) -> &mut ActiveBatch {
+    match phase {
+        PoolState::Active(batch) => batch,
+        PoolState::Panicked => panic!("script worker thread panicked"),
+        PoolState::Idle | PoolState::Stopped => {
+            panic!("script pool left active state unexpectedly")
+        }
+    }
+}
+
+fn active_in_flight(phase: &PoolState) -> usize {
+    match phase {
+        PoolState::Active(batch) => batch.in_flight,
+        PoolState::Panicked => panic!("script worker thread panicked"),
+        PoolState::Idle | PoolState::Stopped => {
+            panic!("script pool left active state unexpectedly")
+        }
     }
 }
 
@@ -305,10 +401,10 @@ enum Wake {
     All,
 }
 
-fn wake_workers(idle_workers: usize, inputs_count: usize) -> Wake {
+fn wake_workers(idle_workers: usize, inputs_count: std::num::NonZeroUsize) -> Wake {
     if idle_workers == 0 {
         Wake::None
-    } else if inputs_count == 1 {
+    } else if inputs_count.get() == 1 {
         Wake::One
     } else {
         Wake::All
@@ -318,24 +414,34 @@ fn wake_workers(idle_workers: usize, inputs_count: usize) -> Wake {
 fn worker_batch_len(jobs_len: usize, worker_count: usize, idle_workers: usize) -> usize {
     assert!(jobs_len >= 1);
     assert!(worker_count >= 1);
+    assert!(worker_count < SCRIPT_THREADS_MAX);
+    assert!(idle_workers <= worker_count);
     let total_threads = worker_count + 1;
     let divisor = total_threads + idle_workers + 1;
     let target = jobs_len / divisor;
-    target.clamp(1, WORKER_BATCH_SIZE_MAX).min(jobs_len)
+    let batch_len = target.clamp(1, WORKER_BATCH_SIZE_MAX).min(jobs_len);
+    assert!(batch_len >= 1);
+    assert!(batch_len <= WORKER_BATCH_SIZE_MAX);
+    assert!(batch_len <= jobs_len);
+    batch_len
 }
 
-fn prune_unneeded_jobs(state: &mut QueueState) {
-    if state.cancelled {
-        state.jobs.clear();
-        return;
-    }
-    if let Some((failed_id, _)) = state.earliest_failure {
-        while let Some(back) = state.jobs.back() {
+fn prune_unneeded_jobs(run: &mut BatchRun) {
+    if let BatchRun::Running {
+        jobs,
+        earliest_failure: Some((failed_id, _)),
+    } = run
+    {
+        let failed_id = *failed_id;
+        while let Some(back) = jobs.back() {
             if back.job_id >= failed_id {
-                state.jobs.pop_back();
+                jobs.pop_back();
             } else {
                 break;
             }
+        }
+        if let Some(back) = jobs.back() {
+            assert!(back.job_id < failed_id);
         }
     }
 }
@@ -354,15 +460,21 @@ fn merge_earliest_failure(
 }
 
 fn record_failure(
-    state: &mut QueueState,
+    batch: &mut ActiveBatch,
     local_failure: Option<(usize, crate::script::ScriptError)>,
     stop_at: &std::sync::atomic::AtomicUsize,
 ) {
-    if let Some(failure) = local_failure {
-        stop_at.fetch_min(failure.0, std::sync::atomic::Ordering::Relaxed);
-        if merge_earliest_failure(&mut state.earliest_failure, failure) {
-            prune_unneeded_jobs(state);
-        }
+    let Some(failure) = local_failure else {
+        return;
+    };
+    stop_at.fetch_min(failure.0, std::sync::atomic::Ordering::Relaxed);
+    assert!(stop_at.load(std::sync::atomic::Ordering::Relaxed) <= failure.0);
+    if let BatchRun::Running {
+        earliest_failure, ..
+    } = &mut batch.run
+        && merge_earliest_failure(earliest_failure, failure)
+    {
+        prune_unneeded_jobs(&mut batch.run);
     }
 }
 
@@ -371,13 +483,23 @@ fn take_batch(
     local_batch: &mut Vec<ScriptJob>,
 ) -> crate::script::ScriptFlags {
     assert!(local_batch.is_empty());
-    assert!(!state.jobs.is_empty());
-    let count = worker_batch_len(state.jobs.len(), state.worker_count, state.idle_workers);
+    let worker_count = state.worker_count;
+    let idle_workers = state.idle_workers;
+    let PoolState::Active(batch) = &mut state.phase else {
+        unreachable!("take_batch requires active batch");
+    };
+    let BatchRun::Running { jobs, .. } = &mut batch.run else {
+        unreachable!("take_batch requires running batch");
+    };
+    assert!(!jobs.is_empty());
+    let count = worker_batch_len(jobs.len(), worker_count, idle_workers);
     assert!(count >= 1);
-    assert!(count <= state.jobs.len());
-    local_batch.extend(state.jobs.drain(..count));
-    state.in_flight += local_batch.len();
-    state.flags
+    assert!(count <= WORKER_BATCH_SIZE_MAX);
+    assert!(count <= jobs.len());
+    local_batch.extend(jobs.drain(..count));
+    assert_eq!(local_batch.len(), count);
+    batch.in_flight += count;
+    batch.flags
 }
 
 fn run_batch(
@@ -385,6 +507,8 @@ fn run_batch(
     flags: crate::script::ScriptFlags,
     stop_at: &std::sync::atomic::AtomicUsize,
 ) -> Option<(usize, crate::script::ScriptError)> {
+    assert!(!batch.is_empty());
+    assert!(batch.len() <= WORKER_BATCH_SIZE_MAX);
     for job in batch {
         if job.job_id >= stop_at.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -400,20 +524,33 @@ fn run_batch(
 }
 
 fn worker_loop(shared: std::sync::Arc<SharedPool>) {
+    let mut panic_guard = PanicGuard {
+        shared: &shared,
+        armed: true,
+    };
     let mut local_batch: Vec<ScriptJob> = Vec::with_capacity(WORKER_BATCH_SIZE_MAX);
     loop {
         let flags = {
             let mut state = lock_state(&shared.state);
             loop {
-                if state.stop {
-                    return;
+                match &mut state.phase {
+                    PoolState::Stopped | PoolState::Panicked => {
+                        panic_guard.armed = false;
+                        return;
+                    }
+                    PoolState::Active(batch) => {
+                        prune_unneeded_jobs(&mut batch.run);
+                        if matches!(&batch.run, BatchRun::Running { jobs, .. } if !jobs.is_empty())
+                        {
+                            break;
+                        }
+                    }
+                    PoolState::Idle => {}
                 }
-                prune_unneeded_jobs(&mut state);
-                if !state.jobs.is_empty() {
-                    break;
-                }
+                assert!(state.idle_workers < state.worker_count);
                 state.idle_workers += 1;
                 state = wait_condvar(&shared.worker_cv, state);
+                assert!(state.idle_workers >= 1);
                 state.idle_workers -= 1;
             }
             take_batch(&mut state, &mut local_batch)
@@ -423,30 +560,63 @@ fn worker_loop(shared: std::sync::Arc<SharedPool>) {
         local_batch.clear();
 
         let mut state = lock_state(&shared.state);
-        record_failure(&mut state, local_failure, &shared.stop_at);
-        assert!(state.in_flight >= batch_len);
-        state.in_flight -= batch_len;
-        if state.in_flight == 0 {
-            shared.caller_cv.notify_one();
+        match &mut state.phase {
+            PoolState::Active(batch) => {
+                record_failure(batch, local_failure, &shared.stop_at);
+                assert!(batch.in_flight >= batch_len);
+                batch.in_flight -= batch_len;
+                if batch.in_flight == 0 {
+                    shared.caller_cv.notify_one();
+                }
+            }
+            PoolState::Panicked => {
+                panic_guard.armed = false;
+                return;
+            }
+            PoolState::Idle | PoolState::Stopped => {
+                unreachable!("active worker cannot observe idle or stopped pool");
+            }
         }
     }
 }
 
 fn finish_parallel(shared: &SharedPool) -> Result<(), crate::script::ScriptError> {
+    let mut panic_guard = PanicGuard {
+        shared,
+        armed: true,
+    };
     let mut local_batch: Vec<ScriptJob> = Vec::with_capacity(WORKER_BATCH_SIZE_MAX);
-    loop {
+    for _ in 0..=BLOCK_INPUTS_COUNT_MAX {
         let flags = {
             let mut state = lock_state(&shared.state);
-            prune_unneeded_jobs(&mut state);
-            if state.jobs.is_empty() {
-                while state.in_flight > 0 {
+            let batch = active_batch_mut(&mut state.phase);
+            prune_unneeded_jobs(&mut batch.run);
+            let is_empty = match &batch.run {
+                BatchRun::Running { jobs, .. } => jobs.is_empty(),
+                BatchRun::Cancelled => {
+                    unreachable!("finish_parallel cannot run on cancelled batch")
+                }
+            };
+            if is_empty {
+                while active_in_flight(&state.phase) > 0 {
                     state = wait_condvar(&shared.caller_cv, state);
                 }
-                assert!(state.jobs.is_empty());
-                assert_eq!(state.in_flight, 0);
-                let failure = state.earliest_failure.take();
-                state.cancelled = false;
-                return match failure {
+                let PoolState::Active(finished) =
+                    std::mem::replace(&mut state.phase, PoolState::Idle)
+                else {
+                    unreachable!("active_in_flight proved pool is active");
+                };
+                assert_eq!(finished.in_flight, 0);
+                let BatchRun::Running {
+                    jobs,
+                    earliest_failure,
+                } = finished.run
+                else {
+                    unreachable!("finish_parallel cannot end on cancelled batch");
+                };
+                assert!(jobs.is_empty());
+                panic_guard.armed = false;
+                return match earliest_failure {
                     Some((_, error)) => Err(error),
                     None => Ok(()),
                 };
@@ -458,26 +628,58 @@ fn finish_parallel(shared: &SharedPool) -> Result<(), crate::script::ScriptError
         local_batch.clear();
 
         let mut state = lock_state(&shared.state);
-        record_failure(&mut state, local_failure, &shared.stop_at);
-        assert!(state.in_flight >= batch_len);
-        state.in_flight -= batch_len;
+        let batch = active_batch_mut(&mut state.phase);
+        record_failure(batch, local_failure, &shared.stop_at);
+        assert!(batch.in_flight >= batch_len);
+        batch.in_flight -= batch_len;
     }
+    unreachable!("finish_parallel cannot exceed BLOCK_INPUTS_COUNT_MAX batches")
 }
 
 fn cancel_and_drain(shared: &SharedPool) {
     shared
         .stop_at
         .store(0, std::sync::atomic::Ordering::Relaxed);
-    let mut state = lock_state(&shared.state);
-    state.cancelled = true;
-    state.jobs.clear();
-    while state.in_flight > 0 {
-        state = wait_condvar(&shared.caller_cv, state);
+    let mut state = lock_for_cleanup(&shared.state);
+    match &mut state.phase {
+        PoolState::Active(batch) => {
+            batch.run = BatchRun::Cancelled;
+        }
+        PoolState::Panicked => {
+            assert!(std::thread::panicking(), "script worker thread panicked");
+            return;
+        }
+        PoolState::Idle | PoolState::Stopped => {
+            assert!(
+                std::thread::panicking(),
+                "script pool left active state unexpectedly"
+            );
+            return;
+        }
     }
-    assert!(state.jobs.is_empty());
-    assert_eq!(state.in_flight, 0);
-    state.earliest_failure = None;
-    state.cancelled = false;
+    loop {
+        match &state.phase {
+            PoolState::Active(batch) if batch.in_flight > 0 => {
+                state = wait_for_cleanup(&shared.caller_cv, state);
+            }
+            PoolState::Active(batch) => {
+                assert_eq!(batch.in_flight, 0);
+                state.phase = PoolState::Idle;
+                return;
+            }
+            PoolState::Panicked => {
+                assert!(std::thread::panicking(), "script worker thread panicked");
+                return;
+            }
+            PoolState::Idle | PoolState::Stopped => {
+                assert!(
+                    std::thread::panicking(),
+                    "script pool left active state unexpectedly"
+                );
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -656,12 +858,15 @@ mod tests {
 
     #[test]
     fn wake_workers_picks_none_one_or_all() {
-        assert_eq!(super::wake_workers(0, 1), super::Wake::None);
-        assert_eq!(super::wake_workers(0, 4), super::Wake::None);
-        assert_eq!(super::wake_workers(1, 1), super::Wake::One);
-        assert_eq!(super::wake_workers(5, 1), super::Wake::One);
-        assert_eq!(super::wake_workers(1, 2), super::Wake::All);
-        assert_eq!(super::wake_workers(5, 4), super::Wake::All);
+        let one = std::num::NonZeroUsize::new(1).unwrap();
+        let two = std::num::NonZeroUsize::new(2).unwrap();
+        let four = std::num::NonZeroUsize::new(4).unwrap();
+        assert_eq!(super::wake_workers(0, one), super::Wake::None);
+        assert_eq!(super::wake_workers(0, four), super::Wake::None);
+        assert_eq!(super::wake_workers(1, one), super::Wake::One);
+        assert_eq!(super::wake_workers(5, one), super::Wake::One);
+        assert_eq!(super::wake_workers(1, two), super::Wake::All);
+        assert_eq!(super::wake_workers(5, four), super::Wake::All);
     }
 
     #[test]
@@ -727,28 +932,21 @@ mod tests {
             )]
         };
 
-        let mut state = super::QueueState {
+        let mut run = super::BatchRun::Running {
             jobs: std::collections::VecDeque::from(vec![
                 make_job(&transactions, 0, ok_out(), 0, 0),
                 make_job(&transactions, 0, ok_out(), 0, 1),
                 make_job(&transactions, 1, false_out(), 0, 2),
                 make_job(&transactions, 2, return_out(), 0, 3),
             ]),
-            flags: ALL_FLAGS,
-            in_flight: 0,
-            idle_workers: 0,
-            worker_count: 2,
             earliest_failure: Some((2, crate::script::ScriptError::EvalFalse)),
-            cancelled: false,
-            stop: false,
         };
-        super::prune_unneeded_jobs(&mut state);
-        let remaining_ids: Vec<usize> = state.jobs.iter().map(|job| job.job_id).collect();
+        super::prune_unneeded_jobs(&mut run);
+        let super::BatchRun::Running { jobs, .. } = &run else {
+            panic!("expected running batch");
+        };
+        let remaining_ids: Vec<usize> = jobs.iter().map(|job| job.job_id).collect();
         assert_eq!(remaining_ids, vec![0, 1]);
-
-        state.cancelled = true;
-        super::prune_unneeded_jobs(&mut state);
-        assert!(state.jobs.is_empty());
 
         let batch = vec![
             make_job(&transactions, 0, ok_out(), 0, 0),
@@ -835,7 +1033,7 @@ mod tests {
             for (tx_index, outputs) in valid_outputs.iter().enumerate() {
                 let mut iter = outputs.iter();
                 let resolved = valid_arc[tx_index].resolve_inputs(|_| iter.next()).unwrap();
-                batch.enqueue(tx_index, resolved, Clone::clone);
+                batch.enqueue(tx_index, resolved, |output| output);
             }
             assert_eq!(batch.finish(), Ok(()));
 
@@ -846,7 +1044,7 @@ mod tests {
                     let resolved = two_bad_txs[tx_index]
                         .resolve_inputs(|_| iter.next())
                         .unwrap();
-                    batch.enqueue(tx_index, resolved, Clone::clone);
+                    batch.enqueue(tx_index, resolved, |output| output);
                 }
                 assert_eq!(
                     batch.finish(),
@@ -859,7 +1057,7 @@ mod tests {
                 let mut batch = pool.begin(std::sync::Arc::clone(&same_tx_arc), ALL_FLAGS);
                 let mut iter = same_tx_outputs.iter();
                 let resolved = same_tx_arc[0].resolve_inputs(|_| iter.next()).unwrap();
-                batch.enqueue(0, resolved, Clone::clone);
+                batch.enqueue(0, resolved, |output| output);
                 assert_eq!(
                     batch.finish(),
                     Err(crate::script::ScriptError::EvalFalse),
@@ -872,7 +1070,7 @@ mod tests {
                 for (tx_index, outputs) in valid_outputs.iter().enumerate() {
                     let mut iter = outputs.iter();
                     let resolved = valid_arc[tx_index].resolve_inputs(|_| iter.next()).unwrap();
-                    dropped_batch.enqueue(tx_index, resolved, Clone::clone);
+                    dropped_batch.enqueue(tx_index, resolved, |output| output);
                 }
             }
 
@@ -880,10 +1078,129 @@ mod tests {
             for (tx_index, outputs) in valid_outputs.iter().take(12).enumerate() {
                 let mut iter = outputs.iter();
                 let resolved = valid_arc[tx_index].resolve_inputs(|_| iter.next()).unwrap();
-                after_drop.enqueue(tx_index, resolved, Clone::clone);
+                after_drop.enqueue(tx_index, resolved, |output| output);
             }
             assert_eq!(after_drop.finish(), Ok(()));
         }
+    }
+
+    #[test]
+    fn parallel_enqueue_skips_jobs_at_or_after_stop_at() {
+        let tx_0 = checked_tx(vec![(1, 0, Vec::new())], 0);
+        let tx_1 = checked_tx(vec![(2, 0, Vec::new())], 0);
+        let tx_2 = checked_tx(vec![(3, 0, Vec::new())], 0);
+        let transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> =
+            std::sync::Arc::from(vec![tx_0, tx_1, tx_2]);
+        let bad_false = spendable_output(100, vec![crate::script::OP_0]);
+        let bad_return = spendable_output(100, vec![crate::script::OP_1, crate::script::OP_RETURN]);
+
+        let mut pool = super::ScriptPool::new(super::ScriptThreads::new(2).unwrap()).unwrap();
+        let shared = std::sync::Arc::clone(&pool.workers.as_ref().unwrap().shared);
+
+        let mut batch = pool.begin(std::sync::Arc::clone(&transactions), ALL_FLAGS);
+        shared
+            .stop_at
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut iter_0 = std::iter::once(&bad_false);
+        let resolved_0 = transactions[0].resolve_inputs(|_| iter_0.next()).unwrap();
+        batch.enqueue(0, resolved_0, |output| output);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            {
+                let state = super::lock_state(&shared.state);
+                if matches!(
+                    &state.phase,
+                    super::PoolState::Active(super::ActiveBatch {
+                        in_flight: 0,
+                        run: super::BatchRun::Running {
+                            jobs,
+                            earliest_failure: Some((0, crate::script::ScriptError::EvalFalse)),
+                        },
+                        ..
+                    }) if jobs.is_empty()
+                ) {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        shared
+            .stop_at
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let mut iter_1 = std::iter::once(&bad_return);
+        let resolved_1 = transactions[1].resolve_inputs(|_| iter_1.next()).unwrap();
+        batch.enqueue(1, resolved_1, |output| output);
+
+        shared
+            .stop_at
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut iter_2 = std::iter::once(&bad_return);
+        let resolved_2 = transactions[2].resolve_inputs(|_| iter_2.next()).unwrap();
+        batch.enqueue(2, resolved_2, |output| output);
+
+        {
+            let state = super::lock_state(&shared.state);
+            assert!(matches!(
+                &state.phase,
+                super::PoolState::Active(super::ActiveBatch {
+                    in_flight: 0,
+                    run: super::BatchRun::Running { jobs, .. },
+                    ..
+                }) if jobs.is_empty()
+            ));
+        }
+
+        assert_eq!(batch.finish(), Err(crate::script::ScriptError::EvalFalse));
+    }
+
+    #[test]
+    fn worker_panic_wakes_caller_and_propagates_without_deadlock() {
+        let tx = checked_tx(vec![(1, 0, Vec::new())], 0);
+        let transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> =
+            std::sync::Arc::from(vec![tx]);
+        let output = spendable_output(100, vec![crate::script::OP_1]);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let transactions_worker = std::sync::Arc::clone(&transactions);
+        let output_worker = output.clone();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut pool =
+                    super::ScriptPool::new(super::ScriptThreads::new(3).unwrap()).unwrap();
+                let shared = std::sync::Arc::clone(&pool.workers.as_ref().unwrap().shared);
+                let batch = pool.begin(std::sync::Arc::clone(&transactions_worker), ALL_FLAGS);
+                let bad_job = make_job(&transactions_worker, 0, vec![output_worker], usize::MAX, 0);
+                {
+                    let mut state = super::lock_state(&shared.state);
+                    let active = super::active_batch_mut(&mut state.phase);
+                    let super::BatchRun::Running { jobs, .. } = &mut active.run else {
+                        panic!("expected running batch");
+                    };
+                    jobs.push_back(bad_job);
+                }
+                shared.worker_cv.notify_one();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    {
+                        let state = super::lock_for_cleanup(&shared.state);
+                        if matches!(state.phase, super::PoolState::Panicked) {
+                            break;
+                        }
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let _ = batch.finish();
+            }));
+            let _ = done_tx.send(outcome.is_err());
+        });
+        assert_eq!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true)
+        );
     }
 
     #[test]
@@ -922,10 +1239,18 @@ mod tests {
         for (tx_index, output) in outputs.iter().enumerate() {
             let mut iter = std::iter::once(output);
             let resolved = tx_arc[tx_index].resolve_inputs(|_| iter.next()).unwrap();
-            batch.enqueue(tx_index, resolved, Clone::clone);
+            batch.enqueue(tx_index, resolved, |output| output);
         }
         wait_until(&|state| {
-            state.jobs.is_empty() && state.in_flight == 0 && state.idle_workers == 3
+            state.idle_workers == 3
+                && matches!(
+                    &state.phase,
+                    super::PoolState::Active(super::ActiveBatch {
+                        in_flight: 0,
+                        run: super::BatchRun::Running { jobs, .. },
+                        ..
+                    }) if jobs.is_empty()
+                )
         });
         assert_eq!(batch.finish(), Ok(()));
 
@@ -971,12 +1296,19 @@ mod tests {
                     two_pool.begin(std::sync::Arc::clone(&heavy_arc_drop), ALL_FLAGS);
                 let mut iter = std::iter::once(&heavy_out_drop);
                 let resolved = heavy_arc_drop[0].resolve_inputs(|_| iter.next()).unwrap();
-                drop_batch.enqueue(0, resolved, Clone::clone);
+                drop_batch.enqueue(0, resolved, |output| output);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 loop {
                     {
                         let state = super::lock_state(&shared_two.state);
-                        if state.jobs.is_empty() && state.in_flight == 1 {
+                        if matches!(
+                            &state.phase,
+                            super::PoolState::Active(super::ActiveBatch {
+                                in_flight: 1,
+                                run: super::BatchRun::Running { jobs, .. },
+                                ..
+                            }) if jobs.is_empty()
+                        ) {
                             break;
                         }
                     }
@@ -987,15 +1319,19 @@ mod tests {
             let mut batch = two_pool.begin(std::sync::Arc::clone(&heavy_arc), ALL_FLAGS);
             let mut iter = std::iter::once(&heavy_out);
             let resolved = heavy_arc[0].resolve_inputs(|_| iter.next()).unwrap();
-            batch.enqueue(0, resolved, Clone::clone);
+            batch.enqueue(0, resolved, |output| output);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 {
                     let state = super::lock_state(&shared_two.state);
-                    if state.jobs.is_empty() && state.in_flight == 1 {
-                        break;
-                    }
-                    if state.jobs.is_empty() && state.in_flight == 0 {
+                    if matches!(
+                        &state.phase,
+                        super::PoolState::Active(super::ActiveBatch {
+                            in_flight: 0 | 1,
+                            run: super::BatchRun::Running { jobs, .. },
+                            ..
+                        }) if jobs.is_empty()
+                    ) {
                         break;
                     }
                 }

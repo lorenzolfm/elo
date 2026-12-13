@@ -3157,7 +3157,7 @@ mod tests {
             let transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> =
                 std::sync::Arc::from(vec![transaction]);
             let mut batch = pool.begin(std::sync::Arc::clone(&transactions), flags);
-            let mut iter = outputs.into_iter();
+            let mut iter = outputs.iter();
             let resolved = transactions[0].resolve_inputs(|_| iter.next()).unwrap();
             batch.enqueue(0, resolved, |output| output);
             batch.finish()
