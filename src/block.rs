@@ -113,7 +113,7 @@ fn transactions_witness_bytes<'a>(
 }
 
 impl Transactions {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         1 + self.rest.len()
     }
 
@@ -449,7 +449,11 @@ impl Block {
     pub(crate) fn decode_exact(raw: &[u8]) -> Option<Block> {
         let mut input = raw;
         let block = Block::decode(&mut input).ok()?;
-        input.is_empty().then_some(block)
+        if !input.is_empty() {
+            return None;
+        }
+        assert_eq!(block.size_with_witness(), raw.len());
+        Some(block)
     }
 
     #[cfg(any(test, fuzzing))]

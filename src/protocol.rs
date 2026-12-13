@@ -19,7 +19,7 @@ const INV_ENTRY_SIZE: usize = size_of::<u32>() + 32;
 const _: () =
     assert!(3 + INV_COUNT_MAX * INV_ENTRY_SIZE <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
 
-const USER_AGENT_LENGTH_MAX: usize = 256;
+pub(crate) const USER_AGENT_LENGTH_MAX: usize = 256;
 
 pub(crate) const USER_AGENT_ELO: &str = concat!("/elo:", env!("CARGO_PKG_VERSION"), "/");
 const _: () = assert!(USER_AGENT_ELO.len() <= USER_AGENT_LENGTH_MAX);

@@ -19,6 +19,10 @@ const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 const BATCH_REQUESTS_MAX: usize = 64;
 
+const PEERS_COUNT_MAX: usize = 128;
+
+const VERSION_PART_DIGITS_MAX: usize = 9;
+
 const RPC_INVALID_REQUEST: i64 = -32600;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_INTERNAL_ERROR: i64 = -32603;
@@ -34,11 +38,13 @@ const fn parse_version_part(text: &str) -> u64 {
     const _: () = assert!(size_of::<u8>() <= size_of::<u64>());
     let bytes = text.as_bytes();
     assert!(!bytes.is_empty());
+    assert!(bytes.len() <= VERSION_PART_DIGITS_MAX);
     let mut value: u64 = 0;
     let mut index = 0;
     while index < bytes.len() {
         let digit = bytes[index];
-        assert!(digit >= b'0' && digit <= b'9');
+        assert!(digit >= b'0');
+        assert!(digit <= b'9');
         value = value * 10 + (digit - b'0') as u64;
         index += 1;
     }
@@ -46,6 +52,9 @@ const fn parse_version_part(text: &str) -> u64 {
 }
 
 const fn client_version(major: u64, minor: u64, patch: u64) -> u64 {
+    assert!(minor < 100);
+    assert!(patch < 100);
+    assert!(major <= (u64::MAX - 9_999) / 10_000);
     major * 10_000 + minor * 100 + patch
 }
 
@@ -55,99 +64,210 @@ const CLIENT_VERSION: u64 = client_version(
     parse_version_part(env!("CARGO_PKG_VERSION_PATCH")),
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelpCategory {
+    Blockchain,
+    Control,
+    Network,
+}
+
+impl HelpCategory {
+    const fn title(self) -> &'static str {
+        match self {
+            HelpCategory::Blockchain => "Blockchain",
+            HelpCategory::Control => "Control",
+            HelpCategory::Network => "Network",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HelpEntry {
-    category: &'static str,
+    category: HelpCategory,
     name: &'static str,
     synopsis: &'static str,
     description: &'static str,
 }
 
-const HELP_COMMANDS: &[HelpEntry] = &[
-    HelpEntry {
-        category: "Blockchain",
-        name: "getbestblockhash",
-        synopsis: "getbestblockhash",
-        description: "Returns the hash of the best (tip) block in the most-work fully-validated chain.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getblock",
-        synopsis: "getblock \"blockhash\" ( verbosity )",
-        description: "If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getblockchaininfo",
-        synopsis: "getblockchaininfo",
-        description: "Returns an object containing various state info regarding blockchain processing.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getblockcount",
-        synopsis: "getblockcount",
-        description: "Returns the height of the most-work fully-validated chain.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getblockhash",
-        synopsis: "getblockhash height",
-        description: "Returns hash of block in best-block-chain at height provided.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getblockheader",
-        synopsis: "getblockheader \"blockhash\" ( verbose )",
-        description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getchaintips",
-        synopsis: "getchaintips",
-        description: "Return information about all known tips in the block tree.",
-    },
-    HelpEntry {
-        category: "Blockchain",
-        name: "getdifficulty",
-        synopsis: "getdifficulty",
-        description: "Returns the proof-of-work difficulty as a multiple of the minimum difficulty.",
-    },
-    HelpEntry {
-        category: "Control",
-        name: "help",
-        synopsis: "help ( \"command\" )",
-        description: "List all commands, or get help for a specified command.",
-    },
-    HelpEntry {
-        category: "Control",
-        name: "stop",
-        synopsis: "stop",
-        description: "Request a graceful shutdown of elo.",
-    },
-    HelpEntry {
-        category: "Control",
-        name: "uptime",
-        synopsis: "uptime",
-        description: "Returns the total uptime of the server in seconds.",
-    },
-    HelpEntry {
-        category: "Network",
-        name: "getconnectioncount",
-        synopsis: "getconnectioncount",
-        description: "Returns the number of connections to other nodes.",
-    },
-    HelpEntry {
-        category: "Network",
-        name: "getnetworkinfo",
-        synopsis: "getnetworkinfo",
-        description: "Returns an object containing various state info regarding P2P networking.",
-    },
-    HelpEntry {
-        category: "Network",
-        name: "getpeerinfo",
-        synopsis: "getpeerinfo",
-        description: "Returns data about each connected network peer as a JSON array of objects.",
-    },
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcMethod {
+    GetBestBlockHash,
+    GetBlock,
+    GetBlockchainInfo,
+    GetBlockCount,
+    GetBlockHash,
+    GetBlockHeader,
+    GetChainTips,
+    GetDifficulty,
+    Help,
+    Stop,
+    Uptime,
+    GetConnectionCount,
+    GetNetworkInfo,
+    GetPeerInfo,
+}
+
+impl RpcMethod {
+    const ALL: &[RpcMethod] = &[
+        RpcMethod::GetBestBlockHash,
+        RpcMethod::GetBlock,
+        RpcMethod::GetBlockchainInfo,
+        RpcMethod::GetBlockCount,
+        RpcMethod::GetBlockHash,
+        RpcMethod::GetBlockHeader,
+        RpcMethod::GetChainTips,
+        RpcMethod::GetDifficulty,
+        RpcMethod::Help,
+        RpcMethod::Stop,
+        RpcMethod::Uptime,
+        RpcMethod::GetConnectionCount,
+        RpcMethod::GetNetworkInfo,
+        RpcMethod::GetPeerInfo,
+    ];
+
+    const fn parse(name: &str) -> Option<RpcMethod> {
+        let mut index = 0;
+        while index < RpcMethod::ALL.len() {
+            let method = RpcMethod::ALL[index];
+            if str_eq(method.help().name, name) {
+                return Some(method);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    const fn help(self) -> HelpEntry {
+        match self {
+            RpcMethod::GetBestBlockHash => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getbestblockhash",
+                synopsis: "getbestblockhash",
+                description: "Returns the hash of the best (tip) block in the most-work fully-validated chain.",
+            },
+            RpcMethod::GetBlock => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblock",
+                synopsis: "getblock \"blockhash\" ( verbosity )",
+                description: "If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'.",
+            },
+            RpcMethod::GetBlockchainInfo => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockchaininfo",
+                synopsis: "getblockchaininfo",
+                description: "Returns an object containing various state info regarding blockchain processing.",
+            },
+            RpcMethod::GetBlockCount => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockcount",
+                synopsis: "getblockcount",
+                description: "Returns the height of the most-work fully-validated chain.",
+            },
+            RpcMethod::GetBlockHash => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockhash",
+                synopsis: "getblockhash height",
+                description: "Returns hash of block in best-block-chain at height provided.",
+            },
+            RpcMethod::GetBlockHeader => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockheader",
+                synopsis: "getblockheader \"blockhash\" ( verbose )",
+                description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
+            },
+            RpcMethod::GetChainTips => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getchaintips",
+                synopsis: "getchaintips",
+                description: "Return information about all known tips in the block tree.",
+            },
+            RpcMethod::GetDifficulty => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getdifficulty",
+                synopsis: "getdifficulty",
+                description: "Returns the proof-of-work difficulty as a multiple of the minimum difficulty.",
+            },
+            RpcMethod::Help => HelpEntry {
+                category: HelpCategory::Control,
+                name: "help",
+                synopsis: "help ( \"command\" )",
+                description: "List all commands, or get help for a specified command.",
+            },
+            RpcMethod::Stop => HelpEntry {
+                category: HelpCategory::Control,
+                name: "stop",
+                synopsis: "stop",
+                description: "Request a graceful shutdown of elo.",
+            },
+            RpcMethod::Uptime => HelpEntry {
+                category: HelpCategory::Control,
+                name: "uptime",
+                synopsis: "uptime",
+                description: "Returns the total uptime of the server in seconds.",
+            },
+            RpcMethod::GetConnectionCount => HelpEntry {
+                category: HelpCategory::Network,
+                name: "getconnectioncount",
+                synopsis: "getconnectioncount",
+                description: "Returns the number of connections to other nodes.",
+            },
+            RpcMethod::GetNetworkInfo => HelpEntry {
+                category: HelpCategory::Network,
+                name: "getnetworkinfo",
+                synopsis: "getnetworkinfo",
+                description: "Returns an object containing various state info regarding P2P networking.",
+            },
+            RpcMethod::GetPeerInfo => HelpEntry {
+                category: HelpCategory::Network,
+                name: "getpeerinfo",
+                synopsis: "getpeerinfo",
+                description: "Returns data about each connected network peer as a JSON array of objects.",
+            },
+        }
+    }
+}
+
+const fn str_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = {
+    let mut index = 0;
+    while index < RpcMethod::ALL.len() {
+        let entry = RpcMethod::ALL[index].help();
+        assert!(!entry.name.is_empty());
+        assert!(!entry.synopsis.is_empty());
+        assert!(!entry.description.is_empty());
+        let mut other = 0;
+        while other < index {
+            assert!(!str_eq(RpcMethod::ALL[other].help().name, entry.name));
+            other += 1;
+        }
+        if index > 0 {
+            let previous_category = RpcMethod::ALL[index - 1].help().category;
+            if previous_category as u8 != entry.category as u8 {
+                let mut earlier = 0;
+                while earlier < index {
+                    assert!(RpcMethod::ALL[earlier].help().category as u8 != entry.category as u8);
+                    earlier += 1;
+                }
+            }
+        }
+        index += 1;
+    }
+};
 
 #[derive(Debug)]
 struct CookieFile {
@@ -210,7 +330,7 @@ pub struct PeerInfo {
     address: std::net::SocketAddr,
     services: crate::protocol::ServiceFlags,
     version: i32,
-    subver: Vec<u8>,
+    subver: String,
     conntime: u64,
     time_offset: i64,
     synced_headers: Option<usize>,
@@ -224,15 +344,17 @@ impl PeerInfo {
         version: &crate::protocol::Version,
         conntime: u64,
     ) -> PeerInfo {
-        let conntime_i64 = i64::try_from(conntime).unwrap_or(i64::MAX);
+        let offset = i128::from(version.timestamp()) - i128::from(conntime);
+        let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
+            .expect("clamped offset fits in i64");
         PeerInfo {
             id,
             address,
             services: version.services(),
             version: version.version(),
-            subver: version.user_agent().as_bytes().to_vec(),
+            subver: sanitize_subver(version.user_agent().as_bytes()),
             conntime,
-            time_offset: version.timestamp().saturating_sub(conntime_i64),
+            time_offset,
             synced_headers: None,
             synced_blocks: None,
         }
@@ -243,6 +365,7 @@ impl PeerInfo {
     }
 
     pub fn set_synced_blocks(&mut self, height: usize) {
+        assert!(self.synced_headers.is_some());
         self.synced_blocks = Some(height);
     }
 }
@@ -282,7 +405,9 @@ impl Server {
     }
 
     fn peers(&self) -> Vec<PeerInfo> {
-        (self.peers)()
+        let peers = (self.peers)();
+        assert!(peers.len() <= PEERS_COUNT_MAX);
+        peers
     }
 
     pub fn listen(
@@ -452,56 +577,58 @@ impl Server {
     }
 
     fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+        let Some(method) = RpcMethod::parse(method) else {
+            return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
+        };
         match method {
-            "getblockcount" => {
+            RpcMethod::GetBlockCount => {
                 require_no_params(params)?;
                 Ok(crate::json::Value::unsigned(usize_to_u64(
                     self.chain.block_count(),
                 )))
             }
-            "getbestblockhash" => {
+            RpcMethod::GetBestBlockHash => {
                 require_no_params(params)?;
                 let hash = crate::chain::hash_display(self.chain.best_block_hash()).to_string();
                 Ok(crate::json::Value::String(hash))
             }
-            "getblock" => self.get_block(params),
-            "getblockhash" => self.get_block_hash(params),
-            "getblockheader" => self.get_block_header(params),
-            "getblockchaininfo" => {
+            RpcMethod::GetBlock => self.get_block(params),
+            RpcMethod::GetBlockHash => self.get_block_hash(params),
+            RpcMethod::GetBlockHeader => self.get_block_header(params),
+            RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
                 Ok(self.get_blockchain_info())
             }
-            "getchaintips" => {
+            RpcMethod::GetChainTips => {
                 require_no_params(params)?;
                 Ok(self.get_chain_tips())
             }
-            "getdifficulty" => {
+            RpcMethod::GetDifficulty => {
                 require_no_params(params)?;
                 Ok(self.get_difficulty())
             }
-            "getnetworkinfo" => {
+            RpcMethod::GetNetworkInfo => {
                 require_no_params(params)?;
                 Ok(self.get_network_info())
             }
-            "getconnectioncount" => {
+            RpcMethod::GetConnectionCount => {
                 require_no_params(params)?;
                 Ok(self.get_connection_count())
             }
-            "getpeerinfo" => {
+            RpcMethod::GetPeerInfo => {
                 require_no_params(params)?;
                 Ok(self.get_peer_info())
             }
-            "uptime" => {
+            RpcMethod::Uptime => {
                 require_no_params(params)?;
                 Ok(self.uptime())
             }
-            "help" => self.help(params),
-            "stop" => {
+            RpcMethod::Help => self.help(params),
+            RpcMethod::Stop => {
                 require_no_params(params)?;
                 self.stop.set(true);
                 Ok(crate::json::Value::String(String::from(STOP_RESULT)))
             }
-            _ => Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found")),
         }
     }
 
@@ -571,6 +698,14 @@ impl Server {
                 "Block data has no coinbase input",
             ));
         };
+        if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
+            && usize_to_u64(transactions.len()) != u64::from(tx_count.get())
+        {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data transaction count mismatch",
+            ));
+        }
 
         let stripped_size = block.size_without_witness();
         let size = block.size_with_witness();
@@ -732,38 +867,23 @@ impl Server {
     }
 
     fn get_chain_tips(&self) -> crate::json::Value {
-        let tips = self
-            .chain
-            .chain_tips()
-            .into_iter()
-            .map(|tip| {
-                let status = match tip.status {
-                    crate::chain::ChainTipStatus::Active => "active",
-                    crate::chain::ChainTipStatus::HeadersOnly => "headers-only",
-                };
-                crate::json::Value::Object(vec![
-                    (
-                        String::from("height"),
-                        crate::json::Value::unsigned(usize_to_u64(tip.height)),
-                    ),
-                    (
-                        String::from("hash"),
-                        crate::json::Value::String(
-                            crate::chain::hash_display(tip.hash).to_string(),
-                        ),
-                    ),
-                    (
-                        String::from("branchlen"),
-                        crate::json::Value::unsigned(usize_to_u64(tip.branch_len)),
-                    ),
-                    (
-                        String::from("status"),
-                        crate::json::Value::String(String::from(status)),
-                    ),
-                ])
-            })
-            .collect();
-        crate::json::Value::Array(tips)
+        let tips = self.chain.chain_tips();
+        let mut items = Vec::with_capacity(2);
+        if let Some(headers_only) = tips.headers_only {
+            items.push(chain_tip_json(
+                headers_only.height,
+                headers_only.hash,
+                headers_only.branch_len.get(),
+                "headers-only",
+            ));
+        }
+        items.push(chain_tip_json(
+            tips.active.height,
+            tips.active.hash,
+            0,
+            "active",
+        ));
+        crate::json::Value::Array(items)
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
@@ -867,8 +987,14 @@ impl Server {
             .peers()
             .into_iter()
             .map(|peer| {
-                let synced_headers = peer.synced_headers.map_or(-1, usize_to_i64);
-                let synced_blocks = peer.synced_blocks.map_or(-1, usize_to_i64);
+                let synced_headers = match peer.synced_headers {
+                    Some(height) => crate::json::Value::unsigned(usize_to_u64(height)),
+                    None => crate::json::Value::integer(-1),
+                };
+                let synced_blocks = match peer.synced_blocks {
+                    Some(height) => crate::json::Value::unsigned(usize_to_u64(height)),
+                    None => crate::json::Value::integer(-1),
+                };
                 crate::json::Value::Object(vec![
                     (String::from("id"), crate::json::Value::unsigned(peer.id)),
                     (
@@ -904,17 +1030,11 @@ impl Server {
                     ),
                     (
                         String::from("subver"),
-                        crate::json::Value::String(sanitize_subver(&peer.subver)),
+                        crate::json::Value::String(peer.subver),
                     ),
                     (String::from("inbound"), crate::json::Value::Bool(false)),
-                    (
-                        String::from("synced_headers"),
-                        crate::json::Value::integer(synced_headers),
-                    ),
-                    (
-                        String::from("synced_blocks"),
-                        crate::json::Value::integer(synced_blocks),
-                    ),
+                    (String::from("synced_headers"), synced_headers),
+                    (String::from("synced_blocks"), synced_blocks),
                     (
                         String::from("connection_type"),
                         crate::json::Value::String(String::from("block-relay-only")),
@@ -948,14 +1068,15 @@ impl Server {
         };
         if command.is_empty() {
             let mut out = String::new();
-            let mut current_category = "";
-            for entry in HELP_COMMANDS {
-                if entry.category != current_category {
-                    if !current_category.is_empty() {
+            let mut current_category: Option<HelpCategory> = None;
+            for &method in RpcMethod::ALL {
+                let entry = method.help();
+                if current_category != Some(entry.category) {
+                    if current_category.is_some() {
                         out.push('\n');
                     }
-                    current_category = entry.category;
-                    let written = writeln!(out, "== {current_category} ==");
+                    current_category = Some(entry.category);
+                    let written = writeln!(out, "== {} ==", entry.category.title());
                     assert!(written.is_ok());
                 }
                 let written = writeln!(out, "{}", entry.synopsis);
@@ -966,7 +1087,8 @@ impl Server {
             }
             return Ok(crate::json::Value::String(out));
         }
-        if let Some(entry) = HELP_COMMANDS.iter().find(|entry| entry.name == command) {
+        if let Some(method) = RpcMethod::parse(command) {
+            let entry = method.help();
             return Ok(crate::json::Value::String(format!(
                 "{}\n\n{}",
                 entry.synopsis, entry.description
@@ -1100,19 +1222,42 @@ fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Va
     fields
 }
 
-fn usize_to_u64(value: usize) -> u64 {
-    const _: () = assert!(size_of::<usize>() <= size_of::<u64>());
-    value as u64
+fn chain_tip_json(
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+    branch_len: usize,
+    status: &'static str,
+) -> crate::json::Value {
+    crate::json::Value::Object(vec![
+        (
+            String::from("height"),
+            crate::json::Value::unsigned(usize_to_u64(height)),
+        ),
+        (
+            String::from("hash"),
+            crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
+        ),
+        (
+            String::from("branchlen"),
+            crate::json::Value::unsigned(usize_to_u64(branch_len)),
+        ),
+        (
+            String::from("status"),
+            crate::json::Value::String(String::from(status)),
+        ),
+    ])
 }
 
-fn usize_to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
+fn usize_to_u64(value: usize) -> u64 {
+    const _: () = assert!(size_of::<usize>() <= size_of::<u64>());
+    u64::try_from(value).expect("usize fits in u64")
 }
 
 fn service_flag_names_json(services: crate::protocol::ServiceFlags) -> crate::json::Value {
     let bits = services.bits();
-    let mut names = Vec::new();
-    for bit in 0_u32..64 {
+    let count = usize::try_from(bits.count_ones()).expect("u32 fits in usize");
+    let mut names = Vec::with_capacity(count);
+    for bit in 0_u32..u64::BITS {
         if bits & (1_u64 << bit) != 0 {
             let name = match bit {
                 0 => String::from("NETWORK"),
@@ -1126,10 +1271,12 @@ fn service_flag_names_json(services: crate::protocol::ServiceFlags) -> crate::js
             names.push(crate::json::Value::String(name));
         }
     }
+    assert_eq!(names.len(), count);
     crate::json::Value::Array(names)
 }
 
 fn sanitize_subver(bytes: &[u8]) -> String {
+    assert!(bytes.len() <= crate::protocol::USER_AGENT_LENGTH_MAX);
     let mut out = String::with_capacity(bytes.len());
     for &byte in bytes {
         if matches!(
@@ -1153,18 +1300,12 @@ fn sanitize_subver(bytes: &[u8]) -> String {
             out.push(char::from(byte));
         }
     }
+    assert!(out.len() <= bytes.len());
     out
 }
 
 fn ip_network_name(ip: std::net::IpAddr) -> &'static str {
-    let ip = match ip {
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(v6),
-        },
-        v4 => v4,
-    };
-    match ip {
+    match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => {
             if ipv4_is_routable(v4) {
                 "ipv4"
@@ -1371,6 +1512,7 @@ fn take_params<const N: usize>(
     params: Params,
     names: &[&[&str]; N],
 ) -> Result<[Option<crate::json::Value>; N], RpcError> {
+    assert!(names.iter().all(|aliases| !aliases.is_empty()));
     let mut slots: [Option<crate::json::Value>; N] = std::array::from_fn(|_| None);
     match params {
         Params::Positional(values) => {
@@ -1392,6 +1534,7 @@ fn take_params<const N: usize>(
                         format!("Unknown named parameter {key}"),
                     ));
                 };
+                assert!(index < N);
                 if slots[index].is_some() {
                     return Err(RpcError::new(
                         RPC_INVALID_PARAMETER,
@@ -3355,7 +3498,8 @@ mod tests {
         assert!(!help_text.ends_with('\n'));
         assert!(help_text.contains("\n\n== Control ==\n"), "{help_text:?}");
         assert!(help_text.contains("\n\n== Network ==\n"), "{help_text:?}");
-        for entry in super::HELP_COMMANDS {
+        for &method in super::RpcMethod::ALL {
+            let entry = method.help();
             assert!(help_text.contains(entry.synopsis), "{}", entry.name);
             let single = call(&format!(
                 r#"{{"jsonrpc":"2.0","id":9,"method":"help","params":["{}"]}}"#,
@@ -3366,7 +3510,7 @@ mod tests {
                 single_text,
                 format!("{}\n\n{}", entry.synopsis, entry.description)
             );
-            if entry.name != "stop" {
+            if method != super::RpcMethod::Stop {
                 let probe = call(&format!(
                     r#"{{"jsonrpc":"2.0","id":10,"method":"{}","params":[]}}"#,
                     entry.name
@@ -3427,8 +3571,23 @@ mod tests {
         assert_eq!(super::client_version(31, 1, 2), 310_102);
         assert_eq!(super::client_version(0, 1, 0), 100);
         assert_eq!(super::CLIENT_VERSION, 100);
-        assert_eq!(super::usize_to_i64(0), 0);
-        assert_eq!(super::usize_to_i64(42), 42);
+
+        let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let version = crate::protocol::Version {
+            version: 70016,
+            services: crate::protocol::ServiceFlags::NONE,
+            timestamp: 10,
+            addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr),
+            addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr),
+            nonce: 1,
+            user_agent: crate::protocol::UserAgent::try_from(b"/test/".to_vec()).unwrap(),
+            start_height: 0,
+            relay: false,
+        };
+        assert_eq!(
+            super::PeerInfo::outbound(0, addr, &version, u64::MAX).time_offset,
+            i64::MIN
+        );
 
         assert_eq!(
             super::sanitize_subver(b"azAZ09 .,;-_/:?@()\"\\\x00\x7f\x80!#$%&*+=[]{}|<>~`^"),

@@ -387,23 +387,33 @@ impl std::fmt::Display for End {
 
 struct ActivePeer<'a>(&'a std::cell::RefCell<Option<elo::rpc::PeerInfo>>);
 
-impl ActivePeer<'_> {
+impl<'a> ActivePeer<'a> {
+    fn new(
+        slot: &'a std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
+        info: elo::rpc::PeerInfo,
+    ) -> ActivePeer<'a> {
+        let previous = slot.borrow_mut().replace(info);
+        assert!(previous.is_none());
+        ActivePeer(slot)
+    }
+
     fn set_synced_headers(&self, height: usize) {
-        if let Some(info) = self.0.borrow_mut().as_mut() {
-            info.set_synced_headers(height);
-        }
+        let mut guard = self.0.borrow_mut();
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.set_synced_headers(height);
     }
 
     fn set_synced_blocks(&self, height: usize) {
-        if let Some(info) = self.0.borrow_mut().as_mut() {
-            info.set_synced_blocks(height);
-        }
+        let mut guard = self.0.borrow_mut();
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.set_synced_blocks(height);
     }
 }
 
 impl Drop for ActivePeer<'_> {
     fn drop(&mut self) {
-        *self.0.borrow_mut() = None;
+        let previous = self.0.borrow_mut().take();
+        assert!(previous.is_some());
     }
 }
 
@@ -424,13 +434,10 @@ async fn dial(
     let address = connection.address();
     let peer_id = *next_peer_id;
     *next_peer_id = next_peer_id.saturating_add(1);
-    *peer.borrow_mut() = Some(elo::rpc::PeerInfo::outbound(
-        peer_id,
-        address,
-        &version,
-        clock(),
-    ));
-    let active_peer = ActivePeer(peer);
+    let active_peer = ActivePeer::new(
+        peer,
+        elo::rpc::PeerInfo::outbound(peer_id, address, &version, clock()),
+    );
     log(&elo::logging::Event::Version {
         peer: address,
         version: &version,

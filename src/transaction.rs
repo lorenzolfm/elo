@@ -371,16 +371,8 @@ impl Witness {
     }
 
     pub(crate) fn reserved_value(&self) -> Option<[u8; 32]> {
-        match &self.0 {
-            WitnessStack::NonEmpty { count, bytes } if count.get() == 1 => match bytes.as_slice() {
-                [32, value @ ..] => {
-                    assert_eq!(value.len(), 32);
-                    value.try_into().ok()
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        self.single_item()
+            .and_then(|item| <[u8; 32]>::try_from(item).ok())
     }
 
     pub(crate) fn single_item(&self) -> Option<&[u8]> {
@@ -391,10 +383,9 @@ impl Witness {
             return None;
         }
         let mut input = bytes.as_slice();
-        let item = crate::serialize::read_bytes(&mut input).ok()?;
-        if !input.is_empty() {
-            return None;
-        }
+        let item = crate::serialize::read_bytes(&mut input)
+            .expect("WitnessStack::NonEmpty holds count valid items");
+        assert!(input.is_empty());
         Some(item)
     }
 

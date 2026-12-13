@@ -110,17 +110,22 @@ impl AssumeValidState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChainTipStatus {
-    Active,
-    HeadersOnly,
+pub(crate) struct ActiveChainTip {
+    pub(crate) height: usize,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ChainTip {
+pub(crate) struct HeadersOnlyChainTip {
     pub(crate) height: usize,
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
-    pub(crate) branch_len: usize,
-    pub(crate) status: ChainTipStatus,
+    pub(crate) branch_len: std::num::NonZeroUsize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChainTips {
+    pub(crate) headers_only: Option<HeadersOnlyChainTip>,
+    pub(crate) active: ActiveChainTip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,7 +511,7 @@ impl ChainView {
         self.inner.borrow().blockchain_info()
     }
 
-    pub(crate) fn chain_tips(&self) -> Vec<ChainTip> {
+    pub(crate) fn chain_tips(&self) -> ChainTips {
         self.inner.borrow().chain_tips()
     }
 
@@ -1542,26 +1547,30 @@ impl ChainInner {
         }
     }
 
-    fn chain_tips(&self) -> Vec<ChainTip> {
+    fn chain_tips(&self) -> ChainTips {
         let blocks = self.connected_height();
         let headers = self.below_tip.len();
         assert!(blocks <= headers);
-        let mut tips = Vec::with_capacity(2);
-        if headers > blocks {
-            tips.push(ChainTip {
+        let headers_only =
+            std::num::NonZeroUsize::new(headers - blocks).map(|branch_len| HeadersOnlyChainTip {
                 height: headers,
                 hash: self.tip.hash(),
-                branch_len: headers - blocks,
-                status: ChainTipStatus::HeadersOnly,
+                branch_len,
             });
-        }
-        tips.push(ChainTip {
+        let active = ActiveChainTip {
             height: blocks,
             hash: self.header_at(blocks).hash(),
-            branch_len: 0,
-            status: ChainTipStatus::Active,
-        });
-        tips
+        };
+        if let Some(headers_only) = headers_only {
+            assert_eq!(
+                headers_only.height,
+                active.height + headers_only.branch_len.get()
+            );
+        }
+        ChainTips {
+            headers_only,
+            active,
+        }
     }
 
     fn read_block(
@@ -1571,21 +1580,33 @@ impl ChainInner {
         let info = self
             .header_info(hash)
             .ok_or(ReadStoredBlockError::NotFound)?;
+        assert_eq!(info.hash, hash);
         let Some(store) = &self.store else {
             return Err(ReadStoredBlockError::NoDatadir);
         };
+        assert_eq!(store.blocks_height(), self.connected_height());
         let Some(height) = std::num::NonZeroUsize::new(info.height) else {
             return Err(ReadStoredBlockError::NotStored);
         };
         if height.get() > store.blocks_height() {
             return Err(ReadStoredBlockError::NotStored);
         }
-        match store.read_block(height) {
-            Ok(raw) => Ok((info, raw)),
+        assert!(matches!(info.status, HeaderStatus::Connected { .. }));
+        let raw = match store.read_block(height) {
+            Ok(raw) => raw,
             Err(
                 crate::storage::ReadBlockError::Corrupt | crate::storage::ReadBlockError::Io(_),
-            ) => Err(ReadStoredBlockError::ReadFailed),
+            ) => return Err(ReadStoredBlockError::ReadFailed),
+        };
+        let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>() else {
+            return Err(ReadStoredBlockError::ReadFailed);
+        };
+        let mut header_input = raw_header.as_slice();
+        if crate::serialize::Decode::decode(&mut header_input) != Ok(info.header) {
+            return Err(ReadStoredBlockError::ReadFailed);
         }
+        assert!(header_input.is_empty());
+        Ok((info, raw))
     }
 }
 
