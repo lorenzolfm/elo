@@ -244,6 +244,13 @@ nix flake check    # every CI gate: build, clippy, tests, rustfmt, no comments, 
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
+To audit dependencies in both lockfiles against the live RustSec advisory database:
+
+```sh
+nix develop -c cargo audit --deny yanked --file Cargo.lock
+nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
+```
+
 ## Image
 
 Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main` and

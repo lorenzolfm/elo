@@ -357,7 +357,7 @@
         };
 
         devShells.default = craneLibDev.devShell {
-          packages = [pkgs.cargo-nextest pkgs.cargo-fuzz pkgs.cargo-mutants];
+          packages = [pkgs.cargo-nextest pkgs.cargo-fuzz pkgs.cargo-mutants pkgs.cargo-audit];
           BITCOIND = bitcoind;
           BITCOIN_CLI = bitcoinCli;
         };
