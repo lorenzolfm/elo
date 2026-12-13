@@ -1326,14 +1326,14 @@ pub(crate) struct BlockMeta {
     pub(crate) undo_digest: [u8; DIGEST_SIZE],
 }
 
-fn block_out_range_from_meta(meta: &BlockMeta) -> crate::swiftsync::BlockOutRange {
-    let out_count =
-        std::num::NonZeroU32::new(meta.out_count).expect("stored block meta has nonzero out_count");
-    crate::swiftsync::BlockOutRange::new(meta.first_out_num, out_count)
-        .expect("stored block meta out range is valid")
-}
-
 impl BlockMeta {
+    pub(crate) fn out_range(&self) -> crate::swiftsync::BlockOutRange {
+        let out_count = std::num::NonZeroU32::new(self.out_count)
+            .expect("stored block meta has nonzero out_count");
+        crate::swiftsync::BlockOutRange::new(self.first_out_num, out_count)
+            .expect("stored block meta out range is valid")
+    }
+
     fn encode_into(&self, out: &mut [u8]) {
         assert_eq!(out.len(), BLOCK_META_ROW_SIZE);
         assert!(self.blk_len >= BLOCK_RAW_SIZE_MIN);
@@ -4285,28 +4285,34 @@ impl HeaderStore {
         assert!(stop_height <= self.staged_blocks_height());
         let mut ranges = Vec::with_capacity(stop_height);
         let committed_wanted = stop_height.min(self.blocks_height());
-        let full_count = (self.blocks.meta_full_sectors as usize) * BLOCK_METAS_PER_SECTOR;
+        let full_sectors = usize::try_from(self.blocks.meta_full_sectors)
+            .expect("meta full sectors fits in usize");
+        let full_count = full_sectors
+            .checked_mul(BLOCK_METAS_PER_SECTOR)
+            .expect("full meta count fits in usize");
         let from_full_sectors = committed_wanted.min(full_count);
         let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
         for sector_index in 0..sectors_needed {
-            let metas = self.read_meta_sector(sector_index as u64)?;
+            let sector_index_u64 = u64::try_from(sector_index).expect("usize fits in u64");
+            let metas = self.read_meta_sector(sector_index_u64)?;
             let remaining = from_full_sectors - ranges.len();
             let take = remaining.min(metas.len());
             for meta in &metas[..take] {
-                ranges.push(block_out_range_from_meta(meta));
+                ranges.push(meta.out_range());
             }
         }
         assert_eq!(ranges.len(), from_full_sectors);
         let from_tail = committed_wanted - from_full_sectors;
         for meta in &self.block_meta_tail[..from_tail] {
-            ranges.push(block_out_range_from_meta(meta));
+            ranges.push(meta.out_range());
         }
         assert_eq!(ranges.len(), committed_wanted);
         let from_staged = stop_height - committed_wanted;
         for meta in &self.staged.metas[..from_staged] {
-            ranges.push(block_out_range_from_meta(meta));
+            ranges.push(meta.out_range());
         }
         assert_eq!(ranges.len(), stop_height);
+        assert!(ranges.last().map_or(0, |range| range.end_out_num()) <= self.staged_next_out_num());
         Ok(ranges)
     }
 

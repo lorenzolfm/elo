@@ -255,23 +255,32 @@ impl StoreState {
 struct DisconnectStep {
     decoded: crate::utxo::DecodedBlockDisconnect,
     prev_hash: bitcoin_hashes::sha256d::Hash,
-    first_out_num: u64,
-    out_count: u32,
+    out_range: crate::swiftsync::BlockOutRange,
     block_work: crate::pow::Work,
 }
 
 impl DisconnectStep {
     fn to_bitset_disconnect(&self) -> crate::utxo::BitsetDisconnect {
+        let expected_removed_unspent =
+            u64::try_from(self.decoded.created.len() + self.decoded.overwritten.len())
+                .expect("block output count fits in u64");
+        assert!(expected_removed_unspent <= u64::from(self.out_range.out_count().get()));
+        let first_out_num = self.out_range.first_out_num();
+        let restored_out_nums: Vec<crate::utxo_forest::OutNum> = self
+            .decoded
+            .spent
+            .iter()
+            .chain(&self.decoded.overwritten)
+            .map(|(_, coin)| {
+                let out_num = coin.out_num();
+                assert!(out_num.get() < first_out_num);
+                out_num
+            })
+            .collect();
         crate::utxo::BitsetDisconnect {
-            first_out_num: self.first_out_num,
-            out_count: self.out_count,
-            restored_out_nums: self
-                .decoded
-                .spent
-                .iter()
-                .chain(&self.decoded.overwritten)
-                .map(|(_, coin)| coin.out_num())
-                .collect(),
+            out_range: self.out_range,
+            expected_removed_unspent,
+            restored_out_nums,
         }
     }
 }
@@ -504,7 +513,7 @@ enum ReorgAction {
     ToCommitted {
         committed_coins: u64,
         committed_next_out: u64,
-        bitset_disconnects: Vec<crate::utxo::BitsetDisconnect>,
+        bitset_reorg: crate::utxo::BitsetReorg,
     },
     Staged {
         steps: Vec<DisconnectStep>,
@@ -517,7 +526,7 @@ enum ReorgAction {
         new_coins_count: u64,
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
-        bitset_disconnects: Vec<crate::utxo::BitsetDisconnect>,
+        bitset_reorg: crate::utxo::BitsetReorg,
     },
 }
 
@@ -1794,16 +1803,19 @@ impl ChainInner {
             } else {
                 match fork_height.cmp(&committed_height) {
                     std::cmp::Ordering::Equal => {
-                        let bitset_disconnects =
-                            if fork_height > 0 && self.utxo.spent_bitset().is_some() {
-                                self.read_disconnect_steps(current_height, fork_height)
-                                    .map_err(ExtendError::Storage)?
-                                    .iter()
-                                    .map(DisconnectStep::to_bitset_disconnect)
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
+                        let bitset_reorg = if fork_height == 0 {
+                            crate::utxo::BitsetReorg::ResetToGenesis
+                        } else if self.utxo.spent_bitset().is_some() {
+                            let steps = self
+                                .read_disconnect_steps(current_height, fork_height)
+                                .map_err(ExtendError::Storage)?
+                                .iter()
+                                .map(DisconnectStep::to_bitset_disconnect)
+                                .collect();
+                            crate::utxo::BitsetReorg::Disconnect(steps)
+                        } else {
+                            crate::utxo::BitsetReorg::Untracked
+                        };
                         let StoreState::Persistent(store) = &self.store else {
                             unreachable!("committed_height implies persistent store");
                         };
@@ -1811,7 +1823,7 @@ impl ChainInner {
                             ReorgAction::ToCommitted {
                                 committed_coins: store.utxo_checkpoint().coins_count,
                                 committed_next_out: store.next_out_num(),
-                                bitset_disconnects,
+                                bitset_reorg,
                             },
                             None,
                         )
@@ -1854,18 +1866,20 @@ impl ChainInner {
                             let mut new_coins_count = self.utxo.coins_count();
                             let mut new_next_out_num = self.utxo.next_out_num();
                             let mut disconnected_work = crate::pow::Work::ZERO;
-                            let mut bitset_disconnects =
-                                Vec::with_capacity(current_height - fork_height);
+                            let mut bitset_reorg = if self.utxo.spent_bitset().is_some() {
+                                crate::utxo::BitsetReorg::Disconnect(Vec::with_capacity(
+                                    current_height - fork_height,
+                                ))
+                            } else {
+                                crate::utxo::BitsetReorg::Untracked
+                            };
                             for prev_height in (fork_height..current_height).rev() {
                                 let height_nz =
                                     std::num::NonZeroUsize::MIN.saturating_add(prev_height);
                                 let step = self
                                     .read_disconnect_step(height_nz)
                                     .map_err(ExtendError::Storage)?;
-                                assert_eq!(
-                                    step.first_out_num.checked_add(u64::from(step.out_count)),
-                                    Some(new_next_out_num)
-                                );
+                                assert_eq!(step.out_range.end_out_num(), new_next_out_num);
                                 const { assert!(usize::BITS <= u64::BITS) };
                                 let created_count = step.decoded.created.len() as u64;
                                 let spent_count = step.decoded.spent.len() as u64;
@@ -1883,11 +1897,13 @@ impl ChainInner {
                                     ));
                                 };
                                 new_coins_count = updated;
-                                new_next_out_num = step.first_out_num;
+                                new_next_out_num = step.out_range.first_out_num();
                                 disconnected_work =
                                     disconnected_work.saturating_add(step.block_work);
-                                if self.utxo.spent_bitset().is_some() {
-                                    bitset_disconnects.push(step.to_bitset_disconnect());
+                                if let crate::utxo::BitsetReorg::Disconnect(steps) =
+                                    &mut bitset_reorg
+                                {
+                                    steps.push(step.to_bitset_disconnect());
                                 }
                                 temp_nursery.disconnect_undo_delta(
                                     &step.decoded.created,
@@ -1929,7 +1945,7 @@ impl ChainInner {
                                     new_coins_count,
                                     new_next_out_num,
                                     disconnected_work,
-                                    bitset_disconnects,
+                                    bitset_reorg,
                                 },
                                 Some(new_utxo),
                             )
@@ -2114,7 +2130,7 @@ impl ChainInner {
                     ReorgAction::ToCommitted {
                         committed_coins,
                         committed_next_out,
-                        bitset_disconnects,
+                        bitset_reorg,
                     } => {
                         if let StoreState::Persistent(store) = &self.store {
                             assert_eq!(store.staged_blocks_height(), validated.fork_height);
@@ -2126,7 +2142,7 @@ impl ChainInner {
                             fork_hash,
                             committed_coins,
                             committed_next_out,
-                            &bitset_disconnects,
+                            bitset_reorg,
                         );
                         self.connected_work = validated.work_at_fork;
                         self.truncate_connected_tx_counts(validated.fork_height + 1);
@@ -2146,7 +2162,13 @@ impl ChainInner {
                             self.utxo.clear_forest_nursery();
                         }
                         let genesis_hash = self.network().genesis().hash();
-                        self.utxo.set_tip_after_reorg(0, genesis_hash, 0, 0, &[]);
+                        self.utxo.set_tip_after_reorg(
+                            0,
+                            genesis_hash,
+                            0,
+                            0,
+                            crate::utxo::BitsetReorg::ResetToGenesis,
+                        );
                         self.connected_work = self.work_at(0);
                         self.truncate_connected_tx_counts(1);
                     }
@@ -2155,7 +2177,7 @@ impl ChainInner {
                         new_coins_count,
                         new_next_out_num,
                         disconnected_work,
-                        bitset_disconnects,
+                        bitset_reorg,
                     } => {
                         if let Some(flush) = prepared_flush
                             && let Some(forest) = self.utxo.forest_mut()
@@ -2172,7 +2194,7 @@ impl ChainInner {
                             fork_hash,
                             new_coins_count,
                             new_next_out_num,
-                            &bitset_disconnects,
+                            bitset_reorg,
                         );
                         self.connected_work = self.connected_work.minus(disconnected_work);
                         self.truncate_connected_tx_counts(validated.fork_height + 1);
@@ -2513,40 +2535,43 @@ impl ChainInner {
                 connected,
             });
         }
-        let ranges = match &self.store {
-            StoreState::Memory => self
-                .utxo
-                .nursery_block_out_ranges()
-                .expect("in-memory chain uses NurseryOnly backend"),
+        crate::swiftsync::check_hintsfile_height(height).map_err(ProduceHintsError::Hintsfile)?;
+        match &self.store {
+            StoreState::Memory => {
+                let (bitset, ranges) = self
+                    .utxo
+                    .nursery_bitset_and_out_ranges()
+                    .expect("in-memory chain uses NurseryOnly backend");
+                assert_eq!(ranges.len(), height);
+                crate::swiftsync::Hintsfile::from_spent_bitset(bitset, &ranges)
+                    .map_err(ProduceHintsError::Hintsfile)
+            }
             StoreState::Persistent(store) => {
                 assert_eq!(store.staged_blocks_height(), connected);
                 assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
-                store
+                let ranges = store
                     .block_out_ranges(height)
                     .map_err(|error| match error {
                         crate::storage::ReadBlockError::Io(io) => ProduceHintsError::Storage(io),
                         crate::storage::ReadBlockError::Corrupt => {
                             ProduceHintsError::CorruptBlockMeta
                         }
-                    })?
+                    })?;
+                assert_eq!(ranges.len(), height);
+                match self.utxo.spent_bitset() {
+                    Some(bitset) => crate::swiftsync::Hintsfile::from_spent_bitset(bitset, &ranges)
+                        .map_err(ProduceHintsError::Hintsfile),
+                    None => {
+                        let rebuilt = self
+                            .utxo
+                            .rebuild_spent_bitset(store.storage())
+                            .map_err(ProduceHintsError::Storage)?;
+                        crate::swiftsync::Hintsfile::from_spent_bitset(&rebuilt, &ranges)
+                            .map_err(ProduceHintsError::Hintsfile)
+                    }
+                }
             }
             StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
-        };
-        assert_eq!(ranges.len(), height);
-        match self.utxo.spent_bitset() {
-            Some(bitset) => crate::swiftsync::Hintsfile::from_spent_bitset(bitset, &ranges)
-                .map_err(ProduceHintsError::Hintsfile),
-            None => {
-                let StoreState::Persistent(store) = &self.store else {
-                    unreachable!("in-memory chain always tracks spent bitset");
-                };
-                let rebuilt = self
-                    .utxo
-                    .rebuild_spent_bitset(store.storage())
-                    .map_err(ProduceHintsError::Storage)?;
-                crate::swiftsync::Hintsfile::from_spent_bitset(&rebuilt, &ranges)
-                    .map_err(ProduceHintsError::Hintsfile)
-            }
         }
     }
 
@@ -2966,13 +2991,13 @@ impl ChainInner {
                 &io,
             ));
         };
+        assert_eq!(meta.out_count, checked.outputs_count());
         let prev_hash = self.header_at(height - 1).hash();
         let block_work = self.stored_work(self.header_at(height));
         Ok(DisconnectStep {
             decoded,
             prev_hash,
-            first_out_num: meta.first_out_num,
-            out_count: meta.out_count,
+            out_range: meta.out_range(),
             block_work,
         })
     }
@@ -2994,12 +3019,8 @@ impl ChainInner {
 
     fn apply_staged_disconnects(&mut self, steps: &[DisconnectStep]) {
         for step in steps {
-            self.utxo.disconnect_decoded_in_nursery(
-                &step.decoded,
-                step.prev_hash,
-                step.first_out_num,
-                step.out_count,
-            );
+            self.utxo
+                .disconnect_decoded_in_nursery(&step.decoded, step.prev_hash, step.out_range);
             self.connected_work = self.connected_work.minus(step.block_work);
         }
         self.truncate_connected_tx_counts(self.utxo.height() + 1);
@@ -9090,6 +9111,94 @@ mod tests {
                     Ok(expected_fork_hints.clone())
                 );
 
+                let bad_reopened_107 = make_block(
+                    107,
+                    alt_106.header,
+                    408,
+                    vec![op_true(5_000_000_000)],
+                    vec![spend_tx(vec![(cb1_txid, 0)], vec![op_true(1_000)])],
+                );
+                let mut reopened_for_rollback = super::Chain::open_with_storage(
+                    network,
+                    Box::new(crate::storage::test_support::SharedSimStorage::new(
+                        reopened_disk.clone(),
+                    )),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+                reopened_for_rollback
+                    .extend(
+                        crate::fixtures::headers_batch(&[alt_106.header, bad_reopened_107.header]),
+                        crate::fixtures::CLOCK,
+                    )
+                    .unwrap();
+                let c_alt_106 = decode_checked(&reopened_for_rollback, 106, &alt_106);
+                let c_bad_107 = decode_checked(&reopened_for_rollback, 107, &bad_reopened_107);
+                assert_eq!(
+                    reopened_for_rollback.connect_blocks(&c_alt_106, &[&c_bad_107]),
+                    Err(crate::utxo::ConnectError::MissingInputs)
+                );
+                assert_eq!(reopened_for_rollback.connected_height(), 105);
+                assert_eq!(
+                    reopened_for_rollback.produce_hintsfile(105),
+                    Ok(expected_fork_hints.clone())
+                );
+
+                let below_105 = make_block(
+                    105,
+                    fork_tail[2].header,
+                    505,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                let below_106 = make_block(
+                    106,
+                    below_105.header,
+                    506,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                let below_107 = make_block(
+                    107,
+                    below_106.header,
+                    507,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                let below_108 = make_block(
+                    108,
+                    below_107.header,
+                    508,
+                    vec![op_true(5_000_000_000)],
+                    Vec::new(),
+                );
+                let below_committed = reopened
+                    .extend_on_locator(
+                        crate::fixtures::headers_batch(&[
+                            below_105.header,
+                            below_106.header,
+                            below_107.header,
+                            below_108.header,
+                        ]),
+                        crate::fixtures::CLOCK,
+                        crate::pow::Work::ZERO,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    below_committed,
+                    Some(super::Extended::Reorged {
+                        full: false,
+                        fork_height: 104,
+                    })
+                );
+                assert_eq!(reopened.connected_height(), 104);
+                assert_eq!(reopened.with_spent_bitset(|b| b.len()), None);
+                let fresh_fork_104 = sync_fresh(&fork_tail[..3]);
+                assert_eq!(
+                    reopened.produce_hintsfile(104),
+                    fresh_fork_104.produce_hintsfile(104)
+                );
+
                 let mut corrupt_meta_disk = reopened_disk.clone();
                 corrupt_meta_disk.corrupt_bit(crate::storage::FileId::BlockMeta, 10, 0);
                 let corrupt_meta_chain = super::Chain::open_with_storage(
@@ -9195,6 +9304,50 @@ mod tests {
             assert_eq!(reset_chain.connected_height(), 0);
             assert_eq!(reset_chain.with_spent_bitset(|b| b.len()), Some(0));
             assert_eq!(reset_chain.produce_hintsfile(0).unwrap().stop_height(), 0);
+        }
+
+        {
+            let dummy_key = |byte: u8| {
+                crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([byte; 32]),
+                    vout: 0,
+                })
+                .unwrap()
+            };
+            let dummy_coin = |out_num: u64| {
+                crate::utxo_forest::ForestCoin::new(
+                    crate::transaction::Amount::from_satoshis(1).unwrap(),
+                    crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                    std::num::NonZeroU32::MIN,
+                    false,
+                    crate::utxo_forest::OutNum::new(out_num).unwrap(),
+                )
+            };
+            let step = super::DisconnectStep {
+                decoded: crate::utxo::DecodedBlockDisconnect {
+                    block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+                    created: vec![dummy_key(1), dummy_key(2)],
+                    spent: vec![(dummy_key(3), dummy_coin(4))],
+                    overwritten: vec![(dummy_key(5), dummy_coin(6))],
+                },
+                prev_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]),
+                out_range: crate::swiftsync::BlockOutRange::new(
+                    10,
+                    std::num::NonZeroU32::new(3).unwrap(),
+                )
+                .unwrap(),
+                block_work: crate::pow::Work::ZERO,
+            };
+            let disconnect = step.to_bitset_disconnect();
+            assert_eq!(disconnect.out_range, step.out_range);
+            assert_eq!(disconnect.expected_removed_unspent, 3);
+            assert_eq!(
+                disconnect.restored_out_nums,
+                vec![
+                    crate::utxo_forest::OutNum::new(4).unwrap(),
+                    crate::utxo_forest::OutNum::new(6).unwrap(),
+                ]
+            );
         }
 
         let io = std::io::Error::other("read failed");

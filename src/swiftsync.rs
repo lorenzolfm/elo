@@ -20,6 +20,8 @@ const SPENT_BITSET_PAGE_WORDS: usize = 512;
 
 const SPENT_BITSET_PAGE_BITS: usize = SPENT_BITSET_PAGE_WORDS * (u64::BITS as usize);
 
+const SPENT_BITSET_PAGE_BITS_U32: u32 = SPENT_BITSET_PAGE_BITS as u32;
+
 const SPENT_BITSET_PAGE_BITS_U64: u64 = SPENT_BITSET_PAGE_BITS as u64;
 
 const _: () = assert!(HINTSFILE_HEADER_SIZE == HINTSFILE_MAGIC.len() + 1 + size_of::<u32>());
@@ -28,7 +30,7 @@ const _: () = assert!(ELIAS_FANO_COUNT_MAX <= (usize::MAX / 3) / 64);
 const _: () = assert!(ELIAS_FANO_LOW_WIDTH_MAX < u64::BITS);
 const _: () = assert!(SPENT_BITSET_PAGE_WORDS * size_of::<u64>() == 4096);
 const _: () = assert!(SPENT_BITSET_PAGE_BITS == 32_768);
-const _: () = assert!(SPENT_BITSET_PAGE_BITS <= u32::MAX as usize);
+const _: () = assert!(SPENT_BITSET_PAGE_BITS_U32 as usize == SPENT_BITSET_PAGE_BITS);
 
 const SNAPSHOT_MAGIC: [u8; 5] = *b"utxo\xff";
 
@@ -770,12 +772,33 @@ impl BlockOutRange {
     pub fn out_count(self) -> std::num::NonZeroU32 {
         self.out_count
     }
+
+    pub fn end_out_num(self) -> u64 {
+        let end = self
+            .first_out_num
+            .checked_add(u64::from(self.out_count.get()))
+            .expect("validated block out range fits in u64");
+        assert!(end <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        end
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageSpend {
+    Retained,
+    Evict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageTruncate {
+    Retained { removed: u32 },
+    Evict { removed: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BitsetPage {
     words: [u64; SPENT_BITSET_PAGE_WORDS],
-    unspent_count: u32,
+    unspent_count: std::num::NonZeroU32,
 }
 
 impl BitsetPage {
@@ -783,7 +806,7 @@ impl BitsetPage {
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
         let mut page = Box::new(BitsetPage {
             words: [u64::MAX; SPENT_BITSET_PAGE_WORDS],
-            unspent_count: 1,
+            unspent_count: std::num::NonZeroU32::MIN,
         });
         page.words[local_bit / 64] &= !(1u64 << (local_bit % 64));
         assert!(!page.is_spent(local_bit));
@@ -795,14 +818,19 @@ impl BitsetPage {
         (self.words[local_bit / 64] & (1u64 << (local_bit % 64))) != 0
     }
 
-    fn mark_spent(&mut self, local_bit: usize) {
+    fn mark_spent(&mut self, local_bit: usize) -> PageSpend {
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
         let mask = 1u64 << (local_bit % 64);
         let word = &mut self.words[local_bit / 64];
         assert_eq!(*word & mask, 0);
         *word |= mask;
-        assert!(self.unspent_count >= 1);
-        self.unspent_count -= 1;
+        match std::num::NonZeroU32::new(self.unspent_count.get() - 1) {
+            Some(remaining) => {
+                self.unspent_count = remaining;
+                PageSpend::Retained
+            }
+            None => PageSpend::Evict,
+        }
     }
 
     fn mark_unspent(&mut self, local_bit: usize) {
@@ -811,11 +839,15 @@ impl BitsetPage {
         let word = &mut self.words[local_bit / 64];
         assert_ne!(*word & mask, 0);
         *word &= !mask;
-        self.unspent_count += 1;
-        assert!(self.unspent_count <= SPENT_BITSET_PAGE_BITS as u32);
+        let next = self
+            .unspent_count
+            .checked_add(1)
+            .expect("page unspent count fits in u32");
+        assert!(next.get() <= SPENT_BITSET_PAGE_BITS_U32);
+        self.unspent_count = next;
     }
 
-    fn truncate_from(&mut self, local_bit: usize) -> u32 {
+    fn truncate_from(&mut self, local_bit: usize) -> PageTruncate {
         assert!(local_bit >= 1);
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
         let start_word = local_bit / 64;
@@ -828,9 +860,14 @@ impl BitsetPage {
             removed += (!*word).count_ones();
             *word = u64::MAX;
         }
-        assert!(removed <= self.unspent_count);
-        self.unspent_count -= removed;
-        removed
+        assert!(removed <= self.unspent_count.get());
+        match std::num::NonZeroU32::new(self.unspent_count.get() - removed) {
+            Some(remaining) => {
+                self.unspent_count = remaining;
+                PageTruncate::Retained { removed }
+            }
+            None => PageTruncate::Evict { removed },
+        }
     }
 }
 
@@ -918,9 +955,11 @@ impl SpentBitset {
         else {
             panic!("cannot mark already-spent output as spent");
         };
-        entry.get_mut().mark_spent(local_bit);
-        if entry.get().unspent_count == 0 {
-            entry.remove();
+        match entry.get_mut().mark_spent(local_bit) {
+            PageSpend::Retained => {}
+            PageSpend::Evict => {
+                entry.remove();
+            }
         }
         assert!(self.unspent_count >= 1);
         self.unspent_count -= 1;
@@ -929,16 +968,13 @@ impl SpentBitset {
 
     pub(crate) fn connect_block(
         &mut self,
-        first_out_num: u64,
-        out_count: std::num::NonZeroU32,
+        block: BlockOutRange,
         unspent_new: impl IntoIterator<Item = crate::utxo_forest::OutNum>,
         spent_prior: impl IntoIterator<Item = crate::utxo_forest::OutNum>,
     ) {
+        let first_out_num = block.first_out_num();
         assert_eq!(first_out_num, self.len);
-        let next_len = first_out_num
-            .checked_add(u64::from(out_count.get()))
-            .expect("block output range fits in u64");
-        assert!(next_len <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        let next_len = block.end_out_num();
         self.len = next_len;
         for out_num in unspent_new {
             assert!(out_num.get() >= first_out_num);
@@ -954,14 +990,11 @@ impl SpentBitset {
 
     pub(crate) fn disconnect_block(
         &mut self,
-        first_out_num: u64,
-        out_count: u32,
+        block: BlockOutRange,
         restored_prior: impl IntoIterator<Item = crate::utxo_forest::OutNum>,
     ) -> u64 {
-        assert_eq!(
-            first_out_num.checked_add(u64::from(out_count)),
-            Some(self.len)
-        );
+        let first_out_num = block.first_out_num();
+        assert_eq!(block.end_out_num(), self.len);
         let removed_unspent = self.truncate(first_out_num);
         for out_num in restored_prior {
             assert!(out_num.get() < first_out_num);
@@ -978,7 +1011,7 @@ impl SpentBitset {
         let drop_from_page = new_len.div_ceil(SPENT_BITSET_PAGE_BITS_U64);
         let dropped = self.pages.split_off(&drop_from_page);
         for page in dropped.values() {
-            removed_unspent += u64::from(page.unspent_count);
+            removed_unspent += u64::from(page.unspent_count.get());
         }
         let remainder =
             usize::try_from(new_len % SPENT_BITSET_PAGE_BITS_U64).expect("remainder fits in usize");
@@ -987,24 +1020,30 @@ impl SpentBitset {
             if let std::collections::btree_map::Entry::Occupied(mut entry) =
                 self.pages.entry(last_page_index)
             {
-                removed_unspent += u64::from(entry.get_mut().truncate_from(remainder));
-                if entry.get().unspent_count == 0 {
-                    entry.remove();
-                }
+                let removed = match entry.get_mut().truncate_from(remainder) {
+                    PageTruncate::Retained { removed } => removed,
+                    PageTruncate::Evict { removed } => {
+                        entry.remove();
+                        removed
+                    }
+                };
+                removed_unspent += u64::from(removed);
             }
         }
         assert!(removed_unspent <= self.unspent_count);
         self.unspent_count -= removed_unspent;
         self.len = new_len;
+        if new_len == 0 {
+            assert!(self.pages.is_empty());
+            assert_eq!(self.unspent_count, 0);
+        }
         assert!(self.unspent_count <= self.len);
         removed_unspent
     }
 
     pub fn unspent_offsets_in_block(&self, block: BlockOutRange, out: &mut Vec<u64>) {
         let first_out_num = block.first_out_num();
-        let end = first_out_num
-            .checked_add(u64::from(block.out_count().get()))
-            .expect("validated block out range fits in u64");
+        let end = block.end_out_num();
         assert!(end <= self.len);
         let start_page = first_out_num / SPENT_BITSET_PAGE_BITS_U64;
         let end_page = (end - 1) / SPENT_BITSET_PAGE_BITS_U64;
@@ -1045,7 +1084,8 @@ impl SpentBitset {
                     }
                     let bit = u64::from(unspent.trailing_zeros());
                     unspent &= unspent - 1;
-                    let global_out_num = page_base + (word_index as u64) * 64 + bit;
+                    let word_index_u64 = u64::try_from(word_index).expect("word index fits in u64");
+                    let global_out_num = page_base + word_index_u64 * 64 + bit;
                     assert!(global_out_num >= first_out_num);
                     assert!(global_out_num < end);
                     out.push(global_out_num - first_out_num);
@@ -1055,6 +1095,16 @@ impl SpentBitset {
     }
 }
 
+pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError> {
+    let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
+    if height > height_max {
+        return Err(HintsfileError::HeightTooLarge(
+            u64::try_from(height).expect("usize fits in u64"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hintsfile {
     blocks: Vec<EliasFano>,
@@ -1062,12 +1112,7 @@ pub struct Hintsfile {
 
 impl Hintsfile {
     pub fn new(blocks: Vec<EliasFano>) -> Result<Hintsfile, HintsfileError> {
-        let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
-        if blocks.len() > height_max {
-            return Err(HintsfileError::HeightTooLarge(
-                u64::try_from(blocks.len()).expect("usize fits in u64"),
-            ));
-        }
+        check_hintsfile_height(blocks.len())?;
         Ok(Hintsfile { blocks })
     }
 
@@ -1075,21 +1120,14 @@ impl Hintsfile {
         bitset: &SpentBitset,
         blocks: &[BlockOutRange],
     ) -> Result<Hintsfile, HintsfileError> {
-        let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
-        if blocks.len() > height_max {
-            return Err(HintsfileError::HeightTooLarge(
-                u64::try_from(blocks.len()).expect("usize fits in u64"),
-            ));
-        }
+        check_hintsfile_height(blocks.len())?;
         let mut expected_first: u64 = 0;
         let mut unspent_offsets = Vec::new();
         let mut records = Vec::with_capacity(blocks.len());
         let mut total_unspent: u64 = 0;
         for &block in blocks {
             assert_eq!(block.first_out_num(), expected_first);
-            expected_first = expected_first
-                .checked_add(u64::from(block.out_count().get()))
-                .expect("contiguous block output ranges fit in u64");
+            expected_first = block.end_out_num();
             assert!(expected_first <= bitset.len());
             unspent_offsets.clear();
             bitset.unspent_offsets_in_block(block, &mut unspent_offsets);
@@ -1100,7 +1138,8 @@ impl Hintsfile {
         }
         assert_eq!(expected_first, bitset.len());
         assert_eq!(total_unspent, bitset.unspent_count());
-        Hintsfile::new(records)
+        assert_eq!(records.len(), blocks.len());
+        Ok(Hintsfile { blocks: records })
     }
 
     pub fn stop_height(&self) -> u32 {
@@ -4030,16 +4069,22 @@ mod tests {
     #[test]
     fn spent_bitset_and_block_out_range_cover_word_page_truncation_and_hintsfile_bounds() {
         let nz = |value: u32| std::num::NonZeroU32::new(value).unwrap();
+        let range = |first: u64, count: u32| super::BlockOutRange::new(first, nz(count)).unwrap();
         let out_num = |value: u64| crate::utxo_forest::OutNum::new(value).unwrap();
 
-        let min_range = super::BlockOutRange::new(0, nz(1)).unwrap();
+        let min_range = range(0, 1);
         assert_eq!(min_range.first_out_num(), 0);
         assert_eq!(min_range.out_count(), nz(1));
+        assert_eq!(min_range.end_out_num(), 1);
         let max_count = u32::try_from(crate::transaction::TX_OUTPUTS_COUNT_MAX).unwrap();
-        assert!(super::BlockOutRange::new(0, nz(max_count)).is_some());
+        let max_count_range = super::BlockOutRange::new(10, nz(max_count)).unwrap();
+        assert_eq!(max_count_range.end_out_num(), 10 + u64::from(max_count));
         assert_eq!(super::BlockOutRange::new(0, nz(max_count + 1)), None);
-        assert!(
-            super::BlockOutRange::new(crate::utxo_forest::OUT_NUM_COUNT_MAX - 1, nz(1)).is_some()
+        let top_range =
+            super::BlockOutRange::new(crate::utxo_forest::OUT_NUM_COUNT_MAX - 1, nz(1)).unwrap();
+        assert_eq!(
+            top_range.end_out_num(),
+            crate::utxo_forest::OUT_NUM_COUNT_MAX
         );
         assert_eq!(
             super::BlockOutRange::new(crate::utxo_forest::OUT_NUM_COUNT_MAX, nz(1)),
@@ -4050,6 +4095,17 @@ mod tests {
             None
         );
         assert_eq!(super::BlockOutRange::new(u64::MAX, nz(1)), None);
+        assert_eq!(super::check_hintsfile_height(0), Ok(()));
+        assert_eq!(
+            super::check_hintsfile_height(super::HINTSFILE_HEIGHT_MAX as usize),
+            Ok(())
+        );
+        assert_eq!(
+            super::check_hintsfile_height((super::HINTSFILE_HEIGHT_MAX as usize) + 1),
+            Err(super::HintsfileError::HeightTooLarge(
+                u64::from(super::HINTSFILE_HEIGHT_MAX) + 1
+            ))
+        );
 
         let empty = super::SpentBitset::new();
         assert_eq!(empty.len(), 0);
@@ -4064,8 +4120,7 @@ mod tests {
 
         let mut bitset = super::SpentBitset::new();
         bitset.connect_block(
-            0,
-            nz(130),
+            range(0, 130),
             [0, 1, 63, 64, 65, 127, 128, 129].into_iter().map(out_num),
             std::iter::empty(),
         );
@@ -4081,36 +4136,25 @@ mod tests {
         assert!(!bitset.is_spent(128));
 
         let mut sub_word = Vec::new();
-        bitset
-            .unspent_offsets_in_block(super::BlockOutRange::new(1, nz(62)).unwrap(), &mut sub_word);
+        bitset.unspent_offsets_in_block(range(1, 62), &mut sub_word);
         assert_eq!(sub_word, vec![0]);
 
         let mut exact_word = Vec::new();
-        bitset.unspent_offsets_in_block(
-            super::BlockOutRange::new(0, nz(64)).unwrap(),
-            &mut exact_word,
-        );
+        bitset.unspent_offsets_in_block(range(0, 64), &mut exact_word);
         assert_eq!(exact_word, vec![0, 1, 63]);
 
         let mut multi_word = Vec::new();
-        bitset.unspent_offsets_in_block(
-            super::BlockOutRange::new(1, nz(127)).unwrap(),
-            &mut multi_word,
-        );
+        bitset.unspent_offsets_in_block(range(1, 127), &mut multi_word);
         assert_eq!(multi_word, vec![0, 62, 63, 64, 126]);
 
         let mut full_last_word = Vec::new();
-        bitset.unspent_offsets_in_block(
-            super::BlockOutRange::new(63, nz(65)).unwrap(),
-            &mut full_last_word,
-        );
+        bitset.unspent_offsets_in_block(range(63, 65), &mut full_last_word);
         assert_eq!(full_last_word, vec![0, 1, 2, 64]);
 
         let page_bits = super::SPENT_BITSET_PAGE_BITS_U64;
         let mut paged = super::SpentBitset::all_spent(page_bits - 5);
         paged.connect_block(
-            page_bits - 5,
-            nz(10),
+            range(page_bits - 5, 10),
             [page_bits - 5, page_bits - 1, page_bits, page_bits + 4]
                 .into_iter()
                 .map(out_num),
@@ -4124,30 +4168,20 @@ mod tests {
         assert!(paged.is_spent(page_bits + 1));
 
         let mut cross_page = Vec::new();
-        paged.unspent_offsets_in_block(
-            super::BlockOutRange::new(page_bits - 5, nz(10)).unwrap(),
-            &mut cross_page,
-        );
+        paged.unspent_offsets_in_block(range(page_bits - 5, 10), &mut cross_page);
         assert_eq!(cross_page, vec![0, 4, 5, 9]);
 
         let mut first_page_only = Vec::new();
-        paged.unspent_offsets_in_block(
-            super::BlockOutRange::new(page_bits - 5, nz(5)).unwrap(),
-            &mut first_page_only,
-        );
+        paged.unspent_offsets_in_block(range(page_bits - 5, 5), &mut first_page_only);
         assert_eq!(first_page_only, vec![0, 4]);
 
         let mut second_page_prefix = Vec::new();
-        paged.unspent_offsets_in_block(
-            super::BlockOutRange::new(page_bits - 5, nz(9)).unwrap(),
-            &mut second_page_prefix,
-        );
+        paged.unspent_offsets_in_block(range(page_bits - 5, 9), &mut second_page_prefix);
         assert_eq!(second_page_prefix, vec![0, 4, 5]);
 
         let after_first = paged.clone();
         paged.connect_block(
-            page_bits + 5,
-            nz(120),
+            range(page_bits + 5, 120),
             [page_bits + 64, page_bits + 124].into_iter().map(out_num),
             [page_bits - 5, page_bits - 1].into_iter().map(out_num),
         );
@@ -4155,8 +4189,7 @@ mod tests {
         assert!(paged.is_spent(page_bits - 1));
         assert_eq!(paged.unspent_count(), 4);
         let removed = paged.disconnect_block(
-            page_bits + 5,
-            120,
+            range(page_bits + 5, 120),
             [page_bits - 5, page_bits - 1].into_iter().map(out_num),
         );
         assert_eq!(removed, 2);
@@ -4164,15 +4197,13 @@ mod tests {
 
         let before_page2 = paged.clone();
         paged.connect_block(
-            page_bits + 5,
-            nz(super::SPENT_BITSET_PAGE_BITS as u32),
+            range(page_bits + 5, super::SPENT_BITSET_PAGE_BITS_U32),
             [page_bits + 5, 2 * page_bits + 4].into_iter().map(out_num),
             [page_bits, page_bits + 4].into_iter().map(out_num),
         );
         assert_eq!(paged.unspent_count(), 4);
         let removed_multi_page = paged.disconnect_block(
-            page_bits + 5,
-            super::SPENT_BITSET_PAGE_BITS as u32,
+            range(page_bits + 5, super::SPENT_BITSET_PAGE_BITS_U32),
             [page_bits, page_bits + 4].into_iter().map(out_num),
         );
         assert_eq!(removed_multi_page, 2);
@@ -4182,47 +4213,43 @@ mod tests {
         exact_page_trunc.mark_unspent(out_num(page_bits - 1));
         let expected_at_page = exact_page_trunc.clone();
         exact_page_trunc.connect_block(
-            page_bits,
-            nz(3),
+            range(page_bits, 3),
             [page_bits, page_bits + 2].into_iter().map(out_num),
             std::iter::empty(),
         );
         assert_eq!(
-            exact_page_trunc.disconnect_block(page_bits, 3, std::iter::empty()),
+            exact_page_trunc.disconnect_block(range(page_bits, 3), std::iter::empty()),
             2
         );
         assert_eq!(exact_page_trunc, expected_at_page);
 
         let mut word_boundary_trunc = super::SpentBitset::new();
-        word_boundary_trunc.connect_block(0, nz(64), [0, 63].into_iter().map(out_num), []);
+        word_boundary_trunc.connect_block(range(0, 64), [0, 63].into_iter().map(out_num), []);
         let at_64 = word_boundary_trunc.clone();
-        word_boundary_trunc.connect_block(64, nz(10), [64, 73].into_iter().map(out_num), []);
-        assert_eq!(word_boundary_trunc.disconnect_block(64, 10, []), 2);
+        word_boundary_trunc.connect_block(range(64, 10), [64, 73].into_iter().map(out_num), []);
+        assert_eq!(word_boundary_trunc.disconnect_block(range(64, 10), []), 2);
         assert_eq!(word_boundary_trunc, at_64);
 
         let mut evict_on_trunc = super::SpentBitset::new();
-        evict_on_trunc.connect_block(0, nz(5), [], []);
+        evict_on_trunc.connect_block(range(0, 5), [], []);
         let empty_five = evict_on_trunc.clone();
-        evict_on_trunc.connect_block(5, nz(3), [5, 7].into_iter().map(out_num), []);
-        assert_eq!(evict_on_trunc.disconnect_block(5, 3, []), 2);
+        evict_on_trunc.connect_block(range(5, 3), [5, 7].into_iter().map(out_num), []);
+        assert_eq!(evict_on_trunc.disconnect_block(range(5, 3), []), 2);
         assert_eq!(evict_on_trunc, empty_five);
 
         let mut mid_page_trunc = super::SpentBitset::new();
-        mid_page_trunc.connect_block(0, nz(1), [0].into_iter().map(out_num), []);
+        mid_page_trunc.connect_block(range(0, 1), [0].into_iter().map(out_num), []);
         let at_1 = mid_page_trunc.clone();
-        mid_page_trunc.connect_block(1, nz(129), [1, 63, 64, 129].into_iter().map(out_num), []);
-        assert_eq!(mid_page_trunc.disconnect_block(1, 129, []), 4);
+        mid_page_trunc.connect_block(range(1, 129), [1, 63, 64, 129].into_iter().map(out_num), []);
+        assert_eq!(mid_page_trunc.disconnect_block(range(1, 129), []), 4);
         assert_eq!(mid_page_trunc, at_1);
 
         let mut spent_all_pages = super::SpentBitset::new();
-        spent_all_pages.connect_block(0, nz(2), [0].into_iter().map(out_num), []);
-        spent_all_pages.connect_block(2, nz(2), [], [0].into_iter().map(out_num));
+        spent_all_pages.connect_block(range(0, 2), [0].into_iter().map(out_num), []);
+        spent_all_pages.connect_block(range(2, 2), [], [0].into_iter().map(out_num));
         assert_eq!(spent_all_pages, super::SpentBitset::all_spent(4));
 
-        let ranges = vec![
-            super::BlockOutRange::new(0, nz(2)).unwrap(),
-            super::BlockOutRange::new(2, nz(2)).unwrap(),
-        ];
+        let ranges = vec![range(0, 2), range(2, 2)];
         let all_spent_hints =
             super::Hintsfile::from_spent_bitset(&spent_all_pages, &ranges).unwrap();
         assert_eq!(all_spent_hints.stop_height(), 2);
@@ -4230,7 +4257,7 @@ mod tests {
         assert!(all_spent_hints.block_hints(nz(2)).unwrap().is_empty());
 
         let too_many_blocks: Vec<super::BlockOutRange> = (0..=(super::HINTSFILE_HEIGHT_MAX as u64))
-            .map(|index| super::BlockOutRange::new(index, nz(1)).unwrap())
+            .map(|index| range(index, 1))
             .collect();
         let dummy_bitset = super::SpentBitset::all_spent(too_many_blocks.len() as u64);
         assert_eq!(
