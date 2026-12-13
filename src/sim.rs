@@ -1735,11 +1735,14 @@ pub(crate) mod fuzz {
                 node.behavior = super::NodeBehavior::AddrFlood;
             }
         }
+        assert!(sybil_count <= nodes.len());
         let first_sybil = nodes.len() - sybil_count;
-        for (offset, node) in nodes.iter_mut().skip(first_sybil).enumerate() {
-            let asn = u32::try_from(offset % usize::from(sybil_asns)).unwrap_or(0);
+        let sybil_groups = (FUZZ_SYBIL_ASN_FIRST..FUZZ_SYBIL_ASN_FIRST + u32::from(sybil_asns))
+            .map(super::NetGroup::Asn)
+            .cycle();
+        for (node, group) in nodes.iter_mut().skip(first_sybil).zip(sybil_groups) {
             node.behavior = super::NodeBehavior::Sybil;
-            node.group = super::NetGroup::Asn(FUZZ_SYBIL_ASN_FIRST + asn);
+            node.group = group;
         }
         let candidates: Vec<_> = nodes
             .iter()
