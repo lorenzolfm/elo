@@ -400,6 +400,7 @@ jobs:
       contents: read
       id-token: write
       packages: write
+      attestations: write
     steps:
       - *checkout
       - *install-nix
@@ -409,22 +410,41 @@ jobs:
 
       - run: |
           docker load --input result
+          revision='{{index .Config.Labels "org.opencontainers.image.revision"}}'
+          test "$(docker inspect elo-fuzz:local --format "$revision")" = "$GITHUB_SHA"
           data="$(mktemp --directory)"
           seconds="$(grep --count '^\[\[bin\]\]' fuzz/Cargo.toml)"
           docker run --rm --read-only --network none --user "$(id -u):$(id -g)" \
             --volume "$data:/data" elo-fuzz:local "$seconds"
 
-      - env:
+      - id: push
+        env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
           echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           head="$(git ls-remote --exit-code origin refs/heads/main)"
-          tags="sha-$GITHUB_SHA"
-          if test "${head%%[[:space:]]*}" = "$GITHUB_SHA"; then tags="$tags main"; fi
-          for tag in $tags; do
+          head_sha="${head%%[[:space:]]*}"
+          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
+          tags=("sha-$GITHUB_SHA")
+          if test "$head_sha" = "$GITHUB_SHA"; then
+            tags+=("main")
+          fi
+          for tag in "${tags[@]}"; do
             docker tag elo-fuzz:local "ghcr.io/lorenzolfm/elo-fuzz:$tag"
             docker push "ghcr.io/lorenzolfm/elo-fuzz:$tag"
           done
+          digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo-fuzz:sha-$GITHUB_SHA" \
+            --format '{{.Manifest.Digest}}')"
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ghcr.io/lorenzolfm/elo-fuzz
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   image:
     name: image
@@ -433,11 +453,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
+      digest: ${{ steps.push.outputs.deploy-digest }}
     permissions:
       contents: read
       id-token: write
       packages: write
+      attestations: write
     steps:
       - *checkout
       - *install-nix
@@ -486,12 +507,19 @@ jobs:
             docker tag elo:local "ghcr.io/lorenzolfm/elo:$tag"
             docker push "ghcr.io/lorenzolfm/elo:$tag"
           done
+          digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo:sha-$GITHUB_SHA" \
+            --format '{{.Manifest.Digest}}')"
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           if test "$head_sha" = "$GITHUB_SHA"; then
-            digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo:sha-$GITHUB_SHA" \
-              --format '{{.Manifest.Digest}}')"
-            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "deploy-digest=$digest" >> "$GITHUB_OUTPUT"
           fi
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ghcr.io/lorenzolfm/elo
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   deploy:
     name: deploy

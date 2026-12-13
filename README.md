@@ -261,6 +261,13 @@ docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.
 elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has a handler for
 SIGTERM. So a stop ends elo at once, and the container exits with 0.
 
+CI attaches a GitHub build provenance attestation to each pushed digest. To verify a published
+image (using `:main`, `:sha-<commit>`, or `@sha256:<digest>`):
+
+```sh
+gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo
+```
+
 ## Fuzz
 
 Each target in `fuzz/fuzz_targets/` calls a function that only a build with
@@ -279,9 +286,15 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 random run, because they have no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Each commit on `main` also pushes the targets of the gate to GHCR, as
-`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`. The image runs one session of
-`fuzz/session.sh`, on at most two cores, for the seconds that you give it, up to one day. It
-needs no network and writes only to `/data`:
+`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation
+and the commit SHA in the `org.opencontainers.image.revision` label. To verify a published image:
+
+```sh
+gh attestation verify oci://ghcr.io/lorenzolfm/elo-fuzz:main --repo lorenzolfm/elo
+```
+
+The image runs one session of `fuzz/session.sh`, on at most two cores, for the seconds that you
+give it, up to one day. It needs no network and writes only to `/data`:
 
 ```sh
 nix build .#elo-fuzz-image && docker load --input result
