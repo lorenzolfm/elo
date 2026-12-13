@@ -335,10 +335,12 @@ const fn proof_hashes_max(targets_count: usize, rows: u8) -> usize {
     while row < rows {
         let ancestors = row_ancestors_max(targets_count, rows - row);
         let parents = row_ancestors_max(targets_count, rows - row - 1);
+        assert!(parents <= ancestors);
         assert!(ancestors <= 2 * parents);
         hashes_max += 2 * parents - ancestors;
         row += 1;
     }
+    assert!(hashes_max <= targets_count.saturating_mul(rows as usize));
     hashes_max
 }
 
@@ -5278,6 +5280,34 @@ mod tests {
                 assert!(seen_max <= hashes_max);
                 if num_leaves.is_power_of_two() {
                     assert_eq!(seen_max, hashes_max);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_hashes_max_bounds_proofs_of_promoted_leaves() {
+        for num_leaves in 1u64..=10 {
+            let leaves: Vec<super::Hash> = (0..num_leaves).map(leaf_hash).collect();
+            let rows = super::forest_rows(num_leaves);
+            for delete_mask in 0u32..(1u32 << num_leaves) - 1 {
+                let mut forest = super::Forest::new();
+                forest.add(&leaves).unwrap();
+                let deletes: Vec<u64> = (0..num_leaves)
+                    .filter(|&leaf| delete_mask & (1u32 << leaf) != 0)
+                    .collect();
+                forest.delete(&deletes).unwrap();
+                let live: Vec<u64> = forest.live_leaves().iter().map(|&(pos, _)| pos).collect();
+                assert_eq!(live.len() + deletes.len(), leaves.len());
+                for mask in 1u32..(1u32 << live.len()) {
+                    let targets: Vec<u64> = live
+                        .iter()
+                        .enumerate()
+                        .filter(|&(index, _)| mask & (1u32 << index) != 0)
+                        .map(|(_, &pos)| pos)
+                        .collect();
+                    let proof = forest.prove(&targets).unwrap();
+                    assert!(proof.hashes().len() <= super::proof_hashes_max(targets.len(), rows));
                 }
             }
         }
