@@ -514,12 +514,7 @@ async fn connect(address: PeerAddress) -> Result<tokio::net::TcpStream, ConnectE
     }
 }
 
-async fn run_commit(
-    commit: crate::chain::StoreCommit,
-) -> (
-    crate::storage::HeaderStore,
-    Result<(), crate::storage::StorageError>,
-) {
+async fn run_commit(commit: crate::chain::StoreCommit) -> crate::chain::CompletedStoreCommit {
     tokio::task::spawn_blocking(move || commit.run())
         .await
         .expect("storage commit task panicked")
@@ -550,10 +545,8 @@ async fn handshake_stream<'a>(
     {
         crate::net_processing::HandshakeStart::Ready(handshake, outbound) => (handshake, outbound),
         crate::net_processing::HandshakeStart::Pending(pending, commit) => {
-            let (store, result) = run_commit(commit).await;
-            pending
-                .finish(store, result)
-                .map_err(HandshakeError::Storage)?
+            let completed = run_commit(commit).await;
+            pending.finish(completed).map_err(HandshakeError::Storage)?
         }
     };
     metrics.progress(handshake.progress());
@@ -636,8 +629,8 @@ impl<'a> Connection<'a> {
             {
                 crate::net_processing::SyncingStep::Done(received) => received,
                 crate::net_processing::SyncingStep::Commit(pending, commit) => {
-                    let (store, result) = run_commit(commit).await;
-                    pending.finish(store, result).map_err(RunError::from)?
+                    let completed = run_commit(commit).await;
+                    pending.finish(completed).map_err(RunError::from)?
                 }
             };
             match received {
@@ -780,8 +773,8 @@ async fn run_synced_exchange<'a>(
     {
         crate::net_processing::SyncedStep::Done(peer, received) => (peer, received),
         crate::net_processing::SyncedStep::Commit(pending, commit) => {
-            let (store, result) = run_commit(commit).await;
-            pending.finish(store, result).map_err(RunError::from)?
+            let completed = run_commit(commit).await;
+            pending.finish(completed).map_err(RunError::from)?
         }
     };
     socket.metrics.progress(peer.progress());
@@ -2777,8 +2770,8 @@ mod tests {
             .prepare_restart_if_below(high_work_min)
             .unwrap()
             .unwrap();
-        let (store, result) = restart.run();
-        let finished = chain.finish_restart(store, result);
+        let completed = restart.run();
+        let finished = chain.finish_restart(completed);
         assert!(finished.is_err(), "{finished:?}");
         assert_eq!(chain.tip().height(), 2);
 
@@ -2787,8 +2780,8 @@ mod tests {
             .prepare_restart_if_below(high_work_min)
             .unwrap()
             .unwrap();
-        let (store, result) = restart.run();
-        chain.finish_restart(store, result).unwrap();
+        let completed = restart.run();
+        chain.finish_restart(completed).unwrap();
         assert_eq!(chain.tip().height(), 0);
     }
 }

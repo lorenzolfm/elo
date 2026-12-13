@@ -253,8 +253,7 @@ enum SyncingCommitKind {
         full: bool,
     },
     PostSync {
-        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
-        clock: u64,
+        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
     },
 }
 
@@ -271,13 +270,12 @@ pub(crate) struct PendingSyncingCommit<'a> {
 impl<'a> PendingSyncingCommit<'a> {
     pub(crate) fn finish(
         mut self,
-        store: crate::storage::HeaderStore,
-        result: Result<(), crate::storage::StorageError>,
+        completed: crate::chain::CompletedStoreCommit,
     ) -> Result<SyncingReceived<'a>, PeerError> {
         let next = match self.kind {
             SyncingCommitKind::Genesis { token, salt } => {
                 self.chain
-                    .finish_header_commit(token, store, result)
+                    .finish_header_commit(token, completed)
                     .map_err(PeerError::Extend)?;
                 assert!(self.salt.replace(salt).is_none());
                 if self.chain.tip().work() >= self.work_min {
@@ -288,32 +286,26 @@ impl<'a> PendingSyncingCommit<'a> {
             }
             SyncingCommitKind::RedownloadMore { token, redownload } => {
                 self.chain
-                    .finish_header_commit(token, store, result)
+                    .finish_header_commit(token, completed)
                     .map_err(PeerError::Extend)?;
                 Some(InitialDownload::Redownload(redownload))
             }
             SyncingCommitKind::RedownloadDone { token, full } => {
                 self.chain
-                    .finish_header_commit(token, store, result)
+                    .finish_header_commit(token, completed)
                     .map_err(PeerError::Extend)?;
                 let next =
                     InitialDownload::PostSync(PostSyncDownload::on_tip(self.chain, self.work_min));
                 full.then_some(next)
             }
-            SyncingCommitKind::PostSync { token, clock } => {
-                let extended = self
+            SyncingCommitKind::PostSync { token } => {
+                let committed = self
                     .chain
-                    .finish_header_commit(token, store, result)
+                    .finish_header_commit(token, completed)
                     .map_err(PeerError::Extend)?;
-                let mut context = PostSyncContext {
-                    chain: self.chain,
-                    work_min: self.work_min,
-                    salt: &mut self.salt,
-                    branch_tip: &mut self.branch_tip,
-                };
-                context
-                    .chain_next(extended, clock)?
-                    .map(InitialDownload::PostSync)
+                let next =
+                    InitialDownload::PostSync(PostSyncDownload::on_tip(self.chain, self.work_min));
+                committed.is_full().then_some(next)
             }
         };
         Ok(finish_syncing_headers(
@@ -372,8 +364,7 @@ pub(crate) enum SyncedStep<'a> {
 #[derive(Debug)]
 enum SyncedCommitKind {
     Answer {
-        token: Box<crate::chain::PendingCommitToken<crate::chain::Extended>>,
-        clock: u64,
+        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
     },
     Announcement {
         token: crate::chain::PendingCommitToken<()>,
@@ -395,27 +386,21 @@ pub(crate) struct PendingSyncedCommit<'a> {
 impl<'a> PendingSyncedCommit<'a> {
     pub(crate) fn finish(
         mut self,
-        store: crate::storage::HeaderStore,
-        result: Result<(), crate::storage::StorageError>,
+        completed: crate::chain::CompletedStoreCommit,
     ) -> Result<(SyncedPeer<'a>, SyncedReceived), PeerError> {
         let next = match self.kind {
-            SyncedCommitKind::Answer { token, clock } => {
-                let extended = self
+            SyncedCommitKind::Answer { token } => {
+                let committed = self
                     .chain
-                    .finish_extended(*token, store, result)
+                    .finish_extended(token, completed)
                     .map_err(PeerError::Extend)?;
-                let mut context = PostSyncContext {
-                    chain: &mut self.chain,
-                    work_min: self.work_min,
-                    salt: &mut self.salt,
-                    branch_tip: &mut self.branch_tip,
-                };
-                context.chain_next(extended, clock)?
+                let next = PostSyncDownload::on_tip(self.chain.chain(), self.work_min);
+                committed.is_full().then_some(next)
             }
             SyncedCommitKind::Announcement { token, full } => {
                 self.chain
                     .chain
-                    .finish_header_commit(token, store, result)
+                    .finish_header_commit(token, completed)
                     .map_err(PeerError::Extend)?;
                 let next = PostSyncDownload::on_tip(self.chain.chain(), self.work_min);
                 full.then_some(next)
@@ -451,10 +436,9 @@ pub(crate) struct PendingHandshake<'a> {
 impl<'a> PendingHandshake<'a> {
     pub(crate) fn finish(
         self,
-        store: crate::storage::HeaderStore,
-        result: Result<(), crate::storage::StorageError>,
+        completed: crate::chain::CompletedStoreCommit,
     ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
-        self.chain.finish_restart(store, result)?;
+        self.chain.finish_restart(completed)?;
         assert_eq!(self.chain.tip().height(), 0);
         Ok((
             Handshake {
@@ -535,8 +519,8 @@ impl<'a> Handshake<'a> {
         match Handshake::begin(peer, timestamp, nonce, chain, work_min, salt)? {
             HandshakeStart::Ready(handshake, outbound) => Ok((handshake, outbound)),
             HandshakeStart::Pending(pending, commit) => {
-                let (store, result) = commit.run();
-                pending.finish(store, result)
+                let completed = commit.run();
+                pending.finish(completed)
             }
         }
     }
@@ -1031,11 +1015,15 @@ impl<'a> SyncedChain<'a> {
         self.chain.prepare_extend(headers, clock)
     }
 
+    fn apply_reorg(&mut self, fork_height: usize) {
+        let connected_height = self.chain.connected_height();
+        assert!(connected_height <= fork_height);
+        self.blocks.reorg(fork_height, connected_height);
+    }
+
     fn apply_reorg_if_needed(&mut self, extended: &crate::chain::Extended) {
         if let crate::chain::Extended::Reorged { fork_height, .. } = *extended {
-            let connected_height = self.chain.connected_height();
-            assert!(connected_height <= fork_height);
-            self.blocks.reorg(fork_height, connected_height);
+            self.apply_reorg(fork_height);
         }
     }
 }
@@ -1048,7 +1036,7 @@ trait ChainStore {
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::ChainStep<crate::chain::Extended>>, crate::chain::ExtendError>;
+    ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError>;
 
     fn prepare_extend_branch(
         &mut self,
@@ -1056,7 +1044,7 @@ trait ChainStore {
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError>;
+    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError>;
 
     fn prepare_extend_low_work_branch(
         &mut self,
@@ -1065,14 +1053,13 @@ trait ChainStore {
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError>;
+    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError>;
 
     fn finish_extended(
         &mut self,
-        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
-        store: crate::storage::HeaderStore,
-        result: Result<(), crate::storage::StorageError>,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError>;
+        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
+        completed: crate::chain::CompletedStoreCommit,
+    ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError>;
 }
 
 impl ChainStore for crate::chain::Chain {
@@ -1085,8 +1072,7 @@ impl ChainStore for crate::chain::Chain {
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::ChainStep<crate::chain::Extended>>, crate::chain::ExtendError>
-    {
+    ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError> {
         crate::chain::Chain::prepare_extend_on_locator(self, headers, clock, work_min)
     }
 
@@ -1096,7 +1082,7 @@ impl ChainStore for crate::chain::Chain {
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
         crate::chain::Chain::prepare_extend_branch(self, branch, headers, clock, work_min)
     }
 
@@ -1107,7 +1093,7 @@ impl ChainStore for crate::chain::Chain {
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
         crate::chain::Chain::prepare_extend_low_work_branch(
             self, start, headers, full, clock, work_min,
         )
@@ -1115,11 +1101,10 @@ impl ChainStore for crate::chain::Chain {
 
     fn finish_extended(
         &mut self,
-        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
-        store: crate::storage::HeaderStore,
-        result: Result<(), crate::storage::StorageError>,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
-        crate::chain::Chain::finish_header_commit(self, token, store, result)
+        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
+        completed: crate::chain::CompletedStoreCommit,
+    ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError> {
+        crate::chain::Chain::finish_header_commit(self, token, completed)
     }
 }
 
@@ -1133,12 +1118,11 @@ impl ChainStore for SyncedChain<'_> {
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::ChainStep<crate::chain::Extended>>, crate::chain::ExtendError>
-    {
+    ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError> {
         let step = self
             .chain
             .prepare_extend_on_locator(headers, clock, work_min)?;
-        if let Some(crate::chain::ChainStep::Done(extended)) = &step {
+        if let Some(crate::chain::ExtendStep::Done(extended)) = &step {
             self.apply_reorg_if_needed(extended);
         }
         Ok(step)
@@ -1150,11 +1134,11 @@ impl ChainStore for SyncedChain<'_> {
         headers: crate::protocol::Headers,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
         let step = self
             .chain
             .prepare_extend_branch(branch, headers, clock, work_min)?;
-        if let crate::chain::ChainStep::Done(extended) = &step {
+        if let crate::chain::ExtendStep::Done(extended) = &step {
             self.apply_reorg_if_needed(extended);
         }
         Ok(step)
@@ -1167,11 +1151,11 @@ impl ChainStore for SyncedChain<'_> {
         full: bool,
         clock: u64,
         work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ChainStep<crate::chain::Extended>, crate::chain::ExtendError> {
+    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
         let step = self
             .chain
             .prepare_extend_low_work_branch(start, headers, full, clock, work_min)?;
-        if let crate::chain::ChainStep::Done(extended) = &step {
+        if let crate::chain::ExtendStep::Done(extended) = &step {
             self.apply_reorg_if_needed(extended);
         }
         Ok(step)
@@ -1179,13 +1163,14 @@ impl ChainStore for SyncedChain<'_> {
 
     fn finish_extended(
         &mut self,
-        token: crate::chain::PendingCommitToken<crate::chain::Extended>,
-        store: crate::storage::HeaderStore,
-        result: Result<(), crate::storage::StorageError>,
-    ) -> Result<crate::chain::Extended, crate::chain::ExtendError> {
-        let extended = self.chain.finish_header_commit(token, store, result)?;
-        self.apply_reorg_if_needed(&extended);
-        Ok(extended)
+        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
+        completed: crate::chain::CompletedStoreCommit,
+    ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError> {
+        let committed = self.chain.finish_header_commit(token, completed)?;
+        if let crate::chain::CommittedExtended::Reorged { fork_height, .. } = committed {
+            self.apply_reorg(fork_height);
+        }
+        Ok(committed)
     }
 }
 
@@ -1208,8 +1193,8 @@ impl<'a> SyncingPeer<'a> {
         match self.receive_step(message, clock)? {
             SyncingStep::Done(received) => Ok(received),
             SyncingStep::Commit(pending, commit) => {
-                let (store, result) = commit.run();
-                pending.finish(store, result)
+                let completed = commit.run();
+                pending.finish(completed)
             }
         }
     }
@@ -1393,8 +1378,8 @@ impl<'a> SyncedPeer<'a> {
         match self.receive_step(message, clock)? {
             SyncedStep::Done(peer, received) => Ok((peer, received)),
             SyncedStep::Commit(pending, commit) => {
-                let (store, result) = commit.run();
-                pending.finish(store, result)
+                let completed = commit.run();
+                pending.finish(completed)
             }
         }
     }
@@ -1535,10 +1520,7 @@ impl<'a> SyncedPeer<'a> {
                                 work_min,
                                 salt,
                                 branch_tip,
-                                kind: SyncedCommitKind::Answer {
-                                    token: Box::new(token),
-                                    clock,
-                                },
+                                kind: SyncedCommitKind::Answer { token },
                             },
                             commit,
                         ));
@@ -2043,6 +2025,7 @@ fn finish_synced_headers<'a>(
         }
         None => {
             let tip = chain.chain().tip();
+            assert!(tip.work() >= work_min);
             let peer = SyncedPeer {
                 ping,
                 sync: PostSyncState::Synced,
@@ -2060,7 +2043,7 @@ fn finish_synced_headers<'a>(
 enum PostSyncAnswer {
     Ready(Answer<PostSyncDownload>),
     Pending(
-        crate::chain::PendingCommitToken<crate::chain::Extended>,
+        crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
         crate::chain::StoreCommit,
     ),
 }
@@ -2109,8 +2092,8 @@ impl<C: ChainStore> PostSyncContext<'_, C> {
                     )));
                 };
                 match step {
-                    crate::chain::ChainStep::Done(extended) => self.chain_next(extended, clock)?,
-                    crate::chain::ChainStep::Pending(token, commit) => {
+                    crate::chain::ExtendStep::Done(extended) => self.chain_next(extended, clock)?,
+                    crate::chain::ExtendStep::Pending(token, commit) => {
                         return Ok(PostSyncAnswer::Pending(token, commit));
                     }
                 }
@@ -2121,8 +2104,8 @@ impl<C: ChainStore> PostSyncContext<'_, C> {
                     .prepare_extend_branch(*branch, headers, clock, self.work_min)
                     .map_err(PeerError::Extend)?;
                 match step {
-                    crate::chain::ChainStep::Done(extended) => self.chain_next(extended, clock)?,
-                    crate::chain::ChainStep::Pending(token, commit) => {
+                    crate::chain::ExtendStep::Done(extended) => self.chain_next(extended, clock)?,
+                    crate::chain::ExtendStep::Pending(token, commit) => {
                         return Ok(PostSyncAnswer::Pending(token, commit));
                     }
                 }
@@ -2165,10 +2148,10 @@ impl<C: ChainStore> PostSyncContext<'_, C> {
                             )
                             .map_err(PeerError::Extend)?;
                         match step {
-                            crate::chain::ChainStep::Done(extended) => {
+                            crate::chain::ExtendStep::Done(extended) => {
                                 self.chain_next(extended, clock)?
                             }
-                            crate::chain::ChainStep::Pending(token, commit) => {
+                            crate::chain::ExtendStep::Pending(token, commit) => {
                                 return Ok(PostSyncAnswer::Pending(token, commit));
                             }
                         }
@@ -2242,7 +2225,7 @@ fn receive_initial_answer(
                     Answer::Skipped(InitialDownload::PostSync(download)),
                 )),
                 PostSyncAnswer::Pending(token, commit) => Ok(InitialAnswer::Pending(
-                    SyncingCommitKind::PostSync { token, clock },
+                    SyncingCommitKind::PostSync { token },
                     commit,
                 )),
             };
@@ -5499,8 +5482,8 @@ mod tests {
             let super::SyncingStep::Commit(pending, commit) = step else {
                 panic!("expected pending commit for count {count}");
             };
-            let (store, result) = commit.run();
-            let finished = pending.finish(store, result);
+            let completed = commit.run();
+            let finished = pending.finish(completed);
             match finished {
                 Ok(super::SyncingReceived::Synced(_, tip)) => {
                     assert!(expected_synced, "count {count}");
@@ -6780,5 +6763,139 @@ mod tests {
         assert!(synced_chain.match_block(good_1.header).is_some());
         assert!(synced_chain.match_block(bad_2.header).is_none());
         assert!(synced_chain.tick_waiting(start).unwrap().is_some());
+    }
+
+    #[test]
+    fn pending_postsync_and_synced_commits_distinguish_full_batches_and_apply_reorg() {
+        let start = std::time::Instant::now();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+
+        let full_batch = crate::fixtures::headers_on_genesis(crate::protocol::HEADERS_COUNT_MAX);
+        let syncing = asked_with(&mut chain, crate::pow::Work::ZERO, start);
+        let step = syncing
+            .receive_step(&headers_message(&full_batch), crate::fixtures::CLOCK)
+            .unwrap();
+        let super::SyncingStep::Commit(pending, commit) = step else {
+            panic!("expected pending commit for full batch");
+        };
+        let completed = commit.run();
+        let syncing = match pending.finish(completed).unwrap() {
+            super::SyncingReceived::NoReply(peer) => peer,
+            other => panic!("expected NoReply after full batch: {other:?}"),
+        };
+        let (syncing, _, _) = syncing.tick(start, 1).unwrap();
+        let tail_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: full_batch.last().unwrap().hash(),
+            time: full_batch.last().unwrap().time + 1,
+            ..*full_batch.last().unwrap()
+        });
+        let step = syncing
+            .receive_step(&headers_message(&[tail_header]), crate::fixtures::CLOCK)
+            .unwrap();
+        let super::SyncingStep::Commit(pending, commit) = step else {
+            panic!("expected pending commit for partial batch");
+        };
+        let completed = commit.run();
+        let peer = match pending.finish(completed).unwrap() {
+            super::SyncingReceived::Synced(peer, tip) => {
+                assert_eq!(tip.height(), crate::protocol::HEADERS_COUNT_MAX + 1);
+                *peer
+            }
+            other => panic!("expected Synced after partial batch: {other:?}"),
+        };
+
+        let (peer, _, _) = peer.tick(start, 2).unwrap();
+        let fork_parent = full_batch[full_batch.len() - 2];
+        let mut fork_headers = Vec::new();
+        let mut prev = fork_parent;
+        for step_index in 0..3 {
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                time: prev.time + 2 + step_index,
+                ..fork_parent
+            });
+            prev = header;
+            fork_headers.push(header);
+        }
+        let step = peer
+            .receive_step(&headers_message(&fork_headers), crate::fixtures::CLOCK)
+            .unwrap();
+        let peer = match step {
+            super::SyncedStep::Done(peer, super::SyncedReceived::NoReply) => peer,
+            other => panic!("expected announcement not-on-tip to schedule locator ask: {other:?}"),
+        };
+        let (peer, _, _) = peer.tick(start, 3).unwrap();
+        let step = peer
+            .receive_step(&headers_message(&fork_headers), crate::fixtures::CLOCK)
+            .unwrap();
+        let super::SyncedStep::Commit(pending, commit) = step else {
+            panic!("expected pending reorg commit");
+        };
+        let completed = commit.run();
+        let (peer, received) = pending.finish(completed).unwrap();
+        let reorg_tip = match received {
+            super::SyncedReceived::Tip(tip) => tip,
+            other => panic!("partial reorg batch finishes synced: {other:?}"),
+        };
+        drop(peer);
+        assert_eq!(reorg_tip, chain.tip());
+        assert_eq!(chain.tip().height(), crate::protocol::HEADERS_COUNT_MAX + 2);
+
+        let full_reorg_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(full_reorg_storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let base_headers = crate::fixtures::headers_on_genesis(3);
+        let peer = synced(asked(&mut chain, start, 4), &base_headers);
+        let (peer, _, _) = peer.tick(start, 5).unwrap();
+        let mut long_fork = Vec::with_capacity(crate::protocol::HEADERS_COUNT_MAX);
+        let mut prev = base_headers[0];
+        for _ in 0..crate::protocol::HEADERS_COUNT_MAX {
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                time: prev.time + 2,
+                ..base_headers[0]
+            });
+            prev = header;
+            long_fork.push(header);
+        }
+        let step = peer
+            .receive_step(&headers_message(&long_fork), crate::fixtures::CLOCK)
+            .unwrap();
+        let peer = match step {
+            super::SyncedStep::Done(peer, super::SyncedReceived::NoReply) => peer,
+            other => panic!("expected announcement to trigger locator ask: {other:?}"),
+        };
+        let (peer, _, _) = peer.tick(start, 6).unwrap();
+        let step = peer
+            .receive_step(&headers_message(&long_fork), crate::fixtures::CLOCK)
+            .unwrap();
+        let super::SyncedStep::Commit(pending, commit) = step else {
+            panic!("expected pending full reorg commit");
+        };
+        let completed = commit.run();
+        let (peer, received) = pending.finish(completed).unwrap();
+        assert!(
+            matches!(received, super::SyncedReceived::NoReply),
+            "{received:?}"
+        );
+        drop(peer);
+        assert_eq!(chain.tip().height(), crate::protocol::HEADERS_COUNT_MAX + 1);
     }
 }

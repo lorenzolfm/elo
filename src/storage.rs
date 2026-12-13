@@ -1694,6 +1694,9 @@ enum CommitPlan {
 
 #[derive(Debug)]
 pub(crate) struct HeaderCommitPlan {
+    network: crate::chainparams::Network,
+    expected_sequence: SuperblockSequence,
+    expected_header_count: u64,
     commit_plan: CommitPlan,
     fork_height: usize,
     old_full_sectors: u64,
@@ -2092,6 +2095,9 @@ impl HeaderStore {
         };
 
         Ok(HeaderCommitPlan {
+            network: self.network,
+            expected_sequence: self.sequence,
+            expected_header_count: self.header_count,
             commit_plan,
             fork_height,
             old_full_sectors,
@@ -2109,6 +2115,9 @@ impl HeaderStore {
 
     pub(crate) fn execute_commit(&mut self, plan: HeaderCommitPlan) -> Result<(), StorageError> {
         let HeaderCommitPlan {
+            network,
+            expected_sequence,
+            expected_header_count,
             commit_plan,
             fork_height,
             old_full_sectors,
@@ -2122,7 +2131,19 @@ impl HeaderStore {
             new_tip_hash,
             new_tip_work,
         } = plan;
+        assert_eq!(network, self.network);
+        assert_eq!(expected_sequence, self.sequence);
+        assert_eq!(expected_header_count, self.header_count);
         assert_eq!(old_full_sectors, self.sector_digests.len() as u64);
+        assert!((fork_height as u64) < self.header_count);
+        assert!(kept_sectors <= old_full_sectors);
+        assert_eq!(new_sectors.len(), new_digests.len());
+        assert_eq!(kept_sectors + new_sectors.len() as u64, new_full_sectors);
+        assert!(new_tail.len() < HEADERS_PER_SECTOR);
+        assert_eq!(
+            new_full_sectors * HEADERS_PER_SECTOR as u64 + new_tail.len() as u64,
+            new_header_count
+        );
 
         let blocks_unwind = (fork_height as u64) < self.blocks.height;
         let (new_blocks, new_block_meta_tail) = if blocks_unwind {
