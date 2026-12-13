@@ -432,6 +432,8 @@ jobs:
     needs: [build, test, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       id-token: write
@@ -466,7 +468,8 @@ jobs:
           docker stop --timeout 10 elo
           test "$(docker inspect elo --format '{{.State.ExitCode}}')" = 0
 
-      - env:
+      - id: push
+        env:
           GHCR_TOKEN: ${{ github.token }}
         run: |
           echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
@@ -477,3 +480,57 @@ jobs:
             docker tag elo:local "ghcr.io/lorenzolfm/elo:$tag"
             docker push "ghcr.io/lorenzolfm/elo:$tag"
           done
+          if test "$tags" != "sha-$GITHUB_SHA"; then
+            digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo:sha-$GITHUB_SHA" \
+              --format '{{.Manifest.Digest}}')"
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    name: deploy
+    if: ${{ github.repository == 'lorenzolfm/elo' && needs.image.outputs.digest != '' }}
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: homelab-deploy
+      cancel-in-progress: false
+    permissions: {}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+
+      - env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          pattern='^( +image: ghcr\.io/lorenzolfm/elo:main@)sha256:[0-9a-f]{64}$'
+          for manifest in apps/elo/signet.yaml apps/elo/testnet4.yaml; do
+            test "$(grep --count --extended-regexp "$pattern" "$manifest")" -eq 1
+            sed --in-place --regexp-extended "s|$pattern|\\1$DIGEST|" "$manifest"
+            grep --quiet --fixed-strings "image: ghcr.io/lorenzolfm/elo:main@$DIGEST" "$manifest"
+          done
+          if git diff --quiet; then
+            echo "signet and testnet4 already run $DIGEST"
+            exit 0
+          fi
+          title="chore(elo): deploy elo ${GITHUB_SHA:0:7} to signet and testnet4"
+          body="Pin \`ghcr.io/lorenzolfm/elo:main\` to \`$DIGEST\`, built from lorenzolfm/elo@$GITHUB_SHA."
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git switch --create elo-deploy
+          git commit --all --message "$title"
+          git push --force origin elo-deploy
+          open="$(gh pr list --repo lorenzolfm/homelab --head elo-deploy --state open --json number --jq '.[].number')"
+          if test -z "$open"; then
+            gh pr create --repo lorenzolfm/homelab --base main --head elo-deploy --title "$title" --body "$body"
+          else
+            gh pr edit "$open" --repo lorenzolfm/homelab --title "$title" --body "$body"
+          fi
+          gh pr merge elo-deploy --repo lorenzolfm/homelab --auto --squash
