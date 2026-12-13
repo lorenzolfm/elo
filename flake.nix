@@ -68,6 +68,10 @@
           bash = ["*.sh" ".envrc" ".gitignore"];
           yaml = ["*.yml" "*.yaml"];
           toml = ["*.toml"];
+          html = ["*.html" "*.svg"];
+          css = ["*.css"];
+          javascript = ["*.js"];
+          dockerfile = ["Dockerfile"];
         };
         commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./fuzz/corpus/*"];
         commentRead = pkgs.lib.concatStringsSep "|" (
@@ -91,9 +95,15 @@
         commentsConfig = pkgs.writeText "comments.json" (builtins.toJSON {
           ruleDirs = ["${comments}/rules"];
           testConfigs = [{testDir = "${comments}/rule-tests";}];
-          customLanguages.toml = {
-            libraryPath = "${pkgs.tree-sitter-grammars.tree-sitter-toml}/parser";
-            extensions = ["toml"];
+          customLanguages = {
+            toml = {
+              libraryPath = "${pkgs.tree-sitter-grammars.tree-sitter-toml}/parser";
+              extensions = ["toml"];
+            };
+            dockerfile = {
+              libraryPath = "${pkgs.tree-sitter-grammars.tree-sitter-dockerfile}/parser";
+              extensions = ["dockerfile"];
+            };
           };
           languageGlobs = commentGlobs;
           languageInjections = [

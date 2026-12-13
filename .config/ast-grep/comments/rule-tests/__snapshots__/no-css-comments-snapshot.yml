@@ -1,0 +1,14 @@
+id: no-css-comments
+snapshots:
+  "/* a */ body { color: red; }":
+    labels:
+    - source: /* a */
+      style: primary
+      start: 0
+      end: 7
+  "body {\n  /* a */\n  color: red;\n}":
+    labels:
+    - source: /* a */
+      style: primary
+      start: 9
+      end: 16

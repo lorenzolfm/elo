@@ -1,0 +1,73 @@
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: site-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: build and deploy site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout elo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: site
+          file: site/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: docker.io/lorenzolfm/elo-site:${{ github.sha }}
+
+      - name: Checkout homelab
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: lorenzolfm/homelab
+          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          path: homelab
+
+      - name: Update image tag in homelab
+        run: |
+          set -euo pipefail
+          cd homelab
+          manifest="apps/elo-site/app.yaml"
+          grep -q "image: docker.io/lorenzolfm/elo-site:" "$manifest" \
+            || { echo "::error::no elo-site image line in $manifest - path or pattern is stale"; exit 1; }
+          sed -i "s|image: docker.io/lorenzolfm/elo-site:.*|image: docker.io/lorenzolfm/elo-site:${GITHUB_SHA}|" "$manifest"
+
+      - name: Commit and push to homelab
+        run: |
+          set -euo pipefail
+          cd homelab
+          git diff --quiet && { echo "image tag already up to date"; exit 0; }
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git add apps/elo-site/app.yaml
+          git commit -m "Update elo-site image to ${GITHUB_SHA}"
+          git push
