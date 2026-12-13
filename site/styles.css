@@ -85,6 +85,15 @@ html {
   html {
     scroll-behavior: auto;
   }
+
+  .btn,
+  .link-card {
+    transition: none;
+  }
+
+  .link-card:hover {
+    transform: none;
+  }
 }
 
 body {
@@ -180,6 +189,7 @@ h3 code {
   position: sticky;
   top: 0;
   z-index: 50;
+  background: var(--bg);
   background: color-mix(in srgb, var(--bg) 90%, transparent);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
@@ -500,6 +510,7 @@ h3 code {
 .section {
   padding-block: 4.5rem;
   border-bottom: 1px solid var(--border);
+  scroll-margin-top: 5rem;
 }
 
 .section-alt {
@@ -919,6 +930,7 @@ h3 code {
 
   .section {
     padding-block: 3.25rem;
+    scroll-margin-top: 7.5rem;
   }
 
   .facts {
