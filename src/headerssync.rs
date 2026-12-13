@@ -21,6 +21,7 @@ impl std::fmt::Debug for Salt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadersSyncError {
+    NotOnLast,
     NotContinuous,
     ProofOfWork,
     BitsChange,
@@ -190,6 +191,7 @@ impl Presync {
         mut self,
         headers: crate::protocol::Headers,
     ) -> Result<PresyncStep, HeadersSyncError> {
+        starts_on(self.last, &headers)?;
         let full = headers.is_full();
         for header in headers.into_vec() {
             let (link, work) = checked(self.network, self.last, &header)?;
@@ -248,6 +250,7 @@ impl Redownload {
         mut self,
         headers: crate::protocol::Headers,
     ) -> Result<RedownloadStep, HeadersSyncError> {
+        starts_on(self.last, &headers)?;
         let full = headers.is_full();
         for header in headers.into_vec() {
             let (link, work) = checked(self.network, self.last, &header)?;
@@ -281,6 +284,13 @@ impl Redownload {
     }
 }
 
+fn starts_on(last: Link, headers: &crate::protocol::Headers) -> Result<(), HeadersSyncError> {
+    match headers.first() {
+        Some(first) if first.prev != last.hash => Err(HeadersSyncError::NotOnLast),
+        Some(_) | None => Ok(()),
+    }
+}
+
 fn checked(
     network: crate::chainparams::Network,
     below: Link,
@@ -305,6 +315,9 @@ fn checked(
 impl std::fmt::Display for HeadersSyncError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            HeadersSyncError::NotOnLast => {
+                write!(f, "headers do not start at the last header of the sync")
+            }
             HeadersSyncError::NotContinuous => write!(f, "headers do not form a chain"),
             HeadersSyncError::ProofOfWork => write!(f, "a header fails proof of work"),
             HeadersSyncError::BitsChange => {
@@ -473,23 +486,30 @@ mod tests {
         let other = chain_on_genesis(1, 1);
         let work_min = work_on_genesis(&headers).saturating_add(work_on_genesis(&[]));
 
-        let cases: [(&str, super::Presync, Vec<crate::block::BlockHeader>); 3] = [
-            ("not on genesis", presync(work_min), headers[1..].to_vec()),
+        let cases: [(&str, super::Presync, Vec<crate::block::BlockHeader>, _); 3] = [
+            (
+                "not on genesis",
+                presync(work_min),
+                headers[1..].to_vec(),
+                super::HeadersSyncError::NotOnLast,
+            ),
             (
                 "a break",
                 presync(work_min),
                 [&headers[..5], &headers[6..]].concat(),
+                super::HeadersSyncError::NotContinuous,
             ),
             (
                 "not on the last header",
                 more(presync(work_min), &[&headers]),
                 other,
+                super::HeadersSyncError::NotOnLast,
             ),
         ];
-        for (name, presync, headers) in cases {
+        for (name, presync, headers, expected) in cases {
             assert_eq!(
                 presync.receive(batch(&headers)).unwrap_err(),
-                super::HeadersSyncError::NotContinuous,
+                expected,
                 "{name}"
             );
         }
@@ -633,19 +653,19 @@ mod tests {
                 "on the last header of the first download",
                 at_start(),
                 &mined_on(&headers[3_999], 1, LIMIT_BITS, 0),
-                super::HeadersSyncError::NotContinuous,
+                super::HeadersSyncError::NotOnLast,
             ),
             (
                 "not on genesis",
                 at_start(),
                 &headers[1..2_001],
-                super::HeadersSyncError::NotContinuous,
+                super::HeadersSyncError::NotOnLast,
             ),
             (
                 "not on the last header",
                 redownload_after_one_batch(&headers),
                 &headers[2_001..],
-                super::HeadersSyncError::NotContinuous,
+                super::HeadersSyncError::NotOnLast,
             ),
             (
                 "no proof of work",

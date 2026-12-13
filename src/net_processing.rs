@@ -2908,7 +2908,7 @@ pub(crate) mod fuzz {
         seed!("sync-low-work-mainnet", "PeerRefused(ChainWorkTooLow)"),
         seed!("sync-low-work-regtest", "PeerOpen { height: 4002, synced: true }"),
         seed!("sync-low-work-regtest-at-batch-end", "PeerOpen { height: 2000, synced: true }"),
-        seed!("sync-low-work-regtest-first-on-genesis", "PeerRefused(HeadersSync(NotContinuous))"),
+        seed!("sync-low-work-regtest-first-on-genesis", "PeerRefused(HeadersSync(NotOnLast))"),
         seed!("sync-low-work-regtest-first-short", "PeerRefused(HeadersSync(WorkTooLow))"),
         seed!("sync-low-work-regtest-second-above-first", "PeerOpen { height: 4002, synced: true }"),
         seed!("sync-low-work-regtest-second-break-second", "PeerRefused(HeadersSync(NotContinuous))"),
@@ -4157,8 +4157,13 @@ pub(crate) mod fuzz {
                             hash: *last,
                             work_max: self.work_at(fork + hashes.len()),
                         },
-                        (Some(_), _) => {
+                        (Some(first), _) => {
                             let last = hashes.last().copied().unwrap_or(self.chain[fork]);
+                            if first.prev != last {
+                                return Err(super::PeerError::Extend(
+                                    crate::chain::ExtendError::NotOnBranch,
+                                ));
+                            }
                             let batch = script_hashes(self.network, last, &headers)
                                 .map_err(extend_error)?;
                             self.extend_above(fork, hashes, batch, full)
@@ -4168,6 +4173,7 @@ pub(crate) mod fuzz {
                 }
                 DownloadModel::Presync { start, hashes } => {
                     let last = hashes.last().copied().unwrap_or(self.chain[start]);
+                    script_on_last(last, &headers)?;
                     let batch = script_hashes(self.network, last, &headers).map_err(sync_error)?;
                     self.receive_presync(start, hashes, batch, full)?
                 }
@@ -4407,6 +4413,7 @@ pub(crate) mod fuzz {
             let work_min = self.branch_work_min();
             let period = self.network.commitment_period();
             let mut last = buffer.last().copied().unwrap_or(self.chain[start]);
+            script_on_last(last, headers)?;
             for header in headers {
                 let hash = script_hash(self.network, last, header).map_err(sync_error)?;
                 buffer.push(hash);
@@ -4485,6 +4492,18 @@ pub(crate) mod fuzz {
             return Err(HeaderFault::ProofOfWork);
         }
         Ok(header.hash())
+    }
+
+    fn script_on_last(
+        last: bitcoin_hashes::sha256d::Hash,
+        headers: &[crate::block::BlockHeader],
+    ) -> Result<(), super::PeerError> {
+        match headers.first() {
+            Some(first) if first.prev != last => Err(super::PeerError::HeadersSync(
+                crate::headerssync::HeadersSyncError::NotOnLast,
+            )),
+            Some(_) | None => Ok(()),
+        }
     }
 
     fn script_hashes(
@@ -6059,7 +6078,7 @@ mod tests {
             peer.receive(&headers_message(&other), crate::fixtures::CLOCK)
                 .err(),
             Some(super::PeerError::HeadersSync(
-                crate::headerssync::HeadersSyncError::NotContinuous
+                crate::headerssync::HeadersSyncError::NotOnLast
             ))
         );
     }
@@ -6080,7 +6099,7 @@ mod tests {
             peer.receive(&headers_message(&other), crate::fixtures::CLOCK)
                 .err(),
             Some(super::PeerError::Extend(
-                crate::chain::ExtendError::NotContinuous
+                crate::chain::ExtendError::NotOnBranch
             ))
         );
     }

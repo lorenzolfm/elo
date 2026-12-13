@@ -315,6 +315,7 @@ enum AboveFork {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtendError {
     NotOnTip,
+    NotOnBranch,
     NotContinuous,
     ProofOfWork,
     WrongBits,
@@ -1516,6 +1517,15 @@ impl ChainInner {
             }
         }
         assert_eq!(self.work, branch.chain_work);
+        let branch_last = match &branch.above_fork {
+            AboveFork::Empty { fork_hash } => *fork_hash,
+            AboveFork::Headers { last_hash, .. } => *last_hash,
+        };
+        if let Some(first) = batch.headers().first()
+            && first.prev != branch_last
+        {
+            return Err(ExtendError::NotOnBranch);
+        }
         if batch.headers().is_empty() {
             return Ok(ExtendStep::Done(match branch.above_fork {
                 AboveFork::Empty { .. } => Extended::Kept,
@@ -3221,6 +3231,9 @@ impl std::fmt::Display for ExtendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExtendError::NotOnTip => write!(f, "headers do not start at our tip"),
+            ExtendError::NotOnBranch => {
+                write!(f, "headers do not start at the last header of the branch")
+            }
             ExtendError::NotContinuous => write!(f, "headers do not form a chain"),
             ExtendError::ProofOfWork => write!(f, "a header fails proof of work"),
             ExtendError::WrongBits => write!(f, "a header has the wrong bits"),
@@ -4391,7 +4404,7 @@ mod tests {
         let branch = crate::fixtures::branch_on(&genesis(), 2_200);
         let median = mined_on(branch[1_999], &[branch[1_994].time]);
         for (batch, error) in [
-            (&branch[2_001..], super::ExtendError::NotContinuous),
+            (&branch[2_001..], super::ExtendError::NotOnBranch),
             (&median[..], super::ExtendError::TimeTooOld),
         ] {
             let mut chain = regtest_with(&headers);

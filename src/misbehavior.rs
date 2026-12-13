@@ -121,11 +121,13 @@ impl Violation {
             }
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip
+                | crate::chain::ExtendError::NotOnBranch
                 | crate::chain::ExtendError::TimeTooNew
                 | crate::chain::ExtendError::Storage(_),
             )
             | crate::net_processing::PeerError::HeadersSync(
-                crate::headerssync::HeadersSyncError::BitsChange
+                crate::headerssync::HeadersSyncError::NotOnLast
+                | crate::headerssync::HeadersSyncError::BitsChange
                 | crate::headerssync::HeadersSyncError::TooLong
                 | crate::headerssync::HeadersSyncError::WorkTooLow
                 | crate::headerssync::HeadersSyncError::CommitmentMismatch,
@@ -308,6 +310,32 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn an_answer_off_the_last_header_is_no_violation_but_a_break_in_it_is() {
+        for (error, violation) in [
+            (
+                crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotOnBranch),
+                None,
+            ),
+            (
+                crate::net_processing::PeerError::HeadersSync(
+                    crate::headerssync::HeadersSyncError::NotOnLast,
+                ),
+                None,
+            ),
+            (
+                crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotContinuous),
+                Some(super::Violation::InvalidHeader),
+            ),
+        ] {
+            assert_eq!(
+                super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
+                violation,
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
