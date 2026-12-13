@@ -59,6 +59,9 @@ jobs:
       - name: elo-comments
         run: nix build --no-link --print-build-logs .#elo-comments
 
+      - name: elo-ci-lint
+        run: nix build --no-link --print-build-logs .#elo-ci-lint
+
       - name: elo-fmt
         run: nix build --no-link --print-build-logs .#elo-fmt
 
@@ -195,6 +198,27 @@ jobs:
 
       - *attic-push
       - *attic-warn
+
+  audit:
+    name: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
+        with:
+          extra_nix_config: |
+            connect-timeout = 5
+            fallback = true
+
+      - name: audit Cargo.lock
+        run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --deny yanked --file Cargo.lock
+
+      - name: audit fuzz/Cargo.lock
+        run: nix shell --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --deny yanked --file fuzz/Cargo.lock
 
   mutants-plan:
     name: mutants plan
@@ -393,7 +417,7 @@ jobs:
   fuzz-image:
     name: fuzz image
     if: github.event_name == 'push'
-    needs: [build, test, fuzz]
+    needs: [build, test, fuzz, audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -419,9 +443,11 @@ jobs:
         run: |
           echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           head="$(git ls-remote --exit-code origin refs/heads/main)"
-          tags="sha-$GITHUB_SHA"
-          if test "${head%%[[:space:]]*}" = "$GITHUB_SHA"; then tags="$tags main"; fi
-          for tag in $tags; do
+          tags=("sha-$GITHUB_SHA")
+          if test "${head%%[[:space:]]*}" = "$GITHUB_SHA"; then
+            tags+=("main")
+          fi
+          for tag in "${tags[@]}"; do
             docker tag elo-fuzz:local "ghcr.io/lorenzolfm/elo-fuzz:$tag"
             docker push "ghcr.io/lorenzolfm/elo-fuzz:$tag"
           done
@@ -429,7 +455,7 @@ jobs:
   image:
     name: image
     if: github.event_name == 'push'
-    needs: [build, test, fuzz]
+    needs: [build, test, fuzz, audit]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:

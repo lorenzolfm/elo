@@ -289,6 +289,16 @@ impl Network {
         }
     }
 
+    pub(crate) const fn from_magic(magic: [u8; MAGIC_SIZE]) -> Option<Network> {
+        match magic {
+            [0xf9, 0xbe, 0xb4, 0xd9] => Some(Network::Mainnet),
+            [0x1c, 0x16, 0x3f, 0x28] => Some(Network::Testnet4),
+            [0x0a, 0x03, 0xcf, 0x40] => Some(Network::Signet),
+            [0xfa, 0xbf, 0xb5, 0xda] => Some(Network::Regtest),
+            _ => None,
+        }
+    }
+
     pub const fn default_port(self) -> std::num::NonZeroU16 {
         match self {
             Network::Mainnet => PORT_MAINNET,
@@ -992,5 +1002,19 @@ mod tests {
         assert_eq!(regtest.time, 0);
         assert_eq!(regtest.tx_count, 0);
         assert_eq!(regtest.tx_rate, 0.001);
+    }
+
+    #[test]
+    fn from_magic_round_trips_all_known_networks_and_rejects_unknown() {
+        for network in [
+            super::Network::Mainnet,
+            super::Network::Testnet4,
+            super::Network::Signet,
+            super::Network::Regtest,
+        ] {
+            assert_eq!(super::Network::from_magic(network.magic()), Some(network));
+        }
+        assert_eq!(super::Network::from_magic([0xde, 0xad, 0xbe, 0xef]), None);
+        assert_eq!(super::Network::from_magic([0, 0, 0, 0]), None);
     }
 }
