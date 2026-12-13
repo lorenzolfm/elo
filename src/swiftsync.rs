@@ -860,11 +860,9 @@ fn add_limbs(lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
     let mut out = [0u64; 4];
     let mut carry = false;
     for index in 0..4 {
-        let (partial, carry_first) = lhs[index].overflowing_add(rhs[index]);
-        let (sum, carry_second) = partial.overflowing_add(u64::from(carry));
-        assert!(!(carry_first && carry_second));
+        let (sum, next_carry) = lhs[index].carrying_add(rhs[index], carry);
         out[index] = sum;
-        carry = carry_first || carry_second;
+        carry = next_carry;
     }
     out
 }
@@ -873,11 +871,9 @@ fn sub_limbs(lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
     let mut out = [0u64; 4];
     let mut borrow = false;
     for index in 0..4 {
-        let (partial, borrow_first) = lhs[index].overflowing_sub(rhs[index]);
-        let (diff, borrow_second) = partial.overflowing_sub(u64::from(borrow));
-        assert!(!(borrow_first && borrow_second));
+        let (diff, next_borrow) = lhs[index].borrowing_sub(rhs[index], borrow);
         out[index] = diff;
-        borrow = borrow_first || borrow_second;
+        borrow = next_borrow;
     }
     out
 }
