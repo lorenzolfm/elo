@@ -1108,7 +1108,9 @@ mod tests {
             })
             .await;
             assert!(stopped.get());
-            assert!(reply.unwrap().ends_with("\r\n\r\nbye"));
+            let reply = reply.unwrap();
+            assert!(reply.contains("Connection: close\r\n"), "{reply}");
+            assert!(reply.ends_with("\r\n\r\nbye"), "{reply}");
         });
     }
 
@@ -1184,6 +1186,7 @@ mod tests {
             let (other_reply, stop_reply) = replies.unwrap();
             assert!(other_reply.ends_with("\r\n\r\nok"), "{other_reply}");
             assert!(stop_reply.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(stop_reply.contains("Connection: close\r\n"));
             assert_eq!(
                 stop_reply.split_once("\r\n\r\n").unwrap().1.len(),
                 4 * 1024 * 1024
@@ -1489,6 +1492,20 @@ mod tests {
                     let eof = idle.read(&mut [0; 1]).await.unwrap();
                     assert_eq!(eof, 0);
                     assert!(start.elapsed() >= config.exchange_timeout);
+
+                    let mut partial = tokio::net::TcpStream::connect(address).await.unwrap();
+                    partial
+                        .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let expected_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\n\
+                         GET /ok";
+                    let mut ok_reply = vec![0_u8; expected_ok.len()];
+                    partial.read_exact(&mut ok_reply).await.unwrap();
+                    assert_eq!(String::from_utf8(ok_reply).unwrap(), expected_ok);
+                    partial.write_all(b"GET /stalled ").await.unwrap();
+                    let partial_eof = partial.read(&mut [0; 1]).await.unwrap();
+                    assert_eq!(partial_eof, 0);
                 };
                 let mut serve = std::pin::pin!(serve);
                 let mut client = std::pin::pin!(client);
@@ -1501,7 +1518,7 @@ mod tests {
                 })
                 .await;
             }
-            assert_eq!(failures.into_inner(), []);
+            assert_eq!(failures.into_inner(), [super::Failure::Timeout]);
         });
     }
 }
