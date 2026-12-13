@@ -262,6 +262,13 @@ nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
+To audit dependencies in both lockfiles against the live RustSec advisory database:
+
+```sh
+nix develop -c cargo audit --deny yanked --file Cargo.lock
+nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
+```
+
 ## Image
 
 Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main` and

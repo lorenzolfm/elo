@@ -385,6 +385,7 @@
           packages = [
             pkgs.alejandra
             pkgs.ast-grep
+            pkgs.cargo-audit
             pkgs.cargo-fuzz
             pkgs.cargo-mutants
             pkgs.cargo-nextest
