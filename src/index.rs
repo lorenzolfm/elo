@@ -679,6 +679,7 @@ mod tests {
         let (first, rest) = checked.split_first().unwrap();
         let rest_refs: Vec<_> = rest.iter().collect();
         chain.connect_blocks(first, &rest_refs).unwrap();
+        chain.flush().unwrap();
     }
 
     fn open_sim_chain(

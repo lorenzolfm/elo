@@ -4,7 +4,7 @@ const PATH: &str = "/metrics";
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const BODY_LENGTH_MAX: usize = 8 * 1024;
+const BODY_LENGTH_MAX: usize = 16 * 1024;
 
 const SCRAPE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -65,6 +65,26 @@ const BLOCKS_SCRIPTS_SKIPPED: Definition = Definition::counter(
 const UTXO_COINS: Definition = Definition::gauge(
     "elo_utxo_coins",
     "The unspent transaction outputs in the UTXO set.",
+);
+
+const UTXO_NURSERY_BYTES: Definition = Definition::gauge(
+    "elo_utxo_nursery_bytes",
+    "The estimated bytes held in the UTXO nursery.",
+);
+
+const UTXO_FLUSHES: Definition = Definition::counter(
+    "elo_utxo_flushes_total",
+    "The UTXO nursery flushes written to the Coin Forest.",
+);
+
+const UTXO_FLUSH_BYTES: Definition = Definition::counter(
+    "elo_utxo_flush_bytes_total",
+    "The table bytes written by UTXO nursery flushes.",
+);
+
+const UTXO_COMPACTION_BYTES: Definition = Definition::counter(
+    "elo_utxo_compaction_bytes_total",
+    "The table bytes written by UTXO Coin Forest compactions.",
 );
 
 const PEER_STATE: Definition = Definition::gauge(
@@ -170,6 +190,14 @@ impl Metrics {
     pub(crate) fn progress(&self, progress: crate::net_processing::Progress) {
         let before = self.progress.get();
         assert_eq!(progress.chain_id(), self.chain_id);
+        assert!(progress.forest().flushes_total >= before.forest().flushes_total);
+        assert!(progress.forest().flush_bytes_total >= before.forest().flush_bytes_total);
+        assert!(
+            progress.forest().flushes_total == before.forest().flushes_total
+                || before.forest().flush_bytes_total == u64::MAX
+                || progress.forest().flush_bytes_total > before.forest().flush_bytes_total
+        );
+        assert!(progress.forest().compaction_bytes_total >= before.forest().compaction_bytes_total);
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();
         match next_height.cmp(&before_height) {
@@ -316,6 +344,13 @@ impl Metrics {
         text.family(BLOCKS_SCRIPTS_SKIPPED)
             .sample(progress.blocks_scripts_skipped());
         text.family(UTXO_COINS).sample(utxo.coins_count());
+        let forest = progress.forest();
+        text.family(UTXO_NURSERY_BYTES).sample(forest.nursery_bytes);
+        text.family(UTXO_FLUSHES).sample(forest.flushes_total);
+        text.family(UTXO_FLUSH_BYTES)
+            .sample(forest.flush_bytes_total);
+        text.family(UTXO_COMPACTION_BYTES)
+            .sample(forest.compaction_bytes_total);
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -582,6 +617,18 @@ elo_blocks_scripts_skipped_total 0
 # HELP elo_utxo_coins The unspent transaction outputs in the UTXO set.
 # TYPE elo_utxo_coins gauge
 elo_utxo_coins 0
+# HELP elo_utxo_nursery_bytes The estimated bytes held in the UTXO nursery.
+# TYPE elo_utxo_nursery_bytes gauge
+elo_utxo_nursery_bytes 0
+# HELP elo_utxo_flushes_total The UTXO nursery flushes written to the Coin Forest.
+# TYPE elo_utxo_flushes_total counter
+elo_utxo_flushes_total 0
+# HELP elo_utxo_flush_bytes_total The table bytes written by UTXO nursery flushes.
+# TYPE elo_utxo_flush_bytes_total counter
+elo_utxo_flush_bytes_total 0
+# HELP elo_utxo_compaction_bytes_total The table bytes written by UTXO Coin Forest compactions.
+# TYPE elo_utxo_compaction_bytes_total counter
+elo_utxo_compaction_bytes_total 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
@@ -1505,17 +1552,14 @@ elo_utxo_coins 0
     fn text_whose_values_can_grow_past_the_maximum_is_a_bug() {
         let text = |samples| {
             let mut text = super::Text::new();
-            let mut family = text.family(super::Definition::gauge(
-                "elo_a",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            ));
+            let mut family = text.family(super::Definition::gauge("elo_a", "AAAAAAAAAAAAAAAA"));
             for _ in 0..samples {
                 family.sample(0_u64);
             }
             text.end()
         };
-        assert_eq!(text(301).len() + 301 * 19, super::BODY_LENGTH_MAX);
-        let ended = std::panic::catch_unwind(|| text(302));
+        assert_eq!(text(605).len() + 605 * 19, super::BODY_LENGTH_MAX);
+        let ended = std::panic::catch_unwind(|| text(606));
         assert!(ended.is_err());
     }
 
@@ -1585,6 +1629,99 @@ elo_utxo_coins 0
         assert_eq!(
             text.end(),
             "# HELP elo_a_b A b.\n# TYPE elo_a_b gauge\nelo_a_b 0\n"
+        );
+    }
+
+    #[test]
+    fn utxo_forest_metrics_track_nursery_flushes_and_compaction() {
+        let network = crate::chainparams::Network::Regtest;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(shared),
+            crate::fixtures::CLOCK,
+            std::num::NonZeroUsize::new(256).unwrap(),
+        )
+        .unwrap();
+        let metrics = super::Metrics::new(&chain);
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=20usize {
+            let block = regtest_block(height, prev, 1, 2);
+            prev = block.header;
+            blocks.push(block);
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        let mut saw_nonzero_nursery = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let height = index + 1;
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
+            chain.connect_blocks(&checked, &[]).unwrap();
+            metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+            let current = chain.forest_metrics();
+            if current.nursery_bytes > 0 {
+                let mid_text = metrics.text();
+                assert!(
+                    mid_text.contains(&format!(
+                        "elo_utxo_nursery_bytes {}\n",
+                        current.nursery_bytes
+                    )),
+                    "{mid_text}"
+                );
+                saw_nonzero_nursery = true;
+            }
+        }
+        assert!(saw_nonzero_nursery);
+        chain.flush().unwrap();
+        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+
+        let forest = chain.forest_metrics();
+        assert_eq!(forest.nursery_bytes, 0);
+        assert!(forest.flushes_total >= 4);
+        assert!(forest.flush_bytes_total > 0);
+        assert!(forest.compaction_bytes_total > 0);
+        let text = metrics.text();
+        assert!(
+            text.contains(&format!(
+                "elo_utxo_nursery_bytes {}\n",
+                forest.nursery_bytes
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "elo_utxo_flushes_total {}\n",
+                forest.flushes_total
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "elo_utxo_flush_bytes_total {}\n",
+                forest.flush_bytes_total
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "elo_utxo_compaction_bytes_total {}\n",
+                forest.compaction_bytes_total
+            )),
+            "{text}"
         );
     }
 }

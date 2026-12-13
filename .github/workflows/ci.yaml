@@ -223,8 +223,12 @@ jobs:
             shards="[0,1]"
           elif (( lines <= 100 )); then
             shards="[0,1,2,3]"
-          else
+          elif (( lines <= 500 )); then
             shards="[0,1,2,3,4,5]"
+          elif (( lines <= 2000 )); then
+            shards="[0,1,2,3,4,5,6,7,8,9]"
+          else
+            shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]"
           fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
@@ -233,7 +237,7 @@ jobs:
     if: ${{ needs.mutants-plan.outputs.shards != '[]' }}
     needs: mutants-plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -270,34 +274,47 @@ jobs:
           cp "$vendor/config.toml" "$RUNNER_TEMP/cargo-home/config.toml"
           trap '"$sccache" --stop-server || true' EXIT
           git -c core.quotePath=false diff HEAD^1 HEAD > "$RUNNER_TEMP/pull-request.diff"
-          changed_files="$(git -c core.quotePath=false diff --name-only HEAD^1 HEAD)"
-          prioritized=()
-          while IFS= read -r path; do
+          changed_modules="$(
+            git -c core.quotePath=false diff --numstat HEAD^1 HEAD -- ':(glob)src/**/*.rs' |
+              awk -F '\t' '$1 ~ /^[0-9]+$/ { print ($1 + $2) "\t" $3 }' |
+              sort -rn -k1,1
+          )"
+          overrides=""
+          priority=100
+          while IFS=$'\t' read -r _ path; do
+            [[ -n $path ]] || continue
+            filter=""
             case "$path" in
               src/lib.rs) ;;
-              src/main.rs) prioritized+=("kind(bin)") ;;
+              src/main.rs) filter="kind(bin)" ;;
               src/*.rs)
                 module="${path#src/}"
                 module="${module%/mod.rs}"
                 module="${module%.rs}"
                 module="${module//\//::}"
                 if [[ $module =~ ^[A-Za-z0-9_]+(::[A-Za-z0-9_]+)*$ ]]; then
-                  prioritized+=("(kind(lib) & test(/^${module}::/))")
+                  filter="(kind(lib) & test(/^${module}::/))"
                 fi
                 ;;
             esac
-          done <<< "$changed_files"
-          if (( ${#prioritized[@]} > 0 )); then
-            filter="$(printf '%s | ' "${prioritized[@]}")"
-            awk -v filter="${filter% | }" '
-              !inserted && $0 == "[[profile.mutants.overrides]]" {
-                printf "[[profile.mutants.overrides]]\nfilter = \"%s\"\npriority = 100\n\n", filter
-                inserted = 1
+            if [[ -n $filter ]]; then
+              overrides+="$(printf '\n[[profile.mutants.overrides]]\nfilter = "%s"\npriority = %d\n' "$filter" "$priority")"
+              if (( priority > 1 )); then
+                priority=$((priority - 1))
+              fi
+            fi
+          done <<< "$changed_modules"
+          if [[ -n $overrides ]]; then
+            NEXTEST_OVERRIDES="$overrides" awk '
+              !done && /^\[\[profile\.mutants\.overrides\]\]/ {
+                print ENVIRON["NEXTEST_OVERRIDES"]
+                print ""
+                done = 1
               }
               { print }
               END {
-                if (!inserted) {
-                  printf "\n[[profile.mutants.overrides]]\nfilter = \"%s\"\npriority = 100\n", filter
+                if (!done) {
+                  print ENVIRON["NEXTEST_OVERRIDES"]
                 }
               }
             ' .config/nextest.toml > "$RUNNER_TEMP/nextest.toml"
@@ -369,7 +386,7 @@ jobs:
           test "$PLAN_RESULT" = success
           case "$PLAN_SHARDS" in
             '[]') test "$MUTANTS_RESULT" = skipped ;;
-            '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]') test "$MUTANTS_RESULT" = success ;;
+            '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]') test "$MUTANTS_RESULT" = success ;;
             *) exit 1 ;;
           esac
 

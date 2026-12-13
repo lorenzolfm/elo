@@ -10,7 +10,9 @@ const RECONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const BITCOIND_START_ATTEMPTS: usize = 8;
 
 struct TempDir(std::path::PathBuf);
 
@@ -79,55 +81,77 @@ impl Bitcoind {
         let lock = std::fs::File::create(std::env::temp_dir().join("elo-bitcoind.lock")).unwrap();
         lock.lock().unwrap();
 
-        let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = peer_listener.local_addr().unwrap();
-        let rpc_port = rpc_listener.local_addr().unwrap().port();
-        drop(peer_listener);
-        drop(rpc_listener);
+        for attempt in 0..BITCOIND_START_ATTEMPTS {
+            let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let rpc_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = peer_listener.local_addr().unwrap();
+            let rpc_port = rpc_listener.local_addr().unwrap().port();
+            drop(peer_listener);
+            drop(rpc_listener);
 
-        let datadir = TempDir(
-            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-                "elo-bitcoind-{}-{}",
-                std::process::id(),
-                peer.port()
-            )),
-        );
-        std::fs::create_dir(&datadir.0).unwrap();
+            let datadir = TempDir(
+                std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                    "elo-bitcoind-{}-{}-{}",
+                    std::process::id(),
+                    peer.port(),
+                    attempt
+                )),
+            );
+            std::fs::create_dir(&datadir.0).unwrap();
+            let stderr_path = datadir.0.join("stderr.log");
+            let stderr_file = std::fs::File::create(&stderr_path).unwrap();
 
-        let child = std::process::Command::new(path)
-            .arg("-regtest")
-            .arg(format!("-datadir={}", datadir.0.display()))
-            .arg(format!("-bind={peer}"))
-            .arg("-listenonion=0")
-            .arg("-natpmp=0")
-            .arg("-server=1")
-            .arg("-rpcallowip=127.0.0.1")
-            .arg("-rpcbind=127.0.0.1")
-            .arg(format!("-rpcport={rpc_port}"))
-            .arg("-printtoconsole=0")
-            .args(extra_args)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut bitcoind = Self {
-            process: Process(child),
-            peer,
-            rpc_port,
-            datadir,
-        };
-        bitcoind.wait_until_ready();
-        drop(lock);
-        bitcoind
+            let child = std::process::Command::new(&path)
+                .arg("-regtest")
+                .arg(format!("-datadir={}", datadir.0.display()))
+                .arg(format!("-bind={peer}"))
+                .arg("-listenonion=0")
+                .arg("-natpmp=0")
+                .arg("-server=1")
+                .arg("-rpcallowip=127.0.0.1")
+                .arg("-rpcbind=127.0.0.1")
+                .arg(format!("-rpcport={rpc_port}"))
+                .arg("-printtoconsole=0")
+                .args(extra_args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::from(stderr_file))
+                .spawn()
+                .unwrap();
+            let mut bitcoind = Self {
+                process: Process(child),
+                peer,
+                rpc_port,
+                datadir,
+            };
+            match bitcoind.wait_until_ready() {
+                Ok(()) => {
+                    drop(lock);
+                    return bitcoind;
+                }
+                Err(status) => {
+                    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                    let port_busy = stderr.contains("Unable to bind to ")
+                        || stderr.contains("Unable to start HTTP server.");
+                    assert!(
+                        port_busy && attempt + 1 < BITCOIND_START_ATTEMPTS,
+                        "bitcoind exited with {status}: {stderr}"
+                    );
+                }
+            }
+        }
+        unreachable!()
     }
 
-    fn wait_until_ready(&mut self) {
+    fn wait_until_ready(&mut self) -> Result<(), std::process::ExitStatus> {
         let start = std::time::Instant::now();
         while !self.rpc(&["uptime"]).status.success() {
-            assert_eq!(self.process.0.try_wait().unwrap(), None, "bitcoind exited");
+            if let Some(status) = self.process.0.try_wait().unwrap() {
+                return Err(status);
+            }
             assert!(start.elapsed() < READY_TIMEOUT, "bitcoind is not ready");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        Ok(())
     }
 
     fn cli(&self, command: &[&str]) -> String {
@@ -1083,7 +1107,7 @@ fn halving_fees_bip68_and_live_reorg_connect_and_disconnect_blocks() {
 }
 
 #[test]
-fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
+fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_grid() {
     let bitcoind = Bitcoind::start();
     bitcoind.cli(&["generatetodescriptor", "60", "raw(51)"]);
     let hash_60 = bitcoind.cli(&["getblockhash", "60"]);
@@ -1140,6 +1164,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
     );
     assert!(!datadir.0.join("regtest").join("filter_meta").exists());
     assert!(!datadir.0.join("regtest").join("filters").exists());
+    assert!(datadir.0.join("regtest").join("utxo_grid").exists());
 
     {
         let mut elo = Elo::start_with(&[
@@ -1209,17 +1234,6 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
         assert_eq!(elo.process.exit_code(), Some(0));
     }
 
-    {
-        let blk_path = datadir
-            .0
-            .join("regtest")
-            .join("blocks")
-            .join("blk00000.dat");
-        let mut bytes = std::fs::read(&blk_path).unwrap();
-        bytes[58 * 4096 + 10] ^= 0xff;
-        std::fs::write(&blk_path, &bytes).unwrap();
-    }
-
     let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
     let hash_61 = hash_61.trim_end();
     {
@@ -1238,23 +1252,207 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
             .parse()
             .unwrap();
         let _ = elo.tip_at(bitcoind.peer, 61, hash_61);
-        for expected_height in 59..=61 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
         let metrics = scrape(address);
         assert!(metrics.contains("elo_block_height 61\n"), "{metrics}");
         assert!(
             metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 22\n"),
             "{metrics}"
         );
+        assert!(
+            metrics.contains("elo_peer_sent_messages_total{command=\"getdata\"} 0\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_peer_received_messages_total{command=\"block\"} 0\n"),
+            "{metrics}"
+        );
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
+
+    {
+        let grid_path = datadir.0.join("regtest").join("utxo_grid");
+        let mut bytes = std::fs::read(&grid_path).unwrap();
+        assert!(!bytes.is_empty());
+        for byte in bytes.iter_mut().step_by(4096) {
+            *byte ^= 0xff;
+        }
+        std::fs::write(&grid_path, &bytes).unwrap();
+    }
+
+    {
+        let mut corrupt = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let exit = corrupt
+            .stdout
+            .recv_timeout(END_TIMEOUT)
+            .expect("elo on corrupt utxo_grid wrote no exit line");
+        assert!(
+            exit.starts_with(
+                "level=error event=exit reason=\"storage: corrupt store: corrupt utxo grid\""
+            ),
+            "{exit}"
+        );
+        assert_eq!(corrupt.process.exit_code(), Some(1));
+    }
+}
+
+#[test]
+fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
+    let bitcoind = Bitcoind::start();
+    bitcoind.cli(&["generatetodescriptor", "50", "raw(51)"]);
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-sigkill-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let datadir_arg = datadir.0.to_str().unwrap();
+    let peer = bitcoind.peer.to_string();
+
+    let kill_height: u32 = 25;
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--nursery-bytes",
+            "2048",
+            "--metrics",
+            "127.0.0.1:0",
+            "regtest",
+            &peer,
+        ]);
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        loop {
+            let Some(line) = elo.event_by("block", deadline) else {
+                panic!(
+                    "elo did not reach kill height {kill_height} before timeout: {:?}",
+                    elo.read.borrow()
+                );
+            };
+            if let Some(h) = block_event_height(&line)
+                && h >= kill_height
+            {
+                elo.process.signal("KILL");
+                break;
+            }
+        }
+        assert_eq!(elo.process.exit_code(), None);
+    }
+
+    bitcoind.cli(&["generatetodescriptor", "55", "raw(51)"]);
+    for index in 1..=15u8 {
+        let h_str = index.to_string();
+        let block_hash = bitcoind.cli(&["getblockhash", &h_str]);
+        let block_json = bitcoind.cli(&["getblock", block_hash.trim_end(), "1"]);
+        let cb_txid_le = reverse_hex(array_string(&block_json, "tx", 0));
+        let spend_tx = format!(
+            "0200000001{cb_txid_le}0000000000ffffffff\
+             03\
+             00943577000000000151\
+             00e1f50500000000025152\
+             0000000000000000036a01{index:02x}\
+             00000000"
+        );
+        bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{spend_tx}\"]")]);
+    }
+
+    let info = bitcoind.cli(&["gettxoutsetinfo", "hash_serialized_3"]);
+    let expected_height = usize::try_from(u64_field(&info, "height")).unwrap();
+    assert_eq!(expected_height, 120);
+    let expected_bestblock = string_field(&info, "bestblock").to_string();
+    let expected_transactions = u64_field(&info, "transactions");
+    let expected_txouts = u64_field(&info, "txouts");
+    let expected_bogosize = u64_field(&info, "bogosize");
+    let expected_hash_serialized_3 = string_field(&info, "hash_serialized_3").to_string();
+    let expected_total_sats = btc_field_to_satoshis(&info, "total_amount");
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--nursery-bytes",
+            "2048",
+            "--metrics",
+            "127.0.0.1:0",
+            "regtest",
+            &peer,
+        ]);
+        let listen = elo.event("metrics", SYNC_TIMEOUT);
+        let address: std::net::SocketAddr = listen
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _ = elo.tip_at(
+            bitcoind.peer,
+            u32::try_from(expected_height).unwrap(),
+            &expected_bestblock,
+        );
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        let expected_height_line = format!("elo_block_height {expected_height}\n");
+        let metrics = loop {
+            let body = scrape(address);
+            if body.contains(&expected_height_line) {
+                break body;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "elo did not finish connecting blocks after SIGKILL recovery: {body}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            metrics.contains(&format!("elo_utxo_coins {expected_txouts}\n")),
+            "{metrics}"
+        );
+        assert!(
+            metric_value(&metrics, "elo_utxo_flushes_total") > 0,
+            "{metrics}"
+        );
+        assert!(
+            metric_value(&metrics, "elo_utxo_flush_bytes_total") > 0,
+            "{metrics}"
+        );
+        assert!(
+            metric_value(&metrics, "elo_utxo_compaction_bytes_total") > 0,
+            "{metrics}"
+        );
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let regtest_dir = datadir.0.join("regtest");
+    let chain = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &regtest_dir,
+        now,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let stats = chain.utxo_stats().unwrap();
+    assert_eq!(stats.height(), expected_height);
+    assert_eq!(hash_hex(stats.best_block()), expected_bestblock);
+    assert_eq!(stats.transactions(), expected_transactions);
+    assert_eq!(stats.txouts(), expected_txouts);
+    assert_eq!(stats.bogosize(), expected_bogosize);
+    assert_eq!(
+        stats.total_amount(),
+        i64::try_from(expected_total_sats).unwrap()
+    );
+    assert_eq!(
+        hash_hex(stats.hash_serialized_3()),
+        expected_hash_serialized_3
+    );
 }
 
 #[test]
@@ -1487,6 +1685,20 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
     );
     assert_eq!(elo.process.exit_code(), Some(0));
     assert!(!cookie_path.exists());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let persisted = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &datadir.0.join("regtest"),
+        now,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(persisted.utxo_stats().unwrap().height(), 5);
 }
 
 #[test]
@@ -4164,4 +4376,58 @@ fn object_text<'a>(peer_info: &'a str, field: &str) -> &'a str {
         return "";
     };
     rest.split_once('}').unwrap().0
+}
+
+fn u64_field(object: &str, field: &str) -> u64 {
+    let key = format!("\"{field}\": ");
+    let (_, rest) = object.split_once(&key).unwrap();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().unwrap()
+}
+
+fn btc_field_to_satoshis(object: &str, field: &str) -> u64 {
+    let key = format!("\"{field}\": ");
+    let (_, rest) = object.split_once(&key).unwrap();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let token = &rest[..end];
+    match token.split_once('.') {
+        Some((whole, frac)) => {
+            assert!(frac.len() <= 8, "unexpected precision in {token}");
+            let whole_sats = whole.parse::<u64>().unwrap() * 100_000_000;
+            let mut padded = frac.to_string();
+            while padded.len() < 8 {
+                padded.push('0');
+            }
+            whole_sats + padded.parse::<u64>().unwrap()
+        }
+        None => token.parse::<u64>().unwrap() * 100_000_000,
+    }
+}
+
+fn block_event_height(line: &str) -> Option<u32> {
+    line.split(' ')
+        .find_map(|part| part.strip_prefix("height="))
+        .and_then(|value| value.parse().ok())
+}
+
+fn metric_value(metrics: &str, name: &str) -> u64 {
+    let prefix = format!("{name} ");
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn hash_hex(hash: bitcoin_hashes::sha256d::Hash) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in hash.as_byte_array().iter().rev() {
+        std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}")).unwrap();
+    }
+    out
 }

@@ -24,11 +24,11 @@ const SUPERBLOCK_COPIES_COUNT: usize = 4;
 
 const GRID_DATA_START_SECTOR: u64 = BLOCK_SECTORS as u64;
 
-const BLOCK_POINTER_SIZE: usize = 8 + DIGEST_SIZE;
+pub(crate) const BLOCK_POINTER_SIZE: usize = 8 + DIGEST_SIZE;
 
 const SUPERBLOCK_FIXED_SIZE: usize = 80;
 
-const FREE_SET_POINTERS_MAX: usize = 64;
+pub(crate) const FREE_SET_POINTERS_MAX: usize = 64;
 
 const SUPERBLOCK_USED_SIZE: usize =
     SUPERBLOCK_FIXED_SIZE + FREE_SET_POINTERS_MAX * BLOCK_POINTER_SIZE;
@@ -41,7 +41,7 @@ const FREE_SET_CHUNK_WORDS_MAX: usize = (BLOCK_PAYLOAD_MAX - FREE_SET_CHUNK_HEAD
 
 const FREE_SET_CHUNK_BYTES_MAX: usize = FREE_SET_CHUNK_WORDS_MAX * 8;
 
-const FREE_SET_CHUNK_BITS_MAX: u64 = (FREE_SET_CHUNK_WORDS_MAX as u64) * 64;
+pub(crate) const FREE_SET_CHUNK_BITS_MAX: u64 = (FREE_SET_CHUNK_WORDS_MAX as u64) * 64;
 
 pub(crate) const GRID_BLOCKS_MIN: u64 = 3;
 
@@ -66,13 +66,6 @@ const _: () = assert!(GRID_BLOCKS_MAX.checked_mul(BLOCK_SECTORS as u64).is_some(
 pub(crate) struct BlockAddress(std::num::NonZeroU64);
 
 impl BlockAddress {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 block address is not yet wired to main"
-        )
-    )]
     pub(crate) const fn new(raw: u64) -> Option<BlockAddress> {
         if raw > GRID_BLOCKS_MAX {
             return None;
@@ -83,25 +76,11 @@ impl BlockAddress {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 block address is not yet wired to main"
-        )
-    )]
     pub(crate) const fn get(self) -> u64 {
         self.0.get()
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 user block kinds are not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum UserBlockKind {
     Manifest,
@@ -111,13 +90,6 @@ pub(crate) enum UserBlockKind {
     Forest,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block kinds are not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlockKind {
     FreeSet,
@@ -125,13 +97,6 @@ pub(crate) enum BlockKind {
 }
 
 impl BlockKind {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 block kinds are not yet wired to main"
-        )
-    )]
     const fn to_u32(self) -> u32 {
         match self {
             BlockKind::FreeSet => 1,
@@ -143,13 +108,6 @@ impl BlockKind {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 block kinds are not yet wired to main"
-        )
-    )]
     const fn from_u32(value: u32) -> Option<BlockKind> {
         match value {
             1 => Some(BlockKind::FreeSet),
@@ -163,13 +121,6 @@ impl BlockKind {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 expected block kind is not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpectedBlockKind {
     FreeSet,
@@ -178,13 +129,6 @@ pub(crate) enum ExpectedBlockKind {
 }
 
 impl ExpectedBlockKind {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 expected block kind is not yet wired to main"
-        )
-    )]
     const fn matches(self, actual: BlockKind) -> bool {
         match (self, actual) {
             (ExpectedBlockKind::FreeSet, BlockKind::FreeSet) => true,
@@ -203,13 +147,6 @@ pub(crate) struct BlockPointer {
     pub(crate) checksum: [u8; DIGEST_SIZE],
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block header is not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockHeader {
     pub(crate) kind: BlockKind,
@@ -262,13 +199,6 @@ impl std::fmt::Display for GridCorruptReason {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 grid errors are not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridError {
     Io(crate::storage::StorageError),
@@ -292,13 +222,6 @@ impl From<crate::storage::StorageError> for GridError {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 grid write errors are not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridWriteError {
     Io(crate::storage::StorageError),
@@ -326,13 +249,6 @@ impl From<crate::storage::StorageError> for GridWriteError {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 grid checkpoint errors are not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridCheckpointError {
     Io(crate::storage::StorageError),
@@ -358,10 +274,6 @@ impl From<crate::storage::StorageError> for GridCheckpointError {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "Storage slice 3 helper is not yet wired to main")
-)]
 fn read_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     assert_eq!(bytes.len(), N);
     let mut out = [0; N];
@@ -377,10 +289,6 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "Storage slice 3 helper is not yet wired to main")
-)]
 fn block_start_sector(address: BlockAddress) -> u64 {
     let raw = address.get();
     assert!(raw >= 1);
@@ -393,10 +301,6 @@ fn block_start_sector(address: BlockAddress) -> u64 {
     sector.unwrap_or(u64::MAX)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "Storage slice 3 helper is not yet wired to main")
-)]
 fn compute_block_checksum(sectors: &[crate::storage::Sector]) -> [u8; DIGEST_SIZE] {
     assert_eq!(sectors.len(), BLOCK_SECTORS);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
@@ -409,13 +313,6 @@ fn compute_block_checksum(sectors: &[crate::storage::Sector]) -> [u8; DIGEST_SIZ
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block encoding is not yet wired to main"
-    )
-)]
 pub(crate) fn encode_block(
     kind: BlockKind,
     address: BlockAddress,
@@ -454,13 +351,6 @@ pub(crate) fn encode_block(
     (sectors, pointer)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block verification is not yet wired to main"
-    )
-)]
 pub(crate) fn verify_block_sectors(
     sectors: &[crate::storage::Sector],
     expected_pointer: BlockPointer,
@@ -523,13 +413,6 @@ pub(crate) fn verify_block_sectors(
     })
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block decoding is not yet wired to main"
-    )
-)]
 fn extract_block_payload(sectors: &[crate::storage::Sector], payload_len: usize) -> Vec<u8> {
     assert_eq!(sectors.len(), BLOCK_SECTORS);
     assert!(payload_len <= BLOCK_PAYLOAD_MAX);
@@ -554,13 +437,6 @@ fn extract_block_payload(sectors: &[crate::storage::Sector], payload_len: usize)
     payload
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 free set helper is not yet wired to main"
-    )
-)]
 fn free_set_word_count(block_count_max: u64) -> usize {
     assert!(block_count_max >= 1);
     assert!(block_count_max <= GRID_BLOCKS_MAX);
@@ -569,13 +445,6 @@ fn free_set_word_count(block_count_max: u64) -> usize {
     words as usize
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 free set helper is not yet wired to main"
-    )
-)]
 pub(crate) fn free_set_chunk_count(block_count_max: u64) -> usize {
     let words = free_set_word_count(block_count_max);
     let chunks = words.div_ceil(FREE_SET_CHUNK_WORDS_MAX);
@@ -584,13 +453,6 @@ pub(crate) fn free_set_chunk_count(block_count_max: u64) -> usize {
     chunks
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 free set helper is not yet wired to main"
-    )
-)]
 fn bit_position(address: BlockAddress, block_count_max: u64) -> (usize, u64) {
     let raw = address.get();
     assert!(raw >= 1);
@@ -601,13 +463,6 @@ fn bit_position(address: BlockAddress, block_count_max: u64) -> (usize, u64) {
     (word_index, mask)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 free set helper is not yet wired to main"
-    )
-)]
 fn encode_free_set_words(
     words: &[u64],
     block_count_max: u64,
@@ -638,13 +493,7 @@ fn encode_free_set_words(
     chunks
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 free set checkpoint staging is not yet wired to main"
-    )
-)]
+#[derive(Debug)]
 struct PreparedFreeSet {
     new_addresses: Vec<BlockAddress>,
     next_committed: Vec<u64>,
@@ -664,13 +513,6 @@ pub(crate) struct FreeSet {
 }
 
 impl FreeSet {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set is not yet wired to main"
-        )
-    )]
     pub(crate) fn new(block_count_max: u64) -> FreeSet {
         assert!(block_count_max >= 1);
         assert!(block_count_max <= GRID_BLOCKS_MAX);
@@ -697,24 +539,10 @@ impl FreeSet {
         self.block_count_max
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn chunk_count(&self) -> usize {
         free_set_chunk_count(self.block_count_max)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn allocated_count(&self) -> u64 {
         let live = self.reserved_count.checked_sub(self.released_count);
         assert!(live.is_some());
@@ -743,62 +571,27 @@ impl FreeSet {
         self.released_count
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn available_count(&self) -> u64 {
         let available = self.block_count_max.checked_sub(self.reserved_count);
         assert!(available.is_some());
         available.unwrap_or(0)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set query is not yet wired to main"
-        )
-    )]
     pub(crate) fn is_committed(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.committed[word_index] & mask) != 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set query is not yet wired to main"
-        )
-    )]
     pub(crate) fn is_acquired_uncommitted(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.reserved[word_index] & !self.committed[word_index] & mask) != 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set query is not yet wired to main"
-        )
-    )]
     pub(crate) fn is_pending_release(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         (self.released[word_index] & mask) != 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set query is not yet wired to main"
-        )
-    )]
     pub(crate) fn is_allocated(&self, address: BlockAddress) -> bool {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         let reserved = self.reserved[word_index] & mask;
@@ -806,13 +599,6 @@ impl FreeSet {
         reserved != 0 && released == 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set allocator is not yet wired to main"
-        )
-    )]
     fn peek_available(&self) -> Option<BlockAddress> {
         for word_index in 0..self.reserved.len() {
             let reserved = self.reserved[word_index];
@@ -829,13 +615,6 @@ impl FreeSet {
         None
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set allocator is not yet wired to main"
-        )
-    )]
     fn acquire_specific(&mut self, address: BlockAddress) {
         let (word_index, mask) = bit_position(address, self.block_count_max);
         assert_eq!(self.reserved[word_index] & mask, 0);
@@ -858,13 +637,6 @@ impl FreeSet {
         Some(address)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set release is not yet wired to main"
-        )
-    )]
     pub(crate) fn release(&mut self, address: BlockAddress) {
         assert!(self.is_allocated(address));
         let (word_index, mask) = bit_position(address, self.block_count_max);
@@ -874,13 +646,6 @@ impl FreeSet {
         assert!(self.released_count <= self.reserved_count);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set rollback is not yet wired to main"
-        )
-    )]
     pub(crate) fn rollback(&mut self) {
         assert_eq!(self.reserved.len(), self.committed.len());
         assert_eq!(self.released.len(), self.committed.len());
@@ -891,13 +656,6 @@ impl FreeSet {
         assert_eq!(self.allocated_count(), self.committed_count);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set checkpoint is not yet wired to main"
-        )
-    )]
     fn prepare_checkpoint(
         &self,
         old_free_set_addresses: &[BlockAddress],
@@ -969,13 +727,6 @@ impl FreeSet {
         })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set checkpoint is not yet wired to main"
-        )
-    )]
     fn apply_checkpoint(&mut self, prepared: PreparedFreeSet) {
         assert_eq!(prepared.next_committed.len(), self.committed.len());
         assert!(prepared.next_allocated_count <= self.block_count_max);
@@ -1020,13 +771,6 @@ impl FreeSet {
         encode_free_set_words(&self.committed, self.block_count_max, self.committed_count)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set decoding is not yet wired to main"
-        )
-    )]
     pub(crate) fn decode_checkpoint(
         block_count_max: u64,
         expected_allocated_count: u64,
@@ -1355,14 +1099,7 @@ fn read_grid_superblock_copy<S: crate::storage::Storage>(
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 block I/O is not yet wired to main"
-    )
-)]
-fn read_block_sectors<S: crate::storage::Storage>(
+fn read_block_sectors<S: crate::storage::Storage + ?Sized>(
     storage: &S,
     file: crate::storage::FileId,
     block_count_max: u64,
@@ -1382,14 +1119,7 @@ fn read_block_sectors<S: crate::storage::Storage>(
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 CoW block grid state is not yet wired to main"
-    )
-)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GridInner {
     sequence: u64,
     user_root: Option<BlockPointer>,
@@ -1397,26 +1127,12 @@ struct GridInner {
     free_set_pointers: Vec<BlockPointer>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 CoW block grid state is not yet wired to main"
-    )
-)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum GridState {
     Ready(GridInner),
     NeedsRecovery,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 CoW block grid is not yet wired to main"
-    )
-)]
 #[derive(Debug)]
 pub(crate) struct Grid<S: crate::storage::Storage> {
     storage: S,
@@ -1560,13 +1276,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid helper is not yet wired to main"
-        )
-    )]
     fn ready_inner(&self) -> &GridInner {
         match &self.state {
             GridState::Ready(inner) => inner,
@@ -1636,35 +1345,14 @@ impl<S: crate::storage::Storage> Grid<S> {
         self.block_count_max
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn user_root(&self) -> Option<BlockPointer> {
         self.ready_inner().user_root
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn free_set(&self) -> &FreeSet {
         &self.ready_inner().free_set
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn free_set_pointers(&self) -> &[BlockPointer] {
         &self.ready_inner().free_set_pointers
     }
@@ -1680,13 +1368,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         &self.storage
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid write is not yet wired to main"
-        )
-    )]
     pub(crate) fn write_block(
         &mut self,
         kind: UserBlockKind,
@@ -1713,13 +1394,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         Ok(pointer)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid read is not yet wired to main"
-        )
-    )]
     pub(crate) fn read_block(
         &self,
         pointer: BlockPointer,
@@ -1737,13 +1411,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         Ok(extract_block_payload(&sectors, header.payload_len as usize))
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid read is not yet wired to main"
-        )
-    )]
     pub(crate) fn read_user_block(
         &self,
         pointer: BlockPointer,
@@ -1889,6 +1556,441 @@ impl<S: crate::storage::Storage> Grid<S> {
                 Err(GridCheckpointError::Io(error))
             }
         }
+    }
+}
+
+pub(crate) trait GridReader {
+    fn read_block(
+        &self,
+        pointer: BlockPointer,
+        expected_kind: UserBlockKind,
+    ) -> Result<Vec<u8>, GridError>;
+
+    fn read_user_block(&self, pointer: BlockPointer)
+    -> Result<(UserBlockKind, Vec<u8>), GridError>;
+
+    fn free_set(&self) -> &FreeSet;
+
+    fn free_set_pointers(&self) -> &[BlockPointer];
+
+    fn user_root(&self) -> Option<BlockPointer>;
+}
+
+pub(crate) trait GridWriter {
+    fn write_block(
+        &mut self,
+        kind: UserBlockKind,
+        payload: &[u8],
+    ) -> Result<BlockPointer, GridWriteError>;
+}
+
+impl<S: crate::storage::Storage> GridReader for Grid<S> {
+    fn read_block(
+        &self,
+        pointer: BlockPointer,
+        expected_kind: UserBlockKind,
+    ) -> Result<Vec<u8>, GridError> {
+        Grid::read_block(self, pointer, expected_kind)
+    }
+
+    fn read_user_block(
+        &self,
+        pointer: BlockPointer,
+    ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
+        Grid::read_user_block(self, pointer)
+    }
+
+    fn free_set(&self) -> &FreeSet {
+        Grid::free_set(self)
+    }
+
+    fn free_set_pointers(&self) -> &[BlockPointer] {
+        Grid::free_set_pointers(self)
+    }
+
+    fn user_root(&self) -> Option<BlockPointer> {
+        Grid::user_root(self)
+    }
+}
+
+impl<S: crate::storage::Storage> GridWriter for Grid<S> {
+    fn write_block(
+        &mut self,
+        kind: UserBlockKind,
+        payload: &[u8],
+    ) -> Result<BlockPointer, GridWriteError> {
+        Grid::write_block(self, kind, payload)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GridCheckpoint {
+    pub(crate) block_count_max: u64,
+    pub(crate) allocated_count: u64,
+    pub(crate) user_root: Option<BlockPointer>,
+    pub(crate) free_set_pointers: Vec<BlockPointer>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PreparedGridCheckpoint {
+    prepared: PreparedFreeSet,
+    checkpoint: GridCheckpoint,
+    prepare_epoch: u64,
+}
+
+impl PreparedGridCheckpoint {
+    pub(crate) fn checkpoint(&self) -> &GridCheckpoint {
+        &self.checkpoint
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalGrid {
+    file: crate::storage::FileId,
+    block_count_max: u64,
+    inner: GridInner,
+    needs_recovery: bool,
+    mutation_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExternalGridRef<'a> {
+    grid: &'a ExternalGrid,
+    storage: &'a dyn crate::storage::Storage,
+}
+
+pub(crate) struct ExternalGridMut<'a> {
+    grid: &'a mut ExternalGrid,
+    storage: &'a mut dyn crate::storage::Storage,
+}
+
+impl ExternalGrid {
+    pub(crate) fn new_empty(file: crate::storage::FileId, block_count_max: u64) -> ExternalGrid {
+        assert!(block_count_max >= GRID_BLOCKS_MIN);
+        assert!(block_count_max <= GRID_BLOCKS_MAX);
+        assert!(block_count_max > (2 * free_set_chunk_count(block_count_max)) as u64);
+        ExternalGrid {
+            file,
+            block_count_max,
+            inner: GridInner {
+                sequence: 0,
+                user_root: None,
+                free_set: FreeSet::new(block_count_max),
+                free_set_pointers: Vec::new(),
+            },
+            needs_recovery: false,
+            mutation_epoch: 0,
+        }
+    }
+
+    pub(crate) fn open(
+        storage: &dyn crate::storage::Storage,
+        file: crate::storage::FileId,
+        checkpoint: &GridCheckpoint,
+    ) -> Result<ExternalGrid, GridError> {
+        let block_count_max = checkpoint.block_count_max;
+        if !(GRID_BLOCKS_MIN..=GRID_BLOCKS_MAX).contains(&block_count_max) {
+            return Err(GridError::Corrupt(GridCorruptReason::CapacityMismatch));
+        }
+        let expected_chunks = free_set_chunk_count(block_count_max);
+        assert!(expected_chunks >= 1);
+        assert!(expected_chunks <= FREE_SET_POINTERS_MAX);
+        if checkpoint.free_set_pointers.len() != expected_chunks {
+            return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+        }
+        let mut chunk_payloads = Vec::with_capacity(expected_chunks);
+        for &pointer in &checkpoint.free_set_pointers {
+            let sectors = read_block_sectors(storage, file, block_count_max, pointer.address)?;
+            let header = verify_block_sectors(&sectors, pointer, ExpectedBlockKind::FreeSet)
+                .map_err(GridError::Corrupt)?;
+            let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+            chunk_payloads.push(extract_block_payload(&sectors, payload_len));
+        }
+        let chunk_refs: Vec<&[u8]> = chunk_payloads.iter().map(Vec::as_slice).collect();
+        let free_set =
+            FreeSet::decode_checkpoint(block_count_max, checkpoint.allocated_count, &chunk_refs)
+                .map_err(GridError::Corrupt)?;
+        for &pointer in &checkpoint.free_set_pointers {
+            if !free_set.is_allocated(pointer.address) {
+                return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+            }
+        }
+        if let Some(root) = checkpoint.user_root {
+            if root.address.get() > block_count_max {
+                return Err(GridError::Corrupt(GridCorruptReason::AddressOutOfBounds));
+            }
+            if checkpoint
+                .free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == root.address)
+            {
+                return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+            }
+            if !free_set.is_allocated(root.address) {
+                return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+            }
+        }
+        if free_set.available_count() < free_set.chunk_count() as u64 {
+            return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+        }
+        Ok(ExternalGrid {
+            file,
+            block_count_max,
+            inner: GridInner {
+                sequence: 0,
+                user_root: checkpoint.user_root,
+                free_set,
+                free_set_pointers: checkpoint.free_set_pointers.clone(),
+            },
+            needs_recovery: false,
+            mutation_epoch: 0,
+        })
+    }
+
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.needs_recovery
+    }
+
+    pub(crate) fn as_reader<'a>(
+        &'a self,
+        storage: &'a dyn crate::storage::Storage,
+    ) -> ExternalGridRef<'a> {
+        ExternalGridRef {
+            grid: self,
+            storage,
+        }
+    }
+
+    pub(crate) fn as_writer<'a>(
+        &'a mut self,
+        storage: &'a mut dyn crate::storage::Storage,
+    ) -> ExternalGridMut<'a> {
+        ExternalGridMut {
+            grid: self,
+            storage,
+        }
+    }
+
+    pub(crate) fn user_root(&self) -> Option<BlockPointer> {
+        assert!(!self.needs_recovery);
+        self.inner.user_root
+    }
+
+    pub(crate) fn free_set(&self) -> &FreeSet {
+        assert!(!self.needs_recovery);
+        &self.inner.free_set
+    }
+
+    pub(crate) fn free_set_pointers(&self) -> &[BlockPointer] {
+        assert!(!self.needs_recovery);
+        &self.inner.free_set_pointers
+    }
+
+    pub(crate) fn write_block(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        kind: UserBlockKind,
+        payload: &[u8],
+    ) -> Result<BlockPointer, GridWriteError> {
+        assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
+        if self.needs_recovery {
+            return Err(GridWriteError::NeedsRecovery);
+        }
+        let inner = &mut self.inner;
+        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
+        let reserved_headroom = if inner.free_set_pointers.is_empty() {
+            chunk_count.checked_mul(2).expect("chunk headroom fits")
+        } else {
+            chunk_count
+        };
+        if inner.free_set.available_count() <= reserved_headroom {
+            return Err(GridWriteError::NoSpace);
+        }
+        let Some(address) = inner.free_set.peek_available() else {
+            return Err(GridWriteError::NoSpace);
+        };
+        assert!(!inner.free_set.is_committed(address));
+        assert!(!inner.free_set.is_acquired_uncommitted(address));
+        let (sectors, pointer) = encode_block(BlockKind::User(kind), address, payload);
+        storage.write_sectors(self.file, block_start_sector(address), &sectors)?;
+        inner.free_set.acquire_specific(address);
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
+        Ok(pointer)
+    }
+
+    pub(crate) fn read_block(
+        &self,
+        storage: &dyn crate::storage::Storage,
+        pointer: BlockPointer,
+        expected_kind: UserBlockKind,
+    ) -> Result<Vec<u8>, GridError> {
+        assert!(!self.needs_recovery);
+        let sectors =
+            read_block_sectors(storage, self.file, self.block_count_max, pointer.address)?;
+        let header =
+            verify_block_sectors(&sectors, pointer, ExpectedBlockKind::User(expected_kind))
+                .map_err(GridError::Corrupt)?;
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        Ok(extract_block_payload(&sectors, payload_len))
+    }
+
+    pub(crate) fn read_user_block(
+        &self,
+        storage: &dyn crate::storage::Storage,
+        pointer: BlockPointer,
+    ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
+        assert!(!self.needs_recovery);
+        let sectors =
+            read_block_sectors(storage, self.file, self.block_count_max, pointer.address)?;
+        let header = verify_block_sectors(&sectors, pointer, ExpectedBlockKind::AnyUser)
+            .map_err(GridError::Corrupt)?;
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        let payload = extract_block_payload(&sectors, payload_len);
+        match header.kind {
+            BlockKind::User(kind) => Ok((kind, payload)),
+            BlockKind::FreeSet => Err(GridError::Corrupt(GridCorruptReason::BlockKindMismatch)),
+        }
+    }
+
+    pub(crate) fn release_block(&mut self, address: BlockAddress) {
+        assert!(!self.needs_recovery);
+        assert!(address.get() <= self.block_count_max);
+        assert!(
+            !self
+                .inner
+                .free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == address)
+        );
+        self.inner.free_set.release(address);
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
+    }
+
+    pub(crate) fn rollback(&mut self) {
+        assert!(!self.needs_recovery);
+        self.inner.free_set.rollback();
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
+    }
+
+    pub(crate) fn prepare_checkpoint(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        user_root: Option<BlockPointer>,
+    ) -> Result<PreparedGridCheckpoint, GridCheckpointError> {
+        if self.needs_recovery {
+            return Err(GridCheckpointError::NeedsRecovery);
+        }
+        let inner = &mut self.inner;
+        if let Some(root) = user_root {
+            assert!(root.address.get() <= self.block_count_max);
+            assert!(inner.free_set.is_allocated(root.address));
+            assert!(
+                !inner
+                    .free_set_pointers
+                    .iter()
+                    .any(|pointer| pointer.address == root.address)
+            );
+        }
+        let old_free_set_addresses: Vec<BlockAddress> = inner
+            .free_set_pointers
+            .iter()
+            .map(|pointer| pointer.address)
+            .collect();
+        let prepared = inner
+            .free_set
+            .prepare_checkpoint(&old_free_set_addresses)
+            .expect("free set headroom guarantees checkpoint allocation");
+        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
+        assert!(prepared.next_allocated_count <= self.block_count_max - chunk_count);
+        if let Some(root) = user_root {
+            let (word_index, mask) = bit_position(root.address, self.block_count_max);
+            assert_ne!(prepared.next_committed[word_index] & mask, 0);
+        }
+        let mut new_free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
+        for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
+            let (sectors, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
+            storage.write_sectors(self.file, block_start_sector(address), &sectors)?;
+            new_free_set_pointers.push(pointer);
+        }
+        storage.sync(self.file)?;
+
+        let checkpoint = GridCheckpoint {
+            block_count_max: self.block_count_max,
+            allocated_count: prepared.next_allocated_count,
+            user_root,
+            free_set_pointers: new_free_set_pointers,
+        };
+        Ok(PreparedGridCheckpoint {
+            prepared,
+            checkpoint,
+            prepare_epoch: self.mutation_epoch,
+        })
+    }
+
+    pub(crate) fn finish_checkpoint(&mut self, prepared: PreparedGridCheckpoint) {
+        assert!(!self.needs_recovery);
+        assert_eq!(prepared.prepare_epoch, self.mutation_epoch);
+        assert_eq!(prepared.checkpoint.block_count_max, self.block_count_max);
+        self.inner.free_set.apply_checkpoint(prepared.prepared);
+        self.inner.free_set_pointers = prepared.checkpoint.free_set_pointers;
+        self.inner.user_root = prepared.checkpoint.user_root;
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
+    }
+
+    pub(crate) fn mark_needs_recovery(&mut self) {
+        self.needs_recovery = true;
+    }
+}
+
+impl GridReader for ExternalGridRef<'_> {
+    fn read_block(
+        &self,
+        pointer: BlockPointer,
+        expected_kind: UserBlockKind,
+    ) -> Result<Vec<u8>, GridError> {
+        self.grid.read_block(self.storage, pointer, expected_kind)
+    }
+
+    fn read_user_block(
+        &self,
+        pointer: BlockPointer,
+    ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
+        self.grid.read_user_block(self.storage, pointer)
+    }
+
+    fn free_set(&self) -> &FreeSet {
+        self.grid.free_set()
+    }
+
+    fn free_set_pointers(&self) -> &[BlockPointer] {
+        self.grid.free_set_pointers()
+    }
+
+    fn user_root(&self) -> Option<BlockPointer> {
+        self.grid.user_root()
+    }
+}
+
+impl GridWriter for ExternalGridMut<'_> {
+    fn write_block(
+        &mut self,
+        kind: UserBlockKind,
+        payload: &[u8],
+    ) -> Result<BlockPointer, GridWriteError> {
+        self.grid.write_block(self.storage, kind, payload)
     }
 }
 
@@ -4627,6 +4729,162 @@ mod tests {
             Err(super::GridError::Corrupt(
                 super::GridCorruptReason::BlockChecksumMismatch
             ))
+        );
+    }
+
+    #[test]
+    fn external_grid_open_headroom_release_rollback_and_reader_pointers() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 8;
+        let chunks = super::free_set_chunk_count(capacity);
+        let mut storage = super::sim::SimStorage::new();
+        let mut grid = super::ExternalGrid::new_empty(file, capacity);
+
+        let p1 = grid
+            .write_block(&mut storage, super::UserBlockKind::TableData, b"block-1")
+            .unwrap();
+        let avail_after_write = grid.free_set().available_count();
+        grid.rollback();
+        assert_eq!(grid.free_set().available_count(), avail_after_write + 1);
+        let p1_again = grid
+            .write_block(&mut storage, super::UserBlockKind::TableData, b"block-1")
+            .unwrap();
+        assert_eq!(p1_again.address, p1.address);
+
+        let p2 = grid
+            .write_block(&mut storage, super::UserBlockKind::TableData, b"block-2")
+            .unwrap();
+        let prep1 = grid
+            .prepare_checkpoint(&mut storage, Some(p1_again))
+            .unwrap();
+        let cp1 = prep1.checkpoint().clone();
+        grid.finish_checkpoint(prep1);
+        assert_eq!(cp1.allocated_count, (chunks + 2) as u64);
+
+        let reader = grid.as_reader(&storage);
+        assert_eq!(
+            super::GridReader::free_set_pointers(&reader),
+            cp1.free_set_pointers.as_slice()
+        );
+
+        grid.release_block(p2.address);
+        let prep2 = grid
+            .prepare_checkpoint(&mut storage, Some(p1_again))
+            .unwrap();
+        let cp2 = prep2.checkpoint().clone();
+        grid.finish_checkpoint(prep2);
+        assert_eq!(cp2.allocated_count, (chunks + 1) as u64);
+
+        let mut full_storage = super::sim::SimStorage::new();
+        let mut full_grid = super::ExternalGrid::new_empty(file, capacity);
+        let max_user_blocks = capacity - (2 * chunks as u64);
+        let mut last_ptr = None;
+        for i in 0..max_user_blocks {
+            last_ptr = Some(
+                full_grid
+                    .write_block(
+                        &mut full_storage,
+                        super::UserBlockKind::TableData,
+                        &i.to_le_bytes(),
+                    )
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            full_grid.write_block(
+                &mut full_storage,
+                super::UserBlockKind::TableData,
+                b"overflow",
+            ),
+            Err(super::GridWriteError::NoSpace)
+        );
+        let prep_exact = full_grid
+            .prepare_checkpoint(&mut full_storage, last_ptr)
+            .unwrap();
+        let cp_exact = prep_exact.checkpoint().clone();
+        full_grid.finish_checkpoint(prep_exact);
+        assert_eq!(cp_exact.allocated_count, capacity - chunks as u64);
+        let reopened_exact = super::ExternalGrid::open(&full_storage, file, &cp_exact).unwrap();
+        assert_eq!(reopened_exact.free_set().available_count(), chunks as u64);
+
+        let mut max_root_fs = super::FreeSet::new(capacity);
+        let max_addr = super::BlockAddress::new(capacity).unwrap();
+        for idx in 0..chunks {
+            max_root_fs.acquire_specific(super::BlockAddress::new((idx + 1) as u64).unwrap());
+        }
+        max_root_fs.acquire_specific(max_addr);
+        max_root_fs.commit_working();
+        let max_root_chunks = max_root_fs.encode_checkpoint();
+        let mut max_root_storage = super::sim::SimStorage::new();
+        let mut max_root_ptrs = Vec::new();
+        for (idx, chunk) in max_root_chunks.iter().enumerate() {
+            let addr = super::BlockAddress::new((idx + 1) as u64).unwrap();
+            let (sectors, ptr) = super::encode_block(super::BlockKind::FreeSet, addr, chunk);
+            crate::storage::Storage::write_sectors(
+                &mut max_root_storage,
+                file,
+                super::block_start_sector(addr),
+                &sectors,
+            )
+            .unwrap();
+            max_root_ptrs.push(ptr);
+        }
+        let max_root_cp = super::GridCheckpoint {
+            block_count_max: capacity,
+            allocated_count: (chunks + 1) as u64,
+            user_root: Some(super::BlockPointer {
+                address: max_addr,
+                checksum: [0xCD; 32],
+            }),
+            free_set_pointers: max_root_ptrs,
+        };
+        let reopened_max_root =
+            super::ExternalGrid::open(&max_root_storage, file, &max_root_cp).unwrap();
+        assert_eq!(reopened_max_root.user_root(), max_root_cp.user_root);
+
+        let mut oob_root_cp = cp_exact.clone();
+        oob_root_cp.user_root = Some(super::BlockPointer {
+            address: super::BlockAddress::new(capacity + 1).unwrap(),
+            checksum: [0xAB; 32],
+        });
+        assert_eq!(
+            super::ExternalGrid::open(&full_storage, file, &oob_root_cp).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::AddressOutOfBounds)
+        );
+
+        let mut aliased_root_cp = cp_exact.clone();
+        aliased_root_cp.user_root = Some(cp_exact.free_set_pointers[0]);
+        assert_eq!(
+            super::ExternalGrid::open(&full_storage, file, &aliased_root_cp).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::FreeSet)
+        );
+
+        let mut under_headroom = cp_exact.clone();
+        let mut over_fs = super::FreeSet::new(capacity);
+        for raw in 1..=(capacity - chunks as u64 + 1) {
+            over_fs.acquire_specific(super::BlockAddress::new(raw).unwrap());
+        }
+        over_fs.commit_working();
+        let chunk_data = over_fs.encode_checkpoint();
+        let mut bad_ptrs = Vec::new();
+        for (idx, chunk) in chunk_data.iter().enumerate() {
+            let addr = super::BlockAddress::new((idx + 1) as u64).unwrap();
+            let (sectors, ptr) = super::encode_block(super::BlockKind::FreeSet, addr, chunk);
+            crate::storage::Storage::write_sectors(
+                &mut full_storage,
+                file,
+                super::block_start_sector(addr),
+                &sectors,
+            )
+            .unwrap();
+            bad_ptrs.push(ptr);
+        }
+        under_headroom.allocated_count = capacity - chunks as u64 + 1;
+        under_headroom.free_set_pointers = bad_ptrs;
+        under_headroom.user_root = None;
+        assert_eq!(
+            super::ExternalGrid::open(&full_storage, file, &under_headroom).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::FreeSet)
         );
     }
 }

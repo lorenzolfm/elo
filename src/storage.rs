@@ -58,7 +58,7 @@ const FILTER_META_SECTOR_MAGIC: [u8; 4] = *b"ELOF";
 
 const SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOS";
 
-pub(crate) const FORMAT_VERSION: u32 = 3;
+pub(crate) const FORMAT_VERSION: u32 = 4;
 
 const SUPERBLOCK_SLOTS_COUNT: usize = 2;
 
@@ -76,8 +76,14 @@ const SUPERBLOCK_FLAG_PENDING_REORG: u32 = 1;
 
 const SUPERBLOCK_BODY_SIZE: usize = SECTOR_SIZE - DIGEST_SIZE;
 
-const SUPERBLOCK_USED_SIZE: usize = 504;
+const SUPERBLOCK_UTXO_OFFSET: usize = 504;
 
+const SUPERBLOCK_FREE_SET_OFFSET: usize = SUPERBLOCK_UTXO_OFFSET + 72;
+
+const SUPERBLOCK_USED_SIZE: usize = SUPERBLOCK_FREE_SET_OFFSET
+    + crate::grid::FREE_SET_POINTERS_MAX * crate::grid::BLOCK_POINTER_SIZE;
+
+const _: () = assert!(SUPERBLOCK_USED_SIZE == 3136);
 const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 
 const _: () = assert!((HEADERS_PER_SECTOR - 1) * crate::block::BLOCK_HEADER_SIZE <= SECTOR_SIZE);
@@ -215,7 +221,6 @@ impl AlignedIoBuffer {
         slice
     }
 }
-
 #[repr(align(4096))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sector([u8; SECTOR_SIZE]);
@@ -274,6 +279,7 @@ pub(crate) enum FileId {
     Reorg,
     BlockMeta,
     FilterMeta,
+    UtxoGrid,
     BlockSegment(u32),
     UndoSegment(u32),
     FilterSegment(u32),
@@ -289,6 +295,7 @@ impl FileId {
             FileId::Reorg => "reorg",
             FileId::BlockMeta => "block_meta",
             FileId::FilterMeta => "filter_meta",
+            FileId::UtxoGrid => "utxo_grid",
             FileId::BlockSegment(_) => "block_segment",
             FileId::UndoSegment(_) => "undo_segment",
             FileId::FilterSegment(_) => "filter_segment",
@@ -343,6 +350,15 @@ impl StorageError {
             os_code: None,
         }
     }
+
+    fn needs_recovery() -> StorageError {
+        StorageError {
+            file: FileId::Superblock,
+            operation: Operation::Write,
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+        }
+    }
 }
 
 impl std::fmt::Display for StorageError {
@@ -384,6 +400,7 @@ pub enum CorruptReason {
     BlockMetaTruncated,
     FilterMetaSector,
     FilterMetaTruncated,
+    UtxoGrid,
 }
 
 impl std::fmt::Display for CorruptReason {
@@ -403,6 +420,7 @@ impl std::fmt::Display for CorruptReason {
             CorruptReason::FilterMetaTruncated => {
                 write!(f, "filter metadata file is shorter than superblock")
             }
+            CorruptReason::UtxoGrid => write!(f, "corrupt utxo grid"),
         }
     }
 }
@@ -458,7 +476,7 @@ pub(crate) enum ReadBlockError {
     Corrupt,
 }
 
-pub(crate) trait Storage: std::fmt::Debug + Send {
+pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     fn read_sectors(
         &self,
         file: FileId,
@@ -508,6 +526,7 @@ pub(crate) struct PosixStorage {
     reorg: std::fs::File,
     block_meta: std::fs::File,
     filter_meta: Option<std::fs::File>,
+    utxo_grid: std::fs::File,
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
     active_filter: Option<ActiveSegment>,
@@ -552,6 +571,7 @@ impl PosixStorage {
         let headers = open_data_file(&dir.join(FileId::Headers.name()), FileId::Headers)?;
         let reorg = open_data_file(&dir.join(FileId::Reorg.name()), FileId::Reorg)?;
         let block_meta = open_data_file(&dir.join(FileId::BlockMeta.name()), FileId::BlockMeta)?;
+        let utxo_grid = open_data_file(&dir.join(FileId::UtxoGrid.name()), FileId::UtxoGrid)?;
 
         sync_dir(dir)?;
         sync_dir(&blocks_dir)?;
@@ -569,6 +589,9 @@ impl PosixStorage {
         block_meta
             .sync_all()
             .map_err(|error| StorageError::from_io(FileId::BlockMeta, Operation::Sync, &error))?;
+        utxo_grid
+            .sync_all()
+            .map_err(|error| StorageError::from_io(FileId::UtxoGrid, Operation::Sync, &error))?;
 
         Ok(PosixStorage {
             dir: dir.to_path_buf(),
@@ -578,6 +601,7 @@ impl PosixStorage {
             reorg,
             block_meta,
             filter_meta: None,
+            utxo_grid,
             active_block: None,
             active_undo: None,
             active_filter: None,
@@ -697,6 +721,7 @@ impl PosixStorage {
             FileId::Headers => &self.headers,
             FileId::Reorg => &self.reorg,
             FileId::BlockMeta => &self.block_meta,
+            FileId::UtxoGrid => &self.utxo_grid,
             FileId::Directory
             | FileId::Lock
             | FileId::FilterMeta
@@ -1627,6 +1652,19 @@ impl SuperblockState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UtxoCheckpoint {
+    pub(crate) coins_count: u64,
+    pub(crate) grid: Option<crate::grid::GridCheckpoint>,
+}
+
+impl UtxoCheckpoint {
+    pub(crate) const EMPTY: UtxoCheckpoint = UtxoCheckpoint {
+        coins_count: 0,
+        grid: None,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Superblock {
     state: SuperblockState,
     header_count: u64,
@@ -1639,6 +1677,7 @@ struct Superblock {
     block_meta_tail: Vec<BlockMeta>,
     filters: FilterCursor,
     filter_meta_tail: Vec<FilterMeta>,
+    utxo: UtxoCheckpoint,
 }
 
 impl Superblock {
@@ -1795,12 +1834,17 @@ fn encode_superblock(
         assert_eq!(superblock.blocks.undo_active_sectors, 0);
         assert_eq!(superblock.blocks.next_tx_num, 0);
         assert_eq!(superblock.blocks.next_out_num, 0);
+        assert_eq!(superblock.utxo.coins_count, 0);
+        if let Some(grid) = &superblock.utxo.grid {
+            assert!(grid.user_root.is_none());
+        }
     } else {
         assert!(superblock.blocks.blk_active_sectors >= 1);
         assert!(superblock.blocks.undo_active_sectors >= 1);
         assert!(superblock.blocks.next_tx_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        assert!(superblock.utxo.coins_count <= superblock.blocks.next_out_num);
     }
     match superblock.filters {
         FilterCursor::Empty => {
@@ -1812,6 +1856,25 @@ fn encode_superblock(
                 assert_eq!(last.block_hash, cursor.tip_block_hash);
                 assert_eq!(last.filter_segment, cursor.active_segment);
                 assert_eq!(last.filter_end_sector(), cursor.active_sectors.get());
+            }
+        }
+    }
+    match &superblock.utxo.grid {
+        None => {
+            assert_eq!(superblock.utxo.coins_count, 0);
+        }
+        Some(grid) => {
+            assert!(grid.block_count_max >= crate::grid::GRID_BLOCKS_MIN);
+            assert!(grid.block_count_max <= crate::grid::GRID_BLOCKS_MAX);
+            let expected_chunks = crate::grid::free_set_chunk_count(grid.block_count_max);
+            assert_eq!(grid.free_set_pointers.len(), expected_chunks);
+            assert!(
+                grid.allocated_count
+                    >= (expected_chunks as u64) + u64::from(grid.user_root.is_some())
+            );
+            assert!(grid.allocated_count <= grid.block_count_max - (expected_chunks as u64));
+            if grid.user_root.is_none() {
+                assert_eq!(superblock.utxo.coins_count, 0);
             }
         }
     }
@@ -1886,6 +1949,44 @@ fn encode_superblock(
     meta.0[440..472].copy_from_slice(&filters.tip_filter_header());
     meta.0[472..504].copy_from_slice(&filters.tip_block_hash());
 
+    meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_UTXO_OFFSET + 8]
+        .copy_from_slice(&superblock.utxo.coins_count.to_le_bytes());
+    if let Some(grid) = &superblock.utxo.grid {
+        meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_UTXO_OFFSET + 16]
+            .copy_from_slice(&grid.block_count_max.to_le_bytes());
+        meta.0[SUPERBLOCK_UTXO_OFFSET + 16..SUPERBLOCK_UTXO_OFFSET + 24]
+            .copy_from_slice(&grid.allocated_count.to_le_bytes());
+        if let Some(root) = grid.user_root {
+            assert!(root.address.get() <= grid.block_count_max);
+            assert!(
+                !grid
+                    .free_set_pointers
+                    .iter()
+                    .any(|pointer| pointer.address == root.address)
+            );
+            meta.0[SUPERBLOCK_UTXO_OFFSET + 24..SUPERBLOCK_UTXO_OFFSET + 32]
+                .copy_from_slice(&root.address.get().to_le_bytes());
+            meta.0[SUPERBLOCK_UTXO_OFFSET + 32..SUPERBLOCK_UTXO_OFFSET + 64]
+                .copy_from_slice(&root.checksum);
+        }
+        const { assert!(crate::grid::FREE_SET_POINTERS_MAX <= u32::MAX as usize) };
+        let free_set_count = grid.free_set_pointers.len() as u32;
+        meta.0[SUPERBLOCK_UTXO_OFFSET + 64..SUPERBLOCK_UTXO_OFFSET + 68]
+            .copy_from_slice(&free_set_count.to_le_bytes());
+        for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
+            assert!(pointer.address.get() <= grid.block_count_max);
+            assert!(
+                !grid.free_set_pointers[..index]
+                    .iter()
+                    .any(|existing| existing.address == pointer.address)
+            );
+            let offset = SUPERBLOCK_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
+            meta.0[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
+            meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
+                .copy_from_slice(&pointer.checksum);
+        }
+    }
+
     let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
     meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
     [meta, tail_sector, meta_tail_sector, filter_meta_tail_sector]
@@ -1926,6 +2027,7 @@ fn decode_superblock(
     }
     if meta.0[260..264] != [0; 4]
         || meta.0[372..376] != [0; 4]
+        || meta.0[SUPERBLOCK_UTXO_OFFSET + 68..SUPERBLOCK_FREE_SET_OFFSET] != [0; 4]
         || !meta.0[SUPERBLOCK_USED_SIZE..SUPERBLOCK_BODY_SIZE]
             .iter()
             .all(|&byte| byte == 0)
@@ -1970,6 +2072,112 @@ fn decode_superblock(
     let Some(sequence) = SuperblockSequence::new(sequence) else {
         return DecodedSuperblock::Corrupt;
     };
+    let utxo_coins_count = u64::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_UTXO_OFFSET + 8],
+    ));
+    let grid_block_count_max = u64::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_UTXO_OFFSET + 16],
+    ));
+    let grid_allocated_count = u64::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET + 16..SUPERBLOCK_UTXO_OFFSET + 24],
+    ));
+    let grid_root_raw_addr = u64::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET + 24..SUPERBLOCK_UTXO_OFFSET + 32],
+    ));
+    let grid_root_checksum = read_array::<DIGEST_SIZE>(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET + 32..SUPERBLOCK_UTXO_OFFSET + 64],
+    );
+    let grid_free_set_count = u32::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET + 64..SUPERBLOCK_UTXO_OFFSET + 68],
+    )) as usize;
+
+    let utxo_grid = if grid_block_count_max == 0 {
+        if utxo_coins_count != 0
+            || grid_allocated_count != 0
+            || grid_root_raw_addr != 0
+            || grid_root_checksum != [0; DIGEST_SIZE]
+            || grid_free_set_count != 0
+            || !meta.0[SUPERBLOCK_FREE_SET_OFFSET..SUPERBLOCK_USED_SIZE]
+                .iter()
+                .all(|&byte| byte == 0)
+        {
+            return DecodedSuperblock::Corrupt;
+        }
+        None
+    } else {
+        if !(crate::grid::GRID_BLOCKS_MIN..=crate::grid::GRID_BLOCKS_MAX)
+            .contains(&grid_block_count_max)
+        {
+            return DecodedSuperblock::Corrupt;
+        }
+        let expected_chunks = crate::grid::free_set_chunk_count(grid_block_count_max);
+        if grid_free_set_count != expected_chunks {
+            return DecodedSuperblock::Corrupt;
+        }
+        let user_root = if grid_root_raw_addr == 0 {
+            if grid_root_checksum != [0; DIGEST_SIZE] || utxo_coins_count != 0 {
+                return DecodedSuperblock::Corrupt;
+            }
+            None
+        } else {
+            let Some(address) = crate::grid::BlockAddress::new(grid_root_raw_addr) else {
+                return DecodedSuperblock::Corrupt;
+            };
+            if address.get() > grid_block_count_max {
+                return DecodedSuperblock::Corrupt;
+            }
+            Some(crate::grid::BlockPointer {
+                address,
+                checksum: grid_root_checksum,
+            })
+        };
+        let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
+        let max_allocated = grid_block_count_max - (expected_chunks as u64);
+        if grid_allocated_count < min_allocated || grid_allocated_count > max_allocated {
+            return DecodedSuperblock::Corrupt;
+        }
+        let mut free_set_pointers = Vec::with_capacity(expected_chunks);
+        for index in 0..expected_chunks {
+            let offset = SUPERBLOCK_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
+            let raw_address = u64::from_le_bytes(read_array(&meta.0[offset..offset + 8]));
+            let checksum = read_array::<DIGEST_SIZE>(
+                &meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE],
+            );
+            let Some(address) = crate::grid::BlockAddress::new(raw_address) else {
+                return DecodedSuperblock::Corrupt;
+            };
+            if address.get() > grid_block_count_max {
+                return DecodedSuperblock::Corrupt;
+            }
+            if let Some(root) = user_root
+                && root.address == address
+            {
+                return DecodedSuperblock::Corrupt;
+            }
+            if free_set_pointers
+                .iter()
+                .any(|existing: &crate::grid::BlockPointer| existing.address == address)
+            {
+                return DecodedSuperblock::Corrupt;
+            }
+            free_set_pointers.push(crate::grid::BlockPointer { address, checksum });
+        }
+        let unused_start =
+            SUPERBLOCK_FREE_SET_OFFSET + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
+        if !meta.0[unused_start..SUPERBLOCK_USED_SIZE]
+            .iter()
+            .all(|&byte| byte == 0)
+        {
+            return DecodedSuperblock::Corrupt;
+        }
+        Some(crate::grid::GridCheckpoint {
+            block_count_max: grid_block_count_max,
+            allocated_count: grid_allocated_count,
+            user_root,
+            free_set_pointers,
+        })
+    };
+
     if header_count == 0 || header_count > HEADER_COUNT_MAX {
         return DecodedSuperblock::Corrupt;
     }
@@ -2001,6 +2209,10 @@ fn decode_superblock(
             || undo_active_sectors != 0
             || next_tx_num != 0
             || next_out_num != 0
+            || utxo_coins_count != 0
+            || utxo_grid
+                .as_ref()
+                .is_some_and(|grid| grid.user_root.is_some())
         {
             return DecodedSuperblock::Corrupt;
         }
@@ -2009,6 +2221,7 @@ fn decode_superblock(
         || next_tx_num < blocks_height
         || next_out_num < blocks_height
         || next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX
+        || utxo_coins_count > next_out_num
     {
         return DecodedSuperblock::Corrupt;
     }
@@ -2136,6 +2349,10 @@ fn decode_superblock(
         block_meta_tail,
         filters,
         filter_meta_tail,
+        utxo: UtxoCheckpoint {
+            coins_count: utxo_coins_count,
+            grid: utxo_grid,
+        },
     }))
 }
 
@@ -2477,6 +2694,46 @@ pub(crate) struct LoadedHeaders {
     pub(crate) headers: Vec<crate::block::BlockHeader>,
     pub(crate) tip_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) tip_work: crate::pow::Work,
+    pub(crate) block_tx_counts: Vec<std::num::NonZeroU32>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PreparedBlocksCommit {
+    base_sequence: SuperblockSequence,
+    staged_height: u64,
+    new_blocks: BlockCursor,
+    new_meta_digests: Vec<[u8; DIGEST_SIZE]>,
+    new_meta_tail: Vec<BlockMeta>,
+}
+
+#[derive(Clone, Debug)]
+struct StagedBlocks {
+    blk_active_segment: u32,
+    blk_active_sectors: u32,
+    undo_active_segment: u32,
+    undo_active_sectors: u32,
+    next_tx_num: u64,
+    next_out_num: u64,
+    metas: Vec<BlockMeta>,
+    touched_blk_segments: Vec<u32>,
+    touched_undo_segments: Vec<u32>,
+}
+
+impl StagedBlocks {
+    fn from_cursor(cursor: BlockCursor) -> StagedBlocks {
+        StagedBlocks {
+            blk_active_segment: cursor.blk_active_segment,
+            blk_active_sectors: cursor.blk_active_sectors,
+            undo_active_segment: cursor.undo_active_segment,
+            undo_active_sectors: cursor.undo_active_sectors,
+            next_tx_num: cursor.next_tx_num,
+            next_out_num: cursor.next_out_num,
+            metas: Vec::new(),
+            touched_blk_segments: Vec::new(),
+            touched_undo_segments: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2510,6 +2767,7 @@ pub(crate) struct HeaderCommitPlan {
     last_sector_digest: [u8; DIGEST_SIZE],
     new_tip_hash: [u8; 32],
     new_tip_work: crate::pow::Work,
+    new_utxo: Option<UtxoCheckpoint>,
 }
 
 #[derive(Debug)]
@@ -2528,7 +2786,10 @@ pub(crate) struct HeaderStore {
     filters: FilterCursor,
     filter_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     filter_meta_tail: Vec<FilterMeta>,
+    utxo: UtxoCheckpoint,
+    staged: StagedBlocks,
     segment_sectors_max: u32,
+    needs_recovery: bool,
 }
 
 impl HeaderStore {
@@ -2573,6 +2834,14 @@ impl HeaderStore {
             Some(superblock) => {
                 let slot = superblock.sequence().slot();
                 let first_copy = slot * SUPERBLOCK_MIRRORS_COUNT;
+                for other in copies[first_copy..][..SUPERBLOCK_MIRRORS_COUNT]
+                    .iter()
+                    .flatten()
+                {
+                    if other.sequence() == superblock.sequence() && other != &superblock {
+                        return Err(OpenError::Corrupt(CorruptReason::Superblock));
+                    }
+                }
                 for mirror in 0..SUPERBLOCK_MIRRORS_COUNT {
                     let copy_index = first_copy + mirror;
                     let needs_heal = copies[copy_index].as_ref() != Some(&superblock);
@@ -2606,6 +2875,7 @@ impl HeaderStore {
                 let reorg_bytes = storage.file_bytes(FileId::Reorg)?;
                 let block_meta_bytes = storage.file_bytes(FileId::BlockMeta)?;
                 let filter_meta_bytes = storage.file_bytes(FileId::FilterMeta)?;
+                let utxo_grid_bytes = storage.file_bytes(FileId::UtxoGrid)?;
                 let blk0_bytes = storage.file_bytes(FileId::BlockSegment(0))?;
                 let undo0_bytes = storage.file_bytes(FileId::UndoSegment(0))?;
                 let fltr0_bytes = storage.file_bytes(FileId::FilterSegment(0))?;
@@ -2614,6 +2884,7 @@ impl HeaderStore {
                     || reorg_bytes != 0
                     || block_meta_bytes != 0
                     || filter_meta_bytes != 0
+                    || utxo_grid_bytes != 0
                     || blk0_bytes != 0
                     || undo0_bytes != 0
                     || fltr0_bytes != 0
@@ -2639,6 +2910,7 @@ impl HeaderStore {
                     block_meta_tail: Vec::new(),
                     filters: FilterCursor::Empty,
                     filter_meta_tail: Vec::new(),
+                    utxo: UtxoCheckpoint::EMPTY,
                 };
                 write_superblock_slot(storage.as_mut(), network, &initial)?;
                 initial
@@ -2713,6 +2985,8 @@ impl HeaderStore {
         let meta_full_sectors = active.blocks.meta_full_sectors as usize;
         let mut block_meta_sector_digests =
             Vec::with_capacity(meta_full_sectors.min(OPEN_INITIAL_SECTORS_MAX));
+        let mut block_tx_counts =
+            Vec::with_capacity((active.blocks.height as usize).min(OPEN_INITIAL_HEADERS_MAX));
         let mut meta_prev_digest = [0; DIGEST_SIZE];
         let mut scratch_metas = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
         let mut cursor_check = BlockMetaCursorCheck::new();
@@ -2735,6 +3009,10 @@ impl HeaderStore {
                     if !cursor_check.advance(meta) {
                         return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
                     }
+                    let Some(tx_count) = std::num::NonZeroU32::new(meta.tx_count) else {
+                        return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
+                    };
+                    block_tx_counts.push(tx_count);
                 }
                 block_meta_sector_digests.push(digest);
                 meta_prev_digest = digest;
@@ -2749,10 +3027,15 @@ impl HeaderStore {
             if !cursor_check.advance(meta) {
                 return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
             }
+            let Some(tx_count) = std::num::NonZeroU32::new(meta.tx_count) else {
+                return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
+            };
+            block_tx_counts.push(tx_count);
         }
         if !cursor_check.matches(active.blocks) {
             return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
         }
+        assert_eq!(block_tx_counts.len(), active.blocks.height as usize);
 
         truncate_segment_tail_if_ahead(
             storage.as_mut(),
@@ -2768,6 +3051,10 @@ impl HeaderStore {
         )?;
         storage.remove_segments_above(SegmentKind::Block, active.blocks.blk_active_segment)?;
         storage.remove_segments_above(SegmentKind::Undo, active.blocks.undo_active_segment)?;
+        if active.utxo.grid.is_none() && storage.file_bytes(FileId::UtxoGrid)? != 0 {
+            storage.truncate_sectors(FileId::UtxoGrid, 0)?;
+            storage.sync(FileId::UtxoGrid)?;
+        }
 
         let active_filter_meta_full_sectors = active.filters.meta_full_sectors();
         let required_filter_meta_bytes = sector_byte_offset(active_filter_meta_full_sectors);
@@ -2834,6 +3121,7 @@ impl HeaderStore {
         )?;
         storage.remove_segments_above(SegmentKind::Filter, active.filters.active_segment())?;
 
+        let staged = StagedBlocks::from_cursor(active.blocks);
         let store = HeaderStore {
             storage,
             network,
@@ -2849,18 +3137,54 @@ impl HeaderStore {
             filters: active.filters,
             filter_meta_sector_digests,
             filter_meta_tail: active.filter_meta_tail,
+            utxo: active.utxo,
+            staged,
             segment_sectors_max,
+            needs_recovery: false,
         };
         let loaded = LoadedHeaders {
             headers,
             tip_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(active.tip_hash),
             tip_work: active.tip_work,
+            block_tx_counts,
         };
         Ok((store, loaded))
     }
 
+    fn ensure_healthy(&self) -> Result<(), StorageError> {
+        if self.needs_recovery {
+            return Err(StorageError::needs_recovery());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.needs_recovery
+    }
+
+    pub(crate) fn storage(&self) -> &dyn Storage {
+        self.storage.as_ref()
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut dyn Storage {
+        self.storage.as_mut()
+    }
+
+    pub(crate) fn utxo_checkpoint(&self) -> &UtxoCheckpoint {
+        &self.utxo
+    }
+
     pub(crate) fn blocks_height(&self) -> usize {
         self.blocks.height as usize
+    }
+
+    pub(crate) fn staged_blocks_height(&self) -> usize {
+        (self.blocks.height as usize) + self.staged.metas.len()
+    }
+
+    pub(crate) fn staged_next_out_num(&self) -> u64 {
+        assert!(self.staged.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        self.staged.next_out_num
     }
 
     pub(crate) fn next_out_num(&self) -> u64 {
@@ -2903,6 +3227,29 @@ impl HeaderStore {
         new_tip_hash: bitcoin_hashes::sha256d::Hash,
         new_tip_work: crate::pow::Work,
     ) -> Result<HeaderCommitPlan, StorageError> {
+        self.prepare_commit_with_utxo(
+            fork_height,
+            kept_below_tip,
+            kept_tip,
+            appended,
+            new_tip_hash,
+            new_tip_work,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_commit_with_utxo(
+        &self,
+        fork_height: usize,
+        kept_below_tip: &[crate::block::BlockHeader],
+        kept_tip: &crate::block::BlockHeader,
+        appended: &[crate::block::BlockHeader],
+        new_tip_hash: bitcoin_hashes::sha256d::Hash,
+        new_tip_work: crate::pow::Work,
+        new_utxo: Option<UtxoCheckpoint>,
+    ) -> Result<HeaderCommitPlan, StorageError> {
+        self.ensure_healthy()?;
         let old_full_sectors = self.sector_digests.len() as u64;
         let new_header_count = (fork_height + 1 + appended.len()) as u64;
         assert!(new_header_count >= 1);
@@ -2995,10 +3342,12 @@ impl HeaderStore {
             last_sector_digest,
             new_tip_hash: *new_tip_hash.as_byte_array(),
             new_tip_work,
+            new_utxo,
         })
     }
 
     pub(crate) fn execute_commit(&mut self, plan: HeaderCommitPlan) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         let HeaderCommitPlan {
             network,
             expected_sequence,
@@ -3015,6 +3364,7 @@ impl HeaderStore {
             last_sector_digest,
             new_tip_hash,
             new_tip_work,
+            new_utxo,
         } = plan;
         assert_eq!(network, self.network);
         assert_eq!(expected_sequence, self.sequence);
@@ -3031,11 +3381,15 @@ impl HeaderStore {
         );
 
         let blocks_unwind = (fork_height as u64) < self.blocks.height;
+        if blocks_unwind && self.utxo.grid.is_some() {
+            assert!(new_utxo.is_some());
+        }
         let (new_blocks, new_block_meta_tail) = if blocks_unwind {
             self.compute_truncated_blocks(fork_height)?
         } else {
             (self.blocks, self.block_meta_tail.clone())
         };
+        let committed_utxo = new_utxo.unwrap_or_else(|| self.utxo.clone());
 
         let make_superblock = |state: SuperblockState,
                                tail: Vec<crate::block::BlockHeader>,
@@ -3052,6 +3406,7 @@ impl HeaderStore {
                 block_meta_tail,
                 filters: self.filters,
                 filter_meta_tail: self.filter_meta_tail.clone(),
+                utxo: committed_utxo.clone(),
             }
         };
 
@@ -3069,7 +3424,12 @@ impl HeaderStore {
                     new_tail.clone(),
                     new_block_meta_tail.clone(),
                 );
-                write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
+                if let Err(error) =
+                    write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
                 next_sequence
             }
             CommitPlan::Truncate { next_sequence } => {
@@ -3081,10 +3441,20 @@ impl HeaderStore {
                     new_tail.clone(),
                     new_block_meta_tail.clone(),
                 );
-                write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
-                self.storage
-                    .truncate_sectors(FileId::Headers, new_full_sectors)?;
-                self.storage.sync(FileId::Headers)?;
+                if let Err(error) =
+                    write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
+                if let Err(error) = self
+                    .storage
+                    .truncate_sectors(FileId::Headers, new_full_sectors)
+                    .and_then(|()| self.storage.sync(FileId::Headers))
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
                 next_sequence
             }
             CommitPlan::StagedReorg {
@@ -3105,36 +3475,54 @@ impl HeaderStore {
                     new_tail.clone(),
                     new_block_meta_tail.clone(),
                 );
-                write_superblock_slot(self.storage.as_mut(), self.network, &pending)?;
-
-                self.storage
-                    .write_sectors(FileId::Headers, kept_sectors, &new_sectors)?;
-                if new_full_sectors < old_full_sectors {
-                    self.storage
-                        .truncate_sectors(FileId::Headers, new_full_sectors)?;
+                if let Err(error) =
+                    write_superblock_slot(self.storage.as_mut(), self.network, &pending)
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
                 }
-                self.storage.sync(FileId::Headers)?;
 
-                let clean = make_superblock(
-                    SuperblockState::Clean {
-                        sequence: next_sequence,
-                    },
-                    new_tail.clone(),
-                    new_block_meta_tail.clone(),
-                );
-                write_superblock_slot(self.storage.as_mut(), self.network, &clean)?;
-                self.storage.truncate_sectors(FileId::Reorg, 0)?;
-                self.storage.sync(FileId::Reorg)?;
+                let finish_reorg = (|| -> Result<(), StorageError> {
+                    self.storage
+                        .write_sectors(FileId::Headers, kept_sectors, &new_sectors)?;
+                    if new_full_sectors < old_full_sectors {
+                        self.storage
+                            .truncate_sectors(FileId::Headers, new_full_sectors)?;
+                    }
+                    self.storage.sync(FileId::Headers)?;
+
+                    let clean = make_superblock(
+                        SuperblockState::Clean {
+                            sequence: next_sequence,
+                        },
+                        new_tail.clone(),
+                        new_block_meta_tail.clone(),
+                    );
+                    write_superblock_slot(self.storage.as_mut(), self.network, &clean)?;
+                    self.storage.truncate_sectors(FileId::Reorg, 0)?;
+                    self.storage.sync(FileId::Reorg)?;
+                    Ok(())
+                })();
+                if let Err(error) = finish_reorg {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
                 next_sequence
             }
         };
 
         if blocks_unwind {
-            self.apply_blocks_truncation_files(new_blocks)?;
+            if let Err(error) = self.apply_blocks_truncation_files(new_blocks) {
+                self.needs_recovery = true;
+                return Err(error);
+            }
             self.blocks = new_blocks;
             self.block_meta_sector_digests
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
+            self.staged = StagedBlocks::from_cursor(new_blocks);
+        } else {
+            self.discard_staged_blocks_to(fork_height.min(self.staged_blocks_height()));
         }
 
         self.sequence = next_sequence;
@@ -3144,15 +3532,457 @@ impl HeaderStore {
         self.sector_digests.truncate(kept_sectors as usize);
         self.sector_digests.extend_from_slice(&new_digests);
         self.header_tail = new_tail;
+        self.utxo = committed_utxo;
         assert_eq!(self.sector_digests.len() as u64, new_full_sectors);
         assert!(self.blocks.height < self.header_count);
+        assert!((self.staged_blocks_height() as u64) < self.header_count);
         Ok(())
     }
 
+    pub(crate) fn stage_blocks(&mut self, records: &[BlockRecord<'_>]) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert!(!records.is_empty());
+        const { assert!(usize::BITS <= u64::BITS) };
+        let added = records.len() as u64;
+        let current_staged_height = self.staged_blocks_height() as u64;
+        let Some(new_staged_height) = current_staged_height.checked_add(added) else {
+            let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            return Err(StorageError::from_io(
+                FileId::BlockMeta,
+                Operation::Write,
+                &io,
+            ));
+        };
+        assert!(new_staged_height < self.header_count);
+        assert!(
+            records
+                .iter()
+                .try_fold(self.staged.next_out_num, |acc, record| {
+                    acc.checked_add(u64::from(record.out_count))
+                })
+                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        );
+
+        let mut blk_segment = self.staged.blk_active_segment;
+        let mut blk_sectors_used = self.staged.blk_active_sectors;
+        let mut undo_segment = self.staged.undo_active_segment;
+        let mut undo_sectors_used = self.staged.undo_active_sectors;
+        let mut next_tx_num = self.staged.next_tx_num;
+        let mut next_out_num = self.staged.next_out_num;
+
+        let mut touched_blk_segments = Vec::new();
+        let mut touched_undo_segments = Vec::new();
+        let mut appended_metas = Vec::with_capacity(records.len());
+
+        for record in records {
+            let Ok(blk_len) = u32::try_from(record.raw_block.len()) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+                return Err(StorageError::from_io(
+                    FileId::BlockSegment(blk_segment),
+                    Operation::Write,
+                    &io,
+                ));
+            };
+            let Ok(undo_len) = u32::try_from(record.raw_undo.len()) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+                return Err(StorageError::from_io(
+                    FileId::UndoSegment(undo_segment),
+                    Operation::Write,
+                    &io,
+                ));
+            };
+            assert!(blk_len >= BLOCK_RAW_SIZE_MIN);
+            assert!(blk_len as usize <= crate::transaction::BLOCK_WEIGHT_MAX);
+            assert!(undo_len >= UNDO_RAW_SIZE_MIN);
+            assert!(undo_len as usize <= UNDO_RAW_SIZE_MAX);
+            assert!(record.tx_count >= 1);
+            assert!(record.tx_count as usize <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+            assert!(record.out_count >= 1);
+            assert!(record.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+
+            let blk_sectors = pad_bytes_to_sectors(record.raw_block);
+            let Ok(blk_sector_count) = u32::try_from(blk_sectors.len()) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+                return Err(StorageError::from_io(
+                    FileId::BlockSegment(blk_segment),
+                    Operation::Write,
+                    &io,
+                ));
+            };
+            (blk_segment, blk_sectors_used) = next_segment_slot(
+                blk_segment,
+                blk_sectors_used,
+                blk_sector_count,
+                self.segment_sectors_max,
+            );
+            let blk_start = blk_sectors_used;
+            self.storage.write_sectors(
+                FileId::BlockSegment(blk_segment),
+                u64::from(blk_start),
+                &blk_sectors,
+            )?;
+            if touched_blk_segments.last() != Some(&blk_segment) {
+                touched_blk_segments.push(blk_segment);
+            }
+            blk_sectors_used = blk_sectors_used
+                .checked_add(blk_sector_count)
+                .expect("block segment sectors fit in u32");
+
+            let undo_sectors = pad_bytes_to_sectors(record.raw_undo);
+            let Ok(undo_sector_count) = u32::try_from(undo_sectors.len()) else {
+                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+                return Err(StorageError::from_io(
+                    FileId::UndoSegment(undo_segment),
+                    Operation::Write,
+                    &io,
+                ));
+            };
+            (undo_segment, undo_sectors_used) = next_segment_slot(
+                undo_segment,
+                undo_sectors_used,
+                undo_sector_count,
+                self.segment_sectors_max,
+            );
+            let undo_start = undo_sectors_used;
+            self.storage.write_sectors(
+                FileId::UndoSegment(undo_segment),
+                u64::from(undo_start),
+                &undo_sectors,
+            )?;
+            if touched_undo_segments.last() != Some(&undo_segment) {
+                touched_undo_segments.push(undo_segment);
+            }
+            undo_sectors_used = undo_sectors_used
+                .checked_add(undo_sector_count)
+                .expect("undo segment sectors fit in u32");
+
+            appended_metas.push(BlockMeta {
+                blk_segment,
+                blk_sector: blk_start,
+                blk_len,
+                undo_segment,
+                undo_sector: undo_start,
+                undo_len,
+                first_tx_num: next_tx_num,
+                tx_count: record.tx_count,
+                out_count: record.out_count,
+                first_out_num: next_out_num,
+                blk_digest: sha256_bytes(record.raw_block),
+                undo_digest: sha256_bytes(record.raw_undo),
+            });
+            next_tx_num = next_tx_num
+                .checked_add(u64::from(record.tx_count))
+                .expect("transaction count fits in u64");
+            next_out_num = next_out_num
+                .checked_add(u64::from(record.out_count))
+                .expect("output count fits in u64");
+            assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        }
+
+        self.staged.blk_active_segment = blk_segment;
+        self.staged.blk_active_sectors = blk_sectors_used;
+        self.staged.undo_active_segment = undo_segment;
+        self.staged.undo_active_sectors = undo_sectors_used;
+        self.staged.next_tx_num = next_tx_num;
+        self.staged.next_out_num = next_out_num;
+        self.staged.metas.extend_from_slice(&appended_metas);
+        for segment in touched_blk_segments {
+            if self.staged.touched_blk_segments.last() != Some(&segment) {
+                self.staged.touched_blk_segments.push(segment);
+            }
+        }
+        for segment in touched_undo_segments {
+            if self.staged.touched_undo_segments.last() != Some(&segment) {
+                self.staged.touched_undo_segments.push(segment);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_staged_blocks_to(&mut self, target_height: usize) {
+        let committed = self.blocks_height();
+        assert!(target_height >= committed);
+        assert!(target_height <= self.staged_blocks_height());
+        let keep = target_height - committed;
+        self.staged.metas.truncate(keep);
+        if let Some(last) = self.staged.metas.last() {
+            self.staged.blk_active_segment = last.blk_segment;
+            self.staged.blk_active_sectors = last.blk_end_sector();
+            self.staged.undo_active_segment = last.undo_segment;
+            self.staged.undo_active_sectors = last.undo_end_sector();
+            self.staged.next_tx_num = last
+                .first_tx_num
+                .checked_add(u64::from(last.tx_count))
+                .expect("transaction count fits in u64");
+            self.staged.next_out_num = last
+                .first_out_num
+                .checked_add(u64::from(last.out_count))
+                .expect("output count fits in u64");
+            self.staged
+                .touched_blk_segments
+                .retain(|&segment| segment <= last.blk_segment);
+            self.staged
+                .touched_undo_segments
+                .retain(|&segment| segment <= last.undo_segment);
+        } else {
+            self.staged = StagedBlocks::from_cursor(self.blocks);
+        }
+    }
+
+    pub(crate) fn prepare_staged_blocks_for_commit(
+        &mut self,
+    ) -> Result<PreparedBlocksCommit, StorageError> {
+        self.ensure_healthy()?;
+        let staged_blk_segments = self.staged.touched_blk_segments.clone();
+        let staged_undo_segments = self.staged.touched_undo_segments.clone();
+        for segment in staged_blk_segments {
+            self.storage.sync(FileId::BlockSegment(segment))?;
+        }
+        for segment in staged_undo_segments {
+            self.storage.sync(FileId::UndoSegment(segment))?;
+        }
+
+        let mut combined = Vec::with_capacity(self.block_meta_tail.len() + self.staged.metas.len());
+        combined.extend_from_slice(&self.block_meta_tail);
+        combined.extend_from_slice(&self.staged.metas);
+
+        let old_meta_full_sectors = self.blocks.meta_full_sectors;
+        let new_full_count = combined.len() / BLOCK_METAS_PER_SECTOR;
+        const { assert!(usize::BITS <= u64::BITS) };
+        let new_meta_full_sectors = old_meta_full_sectors + new_full_count as u64;
+        let mut prev_digest = self.blocks.meta_last_digest;
+        let mut new_meta_sectors = Vec::with_capacity(new_full_count);
+        let mut new_meta_digests = Vec::with_capacity(new_full_count);
+
+        for chunk_index in 0..new_full_count {
+            let start = chunk_index * BLOCK_METAS_PER_SECTOR;
+            let sector_index = old_meta_full_sectors + chunk_index as u64;
+            let (sector, digest) = encode_block_meta_sector(
+                self.network,
+                sector_index,
+                prev_digest,
+                &combined[start..start + BLOCK_METAS_PER_SECTOR],
+            );
+            new_meta_sectors.push(sector);
+            new_meta_digests.push(digest);
+            prev_digest = digest;
+        }
+        if !new_meta_sectors.is_empty() {
+            self.storage.write_sectors(
+                FileId::BlockMeta,
+                old_meta_full_sectors,
+                &new_meta_sectors,
+            )?;
+            self.storage.sync(FileId::BlockMeta)?;
+        }
+
+        let new_blocks_height = self.staged_blocks_height() as u64;
+        assert!(new_blocks_height < self.header_count);
+        let new_meta_tail = combined[new_full_count * BLOCK_METAS_PER_SECTOR..].to_vec();
+        let new_blocks = BlockCursor {
+            height: new_blocks_height,
+            blk_active_segment: self.staged.blk_active_segment,
+            blk_active_sectors: self.staged.blk_active_sectors,
+            undo_active_segment: self.staged.undo_active_segment,
+            undo_active_sectors: self.staged.undo_active_sectors,
+            meta_full_sectors: new_meta_full_sectors,
+            meta_last_digest: prev_digest,
+            next_tx_num: self.staged.next_tx_num,
+            next_out_num: self.staged.next_out_num,
+        };
+        Ok(PreparedBlocksCommit {
+            base_sequence: self.sequence,
+            staged_height: new_blocks_height,
+            new_blocks,
+            new_meta_digests,
+            new_meta_tail,
+        })
+    }
+
+    pub(crate) fn commit_prepared_blocks_and_utxo(
+        &mut self,
+        prepared: PreparedBlocksCommit,
+        utxo: UtxoCheckpoint,
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        let PreparedBlocksCommit {
+            base_sequence,
+            staged_height,
+            new_blocks,
+            new_meta_digests,
+            new_meta_tail,
+        } = prepared;
+        const { assert!(usize::BITS <= u64::BITS) };
+        assert_eq!(base_sequence, self.sequence);
+        assert_eq!(staged_height, self.staged_blocks_height() as u64);
+        assert_eq!(
+            (self.block_meta_sector_digests.len() as u64) + (new_meta_digests.len() as u64),
+            new_blocks.meta_full_sectors
+        );
+        let next_sequence = self.sequence.next()?;
+        let last_header_digest = self
+            .sector_digests
+            .last()
+            .copied()
+            .unwrap_or([0; DIGEST_SIZE]);
+        let superblock = Superblock {
+            state: SuperblockState::Clean {
+                sequence: next_sequence,
+            },
+            header_count: self.header_count,
+            full_sectors: self.sector_digests.len() as u64,
+            last_sector_digest: last_header_digest,
+            tip_hash: self.tip_hash,
+            tip_work: self.tip_work,
+            tail: self.header_tail.clone(),
+            blocks: new_blocks,
+            block_meta_tail: new_meta_tail.clone(),
+            filters: self.filters,
+            filter_meta_tail: self.filter_meta_tail.clone(),
+            utxo: utxo.clone(),
+        };
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+
+        self.sequence = next_sequence;
+        self.blocks = new_blocks;
+        self.block_meta_sector_digests
+            .extend_from_slice(&new_meta_digests);
+        self.block_meta_tail = new_meta_tail;
+        self.utxo = utxo;
+        self.staged = StagedBlocks::from_cursor(new_blocks);
+        if let Err(error) = self
+            .storage
+            .remove_segments_above(SegmentKind::Block, new_blocks.blk_active_segment)
+            .and_then(|()| {
+                self.storage
+                    .remove_segments_above(SegmentKind::Undo, new_blocks.undo_active_segment)
+            })
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        assert_eq!(
+            self.block_meta_sector_digests.len() as u64,
+            self.blocks.meta_full_sectors
+        );
+        Ok(())
+    }
+
+    pub(crate) fn commit_utxo_only(&mut self, utxo: UtxoCheckpoint) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert!(utxo.coins_count <= self.blocks.next_out_num);
+        if self.blocks.height == 0 {
+            assert_eq!(utxo.coins_count, 0);
+        }
+        if utxo.grid.is_none() {
+            assert_eq!(utxo.coins_count, 0);
+        }
+        let next_sequence = self.sequence.next()?;
+        let last_header_digest = self
+            .sector_digests
+            .last()
+            .copied()
+            .unwrap_or([0; DIGEST_SIZE]);
+        let superblock = Superblock {
+            state: SuperblockState::Clean {
+                sequence: next_sequence,
+            },
+            header_count: self.header_count,
+            full_sectors: self.sector_digests.len() as u64,
+            last_sector_digest: last_header_digest,
+            tip_hash: self.tip_hash,
+            tip_work: self.tip_work,
+            tail: self.header_tail.clone(),
+            blocks: self.blocks,
+            block_meta_tail: self.block_meta_tail.clone(),
+            filters: self.filters,
+            filter_meta_tail: self.filter_meta_tail.clone(),
+            utxo: utxo.clone(),
+        };
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        self.sequence = next_sequence;
+        self.utxo = utxo;
+        Ok(())
+    }
+
+    pub(crate) fn reset_blocks_and_utxo(
+        &mut self,
+        utxo: UtxoCheckpoint,
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert_eq!(utxo.coins_count, 0);
+        if let Some(grid) = &utxo.grid {
+            assert!(grid.user_root.is_none());
+        }
+        let next_sequence = self.sequence.next()?;
+        let last_header_digest = self
+            .sector_digests
+            .last()
+            .copied()
+            .unwrap_or([0; DIGEST_SIZE]);
+        let superblock = Superblock {
+            state: SuperblockState::Clean {
+                sequence: next_sequence,
+            },
+            header_count: self.header_count,
+            full_sectors: self.sector_digests.len() as u64,
+            last_sector_digest: last_header_digest,
+            tip_hash: self.tip_hash,
+            tip_work: self.tip_work,
+            tail: self.header_tail.clone(),
+            blocks: BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+            filters: self.filters,
+            filter_meta_tail: self.filter_meta_tail.clone(),
+            utxo: utxo.clone(),
+        };
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        if (self.blocks.height > 0 || !self.staged.metas.is_empty())
+            && let Err(error) = self.apply_blocks_truncation_files(BlockCursor::EMPTY)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        if utxo.grid.is_none() {
+            let truncate_grid = self.storage.file_bytes(FileId::UtxoGrid).and_then(|bytes| {
+                if bytes != 0 {
+                    self.storage.truncate_sectors(FileId::UtxoGrid, 0)?;
+                    self.storage.sync(FileId::UtxoGrid)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = truncate_grid {
+                self.needs_recovery = true;
+                return Err(error);
+            }
+        }
+        self.sequence = next_sequence;
+        self.blocks = BlockCursor::EMPTY;
+        self.block_meta_sector_digests.clear();
+        self.block_meta_tail.clear();
+        self.utxo = utxo;
+        self.staged = StagedBlocks::from_cursor(BlockCursor::EMPTY);
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by HeaderStore tests"))]
     pub(crate) fn append_blocks(
         &mut self,
         records: &[BlockRecord<'_>],
     ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         assert!(!records.is_empty());
         let added = u64::try_from(records.len()).expect("block batch count fits in u64");
         let new_blocks_height = self
@@ -3335,6 +4165,7 @@ impl HeaderStore {
             block_meta_tail: new_meta_tail.clone(),
             filters: self.filters,
             filter_meta_tail: self.filter_meta_tail.clone(),
+            utxo: self.utxo.clone(),
         };
         write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
 
@@ -3343,11 +4174,26 @@ impl HeaderStore {
         self.block_meta_sector_digests
             .extend_from_slice(&new_meta_digests);
         self.block_meta_tail = new_meta_tail;
+        self.staged = StagedBlocks::from_cursor(new_blocks);
         assert_eq!(
             self.block_meta_sector_digests.len() as u64,
             self.blocks.meta_full_sectors
         );
         Ok(())
+    }
+
+    fn block_meta_including_staged(
+        &self,
+        height: std::num::NonZeroUsize,
+    ) -> Result<BlockMeta, ReadBlockError> {
+        let committed = self.blocks_height();
+        if height.get() <= committed {
+            self.block_meta(height)
+        } else {
+            let offset = height.get() - committed - 1;
+            assert!(offset < self.staged.metas.len());
+            Ok(self.staged.metas[offset])
+        }
     }
 
     pub(crate) fn block_meta(
@@ -3400,7 +4246,7 @@ impl HeaderStore {
         &self,
         height: std::num::NonZeroUsize,
     ) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = self.block_meta(height)?;
+        let meta = self.block_meta_including_staged(height)?;
         read_payload_verified(
             self.storage.as_ref(),
             FileId::BlockSegment(meta.blk_segment),
@@ -3414,7 +4260,7 @@ impl HeaderStore {
         &self,
         height: std::num::NonZeroUsize,
     ) -> Result<(BlockMeta, Vec<u8>, Vec<u8>), ReadBlockError> {
-        let meta = self.block_meta(height)?;
+        let meta = self.block_meta_including_staged(height)?;
         let raw_block = read_payload_verified(
             self.storage.as_ref(),
             FileId::BlockSegment(meta.blk_segment),
@@ -3442,7 +4288,7 @@ impl HeaderStore {
         offset: u32,
         len: u32,
     ) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = self.block_meta(height)?;
+        let meta = self.block_meta_including_staged(height)?;
         let Some(end) = offset.checked_add(len) else {
             return Err(ReadBlockError::Corrupt);
         };
@@ -3486,7 +4332,7 @@ impl HeaderStore {
         &self,
         height: std::num::NonZeroUsize,
     ) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = self.block_meta(height)?;
+        let meta = self.block_meta_including_staged(height)?;
         read_payload_verified(
             self.storage.as_ref(),
             FileId::UndoSegment(meta.undo_segment),
@@ -3496,7 +4342,9 @@ impl HeaderStore {
         )
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by HeaderStore tests"))]
     pub(crate) fn truncate_blocks_to(&mut self, target_height: usize) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         assert!(target_height <= self.blocks_height());
         if target_height == self.blocks_height() {
             return Ok(());
@@ -3522,15 +4370,24 @@ impl HeaderStore {
             block_meta_tail: new_meta_tail.clone(),
             filters: self.filters,
             filter_meta_tail: self.filter_meta_tail.clone(),
+            utxo: self.utxo.clone(),
         };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
-        self.apply_blocks_truncation_files(new_blocks)?;
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        if let Err(error) = self.apply_blocks_truncation_files(new_blocks) {
+            self.needs_recovery = true;
+            return Err(error);
+        }
 
         self.sequence = next_sequence;
         self.blocks = new_blocks;
         self.block_meta_sector_digests
             .truncate(new_blocks.meta_full_sectors as usize);
         self.block_meta_tail = new_meta_tail;
+        self.staged = StagedBlocks::from_cursor(new_blocks);
         assert_eq!(self.blocks_height(), target_height);
         Ok(())
     }
@@ -3608,7 +4465,7 @@ impl HeaderStore {
     }
 
     fn apply_blocks_truncation_files(&mut self, target: BlockCursor) -> Result<(), StorageError> {
-        assert!(target.height < self.blocks.height);
+        assert!(target.height < self.staged_blocks_height() as u64);
         assert!(target.meta_full_sectors <= self.blocks.meta_full_sectors);
         if target.meta_full_sectors < self.blocks.meta_full_sectors {
             self.storage
@@ -3740,7 +4597,7 @@ impl HeaderStore {
             .checked_add(added)
             .expect("filter count fits in u64");
         assert!(new_filter_count <= HEADER_COUNT_MAX);
-        assert!(new_filter_count <= self.blocks.height + 1);
+        assert!(new_filter_count <= (self.staged_blocks_height() as u64) + 1);
         if self.filters == FilterCursor::Empty {
             assert_eq!(
                 records[0].block_hash,
@@ -3876,6 +4733,7 @@ impl HeaderStore {
             block_meta_tail: self.block_meta_tail.clone(),
             filters: new_filters,
             filter_meta_tail: new_meta_tail.clone(),
+            utxo: self.utxo.clone(),
         };
         write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
 
@@ -3918,6 +4776,7 @@ impl HeaderStore {
             block_meta_tail: self.block_meta_tail.clone(),
             filters: new_filters,
             filter_meta_tail: new_meta_tail.clone(),
+            utxo: self.utxo.clone(),
         };
         write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
 
@@ -4228,7 +5087,11 @@ fn read_filter_payload_verified(
 fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: u32) -> (u32, u32) {
     assert!(needed >= 1);
     assert!(max_sectors >= 1);
-    if sectors_used > 0 && sectors_used.saturating_add(needed) > max_sectors {
+    if sectors_used > 0
+        && sectors_used
+            .checked_add(needed)
+            .is_none_or(|end| end > max_sectors)
+    {
         (
             segment.checked_add(1).expect("segment number fits in u32"),
             0,
@@ -4461,6 +5324,7 @@ pub(crate) mod test_support {
         Reorg,
         BlockMeta,
         FilterMeta,
+        UtxoGrid,
         BlockSegment(u32),
         UndoSegment(u32),
         FilterSegment(u32),
@@ -4474,6 +5338,7 @@ pub(crate) mod test_support {
                 super::FileId::Reorg => FileKey::Reorg,
                 super::FileId::BlockMeta => FileKey::BlockMeta,
                 super::FileId::FilterMeta => FileKey::FilterMeta,
+                super::FileId::UtxoGrid => FileKey::UtxoGrid,
                 super::FileId::BlockSegment(segment) => FileKey::BlockSegment(segment),
                 super::FileId::UndoSegment(segment) => FileKey::UndoSegment(segment),
                 super::FileId::FilterSegment(segment) => FileKey::FilterSegment(segment),
@@ -5824,6 +6689,7 @@ mod tests {
             block_meta_tail: vec![valid_meta_row],
             filters: super::FilterCursor::Empty,
             filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
         let valid_quad = super::encode_superblock(network, 2, &valid_sb);
         assert!(matches!(
@@ -6014,6 +6880,7 @@ mod tests {
             block_meta_tail: Vec::new(),
             filters: super::FilterCursor::Empty,
             filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
         let [genesis_meta, genesis_tail, genesis_mtail, genesis_ftail] =
             super::encode_superblock(network, 0, &genesis_sb);
@@ -7547,7 +8414,7 @@ mod tests {
     #[derive(Debug)]
     struct SecondPassMutatingReorgStorage {
         inner: super::test_support::SharedSimStorage,
-        reorg_reads: std::cell::Cell<usize>,
+        reorg_reads: std::sync::atomic::AtomicUsize,
         mutate_on_read: usize,
         replacement_sector: super::Sector,
     }
@@ -7561,8 +8428,9 @@ mod tests {
         ) -> Result<(), super::StorageError> {
             self.inner.read_sectors(file, start_sector, out)?;
             if file == super::FileId::Reorg {
-                let read_index = self.reorg_reads.get();
-                self.reorg_reads.set(read_index + 1);
+                let read_index = self
+                    .reorg_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if read_index == self.mutate_on_read {
                     let last = out.last_mut().expect("reorg chunk is non-empty");
                     *last = self.replacement_sector;
@@ -7627,6 +8495,7 @@ mod tests {
             block_meta_tail: Vec::new(),
             filters: super::FilterCursor::Empty,
             filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
         super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
         let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
@@ -7669,6 +8538,7 @@ mod tests {
             block_meta_tail: Vec::new(),
             filters: super::FilterCursor::Empty,
             filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
         super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
         let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
@@ -7761,6 +8631,7 @@ mod tests {
             block_meta_tail: Vec::new(),
             filters: super::FilterCursor::Empty,
             filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
         super::write_superblock_slot(storage.as_mut(), network, &superblock).unwrap();
         disk = shared.disk().reboot();
@@ -7795,7 +8666,7 @@ mod tests {
             let pass2_shared = super::test_support::SharedSimStorage::new(disk.clone());
             let pass2_storage = SecondPassMutatingReorgStorage {
                 inner: pass2_shared.clone(),
-                reorg_reads: std::cell::Cell::new(0),
+                reorg_reads: std::sync::atomic::AtomicUsize::new(0),
                 mutate_on_read: 3,
                 replacement_sector,
             };
@@ -7900,6 +8771,7 @@ mod tests {
             block_meta_tail: Vec::new(),
             filters: super::FilterCursor::Empty,
             filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
 
         let write_crafted_pending_max = |storage: &mut super::test_support::SharedSimStorage| {
@@ -8614,58 +9486,34 @@ mod tests {
         let all_headers = regtest_chain_headers(max_headers);
 
         for sector_count in [63usize, 64, 65] {
-            let dir = std::env::temp_dir().join(format!(
-                "elo-storage-open-boundary-{sector_count}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
             let slice_end = sector_count * super::HEADERS_PER_SECTOR;
             let expected = &all_headers[..=slice_end];
 
-            {
-                let storage = super::PosixStorage::open(&dir).unwrap();
-                let (mut store, _) = super::HeaderStore::open(Box::new(storage), network).unwrap();
-                store
-                    .commit(
-                        0,
-                        &[],
-                        &expected[0],
-                        &expected[1..],
-                        expected[slice_end].hash(),
-                        work_of_chain(network, expected),
-                    )
-                    .unwrap();
-            }
+            let (mut store, _, shared) =
+                open_sim(super::test_support::SimDisk::new(), network).unwrap();
+            store
+                .commit(
+                    0,
+                    &[],
+                    &expected[0],
+                    &expected[1..],
+                    expected[slice_end].hash(),
+                    work_of_chain(network, expected),
+                )
+                .unwrap();
 
-            {
-                let storage = super::PosixStorage::open(&dir).unwrap();
-                let (store, loaded) = super::HeaderStore::open(Box::new(storage), network).unwrap();
-                assert_eq!(store.sector_digests.len(), sector_count);
-                assert_eq!(loaded.headers, expected);
-            }
+            let (reopened, loaded, _) = open_sim(shared.disk().reboot(), network).unwrap();
+            assert_eq!(reopened.sector_digests.len(), sector_count);
+            assert_eq!(loaded.headers, expected);
 
             if sector_count == 65 {
-                let headers_path = dir.join(super::FileId::Headers.name());
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&headers_path)
-                    .unwrap();
-                let mut byte = [0u8; 1];
-                let offset = 64 * super::SECTOR_SIZE as u64 + 64;
-                std::os::unix::fs::FileExt::read_exact_at(&file, &mut byte, offset).unwrap();
-                byte[0] ^= 0xff;
-                std::os::unix::fs::FileExt::write_all_at(&file, &byte, offset).unwrap();
-                file.sync_all().unwrap();
-
-                let storage = super::PosixStorage::open(&dir).unwrap();
+                let mut corrupted = shared.disk().reboot();
+                corrupted.corrupt_bit(super::FileId::Headers, 64 * super::SECTOR_SIZE + 64, 0);
                 assert_eq!(
-                    super::HeaderStore::open(Box::new(storage), network).unwrap_err(),
+                    open_sim(corrupted, network).unwrap_err(),
                     super::OpenError::Corrupt(super::CorruptReason::HeaderSector)
                 );
             }
-
-            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
@@ -8801,6 +9649,7 @@ mod tests {
                 tip_block_hash: genesis_hash,
             }),
             filter_meta_tail: vec![valid_row],
+            utxo: super::UtxoCheckpoint::EMPTY,
         };
         let [meta, tail, mtail, ftail] = super::encode_superblock(network, 1, &sb);
         assert!(matches!(
@@ -9938,5 +10787,504 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn superblock_v3_utxo_checkpoint_roundtrip_and_corrupt_validation() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let headers = vec![genesis];
+        let work = crate::pow::proven(&genesis, network).unwrap().1;
+        let ptr = |addr: u64, fill: u8| crate::grid::BlockPointer {
+            address: crate::grid::BlockAddress::new(addr).unwrap(),
+            checksum: [fill; 32],
+        };
+        let block_count_max = crate::grid::GRID_BLOCKS_MIN;
+        let expected_chunks = crate::grid::free_set_chunk_count(block_count_max);
+        let free_set_pointers: Vec<_> = (0..expected_chunks)
+            .map(|i| ptr((i + 1) as u64, (i + 0x10) as u8))
+            .collect();
+        let user_root = Some(ptr((expected_chunks + 1) as u64, 0xAA));
+        let valid_grid = crate::grid::GridCheckpoint {
+            block_count_max,
+            allocated_count: (expected_chunks + 1) as u64,
+            user_root,
+            free_set_pointers: free_set_pointers.clone(),
+        };
+        let valid_sb = super::Superblock {
+            state: super::SuperblockState::Clean {
+                sequence: super::SuperblockSequence::INITIAL,
+            },
+            header_count: 1,
+            full_sectors: 0,
+            last_sector_digest: [0; 32],
+            tip_hash: genesis.hash().to_byte_array(),
+            tip_work: work,
+            tail: headers.clone(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+            filters: super::FilterCursor::Empty,
+            filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint {
+                coins_count: 0,
+                grid: Some(crate::grid::GridCheckpoint {
+                    block_count_max,
+                    allocated_count: expected_chunks as u64,
+                    user_root: None,
+                    free_set_pointers: free_set_pointers.clone(),
+                }),
+            },
+        };
+        let encoded_empty_root = super::encode_superblock(network, 0, &valid_sb);
+        match super::decode_superblock(network, 0, &encoded_empty_root) {
+            super::DecodedSuperblock::Valid(decoded) => assert_eq!(*decoded, valid_sb),
+            _ => panic!("expected valid superblock with empty user_root"),
+        }
+
+        let mut with_blocks = valid_sb.clone();
+        let h1 = crate::fixtures::branch_on(&genesis, 1)[0];
+        with_blocks.header_count = 2;
+        with_blocks.tail = vec![genesis, h1];
+        with_blocks.tip_hash = h1.hash().to_byte_array();
+        with_blocks.tip_work = work.saturating_add(crate::pow::proven(&h1, network).unwrap().1);
+        with_blocks.blocks = super::BlockCursor {
+            height: 1,
+            blk_active_segment: 0,
+            blk_active_sectors: 1,
+            undo_active_segment: 0,
+            undo_active_sectors: 1,
+            meta_full_sectors: 0,
+            meta_last_digest: [0; 32],
+            next_tx_num: 1,
+            next_out_num: 5,
+        };
+        with_blocks.block_meta_tail = vec![super::BlockMeta {
+            blk_segment: 0,
+            blk_sector: 0,
+            blk_len: 100,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: 38,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 5,
+            first_out_num: 0,
+            blk_digest: [1; 32],
+            undo_digest: [2; 32],
+        }];
+        with_blocks.utxo = super::UtxoCheckpoint {
+            coins_count: 5,
+            grid: Some(valid_grid),
+        };
+        let encoded = super::encode_superblock(network, 1, &with_blocks);
+        match super::decode_superblock(network, 1, &encoded) {
+            super::DecodedSuperblock::Valid(decoded) => assert_eq!(*decoded, with_blocks),
+            _ => panic!("expected valid superblock with grid checkpoint"),
+        }
+
+        let reseal = |mut sectors: [super::Sector; 4], mutate: &dyn Fn(&mut [u8; 4096])| {
+            mutate(&mut sectors[0].0);
+            let digest = super::sha256_bytes(&sectors[0].0[..super::SUPERBLOCK_BODY_SIZE]);
+            sectors[0].0[super::SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
+            sectors
+        };
+
+        let u = super::SUPERBLOCK_UTXO_OFFSET;
+        type SuperblockMutator<'a> = Box<dyn Fn(&mut [u8; 4096]) + 'a>;
+        let corrupt_cases: Vec<SuperblockMutator<'_>> = vec![
+            Box::new(move |b| b[u + 68] = 1),
+            Box::new(|b| b[super::SUPERBLOCK_USED_SIZE] = 1),
+            Box::new(move |b| {
+                b[u + 8..u + 16].copy_from_slice(&0u64.to_le_bytes());
+            }),
+            Box::new(move |b| {
+                b[u + 8..u + 16].copy_from_slice(&(crate::grid::GRID_BLOCKS_MIN - 1).to_le_bytes());
+            }),
+            Box::new(move |b| {
+                b[u + 64..u + 68].copy_from_slice(&((expected_chunks as u32) + 1).to_le_bytes());
+            }),
+            Box::new(move |b| {
+                b[u + 24..u + 32].copy_from_slice(&0u64.to_le_bytes());
+            }),
+            Box::new(move |b| {
+                b[u + 24..u + 32].copy_from_slice(&0u64.to_le_bytes());
+                b[u + 32..u + 64].fill(0);
+            }),
+            Box::new(move |b| {
+                b[u + 24..u + 32].copy_from_slice(&(block_count_max + 1).to_le_bytes());
+            }),
+            Box::new(move |b| {
+                b[u + 16..u + 24].copy_from_slice(&0u64.to_le_bytes());
+            }),
+            Box::new(move |b| {
+                b[u + 16..u + 24].copy_from_slice(&block_count_max.to_le_bytes());
+            }),
+            Box::new(|b| {
+                let off = super::SUPERBLOCK_FREE_SET_OFFSET;
+                b[off..off + 8].copy_from_slice(&0u64.to_le_bytes());
+            }),
+            Box::new(|b| {
+                let off = super::SUPERBLOCK_FREE_SET_OFFSET;
+                b[off..off + 8].copy_from_slice(&(block_count_max + 1).to_le_bytes());
+            }),
+            Box::new(|b| {
+                let off = super::SUPERBLOCK_FREE_SET_OFFSET;
+                b[off..off + 8].copy_from_slice(&((expected_chunks + 1) as u64).to_le_bytes());
+            }),
+            Box::new(|b| {
+                let off = super::SUPERBLOCK_FREE_SET_OFFSET
+                    + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
+                b[off] = 0x55;
+            }),
+            Box::new(|b| {
+                b[super::SUPERBLOCK_UTXO_OFFSET..super::SUPERBLOCK_UTXO_OFFSET + 8]
+                    .copy_from_slice(&6u64.to_le_bytes());
+            }),
+        ];
+        for (idx, mutate) in corrupt_cases.iter().enumerate() {
+            let bad = reseal(encoded, mutate.as_ref());
+            assert!(
+                matches!(
+                    super::decode_superblock(network, 1, &bad),
+                    super::DecodedSuperblock::Corrupt
+                ),
+                "case {idx} should be corrupt"
+            );
+        }
+
+        let bad_empty = reseal(encoded_empty_root, &|b| {
+            b[u + 8..u + 16].copy_from_slice(&0u64.to_le_bytes());
+            b[u + 16..u + 24].copy_from_slice(&0u64.to_le_bytes());
+            b[u + 24..u + 32].copy_from_slice(&0u64.to_le_bytes());
+            b[u + 32..u + 64].fill(0);
+            b[u + 64..u + 68].copy_from_slice(&0u32.to_le_bytes());
+            b[super::SUPERBLOCK_FREE_SET_OFFSET..super::SUPERBLOCK_USED_SIZE].fill(0);
+            b[super::SUPERBLOCK_UTXO_OFFSET..super::SUPERBLOCK_UTXO_OFFSET + 8]
+                .copy_from_slice(&1u64.to_le_bytes());
+        });
+        assert!(matches!(
+            super::decode_superblock(network, 0, &bad_empty),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let clear_grid = |b: &mut [u8; 4096]| {
+            b[super::SUPERBLOCK_UTXO_OFFSET..super::SUPERBLOCK_USED_SIZE].fill(0);
+        };
+        let empty_grid_corrupt_cases: Vec<SuperblockMutator<'_>> = vec![
+            Box::new(move |b| {
+                clear_grid(b);
+                b[u + 16..u + 24].copy_from_slice(&1u64.to_le_bytes());
+            }),
+            Box::new(move |b| {
+                clear_grid(b);
+                b[u + 24..u + 32].copy_from_slice(&1u64.to_le_bytes());
+            }),
+            Box::new(move |b| {
+                clear_grid(b);
+                b[u + 32] = 1;
+            }),
+            Box::new(move |b| {
+                clear_grid(b);
+                b[u + 64..u + 68].copy_from_slice(&1u32.to_le_bytes());
+            }),
+            Box::new(|b| {
+                clear_grid(b);
+                b[super::SUPERBLOCK_FREE_SET_OFFSET] = 1;
+            }),
+        ];
+        for (idx, mutate) in empty_grid_corrupt_cases.iter().enumerate() {
+            let bad = reseal(encoded_empty_root, mutate.as_ref());
+            assert!(
+                matches!(
+                    super::decode_superblock(network, 0, &bad),
+                    super::DecodedSuperblock::Corrupt
+                ),
+                "empty grid case {idx} should be corrupt"
+            );
+        }
+
+        let mut at_max_addr = with_blocks.clone();
+        at_max_addr.utxo = super::UtxoCheckpoint {
+            coins_count: 5,
+            grid: Some(crate::grid::GridCheckpoint {
+                block_count_max,
+                allocated_count: (expected_chunks + 1) as u64,
+                user_root: Some(ptr(block_count_max, 0xBB)),
+                free_set_pointers: (0..expected_chunks)
+                    .map(|i| ptr((i + 1) as u64, (i + 0x20) as u8))
+                    .collect(),
+            }),
+        };
+        let encoded_root_max = super::encode_superblock(network, 1, &at_max_addr);
+        assert!(matches!(
+            super::decode_superblock(network, 1, &encoded_root_max),
+            super::DecodedSuperblock::Valid(_)
+        ));
+        let bad_min_alloc = reseal(encoded_root_max, &|b| {
+            b[u + 16..u + 24].copy_from_slice(&(expected_chunks as u64).to_le_bytes());
+        });
+        assert!(matches!(
+            super::decode_superblock(network, 1, &bad_min_alloc),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut fs_at_max = with_blocks.clone();
+        let mut fs_max_ptrs: Vec<_> = (0..expected_chunks)
+            .map(|i| ptr((i + 1) as u64, (i + 0x30) as u8))
+            .collect();
+        fs_max_ptrs[expected_chunks - 1] = ptr(block_count_max, 0xCC);
+        fs_at_max.utxo = super::UtxoCheckpoint {
+            coins_count: 5,
+            grid: Some(crate::grid::GridCheckpoint {
+                block_count_max,
+                allocated_count: (expected_chunks + 1) as u64,
+                user_root: Some(ptr(block_count_max - 1, 0xDD)),
+                free_set_pointers: fs_max_ptrs,
+            }),
+        };
+        let encoded_fs_max = super::encode_superblock(network, 1, &fs_at_max);
+        assert!(matches!(
+            super::decode_superblock(network, 1, &encoded_fs_max),
+            super::DecodedSuperblock::Valid(_)
+        ));
+
+        let mut height_zero_with_root = encoded_empty_root;
+        height_zero_with_root = reseal(height_zero_with_root, &|b| {
+            b[u + 16..u + 24].copy_from_slice(&((expected_chunks + 1) as u64).to_le_bytes());
+            b[u + 24..u + 32].copy_from_slice(&((expected_chunks + 1) as u64).to_le_bytes());
+            b[u + 32..u + 64].fill(0xAA);
+        });
+        assert!(matches!(
+            super::decode_superblock(network, 0, &height_zero_with_root),
+            super::DecodedSuperblock::Corrupt
+        ));
+    }
+
+    #[test]
+    fn staged_blocks_discard_utxo_only_commit_reset_and_posix_multi_sector_io() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(10);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 2)
+                .unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+
+        let mk_rec = |tag: u8| (synthetic_payload(tag, 300), synthetic_payload(tag + 50, 90));
+        let (b1, u1) = mk_rec(1);
+        let (b2, u2) = mk_rec(2);
+        let (b3, u3) = mk_rec(3);
+        let (b4, u4) = mk_rec(4);
+        let (b5, u5) = mk_rec(5);
+        store
+            .append_blocks(&[
+                super::BlockRecord {
+                    raw_block: &b1,
+                    raw_undo: &u1,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+                super::BlockRecord {
+                    raw_block: &b2,
+                    raw_undo: &u2,
+                    tx_count: 1,
+                    out_count: 2,
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.blocks_height(), 2);
+
+        store
+            .stage_blocks(&[
+                super::BlockRecord {
+                    raw_block: &b3,
+                    raw_undo: &u3,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+                super::BlockRecord {
+                    raw_block: &b4,
+                    raw_undo: &u4,
+                    tx_count: 2,
+                    out_count: 3,
+                },
+                super::BlockRecord {
+                    raw_block: &b5,
+                    raw_undo: &u5,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.staged_blocks_height(), 5);
+        let (m4, rb4, ru4) = store
+            .read_block_and_undo(std::num::NonZeroUsize::new(4).unwrap())
+            .unwrap();
+        assert_eq!(m4.tx_count, 2);
+        assert_eq!(rb4, b4);
+        assert_eq!(ru4, u4);
+        assert!(store.staged.touched_blk_segments.contains(&1));
+        assert!(store.staged.touched_blk_segments.contains(&2));
+
+        store.discard_staged_blocks_to(3);
+        assert_eq!(store.staged_blocks_height(), 3);
+        assert_eq!(store.staged_next_out_num(), 4);
+        assert!(store.staged.touched_blk_segments.iter().all(|&s| s <= 1));
+        assert!(store.staged.touched_undo_segments.iter().all(|&s| s <= 1));
+        let (m3, rb3, _) = store
+            .read_block_and_undo(std::num::NonZeroUsize::new(3).unwrap())
+            .unwrap();
+        assert_eq!(m3.first_out_num, 3);
+        assert_eq!(rb3, b3);
+
+        let block_count_max = crate::grid::GRID_BLOCKS_MIN;
+        let chunks = crate::grid::free_set_chunk_count(block_count_max);
+        let utxo_cp = super::UtxoCheckpoint {
+            coins_count: 3,
+            grid: Some(crate::grid::GridCheckpoint {
+                block_count_max,
+                allocated_count: (chunks + 1) as u64,
+                user_root: Some(crate::grid::BlockPointer {
+                    address: crate::grid::BlockAddress::new((chunks + 1) as u64).unwrap(),
+                    checksum: [0x77; 32],
+                }),
+                free_set_pointers: (0..chunks)
+                    .map(|i| crate::grid::BlockPointer {
+                        address: crate::grid::BlockAddress::new((i + 1) as u64).unwrap(),
+                        checksum: [(i + 1) as u8; 32],
+                    })
+                    .collect(),
+            }),
+        };
+        store.commit_utxo_only(utxo_cp.clone()).unwrap();
+        let (reopened_utxo, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            2,
+        )
+        .unwrap();
+        assert_eq!(reopened_utxo.utxo_checkpoint(), &utxo_cp);
+
+        store.discard_staged_blocks_to(store.blocks_height());
+        assert_eq!(store.staged_blocks_height(), store.blocks_height());
+        super::Storage::write_sectors(
+            store.storage_mut(),
+            super::FileId::UtxoGrid,
+            0,
+            &[super::Sector::ZERO],
+        )
+        .unwrap();
+        super::Storage::sync(store.storage_mut(), super::FileId::UtxoGrid).unwrap();
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::UtxoGrid).unwrap(),
+            super::SECTOR_SIZE as u64
+        );
+
+        store
+            .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_eq!(store.blocks_height(), 0);
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::UtxoGrid).unwrap(),
+            0
+        );
+
+        store
+            .stage_blocks(&[super::BlockRecord {
+                raw_block: &b1,
+                raw_undo: &u1,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap();
+        assert_eq!(store.blocks_height(), 0);
+        assert_eq!(store.staged_blocks_height(), 1);
+        assert!(
+            super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap()
+                > 0
+        );
+        store
+            .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap(),
+            0
+        );
+
+        shared.disk().clear_trace();
+        store
+            .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        let ops = shared.disk().ops().to_vec();
+        assert!(!ops.iter().any(|op| matches!(
+            op,
+            super::test_support::RecordedOp::Truncate {
+                file: super::FileId::BlockMeta,
+                ..
+            }
+        )));
+
+        assert!(!store.needs_recovery());
+        shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::StorageFull);
+        assert!(
+            store
+                .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert!(store.needs_recovery());
+        assert!(
+            store
+                .stage_blocks(&[super::BlockRecord {
+                    raw_block: &b1,
+                    raw_undo: &u1,
+                    tx_count: 1,
+                    out_count: 1,
+                }])
+                .is_err()
+        );
+        assert!(
+            store
+                .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+                .is_err()
+        );
+
+        let dir = std::env::temp_dir().join(format!("elo-posix-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+        let mut sectors = vec![super::Sector::ZERO; 17];
+        for (idx, sector) in sectors.iter_mut().enumerate() {
+            sector.as_bytes_mut().fill((idx as u8).wrapping_add(0x21));
+        }
+        super::Storage::write_sectors(&mut posix, super::FileId::UtxoGrid, 0, &sectors).unwrap();
+        let mut read_back = vec![super::Sector::ZERO; 17];
+        super::Storage::read_sectors(&posix, super::FileId::UtxoGrid, 0, &mut read_back).unwrap();
+        assert_eq!(read_back, sectors);
+
+        super::Storage::truncate_sectors(&mut posix, super::FileId::UtxoGrid, 1).unwrap();
+        let mut short_buf = vec![super::Sector::ZERO; 16];
+        let short_err =
+            super::Storage::read_sectors(&posix, super::FileId::UtxoGrid, 0, &mut short_buf)
+                .unwrap_err();
+        assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

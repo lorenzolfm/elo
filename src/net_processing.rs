@@ -772,6 +772,7 @@ pub(crate) struct Progress {
     tip: crate::chain::Tip,
     low_work_download: Option<LowWorkDownload>,
     utxo: crate::utxo::UtxoSummary,
+    forest: crate::utxo::UtxoForestMetrics,
     blocks_connected: u64,
     blocks_scripts_skipped: u64,
 }
@@ -788,16 +789,22 @@ impl Progress {
         let chain_id = chain.id();
         let tip = chain.tip();
         let utxo = chain.utxo_summary();
+        let forest = chain.forest_metrics();
         let blocks_connected = chain.blocks_connected();
         let blocks_scripts_skipped = chain.blocks_scripts_skipped();
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
         assert!(blocks_scripts_skipped <= blocks_connected);
+        assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
+        if utxo.height() == 0 {
+            assert_eq!(forest.nursery_bytes, 0);
+        }
         Progress {
             chain_id,
             tip,
             low_work_download,
             utxo,
+            forest,
             blocks_connected,
             blocks_scripts_skipped,
         }
@@ -817,6 +824,10 @@ impl Progress {
 
     pub(crate) fn utxo(self) -> crate::utxo::UtxoSummary {
         self.utxo
+    }
+
+    pub(crate) fn forest(self) -> crate::utxo::UtxoForestMetrics {
+        self.forest
     }
 
     pub(crate) fn blocks_connected(self) -> u64 {
