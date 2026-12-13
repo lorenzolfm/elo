@@ -70,8 +70,6 @@ const ADDR_COUNT_MAX: u16 = 1_000;
 
 const _: () = assert!(ADDR_COUNT_MAX as usize == crate::p2p_bounds::ADDR_COUNT_MAX);
 
-const ADDR_TIME_PENALTY_SECS: u64 = 2 * 60 * 60;
-
 const ADDR_PORT: u16 = 8333;
 
 const ADDR_NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
@@ -420,9 +418,7 @@ pub(crate) struct AddressView {
 pub(crate) trait PeerManager {
     fn handle(&mut self, event: PeerEvent, rng: &mut SimRng, actions: &mut Vec<PeerAction>);
     fn snapshot(&self) -> ManagerSnapshot;
-    fn addresses(&self) -> AddressView {
-        AddressView::default()
-    }
+    fn addresses(&self) -> AddressView;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -986,8 +982,8 @@ impl<M: PeerManager> Simulation<M> {
             AddrVersion::V2
         };
         let prefix = ADDR_FLOOD_PREFIXES[self.rng.gen_index(ADDR_FLOOD_PREFIXES.len())];
-        let first =
-            u16::try_from(self.rng.gen_range(1 << u16::BITS)).expect("the range holds u16 values");
+        let [first_0, first_1, ..] = self.rng.next_u64().to_le_bytes();
+        let first = u16::from_le_bytes([first_0, first_1]);
         let base = if self.rng.chance_bps(ADDR_FLOOD_OVERSIZED_BPS) {
             ADDR_COUNT_MAX
         } else {
@@ -1442,7 +1438,7 @@ impl SkeletonPeerManager {
                                 0,
                                 now.as_secs(),
                                 source,
-                                ADDR_TIME_PENALTY_SECS,
+                                0,
                                 now.as_secs(),
                                 rng,
                             );
@@ -2181,6 +2177,10 @@ mod tests {
     }
 
     impl super::PeerManager for BrokenManager {
+        fn addresses(&self) -> super::AddressView {
+            super::AddressView::default()
+        }
+
         fn handle(
             &mut self,
             _event: super::PeerEvent,
@@ -2823,6 +2823,10 @@ mod tests {
         }
 
         impl super::PeerManager for ScriptedManager {
+            fn addresses(&self) -> super::AddressView {
+                super::AddressView::default()
+            }
+
             fn handle(
                 &mut self,
                 event: super::PeerEvent,
@@ -2937,6 +2941,15 @@ mod tests {
     fn rng_trace_hash_and_peer_id_exact_coverage() {
         assert_eq!(super::PeerId::new(42).get(), 42);
 
+        let mut addr_rng = super::SimRng::new(11);
+        let mut sim_rng = super::SimRng::new(11);
+        for _ in 0..4 {
+            assert_eq!(
+                crate::addrman::AddrRng::next_u64(&mut addr_rng),
+                sim_rng.next_u64()
+            );
+        }
+
         let mut rng = super::SimRng::new(7);
         let mut saw_nonzero = false;
         for _ in 0..32 {
@@ -2995,6 +3008,10 @@ mod tests {
         }
 
         impl super::PeerManager for ExactBoundsManager {
+            fn addresses(&self) -> super::AddressView {
+                super::AddressView::default()
+            }
+
             fn handle(
                 &mut self,
                 event: super::PeerEvent,
@@ -3380,6 +3397,10 @@ mod tests {
         }
 
         impl super::PeerManager for SiblingDisconnector {
+            fn addresses(&self) -> super::AddressView {
+                super::AddressView::default()
+            }
+
             fn handle(
                 &mut self,
                 event: super::PeerEvent,
@@ -3886,13 +3907,14 @@ mod tests {
     struct AddrLiar {
         getaddr: bool,
         accepted_base: u64,
-        refill: bool,
+        refill_secs: Option<u64>,
         new: usize,
         tried: usize,
         keep_oversized: bool,
         now: super::SimTime,
         peer: Option<(super::PeerId, super::SimTime)>,
         addr_seen: bool,
+        versions_seen: [bool; 2],
     }
 
     impl AddrLiar {
@@ -3900,13 +3922,14 @@ mod tests {
             Self {
                 getaddr,
                 accepted_base: 0,
-                refill: false,
+                refill_secs: None,
                 new: 0,
                 tried: 0,
                 keep_oversized: false,
                 now: super::SimTime::ZERO,
                 peer: None,
                 addr_seen: false,
+                versions_seen: [false; 2],
             }
         }
     }
@@ -3946,6 +3969,10 @@ mod tests {
                     self.now = now;
                     if let super::SimMessage::Addr(batch) = message {
                         self.addr_seen = true;
+                        match batch.version {
+                            super::AddrVersion::V1 => self.versions_seen[0] = true,
+                            super::AddrVersion::V2 => self.versions_seen[1] = true,
+                        }
                         if batch.is_oversized() && !self.keep_oversized {
                             self.peer = None;
                             actions.push(super::PeerAction::Disconnect { peer });
@@ -3984,7 +4011,7 @@ mod tests {
                     .iter()
                     .map(|&(peer, connected)| {
                         let elapsed = self.now.as_secs() - connected.as_secs();
-                        let refilled = if self.refill { elapsed / 10 } else { 0 };
+                        let refilled = self.refill_secs.map_or(0, |secs| elapsed / secs);
                         super::AddressesAccepted {
                             peer,
                             count: self.accepted_base + refilled,
@@ -4014,14 +4041,14 @@ mod tests {
     fn address_invariants_catch_a_manager_over_the_rate() {
         let exact = AddrLiar {
             accepted_base: super::ADDR_RATE_BURST,
-            refill: true,
+            refill_secs: Some(super::ADDR_RATE_REFILL_SECS),
             ..AddrLiar::new(true)
         };
         assert!(run_liar(exact, 3).is_ok());
 
         let over = AddrLiar {
             accepted_base: super::ADDR_RATE_BURST + 1,
-            refill: true,
+            refill_secs: Some(super::ADDR_RATE_REFILL_SECS),
             ..AddrLiar::new(true)
         };
         assert_eq!(
@@ -4032,6 +4059,20 @@ mod tests {
                 limit: 1_001,
             }
         );
+
+        let refill_too_fast = AddrLiar {
+            accepted_base: super::ADDR_RATE_BURST,
+            refill_secs: Some(super::ADDR_RATE_REFILL_SECS / 2),
+            ..AddrLiar::new(true)
+        };
+        assert!(matches!(
+            violation(run_liar(refill_too_fast, 3)),
+            super::InvariantViolation::AddrRateExceeded {
+                accepted: 1_002,
+                limit: 1_001,
+                ..
+            }
+        ));
 
         let without_getaddr = AddrLiar {
             accepted_base: 1,
@@ -4054,7 +4095,16 @@ mod tests {
             ..AddrLiar::new(getaddr)
         };
         assert!(run_liar(AddrLiar::new(true), 10).is_ok());
-        assert!(run_liar(keep(false), 10).is_ok());
+        let mut sim =
+            super::Simulation::new(4, base_config(vec![flood_node(1, 1)]), keep(false)).unwrap();
+        assert!(
+            sim.run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(10)),
+                1_000_000,
+            )
+            .is_ok()
+        );
+        assert_eq!(sim.manager().versions_seen, [true, true]);
         match violation(run_liar(keep(true), 10)) {
             super::InvariantViolation::OversizedAddrKept { peer, count } => {
                 assert_eq!(peer, super::PeerId::new(1));
