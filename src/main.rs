@@ -1,5 +1,5 @@
 const USAGE: &str =
-    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
+    "usage: elo [--datadir <path>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid=<hash|0>] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]
 regtest has no seeds, so it needs a peer; --rpc needs --datadir or --rpc-cookie";
 
 const EXIT_USAGE: u8 = 2;
@@ -45,6 +45,7 @@ struct Options {
     datadir: Option<std::path::PathBuf>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
+    assume_valid: elo::chainparams::AssumeValid,
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
@@ -67,12 +68,17 @@ async fn run(options: Options) -> std::process::ExitCode {
     let mut chain = match &options.datadir {
         Some(datadir) => {
             let network_dir = datadir.join(options.network.dir_name());
-            match elo::chain::Chain::open(options.network, &network_dir, clock()) {
+            match elo::chain::Chain::open(
+                options.network,
+                &network_dir,
+                clock(),
+                options.assume_valid,
+            ) {
                 Ok(chain) => chain,
                 Err(error) => return exit(&format_args!("storage: {error}")),
             }
         }
-        None => elo::chain::Chain::new(options.network),
+        None => elo::chain::Chain::with_assume_valid(options.network, options.assume_valid),
     };
     let rpc = match options.rpc {
         None => None,
@@ -396,7 +402,8 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
-    for _ in 0..4 {
+    let mut assume_valid = None;
+    for _ in 0..5 {
         match args {
             [flag, path, rest @ ..] if flag == "--datadir" => {
                 if datadir.is_some() || path.is_empty() {
@@ -426,6 +433,17 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
                 rpc_cookie = Some(std::path::PathBuf::from(path));
                 args = rest;
             }
+            [flag, rest @ ..] if flag.as_encoded_bytes().starts_with(b"--assumevalid=") => {
+                if assume_valid.is_some() {
+                    return None;
+                }
+                let value = flag
+                    .to_str()?
+                    .strip_prefix("--assumevalid=")
+                    .expect("matched --assumevalid= prefix");
+                assume_valid = Some(elo::chainparams::AssumeValid::parse(value)?);
+                args = rest;
+            }
             _ => break,
         }
     }
@@ -441,6 +459,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         "regtest" => elo::chainparams::Network::Regtest,
         _ => return None,
     };
+    let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let rpc = match (rpc_address, rpc_cookie) {
         (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
         (Some(address), None) => {
@@ -463,6 +482,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         datadir,
         metrics,
         rpc,
+        assume_valid,
     })
 }
 
@@ -510,6 +530,11 @@ mod tests {
         assert_eq!(options.datadir, None, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
         assert_eq!(options.rpc, None, "{args:?}");
+        assert_eq!(
+            options.assume_valid,
+            options.network.default_assume_valid(),
+            "{args:?}"
+        );
         Some((options.network, options.source))
     }
 
@@ -906,6 +931,48 @@ mod tests {
             ],
             &["--rpc"],
             &["--rpc-cookie"],
+        ] {
+            assert_eq!(parse_options(args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn assumevalid_flag_overrides_network_default_and_accepts_zero_or_hash() {
+        let hash_hex = "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac";
+        let flag = format!("--assumevalid={hash_hex}");
+        let disabled = elo::chainparams::AssumeValid::parse("0").unwrap();
+        let expected_hash = elo::chainparams::AssumeValid::parse(hash_hex).unwrap();
+
+        let mainnet_zero = parse_options(&["--assumevalid=0", "mainnet"]).unwrap();
+        assert_eq!(mainnet_zero.assume_valid, disabled);
+
+        let regtest_hash = parse_options(&[&flag, "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(regtest_hash.assume_valid, expected_hash);
+
+        let all_five = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--metrics",
+            "9332",
+            "--rpc",
+            "18443",
+            "--rpc-cookie",
+            "/tmp/cookie",
+            &flag,
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(all_five.assume_valid, expected_hash);
+        assert_eq!(all_five.datadir, Some(std::path::PathBuf::from("/tmp/elo")));
+
+        for args in [
+            &["--assumevalid=", "regtest", "127.0.0.1"][..],
+            &["--assumevalid=xyz", "regtest", "127.0.0.1"],
+            &["--assumevalid=0", "--assumevalid=0", "regtest", "127.0.0.1"],
+            &["--assumevalid=0"],
+            &["regtest", "127.0.0.1", "--assumevalid=0"],
+            &["--assumevalid", hash_hex, "regtest", "127.0.0.1"],
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }
