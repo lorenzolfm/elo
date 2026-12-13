@@ -1,0 +1,14 @@
+id: no-html-comments
+snapshots:
+  "<!-- a --><p>ok</p>":
+    labels:
+    - source: <!-- a -->
+      style: primary
+      start: 0
+      end: 10
+  "<svg><!-- a --></svg>":
+    labels:
+    - source: <!-- a -->
+      style: primary
+      start: 5
+      end: 15

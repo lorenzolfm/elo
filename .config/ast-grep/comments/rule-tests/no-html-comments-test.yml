@@ -1,0 +1,7 @@
+id: no-html-comments
+valid:
+  - "<p>ok</p>"
+  - '<p data-x="&lt;!-- a --&gt;">ok</p>'
+invalid:
+  - "<!-- a --><p>ok</p>"
+  - "<svg><!-- a --></svg>"
