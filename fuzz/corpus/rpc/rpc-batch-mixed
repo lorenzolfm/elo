@@ -1,0 +1,1 @@
+[{"jsonrpc":"2.0","method":"getbestblockhash","id":1},{"jsonrpc":"2.0","method":"stop"},42,{"method":"unknown","id":null}]

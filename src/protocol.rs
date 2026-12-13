@@ -53,7 +53,9 @@ message_types! {
 }
 
 impl MessageType {
-    const fn from_name(name: &str) -> Self {
+    pub(crate) const EMPTY: Self = Self([0; MESSAGE_TYPE_SIZE]);
+
+    pub(crate) const fn from_name(name: &str) -> Self {
         let name = name.as_bytes();
         assert!(name.len() <= MESSAGE_TYPE_SIZE);
         let mut bytes = [0; MESSAGE_TYPE_SIZE];
@@ -97,6 +99,7 @@ pub struct ServiceFlags(u64);
 impl ServiceFlags {
     pub(crate) const NONE: Self = Self(0);
     pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
+    pub(crate) const P2P_V2: Self = Self(1 << 11);
 
     pub(crate) const fn has(self, required: Self) -> bool {
         assert!(required.0 != 0);
@@ -683,6 +686,9 @@ mod tests {
                 "{flags:016x}"
             );
         }
+        assert!(!super::ServiceFlags::NETWORK_WITNESS.has(super::ServiceFlags::P2P_V2));
+        assert!(super::ServiceFlags::P2P_V2.has(super::ServiceFlags::P2P_V2));
+        assert!(core_version().services.has(super::ServiceFlags::P2P_V2));
     }
 
     #[test]

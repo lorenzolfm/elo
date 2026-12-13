@@ -64,6 +64,19 @@ const _: () = assert!((BLOCK_METAS_PER_SECTOR - 1) * BLOCK_META_ROW_SIZE <= SECT
 
 const HEADER_COUNT_MAX: u64 = 4_294_967_250;
 
+const OPEN_INITIAL_SECTORS_MAX: usize = 1024;
+
+const OPEN_INITIAL_HEADERS_MAX: usize = 51_200;
+
+const _: () = assert!(OPEN_INITIAL_SECTORS_MAX >= 1);
+const _: () = assert!(OPEN_INITIAL_HEADERS_MAX == OPEN_INITIAL_SECTORS_MAX * HEADERS_PER_SECTOR);
+
+const REORG_REPLAY_CHUNK_SECTORS_MAX: usize = 64;
+
+const _: () = assert!(REORG_REPLAY_CHUNK_SECTORS_MAX >= 1);
+const _: () = assert!(usize::BITS >= u32::BITS);
+const _: () = assert!(usize::BITS <= u64::BITS);
+
 const _: () = assert!(HEADER_COUNT_MAX <= u32::MAX as u64);
 const _: () = assert!(HEADER_COUNT_MAX.is_multiple_of(HEADERS_PER_SECTOR as u64));
 
@@ -1858,8 +1871,8 @@ impl HeaderStore {
 
         let header_count = active.header_count as usize;
         let full_sectors = active.full_sectors as usize;
-        let mut headers = Vec::with_capacity(header_count);
-        let mut sector_digests = Vec::with_capacity(full_sectors);
+        let mut headers = Vec::with_capacity(header_count.min(OPEN_INITIAL_HEADERS_MAX));
+        let mut sector_digests = Vec::with_capacity(full_sectors.min(OPEN_INITIAL_SECTORS_MAX));
         let mut prev_digest = [0; DIGEST_SIZE];
         let mut sector_buf = [Sector::ZERO; 1];
 
@@ -1901,7 +1914,8 @@ impl HeaderStore {
         }
 
         let meta_full_sectors = active.blocks.meta_full_sectors as usize;
-        let mut block_meta_sector_digests = Vec::with_capacity(meta_full_sectors);
+        let mut block_meta_sector_digests =
+            Vec::with_capacity(meta_full_sectors.min(OPEN_INITIAL_SECTORS_MAX));
         let mut meta_prev_digest = [0; DIGEST_SIZE];
         let mut scratch_metas = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
         let mut cursor_check = BlockMetaCursorCheck::new();
@@ -1928,6 +1942,7 @@ impl HeaderStore {
         if meta_prev_digest != active.blocks.meta_last_digest {
             return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
         }
+        assert_eq!(block_meta_sector_digests.len(), meta_full_sectors);
         for meta in &active.block_meta_tail {
             if !cursor_check.advance(meta) {
                 return Err(OpenError::Corrupt(CorruptReason::BlockMetaSector));
@@ -2888,6 +2903,38 @@ fn truncate_segment_tail_if_ahead(
     Ok(())
 }
 
+fn reorg_replay_chunk_sectors(remaining_sectors: u64) -> usize {
+    assert!(remaining_sectors >= 1);
+    let bounded = remaining_sectors.min(REORG_REPLAY_CHUNK_SECTORS_MAX as u64);
+    let sectors = usize::try_from(bounded).expect("bounded reorg chunk fits in usize");
+    assert!(sectors >= 1);
+    assert!(sectors <= REORG_REPLAY_CHUNK_SECTORS_MAX);
+    sectors
+}
+
+fn verify_reorg_chunk(
+    network: crate::chainparams::Network,
+    chunk_start_sector: u64,
+    mut prev_digest: [u8; DIGEST_SIZE],
+    chunk: &[Sector],
+    scratch_headers: &mut Vec<crate::block::BlockHeader>,
+) -> Option<[u8; DIGEST_SIZE]> {
+    assert!(!chunk.is_empty());
+    assert!(chunk.len() <= REORG_REPLAY_CHUNK_SECTORS_MAX);
+    for (index, sector) in chunk.iter().enumerate() {
+        scratch_headers.clear();
+        let digest = decode_header_sector(
+            network,
+            chunk_start_sector + index as u64,
+            prev_digest,
+            sector,
+            scratch_headers,
+        )?;
+        prev_digest = digest;
+    }
+    Some(prev_digest)
+}
+
 fn replay_pending_reorg(
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
@@ -2906,7 +2953,7 @@ fn replay_pending_reorg(
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
 
-    let mut prev_digest = if pending.start_sector == 0 {
+    let initial_prev_digest = if pending.start_sector == 0 {
         [0; DIGEST_SIZE]
     } else {
         let mut prior = [Sector::ZERO; 1];
@@ -2925,18 +2972,20 @@ fn replay_pending_reorg(
         stored_digest
     };
 
-    assert!(pending.sector_count <= u64::from(u32::MAX));
-    let count = pending.sector_count as usize;
-    let mut staged = vec![Sector::ZERO; count];
-    storage.read_sectors(FileId::Reorg, 0, &mut staged)?;
+    assert!(pending.sector_count <= HEADER_COUNT_MAX / HEADERS_PER_SECTOR as u64);
+    let buffer_sectors = reorg_replay_chunk_sectors(pending.sector_count);
+    let mut chunk = vec![Sector::ZERO; buffer_sectors];
     let mut scratch_headers = Vec::with_capacity(HEADERS_PER_SECTOR);
-    for (index, sector) in staged.iter().enumerate() {
-        scratch_headers.clear();
-        let Some(digest) = decode_header_sector(
+    let mut prev_digest = initial_prev_digest;
+    for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
+        let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
+        let slice = &mut chunk[..chunk_sectors];
+        storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
+        let Some(digest) = verify_reorg_chunk(
             network,
-            pending.start_sector + index as u64,
+            pending.start_sector + sector_offset,
             prev_digest,
-            sector,
+            slice,
             &mut scratch_headers,
         ) else {
             return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
@@ -2947,7 +2996,26 @@ fn replay_pending_reorg(
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
 
-    storage.write_sectors(FileId::Headers, pending.start_sector, &staged)?;
+    let mut copy_prev_digest = initial_prev_digest;
+    for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
+        let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
+        let slice = &mut chunk[..chunk_sectors];
+        storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
+        let Some(digest) = verify_reorg_chunk(
+            network,
+            pending.start_sector + sector_offset,
+            copy_prev_digest,
+            slice,
+            &mut scratch_headers,
+        ) else {
+            return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+        };
+        copy_prev_digest = digest;
+        storage.write_sectors(FileId::Headers, pending.start_sector + sector_offset, slice)?;
+    }
+    if copy_prev_digest != pending.staging_digest {
+        return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+    }
     storage.truncate_sectors(FileId::Headers, active.full_sectors)?;
     storage.sync(FileId::Headers)?;
 
@@ -3368,6 +3436,283 @@ pub(crate) mod test_support {
             disk.remove_above_durable(kind, max_segment);
             Ok(())
         }
+    }
+}
+
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    use crate::serialize::Decode;
+
+    const _: () = assert!(usize::BITS >= u32::BITS);
+    const _: () = assert!(usize::BITS <= u64::BITS);
+    const _: () = assert!(super::SUPERBLOCK_COPIES_COUNT == 4);
+
+    const NETWORKS: [crate::chainparams::Network; 4] = [
+        crate::chainparams::Network::Mainnet,
+        crate::chainparams::Network::Testnet4,
+        crate::chainparams::Network::Signet,
+        crate::chainparams::Network::Regtest,
+    ];
+
+    const _: () = match NETWORKS[0] {
+        crate::chainparams::Network::Mainnet
+        | crate::chainparams::Network::Testnet4
+        | crate::chainparams::Network::Signet
+        | crate::chainparams::Network::Regtest => {}
+    };
+
+    fn u32_to_usize(value: u32) -> usize {
+        usize::try_from(value).expect("u32 fits in usize")
+    }
+
+    fn usize_to_u64(value: usize) -> u64 {
+        u64::try_from(value).expect("usize fits in u64")
+    }
+
+    fn network_from_magic(
+        magic: [u8; crate::chainparams::MAGIC_SIZE],
+    ) -> crate::chainparams::Network {
+        for network in NETWORKS {
+            if network.magic() == magic {
+                return network;
+            }
+        }
+        crate::chainparams::Network::Regtest
+    }
+
+    fn sector_from_bytes(bytes: &[u8]) -> super::Sector {
+        let mut sector = super::Sector::ZERO;
+        let take = bytes.len().min(super::SECTOR_SIZE);
+        sector.0[..take].copy_from_slice(&bytes[..take]);
+        sector
+    }
+
+    fn verify_block_meta(meta: &super::BlockMeta, raw: &[u8; super::BLOCK_META_ROW_SIZE]) {
+        assert!(meta.blk_len >= super::BLOCK_RAW_SIZE_MIN);
+        assert!(u32_to_usize(meta.blk_len) <= crate::transaction::BLOCK_WEIGHT_MAX);
+        assert!(meta.undo_len >= super::UNDO_RAW_SIZE_MIN);
+        assert!(u32_to_usize(meta.undo_len) <= super::UNDO_RAW_SIZE_MAX);
+        assert!(meta.tx_count >= 1);
+        assert!(u32_to_usize(meta.tx_count) <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+        assert!(meta.out_count >= 1);
+        assert!(u32_to_usize(meta.out_count) <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        assert!(meta.blk_end_sector() >= meta.blk_sector);
+        assert!(meta.undo_end_sector() >= meta.undo_sector);
+        assert!(
+            meta.first_tx_num
+                .checked_add(u64::from(meta.tx_count))
+                .is_some()
+        );
+        assert!(
+            meta.first_out_num
+                .checked_add(u64::from(meta.out_count))
+                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
+        );
+        let mut encoded = [0u8; super::BLOCK_META_ROW_SIZE];
+        meta.encode_into(&mut encoded);
+        assert_eq!(&encoded, raw);
+    }
+
+    fn check_block_meta(data: &[u8]) {
+        let mut row = [0u8; super::BLOCK_META_ROW_SIZE];
+        let take = data.len().min(super::BLOCK_META_ROW_SIZE);
+        row[..take].copy_from_slice(&data[..take]);
+        if let Some(meta) = super::BlockMeta::decode(&row) {
+            verify_block_meta(&meta, &row);
+        }
+    }
+
+    fn check_tail_sectors(data: &[u8]) {
+        let sector = sector_from_bytes(data);
+        let first = usize::from(data.first().copied().unwrap_or(0));
+        let header_counts = [
+            first % super::HEADERS_PER_SECTOR,
+            (data.len() / crate::block::BLOCK_HEADER_SIZE).min(super::HEADERS_PER_SECTOR - 1),
+        ];
+        for tail_count in header_counts {
+            if let Some(headers) = super::decode_tail_sector(&sector, tail_count) {
+                assert_eq!(headers.len(), tail_count);
+                assert_eq!(super::encode_tail_sector(&headers), sector);
+            }
+        }
+        let meta_counts = [
+            first % super::BLOCK_METAS_PER_SECTOR,
+            (data.len() / super::BLOCK_META_ROW_SIZE).min(super::BLOCK_METAS_PER_SECTOR - 1),
+        ];
+        for meta_tail_count in meta_counts {
+            if let Some(metas) = super::decode_block_meta_tail_sector(&sector, meta_tail_count) {
+                assert_eq!(metas.len(), meta_tail_count);
+                assert_eq!(super::encode_block_meta_tail_sector(&metas), sector);
+            }
+        }
+    }
+
+    fn check_full_sector_instance(sector: &super::Sector) {
+        let magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&sector.0[8..12]);
+        let network = network_from_magic(magic);
+        let sector_index = u64::from_le_bytes(super::read_array(&sector.0[16..24]));
+        let prev_digest = if sector_index == 0 {
+            [0u8; super::DIGEST_SIZE]
+        } else {
+            super::read_array::<{ super::DIGEST_SIZE }>(&sector.0[24..56])
+        };
+
+        let mut headers = Vec::with_capacity(super::HEADERS_PER_SECTOR);
+        if let Some(digest) =
+            super::decode_header_sector(network, sector_index, prev_digest, sector, &mut headers)
+        {
+            assert_eq!(headers.len(), super::HEADERS_PER_SECTOR);
+            let (reencoded, reencoded_digest) =
+                super::encode_header_sector(network, sector_index, prev_digest, &headers);
+            assert_eq!(reencoded, *sector);
+            assert_eq!(reencoded_digest, digest);
+        }
+
+        let mut metas = Vec::with_capacity(super::BLOCK_METAS_PER_SECTOR);
+        if let Some(digest) =
+            super::decode_block_meta_sector(network, sector_index, prev_digest, sector, &mut metas)
+        {
+            assert_eq!(metas.len(), super::BLOCK_METAS_PER_SECTOR);
+            let (reencoded, reencoded_digest) =
+                super::encode_block_meta_sector(network, sector_index, prev_digest, &metas);
+            assert_eq!(reencoded, *sector);
+            assert_eq!(reencoded_digest, digest);
+        }
+    }
+
+    fn check_full_sectors(data: &[u8]) {
+        let mut sector = sector_from_bytes(data);
+        check_full_sector_instance(&sector);
+        let body_end = super::SECTOR_SIZE - super::DIGEST_SIZE;
+        let digest = super::sha256_bytes(&sector.0[..body_end]);
+        sector.0[body_end..].copy_from_slice(&digest);
+        check_full_sector_instance(&sector);
+    }
+
+    fn verify_decoded_superblock(
+        network: crate::chainparams::Network,
+        copy_index: u32,
+        sectors: &[super::Sector; 3],
+    ) -> bool {
+        if let super::DecodedSuperblock::Valid(sb) =
+            super::decode_superblock(network, copy_index, sectors)
+        {
+            assert!(sb.sequence().get() >= 1);
+            assert!(sb.header_count >= 1);
+            assert!(sb.header_count <= super::HEADER_COUNT_MAX);
+            assert!(sb.blocks.height < sb.header_count);
+            assert_eq!(
+                sb.full_sectors,
+                sb.header_count / usize_to_u64(super::HEADERS_PER_SECTOR)
+            );
+            assert_eq!(
+                usize_to_u64(sb.tail.len()),
+                sb.header_count % usize_to_u64(super::HEADERS_PER_SECTOR)
+            );
+            if let Some(last) = sb.tail.last() {
+                assert_eq!(*last.hash().as_byte_array(), sb.tip_hash);
+            }
+            assert_eq!(
+                sb.blocks.meta_full_sectors,
+                sb.blocks.height / usize_to_u64(super::BLOCK_METAS_PER_SECTOR)
+            );
+            assert_eq!(
+                usize_to_u64(sb.block_meta_tail.len()),
+                sb.blocks.height % usize_to_u64(super::BLOCK_METAS_PER_SECTOR)
+            );
+            if sb.blocks.height > 0 {
+                assert!(sb.blocks.blk_active_sectors >= 1);
+                assert!(sb.blocks.undo_active_sectors >= 1);
+                assert!(sb.blocks.next_tx_num >= sb.blocks.height);
+                assert!(sb.blocks.next_out_num >= sb.blocks.height);
+                assert!(sb.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+            }
+            let reencoded = super::encode_superblock(network, copy_index, &sb);
+            assert_eq!(reencoded, *sectors);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn check_superblock(data: &[u8]) {
+        let superblock_copies =
+            u32::try_from(super::SUPERBLOCK_COPIES_COUNT).expect("superblock copies fit in u32");
+        let raw_meta = sector_from_bytes(data);
+        let raw_magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&raw_meta.0[8..12]);
+        let raw_network = network_from_magic(raw_magic);
+        let raw_copy =
+            u32::from_le_bytes(super::read_array(&raw_meta.0[12..16])) % superblock_copies;
+        let raw_sectors = [raw_meta, super::Sector::ZERO, super::Sector::ZERO];
+        let _ = verify_decoded_superblock(raw_network, raw_copy, &raw_sectors);
+
+        let Some((&[flags, tail_lo, tail_hi], mut rest)) = data.split_first_chunk::<3>() else {
+            return;
+        };
+        let tail_len = usize::from(u16::from_le_bytes([tail_lo, tail_hi])).min(super::SECTOR_SIZE);
+
+        let mut meta = super::Sector::ZERO;
+        let meta_take = rest.len().min(super::SUPERBLOCK_USED_SIZE);
+        meta.0[..meta_take].copy_from_slice(&rest[..meta_take]);
+        rest = &rest[meta_take..];
+
+        let mut tail_sector = super::Sector::ZERO;
+        let tail_take = rest.len().min(tail_len);
+        tail_sector.0[..tail_take].copy_from_slice(&rest[..tail_take]);
+        rest = &rest[tail_take..];
+
+        let mut meta_tail_sector = super::Sector::ZERO;
+        let meta_tail_take = rest.len().min(super::SECTOR_SIZE);
+        meta_tail_sector.0[..meta_tail_take].copy_from_slice(&rest[..meta_tail_take]);
+
+        let copy_index = u32::from((flags >> 5) & 3);
+        let magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&meta.0[8..12]);
+        let network = if (flags & 0x80) != 0 {
+            network_from_magic(magic)
+        } else {
+            crate::chainparams::Network::Regtest
+        };
+
+        if (flags & 0x08) != 0 {
+            let tail_count = u32_to_usize(u32::from_le_bytes(super::read_array(&meta.0[40..44])));
+            if (1..super::HEADERS_PER_SECTOR).contains(&tail_count) {
+                let start = (tail_count - 1) * crate::block::BLOCK_HEADER_SIZE;
+                let mut slice = &tail_sector.0[start..start + crate::block::BLOCK_HEADER_SIZE];
+                if let Ok(last_header) = crate::block::BlockHeader::decode(&mut slice) {
+                    meta.0[80..112].copy_from_slice(last_header.hash().as_byte_array());
+                }
+            }
+        }
+        if (flags & 0x02) != 0 {
+            let tail_digest = super::sha256_bytes(tail_sector.as_bytes());
+            meta.0[144..176].copy_from_slice(&tail_digest);
+        }
+        if (flags & 0x04) != 0 {
+            let meta_tail_digest = super::sha256_bytes(meta_tail_sector.as_bytes());
+            meta.0[312..344].copy_from_slice(&meta_tail_digest);
+        }
+        let corrupt_padding = (flags & 0x10) != 0;
+        if corrupt_padding {
+            meta.0[super::SUPERBLOCK_USED_SIZE] ^= 1;
+        }
+        if (flags & 0x01) != 0 {
+            let digest = super::sha256_bytes(&meta.0[..super::SUPERBLOCK_BODY_SIZE]);
+            meta.0[super::SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
+        }
+
+        let sectors = [meta, tail_sector, meta_tail_sector];
+        let valid = verify_decoded_superblock(network, copy_index, &sectors);
+        if corrupt_padding {
+            assert!(!valid);
+        }
+    }
+
+    pub fn storage(data: &[u8]) {
+        check_block_meta(data);
+        check_tail_sectors(data);
+        check_full_sectors(data);
+        check_superblock(data);
     }
 }
 
@@ -5551,6 +5896,354 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[derive(Debug)]
+    struct SparseZeroStorage {
+        inner: super::test_support::SharedSimStorage,
+        sparse_file: super::FileId,
+        sparse_bytes: u64,
+    }
+
+    impl super::Storage for SparseZeroStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert!(!out.is_empty());
+            if file == self.sparse_file {
+                assert!(out.len() <= super::REORG_REPLAY_CHUNK_SECTORS_MAX);
+                let end_sector = start_sector
+                    .checked_add(out.len() as u64)
+                    .expect("sparse read end sector fits in u64");
+                assert!(super::sector_byte_offset(end_sector) <= self.sparse_bytes);
+                out.fill(super::Sector::ZERO);
+                return Ok(());
+            }
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            if file == self.sparse_file {
+                return Ok(self.sparse_bytes);
+            }
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: super::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
+    #[derive(Debug)]
+    struct SecondPassMutatingReorgStorage {
+        inner: super::test_support::SharedSimStorage,
+        reorg_reads: std::cell::Cell<usize>,
+        mutate_on_read: usize,
+        replacement_sector: super::Sector,
+    }
+
+    impl super::Storage for SecondPassMutatingReorgStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)?;
+            if file == super::FileId::Reorg {
+                let read_index = self.reorg_reads.get();
+                self.reorg_reads.set(read_index + 1);
+                if read_index == self.mutate_on_read {
+                    let last = out.last_mut().expect("reorg chunk is non-empty");
+                    *last = self.replacement_sector;
+                }
+            }
+            Ok(())
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: super::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
+    #[test]
+    fn sparse_max_header_count_superblock_rejects_without_oom() {
+        let network = crate::chainparams::Network::Regtest;
+        let full_sectors = super::HEADER_COUNT_MAX / super::HEADERS_PER_SECTOR as u64;
+        let sparse_bytes = super::sector_byte_offset(full_sectors);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let mut writer: Box<dyn super::Storage> = Box::new(shared.clone());
+        let superblock = super::Superblock {
+            state: super::SuperblockState::Clean {
+                sequence: super::SuperblockSequence::INITIAL,
+            },
+            header_count: super::HEADER_COUNT_MAX,
+            full_sectors,
+            last_sector_digest: [0x11; super::DIGEST_SIZE],
+            tip_hash: [0x22; 32],
+            tip_work: crate::pow::Work::ZERO,
+            tail: Vec::new(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+        super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
+        let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let storage = SparseZeroStorage {
+            inner: rebooted,
+            sparse_file: super::FileId::Headers,
+            sparse_bytes,
+        };
+
+        let err = super::HeaderStore::open(Box::new(storage), network).unwrap_err();
+        assert_eq!(
+            err,
+            super::OpenError::Corrupt(super::CorruptReason::HeaderSector)
+        );
+    }
+
+    #[test]
+    fn sparse_max_reorg_staging_superblock_rejects_without_oom() {
+        let network = crate::chainparams::Network::Regtest;
+        let full_sectors = super::HEADER_COUNT_MAX / super::HEADERS_PER_SECTOR as u64;
+        let sparse_bytes = super::sector_byte_offset(full_sectors);
+        let digest = [0x33; super::DIGEST_SIZE];
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let mut writer: Box<dyn super::Storage> = Box::new(shared.clone());
+        let superblock = super::Superblock {
+            state: super::SuperblockState::Pending(super::PendingReorg {
+                sequence: super::PendingSuperblockSequence::new(1).unwrap(),
+                start_sector: 0,
+                sector_count: full_sectors,
+                staging_digest: digest,
+            }),
+            header_count: super::HEADER_COUNT_MAX,
+            full_sectors,
+            last_sector_digest: digest,
+            tip_hash: [0x44; 32],
+            tip_work: crate::pow::Work::ZERO,
+            tail: Vec::new(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+        super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
+        let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let storage = SparseZeroStorage {
+            inner: rebooted,
+            sparse_file: super::FileId::Reorg,
+            sparse_bytes,
+        };
+
+        let err = super::HeaderStore::open(Box::new(storage), network).unwrap_err();
+        assert_eq!(
+            err,
+            super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+        );
+    }
+
+    #[test]
+    fn replay_pending_reorg_streams_across_multiple_chunks_and_truncates_tail() {
+        let network = crate::chainparams::Network::Regtest;
+        let start_sector = 1usize;
+        let staged_sectors = super::REORG_REPLAY_CHUNK_SECTORS_MAX + 2;
+        let total_full_sectors = start_sector + staged_sectors;
+        let total_headers = total_full_sectors * super::HEADERS_PER_SECTOR + 3;
+        let genesis = network.genesis();
+        let mut headers = Vec::with_capacity(total_headers);
+        for index in 0..total_headers {
+            let mut header = genesis;
+            header.nonce = u32::try_from(index).unwrap();
+            headers.push(header);
+        }
+
+        let mut disk = super::test_support::SimDisk::new();
+        let shared = super::test_support::SharedSimStorage::new(disk.clone());
+        let mut storage: Box<dyn super::Storage> = Box::new(shared.clone());
+
+        let (sector0, sector0_digest) = super::encode_header_sector(
+            network,
+            0,
+            [0; super::DIGEST_SIZE],
+            &headers[..super::HEADERS_PER_SECTOR],
+        );
+        let stale_count = total_full_sectors + 3;
+        let mut initial_headers = vec![super::Sector::ZERO; stale_count];
+        initial_headers[0] = sector0;
+        storage
+            .write_sectors(super::FileId::Headers, 0, &initial_headers)
+            .unwrap();
+        storage.sync(super::FileId::Headers).unwrap();
+
+        let mut prev_digest = sector0_digest;
+        let mut penultimate_digest = [0; super::DIGEST_SIZE];
+        let mut staged = Vec::with_capacity(staged_sectors);
+        for offset in 0..staged_sectors {
+            let sector_index = start_sector + offset;
+            let base = sector_index * super::HEADERS_PER_SECTOR;
+            if offset + 1 == staged_sectors {
+                penultimate_digest = prev_digest;
+            }
+            let (sector, digest) = super::encode_header_sector(
+                network,
+                sector_index as u64,
+                prev_digest,
+                &headers[base..base + super::HEADERS_PER_SECTOR],
+            );
+            staged.push(sector);
+            prev_digest = digest;
+        }
+        storage
+            .write_sectors(super::FileId::Reorg, 0, &staged)
+            .unwrap();
+        storage.sync(super::FileId::Reorg).unwrap();
+
+        let tail_start = total_full_sectors * super::HEADERS_PER_SECTOR;
+        let tail = headers[tail_start..].to_vec();
+        let tip_hash = *headers.last().unwrap().hash().as_byte_array();
+        let superblock = super::Superblock {
+            state: super::SuperblockState::Pending(super::PendingReorg {
+                sequence: super::PendingSuperblockSequence::new(2).unwrap(),
+                start_sector: start_sector as u64,
+                sector_count: staged_sectors as u64,
+                staging_digest: prev_digest,
+            }),
+            header_count: total_headers as u64,
+            full_sectors: total_full_sectors as u64,
+            last_sector_digest: prev_digest,
+            tip_hash,
+            tip_work: crate::pow::Work::ZERO,
+            tail,
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+        };
+        super::write_superblock_slot(storage.as_mut(), network, &superblock).unwrap();
+        disk = shared.disk().reboot();
+
+        let mut corrupt_disk = disk.clone();
+        let last_sector_byte = (staged_sectors - 1) * super::SECTOR_SIZE + 64;
+        corrupt_disk.corrupt_bit(super::FileId::Reorg, last_sector_byte, 0);
+        let corrupt_shared = super::test_support::SharedSimStorage::new(corrupt_disk);
+        let corrupt_err =
+            super::HeaderStore::open(Box::new(corrupt_shared.clone()), network).unwrap_err();
+        assert_eq!(
+            corrupt_err,
+            super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+        );
+        assert_eq!(
+            corrupt_shared.disk().durable_bytes(super::FileId::Headers),
+            disk.durable_bytes(super::FileId::Headers)
+        );
+
+        let mut forged_last_headers = headers[(total_full_sectors - 1) * super::HEADERS_PER_SECTOR
+            ..total_full_sectors * super::HEADERS_PER_SECTOR]
+            .to_vec();
+        forged_last_headers[0].nonce ^= 1;
+        let (forged_last_sector, forged_last_digest) = super::encode_header_sector(
+            network,
+            (total_full_sectors - 1) as u64,
+            penultimate_digest,
+            &forged_last_headers,
+        );
+        assert_ne!(forged_last_digest, prev_digest);
+        for replacement_sector in [super::Sector::ZERO, forged_last_sector] {
+            let pass2_shared = super::test_support::SharedSimStorage::new(disk.clone());
+            let pass2_storage = SecondPassMutatingReorgStorage {
+                inner: pass2_shared.clone(),
+                reorg_reads: std::cell::Cell::new(0),
+                mutate_on_read: 3,
+                replacement_sector,
+            };
+            let pass2_err = super::HeaderStore::open(Box::new(pass2_storage), network).unwrap_err();
+            assert_eq!(
+                pass2_err,
+                super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+            );
+            assert_eq!(
+                pass2_shared.disk().durable_bytes(super::FileId::Reorg),
+                disk.durable_bytes(super::FileId::Reorg)
+            );
+            assert_eq!(
+                pass2_shared.disk().durable_bytes(super::FileId::Superblock),
+                disk.durable_bytes(super::FileId::Superblock)
+            );
+            let (_, recovered_loaded, _) = open_sim(pass2_shared.disk().reboot(), network).unwrap();
+            assert_eq!(recovered_loaded.headers, headers);
+        }
+
+        let (_, loaded, reopened_shared) = open_sim(disk, network).unwrap();
+        assert_eq!(loaded.headers, headers);
+        assert_eq!(loaded.tip_hash, headers.last().unwrap().hash());
+        assert_eq!(
+            reopened_shared
+                .disk()
+                .durable_bytes(super::FileId::Headers)
+                .len(),
+            total_full_sectors * super::SECTOR_SIZE
+        );
+        assert!(
+            reopened_shared
+                .disk()
+                .durable_bytes(super::FileId::Reorg)
+                .is_empty()
+        );
     }
 
     #[test]
