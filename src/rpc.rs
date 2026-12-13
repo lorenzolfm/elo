@@ -243,31 +243,33 @@ const fn str_eq(left: &str, right: &str) -> bool {
     true
 }
 
-const _: () = {
+const fn validate_methods(methods: &[RpcMethod]) {
     let mut index = 0;
-    while index < RpcMethod::ALL.len() {
-        let entry = RpcMethod::ALL[index].help();
+    while index < methods.len() {
+        let entry = methods[index].help();
         assert!(!entry.name.is_empty());
         assert!(!entry.synopsis.is_empty());
         assert!(!entry.description.is_empty());
         let mut other = 0;
         while other < index {
-            assert!(!str_eq(RpcMethod::ALL[other].help().name, entry.name));
+            assert!(!str_eq(methods[other].help().name, entry.name));
             other += 1;
         }
         if index > 0 {
-            let previous_category = RpcMethod::ALL[index - 1].help().category;
+            let previous_category = methods[index - 1].help().category;
             if previous_category as u8 != entry.category as u8 {
                 let mut earlier = 0;
                 while earlier < index {
-                    assert!(RpcMethod::ALL[earlier].help().category as u8 != entry.category as u8);
+                    assert!(methods[earlier].help().category as u8 != entry.category as u8);
                     earlier += 1;
                 }
             }
         }
         index += 1;
     }
-};
+}
+
+const _: () = validate_methods(RpcMethod::ALL);
 
 #[derive(Debug)]
 struct CookieFile {
@@ -3652,6 +3654,30 @@ mod tests {
         ] {
             let parsed: std::net::IpAddr = ip.parse().unwrap();
             assert_eq!(super::ip_network_name(parsed), expected, "{ip}");
+        }
+    }
+
+    #[test]
+    fn validate_methods_rejects_duplicate_names_and_split_categories() {
+        super::validate_methods(super::RpcMethod::ALL);
+
+        let invalid: &[&[super::RpcMethod]] = &[
+            &[super::RpcMethod::Help, super::RpcMethod::Help],
+            &[
+                super::RpcMethod::GetBlock,
+                super::RpcMethod::Help,
+                super::RpcMethod::GetBlockCount,
+            ],
+            &[
+                super::RpcMethod::GetBlock,
+                super::RpcMethod::Help,
+                super::RpcMethod::GetPeerInfo,
+                super::RpcMethod::Stop,
+            ],
+        ];
+        for &methods in invalid {
+            let result = std::panic::catch_unwind(|| super::validate_methods(methods));
+            assert!(result.is_err(), "{methods:?}");
         }
     }
 }
