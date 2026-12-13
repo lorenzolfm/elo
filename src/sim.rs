@@ -976,7 +976,7 @@ impl<M: PeerManager> Simulation<M> {
     }
 
     fn flood_batch(&mut self) -> AddrBatch {
-        let version = if self.rng.next_u64() & 1 == 0 {
+        let version = if self.rng.next_u64().is_multiple_of(2) {
             AddrVersion::V1
         } else {
             AddrVersion::V2
