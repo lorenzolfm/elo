@@ -40,6 +40,7 @@ mod fixtures;
 
 #[cfg(fuzzing)]
 pub mod fuzz {
+    pub use crate::addr_relay::fuzz::addr;
     pub use crate::asmap::fuzz::asmap;
     pub use crate::bip324::fuzz::bip324;
     pub use crate::block::fuzz::block;

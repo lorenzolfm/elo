@@ -130,4 +130,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "addr"
+path = "fuzz_targets/addr.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
