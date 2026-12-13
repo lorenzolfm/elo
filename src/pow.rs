@@ -456,6 +456,54 @@ pub(crate) fn permits_bits_change(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkCache {
+    network: crate::chainparams::Network,
+    last: Option<(u32, Target, Work)>,
+}
+
+impl WorkCache {
+    pub(crate) fn new(network: crate::chainparams::Network) -> WorkCache {
+        WorkCache {
+            network,
+            last: None,
+        }
+    }
+
+    pub(crate) fn work(&mut self, bits: u32) -> Option<Work> {
+        if let Some((cached_bits, _, work)) = self.last
+            && cached_bits == bits
+        {
+            return Some(work);
+        }
+        let target = Target::from_bits(bits, self.network.pow_limit())?;
+        let work = Work::of(target);
+        self.last = Some((bits, target, work));
+        Some(work)
+    }
+
+    #[must_use = "a dropped answer lets each header pass"]
+    pub(crate) fn proven(
+        &mut self,
+        header: &crate::block::BlockHeader,
+    ) -> Option<(bitcoin_hashes::sha256d::Hash, Work)> {
+        if let Some((cached_bits, target, work)) = self.last
+            && cached_bits == header.bits
+        {
+            let hash = header.hash();
+            return target.is_met_by(hash).then_some((hash, work));
+        }
+        let target = Target::from_bits(header.bits, self.network.pow_limit())?;
+        let hash = header.hash();
+        if !target.is_met_by(hash) {
+            return None;
+        }
+        let work = Work::of(target);
+        self.last = Some((header.bits, target, work));
+        Some((hash, work))
+    }
+}
+
 #[must_use = "a dropped answer lets each header pass"]
 pub(crate) fn proven(
     header: &crate::block::BlockHeader,
@@ -1544,5 +1592,144 @@ mod tests {
             super::Work { high: 1, low: 0 },
             super::Work::ONE
         )));
+    }
+
+    #[test]
+    fn work_cache_matches_work_and_reuses_cached_entry() {
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let mut cache = super::WorkCache::new(mainnet);
+        assert_eq!(cache.last, None);
+
+        let bits_first = 0x1d00_ffff;
+        let expected_first = super::work(bits_first, mainnet).unwrap();
+        let target_first = super::Target::from_bits(bits_first, mainnet.pow_limit()).unwrap();
+        assert_eq!(cache.work(bits_first), Some(expected_first));
+        assert_eq!(cache.last, Some((bits_first, target_first, expected_first)));
+        assert_eq!(cache.work(bits_first), Some(expected_first));
+        assert_eq!(cache.last, Some((bits_first, target_first, expected_first)));
+
+        let sentinel = (bits_first, target_first, super::Work::ZERO);
+        cache.last = Some(sentinel);
+        assert_eq!(cache.work(bits_first), Some(super::Work::ZERO));
+        assert_eq!(cache.last, Some(sentinel));
+
+        for invalid in [
+            0x0000_0000,
+            0x0180_3456,
+            0x2101_0001,
+            0x1d01_0000,
+            0x207f_ffff,
+        ] {
+            assert_eq!(cache.work(invalid), None, "{invalid:#010x}");
+            assert_eq!(super::work(invalid, mainnet), None, "{invalid:#010x}");
+            assert_eq!(cache.last, Some(sentinel), "{invalid:#010x}");
+        }
+
+        let bits_retarget = 0x1b04_04cb;
+        let expected_retarget = super::work(bits_retarget, mainnet).unwrap();
+        let target_retarget = super::Target::from_bits(bits_retarget, mainnet.pow_limit()).unwrap();
+        assert_eq!(cache.work(bits_retarget), Some(expected_retarget));
+        assert_eq!(
+            cache.last,
+            Some((bits_retarget, target_retarget, expected_retarget))
+        );
+
+        let testnet4 = crate::chainparams::Network::Testnet4;
+        let mut testnet4_cache = super::WorkCache::new(testnet4);
+        for bits in [0x1c00_ffff, 0x1d00_ffff, 0x1c00_ffff] {
+            let expected = super::work(bits, testnet4).unwrap();
+            let target = super::Target::from_bits(bits, testnet4.pow_limit()).unwrap();
+            assert_eq!(testnet4_cache.work(bits), Some(expected));
+            assert_eq!(testnet4_cache.last, Some((bits, target, expected)));
+        }
+
+        let regtest = crate::chainparams::Network::Regtest;
+        let mut regtest_cache = super::WorkCache::new(regtest);
+        assert_eq!(
+            regtest_cache.work(0x207f_ffff),
+            super::work(0x207f_ffff, regtest)
+        );
+    }
+
+    #[test]
+    fn work_cache_proven_matches_proven_and_preserves_cache_on_failures() {
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let genesis = mainnet.genesis();
+        let block_1 = crate::fixtures::header(crate::fixtures::MAINNET_BLOCK_1);
+        assert_eq!(genesis.bits, block_1.bits);
+
+        let mut cache = super::WorkCache::new(mainnet);
+        assert_eq!(cache.last, None);
+
+        let expected_genesis = super::proven(&genesis, mainnet).unwrap();
+        let target_genesis = super::Target::from_bits(genesis.bits, mainnet.pow_limit()).unwrap();
+        assert_eq!(cache.proven(&genesis), Some(expected_genesis));
+        assert_eq!(
+            cache.last,
+            Some((genesis.bits, target_genesis, expected_genesis.1))
+        );
+
+        let expected_block_1 = super::proven(&block_1, mainnet).unwrap();
+        assert_eq!(cache.proven(&block_1), Some(expected_block_1));
+        assert_eq!(
+            cache.last,
+            Some((genesis.bits, target_genesis, expected_genesis.1))
+        );
+
+        let sentinel = (block_1.bits, target_genesis, super::Work::ZERO);
+        cache.last = Some(sentinel);
+        assert_eq!(
+            cache.proven(&block_1),
+            Some((block_1.hash(), super::Work::ZERO))
+        );
+        assert_eq!(cache.last, Some(sentinel));
+
+        let bad_same_bits = (block_1.nonce.wrapping_add(1)..)
+            .map(|nonce| crate::block::BlockHeader { nonce, ..block_1 })
+            .find(|header| super::proven(header, mainnet).is_none())
+            .unwrap();
+        assert_eq!(cache.proven(&bad_same_bits), None);
+        assert_eq!(cache.last, Some(sentinel));
+
+        let bad_other_bits = crate::block::BlockHeader {
+            bits: 0x1b04_04cb,
+            ..bad_same_bits
+        };
+        assert_eq!(super::proven(&bad_other_bits, mainnet), None);
+        assert_eq!(cache.proven(&bad_other_bits), None);
+        assert_eq!(cache.last, Some(sentinel));
+
+        for invalid_bits in [0x0000_0000, 0x0480_0000, 0x2300_0001, 0x1d01_0000] {
+            let bad_bits_header = crate::block::BlockHeader {
+                bits: invalid_bits,
+                ..block_1
+            };
+            assert_eq!(cache.proven(&bad_bits_header), None, "{invalid_bits:#010x}");
+            assert_eq!(cache.last, Some(sentinel), "{invalid_bits:#010x}");
+        }
+
+        let regtest = crate::chainparams::Network::Regtest;
+        let regtest_genesis = regtest.genesis();
+        let harder_bits = 0x203f_ffff;
+        let harder_header = (0..=u32::MAX)
+            .map(|nonce| crate::block::BlockHeader {
+                bits: harder_bits,
+                nonce,
+                ..regtest_genesis
+            })
+            .find(|header| super::proven(header, regtest).is_some())
+            .unwrap();
+        let mut regtest_cache = super::WorkCache::new(regtest);
+        assert_eq!(
+            regtest_cache.proven(&regtest_genesis),
+            super::proven(&regtest_genesis, regtest)
+        );
+        let expected_harder = super::proven(&harder_header, regtest).unwrap();
+        let target_harder = super::Target::from_bits(harder_bits, regtest.pow_limit()).unwrap();
+        assert_eq!(regtest_cache.proven(&harder_header), Some(expected_harder));
+        assert_eq!(
+            regtest_cache.last,
+            Some((harder_bits, target_harder, expected_harder.1))
+        );
     }
 }

@@ -191,8 +191,9 @@ impl Presync {
         headers: crate::protocol::Headers,
     ) -> Result<PresyncStep, HeadersSyncError> {
         let full = headers.is_full();
+        let mut work_cache = crate::pow::WorkCache::new(self.network);
         for header in headers.into_vec() {
-            let (link, work) = checked(self.network, self.last, &header)?;
+            let (link, work) = checked(self.network, self.last, &header, &mut work_cache)?;
             if link.height > self.height_max {
                 return Err(HeadersSyncError::TooLong);
             }
@@ -249,8 +250,9 @@ impl Redownload {
         headers: crate::protocol::Headers,
     ) -> Result<RedownloadStep, HeadersSyncError> {
         let full = headers.is_full();
+        let mut work_cache = crate::pow::WorkCache::new(self.network);
         for header in headers.into_vec() {
-            let (link, work) = checked(self.network, self.last, &header)?;
+            let (link, work) = checked(self.network, self.last, &header, &mut work_cache)?;
             self.work = self.work.saturating_add(work);
             let first_download = self.work < self.work_min;
             if first_download && self.commitments.is_at(link.height) {
@@ -285,11 +287,14 @@ fn checked(
     network: crate::chainparams::Network,
     below: Link,
     header: &crate::block::BlockHeader,
+    work_cache: &mut crate::pow::WorkCache,
 ) -> Result<(Link, crate::pow::Work), HeadersSyncError> {
     if header.prev != below.hash {
         return Err(HeadersSyncError::NotContinuous);
     }
-    let (hash, work) = crate::pow::proven(header, network).ok_or(HeadersSyncError::ProofOfWork)?;
+    let (hash, work) = work_cache
+        .proven(header)
+        .ok_or(HeadersSyncError::ProofOfWork)?;
     let height = below.height + 1;
     if !crate::pow::permits_bits_change(network, height, below.bits, header.bits) {
         return Err(HeadersSyncError::BitsChange);
