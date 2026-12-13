@@ -1640,6 +1640,31 @@ mod tests {
         assert!(am_terrible.get(a).is_none());
         assert!(am_terrible.get(new_collider).is_some());
         assert_invariants(&am_terrible);
+
+        let mut am_known =
+            super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+        assert!(am_known.add(
+            new_collider,
+            1,
+            now - 100,
+            extra_src.unwrap(),
+            0,
+            now,
+            &mut zero_rng
+        ));
+        assert!(am_known.add(
+            a,
+            1,
+            now - super::HORIZON_SECS - 10,
+            src0,
+            0,
+            now,
+            &mut zero_rng
+        ));
+        assert!(am_known.add(new_collider, 1, now, src0, 0, now, &mut zero_rng));
+        assert!(am_known.get(a).is_none());
+        assert_eq!(refs(am_known.get(new_collider).unwrap()), 2);
+        assert_invariants(&am_known);
     }
 
     #[test]
