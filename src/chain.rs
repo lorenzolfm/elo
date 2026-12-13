@@ -1161,10 +1161,11 @@ impl ChainInner {
                 crate::storage::CorruptReason::GenesisMismatch,
             ));
         }
+        let mut work_cache = crate::pow::WorkCache::new(network);
         if !rest.is_empty() {
             let limit = time_max(clock);
             let (last_hash, work_batch) = chain
-                .check(0, rest, 0, limit)
+                .check(0, rest, 0, limit, &mut work_cache)
                 .map_err(crate::storage::OpenError::InvalidHeader)?;
             let total_work = chain.work.saturating_add(work_batch);
             if last_hash != loaded.tip_hash || total_work != loaded.tip_work {
@@ -1172,7 +1173,7 @@ impl ChainInner {
                     crate::storage::CorruptReason::TipMismatch,
                 ));
             }
-            chain.extend_store(rest.to_vec(), limit, total_work);
+            chain.extend_store(rest.to_vec(), limit, total_work, &mut work_cache);
         } else if chain.tip.hash() != loaded.tip_hash || chain.work != loaded.tip_work {
             return Err(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::TipMismatch,
@@ -1247,7 +1248,7 @@ impl ChainInner {
         } else {
             let mut connected_work = chain.connected_work;
             for height in 1..=stored_blocks {
-                let block_work = chain.stored_work(chain.header_at(height));
+                let block_work = stored_work_cached(&mut work_cache, chain.header_at(height));
                 connected_work = connected_work.saturating_add(block_work);
             }
             assert!(connected_work <= chain.work);
@@ -1644,12 +1645,19 @@ impl ChainInner {
         let branch_count = branch_headers.len();
         let mut headers = branch_headers;
         headers.extend_from_slice(&batch.headers()[shared_count..]);
-        let (last_hash, work_batch) = self.check(fork_height, &headers, branch_count, time_max)?;
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
+        let (last_hash, work_batch) = self.check(
+            fork_height,
+            &headers,
+            branch_count,
+            time_max,
+            &mut work_cache,
+        )?;
         let work_branch = work_branch_before.saturating_add(work_batch);
         let work_stop = work_branch.saturating_add(self.branch_margin(work_min));
         let mut work_above_fork = crate::pow::Work::ZERO;
         for height in fork_height + 1..=tip_height {
-            let header_work = self.stored_work(self.header_at(height));
+            let header_work = stored_work_cached(&mut work_cache, self.header_at(height));
             work_above_fork = work_above_fork.saturating_add(header_work);
             if work_above_fork > work_stop {
                 assert_eq!(branch_count, 0);
@@ -1896,7 +1904,8 @@ impl ChainInner {
             expected_len,
             action: ReorgAction::Memory,
         };
-        let should_compact_after_reorg = self.apply_validated(ValidatedUpdate::Reorg(validated));
+        let should_compact_after_reorg =
+            self.apply_validated(ValidatedUpdate::Reorg(validated), &mut work_cache);
         assert!(!should_compact_after_reorg);
         Ok(ExtendStep::Done(Extended::Reorged { full, fork_height }))
     }
@@ -1908,7 +1917,9 @@ impl ChainInner {
     ) -> Result<ChainStep<()>, ExtendError> {
         let tip_height = self.below_tip.len();
         let count = headers.len();
-        let (last_hash, work_batch) = self.check(tip_height, &headers, 0, time_max)?;
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
+        let (last_hash, work_batch) =
+            self.check(tip_height, &headers, 0, time_max, &mut work_cache)?;
         let new_work = self.work.saturating_add(work_batch);
         let validated = ValidatedTip {
             headers,
@@ -1940,7 +1951,7 @@ impl ChainInner {
                 ))
             }
             StoreState::Memory => {
-                self.apply_validated(ValidatedUpdate::Tip(validated));
+                self.apply_validated(ValidatedUpdate::Tip(validated), &mut work_cache);
                 Ok(ChainStep::Done(()))
             }
             StoreState::CommitInFlight => {
@@ -1975,7 +1986,8 @@ impl ChainInner {
             return Err(ExtendError::Storage(error));
         }
         let is_tip = matches!(*token.update, ValidatedUpdate::Tip(_));
-        let should_compact_after_reorg = self.apply_validated(*token.update);
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
+        let should_compact_after_reorg = self.apply_validated(*token.update, &mut work_cache);
         if is_tip {
             self.notify_change();
         }
@@ -1985,10 +1997,19 @@ impl ChainInner {
         Ok(token.outcome)
     }
 
-    fn apply_validated(&mut self, update: ValidatedUpdate) -> bool {
+    fn apply_validated(
+        &mut self,
+        update: ValidatedUpdate,
+        work_cache: &mut crate::pow::WorkCache,
+    ) -> bool {
         match update {
             ValidatedUpdate::Tip(validated) => {
-                self.extend_store(validated.headers, validated.time_max, validated.new_work);
+                self.extend_store(
+                    validated.headers,
+                    validated.time_max,
+                    validated.new_work,
+                    work_cache,
+                );
                 assert_eq!(self.tip.hash(), validated.last_hash);
                 assert_eq!(self.below_tip.len(), validated.expected_len);
                 false
@@ -2081,7 +2102,12 @@ impl ChainInner {
                 self.below_tip.truncate(validated.fork_height);
                 self.assume_valid.truncate(validated.fork_height);
                 self.work = validated.work_at_fork;
-                self.extend_store(validated.headers, validated.time_max, validated.new_work);
+                self.extend_store(
+                    validated.headers,
+                    validated.time_max,
+                    validated.new_work,
+                    work_cache,
+                );
                 assert_eq!(self.tip.hash(), validated.last_hash);
                 assert_eq!(self.below_tip.len(), validated.expected_len);
                 assert_eq!(
@@ -2115,8 +2141,9 @@ impl ChainInner {
     }
 
     fn work_at(&self, height: usize) -> crate::pow::Work {
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
         let work_above = (height + 1..=self.below_tip.len())
-            .map(|height| self.stored_work(self.header_at(height)))
+            .map(|height| stored_work_cached(&mut work_cache, self.header_at(height)))
             .fold(crate::pow::Work::ZERO, crate::pow::Work::saturating_add);
         self.work.minus(work_above)
     }
@@ -2173,14 +2200,14 @@ impl ChainInner {
         assert!(self.has_ours(tip));
         assert!(tip.work_max <= self.work);
         assert_ne!(tip.hash, self.tip.hash());
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
         let (hash, work_max) = headers.as_slice().iter().try_fold(
             (tip.hash, tip.work_max),
             |(hash, work_max), header| {
                 if header.prev != hash {
                     return Err(ExtendError::NotContinuous);
                 }
-                let (hash, work) =
-                    crate::pow::proven(header, self.network()).ok_or(ExtendError::ProofOfWork)?;
+                let (hash, work) = work_cache.proven(header).ok_or(ExtendError::ProofOfWork)?;
                 Ok((hash, work_max.saturating_add(work)))
             },
         )?;
@@ -2221,6 +2248,7 @@ impl ChainInner {
         headers: &[crate::block::BlockHeader],
         from: usize,
         time_max: u64,
+        work_cache: &mut crate::pow::WorkCache,
     ) -> Result<(bitcoin_hashes::sha256d::Hash, crate::pow::Work), ExtendError> {
         let network = self.network();
         let base = self.header_at(base_height);
@@ -2236,8 +2264,7 @@ impl ChainInner {
             if header.prev != prev {
                 return Err(ExtendError::NotContinuous);
             }
-            let (hash, header_work) =
-                crate::pow::proven(header, network).ok_or(ExtendError::ProofOfWork)?;
+            let (hash, header_work) = work_cache.proven(header).ok_or(ExtendError::ProofOfWork)?;
             prev = hash;
             work = work.saturating_add(header_work);
             let ancestors = Ancestors {
@@ -2281,6 +2308,7 @@ impl ChainInner {
         headers: Vec<crate::block::BlockHeader>,
         time_max: u64,
         work: crate::pow::Work,
+        work_cache: &mut crate::pow::WorkCache,
     ) {
         let network = self.network();
         assert!(!headers.is_empty());
@@ -2295,7 +2323,7 @@ impl ChainInner {
                 .expect("pushed header makes height nonzero");
             self.assume_valid.observe_header(tip_height, &self.tip);
             stored_work = stored_work
-                .zip(crate::pow::work(self.tip.bits, network))
+                .zip(work_cache.work(self.tip.bits))
                 .map(|(sum, header_work)| sum.saturating_add(header_work));
             assert!(self.tip.time > genesis_time);
             assert!(u64::from(self.tip.time) <= time_max);
@@ -3053,6 +3081,16 @@ fn header_at<'a>(
             assert_eq!(height, below_tip.len());
             tip
         }
+    }
+}
+
+fn stored_work_cached(
+    work_cache: &mut crate::pow::WorkCache,
+    header: &crate::block::BlockHeader,
+) -> crate::pow::Work {
+    match work_cache.work(header.bits) {
+        Some(work) => work,
+        None => panic!("a header of the chain has bits with no target"),
     }
 }
 
