@@ -220,7 +220,7 @@ pub(crate) mod fuzz {
     const _: () = assert!(PAYLOAD_MAX <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
     const _: () = assert!(crate::p2p_bounds::ADDR_COUNT_MAX < u16::MAX as usize);
     const _: () = assert!(BUCKET_TENTHS_MAX < u16::MAX as u64);
-    const _: () = assert!(u8::MAX as usize * 2 <= super::BIP155_ADDRESS_LENGTH_MAX);
+    const _: () = assert!(u8::MAX as usize * 2 + 2 == super::BIP155_ADDRESS_LENGTH_MAX);
 
     struct Session {
         bucket: super::AddrBucket,
@@ -275,6 +275,7 @@ pub(crate) mod fuzz {
         TooMany,
         Dropped { network: u8, length: usize },
         WrongLength { network: u8, length: usize },
+        TooLong { network: u8 },
     }
 
     impl Tail {
@@ -294,19 +295,20 @@ pub(crate) mod fuzz {
                     },
                     None => Tail::Dropped {
                         network: choice,
-                        length: usize::from(choice) * 2,
+                        length: usize::from(choice) * 2 + 2,
                     },
                 },
-                _ => {
-                    let (network, length) =
-                        KNOWN_LENGTHS[usize::from(choice) % KNOWN_LENGTHS.len()];
-                    let length = if choice < 0x80 {
-                        length + 1
-                    } else {
-                        length - 1
-                    };
-                    Tail::WrongLength { network, length }
-                }
+                _ => match KNOWN_LENGTHS.get(usize::from(choice) % (KNOWN_LENGTHS.len() + 1)) {
+                    Some(&(network, length)) => Tail::WrongLength {
+                        network,
+                        length: if choice < 0x80 {
+                            length + 1
+                        } else {
+                            length - 1
+                        },
+                    },
+                    None => Tail::TooLong { network: choice },
+                },
             }
         }
 
@@ -316,6 +318,7 @@ pub(crate) mod fuzz {
                 Tail::Dropped { network, length } | Tail::WrongLength { network, length } => {
                     Some((network, length))
                 }
+                Tail::TooLong { network } => Some((network, super::BIP155_ADDRESS_LENGTH_MAX + 1)),
             }
         }
     }
@@ -363,7 +366,9 @@ pub(crate) mod fuzz {
 
         let v1_count = match tail {
             Tail::TooMany => crate::p2p_bounds::ADDR_COUNT_MAX + 1 + count,
-            Tail::None | Tail::Dropped { .. } | Tail::WrongLength { .. } => count,
+            Tail::None | Tail::Dropped { .. } | Tail::WrongLength { .. } | Tail::TooLong { .. } => {
+                count
+            }
         };
         let v1_expected = if v1_count > crate::p2p_bounds::ADDR_COUNT_MAX {
             Err(super::AddrError::TooMany(v1_count))
@@ -379,6 +384,9 @@ pub(crate) mod fuzz {
             Tail::WrongLength { network, length } => {
                 Err(super::AddrError::AddressLength { network, length })
             }
+            Tail::TooLong { .. } => Err(super::AddrError::AddressTooLong(
+                super::BIP155_ADDRESS_LENGTH_MAX + 1,
+            )),
             Tail::None | Tail::TooMany | Tail::Dropped { .. } => Ok(addresses.clone()),
         };
 
