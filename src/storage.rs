@@ -63,23 +63,35 @@ struct ChainedSectorLayout {
     payload_len: usize,
 }
 
-const HEADER_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout {
-    magic: HEADER_SECTOR_MAGIC,
-    entry_count: HEADERS_PER_SECTOR as u32,
-    payload_len: HEADERS_PER_SECTOR * crate::block::BLOCK_HEADER_SIZE,
-};
+impl ChainedSectorLayout {
+    const fn new(magic: [u8; 4], entry_count: u32, row_size: usize) -> ChainedSectorLayout {
+        let payload_len = entry_count as usize * row_size;
+        assert!(HEADER_SECTOR_HEADER_SIZE + payload_len <= SECTOR_SIZE - DIGEST_SIZE);
+        ChainedSectorLayout {
+            magic,
+            entry_count,
+            payload_len,
+        }
+    }
+}
 
-const BLOCK_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout {
-    magic: BLOCK_META_SECTOR_MAGIC,
-    entry_count: BLOCK_METAS_PER_SECTOR as u32,
-    payload_len: BLOCK_METAS_PER_SECTOR * BLOCK_META_ROW_SIZE,
-};
+const HEADER_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
+    HEADER_SECTOR_MAGIC,
+    HEADERS_PER_SECTOR as u32,
+    crate::block::BLOCK_HEADER_SIZE,
+);
 
-const FILTER_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout {
-    magic: FILTER_META_SECTOR_MAGIC,
-    entry_count: FILTER_METAS_PER_SECTOR_U32,
-    payload_len: FILTER_METAS_PER_SECTOR * FILTER_META_ROW_SIZE,
-};
+const BLOCK_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
+    BLOCK_META_SECTOR_MAGIC,
+    BLOCK_METAS_PER_SECTOR as u32,
+    BLOCK_META_ROW_SIZE,
+);
+
+const FILTER_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
+    FILTER_META_SECTOR_MAGIC,
+    FILTER_METAS_PER_SECTOR_U32,
+    FILTER_META_ROW_SIZE,
+);
 
 const SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOS";
 
@@ -2470,12 +2482,11 @@ fn encode_header_sector(
         sector_index,
         prev_sector_digest,
         |payload| {
+            let (slots, remainder) = payload.as_chunks_mut::<{ crate::block::BLOCK_HEADER_SIZE }>();
+            assert!(remainder.is_empty());
+            assert_eq!(slots.len(), headers.len());
             let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
-            for (header, slot) in headers.iter().zip(
-                payload
-                    .as_chunks_mut::<{ crate::block::BLOCK_HEADER_SIZE }>()
-                    .0,
-            ) {
+            for (header, slot) in headers.iter().zip(slots) {
                 encoded.clear();
                 header.encode(&mut encoded);
                 assert_eq!(encoded.len(), crate::block::BLOCK_HEADER_SIZE);
@@ -2520,10 +2531,10 @@ fn encode_block_meta_sector(
         sector_index,
         prev_sector_digest,
         |payload| {
-            for (meta, slot) in metas
-                .iter()
-                .zip(payload.as_chunks_mut::<BLOCK_META_ROW_SIZE>().0)
-            {
+            let (slots, remainder) = payload.as_chunks_mut::<BLOCK_META_ROW_SIZE>();
+            assert!(remainder.is_empty());
+            assert_eq!(slots.len(), metas.len());
+            for (meta, slot) in metas.iter().zip(slots) {
                 meta.encode_into(slot);
             }
         },
@@ -2544,7 +2555,10 @@ fn decode_block_meta_sector(
         expected_prev_digest,
         sector,
     )?;
-    for row in payload.as_chunks::<BLOCK_META_ROW_SIZE>().0 {
+    let (rows, remainder) = payload.as_chunks::<BLOCK_META_ROW_SIZE>();
+    assert!(remainder.is_empty());
+    assert_eq!(rows.len(), BLOCK_METAS_PER_SECTOR);
+    for row in rows {
         let meta = BlockMeta::decode(row)?;
         out_metas.push(meta);
     }
@@ -2564,10 +2578,10 @@ fn encode_filter_meta_sector(
         sector_index,
         prev_sector_digest,
         |payload| {
-            for (meta, slot) in metas
-                .iter()
-                .zip(payload.as_chunks_mut::<FILTER_META_ROW_SIZE>().0)
-            {
+            let (slots, remainder) = payload.as_chunks_mut::<FILTER_META_ROW_SIZE>();
+            assert!(remainder.is_empty());
+            assert_eq!(slots.len(), metas.len());
+            for (meta, slot) in metas.iter().zip(slots) {
                 meta.encode_into(slot);
             }
         },
@@ -2588,7 +2602,10 @@ fn decode_filter_meta_sector(
         expected_prev_digest,
         sector,
     )?;
-    for row in payload.as_chunks::<FILTER_META_ROW_SIZE>().0 {
+    let (rows, remainder) = payload.as_chunks::<FILTER_META_ROW_SIZE>();
+    assert!(remainder.is_empty());
+    assert_eq!(rows.len(), FILTER_METAS_PER_SECTOR);
+    for row in rows {
         let meta = FilterMeta::decode(row)?;
         out_metas.push(meta);
     }
