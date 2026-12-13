@@ -1885,14 +1885,14 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
     );
     let datadir_arg = datadir.0.to_str().unwrap();
 
-    let mut prev_start_headers = 0_u64;
-    let mut prev_start_blocks = 0_u64;
+    let mut previous_start_headers = 0_u64;
+    let mut previous_start_blocks = 0_u64;
 
     for header_kill_window_us in [2_000_u64, 6_000] {
         let mut run = GatedElo::start(&bitcoind, datadir_arg, false, seed);
         run.assert_monotonic_recovery(
-            &mut prev_start_headers,
-            &mut prev_start_blocks,
+            &mut previous_start_headers,
+            &mut previous_start_blocks,
             &chain.expected_coins,
             seed,
         );
@@ -1912,8 +1912,8 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
         let with_rpc = round == 0;
         let mut run = GatedElo::start(&bitcoind, datadir_arg, with_rpc, seed);
         run.assert_monotonic_recovery(
-            &mut prev_start_headers,
-            &mut prev_start_blocks,
+            &mut previous_start_headers,
+            &mut previous_start_blocks,
             &chain.expected_coins,
             seed,
         );
@@ -1932,8 +1932,8 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
         );
 
         let rounds_left = block_kills - round;
-        let max_step = (remaining / rounds_left).clamp(2, 45).min(remaining);
-        let step = rng.range(1, max_step);
+        let step_max = (remaining / rounds_left).clamp(2, 45).min(remaining);
+        let step = rng.range(1, step_max);
         for offset in 1..=step {
             let line = run.elo.event("block", SYNC_TIMEOUT);
             assert_eq!(
@@ -1954,8 +1954,8 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
     {
         let mut run = GatedElo::start(&bitcoind, datadir_arg, true, seed);
         run.assert_monotonic_recovery(
-            &mut prev_start_headers,
-            &mut prev_start_blocks,
+            &mut previous_start_headers,
+            &mut previous_start_blocks,
             &chain.expected_coins,
             seed,
         );
@@ -1975,7 +1975,7 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
         }
         settle(&bitcoind, &run.elo, 0);
 
-        let metrics = scrape_or_dump(run.metrics_addr, &run.elo, seed);
+        let metrics = scrape_or_dump(run.metrics_address, &run.elo, seed);
         assert_eq!(
             metric_u64(&metrics, "elo_header_tip_height"),
             total_blocks,
@@ -2006,7 +2006,7 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             run.start_blocks
         );
 
-        assert_rpc_tip_matches(&bitcoind, &datadir.0, run.rpc_addr.unwrap().port(), seed);
+        assert_rpc_tip_matches(&bitcoind, &datadir.0, run.rpc_address.unwrap().port(), seed);
         let ends = run.elo.events("end");
         assert!(
             ends.is_empty(),
@@ -2030,7 +2030,7 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
         );
         settle(&bitcoind, &run.elo, 0);
 
-        let metrics = scrape_or_dump(run.metrics_addr, &run.elo, seed);
+        let metrics = scrape_or_dump(run.metrics_address, &run.elo, seed);
         assert_eq!(
             metric_u64(
                 &metrics,
@@ -2052,7 +2052,7 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             expected_tip_coins,
             "seed={seed}"
         );
-        assert_rpc_tip_matches(&bitcoind, &datadir.0, run.rpc_addr.unwrap().port(), seed);
+        assert_rpc_tip_matches(&bitcoind, &datadir.0, run.rpc_address.unwrap().port(), seed);
         run.stop_cleanly(seed);
     }
 }
@@ -2110,7 +2110,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             assert_eq!(block_height(&line), expected_height, "seed={seed}: {line}");
         }
         settle(&bitcoind, &run.elo, 0);
-        let metrics = scrape_or_dump(run.metrics_addr, &run.elo, seed);
+        let metrics = scrape_or_dump(run.metrics_address, &run.elo, seed);
         assert_eq!(
             metric_u64(&metrics, "elo_block_height"),
             branch_a_tip,
@@ -2145,8 +2145,15 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
         "seed={seed}"
     );
 
-    let mut reorg_committed = false;
-    let mut prev_reorg_blocks = fork_height;
+    let mut reorg_recovery = ReorgRecovery {
+        fork_height,
+        branch_a_tip,
+        expected_a_coins,
+        branch_b_tip,
+        branch_b_coins: &branch_b_coins,
+        progress: ReorgProgress::BeforeCommit,
+        seed,
+    };
 
     {
         let mut run = GatedElo::start(&bitcoind, datadir_arg, false, seed);
@@ -2167,16 +2174,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
 
     for round in 0..2_u64 {
         let mut run = GatedElo::start(&bitcoind, datadir_arg, false, seed);
-        let effective_start = run.check_reorg_recovery(
-            fork_height,
-            branch_a_tip,
-            expected_a_coins,
-            branch_b_tip,
-            &branch_b_coins,
-            &mut reorg_committed,
-            &mut prev_reorg_blocks,
-            seed,
-        );
+        let effective_start = reorg_recovery.check(&run);
 
         let remaining = branch_b_tip - effective_start;
         if remaining <= 1 {
@@ -2211,16 +2209,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
 
     {
         let mut run = GatedElo::start(&bitcoind, datadir_arg, true, seed);
-        let effective_start = run.check_reorg_recovery(
-            fork_height,
-            branch_a_tip,
-            expected_a_coins,
-            branch_b_tip,
-            &branch_b_coins,
-            &mut reorg_committed,
-            &mut prev_reorg_blocks,
-            seed,
-        );
+        let effective_start = reorg_recovery.check(&run);
 
         run.gate.release();
         let _ = run.elo.tip_at(
@@ -2238,7 +2227,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
         }
         settle(&bitcoind, &run.elo, 0);
 
-        let metrics = scrape_or_dump(run.metrics_addr, &run.elo, seed);
+        let metrics = scrape_or_dump(run.metrics_address, &run.elo, seed);
         assert_eq!(
             metric_u64(&metrics, "elo_header_tip_height"),
             branch_b_tip,
@@ -2268,7 +2257,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             "seed={seed}: reorg recovery downloaded blocks below fork/commit ({effective_start})"
         );
 
-        assert_rpc_tip_matches(&bitcoind, &datadir.0, run.rpc_addr.unwrap().port(), seed);
+        assert_rpc_tip_matches(&bitcoind, &datadir.0, run.rpc_address.unwrap().port(), seed);
         let ends = run.elo.events("end");
         assert!(
             ends.is_empty(),
@@ -2543,22 +2532,30 @@ impl Elo {
         self.process.0.kill().unwrap();
         let status = self.process.0.wait().unwrap();
         let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-        if signal != Some(9) {
+        if signal != Some(SIGKILL_SIGNAL) {
             let stdout = self.drain_all_stdout();
             let stderr = self.stderr.iter().collect::<Vec<_>>().join("\n");
             panic!(
-                "seed={seed}: expected SIGKILL (9), got {status}: stdout={stdout:?} stderr={stderr}"
+                "seed={seed}: expected SIGKILL ({SIGKILL_SIGNAL}), got {status}: stdout={stdout:?} stderr={stderr}"
             );
         }
     }
 
-    fn drain_all_stdout(&self) -> Vec<String> {
+    fn drain_all_stdout(&mut self) -> Vec<String> {
+        assert!(
+            self.process.0.try_wait().unwrap().is_some(),
+            "elo is still running"
+        );
         let mut read = self.read.borrow_mut();
         read.extend(self.stdout.iter());
         read.clone()
     }
 
-    fn drain_blocks_after_exit(&self) -> Vec<u64> {
+    fn drain_blocks_after_exit(&mut self) -> Vec<u64> {
+        assert!(
+            self.process.0.try_wait().unwrap().is_some(),
+            "elo is still running"
+        );
         let mut read = self.read.borrow_mut();
         read.extend(self.stdout.iter());
         read.iter()
@@ -2566,7 +2563,20 @@ impl Elo {
             .map(|line| block_height(line))
             .collect()
     }
+
+    fn snapshot_output(&self) -> (Vec<String>, String) {
+        let mut read = self.read.borrow_mut();
+        read.extend(self.stdout.try_iter());
+        let stderr = self.stderr.try_iter().collect::<Vec<_>>().join("\n");
+        (read.clone(), stderr)
+    }
 }
+
+const SIGKILL_SIGNAL: i32 = 9;
+
+const GATE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+
+const REGTEST_HALVING_INTERVAL: u64 = 150;
 
 struct Rng(u64);
 
@@ -2581,7 +2591,10 @@ impl Rng {
 
     fn range(&mut self, lower: u64, upper: u64) -> u64 {
         assert!(lower < upper);
-        lower + self.next_u64() % (upper - lower)
+        let value = lower + self.next_u64() % (upper - lower);
+        assert!(value >= lower);
+        assert!(value < upper);
+        value
     }
 }
 
@@ -2589,6 +2602,7 @@ fn crash_seed(test_name: &str) -> u64 {
     let seed = match std::env::var("ELO_CRASH_SEED") {
         Ok(value) => value
             .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
             .map_or_else(|| value.parse(), |hex| u64::from_str_radix(hex, 16))
             .expect("ELO_CRASH_SEED must be an unsigned 64-bit integer"),
         Err(std::env::VarError::NotPresent) => {
@@ -2603,11 +2617,16 @@ fn crash_seed(test_name: &str) -> u64 {
     seed
 }
 
+enum GateState {
+    Open,
+    Connected(std::net::TcpStream, std::net::TcpStream),
+    Stopped,
+}
+
 struct Gate {
     address: std::net::SocketAddr,
     release: Option<std::sync::mpsc::Sender<()>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    sockets: std::sync::Arc<std::sync::Mutex<Option<(std::net::TcpStream, std::net::TcpStream)>>>,
+    state: std::sync::Arc<std::sync::Mutex<GateState>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -2617,76 +2636,102 @@ impl Gate {
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sockets = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let stop_worker = std::sync::Arc::clone(&stop);
-        let sockets_worker = std::sync::Arc::clone(&sockets);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(GateState::Open));
+        let state_worker = std::sync::Arc::clone(&state);
         let worker = std::thread::spawn(move || {
             if release_rx.recv().is_err() {
                 return;
             }
-            while !stop_worker.load(std::sync::atomic::Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((client, _)) => {
-                        let _ = client.set_nonblocking(false);
-                        let _ = client.set_nodelay(true);
-                        let Ok(upstream) = std::net::TcpStream::connect(target) else {
-                            break;
-                        };
-                        let _ = upstream.set_nodelay(true);
-                        let (Ok(mut c_read), Ok(mut c_write), Ok(mut u_read), Ok(mut u_write)) = (
-                            client.try_clone(),
-                            client.try_clone(),
-                            upstream.try_clone(),
-                            upstream.try_clone(),
-                        ) else {
-                            break;
-                        };
-                        *sockets_worker.lock().unwrap() = Some((client, upstream));
-                        let c_to_u = std::thread::spawn(move || {
-                            let _ = std::io::copy(&mut c_read, &mut u_write);
-                            let _ = u_write.shutdown(std::net::Shutdown::Both);
-                            let _ = c_read.shutdown(std::net::Shutdown::Both);
-                        });
-                        let _ = std::io::copy(&mut u_read, &mut c_write);
-                        let _ = c_write.shutdown(std::net::Shutdown::Both);
-                        let _ = u_read.shutdown(std::net::Shutdown::Both);
-                        let _ = c_to_u.join();
-                        *sockets_worker.lock().unwrap() = None;
+            let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+            let client = loop {
+                {
+                    let guard = state_worker.lock().unwrap();
+                    if matches!(*guard, GateState::Stopped) {
+                        return;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(2));
-                    }
-                    Err(_) => break,
                 }
+                match listener.accept() {
+                    Ok((client, _)) => break client,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        std::thread::sleep(GATE_POLL_INTERVAL);
+                    }
+                    Err(_) => return,
+                }
+            };
+            client
+                .set_nonblocking(false)
+                .expect("set gate client socket blocking");
+            client
+                .set_nodelay(true)
+                .expect("set gate client socket nodelay");
+            let Ok(upstream) = std::net::TcpStream::connect(target) else {
+                return;
+            };
+            upstream
+                .set_nodelay(true)
+                .expect("set gate upstream socket nodelay");
+            let mut client_read = client.try_clone().expect("clone gate client reader");
+            let mut client_write = client.try_clone().expect("clone gate client writer");
+            let mut upstream_read = upstream.try_clone().expect("clone gate upstream reader");
+            let mut upstream_write = upstream.try_clone().expect("clone gate upstream writer");
+            {
+                let mut guard = state_worker.lock().unwrap();
+                if matches!(*guard, GateState::Stopped) {
+                    return;
+                }
+                *guard = GateState::Connected(client, upstream);
+            }
+            let client_to_upstream = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client_read, &mut upstream_write);
+                let _ = upstream_write.shutdown(std::net::Shutdown::Both);
+                let _ = client_read.shutdown(std::net::Shutdown::Both);
+            });
+            let _ = std::io::copy(&mut upstream_read, &mut client_write);
+            let _ = client_write.shutdown(std::net::Shutdown::Both);
+            let _ = upstream_read.shutdown(std::net::Shutdown::Both);
+            client_to_upstream
+                .join()
+                .expect("gate client_to_upstream thread panicked");
+            let mut guard = state_worker.lock().unwrap();
+            if matches!(*guard, GateState::Connected(..)) {
+                *guard = GateState::Open;
             }
         });
         Self {
             address,
             release: Some(release_tx),
-            stop,
-            sockets,
+            state,
             worker: Some(worker),
         }
     }
 
-    fn release(&self) {
-        if let Some(sender) = &self.release {
-            let _ = sender.send(());
-        }
+    fn release(&mut self) {
+        let sender = self.release.take().expect("gate released more than once");
+        sender.send(()).expect("gate worker exited before release");
     }
 }
 
 impl Drop for Gate {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let active = {
+            let mut guard = self.state.lock().unwrap();
+            std::mem::replace(&mut *guard, GateState::Stopped)
+        };
         drop(self.release.take());
-        if let Some((client, upstream)) = self.sockets.lock().unwrap().take() {
+        if let GateState::Connected(client, upstream) = active {
             let _ = client.shutdown(std::net::Shutdown::Both);
             let _ = upstream.shutdown(std::net::Shutdown::Both);
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && let Err(payload) = worker.join()
+        {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(payload);
+            }
+            eprintln!("gate worker panicked during unwind");
         }
     }
 }
@@ -2694,8 +2739,8 @@ impl Drop for Gate {
 struct GatedElo {
     elo: Elo,
     gate: Gate,
-    metrics_addr: std::net::SocketAddr,
-    rpc_addr: Option<std::net::SocketAddr>,
+    metrics_address: std::net::SocketAddr,
+    rpc_address: Option<std::net::SocketAddr>,
     start_headers: u64,
     start_blocks: u64,
     start_coins: u64,
@@ -2714,12 +2759,12 @@ impl GatedElo {
         args.push(&peer_arg);
         let elo = Elo::start_with(&args);
         let metrics_line = elo.event("metrics", SYNC_TIMEOUT);
-        let metrics_addr: std::net::SocketAddr = metrics_line
+        let metrics_address: std::net::SocketAddr = metrics_line
             .strip_prefix("level=info event=metrics address=")
             .unwrap()
             .parse()
             .unwrap();
-        let rpc_addr = if with_rpc {
+        let rpc_address = if with_rpc {
             let rpc_line = elo.event("rpc", SYNC_TIMEOUT);
             Some(
                 rpc_line
@@ -2731,15 +2776,19 @@ impl GatedElo {
         } else {
             None
         };
-        let recovered = scrape_or_dump(metrics_addr, &elo, seed);
+        let recovered = scrape_or_dump(metrics_address, &elo, seed);
         let start_headers = metric_u64(&recovered, "elo_header_chain_height");
         let start_blocks = metric_u64(&recovered, "elo_block_height");
         let start_coins = metric_u64(&recovered, "elo_utxo_coins");
+        assert!(
+            start_blocks <= start_headers,
+            "seed={seed}: recovered blocks {start_blocks} > headers {start_headers}"
+        );
         Self {
             elo,
             gate,
-            metrics_addr,
-            rpc_addr,
+            metrics_address,
+            rpc_address,
             start_headers,
             start_blocks,
             start_coins,
@@ -2748,8 +2797,8 @@ impl GatedElo {
 
     fn assert_monotonic_recovery(
         &self,
-        prev_start_headers: &mut u64,
-        prev_start_blocks: &mut u64,
+        previous_start_headers: &mut u64,
+        previous_start_blocks: &mut u64,
         expected_coins: &[u64],
         seed: u64,
     ) {
@@ -2760,91 +2809,120 @@ impl GatedElo {
             self.start_headers
         );
         assert!(
-            self.start_headers >= *prev_start_headers,
-            "seed={seed}: header height regressed from {prev_start_headers} to {}",
+            self.start_headers >= *previous_start_headers,
+            "seed={seed}: header height regressed from {previous_start_headers} to {}",
             self.start_headers
         );
         assert!(
-            self.start_blocks >= *prev_start_blocks,
-            "seed={seed}: block height regressed from {prev_start_blocks} to {}",
+            self.start_blocks >= *previous_start_blocks,
+            "seed={seed}: block height regressed from {previous_start_blocks} to {}",
             self.start_blocks
         );
+        let block_index = usize::try_from(self.start_blocks).unwrap();
+        assert!(
+            block_index < expected_coins.len(),
+            "seed={seed}: recovered height {} exceeds expected chain length {}",
+            self.start_blocks,
+            expected_coins.len()
+        );
         assert_eq!(
-            self.start_coins,
-            expected_coins[usize::try_from(self.start_blocks).unwrap()],
+            self.start_coins, expected_coins[block_index],
             "seed={seed}: recovered coins mismatch at height {}",
             self.start_blocks
         );
-        *prev_start_headers = self.start_headers;
-        *prev_start_blocks = self.start_blocks;
+        *previous_start_headers = self.start_headers;
+        *previous_start_blocks = self.start_blocks;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_reorg_recovery(
-        &self,
-        fork_height: u64,
-        branch_a_tip: u64,
-        expected_a_coins: u64,
-        branch_b_tip: u64,
-        branch_b_coins: &[u64],
-        reorg_committed: &mut bool,
-        prev_reorg_blocks: &mut u64,
-        seed: u64,
-    ) -> u64 {
-        if self.start_headers == branch_b_tip {
-            *reorg_committed = true;
-            assert!(
-                self.start_blocks >= *prev_reorg_blocks && self.start_blocks <= branch_b_tip,
-                "seed={seed}: reorg block height out of range: {} (prev {prev_reorg_blocks})",
-                self.start_blocks
-            );
-            assert_eq!(
-                self.start_coins,
-                branch_b_coins[usize::try_from(self.start_blocks).unwrap()],
-                "seed={seed}: branch B recovered coins mismatch at height {}",
-                self.start_blocks
-            );
-            *prev_reorg_blocks = self.start_blocks;
-            self.start_blocks
-        } else {
-            assert!(
-                !*reorg_committed,
-                "seed={seed}: reorg header commit disappeared (got {})",
-                self.start_headers
-            );
-            assert_eq!(self.start_headers, branch_a_tip, "seed={seed}");
-            assert_eq!(self.start_blocks, branch_a_tip, "seed={seed}");
-            assert_eq!(self.start_coins, expected_a_coins, "seed={seed}");
-            fork_height
-        }
-    }
-
-    fn stop_cleanly(&mut self, seed: u64) {
+    fn stop_cleanly(mut self, seed: u64) {
         self.elo.process.signal("TERM");
         assert_eq!(self.elo.process.exit_code(), Some(0), "seed={seed}");
     }
 }
 
+enum ReorgProgress {
+    BeforeCommit,
+    Committed { blocks_height: u64 },
+}
+
+struct ReorgRecovery<'a> {
+    fork_height: u64,
+    branch_a_tip: u64,
+    expected_a_coins: u64,
+    branch_b_tip: u64,
+    branch_b_coins: &'a [u64],
+    progress: ReorgProgress,
+    seed: u64,
+}
+
+impl ReorgRecovery<'_> {
+    fn check(&mut self, run: &GatedElo) -> u64 {
+        let seed = self.seed;
+        if run.start_headers == self.branch_b_tip {
+            let minimum_blocks = match self.progress {
+                ReorgProgress::BeforeCommit => self.fork_height,
+                ReorgProgress::Committed { blocks_height } => blocks_height,
+            };
+            assert!(
+                run.start_blocks >= minimum_blocks,
+                "seed={seed}: reorg block height regressed to {} (min {minimum_blocks})",
+                run.start_blocks
+            );
+            assert!(
+                run.start_blocks <= self.branch_b_tip,
+                "seed={seed}: reorg block height {} exceeds tip {}",
+                run.start_blocks,
+                self.branch_b_tip
+            );
+            let block_index = usize::try_from(run.start_blocks).unwrap();
+            assert_eq!(
+                run.start_coins, self.branch_b_coins[block_index],
+                "seed={seed}: branch B recovered coins mismatch at height {}",
+                run.start_blocks
+            );
+            self.progress = ReorgProgress::Committed {
+                blocks_height: run.start_blocks,
+            };
+            run.start_blocks
+        } else {
+            assert!(
+                matches!(self.progress, ReorgProgress::BeforeCommit),
+                "seed={seed}: reorg header commit disappeared (got {})",
+                run.start_headers
+            );
+            assert_eq!(run.start_headers, self.branch_a_tip, "seed={seed}");
+            assert_eq!(run.start_blocks, self.branch_a_tip, "seed={seed}");
+            assert_eq!(run.start_coins, self.expected_a_coins, "seed={seed}");
+            self.fork_height
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpendableKind {
+    Bare,
+    P2sh,
+    P2wsh,
+}
+
 #[derive(Clone, Copy)]
 enum OutputKind {
-    OpTrue,
-    P2shOpTrue,
-    P2wshOpTrue,
+    Spendable(SpendableKind),
     OpReturn,
 }
 
 #[derive(Clone)]
 struct SpendableCoin {
-    txid_le: String,
+    txid_little_endian: [u8; 32],
     vout: u32,
     value: u64,
-    kind: OutputKind,
+    kind: SpendableKind,
 }
 
 #[derive(Clone)]
 struct LazyCoinbase {
     block_hash: String,
-    txid_le: Option<String>,
+    txid_little_endian: Option<[u8; 32]>,
     value: u64,
 }
 
@@ -2867,6 +2945,7 @@ impl SpendChain {
             p2wsh_pool: Vec::new(),
         };
         chain.mine_coinbase_blocks(bitcoind, count, "raw(51)");
+        assert_eq!(chain.height(), count);
         chain
     }
 
@@ -2883,38 +2962,44 @@ impl SpendChain {
             rest = after_close;
             self.coinbases.push(LazyCoinbase {
                 block_hash: hash.to_owned(),
-                txid_le: None,
+                txid_little_endian: None,
                 value: regtest_subsidy(next_height),
             });
-            let prev_coins = *self.expected_coins.last().unwrap();
-            self.expected_coins.push(prev_coins + 1);
+            let previous_coins = *self.expected_coins.last().unwrap();
+            self.expected_coins.push(previous_coins + 1);
         }
+        assert!(!rest.contains('"'));
+        assert_eq!(self.coinbases.len(), self.expected_coins.len() - 1);
     }
 
     fn coinbase(&mut self, bitcoind: &Bitcoind, index: usize) -> SpendableCoin {
+        assert!(index < self.coinbases.len());
         let entry = &mut self.coinbases[index];
-        let txid_le = match &entry.txid_le {
-            Some(txid_le) => txid_le.clone(),
+        assert!(entry.value > 0);
+        let txid_little_endian = match entry.txid_little_endian {
+            Some(txid_little_endian) => txid_little_endian,
             None => {
                 let block = bitcoind.cli(&["getblock", &entry.block_hash, "1"]);
-                let txid_le = reverse_hex(array_string(&block, "tx", 0));
-                entry.txid_le = Some(txid_le.clone());
-                txid_le
+                let txid_little_endian = decode_hex_32(&reverse_hex(array_string(&block, "tx", 0)));
+                entry.txid_little_endian = Some(txid_little_endian);
+                txid_little_endian
             }
         };
         SpendableCoin {
-            txid_le,
+            txid_little_endian,
             vout: 0,
             value: entry.value,
-            kind: OutputKind::OpTrue,
+            kind: SpendableKind::Bare,
         }
     }
 
     fn height(&self) -> u64 {
+        assert!(!self.expected_coins.is_empty());
         u64::try_from(self.expected_coins.len() - 1).unwrap()
     }
 
     fn mine_spend_blocks(&mut self, bitcoind: &Bitcoind, count: u64, pattern_shift: u64) {
+        assert!(self.height() >= 100);
         let fee = 10_000_u64;
         for _ in 0..count {
             let next_height = self.height() + 1;
@@ -2927,23 +3012,27 @@ impl SpendChain {
             match pattern {
                 0 => {
                     let input = self.coinbase(bitcoind, mature_index);
+                    assert!(input.value > fee + 3);
                     let each = (input.value - fee) / 3;
                     let outputs = [
-                        (each, OutputKind::OpTrue),
-                        (each, OutputKind::P2shOpTrue),
-                        (input.value - fee - 2 * each, OutputKind::P2wshOpTrue),
+                        (each, OutputKind::Spendable(SpendableKind::Bare)),
+                        (each, OutputKind::Spendable(SpendableKind::P2sh)),
+                        (
+                            input.value - fee - 2 * each,
+                            OutputKind::Spendable(SpendableKind::P2wsh),
+                        ),
                         (0, OutputKind::OpReturn),
                     ];
-                    let (raw, txid_le) = build_raw_tx(&[input], &outputs);
+                    let (raw, txid_little_endian) = build_raw_tx(&[input], &outputs);
                     raw_txs.push(raw);
                     coin_delta += 2;
                     for (vout, &(value, kind)) in outputs.iter().enumerate() {
-                        if !matches!(kind, OutputKind::OpReturn) {
+                        if let OutputKind::Spendable(spendable_kind) = kind {
                             created.push(SpendableCoin {
-                                txid_le: txid_le.clone(),
+                                txid_little_endian,
                                 vout: u32::try_from(vout).unwrap(),
                                 value,
-                                kind,
+                                kind: spendable_kind,
                             });
                         }
                     }
@@ -2951,97 +3040,113 @@ impl SpendChain {
                 1 if !self.p2sh_pool.is_empty() && !self.p2wsh_pool.is_empty() => {
                     let p2sh = self.p2sh_pool.pop().unwrap();
                     let p2wsh = self.p2wsh_pool.pop().unwrap();
+                    assert!(p2sh.value + p2wsh.value > fee);
                     let total = p2sh.value + p2wsh.value - fee;
-                    let outputs = [(total, OutputKind::OpTrue)];
-                    let (raw, txid_le) = build_raw_tx(&[p2sh, p2wsh], &outputs);
+                    let outputs = [(total, OutputKind::Spendable(SpendableKind::Bare))];
+                    let (raw, txid_little_endian) = build_raw_tx(&[p2sh, p2wsh], &outputs);
                     raw_txs.push(raw);
                     coin_delta -= 1;
                     created.push(SpendableCoin {
-                        txid_le,
+                        txid_little_endian,
                         vout: 0,
                         value: total,
-                        kind: OutputKind::OpTrue,
+                        kind: SpendableKind::Bare,
                     });
                 }
                 2 => {
                     let input = self.coinbase(bitcoind, mature_index);
+                    assert!(input.value > 2 * fee + 2);
                     let half = (input.value - fee) / 2;
                     let tx1_outputs = [
-                        (half, OutputKind::OpTrue),
-                        (input.value - fee - half, OutputKind::OpTrue),
+                        (half, OutputKind::Spendable(SpendableKind::Bare)),
+                        (
+                            input.value - fee - half,
+                            OutputKind::Spendable(SpendableKind::Bare),
+                        ),
                     ];
-                    let (tx1, tx1_txid_le) = build_raw_tx(&[input], &tx1_outputs);
+                    let (tx1, tx1_txid_little_endian) = build_raw_tx(&[input], &tx1_outputs);
                     let child_input = SpendableCoin {
-                        txid_le: tx1_txid_le.clone(),
+                        txid_little_endian: tx1_txid_little_endian,
                         vout: 0,
                         value: half,
-                        kind: OutputKind::OpTrue,
+                        kind: SpendableKind::Bare,
                     };
                     let child_half = (half - fee) / 2;
                     let tx2_outputs = [
-                        (child_half, OutputKind::P2shOpTrue),
-                        (half - fee - child_half, OutputKind::P2wshOpTrue),
+                        (child_half, OutputKind::Spendable(SpendableKind::P2sh)),
+                        (
+                            half - fee - child_half,
+                            OutputKind::Spendable(SpendableKind::P2wsh),
+                        ),
                         (0, OutputKind::OpReturn),
                     ];
-                    let (tx2, tx2_txid_le) = build_raw_tx(&[child_input], &tx2_outputs);
+                    let (tx2, tx2_txid_little_endian) = build_raw_tx(&[child_input], &tx2_outputs);
                     raw_txs.push(tx1);
                     raw_txs.push(tx2);
                     coin_delta += 2;
                     created.push(SpendableCoin {
-                        txid_le: tx1_txid_le,
+                        txid_little_endian: tx1_txid_little_endian,
                         vout: 1,
                         value: tx1_outputs[1].0,
-                        kind: OutputKind::OpTrue,
+                        kind: SpendableKind::Bare,
                     });
                     created.push(SpendableCoin {
-                        txid_le: tx2_txid_le.clone(),
+                        txid_little_endian: tx2_txid_little_endian,
                         vout: 0,
                         value: tx2_outputs[0].0,
-                        kind: OutputKind::P2shOpTrue,
+                        kind: SpendableKind::P2sh,
                     });
                     created.push(SpendableCoin {
-                        txid_le: tx2_txid_le,
+                        txid_little_endian: tx2_txid_little_endian,
                         vout: 1,
                         value: tx2_outputs[1].0,
-                        kind: OutputKind::P2wshOpTrue,
+                        kind: SpendableKind::P2wsh,
                     });
                 }
                 3 if self.op_true_pool.len() >= 2 => {
                     let first = self.op_true_pool.pop().unwrap();
                     let second = self.op_true_pool.pop().unwrap();
+                    assert!(first.value + second.value > fee);
                     let total = first.value + second.value - fee;
-                    let outputs = [(total, OutputKind::OpTrue), (0, OutputKind::OpReturn)];
-                    let (raw, txid_le) = build_raw_tx(&[first, second], &outputs);
+                    let outputs = [
+                        (total, OutputKind::Spendable(SpendableKind::Bare)),
+                        (0, OutputKind::OpReturn),
+                    ];
+                    let (raw, txid_little_endian) = build_raw_tx(&[first, second], &outputs);
                     raw_txs.push(raw);
                     coin_delta -= 1;
                     created.push(SpendableCoin {
-                        txid_le,
+                        txid_little_endian,
                         vout: 0,
                         value: total,
-                        kind: OutputKind::OpTrue,
+                        kind: SpendableKind::Bare,
                     });
                 }
                 _ => {
                     let input = self.coinbase(bitcoind, mature_index);
+                    assert!(input.value > fee + 2);
                     let split = (input.value - fee) / 2;
                     let outputs = [
-                        (split, OutputKind::OpTrue),
-                        (input.value - fee - split, OutputKind::OpTrue),
+                        (split, OutputKind::Spendable(SpendableKind::Bare)),
+                        (
+                            input.value - fee - split,
+                            OutputKind::Spendable(SpendableKind::Bare),
+                        ),
                     ];
-                    let (raw, txid_le) = build_raw_tx(&[input], &outputs);
+                    let (raw, txid_little_endian) = build_raw_tx(&[input], &outputs);
                     raw_txs.push(raw);
                     coin_delta += 1;
                     created.push(SpendableCoin {
-                        txid_le: txid_le.clone(),
+                        txid_little_endian,
                         vout: 0,
                         value: outputs[0].0,
-                        kind: OutputKind::OpTrue,
+                        kind: SpendableKind::Bare,
                     });
                     created.push(SpendableCoin {
-                        txid_le,
+                        txid_little_endian,
                         vout: 1,
                         value: outputs[1].0,
-                        kind: OutputKind::OpTrue,
+                        kind: SpendableKind::Bare,
                     });
                 }
             }
@@ -3058,26 +3163,26 @@ impl SpendChain {
             let block_hash = string_field(&generated, "hash").to_owned();
             self.coinbases.push(LazyCoinbase {
                 block_hash,
-                txid_le: None,
+                txid_little_endian: None,
                 value: regtest_subsidy(next_height),
             });
             for coin in created {
                 match coin.kind {
-                    OutputKind::OpTrue => self.op_true_pool.push(coin),
-                    OutputKind::P2shOpTrue => self.p2sh_pool.push(coin),
-                    OutputKind::P2wshOpTrue => self.p2wsh_pool.push(coin),
-                    OutputKind::OpReturn => unreachable!(),
+                    SpendableKind::Bare => self.op_true_pool.push(coin),
+                    SpendableKind::P2sh => self.p2sh_pool.push(coin),
+                    SpendableKind::P2wsh => self.p2wsh_pool.push(coin),
                 }
             }
-            let prev_coins = *self.expected_coins.last().unwrap();
-            let next_coins = prev_coins.checked_add_signed(coin_delta).unwrap();
+            let previous_coins = *self.expected_coins.last().unwrap();
+            let next_coins = previous_coins.checked_add_signed(coin_delta).unwrap();
             self.expected_coins.push(next_coins);
         }
+        assert_eq!(self.coinbases.len(), self.expected_coins.len() - 1);
     }
 }
 
 fn regtest_subsidy(height: u64) -> u64 {
-    let halvings = height / 150;
+    let halvings = height / REGTEST_HALVING_INTERVAL;
     if halvings >= 64 {
         0
     } else {
@@ -3085,22 +3190,23 @@ fn regtest_subsidy(height: u64) -> u64 {
     }
 }
 
-fn build_raw_tx(inputs: &[SpendableCoin], outputs: &[(u64, OutputKind)]) -> (String, String) {
-    assert!(!inputs.is_empty() && inputs.len() < 253);
-    assert!(!outputs.is_empty() && outputs.len() < 253);
+fn build_raw_tx(inputs: &[SpendableCoin], outputs: &[(u64, OutputKind)]) -> (String, [u8; 32]) {
+    assert!(!inputs.is_empty());
+    assert!(inputs.len() < 253);
+    assert!(!outputs.is_empty());
+    assert!(outputs.len() < 253);
     let segwit = inputs
         .iter()
-        .any(|input| matches!(input.kind, OutputKind::P2wshOpTrue));
+        .any(|input| matches!(input.kind, SpendableKind::P2wsh));
     let mut legacy = Vec::new();
     legacy.extend_from_slice(&2_u32.to_le_bytes());
     legacy.push(u8::try_from(inputs.len()).unwrap());
     for input in inputs {
-        legacy.extend_from_slice(&decode_hex_32(&input.txid_le));
+        legacy.extend_from_slice(&input.txid_little_endian);
         legacy.extend_from_slice(&input.vout.to_le_bytes());
         match input.kind {
-            OutputKind::OpTrue | OutputKind::P2wshOpTrue => legacy.push(0x00),
-            OutputKind::P2shOpTrue => legacy.extend_from_slice(&[0x02, 0x01, 0x51]),
-            OutputKind::OpReturn => panic!("cannot spend OP_RETURN"),
+            SpendableKind::Bare | SpendableKind::P2wsh => legacy.push(0x00),
+            SpendableKind::P2sh => legacy.extend_from_slice(&[0x02, 0x01, 0x51]),
         }
         legacy.extend_from_slice(&0xffff_ffff_u32.to_le_bytes());
     }
@@ -3108,12 +3214,14 @@ fn build_raw_tx(inputs: &[SpendableCoin], outputs: &[(u64, OutputKind)]) -> (Str
     for &(value, kind) in outputs {
         legacy.extend_from_slice(&value.to_le_bytes());
         match kind {
-            OutputKind::OpTrue => legacy.extend_from_slice(&[0x01, 0x51]),
-            OutputKind::P2shOpTrue => legacy.extend_from_slice(&[
+            OutputKind::Spendable(SpendableKind::Bare) => {
+                legacy.extend_from_slice(&[0x01, 0x51]);
+            }
+            OutputKind::Spendable(SpendableKind::P2sh) => legacy.extend_from_slice(&[
                 0x17, 0xa9, 0x14, 0xda, 0x17, 0x45, 0xe9, 0xb5, 0x49, 0xbd, 0x0b, 0xfa, 0x1a, 0x56,
                 0x99, 0x71, 0xc7, 0x7e, 0xba, 0x30, 0xcd, 0x5a, 0x4b, 0x87,
             ]),
-            OutputKind::P2wshOpTrue => legacy.extend_from_slice(&[
+            OutputKind::Spendable(SpendableKind::P2wsh) => legacy.extend_from_slice(&[
                 0x22, 0x00, 0x20, 0x4a, 0xe8, 0x15, 0x72, 0xf0, 0x6e, 0x1b, 0x88, 0xfd, 0x5c, 0xed,
                 0x7a, 0x1a, 0x00, 0x09, 0x45, 0x43, 0x2e, 0x83, 0xe1, 0x55, 0x1e, 0x6f, 0x72, 0x1e,
                 0xe9, 0xc0, 0x0b, 0x8c, 0xc3, 0x32, 0x60,
@@ -3125,9 +3233,9 @@ fn build_raw_tx(inputs: &[SpendableCoin], outputs: &[(u64, OutputKind)]) -> (Str
     }
     legacy.extend_from_slice(&0_u32.to_le_bytes());
     let txid = bitcoin_hashes::sha256d::Hash::hash(&legacy);
-    let txid_le = encode_hex(txid.as_byte_array());
+    let txid_little_endian = *txid.as_byte_array();
     if !segwit {
-        return (encode_hex(&legacy), txid_le);
+        return (encode_hex(&legacy), txid_little_endian);
     }
     let mut full = Vec::with_capacity(legacy.len() + 2 + inputs.len() * 3);
     full.extend_from_slice(&legacy[..4]);
@@ -3135,13 +3243,12 @@ fn build_raw_tx(inputs: &[SpendableCoin], outputs: &[(u64, OutputKind)]) -> (Str
     full.extend_from_slice(&legacy[4..legacy.len() - 4]);
     for input in inputs {
         match input.kind {
-            OutputKind::P2wshOpTrue => full.extend_from_slice(&[0x01, 0x01, 0x51]),
-            OutputKind::OpTrue | OutputKind::P2shOpTrue => full.push(0x00),
-            OutputKind::OpReturn => panic!("cannot spend OP_RETURN"),
+            SpendableKind::P2wsh => full.extend_from_slice(&[0x01, 0x01, 0x51]),
+            SpendableKind::Bare | SpendableKind::P2sh => full.push(0x00),
         }
     }
     full.extend_from_slice(&legacy[legacy.len() - 4..]);
-    (encode_hex(&full), txid_le)
+    (encode_hex(&full), txid_little_endian)
 }
 
 fn decode_hex_32(hex: &str) -> [u8; 32] {
@@ -3158,6 +3265,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     for byte in bytes {
         std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}")).unwrap();
     }
+    assert_eq!(out.len(), bytes.len() * 2);
     out
 }
 
@@ -3165,35 +3273,41 @@ fn txoutset_info(bitcoind: &Bitcoind) -> (u64, String, u64) {
     let info = bitcoind.cli(&["gettxoutsetinfo", "none"]);
     let height: u64 = raw_field(&info, "height").parse().unwrap();
     let bestblock = string_field(&info, "bestblock").to_owned();
+    assert_eq!(bestblock.len(), 64);
     let txouts: u64 = raw_field(&info, "txouts").parse().unwrap();
     (height, bestblock, txouts)
 }
 
 fn scrape_or_dump(address: std::net::SocketAddr, elo: &Elo, seed: u64) -> String {
-    let mut stream = match std::net::TcpStream::connect(address) {
+    let mut stream = match std::net::TcpStream::connect_timeout(&address, SYNC_TIMEOUT) {
         Ok(stream) => stream,
         Err(error) => {
-            let stdout = elo.read.borrow().clone();
-            let stderr = elo.stderr.try_iter().collect::<Vec<_>>().join("\n");
+            let (stdout, stderr) = elo.snapshot_output();
             panic!(
                 "seed={seed}: connect metrics {address}: {error}; stdout={stdout:?} stderr={stderr}"
             );
         }
     };
-    std::io::Write::write_all(
+    stream
+        .set_read_timeout(Some(SYNC_TIMEOUT))
+        .expect("set metrics read timeout");
+    stream
+        .set_write_timeout(Some(SYNC_TIMEOUT))
+        .expect("set metrics write timeout");
+    if let Err(error) = std::io::Write::write_all(
         &mut stream,
         b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    )
-    .unwrap();
+    ) {
+        let (stdout, stderr) = elo.snapshot_output();
+        panic!("seed={seed}: write metrics {address}: {error}; stdout={stdout:?} stderr={stderr}");
+    }
     let mut response = String::new();
     if let Err(error) = std::io::Read::read_to_string(&mut stream, &mut response) {
-        let stdout = elo.read.borrow().clone();
-        let stderr = elo.stderr.try_iter().collect::<Vec<_>>().join("\n");
+        let (stdout, stderr) = elo.snapshot_output();
         panic!("seed={seed}: read metrics {address}: {error}; stdout={stdout:?} stderr={stderr}");
     }
     let Some((head, body)) = response.split_once("\r\n\r\n") else {
-        let stdout = elo.read.borrow().clone();
-        let stderr = elo.stderr.try_iter().collect::<Vec<_>>().join("\n");
+        let (stdout, stderr) = elo.snapshot_output();
         panic!(
             "seed={seed}: incomplete metrics response {response:?}; stdout={stdout:?} stderr={stderr}"
         );
@@ -3234,6 +3348,7 @@ fn block_height(line: &str) -> u64 {
 }
 
 fn assert_consecutive_blocks(blocks: &[u64], expected_first: u64, max_height: u64, seed: u64) {
+    assert!(expected_first >= 1);
     for (index, &height) in blocks.iter().enumerate() {
         let expected = expected_first + u64::try_from(index).unwrap();
         assert_eq!(
@@ -3264,6 +3379,7 @@ fn assert_rpc_tip_matches(
     rpc_port: u16,
     seed: u64,
 ) {
+    assert_ne!(rpc_port, 0);
     let elo_cli = |args: &[&str]| {
         let output = cli_command(
             &[
