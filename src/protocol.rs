@@ -2,11 +2,11 @@ use crate::serialize::{Decode, Encode};
 
 pub(crate) const PROTOCOL_VERSION: i32 = 70016;
 
-pub(crate) const HEADERS_COUNT_MAX: usize = 2000;
+pub(crate) const HEADERS_COUNT_MAX: usize = crate::p2p_bounds::HEADERS_COUNT_MAX;
 
 pub(crate) const LOCATOR_HASHES_COUNT_MAX: usize = 101;
 
-pub(crate) const INV_COUNT_MAX: usize = 50_000;
+pub(crate) const INV_COUNT_MAX: usize = crate::p2p_bounds::INV_COUNT_MAX;
 
 const INV_TYPE_BLOCK: u32 = 2;
 
@@ -14,7 +14,7 @@ const INV_TYPE_WITNESS_BLOCK: u32 = 0x4000_0002;
 
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
 
-const INV_ENTRY_SIZE: usize = size_of::<u32>() + 32;
+const INV_ENTRY_SIZE: usize = crate::p2p_bounds::INV_ENTRY_BYTES;
 
 const _: () =
     assert!(3 + INV_COUNT_MAX * INV_ENTRY_SIZE <= crate::transport::PAYLOAD_LENGTH_MAX as usize);
@@ -364,7 +364,7 @@ pub enum HeadersError {
 impl Headers {
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, HeadersError> {
         let count = crate::serialize::read_compact_size(input).map_err(HeadersError::Payload)?;
-        if count > HEADERS_COUNT_MAX {
+        if crate::p2p_bounds::check_headers_count(count).is_err() {
             return Err(HeadersError::TooMany(count));
         }
 
@@ -439,7 +439,7 @@ pub enum InvError {
 impl Inv {
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, InvError> {
         let count = crate::serialize::read_compact_size(input).map_err(InvError::Payload)?;
-        if count > INV_COUNT_MAX {
+        if crate::p2p_bounds::check_inv_count(count).is_err() {
             return Err(InvError::TooMany(count));
         }
 
