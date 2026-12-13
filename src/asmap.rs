@@ -1053,14 +1053,15 @@ mod tests {
         );
 
         let mut match_no_bits = BitEncoder::new();
+        match_no_bits.push_match(0b1_0000_0000);
         match_no_bits.push_match(0b1_010);
         match_no_bits.push_return(1);
         let match_no_bits_bytes = match_no_bits.finish();
         assert_eq!(
-            super::sanity_check(&match_no_bits_bytes, 2),
+            super::sanity_check(&match_no_bits_bytes, 10),
             Err(super::AsmapError::InputBitsExhausted)
         );
-        assert_eq!(super::sanity_check(&match_no_bits_bytes, 3), Ok(()));
+        assert_eq!(super::sanity_check(&match_no_bits_bytes, 11), Ok(()));
 
         let mut unreachable_code = BitEncoder::new();
         unreachable_code.push_jump(18);
