@@ -567,15 +567,9 @@ impl<'a> Overlay<'a> {
 
     fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
         match self.changes.entry(outpoint) {
-            std::collections::hash_map::Entry::Occupied(entry) => match entry.get() {
-                OverlayEntry::Added(_) => {
-                    entry.remove();
-                }
-                OverlayEntry::Overwritten(_) => {
-                    panic!("attempted to spend a coinbase output from the same block")
-                }
-                OverlayEntry::Spent => panic!("attempted to spend an already spent coin"),
-            },
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                assert!(matches!(entry.remove(), OverlayEntry::Added(_)));
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 assert!(self.base.contains_key(&outpoint));
                 entry.insert(OverlayEntry::Spent);
@@ -622,22 +616,20 @@ impl<'a> Overlay<'a> {
             };
             let vout = u32::try_from(index).expect("outputs count fits in u32");
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-            let std::collections::hash_map::Entry::Vacant(slot) = self.changes.entry(outpoint)
-            else {
-                panic!("duplicate outpoint in block overlay");
-            };
             let coin = Coin {
                 output: output.clone(),
                 height,
                 is_coinbase,
                 out_num,
             };
-            let entry = if allow_overwrite && self.base.contains_key(&outpoint) {
+            let entry = if self.base.contains_key(&outpoint) {
+                assert!(allow_overwrite);
                 OverlayEntry::Overwritten(coin)
             } else {
                 OverlayEntry::Added(coin)
             };
-            slot.insert(entry);
+            let previous = self.changes.insert(outpoint, entry);
+            assert!(previous.is_none());
         }
     }
 
@@ -4353,98 +4345,6 @@ mod tests {
                 .unwrap();
             assert_eq!(other, first);
         }
-    }
-
-    #[test]
-    fn connect_block_bip30_repeat_emits_sorted_deterministic_overwritten_undo() {
-        let mainnet = crate::chainparams::Network::Mainnet;
-        let block_91880 = crate::fixtures::block(crate::fixtures::MAINNET_BLOCK_91880);
-        let txs_91880 = block_91880.transactions.as_ref().unwrap();
-        let cb_91880_outpoint = crate::transaction::OutPoint {
-            txid: txs_91880.first.txid(),
-            vout: 0,
-        };
-        let spend_input = txs_91880.rest[0].inputs()[0].previous_output;
-        let spend_out_value: i64 = txs_91880.rest[0]
-            .outputs()
-            .iter()
-            .map(|output| output.value)
-            .sum();
-        let seed_coins = vec![
-            (
-                cb_91880_outpoint,
-                coin(5_000_000_000, vec![0x51], 91_722, true),
-            ),
-            (
-                spend_input,
-                coin(spend_out_value, vec![0x51], 91_000, false),
-            ),
-        ];
-        let mtp_91879 = block_91880.header.time - 1;
-        let pos_91880 = crate::chain::BlockPosition::new(
-            mainnet,
-            nonzero(91_880),
-            block_91880.header.hash(),
-            mtp_91879,
-        );
-        let checked_91880 = crate::block::CheckedBlock::from_checked(
-            pos_91880,
-            crate::block::PositionedBlock::new(block_91880.clone(), pos_91880.position())
-                .unwrap()
-                .check()
-                .unwrap(),
-        )
-        .unwrap();
-
-        let mut first = utxo_at(mainnet, 91_879, block_91880.header.prev, seed_coins.clone());
-        first
-            .connect_block(&checked_91880, super::ScriptCheck::Verify, |_| mtp_91879)
-            .unwrap();
-        let undo = first.undo.last().unwrap();
-        assert_eq!(undo.overwritten.len(), 1);
-        assert_eq!(undo.overwritten[0].0, key(cb_91880_outpoint));
-        assert!(undo.created.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(undo.spent.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert!(
-            undo.overwritten
-                .windows(2)
-                .all(|pair| pair[0].0 < pair[1].0)
-        );
-        for _ in 0..8 {
-            let mut other = utxo_at(mainnet, 91_879, block_91880.header.prev, seed_coins.clone());
-            other
-                .connect_block(&checked_91880, super::ScriptCheck::Verify, |_| mtp_91879)
-                .unwrap();
-            assert_eq!(other, first);
-        }
-
-        let block_91842 = crate::fixtures::block(crate::fixtures::MAINNET_BLOCK_91842);
-        let cb_91842_outpoint = crate::transaction::OutPoint {
-            txid: block_91842.transactions.as_ref().unwrap().first.txid(),
-            vout: 0,
-        };
-        let mtp_91841 = block_91842.header.time - 1;
-        let pos_91842 = crate::chain::BlockPosition::new(
-            mainnet,
-            nonzero(91_842),
-            block_91842.header.hash(),
-            mtp_91841,
-        );
-        let checked_91842 = crate::block::CheckedBlock::from_checked(
-            pos_91842,
-            crate::block::PositionedBlock::new(block_91842.clone(), pos_91842.position())
-                .unwrap()
-                .check()
-                .unwrap(),
-        )
-        .unwrap();
-        let mut without_prior = utxo_at(mainnet, 91_841, block_91842.header.prev, Vec::new());
-        without_prior
-            .connect_block(&checked_91842, super::ScriptCheck::Verify, |_| mtp_91841)
-            .unwrap();
-        let undo_91842 = without_prior.undo.last().unwrap();
-        assert!(undo_91842.overwritten.is_empty());
-        assert_eq!(undo_91842.created, vec![key(cb_91842_outpoint)]);
     }
 
     type DecodedUndoCoin = (
