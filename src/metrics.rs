@@ -192,11 +192,11 @@ impl Metrics {
         assert_eq!(progress.chain_id(), self.chain_id);
         assert!(progress.forest().flushes_total >= before.forest().flushes_total);
         assert!(progress.forest().flush_bytes_total >= before.forest().flush_bytes_total);
-        if progress.forest().flushes_total > before.forest().flushes_total
-            && before.forest().flush_bytes_total < u64::MAX
-        {
-            assert!(progress.forest().flush_bytes_total > before.forest().flush_bytes_total);
-        }
+        assert!(
+            progress.forest().flushes_total == before.forest().flushes_total
+                || before.forest().flush_bytes_total == u64::MAX
+                || progress.forest().flush_bytes_total > before.forest().flush_bytes_total
+        );
         assert!(progress.forest().compaction_bytes_total >= before.forest().compaction_bytes_total);
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();

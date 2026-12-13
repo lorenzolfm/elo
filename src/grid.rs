@@ -4805,6 +4805,41 @@ mod tests {
         let reopened_exact = super::ExternalGrid::open(&full_storage, file, &cp_exact).unwrap();
         assert_eq!(reopened_exact.free_set().available_count(), chunks as u64);
 
+        let mut max_root_fs = super::FreeSet::new(capacity);
+        let max_addr = super::BlockAddress::new(capacity).unwrap();
+        for idx in 0..chunks {
+            max_root_fs.acquire_specific(super::BlockAddress::new((idx + 1) as u64).unwrap());
+        }
+        max_root_fs.acquire_specific(max_addr);
+        max_root_fs.commit_working();
+        let max_root_chunks = max_root_fs.encode_checkpoint();
+        let mut max_root_storage = super::sim::SimStorage::new();
+        let mut max_root_ptrs = Vec::new();
+        for (idx, chunk) in max_root_chunks.iter().enumerate() {
+            let addr = super::BlockAddress::new((idx + 1) as u64).unwrap();
+            let (sectors, ptr) = super::encode_block(super::BlockKind::FreeSet, addr, chunk);
+            crate::storage::Storage::write_sectors(
+                &mut max_root_storage,
+                file,
+                super::block_start_sector(addr),
+                &sectors,
+            )
+            .unwrap();
+            max_root_ptrs.push(ptr);
+        }
+        let max_root_cp = super::GridCheckpoint {
+            block_count_max: capacity,
+            allocated_count: (chunks + 1) as u64,
+            user_root: Some(super::BlockPointer {
+                address: max_addr,
+                checksum: [0xCD; 32],
+            }),
+            free_set_pointers: max_root_ptrs,
+        };
+        let reopened_max_root =
+            super::ExternalGrid::open(&max_root_storage, file, &max_root_cp).unwrap();
+        assert_eq!(reopened_max_root.user_root(), max_root_cp.user_root);
+
         let mut oob_root_cp = cp_exact.clone();
         oob_root_cp.user_root = Some(super::BlockPointer {
             address: super::BlockAddress::new(capacity + 1).unwrap(),

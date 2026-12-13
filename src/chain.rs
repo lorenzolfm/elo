@@ -1687,110 +1687,132 @@ impl ChainInner {
             let current_height = self.utxo.height();
             let (action, new_utxo) = if fork_height >= current_height {
                 (ReorgAction::None, None)
-            } else if fork_height == committed_height {
-                let StoreState::Persistent(store) = &self.store else {
-                    unreachable!("committed_height implies persistent store");
-                };
-                (
-                    ReorgAction::ToCommitted {
-                        committed_coins: store.utxo_checkpoint().coins_count,
-                        committed_next_out: store.next_out_num(),
-                    },
-                    None,
-                )
-            } else if fork_height > committed_height {
-                let steps = self
-                    .read_disconnect_steps(current_height, fork_height)
-                    .map_err(ExtendError::Storage)?;
-                (ReorgAction::Staged { steps }, None)
-            } else if fork_height == 0 {
-                let prepared_reset = match (self.store.as_mut(), self.utxo.forest_mut()) {
-                    (Some(store), Some(forest)) => forest
-                        .prepare_reset_empty(store.storage_mut())
-                        .map_err(|error| ExtendError::Storage(error.to_storage_error()))?,
-                    _ => {
-                        assert!(self.store.as_ref().is_some());
-                        assert!(self.utxo.forest().is_some());
-                        None
-                    }
-                };
-                let new_utxo = crate::storage::UtxoCheckpoint {
-                    coins_count: 0,
-                    grid: prepared_reset
-                        .as_ref()
-                        .map(|reset| reset.grid_checkpoint().clone()),
-                };
-                (
-                    ReorgAction::ResetToGenesis { prepared_reset },
-                    Some(new_utxo),
-                )
             } else {
-                let mut temp_nursery = self.utxo.nursery().clone();
-                let mut new_coins_count = self.utxo.coins_count();
-                let mut new_next_out_num = self.utxo.next_out_num();
-                let mut disconnected_work = crate::pow::Work::ZERO;
-                for prev_height in (fork_height..current_height).rev() {
-                    let height_nz = std::num::NonZeroUsize::MIN.saturating_add(prev_height);
-                    let step = self
-                        .read_disconnect_step(height_nz)
-                        .map_err(ExtendError::Storage)?;
-                    assert_eq!(
-                        step.first_out_num.checked_add(u64::from(step.out_count)),
-                        Some(new_next_out_num)
-                    );
-                    const { assert!(usize::BITS <= u64::BITS) };
-                    let created_count = step.decoded.created.len() as u64;
-                    let spent_count = step.decoded.spent.len() as u64;
-                    let Some(updated) = new_coins_count
-                        .checked_add(spent_count)
-                        .and_then(|total| total.checked_sub(created_count))
-                    else {
-                        let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
-                        return Err(ExtendError::Storage(crate::storage::StorageError::from_io(
-                            crate::storage::FileId::UtxoGrid,
-                            crate::storage::Operation::Write,
-                            &io,
-                        )));
-                    };
-                    new_coins_count = updated;
-                    new_next_out_num = step.first_out_num;
-                    disconnected_work = disconnected_work.saturating_add(step.block_work);
-                    temp_nursery.disconnect_undo_delta(
-                        &step.decoded.created,
-                        &step.decoded.spent,
-                        &step.decoded.overwritten,
-                    );
-                }
-                let prepared_flush = match (self.store.as_mut(), self.utxo.forest_mut()) {
-                    (Some(store), Some(forest)) => forest
-                        .prepare_flush_with_nursery(store.storage_mut(), &temp_nursery, true)
-                        .map_err(|error| ExtendError::Storage(error.to_storage_error()))?,
-                    _ => {
-                        assert!(self.store.as_ref().is_some());
-                        assert!(self.utxo.forest().is_some());
-                        None
+                match fork_height.cmp(&committed_height) {
+                    std::cmp::Ordering::Equal => {
+                        let StoreState::Persistent(store) = &self.store else {
+                            unreachable!("committed_height implies persistent store");
+                        };
+                        (
+                            ReorgAction::ToCommitted {
+                                committed_coins: store.utxo_checkpoint().coins_count,
+                                committed_next_out: store.next_out_num(),
+                            },
+                            None,
+                        )
                     }
-                };
-                let new_utxo = crate::storage::UtxoCheckpoint {
-                    coins_count: new_coins_count,
-                    grid: prepared_flush
-                        .as_ref()
-                        .map(|flush| flush.grid_checkpoint().clone())
-                        .or_else(|| {
-                            self.store
-                                .as_ref()
-                                .and_then(|store| store.utxo_checkpoint().grid.clone())
-                        }),
-                };
-                (
-                    ReorgAction::FlushBelowCommitted {
-                        prepared_flush,
-                        new_coins_count,
-                        new_next_out_num,
-                        disconnected_work,
-                    },
-                    Some(new_utxo),
-                )
+                    std::cmp::Ordering::Greater => {
+                        let steps = self
+                            .read_disconnect_steps(current_height, fork_height)
+                            .map_err(ExtendError::Storage)?;
+                        (ReorgAction::Staged { steps }, None)
+                    }
+                    std::cmp::Ordering::Less => {
+                        if fork_height == 0 {
+                            let prepared_reset = match (self.store.as_mut(), self.utxo.forest_mut())
+                            {
+                                (Some(store), Some(forest)) => forest
+                                    .prepare_reset_empty(store.storage_mut())
+                                    .map_err(|error| {
+                                        ExtendError::Storage(error.to_storage_error())
+                                    })?,
+                                _ => {
+                                    assert!(self.store.as_ref().is_some());
+                                    assert!(self.utxo.forest().is_some());
+                                    None
+                                }
+                            };
+                            let new_utxo = crate::storage::UtxoCheckpoint {
+                                coins_count: 0,
+                                grid: prepared_reset
+                                    .as_ref()
+                                    .map(|reset| reset.grid_checkpoint().clone()),
+                            };
+                            (
+                                ReorgAction::ResetToGenesis { prepared_reset },
+                                Some(new_utxo),
+                            )
+                        } else {
+                            let mut temp_nursery = self.utxo.nursery().clone();
+                            let mut new_coins_count = self.utxo.coins_count();
+                            let mut new_next_out_num = self.utxo.next_out_num();
+                            let mut disconnected_work = crate::pow::Work::ZERO;
+                            for prev_height in (fork_height..current_height).rev() {
+                                let height_nz =
+                                    std::num::NonZeroUsize::MIN.saturating_add(prev_height);
+                                let step = self
+                                    .read_disconnect_step(height_nz)
+                                    .map_err(ExtendError::Storage)?;
+                                assert_eq!(
+                                    step.first_out_num.checked_add(u64::from(step.out_count)),
+                                    Some(new_next_out_num)
+                                );
+                                const { assert!(usize::BITS <= u64::BITS) };
+                                let created_count = step.decoded.created.len() as u64;
+                                let spent_count = step.decoded.spent.len() as u64;
+                                let Some(updated) = new_coins_count
+                                    .checked_add(spent_count)
+                                    .and_then(|total| total.checked_sub(created_count))
+                                else {
+                                    let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                                    return Err(ExtendError::Storage(
+                                        crate::storage::StorageError::from_io(
+                                            crate::storage::FileId::UtxoGrid,
+                                            crate::storage::Operation::Write,
+                                            &io,
+                                        ),
+                                    ));
+                                };
+                                new_coins_count = updated;
+                                new_next_out_num = step.first_out_num;
+                                disconnected_work =
+                                    disconnected_work.saturating_add(step.block_work);
+                                temp_nursery.disconnect_undo_delta(
+                                    &step.decoded.created,
+                                    &step.decoded.spent,
+                                    &step.decoded.overwritten,
+                                );
+                            }
+                            let prepared_flush = match (self.store.as_mut(), self.utxo.forest_mut())
+                            {
+                                (Some(store), Some(forest)) => forest
+                                    .prepare_flush_with_nursery(
+                                        store.storage_mut(),
+                                        &temp_nursery,
+                                        true,
+                                    )
+                                    .map_err(|error| {
+                                        ExtendError::Storage(error.to_storage_error())
+                                    })?,
+                                _ => {
+                                    assert!(self.store.as_ref().is_some());
+                                    assert!(self.utxo.forest().is_some());
+                                    None
+                                }
+                            };
+                            let new_utxo = crate::storage::UtxoCheckpoint {
+                                coins_count: new_coins_count,
+                                grid: prepared_flush
+                                    .as_ref()
+                                    .map(|flush| flush.grid_checkpoint().clone())
+                                    .or_else(|| {
+                                        self.store
+                                            .as_ref()
+                                            .and_then(|store| store.utxo_checkpoint().grid.clone())
+                                    }),
+                            };
+                            (
+                                ReorgAction::FlushBelowCommitted {
+                                    prepared_flush,
+                                    new_coins_count,
+                                    new_next_out_num,
+                                    disconnected_work,
+                                },
+                                Some(new_utxo),
+                            )
+                        }
+                    }
+                }
             };
 
             let validated = ValidatedReorg {
@@ -2401,26 +2423,29 @@ impl ChainInner {
         crate::utxo::ScriptCheck::Skip
     }
 
+    fn needs_recovery(&self) -> bool {
+        matches!(&self.store, StoreState::Persistent(store) if store.needs_recovery())
+            || self
+                .utxo
+                .forest()
+                .is_some_and(crate::utxo_forest::ExternalCoinForest::needs_recovery)
+    }
+
     fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         self.checkpoint_utxo()?;
         self.maybe_compact()
     }
 
     fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
-        let StoreState::Persistent(store) = &mut self.store else {
-            return Ok(());
-        };
-        if store.needs_recovery()
-            || self
-                .utxo
-                .forest()
-                .is_some_and(crate::utxo_forest::ExternalCoinForest::needs_recovery)
-        {
+        if self.needs_recovery() {
             return Err(crate::utxo_forest::ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
             )
             .to_storage_error());
         }
+        let StoreState::Persistent(store) = &mut self.store else {
+            return Ok(());
+        };
         assert_eq!(store.staged_blocks_height(), self.utxo.height());
         assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
         if store.staged_blocks_height() == store.blocks_height() {
@@ -2586,15 +2611,7 @@ impl ChainInner {
         let mut flushed = false;
         if self.utxo.needs_flush() {
             if let Err(error) = self.checkpoint_utxo() {
-                let needs_recovery = self
-                    .store
-                    .as_ref()
-                    .is_some_and(crate::storage::HeaderStore::needs_recovery)
-                    || self
-                        .utxo
-                        .forest()
-                        .is_some_and(crate::utxo_forest::ExternalCoinForest::needs_recovery);
-                if needs_recovery {
+                if self.needs_recovery() {
                     self.blocks_connected = self.blocks_connected.saturating_add(count);
                     self.blocks_scripts_skipped =
                         self.blocks_scripts_skipped.saturating_add(skipped);
@@ -7984,9 +8001,36 @@ mod tests {
         assert_eq!(chain.connected_height(), 100);
         assert_eq!(chain.forest_metrics().nursery_bytes, 0);
         assert_eq!(chain.utxo_stats().unwrap(), stats_at_100);
+        let view = chain.view();
+        let tip_100_info = view
+            .header_info(view.block_hash(100).unwrap())
+            .expect("committed tip header info");
+        assert!(matches!(
+            tip_100_info.status,
+            super::HeaderStatus::Connected {
+                confirmations,
+                tx_count,
+                next_hash: None,
+            } if confirmations == std::num::NonZeroU64::MIN
+                && tx_count == std::num::NonZeroU32::MIN
+        ));
         shared.disk().clear_trace();
         chain.flush().unwrap();
         assert!(shared.disk().ops().is_empty());
+
+        let b104_a = make_block(104, b103_a.header, 6004, Vec::new());
+        shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::StorageFull);
+        assert!(matches!(
+            chain.extend(
+                crate::fixtures::headers_batch(&[b104_a.header]),
+                crate::fixtures::CLOCK,
+            ),
+            Err(super::ExtendError::Storage(_))
+        ));
+        shared.disk().clear_fail();
+        assert!(chain.flush().is_err());
     }
 
     #[test]

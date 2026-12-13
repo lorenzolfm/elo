@@ -2834,12 +2834,11 @@ impl HeaderStore {
             Some(superblock) => {
                 let slot = superblock.sequence().slot();
                 let first_copy = slot * SUPERBLOCK_MIRRORS_COUNT;
-                for mirror in 0..SUPERBLOCK_MIRRORS_COUNT {
-                    let copy_index = first_copy + mirror;
-                    if let Some(other) = &copies[copy_index]
-                        && other.sequence() == superblock.sequence()
-                        && other != &superblock
-                    {
+                for other in copies[first_copy..][..SUPERBLOCK_MIRRORS_COUNT]
+                    .iter()
+                    .flatten()
+                {
+                    if other.sequence() == superblock.sequence() && other != &superblock {
                         return Err(OpenError::Corrupt(CorruptReason::Superblock));
                     }
                 }
@@ -3522,8 +3521,8 @@ impl HeaderStore {
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
             self.staged = StagedBlocks::from_cursor(new_blocks);
-        } else if fork_height < self.staged_blocks_height() {
-            self.discard_staged_blocks_to(fork_height);
+        } else {
+            self.discard_staged_blocks_to(fork_height.min(self.staged_blocks_height()));
         }
 
         self.sequence = next_sequence;
@@ -4466,7 +4465,7 @@ impl HeaderStore {
     }
 
     fn apply_blocks_truncation_files(&mut self, target: BlockCursor) -> Result<(), StorageError> {
-        assert!(target.height < self.blocks.height);
+        assert!(target.height < self.staged_blocks_height() as u64);
         assert!(target.meta_full_sectors <= self.blocks.meta_full_sectors);
         if target.meta_full_sectors < self.blocks.meta_full_sectors {
             self.storage
@@ -11202,6 +11201,21 @@ mod tests {
         .unwrap();
         assert_eq!(reopened_utxo.utxo_checkpoint(), &utxo_cp);
 
+        store.discard_staged_blocks_to(store.blocks_height());
+        assert_eq!(store.staged_blocks_height(), store.blocks_height());
+        super::Storage::write_sectors(
+            store.storage_mut(),
+            super::FileId::UtxoGrid,
+            0,
+            &[super::Sector::ZERO],
+        )
+        .unwrap();
+        super::Storage::sync(store.storage_mut(), super::FileId::UtxoGrid).unwrap();
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::UtxoGrid).unwrap(),
+            super::SECTOR_SIZE as u64
+        );
+
         store
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
             .unwrap();
@@ -11210,6 +11224,33 @@ mod tests {
             super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap(),
             0
         );
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::UtxoGrid).unwrap(),
+            0
+        );
+
+        store
+            .stage_blocks(&[super::BlockRecord {
+                raw_block: &b1,
+                raw_undo: &u1,
+                tx_count: 1,
+                out_count: 1,
+            }])
+            .unwrap();
+        assert_eq!(store.blocks_height(), 0);
+        assert_eq!(store.staged_blocks_height(), 1);
+        assert!(
+            super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap()
+                > 0
+        );
+        store
+            .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap(),
+            0
+        );
+
         shared.disk().clear_trace();
         store
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
@@ -11222,6 +11263,33 @@ mod tests {
                 ..
             }
         )));
+
+        assert!(!store.needs_recovery());
+        shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::StorageFull);
+        assert!(
+            store
+                .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert!(store.needs_recovery());
+        assert!(
+            store
+                .stage_blocks(&[super::BlockRecord {
+                    raw_block: &b1,
+                    raw_undo: &u1,
+                    tx_count: 1,
+                    out_count: 1,
+                }])
+                .is_err()
+        );
+        assert!(
+            store
+                .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+                .is_err()
+        );
 
         let dir = std::env::temp_dir().join(format!("elo-posix-multi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

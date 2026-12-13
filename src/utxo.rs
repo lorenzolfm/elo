@@ -5732,7 +5732,7 @@ mod tests {
             panic!("expected NurseryOnly");
         };
         let _ = nursery.apply_block(crate::utxo_forest::BlockChanges {
-            created: vec![(cb_key, seed_coin)],
+            created: vec![(cb_key, seed_coin.clone())],
             spent: Vec::new(),
             overwritten: Vec::new(),
         });
@@ -5748,7 +5748,52 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(100_000).unwrap())
         );
 
-        let (version, hash, spent, overwritten) = decode_undo_bytes(&utxo.encode_tip_undo());
+        let tip_undo = utxo.encode_tip_undo();
+        let decoded_bip30 = super::decode_block_disconnect(&checked_91842, &tip_undo).unwrap();
+        assert!(decoded_bip30.spent.is_empty());
+        assert_eq!(decoded_bip30.overwritten.len(), 1);
+        assert_eq!(decoded_bip30.overwritten[0].0, cb_key);
+
+        let wrong_height_pos = crate::chain::BlockPosition::new(
+            mainnet,
+            nonzero(91843),
+            block_91842.header.hash(),
+            mtp_91841,
+        );
+        let wrong_height_91842 = crate::block::CheckedBlock::from_checked(
+            wrong_height_pos,
+            crate::block::PositionedBlock::new(block_91842.clone(), wrong_height_pos.position())
+                .unwrap()
+                .check()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(super::decode_block_disconnect(&wrong_height_91842, &tip_undo).is_none());
+
+        let same_height_coin = crate::utxo_forest::ForestCoin::from_output(
+            crate::transaction::SpendableOutput::new(
+                crate::transaction::Amount::from_satoshis(5_000_000_000).unwrap(),
+                crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+            ),
+            std::num::NonZeroU32::new(91842).unwrap(),
+            true,
+            old_out_num,
+        );
+        let same_height_undo = super::encode_undo_bytes(
+            block_91842.header.hash(),
+            &[],
+            &[(cb_key, same_height_coin)],
+        );
+        assert!(super::decode_block_disconnect(&checked_91842, &same_height_undo).is_none());
+
+        let dup_overwritten_undo = super::encode_undo_bytes(
+            block_91842.header.hash(),
+            &[],
+            &[(cb_key, seed_coin.clone()), (cb_key, seed_coin)],
+        );
+        assert!(super::decode_block_disconnect(&checked_91842, &dup_overwritten_undo).is_none());
+
+        let (version, hash, spent, overwritten) = decode_undo_bytes(&tip_undo);
         assert_eq!(version, super::UNDO_FORMAT_VERSION);
         assert_eq!(hash, block_91842.header.hash());
         assert!(spent.is_empty());
@@ -6698,6 +6743,61 @@ mod tests {
         assert_eq!(decoded_reg.spent.len(), 1);
         assert!(!decoded_reg.spent[0].1.is_coinbase());
 
+        let mut single_coin_bytes = Vec::new();
+        crate::serialize::Encode::encode(&seed_op, &mut single_coin_bytes);
+        crate::serialize::Encode::encode(&0x7fff_ffff_u32, &mut single_coin_bytes);
+        crate::serialize::Encode::encode(&0u8, &mut single_coin_bytes);
+        crate::serialize::Encode::encode(
+            &crate::utxo_forest::OutNum::new(0).unwrap().to_le_bytes(),
+            &mut single_coin_bytes,
+        );
+        crate::serialize::Encode::encode(&1i64, &mut single_coin_bytes);
+        crate::serialize::write_compact_size(&mut single_coin_bytes, 0);
+
+        let mut max_height_bytes = Vec::new();
+        crate::serialize::write_compact_size(&mut max_height_bytes, 1);
+        max_height_bytes.extend_from_slice(&single_coin_bytes);
+        let mut slice = max_height_bytes.as_slice();
+        let decoded_max_height = super::decode_undo_coins(&mut slice).unwrap();
+        assert_eq!(decoded_max_height.len(), 1);
+        assert_eq!(decoded_max_height[0].1.height().get(), 0x7fff_ffff);
+
+        for invalid_height in [0x8000_0000_u32, 0x8000_0001_u32] {
+            let mut bad_height_bytes = Vec::new();
+            crate::serialize::write_compact_size(&mut bad_height_bytes, 1);
+            crate::serialize::Encode::encode(&seed_op, &mut bad_height_bytes);
+            crate::serialize::Encode::encode(&invalid_height, &mut bad_height_bytes);
+            crate::serialize::Encode::encode(&0u8, &mut bad_height_bytes);
+            crate::serialize::Encode::encode(
+                &crate::utxo_forest::OutNum::new(0).unwrap().to_le_bytes(),
+                &mut bad_height_bytes,
+            );
+            crate::serialize::Encode::encode(&1i64, &mut bad_height_bytes);
+            crate::serialize::write_compact_size(&mut bad_height_bytes, 0);
+            let mut bad_slice = bad_height_bytes.as_slice();
+            assert!(super::decode_undo_coins(&mut bad_slice).is_none());
+        }
+
+        let max_count = crate::transaction::TX_OUTPUTS_COUNT_MAX;
+        let mut exact_max_coins = Vec::with_capacity(9 + max_count * single_coin_bytes.len());
+        crate::serialize::write_compact_size(&mut exact_max_coins, max_count);
+        let coins_start = exact_max_coins.len();
+        for _ in 0..max_count {
+            exact_max_coins.extend_from_slice(&single_coin_bytes);
+        }
+        let mut exact_slice = exact_max_coins.as_slice();
+        assert_eq!(
+            super::decode_undo_coins(&mut exact_slice).unwrap().len(),
+            max_count
+        );
+
+        let mut over_max_coins = Vec::with_capacity(9 + (max_count + 1) * single_coin_bytes.len());
+        crate::serialize::write_compact_size(&mut over_max_coins, max_count + 1);
+        over_max_coins.extend_from_slice(&exact_max_coins[coins_start..]);
+        over_max_coins.extend_from_slice(&single_coin_bytes);
+        let mut over_slice = over_max_coins.as_slice();
+        assert!(super::decode_undo_coins(&mut over_slice).is_none());
+
         let mut over_max_undo = super::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
         over_max_undo.extend_from_slice(b102.position().hash().as_byte_array());
         crate::serialize::write_compact_size(
@@ -6778,6 +6878,32 @@ mod tests {
             forest_utxo.stats(Some(&forest_storage)).unwrap(),
             stats_before_102
         );
+        assert_eq!(forest_utxo, forest_utxo);
+        let mut other_forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            64,
+            crate::utxo_forest::ForestConfig::for_chain(std::num::NonZeroUsize::new(256).unwrap()),
+        )
+        .unwrap();
+        let _ = other_forest
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: vec![(
+                    seed_nn,
+                    crate::utxo_forest::ForestCoin::new(
+                        crate::transaction::Amount::from_satoshis(1).unwrap(),
+                        crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                        std::num::NonZeroU32::new(1).unwrap(),
+                        true,
+                        crate::utxo_forest::OutNum::new(0).unwrap(),
+                    ),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let other_forest_utxo =
+            super::UtxoSet::from_forest(regtest, 101, b1.position().hash(), 1, 1, other_forest);
+        assert_ne!(forest_utxo, other_forest_utxo);
 
         let live_coins = utxo.nursery_live_coins();
         assert_eq!(live_coins.len() as u64, utxo.coins_count());
