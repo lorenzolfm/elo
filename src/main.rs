@@ -33,6 +33,12 @@ fn main() -> std::process::ExitCode {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct StorageOptions {
+    datadir: std::path::PathBuf,
+    blockfilterindex: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct RpcOptions {
     address: std::net::SocketAddr,
     cookie: std::path::PathBuf,
@@ -43,8 +49,7 @@ struct Options {
     network: elo::chainparams::Network,
     source: elo::net::Source,
     transport: elo::net::Transport,
-    datadir: Option<std::path::PathBuf>,
-    blockfilterindex: bool,
+    storage: Option<StorageOptions>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
@@ -73,10 +78,10 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
     };
-    let mut chain = match &options.datadir {
-        Some(datadir) => {
-            let network_dir = datadir.join(options.network.dir_name());
-            match elo::chain::Chain::open(
+    let (mut chain, mut index_runner) = match &options.storage {
+        Some(storage) => {
+            let network_dir = storage.datadir.join(options.network.dir_name());
+            let chain = match elo::chain::Chain::open(
                 options.network,
                 &network_dir,
                 clock(),
@@ -85,9 +90,21 @@ async fn run(options: Options) -> std::process::ExitCode {
             ) {
                 Ok(chain) => chain,
                 Err(error) => return exit(&format_args!("storage: {error}")),
-            }
+            };
+            let runner = if storage.blockfilterindex {
+                match elo::index::IndexRunner::with_block_filter(chain.view()) {
+                    Ok(runner) => Some(runner),
+                    Err(error) => return exit(&format_args!("index: {error}")),
+                }
+            } else {
+                None
+            };
+            (chain, runner)
         }
-        None => elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
+        None => (
+            elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
+            None,
+        ),
     };
     let peer: std::rc::Rc<std::cell::RefCell<Option<elo::rpc::PeerInfo>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -113,14 +130,6 @@ async fn run(options: Options) -> std::process::ExitCode {
             }
             Some((server, rpc_listener))
         }
-    };
-    let mut index_runner = if options.blockfilterindex {
-        match elo::index::IndexRunner::with_block_filter(chain.view()) {
-            Ok(runner) => Some(runner),
-            Err(error) => return exit(&format_args!("index: {error}")),
-        }
-    } else {
-        None
     };
     let metrics = elo::metrics::Metrics::new(&chain);
     let serve = async {
@@ -599,16 +608,21 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         _ => return None,
     };
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
-    if blockfilterindex && datadir.is_none() {
-        return None;
-    }
+    let storage = match (datadir, blockfilterindex) {
+        (Some(datadir), blockfilterindex) => Some(StorageOptions {
+            datadir,
+            blockfilterindex,
+        }),
+        (None, true) => return None,
+        (None, false) => None,
+    };
     let rpc = match (rpc_address, rpc_cookie) {
         (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
         (Some(address), None) => {
-            let datadir = datadir.as_ref()?;
+            let storage = storage.as_ref()?;
             Some(RpcOptions {
                 address,
-                cookie: network.cookie_path(datadir),
+                cookie: network.cookie_path(&storage.datadir),
             })
         }
         (None, Some(_)) => return None,
@@ -627,8 +641,7 @@ fn parse(mut args: &[std::ffi::OsString]) -> Option<Options> {
         network,
         source,
         transport,
-        datadir,
-        blockfilterindex,
+        storage,
         metrics,
         rpc,
         assume_valid,
@@ -683,8 +696,7 @@ mod tests {
             elo::net::Transport::V2FallbackV1,
             "{args:?}"
         );
-        assert_eq!(options.datadir, None, "{args:?}");
-        assert!(!options.blockfilterindex, "{args:?}");
+        assert_eq!(options.storage, None, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
         assert_eq!(options.rpc, None, "{args:?}");
         assert_eq!(
@@ -914,8 +926,11 @@ mod tests {
         let options =
             parse_options(&["--datadir", "/var/lib/elo", "regtest", "127.0.0.1"]).unwrap();
         assert_eq!(
-            options.datadir,
-            Some(std::path::PathBuf::from("/var/lib/elo"))
+            options.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/var/lib/elo"),
+                blockfilterindex: false,
+            })
         );
         assert_eq!(options.metrics, None);
         assert_eq!(options.network, elo::chainparams::Network::Regtest);
@@ -939,7 +954,13 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.datadir, Some(std::path::PathBuf::from("/tmp/elo")));
+        assert_eq!(
+            first.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: false,
+            })
+        );
         assert_eq!(first.metrics, Some(localhost(9332)));
 
         for args in [
@@ -1127,7 +1148,13 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(all_five.assume_valid, expected_hash);
-        assert_eq!(all_five.datadir, Some(std::path::PathBuf::from("/tmp/elo")));
+        assert_eq!(
+            all_five.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: false,
+            })
+        );
 
         for args in [
             &["--assumevalid=", "regtest", "127.0.0.1"][..],
@@ -1267,8 +1294,13 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(first, second);
-        assert!(first.blockfilterindex);
-        assert_eq!(first.datadir, Some(std::path::PathBuf::from("/tmp/elo")));
+        assert_eq!(
+            first.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: true,
+            })
+        );
 
         let all_eight = parse_options(&[
             "--blockfilterindex",
@@ -1288,7 +1320,13 @@ mod tests {
             "127.0.0.1",
         ])
         .unwrap();
-        assert!(all_eight.blockfilterindex);
+        assert_eq!(
+            all_eight.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: true,
+            })
+        );
         assert!(all_eight.metrics.is_some());
         assert!(all_eight.rpc.is_some());
         assert_eq!(all_eight.transport, elo::net::Transport::V1Only);

@@ -136,6 +136,8 @@ pub(crate) enum ReadStoredBlockError {
     ReadFailed,
 }
 
+const CHANGE_WAKERS_MAX: usize = 16;
+
 #[derive(Debug)]
 struct ChainInner {
     id: ChainId,
@@ -152,7 +154,7 @@ struct ChainInner {
     work_min: crate::pow::Work,
     store: Option<crate::storage::HeaderStore>,
     change_generation: u64,
-    change_waker: Option<std::task::Waker>,
+    change_wakers: Vec<std::task::Waker>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,7 +599,15 @@ impl ChainView {
             if inner.change_generation != seen_generation {
                 return std::task::Poll::Ready(());
             }
-            inner.change_waker = Some(context.waker().clone());
+            let waker = context.waker();
+            if !inner
+                .change_wakers
+                .iter()
+                .any(|existing| existing.will_wake(waker))
+            {
+                assert!(inner.change_wakers.len() < CHANGE_WAKERS_MAX);
+                inner.change_wakers.push(waker.clone());
+            }
             std::task::Poll::Pending
         })
         .await;
@@ -764,22 +774,23 @@ impl ChainInner {
             work_min,
             store: None,
             change_generation: 0,
-            change_waker: None,
+            change_wakers: Vec::new(),
         }
     }
 
     fn notify_change(&mut self) {
         self.change_generation = self.change_generation.wrapping_add(1);
-        if let Some(waker) = self.change_waker.take() {
+        for waker in self.change_wakers.drain(..) {
             waker.wake();
         }
     }
 
     fn filter_height(&self) -> Option<usize> {
         let store = self.store.as_ref()?;
-        let (height, tip_hash, _) = store.filter_tip()?;
-        (height <= self.connected_height() && self.header_at(height).hash() == tip_hash)
-            .then_some(height)
+        let tip = store.filter_tip()?;
+        (tip.height <= self.connected_height()
+            && self.header_at(tip.height).hash() == tip.block_hash)
+            .then_some(tip.height)
     }
 
     fn read_block_filter(
@@ -792,8 +803,25 @@ impl ChainInner {
         if height > self.connected_height() || height >= store.filter_count() {
             return Ok(None);
         }
-        let (meta, bytes) = match store.read_filter(height) {
-            Ok(data) => data,
+        let meta = match store.filter_meta(height) {
+            Ok(meta) => meta,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptFilterMeta { height },
+                ));
+            }
+        };
+        let expected_hash = self.header_at(height).hash();
+        if meta.block_hash != *expected_hash.as_byte_array() {
+            return Ok(None);
+        }
+        let bytes = match store.read_filter_payload(&meta) {
+            Ok(bytes) => bytes,
             Err(crate::storage::ReadBlockError::Io(error)) => {
                 return Err(crate::index::IndexError::new(
                     crate::index::IndexErrorKind::Storage(error),
@@ -805,10 +833,6 @@ impl ChainInner {
                 ));
             }
         };
-        let expected_hash = self.header_at(height).hash();
-        if meta.block_hash != *expected_hash.as_byte_array() {
-            return Ok(None);
-        }
         Ok(Some(crate::index::StoredFilter {
             block_hash: expected_hash,
             filter_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(meta.filter_hash),
@@ -853,9 +877,13 @@ impl ChainInner {
                 &mut self.script_pool,
                 crate::script_pool::ScriptPool::single_thread(),
             );
+            let change_generation = self.change_generation;
+            let change_wakers = std::mem::take(&mut self.change_wakers);
             *self =
                 ChainInner::from_id(self.id, network, assume_valid, stored_work_min, script_pool);
             self.store = store;
+            self.change_generation = change_generation;
+            self.change_wakers = change_wakers;
             self.notify_change();
         }
         Ok(())
@@ -2451,7 +2479,7 @@ mod tests {
             work_min: crate::pow::chain_work_min(network),
             store: None,
             change_generation: 0,
-            change_waker: None,
+            change_wakers: Vec::new(),
         })
     }
 
