@@ -68,7 +68,9 @@ is an announcement. elo skips it, and the answer or the next `getheaders` gets
 those headers again. From the
 handshake on, it pings the peer every 2 min.
 It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
-within 2 min. It also drops a peer that sends `wtxidrelay` or `sendaddrv2` after
+within 2 min. It drops a peer whose header sync does not end within 15 min plus
+1 ms for each 10 min from the tip of elo to the local clock. It also drops a
+peer that sends `wtxidrelay` or `sendaddrv2` after
 the handshake. When a connection ends, elo logs the reason, waits 5 s and dials
 again. Each connection logs the `version` and the `tip` again. The
 chain stays across connections (and on disk with `--datadir`), so the next
