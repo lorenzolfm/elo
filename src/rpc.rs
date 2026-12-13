@@ -335,6 +335,7 @@ pub struct PeerInfo {
     subver: String,
     conntime: u64,
     time_offset: i64,
+    session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
     synced_headers: Option<usize>,
     synced_blocks: Option<usize>,
 }
@@ -345,6 +346,7 @@ impl PeerInfo {
         address: std::net::SocketAddr,
         version: &crate::protocol::Version,
         conntime: u64,
+        session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
     ) -> PeerInfo {
         let offset = i128::from(version.timestamp()) - i128::from(conntime);
         let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
@@ -357,6 +359,7 @@ impl PeerInfo {
             subver: sanitize_subver(version.user_agent().as_bytes()),
             conntime,
             time_offset,
+            session_id,
             synced_headers: None,
             synced_blocks: None,
         }
@@ -997,6 +1000,10 @@ impl Server {
                     Some(height) => crate::json::Value::unsigned(usize_to_u64(height)),
                     None => crate::json::Value::integer(-1),
                 };
+                let (transport_protocol_type, session_id) = match peer.session_id {
+                    Some(session_id) => ("v2", hex_lower(&session_id)),
+                    None => ("v1", String::new()),
+                };
                 crate::json::Value::Object(vec![
                     (String::from("id"), crate::json::Value::unsigned(peer.id)),
                     (
@@ -1043,11 +1050,11 @@ impl Server {
                     ),
                     (
                         String::from("transport_protocol_type"),
-                        crate::json::Value::String(String::from("v1")),
+                        crate::json::Value::String(String::from(transport_protocol_type)),
                     ),
                     (
                         String::from("session_id"),
-                        crate::json::Value::String(String::new()),
+                        crate::json::Value::String(session_id),
                     ),
                 ])
             })
@@ -3421,8 +3428,11 @@ mod tests {
             start_height: 10,
             relay: false,
         };
-        let peer_1 = super::PeerInfo::outbound(0, addr_1, &version_1, 1_700_000_000);
-        let mut peer_2 = super::PeerInfo::outbound(1, addr_2, &version_2, 1_700_000_000);
+        let peer_1 = super::PeerInfo::outbound(0, addr_1, &version_1, 1_700_000_000, None);
+        let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
+            std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let mut peer_2 =
+            super::PeerInfo::outbound(1, addr_2, &version_2, 1_700_000_000, Some(session_id));
         peer_2.set_synced_headers(10);
         peer_2.set_synced_blocks(8);
         *peers_cell.borrow_mut() = vec![peer_1, peer_2];
@@ -3493,6 +3503,11 @@ mod tests {
         assert_eq!(field(p1, "subver").as_str(), Some("/BadAgent(v1)/"));
         assert_eq!(field(p1, "synced_headers").as_i64(), Some(10));
         assert_eq!(field(p1, "synced_blocks").as_i64(), Some(8));
+        assert_eq!(field(p1, "transport_protocol_type").as_str(), Some("v2"));
+        assert_eq!(
+            field(p1, "session_id").as_str(),
+            Some("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        );
 
         let help_all = call(r#"{"jsonrpc":"2.0","id":8,"method":"help","params":[]}"#);
         let help_text = field(&help_all, "result").as_str().unwrap();
@@ -3587,7 +3602,7 @@ mod tests {
             relay: false,
         };
         assert_eq!(
-            super::PeerInfo::outbound(0, addr, &version, u64::MAX).time_offset,
+            super::PeerInfo::outbound(0, addr, &version, u64::MAX, None).time_offset,
             i64::MIN
         );
 

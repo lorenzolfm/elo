@@ -436,7 +436,7 @@ async fn dial(
     *next_peer_id = next_peer_id.saturating_add(1);
     let active_peer = ActivePeer::new(
         peer,
-        elo::rpc::PeerInfo::outbound(peer_id, address, &version, clock()),
+        elo::rpc::PeerInfo::outbound(peer_id, address, &version, clock(), connection.session_id()),
     );
     log(&elo::logging::Event::Version {
         peer: address,
