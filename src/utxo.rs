@@ -446,6 +446,7 @@ impl UtxoSet {
             self.coins.len() + spent.len(),
             coins_len_before + created.len()
         );
+        created.sort_unstable();
         spent.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         overwritten.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         self.next_out_num = next_out_num;
@@ -543,7 +544,7 @@ enum OverlayEntry {
 
 struct Overlay<'a> {
     base: &'a std::collections::HashMap<crate::transaction::NonNullOutPoint, Coin>,
-    changes: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, OverlayEntry>,
+    changes: std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry>,
 }
 
 impl<'a> Overlay<'a> {
@@ -552,7 +553,7 @@ impl<'a> Overlay<'a> {
     ) -> Overlay<'a> {
         Overlay {
             base,
-            changes: std::collections::BTreeMap::new(),
+            changes: std::collections::HashMap::new(),
         }
     }
 
@@ -565,15 +566,13 @@ impl<'a> Overlay<'a> {
     }
 
     fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
-        match self.changes.remove(&outpoint) {
-            Some(OverlayEntry::Added(_)) => {}
-            Some(OverlayEntry::Overwritten(_)) => {
-                panic!("attempted to spend a coinbase output from the same block")
+        match self.changes.entry(outpoint) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                assert!(matches!(entry.remove(), OverlayEntry::Added(_)));
             }
-            Some(OverlayEntry::Spent) => panic!("attempted to spend an already spent coin"),
-            None => {
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 assert!(self.base.contains_key(&outpoint));
-                self.changes.insert(outpoint, OverlayEntry::Spent);
+                entry.insert(OverlayEntry::Spent);
             }
         }
     }
@@ -617,7 +616,6 @@ impl<'a> Overlay<'a> {
             };
             let vout = u32::try_from(index).expect("outputs count fits in u32");
             let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-            assert!(!self.changes.contains_key(&outpoint));
             let coin = Coin {
                 output: output.clone(),
                 height,
@@ -630,13 +628,14 @@ impl<'a> Overlay<'a> {
             } else {
                 OverlayEntry::Added(coin)
             };
-            self.changes.insert(outpoint, entry);
+            let previous = self.changes.insert(outpoint, entry);
+            assert!(previous.is_none());
         }
     }
 
     fn into_changes(
         self,
-    ) -> std::collections::BTreeMap<crate::transaction::NonNullOutPoint, OverlayEntry> {
+    ) -> std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry> {
         self.changes
     }
 }
