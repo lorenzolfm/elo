@@ -400,6 +400,9 @@ fn step_consumer_inner(
     consumer: &mut dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<StepOutcome, IndexError> {
+    if chain.is_commit_in_flight() {
+        return Ok(StepOutcome::Idle);
+    }
     let Some(committed_height) = chain.committed_blocks_height() else {
         return Err(IndexError::new(IndexErrorKind::NoStore));
     };
@@ -1817,5 +1820,80 @@ mod tests {
 
         chain.restart_if_below(high_work).unwrap();
         assert_eq!(view.change_generation(), gen_after_first + 1);
+    }
+
+    #[test]
+    fn step_consumer_idles_while_header_commit_is_in_flight_and_wakes_on_finish() {
+        use std::future::Future;
+
+        struct CountWaker(std::sync::atomic::AtomicUsize);
+
+        impl std::task::Wake for CountWaker {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let cb1 = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block1 = mine_block(network.genesis(), cb1, Vec::new());
+        let cb2 = make_coinbase(
+            2,
+            2,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block2 = mine_block(block1.header, cb2, Vec::new());
+        connect_blocks_on_chain(&mut chain, 1, &[block1]);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+
+        let step = chain
+            .prepare_extend(
+                crate::fixtures::headers_batch(&[block2.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let crate::chain::ChainStep::Pending(token, commit) = step else {
+            panic!("persistent chain extend must yield a pending commit");
+        };
+        assert!(view.is_commit_in_flight());
+        assert_eq!(view.committed_blocks_height(), None);
+        assert_eq!(view.committed_block_hash(0), None);
+        assert_eq!(chain.filter_height(), None);
+        assert_eq!(chain.read_block_filter(0), Ok(None));
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 2).unwrap(),
+            super::StepOutcome::Idle
+        );
+
+        let gen_in_flight = view.change_generation();
+        let waker_count = std::sync::Arc::new(CountWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&waker_count));
+        let mut ctx = std::task::Context::from_waker(&waker);
+        let mut wait = std::pin::pin!(view.wait_change(gen_in_flight));
+        assert!(wait.as_mut().poll(&mut ctx).is_pending());
+
+        let completed = commit.run();
+        chain.finish_header_commit(token, completed).unwrap();
+        assert!(!view.is_commit_in_flight());
+        assert_eq!(waker_count.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(wait.as_mut().poll(&mut ctx).is_ready());
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 2).unwrap(),
+            super::StepOutcome::Advanced { height: 1 }
+        );
+        assert_eq!(chain.filter_height(), Some(1));
     }
 }

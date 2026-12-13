@@ -93,15 +93,19 @@ async fn run(options: Options) -> std::process::ExitCode {
     let (mut chain, mut index_runner) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
-            let chain = match elo::chain::Chain::open(
-                options.network,
-                &network_dir,
-                clock(),
-                options.assume_valid,
-                script_pool,
-            ) {
-                Ok(chain) => chain,
-                Err(error) => return exit(&format_args!("storage: {error}")),
+            let chain = match signals
+                .unless(elo::chain::Chain::open_async(
+                    options.network,
+                    network_dir,
+                    clock(),
+                    options.assume_valid,
+                    script_pool,
+                ))
+                .await
+            {
+                Ok(Ok(chain)) => chain,
+                Ok(Err(error)) => return exit(&format_args!("storage: {error}")),
+                Err(signal) => return stop(signal),
             };
             let runner = if storage.blockfilterindex {
                 match elo::index::IndexRunner::with_block_filter(chain.view()) {
@@ -1327,6 +1331,87 @@ mod tests {
         ] {
             assert_eq!(parse_options(args), None, "{args:?}");
         }
+    }
+
+    #[test]
+    fn open_async_and_signal_stop_leave_datadir_valid_with_exit_code_zero() {
+        let dir = std::env::temp_dir().join(format!("elo-open-async-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let network_dir = dir.join(elo::chainparams::Network::Regtest.dir_name());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let chain = elo::chain::Chain::open_async(
+                elo::chainparams::Network::Regtest,
+                network_dir.clone(),
+                super::clock(),
+                elo::chainparams::Network::Regtest.default_assume_valid(),
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let _metrics = elo::metrics::Metrics::new(&chain);
+            drop(chain);
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+
+        let reopened = elo::chain::Chain::open(
+            elo::chainparams::Network::Regtest,
+            &network_dir,
+            super::clock(),
+            elo::chainparams::Network::Regtest.default_assume_valid(),
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let _metrics = elo::metrics::Metrics::new(&reopened);
+        drop(reopened);
+
+        let code = super::stop(super::Signal::Terminate);
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_async_failure_exits_with_failure_code() {
+        let dir =
+            std::env::temp_dir().join(format!("elo-storage-exit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&dir, b"not-a-directory").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let open_error = runtime.block_on(async {
+            elo::chain::Chain::open_async(
+                elo::chainparams::Network::Regtest,
+                dir.clone(),
+                super::clock(),
+                elo::chainparams::Network::Regtest.default_assume_valid(),
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err()
+        });
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_file(&dir);
+
+        let code = super::exit(&open_error);
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::FAILURE)
+        );
     }
 
     #[test]

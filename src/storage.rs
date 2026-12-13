@@ -458,7 +458,7 @@ pub(crate) enum ReadBlockError {
     Corrupt,
 }
 
-pub(crate) trait Storage: std::fmt::Debug {
+pub(crate) trait Storage: std::fmt::Debug + Send {
     fn read_sectors(
         &self,
         file: FileId,
@@ -2480,6 +2480,39 @@ pub(crate) struct LoadedHeaders {
 }
 
 #[derive(Debug)]
+enum CommitPlan {
+    Append {
+        next_sequence: SuperblockSequence,
+    },
+    Truncate {
+        next_sequence: SuperblockSequence,
+    },
+    StagedReorg {
+        pending_sequence: PendingSuperblockSequence,
+        next_sequence: SuperblockSequence,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct HeaderCommitPlan {
+    network: crate::chainparams::Network,
+    expected_sequence: SuperblockSequence,
+    expected_header_count: u64,
+    commit_plan: CommitPlan,
+    fork_height: usize,
+    old_full_sectors: u64,
+    kept_sectors: u64,
+    new_header_count: u64,
+    new_full_sectors: u64,
+    new_sectors: Vec<Sector>,
+    new_digests: Vec<[u8; DIGEST_SIZE]>,
+    new_tail: Vec<crate::block::BlockHeader>,
+    last_sector_digest: [u8; DIGEST_SIZE],
+    new_tip_hash: [u8; 32],
+    new_tip_work: crate::pow::Work,
+}
+
+#[derive(Debug)]
 pub(crate) struct HeaderStore {
     storage: Box<dyn Storage>,
     network: crate::chainparams::Network,
@@ -2840,6 +2873,7 @@ impl HeaderStore {
         self.blocks.next_out_num
     }
 
+    #[cfg(test)]
     pub(crate) fn commit(
         &mut self,
         fork_height: usize,
@@ -2849,6 +2883,26 @@ impl HeaderStore {
         new_tip_hash: bitcoin_hashes::sha256d::Hash,
         new_tip_work: crate::pow::Work,
     ) -> Result<(), StorageError> {
+        let plan = self.prepare_commit(
+            fork_height,
+            kept_below_tip,
+            kept_tip,
+            appended,
+            new_tip_hash,
+            new_tip_work,
+        )?;
+        self.execute_commit(plan)
+    }
+
+    pub(crate) fn prepare_commit(
+        &self,
+        fork_height: usize,
+        kept_below_tip: &[crate::block::BlockHeader],
+        kept_tip: &crate::block::BlockHeader,
+        appended: &[crate::block::BlockHeader],
+        new_tip_hash: bitcoin_hashes::sha256d::Hash,
+        new_tip_work: crate::pow::Work,
+    ) -> Result<HeaderCommitPlan, StorageError> {
         let old_full_sectors = self.sector_digests.len() as u64;
         let new_header_count = (fork_height + 1 + appended.len()) as u64;
         assert!(new_header_count >= 1);
@@ -2858,20 +2912,7 @@ impl HeaderStore {
         let kept_sectors = first_dirty_sector.min(old_full_sectors);
         assert!(new_full_sectors >= kept_sectors);
 
-        enum CommitPlan {
-            Append {
-                next_sequence: SuperblockSequence,
-            },
-            Truncate {
-                next_sequence: SuperblockSequence,
-            },
-            StagedReorg {
-                pending_sequence: PendingSuperblockSequence,
-                next_sequence: SuperblockSequence,
-            },
-        }
-
-        let plan = if kept_sectors == old_full_sectors {
+        let commit_plan = if kept_sectors == old_full_sectors {
             CommitPlan::Append {
                 next_sequence: self.sequence.next()?,
             }
@@ -2938,6 +2979,57 @@ impl HeaderStore {
             self.sector_digests[(new_full_sectors - 1) as usize]
         };
 
+        Ok(HeaderCommitPlan {
+            network: self.network,
+            expected_sequence: self.sequence,
+            expected_header_count: self.header_count,
+            commit_plan,
+            fork_height,
+            old_full_sectors,
+            kept_sectors,
+            new_header_count,
+            new_full_sectors,
+            new_sectors,
+            new_digests,
+            new_tail,
+            last_sector_digest,
+            new_tip_hash: *new_tip_hash.as_byte_array(),
+            new_tip_work,
+        })
+    }
+
+    pub(crate) fn execute_commit(&mut self, plan: HeaderCommitPlan) -> Result<(), StorageError> {
+        let HeaderCommitPlan {
+            network,
+            expected_sequence,
+            expected_header_count,
+            commit_plan,
+            fork_height,
+            old_full_sectors,
+            kept_sectors,
+            new_header_count,
+            new_full_sectors,
+            new_sectors,
+            new_digests,
+            new_tail,
+            last_sector_digest,
+            new_tip_hash,
+            new_tip_work,
+        } = plan;
+        assert_eq!(network, self.network);
+        assert_eq!(expected_sequence, self.sequence);
+        assert_eq!(expected_header_count, self.header_count);
+        assert_eq!(old_full_sectors, self.sector_digests.len() as u64);
+        assert!((fork_height as u64) < self.header_count);
+        assert!(kept_sectors <= old_full_sectors);
+        assert_eq!(new_sectors.len(), new_digests.len());
+        assert_eq!(kept_sectors + new_sectors.len() as u64, new_full_sectors);
+        assert!(new_tail.len() < HEADERS_PER_SECTOR);
+        assert_eq!(
+            new_full_sectors * HEADERS_PER_SECTOR as u64 + new_tail.len() as u64,
+            new_header_count
+        );
+
         let blocks_unwind = (fork_height as u64) < self.blocks.height;
         let (new_blocks, new_block_meta_tail) = if blocks_unwind {
             self.compute_truncated_blocks(fork_height)?
@@ -2953,7 +3045,7 @@ impl HeaderStore {
                 header_count: new_header_count,
                 full_sectors: new_full_sectors,
                 last_sector_digest,
-                tip_hash: *new_tip_hash.as_byte_array(),
+                tip_hash: new_tip_hash,
                 tip_work: new_tip_work,
                 tail,
                 blocks: new_blocks,
@@ -2963,7 +3055,7 @@ impl HeaderStore {
             }
         };
 
-        let next_sequence = match plan {
+        let next_sequence = match commit_plan {
             CommitPlan::Append { next_sequence } => {
                 if !new_sectors.is_empty() {
                     self.storage
@@ -3047,7 +3139,7 @@ impl HeaderStore {
 
         self.sequence = next_sequence;
         self.header_count = new_header_count;
-        self.tip_hash = *new_tip_hash.as_byte_array();
+        self.tip_hash = new_tip_hash;
         self.tip_work = new_tip_work;
         self.sector_digests.truncate(kept_sectors as usize);
         self.sector_digests.extend_from_slice(&new_digests);
