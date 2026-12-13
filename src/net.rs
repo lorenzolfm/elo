@@ -545,7 +545,9 @@ async fn handshake_stream<'a>(
         chain,
         work_min,
         salt,
-    ) {
+    )
+    .map_err(HandshakeError::Storage)?
+    {
         crate::net_processing::HandshakeStart::Ready(handshake, outbound) => (handshake, outbound),
         crate::net_processing::HandshakeStart::Pending(pending, commit) => {
             let (store, result) = run_commit(commit).await;
@@ -2760,6 +2762,7 @@ mod tests {
             Box::new(gated),
             clock,
             crate::pow::Work::ZERO,
+            crate::chainparams::Network::Regtest.default_assume_valid(),
         )
         .unwrap();
         let genesis = crate::chainparams::Network::Regtest.genesis();
@@ -2770,14 +2773,20 @@ mod tests {
 
         let high_work_min = chain.tip().work().saturating_add(chain.tip().work());
         gate.set_fail_sync(true);
-        let restart = chain.prepare_restart_if_below(high_work_min).unwrap();
+        let restart = chain
+            .prepare_restart_if_below(high_work_min)
+            .unwrap()
+            .unwrap();
         let (store, result) = restart.run();
         let finished = chain.finish_restart(store, result);
         assert!(finished.is_err(), "{finished:?}");
         assert_eq!(chain.tip().height(), 2);
 
         gate.set_fail_sync(false);
-        let restart = chain.prepare_restart_if_below(high_work_min).unwrap();
+        let restart = chain
+            .prepare_restart_if_below(high_work_min)
+            .unwrap()
+            .unwrap();
         let (store, result) = restart.run();
         chain.finish_restart(store, result).unwrap();
         assert_eq!(chain.tip().height(), 0);

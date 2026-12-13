@@ -71,6 +71,10 @@ struct Bitcoind {
 
 impl Bitcoind {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(extra_args: &[&str]) -> Self {
         let path = std::env::var_os("BITCOIND").expect("BITCOIND holds the path of bitcoind");
         let lock = std::fs::File::create(std::env::temp_dir().join("elo-bitcoind.lock")).unwrap();
         lock.lock().unwrap();
@@ -102,6 +106,7 @@ impl Bitcoind {
             .arg("-rpcbind=127.0.0.1")
             .arg(format!("-rpcport={rpc_port}"))
             .arg("-printtoconsole=0")
+            .args(extra_args)
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -1489,6 +1494,367 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
     assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
     assert_eq!(elo.process.exit_code(), Some(0));
     assert!(!cookie_path.exists());
+}
+
+#[test]
+fn assumevalid_skips_bad_signature_below_and_rejects_above() {
+    let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+    let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+    let mut pay_to_key = vec![u8::try_from(public_key.len()).unwrap()];
+    pay_to_key.extend_from_slice(&public_key);
+    pay_to_key.push(0xac);
+    let mut signature = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([9; 32]), &secret)
+        .serialize_der()
+        .to_vec();
+    signature.push(0x01);
+    let mut bad_script_sig = vec![u8::try_from(signature.len()).unwrap()];
+    bad_script_sig.extend_from_slice(&signature);
+
+    let genesis_hash =
+        display_hex_to_bytes("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206");
+    let genesis_time = 1_296_688_602_u32;
+
+    let total_blocks = 2_125_usize;
+    let mut raw_blocks = Vec::with_capacity(total_blocks);
+    let mut raw_headers = Vec::with_capacity(total_blocks);
+    let mut hashes_display = Vec::with_capacity(total_blocks);
+    let mut prev_hash = genesis_hash;
+    let mut prev_time = genesis_time;
+    let mut cb_1_txid = [0_u8; 32];
+    let mut cb_2_txid = [0_u8; 32];
+
+    for height in 1..=total_blocks {
+        let (cb_value, cb_script) = match height {
+            1 | 2 => (5_000_000_000_u64, pay_to_key.as_slice()),
+            _ => (0_u64, &[0x51][..]),
+        };
+        let coinbase = encode_coinbase_tx(height, cb_value, cb_script);
+        let coinbase_txid = bitcoin_hashes::sha256d::Hash::hash(&coinbase).to_byte_array();
+        if height == 1 {
+            cb_1_txid = coinbase_txid;
+        } else if height == 2 {
+            cb_2_txid = coinbase_txid;
+        }
+        let extra_tx = match height {
+            102 => Some(encode_spend_tx(cb_1_txid, &bad_script_sig, 4_900_000_000)),
+            104 => Some(encode_spend_tx(cb_2_txid, &bad_script_sig, 4_900_000_000)),
+            _ => None,
+        };
+        let merkle_root = match &extra_tx {
+            None => coinbase_txid,
+            Some(tx) => {
+                let txid = bitcoin_hashes::sha256d::Hash::hash(tx).to_byte_array();
+                let mut pair = [0_u8; 64];
+                pair[..32].copy_from_slice(&coinbase_txid);
+                pair[32..].copy_from_slice(&txid);
+                bitcoin_hashes::sha256d::Hash::hash(&pair).to_byte_array()
+            }
+        };
+        let time = prev_time + 1;
+        let (header, hash) = mine_regtest_header(prev_hash, merkle_root, time);
+        let mut block =
+            Vec::with_capacity(80 + 1 + coinbase.len() + extra_tx.as_ref().map_or(0, Vec::len));
+        block.extend_from_slice(&header);
+        match &extra_tx {
+            None => {
+                block.push(1);
+                block.extend_from_slice(&coinbase);
+            }
+            Some(tx) => {
+                block.push(2);
+                block.extend_from_slice(&coinbase);
+                block.extend_from_slice(tx);
+            }
+        }
+        raw_headers.push(hex_bytes(&header));
+        raw_blocks.push(hex_bytes(&block));
+        hashes_display.push(bytes_to_display_hex(&hash));
+        prev_hash = hash;
+        prev_time = time;
+    }
+
+    let hash_103 = &hashes_display[102];
+    let hash_104 = &hashes_display[103];
+    let hash_tip = &hashes_display[total_blocks - 1];
+
+    let bitcoind = Bitcoind::start_with(&[&format!("-assumevalid={hash_104}")]);
+    for chunk in raw_headers.chunks(250) {
+        rpc_batch(&bitcoind, "submitheader", chunk);
+    }
+    for chunk in raw_blocks.chunks(250) {
+        rpc_batch(&bitcoind, "submitblock", chunk);
+    }
+    assert_eq!(
+        bitcoind.cli(&["getblockcount"]).trim(),
+        total_blocks.to_string()
+    );
+    assert_eq!(bitcoind.cli(&["getbestblockhash"]).trim(), hash_tip);
+
+    let peer = bitcoind.peer.to_string();
+    let assume_flag = format!("--assumevalid={hash_103}");
+    {
+        let mut elo =
+            Elo::start_with(&[&assume_flag, "--metrics", "127.0.0.1:0", "regtest", &peer]);
+        let listen = elo.event("metrics", SYNC_TIMEOUT);
+        let address: std::net::SocketAddr = listen
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _ = elo.tip_at(
+            bitcoind.peer,
+            u32::try_from(total_blocks).unwrap(),
+            hash_tip,
+        );
+        for height in 1..=103 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            let expected_txs = if height == 102 { 2 } else { 1 };
+            assert_eq!(
+                line,
+                format!(
+                    "level=info event=block peer={} height={height} hash={} transactions={expected_txs} scripts=skipped",
+                    bitcoind.peer,
+                    hashes_display[height - 1],
+                )
+            );
+        }
+        let end = elo.event("end", SYNC_TIMEOUT);
+        assert!(
+            end.contains("unconnectable block: a transaction input script fails with EvalFalse"),
+            "{end}"
+        );
+        let metrics = scrape(address);
+        assert!(metrics.contains("elo_block_height 103\n"), "{metrics}");
+        assert!(
+            metrics.contains("elo_blocks_connected_total 103\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_blocks_scripts_skipped_total 103\n"),
+            "{metrics}"
+        );
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--assumevalid=0",
+            "--metrics",
+            "127.0.0.1:0",
+            "regtest",
+            &peer,
+        ]);
+        let listen = elo.event("metrics", SYNC_TIMEOUT);
+        let address: std::net::SocketAddr = listen
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _ = elo.tip_at(
+            bitcoind.peer,
+            u32::try_from(total_blocks).unwrap(),
+            hash_tip,
+        );
+        for height in 1..=101 {
+            let line = elo.event("block", SYNC_TIMEOUT);
+            assert_eq!(
+                line,
+                format!(
+                    "level=info event=block peer={} height={height} hash={} transactions=1",
+                    bitcoind.peer,
+                    hashes_display[height - 1],
+                )
+            );
+        }
+        let end = elo.event("end", SYNC_TIMEOUT);
+        assert!(
+            end.contains("unconnectable block: a transaction input script fails with EvalFalse"),
+            "{end}"
+        );
+        let metrics = scrape(address);
+        assert!(metrics.contains("elo_block_height 101\n"), "{metrics}");
+        assert!(
+            metrics.contains("elo_blocks_connected_total 101\n"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("elo_blocks_scripts_skipped_total 0\n"),
+            "{metrics}"
+        );
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+}
+
+fn encode_bip34_script_sig(height: usize) -> Vec<u8> {
+    if height <= 16 {
+        return vec![0x50 + u8::try_from(height).unwrap(), 0x00];
+    }
+    let mut payload = Vec::new();
+    let mut remaining = height;
+    while remaining > 0 {
+        payload.push(remaining.to_le_bytes()[0]);
+        remaining >>= 8;
+    }
+    if payload.last().unwrap() & 0x80 != 0 {
+        payload.push(0x00);
+    }
+    let mut out = vec![u8::try_from(payload.len()).unwrap()];
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn encode_coinbase_tx(height: usize, value: u64, script_pubkey: &[u8]) -> Vec<u8> {
+    let script_sig = encode_bip34_script_sig(height);
+    let mut out = Vec::new();
+    out.extend_from_slice(&1_i32.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&[0_u8; 32]);
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.push(u8::try_from(script_sig.len()).unwrap());
+    out.extend_from_slice(&script_sig);
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&value.to_le_bytes());
+    out.push(u8::try_from(script_pubkey.len()).unwrap());
+    out.extend_from_slice(script_pubkey);
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out
+}
+
+fn encode_spend_tx(prev_txid: [u8; 32], script_sig: &[u8], value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&2_i32.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&prev_txid);
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.push(u8::try_from(script_sig.len()).unwrap());
+    out.extend_from_slice(script_sig);
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&value.to_le_bytes());
+    out.push(1);
+    out.push(0x51);
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out
+}
+
+fn mine_regtest_header(
+    prev_hash: [u8; 32],
+    merkle_root: [u8; 32],
+    time: u32,
+) -> ([u8; 80], [u8; 32]) {
+    let mut header = [0_u8; 80];
+    header[0..4].copy_from_slice(&4_i32.to_le_bytes());
+    header[4..36].copy_from_slice(&prev_hash);
+    header[36..68].copy_from_slice(&merkle_root);
+    header[68..72].copy_from_slice(&time.to_le_bytes());
+    header[72..76].copy_from_slice(&0x207f_ffff_u32.to_le_bytes());
+    for nonce in 0..=u32::MAX {
+        header[76..80].copy_from_slice(&nonce.to_le_bytes());
+        let hash = bitcoin_hashes::sha256d::Hash::hash(&header).to_byte_array();
+        if hash[31] < 0x7f {
+            return (header, hash);
+        }
+    }
+    panic!("no nonce mined regtest header");
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        use std::fmt::Write;
+        write!(out, "{byte:02x}").unwrap();
+    }
+    out
+}
+
+fn bytes_to_display_hex(bytes: &[u8; 32]) -> String {
+    let mut reversed = *bytes;
+    reversed.reverse();
+    hex_bytes(&reversed)
+}
+
+fn display_hex_to_bytes(hex: &str) -> [u8; 32] {
+    let mut out = [0_u8; 32];
+    let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+    assert!(rem.is_empty());
+    for (&[hi, lo], slot) in pairs.iter().zip(out.iter_mut().rev()) {
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => panic!("bad hex byte {b}"),
+        };
+        *slot = (nibble(hi) << 4) + nibble(lo);
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = usize::from(chunk[0]);
+        let b1 = usize::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = usize::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[(triple >> 18) & 0x3f]));
+        out.push(char::from(TABLE[(triple >> 12) & 0x3f]));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[(triple >> 6) & 0x3f])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[triple & 0x3f])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn rpc_batch(bitcoind: &Bitcoind, method: &str, hex_items: &[String]) {
+    let cookie =
+        std::fs::read_to_string(bitcoind.datadir.0.join("regtest").join(".cookie")).unwrap();
+    let auth = base64_encode(cookie.trim().as_bytes());
+    let mut body = String::from("[");
+    for (index, item) in hex_items.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        use std::fmt::Write;
+        write!(
+            body,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{index},\"method\":\"{method}\",\"params\":[\"{item}\"]}}"
+        )
+        .unwrap();
+    }
+    body.push(']');
+    let request = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        bitcoind.rpc_port,
+        body.len()
+    );
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", bitcoind.rpc_port)).unwrap();
+    std::io::Write::write_all(&mut stream, request.as_bytes()).unwrap();
+    let mut response = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
+    let (head, resp_body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{head}\n{resp_body}"
+    );
+    assert!(
+        !resp_body.contains("\"error\":{\"code\"") && resp_body.contains("\"result\":null"),
+        "{resp_body}"
+    );
+    assert_eq!(
+        resp_body.matches("\"result\":null").count(),
+        hex_items.len(),
+        "{resp_body}"
+    );
 }
 
 fn cli_command(base_args: &[&str], command: &[&str]) -> std::process::Output {

@@ -485,7 +485,7 @@ impl<'a> Handshake<'a> {
         chain: &'a mut crate::chain::Chain,
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
-    ) -> HandshakeStart<'a> {
+    ) -> Result<HandshakeStart<'a>, crate::storage::StorageError> {
         let ours = our_version(peer, timestamp, nonce);
         let mut payload = Vec::new();
         ours.encode(&mut payload);
@@ -494,8 +494,8 @@ impl<'a> Handshake<'a> {
         assert!(input.is_empty());
 
         let outbound = HandshakeOutbound::Version(payload);
-        if let Some(commit) = chain.prepare_restart_if_below(work_min) {
-            return HandshakeStart::Pending(
+        if let Some(commit) = chain.prepare_restart_if_below(work_min)? {
+            return Ok(HandshakeStart::Pending(
                 PendingHandshake {
                     chain,
                     work_min,
@@ -504,13 +504,13 @@ impl<'a> Handshake<'a> {
                     outbound,
                 },
                 commit,
-            );
+            ));
         }
         if chain.tip().work() < work_min {
             assert_eq!(chain.tip().height(), 0);
         }
 
-        HandshakeStart::Ready(
+        Ok(HandshakeStart::Ready(
             Handshake {
                 state: State::AwaitingVersion,
                 chain,
@@ -520,7 +520,7 @@ impl<'a> Handshake<'a> {
                 message_count: 0,
             },
             outbound,
-        )
+        ))
     }
 
     #[cfg(any(test, fuzzing))]
@@ -532,7 +532,7 @@ impl<'a> Handshake<'a> {
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
     ) -> Result<(Handshake<'a>, HandshakeOutbound), crate::storage::StorageError> {
-        match Handshake::begin(peer, timestamp, nonce, chain, work_min, salt) {
+        match Handshake::begin(peer, timestamp, nonce, chain, work_min, salt)? {
             HandshakeStart::Ready(handshake, outbound) => Ok((handshake, outbound)),
             HandshakeStart::Pending(pending, commit) => {
                 let (store, result) = commit.run();
@@ -789,6 +789,7 @@ pub(crate) struct Progress {
     low_work_download: Option<LowWorkDownload>,
     utxo: crate::utxo::UtxoSummary,
     blocks_connected: u64,
+    blocks_scripts_skipped: u64,
 }
 
 impl Progress {
@@ -804,14 +805,17 @@ impl Progress {
         let tip = chain.tip();
         let utxo = chain.utxo_summary();
         let blocks_connected = chain.blocks_connected();
+        let blocks_scripts_skipped = chain.blocks_scripts_skipped();
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
+        assert!(blocks_scripts_skipped <= blocks_connected);
         Progress {
             chain_id,
             tip,
             low_work_download,
             utxo,
             blocks_connected,
+            blocks_scripts_skipped,
         }
     }
 
@@ -833,6 +837,10 @@ impl Progress {
 
     pub(crate) fn blocks_connected(self) -> u64 {
         self.blocks_connected
+    }
+
+    pub(crate) fn blocks_scripts_skipped(self) -> u64 {
+        self.blocks_scripts_skipped
     }
 }
 
@@ -5481,6 +5489,7 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 work_min,
+                crate::chainparams::Network::Regtest.default_assume_valid(),
             )
             .unwrap();
             let batch = &headers[..count];
