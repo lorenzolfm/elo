@@ -132,6 +132,12 @@ async fn run(options: Options) -> std::process::ExitCode {
     {
         return exit_stdout(error);
     }
+    let anchors_dir = anchors_dir(&options);
+    let anchors = match &anchors_dir {
+        Some(dir) => elo::anchors::load(dir, options.network),
+        None => Vec::new(),
+    };
+    let connected = std::cell::Cell::new(None);
     let peer: std::rc::Rc<std::cell::RefCell<Option<elo::rpc::PeerInfo>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let rpc = match options.rpc {
@@ -188,6 +194,10 @@ async fn run(options: Options) -> std::process::ExitCode {
                 rpc_serve,
                 node(
                     &options.source,
+                    Anchors {
+                        dial_first: anchors.into_iter(),
+                        connected: &connected,
+                    },
                     options.transport,
                     &mut chain,
                     &metrics,
@@ -208,6 +218,9 @@ async fn run(options: Options) -> std::process::ExitCode {
             if let Err(error) = chain.flush() {
                 return exit(&format_args!("storage: {error}"));
             }
+            if let Err(error) = save_anchors(anchors_dir.as_deref(), options.network, &connected) {
+                return exit(&format_args!("anchors: {error}"));
+            }
             last(&elo::logging::Last::StopRpc);
             std::process::ExitCode::SUCCESS
         }
@@ -215,9 +228,32 @@ async fn run(options: Options) -> std::process::ExitCode {
             if let Err(error) = chain.flush() {
                 return exit(&format_args!("storage: {error}"));
             }
+            if let Err(error) = save_anchors(anchors_dir.as_deref(), options.network, &connected) {
+                return exit(&format_args!("anchors: {error}"));
+            }
             stop(signal)
         }
         Either::Second(Either::Second(NodeEnd::Exit(code))) => code,
+    }
+}
+
+fn anchors_dir(options: &Options) -> Option<std::path::PathBuf> {
+    match (&options.storage, &options.source) {
+        (Some(storage), elo::net::Source::Seeds(_)) => {
+            Some(storage.datadir.join(options.network.dir_name()))
+        }
+        (_, elo::net::Source::Destination(_)) | (None, elo::net::Source::Seeds(_)) => None,
+    }
+}
+
+fn save_anchors(
+    dir: Option<&std::path::Path>,
+    network: elo::chainparams::Network,
+    connected: &std::cell::Cell<Option<std::net::SocketAddr>>,
+) -> Result<(), std::io::Error> {
+    match dir {
+        Some(dir) => elo::anchors::save(dir, network, connected.get().as_slice()),
+        None => Ok(()),
     }
 }
 
@@ -300,6 +336,11 @@ async fn beside<T>(
     .await
 }
 
+struct Anchors<'a> {
+    dial_first: std::vec::IntoIter<elo::net::PeerAddress>,
+    connected: &'a std::cell::Cell<Option<std::net::SocketAddr>>,
+}
+
 enum NodeEnd {
     Stop(Signal),
     Exit(std::process::ExitCode),
@@ -307,6 +348,7 @@ enum NodeEnd {
 
 async fn node(
     source: &elo::net::Source,
+    mut anchors: Anchors<'_>,
     transport: elo::net::Transport,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
@@ -315,7 +357,10 @@ async fn node(
 ) -> NodeEnd {
     let mut next_peer_id: u64 = 0;
     loop {
-        let destination = source.destination();
+        let destination = match anchors.dial_first.next() {
+            Some(anchor) => std::borrow::Cow::Owned(elo::net::Destination::Address(anchor)),
+            None => source.destination(),
+        };
         let end = match signals
             .unless(dial(
                 &destination,
@@ -323,11 +368,15 @@ async fn node(
                 chain,
                 metrics,
                 peer,
+                anchors.connected,
                 &mut next_peer_id,
             ))
             .await
         {
-            Ok(Ok(end)) => end,
+            Ok(Ok(end)) => {
+                anchors.connected.set(None);
+                end
+            }
             Ok(Err(error)) => return NodeEnd::Exit(exit_stdout(error)),
             Err(signal) => return NodeEnd::Stop(signal),
         };
@@ -515,6 +564,7 @@ async fn dial(
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
     peer: &std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
+    connected: &std::cell::Cell<Option<std::net::SocketAddr>>,
     next_peer_id: &mut u64,
 ) -> Result<End, std::io::Error> {
     let (connection, version) =
@@ -524,6 +574,7 @@ async fn dial(
         };
     metrics.peer_sync();
     let address = connection.address();
+    connected.set(Some(address));
     let peer_id = *next_peer_id;
     *next_peer_id = next_peer_id.saturating_add(1);
     let active_peer = ActivePeer::new(
@@ -1795,5 +1846,101 @@ mod tests {
         assert!(super::load_asmap(&super::AsmapOption::File(missing)).is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn anchors_live_in_the_network_dir_only_with_a_datadir_and_seeds() {
+        let with_seeds = parse_options(&["--datadir", "/tmp/elo", "testnet4"]).unwrap();
+        assert_eq!(
+            super::anchors_dir(&with_seeds),
+            Some(
+                std::path::PathBuf::from("/tmp/elo")
+                    .join(elo::chainparams::Network::Testnet4.dir_name())
+            )
+        );
+        for args in [
+            &["--datadir", "/tmp/elo", "testnet4", "127.0.0.1"][..],
+            &["testnet4"],
+            &["testnet4", "127.0.0.1"],
+        ] {
+            assert_eq!(
+                super::anchors_dir(&parse_options(args).unwrap()),
+                None,
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_saves_the_connected_peer_for_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("elo-anchors-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let network = elo::chainparams::Network::Testnet4;
+        let peer = std::net::SocketAddr::from(([198, 51, 100, 7], 48333));
+        let connected = std::cell::Cell::new(Some(peer));
+
+        super::save_anchors(None, network, &connected).unwrap();
+        assert!(elo::anchors::load(&dir, network).is_empty());
+
+        super::save_anchors(Some(&dir), network, &connected).unwrap();
+        assert_eq!(
+            elo::anchors::load(&dir, network),
+            vec![elo::net::PeerAddress::new(peer).unwrap()]
+        );
+
+        super::save_anchors(Some(&dir), network, &std::cell::Cell::new(None)).unwrap();
+        assert!(elo::anchors::load(&dir, network).is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(super::save_anchors(Some(&dir), network, &connected).is_err());
+    }
+
+    #[test]
+    fn the_node_dials_the_anchors_before_the_seeds() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener =
+                tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .await
+                    .unwrap();
+            let anchor = elo::net::PeerAddress::new(listener.local_addr().unwrap()).unwrap();
+            let network = elo::chainparams::Network::Testnet4;
+            let mut chain = elo::chain::Chain::with_config(
+                network,
+                network.default_assume_valid(),
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
+            );
+            let metrics = elo::metrics::Metrics::new(&chain);
+            let peer = std::cell::RefCell::new(None);
+            let connected = std::cell::Cell::new(None);
+            let mut signals = super::Signals::new().unwrap();
+            let source = elo::net::Source::Seeds(elo::net::Seeds::new(network).unwrap());
+            let node = super::node(
+                &source,
+                super::Anchors {
+                    dial_first: vec![anchor].into_iter(),
+                    connected: &connected,
+                },
+                elo::net::Transport::V1Only,
+                &mut chain,
+                &metrics,
+                &peer,
+                &mut signals,
+            );
+            let first = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                super::either(node, listener.accept()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(first, super::Either::Second(Ok(_))));
+            assert_eq!(connected.get(), None);
+        });
     }
 }
