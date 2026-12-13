@@ -1,0 +1,422 @@
+const ANCHORS_MAX: usize = 2;
+
+const _: () = assert!(ANCHORS_MAX <= u8::MAX as usize);
+
+const FILENAME: &str = "anchors.dat";
+const FILENAME_TMP: &str = "anchors.dat.tmp";
+
+const FILE_MAGIC: [u8; 8] = *b"ELOANCH1";
+const KIND_IPV4: u8 = 4;
+const KIND_IPV6: u8 = 6;
+const CHECKSUM_LEN: usize = 32;
+const HEADER_LEN: usize = 13;
+const FILE_BYTES_MIN: usize = 45;
+const FILE_BYTES_MAX: usize = 83;
+const READ_BYTES_MAX: u64 = 84;
+
+const _: () = assert!(FILE_BYTES_MIN == HEADER_LEN + CHECKSUM_LEN);
+const _: () = assert!(FILE_BYTES_MAX == HEADER_LEN + ANCHORS_MAX * 19 + CHECKSUM_LEN);
+const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeError {
+    TooShort,
+    TooLarge,
+    BadMagic,
+    WrongNetwork,
+    ChecksumMismatch,
+    TooMany(u8),
+    InvalidKind(u8),
+    InvalidAddress,
+    DuplicateAddress,
+    TrailingBytes,
+}
+
+pub fn save(
+    dir: &std::path::Path,
+    network: crate::chainparams::Network,
+    anchors: &[std::net::SocketAddr],
+) -> Result<(), std::io::Error> {
+    let encoded = encode(network, anchors);
+    let tmp_path = dir.join(FILENAME_TMP);
+    let mut file = std::fs::File::create(&tmp_path)?;
+    std::io::Write::write_all(&mut file, &encoded)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, dir.join(FILENAME))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+pub fn load(
+    dir: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> Result<Vec<crate::net::PeerAddress>, std::io::Error> {
+    let path = dir.join(FILENAME);
+    let bytes = match read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    std::fs::remove_file(&path)?;
+    Ok(decode(network, &bytes).unwrap_or_default())
+}
+
+fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(FILE_BYTES_MAX + 1);
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
+    assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
+    Ok(bytes)
+}
+
+fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]) -> Vec<u8> {
+    let mut unique: Vec<std::net::SocketAddr> = Vec::with_capacity(ANCHORS_MAX);
+    for &address in anchors {
+        if unique.len() == ANCHORS_MAX {
+            break;
+        }
+        let canonical = std::net::SocketAddr::new(address.ip().to_canonical(), address.port());
+        if crate::net::PeerAddress::new(canonical).is_some() && !unique.contains(&canonical) {
+            unique.push(canonical);
+        }
+    }
+
+    assert!(unique.len() <= ANCHORS_MAX, "{}", unique.len());
+
+    let mut out = Vec::with_capacity(FILE_BYTES_MAX);
+    out.extend_from_slice(&FILE_MAGIC);
+    out.extend_from_slice(&network.magic());
+    out.push(u8::try_from(unique.len()).unwrap_or(u8::MAX));
+    for address in unique {
+        match address.ip() {
+            std::net::IpAddr::V4(v4) => {
+                out.push(KIND_IPV4);
+                out.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                out.push(KIND_IPV6);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+        out.extend_from_slice(&address.port().to_be_bytes());
+    }
+    let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
+    out.extend_from_slice(checksum.as_byte_array());
+    assert!(out.len() >= FILE_BYTES_MIN, "{}", out.len());
+    assert!(out.len() <= FILE_BYTES_MAX, "{}", out.len());
+    out
+}
+
+fn decode(
+    network: crate::chainparams::Network,
+    bytes: &[u8],
+) -> Result<Vec<crate::net::PeerAddress>, DecodeError> {
+    if bytes.len() < FILE_BYTES_MIN {
+        return Err(DecodeError::TooShort);
+    }
+    if bytes.len() > FILE_BYTES_MAX {
+        return Err(DecodeError::TooLarge);
+    }
+    let Some((body, stored_checksum)) = bytes.split_last_chunk::<CHECKSUM_LEN>() else {
+        return Err(DecodeError::TooShort);
+    };
+    let computed = bitcoin_hashes::sha256d::Hash::hash(body);
+    if computed.as_byte_array() != stored_checksum {
+        return Err(DecodeError::ChecksumMismatch);
+    }
+    let Some((&header, mut cursor)) = body.split_first_chunk::<HEADER_LEN>() else {
+        return Err(DecodeError::TooShort);
+    };
+    let [magic @ .., n0, n1, n2, n3, count] = header;
+    if magic != FILE_MAGIC {
+        return Err(DecodeError::BadMagic);
+    }
+    if [n0, n1, n2, n3] != network.magic() {
+        return Err(DecodeError::WrongNetwork);
+    }
+    if usize::from(count) > ANCHORS_MAX {
+        return Err(DecodeError::TooMany(count));
+    }
+
+    let mut anchors: Vec<crate::net::PeerAddress> = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let Some((&kind, rest)) = cursor.split_first() else {
+            return Err(DecodeError::TooShort);
+        };
+        cursor = rest;
+        let ip = match kind {
+            KIND_IPV4 => {
+                let Some((octets, rest)) = cursor.split_first_chunk::<4>() else {
+                    return Err(DecodeError::TooShort);
+                };
+                cursor = rest;
+                std::net::IpAddr::V4(std::net::Ipv4Addr::from(*octets))
+            }
+            KIND_IPV6 => {
+                let Some((octets, rest)) = cursor.split_first_chunk::<16>() else {
+                    return Err(DecodeError::TooShort);
+                };
+                cursor = rest;
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(*octets)).to_canonical()
+            }
+            other => return Err(DecodeError::InvalidKind(other)),
+        };
+        let Some((port, rest)) = cursor.split_first_chunk::<2>() else {
+            return Err(DecodeError::TooShort);
+        };
+        cursor = rest;
+        let address = std::net::SocketAddr::new(ip, u16::from_be_bytes(*port));
+        let Some(anchor) = crate::net::PeerAddress::new(address) else {
+            return Err(DecodeError::InvalidAddress);
+        };
+        if anchors.contains(&anchor) {
+            return Err(DecodeError::DuplicateAddress);
+        }
+        anchors.push(anchor);
+    }
+    if !cursor.is_empty() {
+        return Err(DecodeError::TrailingBytes);
+    }
+    assert_eq!(anchors.len(), usize::from(count));
+    Ok(anchors)
+}
+
+#[cfg(test)]
+mod tests {
+    fn v4(last: u8, port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, last)),
+            port,
+        )
+    }
+
+    fn v6(last: u16, port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                0x2606, 0x4700, 0x4700, 0, 0, 0, 0, last,
+            )),
+            port,
+        )
+    }
+
+    fn peers(addresses: &[std::net::SocketAddr]) -> Vec<crate::net::PeerAddress> {
+        addresses
+            .iter()
+            .map(|&address| crate::net::PeerAddress::new(address).unwrap())
+            .collect()
+    }
+
+    fn sign(mut body: Vec<u8>) -> Vec<u8> {
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&body);
+        body.extend_from_slice(checksum.as_byte_array());
+        body
+    }
+
+    fn header(network: crate::chainparams::Network, count: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&super::FILE_MAGIC);
+        body.extend_from_slice(&network.magic());
+        body.push(count);
+        body
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "elo-anchors-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn encode_keeps_the_first_two_distinct_dialable_addresses() {
+        let net = crate::chainparams::Network::Mainnet;
+        let empty = super::encode(net, &[]);
+        assert_eq!(empty.len(), super::FILE_BYTES_MIN);
+        assert_eq!(super::decode(net, &empty), Ok(Vec::new()));
+
+        let a1 = v4(1, 8333);
+        let a1_mapped = std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv4Addr::new(198, 51, 100, 1).to_ipv6_mapped()),
+            8333,
+        );
+        let a2 = v6(0x1111, 8333);
+        let a3 = v4(3, 8333);
+        let port_zero = v4(4, 0);
+        let unspecified =
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8333);
+
+        let encoded = super::encode(net, &[port_zero, unspecified, a1, a1_mapped, a2, a3]);
+        assert_eq!(super::decode(net, &encoded), Ok(peers(&[a1, a2])));
+
+        let one = super::encode(net, &[a1_mapped]);
+        assert_eq!(super::decode(net, &one), Ok(peers(&[a1])));
+
+        let max_len = super::encode(net, &[v6(1, 8333), v6(2, 8333)]);
+        assert_eq!(max_len.len(), super::FILE_BYTES_MAX);
+        assert_eq!(
+            super::decode(net, &max_len),
+            Ok(peers(&[v6(1, 8333), v6(2, 8333)]))
+        );
+    }
+
+    #[test]
+    fn decode_rejects_every_corruption_case() {
+        let net = crate::chainparams::Network::Mainnet;
+        assert_eq!(
+            super::decode(net, &[0_u8; super::FILE_BYTES_MIN - 1]),
+            Err(super::DecodeError::TooShort)
+        );
+        assert_eq!(
+            super::decode(net, &[0_u8; super::FILE_BYTES_MAX + 1]),
+            Err(super::DecodeError::TooLarge)
+        );
+
+        let valid = super::encode(net, &[v4(1, 8333)]);
+        let mut bad_checksum = valid.clone();
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0xff;
+        assert_eq!(
+            super::decode(net, &bad_checksum),
+            Err(super::DecodeError::ChecksumMismatch)
+        );
+
+        let mut bad_magic = header(net, 0);
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        assert_eq!(
+            super::decode(net, &sign(bad_magic)),
+            Err(super::DecodeError::BadMagic)
+        );
+
+        assert_eq!(
+            super::decode(crate::chainparams::Network::Testnet4, &valid),
+            Err(super::DecodeError::WrongNetwork)
+        );
+
+        assert_eq!(
+            super::decode(net, &sign(header(net, 3))),
+            Err(super::DecodeError::TooMany(3))
+        );
+
+        assert_eq!(
+            super::decode(net, &sign(header(net, 1))),
+            Err(super::DecodeError::TooShort)
+        );
+
+        let mut bad_kind = header(net, 1);
+        bad_kind.push(99);
+        assert_eq!(
+            super::decode(net, &sign(bad_kind)),
+            Err(super::DecodeError::InvalidKind(99))
+        );
+
+        let mut short_v4 = header(net, 1);
+        short_v4.push(super::KIND_IPV4);
+        short_v4.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            super::decode(net, &sign(short_v4)),
+            Err(super::DecodeError::TooShort)
+        );
+
+        let mut short_v6 = header(net, 1);
+        short_v6.push(super::KIND_IPV6);
+        short_v6.extend_from_slice(&[1; 15]);
+        assert_eq!(
+            super::decode(net, &sign(short_v6)),
+            Err(super::DecodeError::TooShort)
+        );
+
+        let mut short_port = header(net, 1);
+        short_port.push(super::KIND_IPV4);
+        short_port.extend_from_slice(&[1, 2, 3, 4, 80]);
+        assert_eq!(
+            super::decode(net, &sign(short_port)),
+            Err(super::DecodeError::TooShort)
+        );
+
+        let mut port_zero = header(net, 1);
+        port_zero.push(super::KIND_IPV4);
+        port_zero.extend_from_slice(&[1, 2, 3, 4]);
+        port_zero.extend_from_slice(&0_u16.to_be_bytes());
+        assert_eq!(
+            super::decode(net, &sign(port_zero)),
+            Err(super::DecodeError::InvalidAddress)
+        );
+
+        let mut unspecified_v6 = header(net, 1);
+        unspecified_v6.push(super::KIND_IPV6);
+        unspecified_v6.extend_from_slice(&[0; 16]);
+        unspecified_v6.extend_from_slice(&8333_u16.to_be_bytes());
+        assert_eq!(
+            super::decode(net, &sign(unspecified_v6)),
+            Err(super::DecodeError::InvalidAddress)
+        );
+
+        let mut duplicate = header(net, 2);
+        for _ in 0..2 {
+            duplicate.push(super::KIND_IPV4);
+            duplicate.extend_from_slice(&[1, 2, 3, 4]);
+            duplicate.extend_from_slice(&8333_u16.to_be_bytes());
+        }
+        assert_eq!(
+            super::decode(net, &sign(duplicate)),
+            Err(super::DecodeError::DuplicateAddress)
+        );
+
+        let mut trailing = header(net, 0);
+        trailing.push(0xaa);
+        assert_eq!(
+            super::decode(net, &sign(trailing)),
+            Err(super::DecodeError::TrailingBytes)
+        );
+    }
+
+    #[test]
+    fn load_reads_a_saved_file_once_and_treats_a_bad_file_as_empty() {
+        let dir = temp_dir("load");
+        let net = crate::chainparams::Network::Regtest;
+        let path = dir.join(super::FILENAME);
+        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+
+        let anchors = [v4(10, 18444), v6(2, 18444)];
+        super::save(&dir, net, &anchors).unwrap();
+        assert!(path.exists());
+        assert!(!dir.join(super::FILENAME_TMP).exists());
+        assert_eq!(super::load(&dir, net).unwrap(), peers(&anchors));
+        assert!(!path.exists());
+        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+
+        super::save(&dir, net, &anchors).unwrap();
+        assert_eq!(
+            super::load(&dir, crate::chainparams::Network::Testnet4).unwrap(),
+            Vec::new()
+        );
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert!(!path.exists());
+
+        let mut oversized = super::encode(net, &anchors);
+        oversized.resize(1 << 20, 0);
+        std::fs::write(&path, &oversized).unwrap();
+        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert!(!path.exists());
+
+        super::save(&dir, net, &[]).unwrap();
+        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(super::load(&dir, net).is_err());
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(super::save(&dir, net, &anchors).is_err());
+    }
+}

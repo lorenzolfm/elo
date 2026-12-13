@@ -105,12 +105,21 @@ a peer that you name. A lookup that times out ends the dial at once, because
 the resolver does not answer. Regtest has no seeds, so `elo regtest` needs a
 peer.
 
+With no peer and `--datadir`, a clean stop (a signal or the `stop` RPC) writes
+the address of the connected peer to `<path>/<network>/anchors.dat`. On the
+next start, elo reads that file, deletes it, and dials those addresses first,
+each one time, before it looks up a seed. A missing, torn, corrupt or too large
+file gives no anchors and is not an error. A crash leaves no file, so elo does
+not dial the same anchors again after each crash. A peer that you name does not
+use anchors.
+
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
 dial. It logs the signal and exits with 0. elo exits with 1 only on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics`, a write to stdout fails, a read of
-`/dev/urandom` fails, or its storage fails or is locked or corrupt. A bug
-panics: elo logs the panic and exits with 101. Bad usage exits with 2.
+`/dev/urandom` fails, its storage fails or is locked or corrupt, or the read or
+delete of `anchors.dat` at a start or its write at a stop fails. A bug panics:
+elo logs the panic and exits with 101. Bad usage exits with 2.
 
 ## Log
 

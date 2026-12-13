@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod anchors;
 pub mod asmap;
 mod bip324;
 mod block;
