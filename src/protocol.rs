@@ -402,6 +402,10 @@ impl Headers {
         self.0.first()
     }
 
+    pub(crate) fn last(&self) -> Option<&crate::block::BlockHeader> {
+        self.0.last()
+    }
+
     pub(crate) fn as_slice(&self) -> &[crate::block::BlockHeader] {
         assert!(self.0.len() <= HEADERS_COUNT_MAX);
         &self.0

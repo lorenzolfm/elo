@@ -69,15 +69,19 @@ those headers again. From the
 handshake on, it pings the peer every 2 min.
 It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It drops a peer whose header sync does not end within 15 min plus
-1 ms for each 10 min from the tip of elo to the local clock. It also drops a
-peer that sends `wtxidrelay` or `sendaddrv2` after
-the handshake. elo sends `sendaddrv2` before its `verack`, and `getaddr` after
-the `verack` of the peer, but not to an anchor. It reads `addr` and `addrv2` and
-keeps IPv4 and IPv6 addresses. It ignores the addresses from an anchor. It drops
-a peer that sends more than 1000 addresses in one message. It accepts 1 address
-each 10 s from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and
-drops the others. elo has no address table yet, so it only counts the
-addresses. When a connection ends, elo logs the reason, waits 5 s and dials
+1 ms for each 10 min from the tip of elo to the local clock. After the header
+sync, a peer shows elo a tip when a `headers` of the peer ends on that tip. When
+the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
+`getheaders` from the parent of its tip. It drops the peer if the peer then
+shows no such tip within 2 min. A tip at genesis never starts this timer. It
+also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
+elo sends `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
+the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4 and
+IPv6 addresses. It ignores the addresses from an anchor. It drops a peer that
+sends more than 1000 addresses in one message. It accepts 1 address each 10 s
+from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
+others. elo has no address table yet, so it only counts the addresses. When a
+connection ends, elo logs the reason, waits 5 s and dials
 again. Each connection logs the `version` and the `tip` again. The
 chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
