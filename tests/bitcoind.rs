@@ -4555,3 +4555,77 @@ fn hash_hex(hash: bitcoin_hashes::sha256d::Hash) -> String {
     }
     out
 }
+
+#[test]
+fn addrman_persists_secret_key_and_recovers_from_corrupt_file() {
+    let bitcoind = Bitcoind::start();
+    let peer = bitcoind.peer.to_string();
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-addrman-persist-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let datadir_arg = datadir.0.to_str().unwrap();
+    let addrman_path = datadir.0.join("regtest").join("addrman.dat");
+
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let _ = elo.event("tip", SYNC_TIMEOUT);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+    assert!(addrman_path.exists());
+    let first_bytes = std::fs::read(&addrman_path).unwrap();
+    let first_am = elo::addrman::AddrMan::decode(
+        elo::chainparams::Network::Regtest,
+        elo::netgroup::NetGroupManager::disabled(),
+        &first_bytes,
+    )
+    .unwrap();
+    let first_secret = *first_am.secret_key();
+    assert_eq!(
+        first_am.get(bitcoind.peer).unwrap().table,
+        elo::addrman::Table::Tried
+    );
+
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let _ = elo.event("tip", SYNC_TIMEOUT);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+    let second_bytes = std::fs::read(&addrman_path).unwrap();
+    let second_am = elo::addrman::AddrMan::decode(
+        elo::chainparams::Network::Regtest,
+        elo::netgroup::NetGroupManager::disabled(),
+        &second_bytes,
+    )
+    .unwrap();
+    assert_eq!(*second_am.secret_key(), first_secret);
+    assert_eq!(
+        second_am.get(bitcoind.peer).unwrap().table,
+        elo::addrman::Table::Tried
+    );
+
+    std::fs::write(&addrman_path, b"corrupt addrman data").unwrap();
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let _ = elo.event("tip", SYNC_TIMEOUT);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+    let recovered_bytes = std::fs::read(&addrman_path).unwrap();
+    let recovered_am = elo::addrman::AddrMan::decode(
+        elo::chainparams::Network::Regtest,
+        elo::netgroup::NetGroupManager::disabled(),
+        &recovered_bytes,
+    )
+    .unwrap();
+    assert_ne!(*recovered_am.secret_key(), first_secret);
+    assert_eq!(
+        recovered_am.get(bitcoind.peer).unwrap().table,
+        elo::addrman::Table::Tried
+    );
+}

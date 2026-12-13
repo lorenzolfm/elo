@@ -304,6 +304,10 @@ impl Version {
         self.services
     }
 
+    pub fn service_bits(&self) -> u64 {
+        self.services.bits()
+    }
+
     pub(crate) fn timestamp(&self) -> i64 {
         self.timestamp
     }

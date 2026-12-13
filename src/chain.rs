@@ -1038,7 +1038,7 @@ impl Chain {
         self.inner.borrow().locator()
     }
 
-    pub(crate) fn network(&self) -> crate::chainparams::Network {
+    pub fn network(&self) -> crate::chainparams::Network {
         self.inner.borrow().network()
     }
 

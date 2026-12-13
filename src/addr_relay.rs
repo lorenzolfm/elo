@@ -55,14 +55,21 @@ impl std::fmt::Display for AddrError {
 
 impl std::error::Error for AddrError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceivedAddr {
+    pub addr: std::net::SocketAddr,
+    pub services: u64,
+    pub time: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct Received {
-    accepted: Vec<std::net::SocketAddr>,
+    accepted: Vec<ReceivedAddr>,
     rate_limited: usize,
 }
 
 impl Received {
-    pub(crate) fn accepted(&self) -> &[std::net::SocketAddr] {
+    pub(crate) fn accepted(&self) -> &[ReceivedAddr] {
         &self.accepted
     }
 
@@ -139,26 +146,30 @@ fn read_port(input: &mut &[u8]) -> Result<u16, AddrError> {
     Ok(u16::from_be_bytes(port))
 }
 
-fn decode_v1(input: &mut &[u8]) -> Result<Vec<std::net::SocketAddr>, AddrError> {
+fn decode_v1(input: &mut &[u8]) -> Result<Vec<ReceivedAddr>, AddrError> {
     let count = read_count(input)?;
     let mut addresses = Vec::with_capacity(count);
     for _ in 0..count {
-        u32::decode(input).map_err(AddrError::Payload)?;
-        u64::decode(input).map_err(AddrError::Payload)?;
+        let time = u32::decode(input).map_err(AddrError::Payload)?;
+        let services = u64::decode(input).map_err(AddrError::Payload)?;
         let ip = <[u8; 16]>::decode(input).map_err(AddrError::Payload)?;
         let port = read_port(input)?;
         let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)).to_canonical();
-        addresses.push(std::net::SocketAddr::new(ip, port));
+        addresses.push(ReceivedAddr {
+            addr: std::net::SocketAddr::new(ip, port),
+            services,
+            time,
+        });
     }
     Ok(addresses)
 }
 
-fn decode_v2(input: &mut &[u8]) -> Result<Vec<std::net::SocketAddr>, AddrError> {
+fn decode_v2(input: &mut &[u8]) -> Result<Vec<ReceivedAddr>, AddrError> {
     let count = read_count(input)?;
     let mut addresses = Vec::with_capacity(count);
     for _ in 0..count {
-        u32::decode(input).map_err(AddrError::Payload)?;
-        crate::serialize::read_compact_u64(input).map_err(AddrError::Payload)?;
+        let time = u32::decode(input).map_err(AddrError::Payload)?;
+        let services = crate::serialize::read_compact_u64(input).map_err(AddrError::Payload)?;
         let network = u8::decode(input).map_err(AddrError::Payload)?;
         let length = crate::serialize::read_compact_size(input).map_err(AddrError::Payload)?;
         if length > BIP155_ADDRESS_LENGTH_MAX {
@@ -188,7 +199,11 @@ fn decode_v2(input: &mut &[u8]) -> Result<Vec<std::net::SocketAddr>, AddrError> 
             _ => None,
         };
         if let Some(ip) = ip {
-            addresses.push(std::net::SocketAddr::new(ip, port));
+            addresses.push(ReceivedAddr {
+                addr: std::net::SocketAddr::new(ip, port),
+                services,
+                time,
+            });
         }
     }
     Ok(addresses)
@@ -249,7 +264,9 @@ pub(crate) mod fuzz {
                     );
                     let kept = received.accepted().len();
                     assert_eq!(kept + received.rate_limited(), addresses.len());
-                    assert_eq!(received.accepted(), &addresses[..kept]);
+                    let received_addrs: Vec<std::net::SocketAddr> =
+                        received.accepted().iter().map(|entry| entry.addr).collect();
+                    assert_eq!(received_addrs, addresses[..kept]);
                     let tokens_count = usize::try_from(refilled / super::ADDRESS_COST_TENTHS)
                         .expect("the bucket holds at most 1001 addresses");
                     assert_eq!(kept, addresses.len().min(tokens_count));
@@ -417,12 +434,13 @@ pub(crate) mod fuzz {
         payload: &[u8],
     ) -> Result<Vec<std::net::SocketAddr>, super::AddrError> {
         let mut input = payload;
-        if msg_type == crate::protocol::ADDRV2 {
-            super::decode_v2(&mut input)
+        let entries = if msg_type == crate::protocol::ADDRV2 {
+            super::decode_v2(&mut input)?
         } else {
             assert_eq!(msg_type, crate::protocol::ADDR);
-            super::decode_v1(&mut input)
-        }
+            super::decode_v1(&mut input)?
+        };
+        Ok(entries.into_iter().map(|entry| entry.addr).collect())
     }
 
     fn check_addresses(addresses: &[std::net::SocketAddr]) {
@@ -640,6 +658,16 @@ mod tests {
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
     ) -> Result<Vec<std::net::SocketAddr>, super::AddrError> {
+        Ok(accept_all_entries(msg_type, payload)?
+            .into_iter()
+            .map(|entry| entry.addr)
+            .collect())
+    }
+
+    fn accept_all_entries(
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> Result<Vec<super::ReceivedAddr>, super::AddrError> {
         let mut bucket = super::AddrBucket {
             tokens_tenths: super::TOKENS_TENTHS_MAX,
             updated: 0,
@@ -651,16 +679,32 @@ mod tests {
 
     #[test]
     fn core_addr_and_addrv2_vectors_decode_to_the_same_addresses() {
-        let expected = vec![localhost(0), localhost(0x00f1), localhost(0xf1f2)];
+        let expected = vec![
+            super::ReceivedAddr {
+                addr: localhost(0),
+                services: 0,
+                time: 0x4966_bc61,
+            },
+            super::ReceivedAddr {
+                addr: localhost(0x00f1),
+                services: 1,
+                time: 0x8376_6279,
+            },
+            super::ReceivedAddr {
+                addr: localhost(0xf1f2),
+                services: 0x0448,
+                time: u32::MAX,
+            },
+        ];
         assert_eq!(
-            accept_all(
+            accept_all_entries(
                 crate::protocol::ADDR,
                 &crate::fixtures::hex(ADDR_V1_CORE_HEX)
             ),
             Ok(expected.clone())
         );
         assert_eq!(
-            accept_all(
+            accept_all_entries(
                 crate::protocol::ADDRV2,
                 &crate::fixtures::hex(ADDR_V2_CORE_HEX)
             ),
@@ -798,7 +842,7 @@ mod tests {
         let received = receive_at(bucket, crate::protocol::ADDR, &full, now).unwrap();
         assert_eq!(received.rate_limited(), 0);
         let received = receive_at(bucket, crate::protocol::ADDR, &v1_payload(&[v4(2)]), now);
-        assert_eq!(received.unwrap().accepted(), [v4(2)]);
+        assert_eq!(received.unwrap().accepted()[0].addr, v4(2));
         assert_eq!(bucket.tokens_tenths, 0);
     }
 
@@ -809,15 +853,29 @@ mod tests {
         let three = v1_payload(&[v4(1), v4(2), v4(3)]);
 
         let received = receive_at(&mut bucket, crate::protocol::ADDR, &three, 1_009).unwrap();
-        assert_eq!(received.accepted(), []);
+        assert!(received.accepted().is_empty());
         assert_eq!(received.rate_limited(), 3);
 
         let received = receive_at(&mut bucket, crate::protocol::ADDR, &three, 1_010).unwrap();
-        assert_eq!(received.accepted(), [v4(1)]);
+        assert_eq!(
+            received
+                .accepted()
+                .iter()
+                .map(|entry| entry.addr)
+                .collect::<Vec<_>>(),
+            [v4(1)]
+        );
         assert_eq!(received.rate_limited(), 2);
 
         let received = receive_at(&mut bucket, crate::protocol::ADDR, &three, 1_040).unwrap();
-        assert_eq!(received.accepted(), [v4(1), v4(2), v4(3)]);
+        assert_eq!(
+            received
+                .accepted()
+                .iter()
+                .map(|entry| entry.addr)
+                .collect::<Vec<_>>(),
+            [v4(1), v4(2), v4(3)]
+        );
         assert_eq!(received.rate_limited(), 0);
     }
 
@@ -846,7 +904,14 @@ mod tests {
         assert_eq!(received.rate_limited(), 1);
 
         let received = receive_at(&mut bucket, crate::protocol::ADDR, &one, 1_010).unwrap();
-        assert_eq!(received.accepted(), [v4(1)]);
+        assert_eq!(
+            received
+                .accepted()
+                .iter()
+                .map(|entry| entry.addr)
+                .collect::<Vec<_>>(),
+            [v4(1)]
+        );
     }
 
     #[test]

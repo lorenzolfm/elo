@@ -1,5 +1,3 @@
-use crate::addrman::GroupMapper;
-
 pub(crate) const NODES_MAX: usize = 256;
 
 const _: () = assert!(NODES_MAX >= 1);
@@ -292,9 +290,9 @@ impl AddrBatch {
         std::net::Ipv4Addr::new(a, b, c, d)
     }
 
-    pub(crate) fn group(self) -> crate::addrman::NetGroup {
+    pub(crate) fn group(self) -> crate::netgroup::NetGroup {
         let [a, b] = self.prefix;
-        crate::addrman::DefaultGroupMapper
+        crate::netgroup::NetGroupManager::disabled()
             .group(std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, 0, 0)))
     }
 
@@ -606,7 +604,7 @@ pub(crate) struct Simulation<M: PeerManager> {
     addr_to_node: std::collections::BTreeMap<std::net::SocketAddr, usize>,
     connections: std::collections::BTreeMap<PeerId, LiveConnection>,
     address_groups:
-        std::collections::BTreeSet<(crate::addrman::NetGroup, crate::addrman::NetGroup)>,
+        std::collections::BTreeSet<(crate::netgroup::NetGroup, crate::netgroup::NetGroup)>,
     queue: std::collections::BinaryHeap<std::cmp::Reverse<ScheduledEvent>>,
     manager: M,
 }
@@ -722,7 +720,7 @@ impl<M: PeerManager> Simulation<M> {
                     self.messages_delivered = self.messages_delivered.saturating_add(1);
                     if let SimMessage::Addr(batch) = message {
                         assert!(conn.node_index < self.nodes.len());
-                        let source = crate::addrman::DefaultGroupMapper
+                        let source = crate::netgroup::NetGroupManager::disabled()
                             .group(self.nodes[conn.node_index].addr.ip());
                         self.address_groups.insert((batch.group(), source));
                     }
@@ -1283,7 +1281,7 @@ pub(crate) struct SkeletonPeerManager {
     peer_timeout: SimDuration,
     poll_interval: SimDuration,
     peers: std::collections::BTreeMap<PeerId, ActivePeer>,
-    addresses: crate::addrman::AddrMan<crate::addrman::DefaultGroupMapper>,
+    addresses: crate::addrman::AddrMan<crate::netgroup::NetGroupManager>,
     best_tip_height: u64,
     next_ping_nonce: u64,
 }
@@ -1301,7 +1299,7 @@ impl SkeletonPeerManager {
             addresses: crate::addrman::AddrMan::new(
                 [0; 32],
                 ADDR_NETWORK,
-                crate::addrman::DefaultGroupMapper,
+                crate::netgroup::NetGroupManager::disabled(),
             ),
             best_tip_height: 0,
             next_ping_nonce: 1,
@@ -1310,8 +1308,11 @@ impl SkeletonPeerManager {
 
     pub(crate) fn with_address_key(mut self, key: [u8; 32]) -> Self {
         assert_eq!(self.addresses.len(), 0);
-        self.addresses =
-            crate::addrman::AddrMan::new(key, ADDR_NETWORK, crate::addrman::DefaultGroupMapper);
+        self.addresses = crate::addrman::AddrMan::new(
+            key,
+            ADDR_NETWORK,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
         self
     }
 
@@ -1438,9 +1439,9 @@ impl SkeletonPeerManager {
                             .checked_add(accepted)
                             .expect("accepted addresses overflow");
                         let source = active.addr.ip();
-                        for &address in received.accepted() {
+                        for &entry in received.accepted() {
                             self.addresses.add(
-                                address,
+                                entry.addr,
                                 0,
                                 now.as_secs(),
                                 source,
@@ -3746,8 +3747,12 @@ mod tests {
             let mut bucket = crate::addr_relay::AddrBucket::getaddr_sent(0);
             let received = bucket.receive(&message, 0).unwrap();
             assert_eq!(
-                received.accepted(),
-                &[v4(23, 1, 255, 255), v4(23, 1, 0, 0), v4(23, 1, 0, 1)]
+                received
+                    .accepted()
+                    .iter()
+                    .map(|entry| entry.addr)
+                    .collect::<Vec<_>>(),
+                [v4(23, 1, 255, 255), v4(23, 1, 0, 0), v4(23, 1, 0, 1)]
             );
             assert_eq!(received.rate_limited(), 0);
 
@@ -3771,7 +3776,7 @@ mod tests {
             );
             assert_eq!(
                 batch.group(),
-                crate::addrman::NetGroup::Ipv4Prefix16([23, 1])
+                crate::netgroup::NetGroup::Ipv4Prefix16([23, 1])
             );
         }
     }

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod addr_relay;
-mod addrman;
+pub mod addrman;
 pub mod anchors;
 pub mod asmap;
 mod bip324;
@@ -28,6 +28,7 @@ mod protocol;
 pub mod rpc;
 mod script;
 pub mod script_pool;
+pub mod seeds;
 mod serialize;
 #[cfg(any(test, fuzzing))]
 mod sim;
