@@ -29,6 +29,8 @@ const _: () = assert!(NEW_BUCKETS_PER_SOURCE_GROUP >= 1);
 pub(crate) const NEW_BUCKETS_PER_ADDRESS: usize = 8;
 
 const _: () = assert!(NEW_BUCKETS_PER_ADDRESS >= 1);
+const _: () = assert!(NEW_BUCKETS_PER_ADDRESS <= u8::MAX as usize);
+const _: () = assert!(NEW_BUCKETS_PER_ADDRESS < u64::BITS as usize);
 
 pub(crate) const HORIZON_SECS: u64 = 2_592_000;
 pub(crate) const FUTURE_MARGIN_SECS: u64 = 600;
@@ -93,7 +95,7 @@ pub(crate) struct DefaultGroupMapper;
 impl GroupMapper for DefaultGroupMapper {
     fn group(&self, ip: std::net::IpAddr) -> NetGroup {
         let canonical = ip.to_canonical();
-        if !is_routable(canonical) {
+        if crate::net::is_reserved(canonical) {
             return NetGroup::Local;
         }
         match canonical {
@@ -105,46 +107,6 @@ impl GroupMapper for DefaultGroupMapper {
                 let [a, b, c, d, ..] = v6.octets();
                 NetGroup::Ipv6Prefix32([a, b, c, d])
             }
-        }
-    }
-}
-
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-pub(crate) fn is_routable(ip: std::net::IpAddr) -> bool {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            let is_this_network = a == 0;
-            let is_shared = a == 100 && (64..=127).contains(&b);
-            let is_ietf_protocol = a == 192 && b == 0 && c == 0;
-            let is_benchmarking = a == 198 && (18..=19).contains(&b);
-            let is_reserved_high = a >= 240;
-            !(is_this_network
-                || v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || is_shared
-                || is_ietf_protocol
-                || is_benchmarking
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || is_reserved_high)
-        }
-        std::net::IpAddr::V6(v6) => {
-            let [first, second, ..] = v6.segments();
-            let is_documentation = first == 0x2001 && second == 0x0db8;
-            let is_orchid =
-                first == 0x2001 && (second & 0xfff0 == 0x0010 || second & 0xfff0 == 0x0020);
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || is_documentation
-                || is_orchid)
         }
     }
 }
@@ -168,7 +130,7 @@ pub(crate) fn is_acceptable(
         crate::chainparams::Network::Regtest => true,
         crate::chainparams::Network::Mainnet
         | crate::chainparams::Network::Testnet4
-        | crate::chainparams::Network::Signet => is_routable(ip),
+        | crate::chainparams::Network::Signet => !crate::net::is_reserved(ip),
     }
 }
 
@@ -258,17 +220,26 @@ struct AddrId(u64);
     expect(dead_code, reason = "wired to peer manager in #190-#193")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Table {
+    New { refs: std::num::NonZeroU8 },
+    Tried,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired to peer manager in #190-#193")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AddrEntry {
     pub(crate) addr: std::net::SocketAddr,
     pub(crate) services: u64,
     pub(crate) source: std::net::IpAddr,
     pub(crate) last_seen: u64,
-    pub(crate) last_try: u64,
-    pub(crate) last_count_attempt: u64,
-    pub(crate) last_success: u64,
+    pub(crate) last_try: Option<u64>,
+    pub(crate) last_count_attempt: Option<u64>,
+    pub(crate) last_success: Option<u64>,
     pub(crate) attempts: u32,
-    pub(crate) ref_count: usize,
-    pub(crate) in_tried: bool,
+    pub(crate) table: Table,
 }
 
 impl AddrEntry {
@@ -277,7 +248,9 @@ impl AddrEntry {
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     pub(crate) fn is_terrible(&self, now: u64) -> bool {
-        if self.last_try > 0 && now.saturating_sub(self.last_try) <= RECENT_TRY_GRACE_SECS {
+        if let Some(last_try) = self.last_try
+            && now.saturating_sub(last_try) <= RECENT_TRY_GRACE_SECS
+        {
             return false;
         }
         if self.last_seen > now.saturating_add(FUTURE_MARGIN_SECS) {
@@ -286,13 +259,12 @@ impl AddrEntry {
         if now.saturating_sub(self.last_seen) > HORIZON_SECS {
             return true;
         }
-        if self.last_success == 0 && self.attempts >= RETRIES {
-            return true;
+        match self.last_success {
+            None => self.attempts >= RETRIES,
+            Some(last_success) => {
+                now.saturating_sub(last_success) > MIN_FAIL_SECS && self.attempts >= MAX_FAILURES
+            }
         }
-        if now.saturating_sub(self.last_success) > MIN_FAIL_SECS && self.attempts >= MAX_FAILURES {
-            return true;
-        }
-        false
     }
 
     #[cfg_attr(
@@ -301,7 +273,9 @@ impl AddrEntry {
     )]
     pub(crate) fn chance_scaled(&self, now: u64) -> u64 {
         let mut chance = CHANCE_SCALE;
-        if self.last_try > 0 && now.saturating_sub(self.last_try) < RECENT_TRY_DEPRIORITIZE_SECS {
+        if let Some(last_try) = self.last_try
+            && now.saturating_sub(last_try) < RECENT_TRY_DEPRIORITIZE_SECS
+        {
             chance /= 100;
         }
         let capped = self.attempts.min(CHANCE_ATTEMPTS_CAP);
@@ -320,7 +294,7 @@ impl AddrEntry {
 pub(crate) struct SelectedAddr {
     pub(crate) addr: std::net::SocketAddr,
     pub(crate) services: u64,
-    pub(crate) last_try: u64,
+    pub(crate) last_try: Option<u64>,
     pub(crate) from_tried: bool,
 }
 
@@ -333,7 +307,7 @@ pub(crate) struct AddrMan<G: GroupMapper> {
     network: crate::chainparams::Network,
     mapper: G,
     next_id: u64,
-    last_good: u64,
+    last_good: Option<u64>,
     new_count: usize,
     tried_count: usize,
     new_buckets: Vec<[Option<AddrId>; BUCKET_SIZE]>,
@@ -358,7 +332,7 @@ impl<G: GroupMapper> AddrMan<G> {
             network,
             mapper,
             next_id: 1,
-            last_good: 0,
+            last_good: None,
             new_count: 0,
             tried_count: 0,
             new_buckets: vec![[None; BUCKET_SIZE]; NEW_BUCKET_COUNT],
@@ -445,59 +419,42 @@ impl<G: GroupMapper> AddrMan<G> {
             time_penalty_secs
         };
 
-        let id = if let Some(&existing_id) = self.addr_to_id.get(&canonical_addr) {
-            let Some(entry) = self.entries.get_mut(&existing_id) else {
-                return false;
-            };
-            let currently_online = now.saturating_sub(last_seen) < ONLINE_WINDOW_SECS;
-            let update_interval = if currently_online {
-                UPDATE_INTERVAL_ONLINE_SECS
-            } else {
-                UPDATE_INTERVAL_OFFLINE_SECS
-            };
-            if entry
-                .last_seen
-                .saturating_add(update_interval)
-                .saturating_add(penalty)
-                < last_seen
-            {
-                entry.last_seen = last_seen.saturating_sub(penalty);
+        let existing = match self.addr_to_id.get(&canonical_addr) {
+            None => None,
+            Some(&existing_id) => {
+                let Some(entry) = self.entries.get_mut(&existing_id) else {
+                    return false;
+                };
+                let currently_online = now.saturating_sub(last_seen) < ONLINE_WINDOW_SECS;
+                let update_interval = if currently_online {
+                    UPDATE_INTERVAL_ONLINE_SECS
+                } else {
+                    UPDATE_INTERVAL_OFFLINE_SECS
+                };
+                if entry
+                    .last_seen
+                    .saturating_add(update_interval)
+                    .saturating_add(penalty)
+                    < last_seen
+                {
+                    entry.last_seen = last_seen.saturating_sub(penalty);
+                }
+                entry.services |= services;
+                if last_seen <= entry.last_seen {
+                    return false;
+                }
+                let Table::New { refs } = entry.table else {
+                    return false;
+                };
+                if usize::from(refs.get()) >= NEW_BUCKETS_PER_ADDRESS {
+                    return false;
+                }
+                let factor = 1_u64 << refs.get();
+                if !rng.next_u64().is_multiple_of(factor) {
+                    return false;
+                }
+                Some((existing_id, refs))
             }
-            entry.services |= services;
-            if last_seen <= entry.last_seen {
-                return false;
-            }
-            if entry.in_tried {
-                return false;
-            }
-            if entry.ref_count >= NEW_BUCKETS_PER_ADDRESS {
-                return false;
-            }
-            let shift = u32::try_from(entry.ref_count).unwrap_or(0);
-            let factor = 1_u64 << shift;
-            if !rng.next_u64().is_multiple_of(factor) {
-                return false;
-            }
-            existing_id
-        } else {
-            let new_id = AddrId(self.next_id);
-            self.next_id = self.next_id.saturating_add(1);
-            let entry = AddrEntry {
-                addr: canonical_addr,
-                services,
-                source: canonical_source,
-                last_seen: last_seen.saturating_sub(penalty),
-                last_try: 0,
-                last_count_attempt: 0,
-                last_success: 0,
-                attempts: 0,
-                ref_count: 0,
-                in_tried: false,
-            };
-            self.entries.insert(new_id, entry);
-            self.addr_to_id.insert(canonical_addr, new_id);
-            self.new_count = self.new_count.saturating_add(1);
-            new_id
         };
 
         let addr_group = self.mapper.group(canonical_addr.ip());
@@ -505,34 +462,55 @@ impl<G: GroupMapper> AddrMan<G> {
         let bucket = new_bucket(&self.secret_key, addr_group, source_group);
         let pos = bucket_position(&self.secret_key, true, bucket, canonical_addr);
 
-        let slot = self.new_buckets[bucket][pos];
-        if slot == Some(id) {
-            return false;
-        }
-        let mut insert = slot.is_none();
-        if let Some(existing_id) = slot {
-            let candidate_ref_count = self.entries.get(&id).map_or(0, |entry| entry.ref_count);
-            let can_evict = self.entries.get(&existing_id).is_some_and(|existing| {
-                existing.is_terrible(now) || (existing.ref_count > 1 && candidate_ref_count == 0)
-            });
-            if can_evict {
-                insert = true;
+        if let Some(occupant_id) = self.new_buckets[bucket][pos] {
+            if existing.is_some_and(|(existing_id, _)| existing_id == occupant_id) {
+                return false;
             }
-        }
-        if insert {
+            let Some(occupant) = self.entries.get(&occupant_id) else {
+                return false;
+            };
+            let occupant_shared = matches!(occupant.table, Table::New { refs } if refs.get() > 1);
+            let can_evict = occupant.is_terrible(now) || (occupant_shared && existing.is_none());
+            if !can_evict {
+                return false;
+            }
             self.clear_new(bucket, pos);
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.ref_count = entry.ref_count.saturating_add(1);
-                self.new_buckets[bucket][pos] = Some(id);
-            }
-        } else if self
-            .entries
-            .get(&id)
-            .is_some_and(|entry| entry.ref_count == 0)
-        {
-            self.delete_entry(id);
         }
-        insert
+
+        let id = match existing {
+            Some((existing_id, refs)) => {
+                let refs = refs.saturating_add(1);
+                assert!(usize::from(refs.get()) <= NEW_BUCKETS_PER_ADDRESS);
+                let Some(entry) = self.entries.get_mut(&existing_id) else {
+                    return false;
+                };
+                entry.table = Table::New { refs };
+                existing_id
+            }
+            None => {
+                let new_id = AddrId(self.next_id);
+                self.next_id = self.next_id.saturating_add(1);
+                let entry = AddrEntry {
+                    addr: canonical_addr,
+                    services,
+                    source: canonical_source,
+                    last_seen: last_seen.saturating_sub(penalty),
+                    last_try: None,
+                    last_count_attempt: None,
+                    last_success: None,
+                    attempts: 0,
+                    table: Table::New {
+                        refs: std::num::NonZeroU8::MIN,
+                    },
+                };
+                self.entries.insert(new_id, entry);
+                self.addr_to_id.insert(canonical_addr, new_id);
+                self.new_count = self.new_count.saturating_add(1);
+                new_id
+            }
+        };
+        self.new_buckets[bucket][pos] = Some(id);
+        true
     }
 
     #[cfg_attr(
@@ -545,21 +523,21 @@ impl<G: GroupMapper> AddrMan<G> {
         test_before_evict: bool,
         now: u64,
     ) -> bool {
-        self.last_good = now;
+        self.last_good = Some(now);
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return false;
         };
-        let in_tried = {
+        let table = {
             let Some(entry) = self.entries.get_mut(&id) else {
                 return false;
             };
-            entry.last_success = now;
-            entry.last_try = now;
+            entry.last_success = Some(now);
+            entry.last_try = Some(now);
             entry.attempts = 0;
-            entry.in_tried
+            entry.table
         };
-        if in_tried {
+        if table == Table::Tried {
             return false;
         }
 
@@ -586,12 +564,16 @@ impl<G: GroupMapper> AddrMan<G> {
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
         };
+        let last_good = self.last_good;
         let Some(entry) = self.entries.get_mut(&id) else {
             return;
         };
-        entry.last_try = now;
-        if count_failure && entry.last_count_attempt < self.last_good {
-            entry.last_count_attempt = now;
+        entry.last_try = Some(now);
+        let failure_uncounted = entry.last_count_attempt.is_none_or(|last_count_attempt| {
+            last_good.is_some_and(|last_good| last_count_attempt < last_good)
+        });
+        if count_failure && failure_uncounted {
+            entry.last_count_attempt = Some(now);
             entry.attempts = entry.attempts.saturating_add(1);
         }
     }
@@ -722,7 +704,7 @@ impl<G: GroupMapper> AddrMan<G> {
                 self.tried_collisions.remove(&new_id);
                 continue;
             };
-            if new_entry.in_tried {
+            if new_entry.table == Table::Tried {
                 self.tried_collisions.remove(&new_id);
                 continue;
             }
@@ -739,18 +721,20 @@ impl<G: GroupMapper> AddrMan<G> {
                         self.tried_collisions.remove(&new_id);
                         continue;
                     };
-                    if old_entry.last_success > 0
-                        && now.saturating_sub(old_entry.last_success) < REPLACEMENT_SECS
-                    {
+                    if old_entry.last_success.is_some_and(|last_success| {
+                        now.saturating_sub(last_success) < REPLACEMENT_SECS
+                    }) {
                         self.tried_collisions.remove(&new_id);
-                    } else if old_entry.last_try > 0
-                        && now.saturating_sub(old_entry.last_try) < REPLACEMENT_SECS
+                    } else if let Some(last_try) = old_entry.last_try
+                        && now.saturating_sub(last_try) < REPLACEMENT_SECS
                     {
-                        if now.saturating_sub(old_entry.last_try) > COLLISION_TRY_GRACE_SECS {
+                        if now.saturating_sub(last_try) > COLLISION_TRY_GRACE_SECS {
                             self.good(new_entry.addr, false, now);
                             self.tried_collisions.remove(&new_id);
                         }
-                    } else if now.saturating_sub(new_entry.last_success) > TEST_WINDOW_SECS {
+                    } else if new_entry.last_success.is_none_or(|last_success| {
+                        now.saturating_sub(last_success) > TEST_WINDOW_SECS
+                    }) {
                         self.good(new_entry.addr, false, now);
                         self.tried_collisions.remove(&new_id);
                     }
@@ -780,64 +764,77 @@ impl<G: GroupMapper> AddrMan<G> {
     }
 
     fn clear_new(&mut self, bucket: usize, pos: usize) {
-        if let Some(old_id) = self.new_buckets[bucket][pos].take() {
-            let should_delete = if let Some(entry) = self.entries.get_mut(&old_id) {
-                entry.ref_count = entry.ref_count.saturating_sub(1);
-                entry.ref_count == 0
-            } else {
-                false
-            };
-            if should_delete {
-                self.delete_entry(old_id);
-            }
+        let Some(old_id) = self.new_buckets[bucket][pos].take() else {
+            return;
+        };
+        let Some(entry) = self.entries.get_mut(&old_id) else {
+            return;
+        };
+        let Table::New { refs } = entry.table else {
+            return;
+        };
+        match std::num::NonZeroU8::new(refs.get() - 1) {
+            Some(refs) => entry.table = Table::New { refs },
+            None => self.delete_entry(old_id),
         }
     }
 
     fn delete_entry(&mut self, id: AddrId) {
-        if let Some(removed) = self.entries.remove(&id) {
-            self.addr_to_id.remove(&removed.addr);
-            self.tried_collisions.remove(&id);
-            if removed.in_tried {
-                self.tried_count = self.tried_count.saturating_sub(1);
-            } else {
-                self.new_count = self.new_count.saturating_sub(1);
-            }
+        let Some(removed) = self.entries.remove(&id) else {
+            return;
+        };
+        let removed_id = self.addr_to_id.remove(&removed.addr);
+        assert_eq!(removed_id, Some(id));
+        self.tried_collisions.remove(&id);
+        match removed.table {
+            Table::New { .. } => self.new_count = self.new_count.saturating_sub(1),
+            Table::Tried => self.tried_count = self.tried_count.saturating_sub(1),
         }
     }
 
     fn make_tried(&mut self, id: AddrId, target_bucket: usize, target_pos: usize) {
-        let Some(&entry_copy) = self.entries.get(&id) else {
+        let Some(&entry) = self.entries.get(&id) else {
             return;
         };
-        let mut remaining = entry_copy.ref_count;
-        for bucket in 0..NEW_BUCKET_COUNT {
+        let Table::New { refs } = entry.table else {
+            return;
+        };
+        let start_bucket = new_bucket(
+            &self.secret_key,
+            self.mapper.group(entry.addr.ip()),
+            self.mapper.group(entry.source),
+        );
+        let mut remaining = refs.get();
+        for offset in 0..NEW_BUCKET_COUNT {
             if remaining == 0 {
                 break;
             }
-            let pos = bucket_position(&self.secret_key, true, bucket, entry_copy.addr);
+            let bucket = (start_bucket + offset) % NEW_BUCKET_COUNT;
+            let pos = bucket_position(&self.secret_key, true, bucket, entry.addr);
             if self.new_buckets[bucket][pos] == Some(id) {
                 self.new_buckets[bucket][pos] = None;
-                remaining = remaining.saturating_sub(1);
+                remaining -= 1;
             }
         }
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.ref_count = 0;
-        }
+        assert_eq!(remaining, 0);
         self.new_count = self.new_count.saturating_sub(1);
 
         if let Some(evicted_id) = self.tried_buckets[target_bucket][target_pos].take() {
             self.tried_count = self.tried_count.saturating_sub(1);
-            if let Some(old_entry) = self.entries.get_mut(&evicted_id) {
-                old_entry.in_tried = false;
-                let old_addr = old_entry.addr;
-                let old_source = old_entry.source;
-                let old_addr_group = self.mapper.group(old_addr.ip());
-                let old_source_group = self.mapper.group(old_source);
-                let demote_bucket = new_bucket(&self.secret_key, old_addr_group, old_source_group);
-                let demote_pos = bucket_position(&self.secret_key, true, demote_bucket, old_addr);
+            if let Some(&evicted) = self.entries.get(&evicted_id) {
+                assert_eq!(evicted.table, Table::Tried);
+                let demote_bucket = new_bucket(
+                    &self.secret_key,
+                    self.mapper.group(evicted.addr.ip()),
+                    self.mapper.group(evicted.source),
+                );
+                let demote_pos =
+                    bucket_position(&self.secret_key, true, demote_bucket, evicted.addr);
                 self.clear_new(demote_bucket, demote_pos);
-                if let Some(old_entry) = self.entries.get_mut(&evicted_id) {
-                    old_entry.ref_count = 1;
+                if let Some(evicted) = self.entries.get_mut(&evicted_id) {
+                    evicted.table = Table::New {
+                        refs: std::num::NonZeroU8::MIN,
+                    };
                 }
                 self.new_buckets[demote_bucket][demote_pos] = Some(evicted_id);
                 self.new_count = self.new_count.saturating_add(1);
@@ -846,7 +843,7 @@ impl<G: GroupMapper> AddrMan<G> {
 
         self.tried_buckets[target_bucket][target_pos] = Some(id);
         if let Some(entry) = self.entries.get_mut(&id) {
-            entry.in_tried = true;
+            entry.table = Table::Tried;
         }
         self.tried_count = self.tried_count.saturating_add(1);
     }
@@ -883,6 +880,13 @@ mod tests {
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))
     }
 
+    fn refs(entry: &super::AddrEntry) -> usize {
+        match entry.table {
+            super::Table::New { refs } => usize::from(refs.get()),
+            super::Table::Tried => 0,
+        }
+    }
+
     fn assert_invariants<G: super::GroupMapper>(am: &super::AddrMan<G>) {
         assert_eq!(am.new_buckets.len(), super::NEW_BUCKET_COUNT);
         assert_eq!(am.tried_buckets.len(), super::TRIED_BUCKET_COUNT);
@@ -898,7 +902,7 @@ mod tests {
             for (pos, slot) in bucket.iter().enumerate() {
                 if let Some(id) = slot {
                     let entry = am.entries.get(id).unwrap();
-                    assert!(!entry.in_tried);
+                    assert_ne!(entry.table, super::Table::Tried);
                     assert_eq!(
                         super::bucket_position(&am.secret_key, true, bucket_idx, entry.addr),
                         pos
@@ -913,8 +917,7 @@ mod tests {
             for (pos, slot) in bucket.iter().enumerate() {
                 if let Some(id) = slot {
                     let entry = am.entries.get(id).unwrap();
-                    assert!(entry.in_tried);
-                    assert_eq!(entry.ref_count, 0);
+                    assert_eq!(entry.table, super::Table::Tried);
                     let group = am.mapper.group(entry.addr.ip());
                     assert_eq!(
                         super::tried_bucket(&am.secret_key, entry.addr, group),
@@ -934,18 +937,19 @@ mod tests {
         let mut counted_tried = 0_usize;
         for (&id, entry) in &am.entries {
             assert_eq!(am.addr_to_id.get(&entry.addr), Some(&id));
-            if entry.in_tried {
-                counted_tried += 1;
-                assert_eq!(entry.ref_count, 0);
-                assert!(!seen_new_refs.contains_key(&id));
-            } else {
-                counted_new += 1;
-                assert!(entry.ref_count >= 1);
-                assert!(entry.ref_count <= super::NEW_BUCKETS_PER_ADDRESS);
-                assert_eq!(
-                    seen_new_refs.get(&id).copied().unwrap_or(0),
-                    entry.ref_count
-                );
+            match entry.table {
+                super::Table::Tried => {
+                    counted_tried += 1;
+                    assert!(!seen_new_refs.contains_key(&id));
+                }
+                super::Table::New { refs } => {
+                    counted_new += 1;
+                    assert!(usize::from(refs.get()) <= super::NEW_BUCKETS_PER_ADDRESS);
+                    assert_eq!(
+                        seen_new_refs.get(&id).copied().unwrap_or(0),
+                        usize::from(refs.get())
+                    );
+                }
             }
         }
         assert_eq!(counted_new, am.new_len());
@@ -974,7 +978,6 @@ mod tests {
             v4_ip(255, 255, 255, 255),
         ];
         for ip in non_routable_v4 {
-            assert!(!super::is_routable(ip), "{ip}");
             let sock = std::net::SocketAddr::new(ip, 8333);
             assert!(!super::is_acceptable(
                 sock,
@@ -1009,15 +1012,6 @@ mod tests {
             v4_addr(1, 2, 3, 4, 8333),
             crate::chainparams::Network::Mainnet
         ));
-        assert!(super::is_routable(v4_ip(100, 63, 0, 1)));
-        assert!(super::is_routable(v4_ip(100, 128, 0, 1)));
-        assert!(super::is_routable(v4_ip(198, 17, 0, 1)));
-        assert!(super::is_routable(v4_ip(198, 20, 0, 1)));
-        assert!(super::is_routable(v4_ip(192, 0, 1, 1)));
-        assert!(super::is_routable(v4_ip(192, 1, 0, 1)));
-        assert!(!super::is_routable(v4_ip(239, 255, 255, 255)));
-        assert!(super::is_routable(v4_ip(223, 255, 255, 254)));
-
         let non_routable_v6 = [
             "::",
             "::1",
@@ -1028,15 +1022,26 @@ mod tests {
             "2001:10::1",
             "2001:20::1",
             "::ffff:127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "2002:a00:1::1",
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe",
         ];
         for text in non_routable_v6 {
             let ip: std::net::IpAddr = text.parse().unwrap();
-            assert!(!super::is_routable(ip), "{text}");
+            assert!(
+                !super::is_acceptable(
+                    std::net::SocketAddr::new(ip, 8333),
+                    crate::chainparams::Network::Mainnet
+                ),
+                "{text}"
+            );
         }
         let routable_v6: std::net::IpAddr = "2606:4700:4700::1111".parse().unwrap();
-        assert!(super::is_routable(routable_v6));
-        assert!(super::is_routable("2001:30::1".parse().unwrap()));
-        assert!(super::is_routable("2001:db9::1".parse().unwrap()));
+        assert!(super::is_acceptable(
+            std::net::SocketAddr::new(routable_v6, 8333),
+            crate::chainparams::Network::Mainnet
+        ));
 
         let mapper = super::DefaultGroupMapper;
         assert_eq!(
@@ -1051,6 +1056,36 @@ mod tests {
             super::GroupMapper::group(&mapper, routable_v6),
             super::NetGroup::Ipv6Prefix32([0x26, 0x06, 0x47, 0x00])
         );
+    }
+
+    #[test]
+    fn attempt_counts_one_failure_before_any_success_then_one_per_success() {
+        let now = 30_000_000_u64;
+        let mut rng = TestRng::new(3);
+        let mut am = super::AddrMan::new(
+            [0x07; 32],
+            crate::chainparams::Network::Mainnet,
+            super::DefaultGroupMapper,
+        );
+        let a = v4_addr(45, 3, 3, 3, 8333);
+        let b = v4_addr(46, 4, 4, 4, 8333);
+        let src = v4_ip(99, 1, 1, 1);
+        assert!(am.add(a, 1, now, src, 0, now, &mut rng));
+        assert!(am.add(b, 1, now, src, 0, now, &mut rng));
+
+        am.attempt(a, true, now + 10);
+        assert_eq!(am.get(a).unwrap().attempts, 1);
+        assert_eq!(am.get(a).unwrap().last_count_attempt, Some(now + 10));
+        am.attempt(a, true, now + 20);
+        assert_eq!(am.get(a).unwrap().attempts, 1);
+        assert_eq!(am.get(a).unwrap().last_try, Some(now + 20));
+
+        assert!(am.good(b, true, now + 30));
+        am.attempt(a, true, now + 40);
+        assert_eq!(am.get(a).unwrap().attempts, 2);
+        am.attempt(a, true, now + 50);
+        assert_eq!(am.get(a).unwrap().attempts, 2);
+        assert_invariants(&am);
     }
 
     #[test]
@@ -1099,20 +1134,21 @@ mod tests {
             services: 1,
             source: v4_ip(1, 1, 1, 1),
             last_seen: now,
-            last_try: 0,
-            last_count_attempt: 0,
-            last_success: 0,
+            last_try: None,
+            last_count_attempt: None,
+            last_success: None,
             attempts: 0,
-            ref_count: 1,
-            in_tried: false,
+            table: super::Table::New {
+                refs: std::num::NonZeroU8::MIN,
+            },
         };
         assert!(!base.is_terrible(now));
 
         let mut recent_try_shields = base;
         recent_try_shields.last_seen = 0;
-        recent_try_shields.last_try = now - super::RECENT_TRY_GRACE_SECS;
+        recent_try_shields.last_try = Some(now - super::RECENT_TRY_GRACE_SECS);
         assert!(!recent_try_shields.is_terrible(now));
-        recent_try_shields.last_try = now - super::RECENT_TRY_GRACE_SECS - 1;
+        recent_try_shields.last_try = Some(now - super::RECENT_TRY_GRACE_SECS - 1);
         assert!(recent_try_shields.is_terrible(now));
 
         let mut future = base;
@@ -1134,10 +1170,10 @@ mod tests {
         assert!(retries.is_terrible(now));
 
         let mut old_success = base;
-        old_success.last_success = now - super::MIN_FAIL_SECS;
+        old_success.last_success = Some(now - super::MIN_FAIL_SECS);
         old_success.attempts = super::MAX_FAILURES;
         assert!(!old_success.is_terrible(now));
-        old_success.last_success = now - super::MIN_FAIL_SECS - 1;
+        old_success.last_success = Some(now - super::MIN_FAIL_SECS - 1);
         old_success.attempts = super::MAX_FAILURES - 1;
         assert!(!old_success.is_terrible(now));
         old_success.attempts = super::MAX_FAILURES;
@@ -1145,9 +1181,9 @@ mod tests {
 
         assert_eq!(base.chance_scaled(now), super::CHANCE_SCALE);
         let mut recent = base;
-        recent.last_try = now - super::RECENT_TRY_DEPRIORITIZE_SECS + 1;
+        recent.last_try = Some(now - super::RECENT_TRY_DEPRIORITIZE_SECS + 1);
         assert_eq!(recent.chance_scaled(now), super::CHANCE_SCALE / 100);
-        recent.last_try = now - super::RECENT_TRY_DEPRIORITIZE_SECS;
+        recent.last_try = Some(now - super::RECENT_TRY_DEPRIORITIZE_SECS);
         assert_eq!(recent.chance_scaled(now), super::CHANCE_SCALE);
 
         let mut failed1 = base;
@@ -1219,7 +1255,7 @@ mod tests {
         am.attempt(a2, true, now + 20);
         assert_eq!(am.get(a2).unwrap().attempts, 1);
         am.attempt(a2, false, now + 30);
-        assert_eq!(am.get(a2).unwrap().last_try, now + 30);
+        assert_eq!(am.get(a2).unwrap().last_try, Some(now + 30));
         am.attempt(v4_addr(77, 77, 77, 77, 8333), true, now + 30);
         am.connected(v4_addr(77, 77, 77, 77, 8333), now + 30);
 
@@ -1300,8 +1336,8 @@ mod tests {
 
         am_keep.resolve_collisions(t0 + super::REPLACEMENT_SECS - 1);
         assert_eq!(am_keep.tried_collisions_len(), 0);
-        assert!(am_keep.get(base_addr).unwrap().in_tried);
-        assert!(!am_keep.get(collider).unwrap().in_tried);
+        assert_eq!(am_keep.get(base_addr).unwrap().table, super::Table::Tried);
+        assert_ne!(am_keep.get(collider).unwrap().table, super::Table::Tried);
         assert_invariants(&am_keep);
 
         let mut am_replace =
@@ -1316,13 +1352,19 @@ mod tests {
         am_replace.attempt(base_addr, true, t1 + 10);
         am_replace.resolve_collisions(t1 + 10 + super::COLLISION_TRY_GRACE_SECS);
         assert_eq!(am_replace.tried_collisions_len(), 1);
-        assert!(am_replace.get(base_addr).unwrap().in_tried);
+        assert_eq!(
+            am_replace.get(base_addr).unwrap().table,
+            super::Table::Tried
+        );
 
         am_replace.resolve_collisions(t1 + 10 + super::COLLISION_TRY_GRACE_SECS + 1);
         assert_eq!(am_replace.tried_collisions_len(), 0);
-        assert!(am_replace.get(collider).unwrap().in_tried);
-        assert!(!am_replace.get(base_addr).unwrap().in_tried);
-        assert_eq!(am_replace.get(base_addr).unwrap().ref_count, 1);
+        assert_eq!(am_replace.get(collider).unwrap().table, super::Table::Tried);
+        assert_ne!(
+            am_replace.get(base_addr).unwrap().table,
+            super::Table::Tried
+        );
+        assert_eq!(refs(am_replace.get(base_addr).unwrap()), 1);
         assert_invariants(&am_replace);
 
         let mut am_window =
@@ -1336,8 +1378,8 @@ mod tests {
         assert_eq!(am_window.tried_collisions_len(), 1);
         am_window.resolve_collisions(t2 + super::TEST_WINDOW_SECS + 1);
         assert_eq!(am_window.tried_collisions_len(), 0);
-        assert!(am_window.get(collider).unwrap().in_tried);
-        assert!(!am_window.get(base_addr).unwrap().in_tried);
+        assert_eq!(am_window.get(collider).unwrap().table, super::Table::Tried);
+        assert_ne!(am_window.get(base_addr).unwrap().table, super::Table::Tried);
         assert_invariants(&am_window);
     }
 
@@ -1413,13 +1455,6 @@ mod tests {
 
     #[test]
     fn ipv6_boundaries_and_encoding_distinctness() {
-        assert!(super::is_routable("2002:db8::1".parse().unwrap()));
-        assert!(super::is_routable("2001:0f::1".parse().unwrap()));
-        assert!(!super::is_routable("2001:1f::1".parse().unwrap()));
-        assert!(!super::is_routable("2001:2f::1".parse().unwrap()));
-        assert!(super::is_routable("2002:10::1".parse().unwrap()));
-        assert!(super::is_routable("2002:20::1".parse().unwrap()));
-
         let g_asn = super::encode_group(super::NetGroup::Asn(1));
         let g_v4 = super::encode_group(super::NetGroup::Ipv4Prefix16([1, 0]));
         let g_v6 = super::encode_group(super::NetGroup::Ipv6Prefix32([1, 0, 0, 0]));
@@ -1510,23 +1545,23 @@ mod tests {
             &mut zero_rng
         ));
         assert!(!am_refs.add(a, 1, now - 5_000, v4_ip(71, 0, 1, 1), 0, now, &mut one_rng));
-        assert_eq!(am_refs.get(a).unwrap().ref_count, 1);
+        assert_eq!(refs(am_refs.get(a).unwrap()), 1);
 
         let mut ts = now - 4_000;
         for src_b in 1_u8..=200 {
             ts += 1;
             let _ = am_refs.add(a, 1, ts, v4_ip(71, src_b, 1, 1), 0, now, &mut zero_rng);
-            if am_refs.get(a).unwrap().ref_count == super::NEW_BUCKETS_PER_ADDRESS {
+            if refs(am_refs.get(a).unwrap()) == super::NEW_BUCKETS_PER_ADDRESS {
                 break;
             }
         }
         assert_eq!(
-            am_refs.get(a).unwrap().ref_count,
+            refs(am_refs.get(a).unwrap()),
             super::NEW_BUCKETS_PER_ADDRESS
         );
         assert!(!am_refs.add(a, 1, ts + 100, v4_ip(72, 99, 1, 1), 0, now, &mut zero_rng));
         assert_eq!(
-            am_refs.get(a).unwrap().ref_count,
+            refs(am_refs.get(a).unwrap()),
             super::NEW_BUCKETS_PER_ADDRESS
         );
         assert_invariants(&am_refs);
@@ -1583,10 +1618,10 @@ mod tests {
             now + 10,
             &mut zero_rng
         ));
-        assert_eq!(am_col.get(a).unwrap().ref_count, 2);
+        assert_eq!(refs(am_col.get(a).unwrap()), 2);
         assert!(am_col.add(new_collider, 1, now + 20, src0, 0, now + 20, &mut zero_rng));
-        assert_eq!(am_col.get(a).unwrap().ref_count, 1);
-        assert_eq!(am_col.get(new_collider).unwrap().ref_count, 1);
+        assert_eq!(refs(am_col.get(a).unwrap()), 1);
+        assert_eq!(refs(am_col.get(new_collider).unwrap()), 1);
         assert_eq!(am_col.new_len(), 2);
         assert_invariants(&am_col);
 
@@ -1622,7 +1657,7 @@ mod tests {
         assert!(am.add(penalized, 1, now, src, 0, now, &mut rng));
 
         for step in 1_u64..=8 {
-            am.last_good = now + step * 10;
+            am.last_good = Some(now + step * 10);
             am.attempt(penalized, true, now + step * 10);
         }
         assert_eq!(am.get(penalized).unwrap().attempts, 8);
@@ -1643,7 +1678,7 @@ mod tests {
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         assert!(only_penalized.add(penalized, 1, now, src, 0, now, &mut rng));
         for step in 1_u64..=8 {
-            only_penalized.last_good = now + step * 10;
+            only_penalized.last_good = Some(now + step * 10);
             only_penalized.attempt(penalized, true, now + step * 10);
         }
         let mut stuck_rng = ConstRng(super::CHANCE_SCALE - 1);
@@ -1700,7 +1735,10 @@ mod tests {
         am_empty_slot.tried_count -= 1;
         am_empty_slot.resolve_collisions(now + 3);
         assert_eq!(am_empty_slot.tried_collisions_len(), 0);
-        assert!(am_empty_slot.get(first_collider).unwrap().in_tried);
+        assert_eq!(
+            am_empty_slot.get(first_collider).unwrap().table,
+            super::Table::Tried
+        );
 
         let mut am_exact_rep =
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
@@ -1739,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_selection_hash_position_epoch_zero_and_collision_zero_guards() {
+    fn exact_selection_hash_position_never_tried_and_never_succeeded_guards() {
         let secret = [0xab; 32];
         let mapper = super::DefaultGroupMapper;
 
@@ -1754,20 +1792,21 @@ mod tests {
         }
         assert!(positions.len() >= 32);
 
-        let untried_at_epoch = super::AddrEntry {
+        let never_tried = super::AddrEntry {
             addr: v4_addr(8, 8, 8, 8, 8333),
             services: 1,
             source: v4_ip(1, 1, 1, 1),
             last_seen: 30,
-            last_try: 0,
-            last_count_attempt: 0,
-            last_success: 0,
+            last_try: None,
+            last_count_attempt: None,
+            last_success: None,
             attempts: super::RETRIES,
-            ref_count: 1,
-            in_tried: false,
+            table: super::Table::New {
+                refs: std::num::NonZeroU8::MIN,
+            },
         };
-        assert!(untried_at_epoch.is_terrible(30));
-        let mut untried_zero_attempts = untried_at_epoch;
+        assert!(never_tried.is_terrible(30));
+        let mut untried_zero_attempts = never_tried;
         untried_zero_attempts.attempts = 0;
         assert_eq!(untried_zero_attempts.chance_scaled(30), super::CHANCE_SCALE);
 
@@ -1788,7 +1827,7 @@ mod tests {
             }
         }
         assert!(am.add(a1, 1, now - 9_000, src2.unwrap(), 0, now, &mut rng_two));
-        assert_eq!(am.get(a1).unwrap().ref_count, 2);
+        assert_eq!(refs(am.get(a1).unwrap()), 2);
 
         let a2 = v4_addr(45, 2, 2, 2, 8333);
         assert!(am.add(a2, 1, now, src1, 0, now, &mut rng_two));
@@ -1868,7 +1907,7 @@ mod tests {
         let mut am_chance =
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         assert!(am_chance.add(s_addr1, 1, now, src1, 0, now, &mut rng0));
-        am_chance.last_good = now + 5;
+        am_chance.last_good = Some(now + 5);
         am_chance.attempt(s_addr1, true, now + 5);
         assert_eq!(
             am_chance.get(s_addr1).unwrap().chance_scaled(now + 10_000),
@@ -1984,16 +2023,22 @@ mod tests {
             .entries
             .get_mut(&base_id)
             .unwrap()
-            .last_success = 0;
-        am_zero_guard.entries.get_mut(&base_id).unwrap().last_try = 0;
+            .last_success = None;
+        am_zero_guard.entries.get_mut(&base_id).unwrap().last_try = None;
         assert!(am_zero_guard.add(collider, 1, 100, src1, 0, 100, &mut rng0));
         assert!(!am_zero_guard.good(collider, true, 100));
         am_zero_guard.resolve_collisions(100 + super::COLLISION_TRY_GRACE_SECS + 1);
         assert_eq!(am_zero_guard.tried_collisions_len(), 1);
-        assert!(am_zero_guard.get(base_addr).unwrap().in_tried);
+        assert_eq!(
+            am_zero_guard.get(base_addr).unwrap().table,
+            super::Table::Tried
+        );
         am_zero_guard.resolve_collisions(100 + super::TEST_WINDOW_SECS + 1);
         assert_eq!(am_zero_guard.tried_collisions_len(), 0);
-        assert!(am_zero_guard.get(collider).unwrap().in_tried);
+        assert_eq!(
+            am_zero_guard.get(collider).unwrap().table,
+            super::Table::Tried
+        );
         assert_invariants(&am_zero_guard);
     }
 }
