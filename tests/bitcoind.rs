@@ -1680,7 +1680,14 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
             "getblockchaininfo {key}"
         );
     }
-    for key in ["blocks", "headers", "time", "mediantime", "pruned"] {
+    for key in [
+        "blocks",
+        "headers",
+        "time",
+        "mediantime",
+        "initialblockdownload",
+        "pruned",
+    ] {
         assert_eq!(
             raw_field(&elo_info, key),
             raw_field(&core_info, key),
@@ -1690,6 +1697,18 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
     let elo_info_diff: f64 = raw_field(&elo_info, "difficulty").parse().unwrap();
     let core_info_diff: f64 = raw_field(&core_info, "difficulty").parse().unwrap();
     assert!((elo_info_diff - core_info_diff).abs() < 1e-24);
+    let elo_progress: f64 = raw_field(&elo_info, "verificationprogress")
+        .parse()
+        .unwrap();
+    let core_progress: f64 = raw_field(&core_info, "verificationprogress")
+        .parse()
+        .unwrap();
+    assert!(
+        (elo_progress - core_progress).abs() < 1e-6,
+        "{elo_progress} {core_progress}"
+    );
+    let elo_size_on_disk: u64 = raw_field(&elo_info, "size_on_disk").parse().unwrap();
+    assert!(elo_size_on_disk > 0, "{elo_info}");
     assert!(elo_info.contains("\"warnings\": ["), "{elo_info}");
 
     let mut unauth = std::net::TcpStream::connect(rpc_address).unwrap();

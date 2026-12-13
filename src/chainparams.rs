@@ -85,6 +85,37 @@ const ASSUME_VALID_SIGNET: [u8; 32] = [
     0x4c, 0xc5, 0xac, 0x1a, 0x3f, 0xf9, 0x2e, 0x09, 0x61, 0xab, 0x4a, 0x41, 0x08, 0x00, 0x00, 0x00,
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChainTxData {
+    pub(crate) time: u64,
+    pub(crate) tx_count: u64,
+    pub(crate) tx_rate: f64,
+}
+
+const CHAIN_TX_DATA_MAINNET: ChainTxData = ChainTxData {
+    time: 1_772_055_173,
+    tx_count: 1_315_805_869,
+    tx_rate: 5.401_110_064_961_22,
+};
+
+const CHAIN_TX_DATA_TESTNET4: ChainTxData = ChainTxData {
+    time: 1_772_013_387,
+    tx_count: 14_191_421,
+    tx_rate: 0.018_485_795_795_284_12,
+};
+
+const CHAIN_TX_DATA_SIGNET: ChainTxData = ChainTxData {
+    time: 1_772_055_248,
+    tx_count: 28_676_833,
+    tx_rate: 0.067_366_234_363_389_29,
+};
+
+const CHAIN_TX_DATA_REGTEST: ChainTxData = ChainTxData {
+    time: 0,
+    tx_count: 0,
+    tx_rate: 0.001,
+};
+
 const ZERO_HASH: [u8; 32] = [0; 32];
 
 const _: () = assert!(!matches!(ASSUME_VALID_MAINNET, ZERO_HASH));
@@ -290,6 +321,15 @@ impl Network {
             Network::Testnet4 => CHAIN_WORK_MIN_TESTNET4,
             Network::Signet => CHAIN_WORK_MIN_SIGNET,
             Network::Regtest => [0; 32],
+        }
+    }
+
+    pub(crate) const fn chain_tx_data(self) -> ChainTxData {
+        match self {
+            Network::Mainnet => CHAIN_TX_DATA_MAINNET,
+            Network::Testnet4 => CHAIN_TX_DATA_TESTNET4,
+            Network::Signet => CHAIN_TX_DATA_SIGNET,
+            Network::Regtest => CHAIN_TX_DATA_REGTEST,
         }
     }
 
@@ -933,5 +973,24 @@ mod tests {
         ] {
             assert_eq!(super::AssumeValid::parse(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn chain_tx_data_has_checkpoints_for_live_networks_and_a_rate_only_for_regtest() {
+        for network in [
+            super::Network::Mainnet,
+            super::Network::Testnet4,
+            super::Network::Signet,
+        ] {
+            let data = network.chain_tx_data();
+            assert!(data.time > 0, "{network:?}");
+            assert!(data.tx_count > 0, "{network:?}");
+            assert!(data.tx_rate.is_finite(), "{network:?}");
+            assert!(data.tx_rate > 0.0, "{network:?}");
+        }
+        let regtest = super::Network::Regtest.chain_tx_data();
+        assert_eq!(regtest.time, 0);
+        assert_eq!(regtest.tx_count, 0);
+        assert_eq!(regtest.tx_rate, 0.001);
     }
 }

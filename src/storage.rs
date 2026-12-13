@@ -3182,6 +3182,24 @@ impl HeaderStore {
         (self.blocks.height as usize) + self.staged.metas.len()
     }
 
+    pub(crate) fn size_on_disk(&self) -> u64 {
+        if self.staged_blocks_height() == 0 {
+            return 0;
+        }
+        let mut total = 0_u64;
+        for segment in 0..=self.staged.blk_active_segment {
+            if let Ok(bytes) = self.storage.file_bytes(FileId::BlockSegment(segment)) {
+                total = total.saturating_add(bytes);
+            }
+        }
+        for segment in 0..=self.staged.undo_active_segment {
+            if let Ok(bytes) = self.storage.file_bytes(FileId::UndoSegment(segment)) {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
+    }
+
     pub(crate) fn staged_next_out_num(&self) -> u64 {
         assert!(self.staged.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         self.staged.next_out_num
@@ -11286,5 +11304,64 @@ mod tests {
                 .unwrap_err();
         assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_on_disk_tracks_empty_staged_multi_segment_committed_and_reset_blocks() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(2);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 1)
+                .unwrap();
+        assert_eq!(store.size_on_disk(), 0);
+
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers,
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(store.size_on_disk(), 0);
+
+        let b1 = vec![0x11_u8; 200];
+        let u1 = vec![0x22_u8; 64];
+        let b2 = vec![0x33_u8; 300];
+        let u2 = vec![0x44_u8; 96];
+        store
+            .stage_blocks(&[
+                super::BlockRecord {
+                    raw_block: &b1,
+                    raw_undo: &u1,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+                super::BlockRecord {
+                    raw_block: &b2,
+                    raw_undo: &u2,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+            ])
+            .unwrap();
+        let expected_staged = 4 * (super::SECTOR_SIZE as u64);
+        assert_eq!(store.size_on_disk(), expected_staged);
+
+        let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_eq!(store.size_on_disk(), expected_staged);
+
+        store
+            .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_eq!(store.size_on_disk(), 0);
     }
 }

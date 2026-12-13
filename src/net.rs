@@ -1347,7 +1347,7 @@ fn nonce_payload(nonce: u64) -> Vec<u8> {
     payload
 }
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_secs(),
         Err(_before_epoch) => 0,

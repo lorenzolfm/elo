@@ -59,7 +59,46 @@ pub(crate) struct HeaderInfo {
     pub(crate) prev_hash: Option<bitcoin_hashes::sha256d::Hash>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const IBD_TIP_AGE_SECONDS_MAX: u64 = 24 * 60 * 60;
+
+const PROGRESS_TIP_RECENT_SECONDS_MAX: u64 = 2 * 60 * 60;
+
+fn verification_progress(
+    data: crate::chainparams::ChainTxData,
+    tx_count: u64,
+    tip_time: u32,
+    headers_ahead: usize,
+    clock: u64,
+) -> f64 {
+    assert!(tx_count >= 1);
+    assert!(data.tx_rate.is_finite());
+    assert!(data.tx_rate >= 0.0);
+    let (tx_known, age_seconds) = if tx_count <= data.tx_count {
+        (data.tx_count, clock.saturating_sub(data.time))
+    } else {
+        let tip_time = u64::from(tip_time);
+        if clock.abs_diff(tip_time) <= PROGRESS_TIP_RECENT_SECONDS_MAX {
+            const { assert!(usize::BITS <= u64::BITS) };
+            let spacing_seconds = crate::pow::TARGET_SPACING_SECONDS;
+            (
+                tx_count,
+                (headers_ahead as u64).saturating_mul(spacing_seconds),
+            )
+        } else {
+            (tx_count, clock.saturating_sub(tip_time))
+        }
+    };
+    assert!(tx_count <= tx_known);
+    let tx_total = (tx_known as f64) + (age_seconds as f64) * data.tx_rate;
+    assert!(tx_total.is_finite());
+    assert!(tx_total >= tx_count as f64);
+    let progress = (tx_count as f64) / tx_total;
+    assert!(progress > 0.0);
+    assert!(progress <= 1.0);
+    progress
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BlockchainInfo {
     pub(crate) network: crate::chainparams::Network,
     pub(crate) blocks: usize,
@@ -70,6 +109,9 @@ pub(crate) struct BlockchainInfo {
     pub(crate) time: u32,
     pub(crate) median_time: u32,
     pub(crate) chain_work: crate::pow::Work,
+    pub(crate) initial_block_download: bool,
+    pub(crate) verification_progress: f64,
+    pub(crate) size_on_disk: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +243,7 @@ struct ChainInner {
     script_pool: crate::script_pool::ScriptPool,
     connected_work: crate::pow::Work,
     connected_tx_counts: Vec<std::num::NonZeroU32>,
+    connected_tx_total: u64,
     blocks_connected: u64,
     blocks_scripts_skipped: u64,
     assume_valid: AssumeValidState,
@@ -1001,8 +1044,8 @@ impl ChainView {
         self.inner.borrow().header_info(hash)
     }
 
-    pub(crate) fn blockchain_info(&self) -> BlockchainInfo {
-        self.inner.borrow().blockchain_info()
+    pub(crate) fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
+        self.inner.borrow().blockchain_info(clock)
     }
 
     pub(crate) fn chain_tips(&self) -> ChainTips {
@@ -1210,9 +1253,9 @@ impl ChainInner {
             assert!(connected_work <= chain.work);
             assert_eq!(loaded.block_tx_counts.len(), stored_blocks);
             chain.connected_work = connected_work;
-            chain
-                .connected_tx_counts
-                .extend_from_slice(&loaded.block_tx_counts);
+            for &tx_count in &loaded.block_tx_counts {
+                chain.push_connected_tx_count(tx_count);
+            }
             const { assert!(usize::BITS <= u64::BITS) };
             chain.blocks_connected = stored_blocks as u64;
             let best_block = chain.header_at(stored_blocks).hash();
@@ -1254,6 +1297,7 @@ impl ChainInner {
             script_pool,
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
+            connected_tx_total: 1,
             blocks_connected: 0,
             blocks_scripts_skipped: 0,
             assume_valid,
@@ -1367,7 +1411,7 @@ impl ChainInner {
             self.tip = genesis;
             self.work = genesis_work;
             self.connected_work = genesis_work;
-            self.connected_tx_counts.truncate(1);
+            self.truncate_connected_tx_counts(1);
             self.blocks_connected = 0;
             self.blocks_scripts_skipped = 0;
             self.assume_valid = assume_valid;
@@ -1399,7 +1443,7 @@ impl ChainInner {
                 self.tip = genesis;
                 self.work = genesis_work;
                 self.connected_work = genesis_work;
-                self.connected_tx_counts.truncate(1);
+                self.truncate_connected_tx_counts(1);
                 self.blocks_connected = 0;
                 self.blocks_scripts_skipped = 0;
                 self.assume_valid = assume_valid;
@@ -1972,7 +2016,7 @@ impl ChainInner {
                             committed_next_out,
                         );
                         self.connected_work = validated.work_at_fork;
-                        self.connected_tx_counts.truncate(validated.fork_height + 1);
+                        self.truncate_connected_tx_counts(validated.fork_height + 1);
                     }
                     ReorgAction::Staged { steps } => {
                         if let StoreState::Persistent(store) = &self.store {
@@ -1991,7 +2035,7 @@ impl ChainInner {
                         let genesis_hash = self.network().genesis().hash();
                         self.utxo.set_tip_after_reorg(0, genesis_hash, 0, 0);
                         self.connected_work = self.work_at(0);
-                        self.connected_tx_counts.truncate(1);
+                        self.truncate_connected_tx_counts(1);
                     }
                     ReorgAction::FlushBelowCommitted {
                         prepared_flush,
@@ -2016,7 +2060,7 @@ impl ChainInner {
                             new_next_out_num,
                         );
                         self.connected_work = self.connected_work.minus(disconnected_work);
-                        self.connected_tx_counts.truncate(validated.fork_height + 1);
+                        self.truncate_connected_tx_counts(validated.fork_height + 1);
                         should_compact_after_reorg = true;
                     }
                 }
@@ -2665,7 +2709,7 @@ impl ChainInner {
             self.connected_work = self.connected_work.minus(block_work);
             return Err(crate::utxo::ConnectError::OutNumOverflow);
         };
-        self.connected_tx_counts.push(tx_count);
+        self.push_connected_tx_count(tx_count);
         assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         Ok((
             outcome.connected,
@@ -2673,6 +2717,26 @@ impl ChainInner {
             outcome.batch_rollback,
             block_work,
         ))
+    }
+
+    fn push_connected_tx_count(&mut self, tx_count: std::num::NonZeroU32) {
+        self.connected_tx_counts.push(tx_count);
+        self.connected_tx_total = self
+            .connected_tx_total
+            .checked_add(u64::from(tx_count.get()))
+            .expect("connected tx total fits in u64");
+    }
+
+    fn truncate_connected_tx_counts(&mut self, len: usize) {
+        assert!(len >= 1);
+        assert!(len <= self.connected_tx_counts.len());
+        for tx_count in self.connected_tx_counts.drain(len..) {
+            self.connected_tx_total = self
+                .connected_tx_total
+                .checked_sub(u64::from(tx_count.get()))
+                .expect("connected tx total underflow");
+        }
+        assert!(self.connected_tx_total >= 1);
     }
 
     fn rollback_batch(
@@ -2683,7 +2747,7 @@ impl ChainInner {
             self.utxo.rollback_batch_block(rollback);
             self.connected_work = self.connected_work.minus(block_work);
         }
-        self.connected_tx_counts.truncate(self.utxo.height() + 1);
+        self.truncate_connected_tx_counts(self.utxo.height() + 1);
         assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         assert!(self.connected_work <= self.work);
     }
@@ -2768,7 +2832,7 @@ impl ChainInner {
             );
             self.connected_work = self.connected_work.minus(step.block_work);
         }
-        self.connected_tx_counts.truncate(self.utxo.height() + 1);
+        self.truncate_connected_tx_counts(self.utxo.height() + 1);
         assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         assert!(self.connected_work <= self.work);
     }
@@ -2790,7 +2854,7 @@ impl ChainInner {
             self.connected_work = self.connected_work.minus(block_work);
             assert_eq!(self.utxo.height(), height - 1);
         }
-        self.connected_tx_counts.truncate(self.utxo.height() + 1);
+        self.truncate_connected_tx_counts(self.utxo.height() + 1);
         assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         assert!(self.connected_work <= self.work);
         if self.utxo.height() == self.below_tip.len() {
@@ -2865,7 +2929,7 @@ impl ChainInner {
         })
     }
 
-    fn blockchain_info(&self) -> BlockchainInfo {
+    fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
         let blocks = self.connected_height();
         let headers = self.below_tip.len();
         assert!(blocks <= headers);
@@ -2874,11 +2938,27 @@ impl ChainInner {
             assert_eq!(self.connected_work, self.work);
         }
         let header = *self.header_at(blocks);
-        let target = crate::pow::target_bytes(header.bits, self.network())
+        let network = self.network();
+        let target = crate::pow::target_bytes(header.bits, network)
             .expect("a header of the chain has bits with no target");
         let median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
+        let initial_block_download = self.connected_work < self.work_min
+            || u64::from(header.time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX);
+        const { assert!(usize::BITS <= u64::BITS) };
+        assert!(self.connected_tx_total >= self.connected_tx_counts.len() as u64);
+        let verification_progress = verification_progress(
+            network.chain_tx_data(),
+            self.connected_tx_total,
+            header.time,
+            headers - blocks,
+            clock,
+        );
+        let size_on_disk = match &self.store {
+            StoreState::Persistent(store) => store.size_on_disk(),
+            StoreState::Memory | StoreState::CommitInFlight => 0,
+        };
         BlockchainInfo {
-            network: self.network(),
+            network,
             blocks,
             headers,
             best_block_hash: header.hash(),
@@ -2887,6 +2967,9 @@ impl ChainInner {
             time: header.time,
             median_time,
             chain_work: self.connected_work,
+            initial_block_download,
+            verification_progress,
+            size_on_disk,
         }
     }
 
@@ -3636,6 +3719,7 @@ mod tests {
             script_pool: crate::script_pool::ScriptPool::single_thread(),
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
+            connected_tx_total: 1,
             blocks_connected: 0,
             blocks_scripts_skipped: 0,
             assume_valid: super::AssumeValidState::from_config(network.default_assume_valid()),
@@ -6049,13 +6133,19 @@ mod tests {
         assert_eq!(view.block_hash(0), Some(genesis.hash()));
         assert_eq!(view.block_hash(1), None);
 
-        let info_before = view.blockchain_info();
+        let info_before = view.blockchain_info(u64::from(genesis.time));
         assert_eq!(info_before.network, regtest);
         assert_eq!(info_before.blocks, 0);
         assert_eq!(info_before.headers, 2);
         assert_eq!(info_before.best_block_hash, genesis.hash());
         assert_eq!(info_before.time, genesis.time);
         assert_eq!(info_before.median_time, genesis.time);
+        assert!(!info_before.initial_block_download);
+        assert_eq!(
+            info_before.verification_progress,
+            1.0 / (1.0 + 1_200.0 * 0.001)
+        );
+        assert_eq!(info_before.size_on_disk, 0);
 
         let pos_1 = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
         let checked_1 = crate::block::CheckedBlock::from_checked(
@@ -6105,7 +6195,7 @@ mod tests {
         let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0xab; 32]);
         assert_eq!(view.header_info(unknown), None);
 
-        let info_after = view.blockchain_info();
+        let info_after = view.blockchain_info(u64::from(block_1.header.time));
         assert_eq!(info_after.blocks, 1);
         assert_eq!(info_after.headers, 2);
         assert_eq!(info_after.best_block_hash, block_1.header.hash());
@@ -6113,6 +6203,12 @@ mod tests {
         assert_eq!(info_after.time, block_1.header.time);
         assert_eq!(info_after.median_time, block_1.header.time);
         assert_eq!(info_after.chain_work, header_1_info.chain_work);
+        assert!(!info_after.initial_block_download);
+        assert_eq!(
+            info_after.verification_progress,
+            2.0 / (2.0 + 600.0 * 0.001)
+        );
+        assert_eq!(info_after.size_on_disk, 0);
 
         let alt_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
             version: crate::fixtures::HEADER_VERSION,
@@ -6146,11 +6242,141 @@ mod tests {
             reorged,
             Some(super::Extended::Reorged { fork_height: 0, .. })
         ));
-        let info_reorg = view.blockchain_info();
+        let info_reorg = view.blockchain_info(u64::from(genesis.time));
         assert_eq!(info_reorg.blocks, 0);
         assert_eq!(info_reorg.headers, 3);
         assert_eq!(info_reorg.best_block_hash, genesis.hash());
         assert_eq!(info_reorg.chain_work, info_before.chain_work);
+        assert!(!info_reorg.initial_block_download);
+        assert_eq!(
+            info_reorg.verification_progress,
+            1.0 / (1.0 + 1_800.0 * 0.001)
+        );
+        assert_eq!(info_reorg.size_on_disk, 0);
+    }
+
+    #[test]
+    fn blockchain_info_ibd_verification_progress_and_size_on_disk() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let genesis_time = u64::from(genesis.time);
+        let regtest_chain = super::Chain::new(regtest);
+        let regtest_view = regtest_chain.view();
+
+        let at_limit = regtest_view.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX);
+        assert!(!at_limit.initial_block_download);
+        assert_eq!(
+            at_limit.verification_progress,
+            1.0 / (1.0 + 86_400.0 * 0.001)
+        );
+        assert_eq!(at_limit.size_on_disk, 0);
+
+        let at_work_min_chain = super::Chain::with_assume_valid_work_min(
+            regtest,
+            regtest.default_assume_valid(),
+            at_limit.chain_work,
+        );
+        assert!(
+            !at_work_min_chain
+                .view()
+                .blockchain_info(genesis_time)
+                .initial_block_download
+        );
+
+        let past_limit =
+            regtest_view.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX + 1);
+        assert!(past_limit.initial_block_download);
+        assert_eq!(
+            past_limit.verification_progress,
+            1.0 / (1.0 + 86_401.0 * 0.001)
+        );
+
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let mainnet_chain = super::Chain::new(mainnet);
+        let mainnet_view = mainnet_chain.view();
+        let mainnet_data = mainnet.chain_tx_data();
+        let mainnet_info = mainnet_view.blockchain_info(u64::from(mainnet.genesis().time));
+        assert!(mainnet_info.initial_block_download);
+        assert_eq!(
+            mainnet_info.verification_progress,
+            1.0 / (mainnet_data.tx_count as f64)
+        );
+
+        let mainnet_current = mainnet_view.blockchain_info(mainnet_data.time + 1_000);
+        assert!(mainnet_current.initial_block_download);
+        assert_eq!(
+            mainnet_current.verification_progress,
+            1.0 / ((mainnet_data.tx_count as f64) + 1_000.0 * mainnet_data.tx_rate)
+        );
+
+        let data = crate::chainparams::ChainTxData {
+            time: 1_000,
+            tx_count: 1_000,
+            tx_rate: 2.0,
+        };
+        assert_eq!(
+            super::verification_progress(data, 500, 1_000, 0, 1_000),
+            0.5
+        );
+        assert_eq!(
+            super::verification_progress(data, 500, 1_000, 0, 1_500),
+            0.25
+        );
+        assert_eq!(super::verification_progress(data, 500, 1_000, 0, 0), 0.5);
+        assert_eq!(
+            super::verification_progress(data, 2_000, 1_000, 0, 8_200),
+            1.0
+        );
+        assert_eq!(
+            super::verification_progress(data, 2_000, 1_000, 3, 1_500),
+            2_000.0 / (2_000.0 + 1_800.0 * 2.0)
+        );
+        assert_eq!(
+            super::verification_progress(data, 2_000, 1_000, 0, 8_201),
+            2_000.0 / (2_000.0 + 7_201.0 * 2.0)
+        );
+        assert_eq!(
+            super::verification_progress(data, 2_000, 100_000, 0, 1_000),
+            1.0
+        );
+
+        let dir = std::env::temp_dir().join(format!("elo-chain-info-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut persistent = super::Chain::open(
+            regtest,
+            &dir,
+            crate::fixtures::CLOCK,
+            regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let persistent_view = persistent.view();
+        assert_eq!(
+            persistent_view.blockchain_info(genesis_time).size_on_disk,
+            0
+        );
+
+        let block_1 = make_regtest_block(1, genesis, 1, vec![0x51], Vec::new());
+        persistent
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let pos_1 = persistent
+            .block_position(std::num::NonZeroUsize::MIN)
+            .unwrap();
+        let mut raw_1 = Vec::new();
+        crate::serialize::Encode::encode(&block_1, &mut raw_1);
+        let checked_1 = crate::block::CheckedBlock::decode_raw(pos_1, &raw_1).unwrap();
+        persistent.connect_blocks(&checked_1, &[]).unwrap();
+        let info_stored = persistent_view.blockchain_info(u64::from(block_1.header.time));
+        assert!(!info_stored.initial_block_download);
+        assert_eq!(info_stored.verification_progress, 1.0);
+        assert!(info_stored.size_on_disk > 0);
+        drop(persistent_view);
+        drop(persistent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn make_regtest_block(

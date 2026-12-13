@@ -819,7 +819,7 @@ impl Server {
     }
 
     fn get_blockchain_info(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info();
+        let info = self.chain.blockchain_info(crate::net::clock());
         crate::json::Value::Object(vec![
             (
                 String::from("chain"),
@@ -860,8 +860,20 @@ impl Server {
                 crate::json::Value::unsigned(u64::from(info.median_time)),
             ),
             (
+                String::from("verificationprogress"),
+                crate::json::Value::float(info.verification_progress),
+            ),
+            (
+                String::from("initialblockdownload"),
+                crate::json::Value::Bool(info.initial_block_download),
+            ),
+            (
                 String::from("chainwork"),
                 crate::json::Value::String(info.chain_work.to_string()),
+            ),
+            (
+                String::from("size_on_disk"),
+                crate::json::Value::unsigned(info.size_on_disk),
             ),
             (String::from("pruned"), crate::json::Value::Bool(false)),
             (
@@ -892,7 +904,7 @@ impl Server {
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info();
+        let info = self.chain.blockchain_info(crate::net::clock());
         crate::json::Value::float(crate::pow::difficulty(info.bits))
     }
 
@@ -2344,6 +2356,17 @@ mod tests {
             Some(block_1_hash.as_str())
         );
         assert_eq!(field(info_obj, "bits").as_str(), Some("207fffff"));
+        let progress: f64 = field(info_obj, "verificationprogress")
+            .to_json()
+            .parse()
+            .unwrap();
+        assert!(progress > 0.0, "{progress}");
+        assert!(progress < 1.0, "{progress}");
+        assert_eq!(
+            field(info_obj, "initialblockdownload").as_bool(),
+            Some(true)
+        );
+        assert_eq!(field(info_obj, "size_on_disk").as_i64(), Some(0));
         assert_eq!(field(info_obj, "pruned").as_bool(), Some(false));
         assert_eq!(
             field(info_obj, "warnings"),
@@ -3742,5 +3765,102 @@ mod tests {
             let result = std::panic::catch_unwind(|| super::validate_methods(methods));
             assert!(result.is_err(), "{methods:?}");
         }
+    }
+
+    #[test]
+    fn getblockchaininfo_reports_disk_size_and_exits_ibd_for_recent_tip() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let dir = std::env::temp_dir().join(format!(
+            "elo-rpc-blockchaininfo-disk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = crate::net::clock();
+        let block_time = u32::try_from(now).unwrap();
+        let mut chain = crate::chain::Chain::open(
+            regtest,
+            &dir,
+            now,
+            regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let cookie = temp_cookie("blockchaininfo-disk");
+        let server = start_server(&chain, cookie).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let before = call(r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#);
+        let before_obj = field(&before, "result");
+        assert_eq!(field(before_obj, "size_on_disk").as_i64(), Some(0));
+        assert_eq!(
+            field(before_obj, "initialblockdownload").as_bool(),
+            Some(true)
+        );
+
+        let mut script_sig = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig.push(0x00);
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: coinbase.txid().to_byte_array(),
+            time: block_time,
+            ..genesis
+        });
+        let block = crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest: Vec::new(),
+            }),
+        };
+        chain
+            .extend(crate::fixtures::headers_batch(&[header]), now)
+            .unwrap();
+        let pos = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
+        let mut raw = Vec::new();
+        crate::serialize::Encode::encode(&block, &mut raw);
+        let checked = crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap();
+        chain.connect_blocks(&checked, &[]).unwrap();
+
+        let after = call(r#"{"jsonrpc":"2.0","id":2,"method":"getblockchaininfo","params":[]}"#);
+        let after_obj = field(&after, "result");
+        let progress: f64 = field(after_obj, "verificationprogress")
+            .to_json()
+            .parse()
+            .unwrap();
+        assert_eq!(progress, 1.0);
+        assert_eq!(
+            field(after_obj, "initialblockdownload").as_bool(),
+            Some(false)
+        );
+        assert!(field(after_obj, "size_on_disk").as_i64().unwrap() > 0);
+        drop(server);
+        drop(chain);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
