@@ -192,6 +192,11 @@ impl Metrics {
         assert_eq!(progress.chain_id(), self.chain_id);
         assert!(progress.forest().flushes_total >= before.forest().flushes_total);
         assert!(progress.forest().flush_bytes_total >= before.forest().flush_bytes_total);
+        if progress.forest().flushes_total > before.forest().flushes_total
+            && before.forest().flush_bytes_total < u64::MAX
+        {
+            assert!(progress.forest().flush_bytes_total > before.forest().flush_bytes_total);
+        }
         assert!(progress.forest().compaction_bytes_total >= before.forest().compaction_bytes_total);
         let before_height = before.utxo().height();
         let next_height = progress.utxo().height();
@@ -1637,7 +1642,7 @@ elo_utxo_compaction_bytes_total 0
             network,
             Box::new(shared),
             crate::fixtures::CLOCK,
-            256,
+            std::num::NonZeroUsize::new(256).unwrap(),
         )
         .unwrap();
         let metrics = super::Metrics::new(&chain);
@@ -1656,6 +1661,7 @@ elo_utxo_compaction_bytes_total 0
             )
             .unwrap();
         metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        let mut saw_nonzero_nursery = false;
         for (index, block) in blocks.iter().enumerate() {
             let height = index + 1;
             let mut raw = Vec::new();
@@ -1666,7 +1672,20 @@ elo_utxo_compaction_bytes_total 0
             let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
             chain.connect_blocks(&checked, &[]).unwrap();
             metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+            let current = chain.forest_metrics();
+            if current.nursery_bytes > 0 {
+                let mid_text = metrics.text();
+                assert!(
+                    mid_text.contains(&format!(
+                        "elo_utxo_nursery_bytes {}\n",
+                        current.nursery_bytes
+                    )),
+                    "{mid_text}"
+                );
+                saw_nonzero_nursery = true;
+            }
         }
+        assert!(saw_nonzero_nursery);
         chain.flush().unwrap();
         metrics.progress(crate::net_processing::Progress::on_chain(&chain));
 

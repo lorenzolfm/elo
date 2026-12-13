@@ -1630,9 +1630,11 @@ pub(crate) struct GridCheckpoint {
     pub(crate) free_set_pointers: Vec<BlockPointer>,
 }
 
+#[must_use]
 pub(crate) struct PreparedGridCheckpoint {
     prepared: PreparedFreeSet,
     checkpoint: GridCheckpoint,
+    prepare_epoch: u64,
 }
 
 impl PreparedGridCheckpoint {
@@ -1647,6 +1649,7 @@ pub(crate) struct ExternalGrid {
     block_count_max: u64,
     inner: GridInner,
     needs_recovery: bool,
+    mutation_epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1675,6 +1678,7 @@ impl ExternalGrid {
                 free_set_pointers: Vec::new(),
             },
             needs_recovery: false,
+            mutation_epoch: 0,
         }
     }
 
@@ -1688,6 +1692,8 @@ impl ExternalGrid {
             return Err(GridError::Corrupt(GridCorruptReason::CapacityMismatch));
         }
         let expected_chunks = free_set_chunk_count(block_count_max);
+        assert!(expected_chunks >= 1);
+        assert!(expected_chunks <= FREE_SET_POINTERS_MAX);
         if checkpoint.free_set_pointers.len() != expected_chunks {
             return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
         }
@@ -1696,8 +1702,8 @@ impl ExternalGrid {
             let sectors = read_block_sectors(storage, file, block_count_max, pointer.address)?;
             let header = verify_block_sectors(&sectors, pointer, ExpectedBlockKind::FreeSet)
                 .map_err(GridError::Corrupt)?;
-            const { assert!(usize::BITS >= u32::BITS) };
-            chunk_payloads.push(extract_block_payload(&sectors, header.payload_len as usize));
+            let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+            chunk_payloads.push(extract_block_payload(&sectors, payload_len));
         }
         let chunk_refs: Vec<&[u8]> = chunk_payloads.iter().map(Vec::as_slice).collect();
         let free_set =
@@ -1708,10 +1714,20 @@ impl ExternalGrid {
                 return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
             }
         }
-        if let Some(root) = checkpoint.user_root
-            && !free_set.is_allocated(root.address)
-        {
-            return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+        if let Some(root) = checkpoint.user_root {
+            if root.address.get() > block_count_max {
+                return Err(GridError::Corrupt(GridCorruptReason::AddressOutOfBounds));
+            }
+            if checkpoint
+                .free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == root.address)
+            {
+                return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+            }
+            if !free_set.is_allocated(root.address) {
+                return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
+            }
         }
         if free_set.available_count() < free_set.chunk_count() as u64 {
             return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
@@ -1726,6 +1742,7 @@ impl ExternalGrid {
                 free_set_pointers: checkpoint.free_set_pointers.clone(),
             },
             needs_recovery: false,
+            mutation_epoch: 0,
         })
     }
 
@@ -1779,7 +1796,12 @@ impl ExternalGrid {
             return Err(GridWriteError::NeedsRecovery);
         }
         let inner = &mut self.inner;
-        let reserved_headroom = inner.free_set.chunk_count() as u64;
+        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
+        let reserved_headroom = if inner.free_set_pointers.is_empty() {
+            chunk_count.checked_mul(2).expect("chunk headroom fits")
+        } else {
+            chunk_count
+        };
         if inner.free_set.available_count() <= reserved_headroom {
             return Err(GridWriteError::NoSpace);
         }
@@ -1791,6 +1813,10 @@ impl ExternalGrid {
         let (sectors, pointer) = encode_block(BlockKind::User(kind), address, payload);
         storage.write_sectors(self.file, block_start_sector(address), &sectors)?;
         inner.free_set.acquire_specific(address);
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
         Ok(pointer)
     }
 
@@ -1800,13 +1826,14 @@ impl ExternalGrid {
         pointer: BlockPointer,
         expected_kind: UserBlockKind,
     ) -> Result<Vec<u8>, GridError> {
+        assert!(!self.needs_recovery);
         let sectors =
             read_block_sectors(storage, self.file, self.block_count_max, pointer.address)?;
         let header =
             verify_block_sectors(&sectors, pointer, ExpectedBlockKind::User(expected_kind))
                 .map_err(GridError::Corrupt)?;
-        const { assert!(usize::BITS >= u32::BITS) };
-        Ok(extract_block_payload(&sectors, header.payload_len as usize))
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        Ok(extract_block_payload(&sectors, payload_len))
     }
 
     pub(crate) fn read_user_block(
@@ -1814,12 +1841,13 @@ impl ExternalGrid {
         storage: &dyn crate::storage::Storage,
         pointer: BlockPointer,
     ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
+        assert!(!self.needs_recovery);
         let sectors =
             read_block_sectors(storage, self.file, self.block_count_max, pointer.address)?;
         let header = verify_block_sectors(&sectors, pointer, ExpectedBlockKind::AnyUser)
             .map_err(GridError::Corrupt)?;
-        const { assert!(usize::BITS >= u32::BITS) };
-        let payload = extract_block_payload(&sectors, header.payload_len as usize);
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        let payload = extract_block_payload(&sectors, payload_len);
         match header.kind {
             BlockKind::User(kind) => Ok((kind, payload)),
             BlockKind::FreeSet => Err(GridError::Corrupt(GridCorruptReason::BlockKindMismatch)),
@@ -1837,11 +1865,19 @@ impl ExternalGrid {
                 .any(|pointer| pointer.address == address)
         );
         self.inner.free_set.release(address);
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
     }
 
     pub(crate) fn rollback(&mut self) {
         assert!(!self.needs_recovery);
         self.inner.free_set.rollback();
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
     }
 
     pub(crate) fn prepare_checkpoint(
@@ -1868,9 +1904,12 @@ impl ExternalGrid {
             .iter()
             .map(|pointer| pointer.address)
             .collect();
-        let Some(prepared) = inner.free_set.prepare_checkpoint(&old_free_set_addresses) else {
-            return Err(GridCheckpointError::NeedsRecovery);
-        };
+        let prepared = inner
+            .free_set
+            .prepare_checkpoint(&old_free_set_addresses)
+            .expect("free set headroom guarantees checkpoint allocation");
+        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
+        assert!(prepared.next_allocated_count <= self.block_count_max - chunk_count);
         if let Some(root) = user_root {
             let (word_index, mask) = bit_position(root.address, self.block_count_max);
             assert_ne!(prepared.next_committed[word_index] & mask, 0);
@@ -1892,14 +1931,21 @@ impl ExternalGrid {
         Ok(PreparedGridCheckpoint {
             prepared,
             checkpoint,
+            prepare_epoch: self.mutation_epoch,
         })
     }
 
     pub(crate) fn finish_checkpoint(&mut self, prepared: PreparedGridCheckpoint) {
         assert!(!self.needs_recovery);
+        assert_eq!(prepared.prepare_epoch, self.mutation_epoch);
+        assert_eq!(prepared.checkpoint.block_count_max, self.block_count_max);
         self.inner.free_set.apply_checkpoint(prepared.prepared);
         self.inner.free_set_pointers = prepared.checkpoint.free_set_pointers;
         self.inner.user_root = prepared.checkpoint.user_root;
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("grid mutation epoch fits in u64");
     }
 
     pub(crate) fn mark_needs_recovery(&mut self) {
@@ -4742,6 +4788,14 @@ mod tests {
                     .unwrap(),
             );
         }
+        assert_eq!(
+            full_grid.write_block(
+                &mut full_storage,
+                super::UserBlockKind::TableData,
+                b"overflow",
+            ),
+            Err(super::GridWriteError::NoSpace)
+        );
         let prep_exact = full_grid
             .prepare_checkpoint(&mut full_storage, last_ptr)
             .unwrap();
@@ -4750,6 +4804,23 @@ mod tests {
         assert_eq!(cp_exact.allocated_count, capacity - chunks as u64);
         let reopened_exact = super::ExternalGrid::open(&full_storage, file, &cp_exact).unwrap();
         assert_eq!(reopened_exact.free_set().available_count(), chunks as u64);
+
+        let mut oob_root_cp = cp_exact.clone();
+        oob_root_cp.user_root = Some(super::BlockPointer {
+            address: super::BlockAddress::new(capacity + 1).unwrap(),
+            checksum: [0xAB; 32],
+        });
+        assert_eq!(
+            super::ExternalGrid::open(&full_storage, file, &oob_root_cp).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::AddressOutOfBounds)
+        );
+
+        let mut aliased_root_cp = cp_exact.clone();
+        aliased_root_cp.user_root = Some(cp_exact.free_set_pointers[0]);
+        assert_eq!(
+            super::ExternalGrid::open(&full_storage, file, &aliased_root_cp).unwrap_err(),
+            super::GridError::Corrupt(super::GridCorruptReason::FreeSet)
+        );
 
         let mut under_headroom = cp_exact.clone();
         let mut over_fs = super::FreeSet::new(capacity);

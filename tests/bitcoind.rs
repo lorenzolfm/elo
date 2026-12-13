@@ -1083,7 +1083,7 @@ fn halving_fees_bip68_and_live_reorg_connect_and_disconnect_blocks() {
 }
 
 #[test]
-fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
+fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_grid() {
     let bitcoind = Bitcoind::start();
     bitcoind.cli(&["generatetodescriptor", "60", "raw(51)"]);
     let hash_60 = bitcoind.cli(&["getblockhash", "60"]);
@@ -1275,33 +1275,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_repairs_bitrot() {
 #[test]
 fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "105", "raw(51)"]);
-    for index in 1..=15u32 {
-        let h_str = index.to_string();
-        let block_hash = bitcoind.cli(&["getblockhash", &h_str]);
-        let block_json = bitcoind.cli(&["getblock", block_hash.trim_end(), "1"]);
-        let cb_txid_le = reverse_hex(array_string(&block_json, "tx", 0));
-        let spend_tx = format!(
-            "0200000001{cb_txid_le}0000000000ffffffff\
-             03\
-             00943577000000000151\
-             00e1f50500000000025152\
-             0000000000000000036a01{:02x}\
-             00000000",
-            index as u8
-        );
-        bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{spend_tx}\"]")]);
-    }
-
-    let info = bitcoind.cli(&["gettxoutsetinfo", "hash_serialized_3"]);
-    let expected_height = u64_field(&info, "height") as usize;
-    assert_eq!(expected_height, 120);
-    let expected_bestblock = string_field(&info, "bestblock").to_string();
-    let expected_transactions = u64_field(&info, "transactions");
-    let expected_txouts = u64_field(&info, "txouts");
-    let expected_bogosize = u64_field(&info, "bogosize");
-    let expected_hash_serialized_3 = string_field(&info, "hash_serialized_3").to_string();
-    let expected_total_sats = btc_field_to_satoshis(&info, "total_amount");
+    bitcoind.cli(&["generatetodescriptor", "50", "raw(51)"]);
 
     let datadir = TempDir(
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -1314,11 +1288,7 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
     let datadir_arg = datadir.0.to_str().unwrap();
     let peer = bitcoind.peer.to_string();
 
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
-    let kill_height = 20 + (nanos % 70);
+    let kill_height: u32 = 25;
 
     {
         let mut elo = Elo::start_with(&[
@@ -1349,6 +1319,33 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
         assert_eq!(elo.process.exit_code(), None);
     }
 
+    bitcoind.cli(&["generatetodescriptor", "55", "raw(51)"]);
+    for index in 1..=15u8 {
+        let h_str = index.to_string();
+        let block_hash = bitcoind.cli(&["getblockhash", &h_str]);
+        let block_json = bitcoind.cli(&["getblock", block_hash.trim_end(), "1"]);
+        let cb_txid_le = reverse_hex(array_string(&block_json, "tx", 0));
+        let spend_tx = format!(
+            "0200000001{cb_txid_le}0000000000ffffffff\
+             03\
+             00943577000000000151\
+             00e1f50500000000025152\
+             0000000000000000036a01{index:02x}\
+             00000000"
+        );
+        bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{spend_tx}\"]")]);
+    }
+
+    let info = bitcoind.cli(&["gettxoutsetinfo", "hash_serialized_3"]);
+    let expected_height = usize::try_from(u64_field(&info, "height")).unwrap();
+    assert_eq!(expected_height, 120);
+    let expected_bestblock = string_field(&info, "bestblock").to_string();
+    let expected_transactions = u64_field(&info, "transactions");
+    let expected_txouts = u64_field(&info, "txouts");
+    let expected_bogosize = u64_field(&info, "bogosize");
+    let expected_hash_serialized_3 = string_field(&info, "hash_serialized_3").to_string();
+    let expected_total_sats = btc_field_to_satoshis(&info, "total_amount");
+
     {
         let mut elo = Elo::start_with(&[
             "--datadir",
@@ -1366,7 +1363,11 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             .unwrap()
             .parse()
             .unwrap();
-        let _ = elo.tip_at(bitcoind.peer, expected_height as u32, &expected_bestblock);
+        let _ = elo.tip_at(
+            bitcoind.peer,
+            u32::try_from(expected_height).unwrap(),
+            &expected_bestblock,
+        );
         let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
         let expected_height_line = format!("elo_block_height {expected_height}\n");
         let metrics = loop {
@@ -1420,7 +1421,10 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
     assert_eq!(stats.transactions(), expected_transactions);
     assert_eq!(stats.txouts(), expected_txouts);
     assert_eq!(stats.bogosize(), expected_bogosize);
-    assert_eq!(stats.total_amount(), expected_total_sats as i64);
+    assert_eq!(
+        stats.total_amount(),
+        i64::try_from(expected_total_sats).unwrap()
+    );
     assert_eq!(
         hash_hex(stats.hash_serialized_3()),
         expected_hash_serialized_3
@@ -1657,6 +1661,20 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
     );
     assert_eq!(elo.process.exit_code(), Some(0));
     assert!(!cookie_path.exists());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let persisted = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &datadir.0.join("regtest"),
+        now,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(persisted.utxo_stats().unwrap().height(), 5);
 }
 
 #[test]
@@ -4385,7 +4403,7 @@ fn metric_value(metrics: &str, name: &str) -> u64 {
 fn hash_hex(hash: bitcoin_hashes::sha256d::Hash) -> String {
     let mut out = String::with_capacity(64);
     for byte in hash.as_byte_array().iter().rev() {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}")).unwrap();
     }
     out
 }

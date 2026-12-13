@@ -795,6 +795,10 @@ impl Progress {
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
         assert!(blocks_scripts_skipped <= blocks_connected);
+        assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
+        if utxo.height() == 0 {
+            assert_eq!(forest.nursery_bytes, 0);
+        }
         Progress {
             chain_id,
             tip,

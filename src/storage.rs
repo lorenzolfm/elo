@@ -350,6 +350,15 @@ impl StorageError {
             os_code: None,
         }
     }
+
+    fn needs_recovery() -> StorageError {
+        StorageError {
+            file: FileId::Superblock,
+            operation: Operation::Write,
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+        }
+    }
 }
 
 impl std::fmt::Display for StorageError {
@@ -1835,6 +1844,7 @@ fn encode_superblock(
         assert!(superblock.blocks.next_tx_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        assert!(superblock.utxo.coins_count <= superblock.blocks.next_out_num);
     }
     match superblock.filters {
         FilterCursor::Empty => {
@@ -2211,6 +2221,7 @@ fn decode_superblock(
         || next_tx_num < blocks_height
         || next_out_num < blocks_height
         || next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX
+        || utxo_coins_count > next_out_num
     {
         return DecodedSuperblock::Corrupt;
     }
@@ -2686,8 +2697,11 @@ pub(crate) struct LoadedHeaders {
     pub(crate) block_tx_counts: Vec<std::num::NonZeroU32>,
 }
 
+#[must_use]
 #[derive(Debug)]
 pub(crate) struct PreparedBlocksCommit {
+    base_sequence: SuperblockSequence,
+    staged_height: u64,
     new_blocks: BlockCursor,
     new_meta_digests: Vec<[u8; DIGEST_SIZE]>,
     new_meta_tail: Vec<BlockMeta>,
@@ -2775,6 +2789,7 @@ pub(crate) struct HeaderStore {
     utxo: UtxoCheckpoint,
     staged: StagedBlocks,
     segment_sectors_max: u32,
+    needs_recovery: bool,
 }
 
 impl HeaderStore {
@@ -2819,6 +2834,15 @@ impl HeaderStore {
             Some(superblock) => {
                 let slot = superblock.sequence().slot();
                 let first_copy = slot * SUPERBLOCK_MIRRORS_COUNT;
+                for mirror in 0..SUPERBLOCK_MIRRORS_COUNT {
+                    let copy_index = first_copy + mirror;
+                    if let Some(other) = &copies[copy_index]
+                        && other.sequence() == superblock.sequence()
+                        && other != &superblock
+                    {
+                        return Err(OpenError::Corrupt(CorruptReason::Superblock));
+                    }
+                }
                 for mirror in 0..SUPERBLOCK_MIRRORS_COUNT {
                     let copy_index = first_copy + mirror;
                     let needs_heal = copies[copy_index].as_ref() != Some(&superblock);
@@ -3117,6 +3141,7 @@ impl HeaderStore {
             utxo: active.utxo,
             staged,
             segment_sectors_max,
+            needs_recovery: false,
         };
         let loaded = LoadedHeaders {
             headers,
@@ -3125,6 +3150,17 @@ impl HeaderStore {
             block_tx_counts,
         };
         Ok((store, loaded))
+    }
+
+    fn ensure_healthy(&self) -> Result<(), StorageError> {
+        if self.needs_recovery {
+            return Err(StorageError::needs_recovery());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.needs_recovery
     }
 
     pub(crate) fn storage(&self) -> &dyn Storage {
@@ -3214,6 +3250,7 @@ impl HeaderStore {
         new_tip_work: crate::pow::Work,
         new_utxo: Option<UtxoCheckpoint>,
     ) -> Result<HeaderCommitPlan, StorageError> {
+        self.ensure_healthy()?;
         let old_full_sectors = self.sector_digests.len() as u64;
         let new_header_count = (fork_height + 1 + appended.len()) as u64;
         assert!(new_header_count >= 1);
@@ -3311,6 +3348,7 @@ impl HeaderStore {
     }
 
     pub(crate) fn execute_commit(&mut self, plan: HeaderCommitPlan) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         let HeaderCommitPlan {
             network,
             expected_sequence,
@@ -3344,6 +3382,9 @@ impl HeaderStore {
         );
 
         let blocks_unwind = (fork_height as u64) < self.blocks.height;
+        if blocks_unwind && self.utxo.grid.is_some() {
+            assert!(new_utxo.is_some());
+        }
         let (new_blocks, new_block_meta_tail) = if blocks_unwind {
             self.compute_truncated_blocks(fork_height)?
         } else {
@@ -3384,7 +3425,12 @@ impl HeaderStore {
                     new_tail.clone(),
                     new_block_meta_tail.clone(),
                 );
-                write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
+                if let Err(error) =
+                    write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
                 next_sequence
             }
             CommitPlan::Truncate { next_sequence } => {
@@ -3396,10 +3442,20 @@ impl HeaderStore {
                     new_tail.clone(),
                     new_block_meta_tail.clone(),
                 );
-                write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
-                self.storage
-                    .truncate_sectors(FileId::Headers, new_full_sectors)?;
-                self.storage.sync(FileId::Headers)?;
+                if let Err(error) =
+                    write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
+                if let Err(error) = self
+                    .storage
+                    .truncate_sectors(FileId::Headers, new_full_sectors)
+                    .and_then(|()| self.storage.sync(FileId::Headers))
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
                 next_sequence
             }
             CommitPlan::StagedReorg {
@@ -3420,37 +3476,54 @@ impl HeaderStore {
                     new_tail.clone(),
                     new_block_meta_tail.clone(),
                 );
-                write_superblock_slot(self.storage.as_mut(), self.network, &pending)?;
-
-                self.storage
-                    .write_sectors(FileId::Headers, kept_sectors, &new_sectors)?;
-                if new_full_sectors < old_full_sectors {
-                    self.storage
-                        .truncate_sectors(FileId::Headers, new_full_sectors)?;
+                if let Err(error) =
+                    write_superblock_slot(self.storage.as_mut(), self.network, &pending)
+                {
+                    self.needs_recovery = true;
+                    return Err(error);
                 }
-                self.storage.sync(FileId::Headers)?;
 
-                let clean = make_superblock(
-                    SuperblockState::Clean {
-                        sequence: next_sequence,
-                    },
-                    new_tail.clone(),
-                    new_block_meta_tail.clone(),
-                );
-                write_superblock_slot(self.storage.as_mut(), self.network, &clean)?;
-                self.storage.truncate_sectors(FileId::Reorg, 0)?;
-                self.storage.sync(FileId::Reorg)?;
+                let finish_reorg = (|| -> Result<(), StorageError> {
+                    self.storage
+                        .write_sectors(FileId::Headers, kept_sectors, &new_sectors)?;
+                    if new_full_sectors < old_full_sectors {
+                        self.storage
+                            .truncate_sectors(FileId::Headers, new_full_sectors)?;
+                    }
+                    self.storage.sync(FileId::Headers)?;
+
+                    let clean = make_superblock(
+                        SuperblockState::Clean {
+                            sequence: next_sequence,
+                        },
+                        new_tail.clone(),
+                        new_block_meta_tail.clone(),
+                    );
+                    write_superblock_slot(self.storage.as_mut(), self.network, &clean)?;
+                    self.storage.truncate_sectors(FileId::Reorg, 0)?;
+                    self.storage.sync(FileId::Reorg)?;
+                    Ok(())
+                })();
+                if let Err(error) = finish_reorg {
+                    self.needs_recovery = true;
+                    return Err(error);
+                }
                 next_sequence
             }
         };
 
         if blocks_unwind {
-            self.apply_blocks_truncation_files(new_blocks)?;
+            if let Err(error) = self.apply_blocks_truncation_files(new_blocks) {
+                self.needs_recovery = true;
+                return Err(error);
+            }
             self.blocks = new_blocks;
             self.block_meta_sector_digests
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
             self.staged = StagedBlocks::from_cursor(new_blocks);
+        } else if fork_height < self.staged_blocks_height() {
+            self.discard_staged_blocks_to(fork_height);
         }
 
         self.sequence = next_sequence;
@@ -3463,10 +3536,12 @@ impl HeaderStore {
         self.utxo = committed_utxo;
         assert_eq!(self.sector_digests.len() as u64, new_full_sectors);
         assert!(self.blocks.height < self.header_count);
+        assert!((self.staged_blocks_height() as u64) < self.header_count);
         Ok(())
     }
 
     pub(crate) fn stage_blocks(&mut self, records: &[BlockRecord<'_>]) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         assert!(!records.is_empty());
         const { assert!(usize::BITS <= u64::BITS) };
         let added = records.len() as u64;
@@ -3547,10 +3622,12 @@ impl HeaderStore {
                 u64::from(blk_start),
                 &blk_sectors,
             )?;
-            if !touched_blk_segments.contains(&blk_segment) {
+            if touched_blk_segments.last() != Some(&blk_segment) {
                 touched_blk_segments.push(blk_segment);
             }
-            blk_sectors_used = blk_sectors_used.saturating_add(blk_sector_count);
+            blk_sectors_used = blk_sectors_used
+                .checked_add(blk_sector_count)
+                .expect("block segment sectors fit in u32");
 
             let undo_sectors = pad_bytes_to_sectors(record.raw_undo);
             let Ok(undo_sector_count) = u32::try_from(undo_sectors.len()) else {
@@ -3573,10 +3650,12 @@ impl HeaderStore {
                 u64::from(undo_start),
                 &undo_sectors,
             )?;
-            if !touched_undo_segments.contains(&undo_segment) {
+            if touched_undo_segments.last() != Some(&undo_segment) {
                 touched_undo_segments.push(undo_segment);
             }
-            undo_sectors_used = undo_sectors_used.saturating_add(undo_sector_count);
+            undo_sectors_used = undo_sectors_used
+                .checked_add(undo_sector_count)
+                .expect("undo segment sectors fit in u32");
 
             appended_metas.push(BlockMeta {
                 blk_segment,
@@ -3592,8 +3671,12 @@ impl HeaderStore {
                 blk_digest: sha256_bytes(record.raw_block),
                 undo_digest: sha256_bytes(record.raw_undo),
             });
-            next_tx_num = next_tx_num.saturating_add(u64::from(record.tx_count));
-            next_out_num = next_out_num.saturating_add(u64::from(record.out_count));
+            next_tx_num = next_tx_num
+                .checked_add(u64::from(record.tx_count))
+                .expect("transaction count fits in u64");
+            next_out_num = next_out_num
+                .checked_add(u64::from(record.out_count))
+                .expect("output count fits in u64");
             assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         }
 
@@ -3605,12 +3688,12 @@ impl HeaderStore {
         self.staged.next_out_num = next_out_num;
         self.staged.metas.extend_from_slice(&appended_metas);
         for segment in touched_blk_segments {
-            if !self.staged.touched_blk_segments.contains(&segment) {
+            if self.staged.touched_blk_segments.last() != Some(&segment) {
                 self.staged.touched_blk_segments.push(segment);
             }
         }
         for segment in touched_undo_segments {
-            if !self.staged.touched_undo_segments.contains(&segment) {
+            if self.staged.touched_undo_segments.last() != Some(&segment) {
                 self.staged.touched_undo_segments.push(segment);
             }
         }
@@ -3628,8 +3711,14 @@ impl HeaderStore {
             self.staged.blk_active_sectors = last.blk_end_sector();
             self.staged.undo_active_segment = last.undo_segment;
             self.staged.undo_active_sectors = last.undo_end_sector();
-            self.staged.next_tx_num = last.first_tx_num.saturating_add(u64::from(last.tx_count));
-            self.staged.next_out_num = last.first_out_num.saturating_add(u64::from(last.out_count));
+            self.staged.next_tx_num = last
+                .first_tx_num
+                .checked_add(u64::from(last.tx_count))
+                .expect("transaction count fits in u64");
+            self.staged.next_out_num = last
+                .first_out_num
+                .checked_add(u64::from(last.out_count))
+                .expect("output count fits in u64");
             self.staged
                 .touched_blk_segments
                 .retain(|&segment| segment <= last.blk_segment);
@@ -3644,6 +3733,7 @@ impl HeaderStore {
     pub(crate) fn prepare_staged_blocks_for_commit(
         &mut self,
     ) -> Result<PreparedBlocksCommit, StorageError> {
+        self.ensure_healthy()?;
         let staged_blk_segments = self.staged.touched_blk_segments.clone();
         let staged_undo_segments = self.staged.touched_undo_segments.clone();
         for segment in staged_blk_segments {
@@ -3702,6 +3792,8 @@ impl HeaderStore {
             next_out_num: self.staged.next_out_num,
         };
         Ok(PreparedBlocksCommit {
+            base_sequence: self.sequence,
+            staged_height: new_blocks_height,
             new_blocks,
             new_meta_digests,
             new_meta_tail,
@@ -3713,11 +3805,21 @@ impl HeaderStore {
         prepared: PreparedBlocksCommit,
         utxo: UtxoCheckpoint,
     ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         let PreparedBlocksCommit {
+            base_sequence,
+            staged_height,
             new_blocks,
             new_meta_digests,
             new_meta_tail,
         } = prepared;
+        const { assert!(usize::BITS <= u64::BITS) };
+        assert_eq!(base_sequence, self.sequence);
+        assert_eq!(staged_height, self.staged_blocks_height() as u64);
+        assert_eq!(
+            (self.block_meta_sector_digests.len() as u64) + (new_meta_digests.len() as u64),
+            new_blocks.meta_full_sectors
+        );
         let next_sequence = self.sequence.next()?;
         let last_header_digest = self
             .sector_digests
@@ -3740,7 +3842,11 @@ impl HeaderStore {
             filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: utxo.clone(),
         };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
 
         self.sequence = next_sequence;
         self.blocks = new_blocks;
@@ -3749,10 +3855,17 @@ impl HeaderStore {
         self.block_meta_tail = new_meta_tail;
         self.utxo = utxo;
         self.staged = StagedBlocks::from_cursor(new_blocks);
-        self.storage
-            .remove_segments_above(SegmentKind::Block, new_blocks.blk_active_segment)?;
-        self.storage
-            .remove_segments_above(SegmentKind::Undo, new_blocks.undo_active_segment)?;
+        if let Err(error) = self
+            .storage
+            .remove_segments_above(SegmentKind::Block, new_blocks.blk_active_segment)
+            .and_then(|()| {
+                self.storage
+                    .remove_segments_above(SegmentKind::Undo, new_blocks.undo_active_segment)
+            })
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
         assert_eq!(
             self.block_meta_sector_digests.len() as u64,
             self.blocks.meta_full_sectors
@@ -3761,6 +3874,14 @@ impl HeaderStore {
     }
 
     pub(crate) fn commit_utxo_only(&mut self, utxo: UtxoCheckpoint) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert!(utxo.coins_count <= self.blocks.next_out_num);
+        if self.blocks.height == 0 {
+            assert_eq!(utxo.coins_count, 0);
+        }
+        if utxo.grid.is_none() {
+            assert_eq!(utxo.coins_count, 0);
+        }
         let next_sequence = self.sequence.next()?;
         let last_header_digest = self
             .sector_digests
@@ -3783,7 +3904,11 @@ impl HeaderStore {
             filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: utxo.clone(),
         };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
         self.sequence = next_sequence;
         self.utxo = utxo;
         Ok(())
@@ -3793,6 +3918,11 @@ impl HeaderStore {
         &mut self,
         utxo: UtxoCheckpoint,
     ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert_eq!(utxo.coins_count, 0);
+        if let Some(grid) = &utxo.grid {
+            assert!(grid.user_root.is_none());
+        }
         let next_sequence = self.sequence.next()?;
         let last_header_digest = self
             .sector_digests
@@ -3815,9 +3945,29 @@ impl HeaderStore {
             filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: utxo.clone(),
         };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
-        if self.blocks.height > 0 {
-            self.apply_blocks_truncation_files(BlockCursor::EMPTY)?;
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        if (self.blocks.height > 0 || !self.staged.metas.is_empty())
+            && let Err(error) = self.apply_blocks_truncation_files(BlockCursor::EMPTY)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        if utxo.grid.is_none() {
+            let truncate_grid = self.storage.file_bytes(FileId::UtxoGrid).and_then(|bytes| {
+                if bytes != 0 {
+                    self.storage.truncate_sectors(FileId::UtxoGrid, 0)?;
+                    self.storage.sync(FileId::UtxoGrid)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = truncate_grid {
+                self.needs_recovery = true;
+                return Err(error);
+            }
         }
         self.sequence = next_sequence;
         self.blocks = BlockCursor::EMPTY;
@@ -3833,6 +3983,7 @@ impl HeaderStore {
         &mut self,
         records: &[BlockRecord<'_>],
     ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         assert!(!records.is_empty());
         let added = u64::try_from(records.len()).expect("block batch count fits in u64");
         let new_blocks_height = self
@@ -4138,7 +4289,7 @@ impl HeaderStore {
         offset: u32,
         len: u32,
     ) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = self.block_meta(height)?;
+        let meta = self.block_meta_including_staged(height)?;
         let Some(end) = offset.checked_add(len) else {
             return Err(ReadBlockError::Corrupt);
         };
@@ -4182,7 +4333,7 @@ impl HeaderStore {
         &self,
         height: std::num::NonZeroUsize,
     ) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = self.block_meta(height)?;
+        let meta = self.block_meta_including_staged(height)?;
         read_payload_verified(
             self.storage.as_ref(),
             FileId::UndoSegment(meta.undo_segment),
@@ -4194,6 +4345,7 @@ impl HeaderStore {
 
     #[cfg_attr(not(test), expect(dead_code, reason = "used by HeaderStore tests"))]
     pub(crate) fn truncate_blocks_to(&mut self, target_height: usize) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
         assert!(target_height <= self.blocks_height());
         if target_height == self.blocks_height() {
             return Ok(());
@@ -4221,8 +4373,15 @@ impl HeaderStore {
             filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: self.utxo.clone(),
         };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
-        self.apply_blocks_truncation_files(new_blocks)?;
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        if let Err(error) = self.apply_blocks_truncation_files(new_blocks) {
+            self.needs_recovery = true;
+            return Err(error);
+        }
 
         self.sequence = next_sequence;
         self.blocks = new_blocks;
@@ -4929,7 +5088,11 @@ fn read_filter_payload_verified(
 fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: u32) -> (u32, u32) {
     assert!(needed >= 1);
     assert!(max_sectors >= 1);
-    if sectors_used > 0 && sectors_used.saturating_add(needed) > max_sectors {
+    if sectors_used > 0
+        && sectors_used
+            .checked_add(needed)
+            .is_none_or(|end| end > max_sectors)
+    {
         (
             segment.checked_add(1).expect("segment number fits in u32"),
             0,
@@ -10718,7 +10881,7 @@ mod tests {
             meta_full_sectors: 0,
             meta_last_digest: [0; 32],
             next_tx_num: 1,
-            next_out_num: 1,
+            next_out_num: 5,
         };
         with_blocks.block_meta_tail = vec![super::BlockMeta {
             blk_segment: 0,
@@ -10729,7 +10892,7 @@ mod tests {
             undo_len: 38,
             first_tx_num: 0,
             tx_count: 1,
-            out_count: 1,
+            out_count: 5,
             first_out_num: 0,
             blk_digest: [1; 32],
             undo_digest: [2; 32],
@@ -10797,6 +10960,10 @@ mod tests {
                 let off = super::SUPERBLOCK_FREE_SET_OFFSET
                     + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
                 b[off] = 0x55;
+            }),
+            Box::new(|b| {
+                b[super::SUPERBLOCK_UTXO_OFFSET..super::SUPERBLOCK_UTXO_OFFSET + 8]
+                    .copy_from_slice(&6u64.to_le_bytes());
             }),
         ];
         for (idx, mutate) in corrupt_cases.iter().enumerate() {
@@ -11008,7 +11175,7 @@ mod tests {
         let block_count_max = crate::grid::GRID_BLOCKS_MIN;
         let chunks = crate::grid::free_set_chunk_count(block_count_max);
         let utxo_cp = super::UtxoCheckpoint {
-            coins_count: 7,
+            coins_count: 3,
             grid: Some(crate::grid::GridCheckpoint {
                 block_count_max,
                 allocated_count: (chunks + 1) as u64,
