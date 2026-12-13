@@ -58,7 +58,7 @@ const _: () = assert!(TRIED_COLLISIONS_MAX == 10);
 const _: () = assert!(SELECT_ITERS_MAX >= NEW_BUCKET_COUNT);
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to peer manager in #190-#193")
 )]
 pub(crate) trait AddrRng {
@@ -78,7 +78,7 @@ pub(crate) enum NetGroup {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to peer manager in #190-#193")
 )]
 pub(crate) trait GroupMapper {
@@ -86,7 +86,7 @@ pub(crate) trait GroupMapper {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to peer manager in #190-#193")
 )]
 #[derive(Clone, Copy, Debug, Default)]
@@ -112,7 +112,7 @@ impl GroupMapper for DefaultGroupMapper {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to peer manager in #190-#193")
 )]
 pub(crate) fn is_acceptable(
@@ -226,7 +226,7 @@ pub(crate) enum Table {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(dead_code, reason = "wired to peer manager in #190-#193")
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +244,7 @@ pub(crate) struct AddrEntry {
 
 impl AddrEntry {
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     pub(crate) fn is_terrible(&self, now: u64) -> bool {
@@ -319,7 +319,7 @@ pub(crate) struct AddrMan<G: GroupMapper> {
 
 impl<G: GroupMapper> AddrMan<G> {
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     pub(crate) fn new(
@@ -352,7 +352,7 @@ impl<G: GroupMapper> AddrMan<G> {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     pub(crate) fn len(&self) -> usize {
@@ -360,7 +360,7 @@ impl<G: GroupMapper> AddrMan<G> {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     pub(crate) fn new_len(&self) -> usize {
@@ -368,7 +368,7 @@ impl<G: GroupMapper> AddrMan<G> {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     pub(crate) fn tried_len(&self) -> usize {
@@ -394,7 +394,7 @@ impl<G: GroupMapper> AddrMan<G> {
     }
 
     #[cfg_attr(
-        not(test),
+        not(any(test, fuzzing)),
         expect(dead_code, reason = "wired to peer manager in #190-#193")
     )]
     #[allow(clippy::too_many_arguments)]

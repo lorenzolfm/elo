@@ -56,6 +56,7 @@ pub enum Event<'a> {
     },
     Rpc {
         address: std::net::SocketAddr,
+        cookie: &'a std::path::Path,
     },
     Index {
         name: &'static str,
@@ -171,7 +172,10 @@ impl Event<'_> {
                 }
             }
             Event::Metrics { address } => line.field("address", address),
-            Event::Rpc { address } => line.field("address", address),
+            Event::Rpc { address, cookie } => {
+                line.field("address", address);
+                line.field("cookie", cookie.display());
+            }
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
@@ -593,8 +597,18 @@ mod tests {
                 "level=info event=metrics address=127.0.0.1:18444",
             ),
             (
-                super::Event::Rpc { address: PEER },
-                "level=info event=rpc address=127.0.0.1:18444",
+                super::Event::Rpc {
+                    address: PEER,
+                    cookie: std::path::Path::new("/var/lib/elo/regtest/.cookie"),
+                },
+                "level=info event=rpc address=127.0.0.1:18444 cookie=/var/lib/elo/regtest/.cookie",
+            ),
+            (
+                super::Event::Rpc {
+                    address: PEER,
+                    cookie: std::path::Path::new("/var/lib/my elo/.cookie"),
+                },
+                "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
             ),
             (
                 super::Event::Index {

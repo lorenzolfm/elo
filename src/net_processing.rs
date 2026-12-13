@@ -61,10 +61,26 @@ impl std::fmt::Display for HandshakeError {
                 write!(f, "connected to self: their version has our nonce")
             }
             HandshakeError::MissingServices(services) => {
-                write!(
-                    f,
-                    "services {services:016x} do not include network and witness"
-                )
+                let has_network = services.has(crate::protocol::ServiceFlags::NETWORK);
+                let has_witness = services.has(crate::protocol::ServiceFlags::WITNESS);
+                match (has_network, has_witness) {
+                    (false, false) => write!(
+                        f,
+                        "peer missing required services NODE_NETWORK, NODE_WITNESS (services {services:016x})"
+                    ),
+                    (false, true) => write!(
+                        f,
+                        "peer missing required service NODE_NETWORK (services {services:016x})"
+                    ),
+                    (true, false) => write!(
+                        f,
+                        "peer missing required service NODE_WITNESS (services {services:016x})"
+                    ),
+                    (true, true) => write!(
+                        f,
+                        "peer services {services:016x} do not include required services"
+                    ),
+                }
             }
             HandshakeError::TooManyMessages => {
                 write!(
@@ -7552,5 +7568,31 @@ mod tests {
                 tip.height()
             );
         }
+    }
+
+    #[test]
+    fn handshake_error_missing_services_lists_missing_flags_and_bitmask() {
+        assert_eq!(
+            super::HandshakeError::MissingServices(crate::protocol::ServiceFlags::NONE).to_string(),
+            "peer missing required services NODE_NETWORK, NODE_WITNESS (services 0000000000000000)"
+        );
+        assert_eq!(
+            super::HandshakeError::MissingServices(crate::protocol::ServiceFlags::WITNESS)
+                .to_string(),
+            "peer missing required service NODE_NETWORK (services 0000000000000008)"
+        );
+        assert_eq!(
+            super::HandshakeError::MissingServices(crate::protocol::ServiceFlags::NETWORK)
+                .to_string(),
+            "peer missing required service NODE_WITNESS (services 0000000000000001)"
+        );
+        assert_eq!(
+            super::HandshakeError::MissingServices(crate::protocol::ServiceFlags::from_bits(
+                crate::protocol::ServiceFlags::NETWORK.bits()
+                    | crate::protocol::ServiceFlags::P2P_V2.bits()
+            ))
+            .to_string(),
+            "peer missing required service NODE_WITNESS (services 0000000000000801)"
+        );
     }
 }

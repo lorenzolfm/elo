@@ -54,6 +54,13 @@
           filter = asmapFilter;
         };
 
+        testSrc = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            asmapFilter path type
+            || baseNameOf path == "README.md";
+        };
+
         commonArgs = {
           inherit src;
           strictDeps = true;
@@ -221,6 +228,7 @@
 
           elo-test = craneLib.cargoNextest (devArgs
             // {
+              src = testSrc;
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
               __darwinAllowLocalNetworking = true;
@@ -236,6 +244,23 @@
               mapfile -d "" tree < <(find . -type f -print0)
               wait $!
               elo-check-comments "''${tree[@]}"
+              touch "$out"
+            '';
+
+          elo-ci-lint = let
+            workflows = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = ./.github/workflows;
+            };
+          in
+            pkgs.runCommand "elo-ci-lint" {
+              nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
+            } ''
+              cd ${workflows}
+              mapfile -d "" files < <(find .github/workflows -type f -print0)
+              wait $!
+              (( ''${#files[@]} > 0 ))
+              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${files[@]}"
               touch "$out"
             '';
 
