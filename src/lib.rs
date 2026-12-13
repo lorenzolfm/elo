@@ -14,6 +14,7 @@ mod merkle;
 pub mod metrics;
 pub mod net;
 mod net_processing;
+mod p2p_bounds;
 mod pow;
 mod protocol;
 pub mod rpc;
