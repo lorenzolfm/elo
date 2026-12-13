@@ -244,6 +244,24 @@ nix flake check    # every CI gate: build, clippy, tests, rustfmt, no comments, 
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
+Entering `nix develop` (or `direnv allow`) automatically runs
+`git config --local core.hooksPath .githooks` in local git worktrees (skipped when `CI` is set).
+On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
+fuzz targets when `src/` or `fuzz/` changes), and `alejandra --check` on staged `.nix` files.
+
+Run the pre-commit hook or individual checks manually inside `nix develop`:
+
+```sh
+.githooks/pre-commit                 # run all pre-commit checks locally
+elo-check-comments                   # ast-grep comment scan and unread-file check
+nix fmt                              # format Nix files with alejandra
+nix build --no-link .#elo-comments   # comment gate
+nix build --no-link .#elo-fmt        # rustfmt gate
+nix build --no-link .#elo-clippy     # clippy gate
+nix build --no-link .#elo-test       # nextest gate
+nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
+```
+
 ## Image
 
 Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main` and
