@@ -16,6 +16,7 @@ mod json;
 pub mod logging;
 mod merkle;
 pub mod metrics;
+pub mod misbehavior;
 pub mod net;
 mod net_processing;
 mod p2p_bounds;

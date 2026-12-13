@@ -1,0 +1,402 @@
+pub(crate) const DISCOURAGED_MAX: usize = 50_000;
+
+const _: () = assert!(DISCOURAGED_MAX == 50_000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Penalty {
+    Disconnect,
+    DisconnectAndDiscourage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Violation {
+    InvalidHeader,
+    InvalidBlock,
+    MutatedBlock,
+    PreHandshakeMessage,
+    OversizedMessage,
+    OversizedHeadersMessage,
+    OversizedInvMessage,
+}
+
+impl Violation {
+    pub(crate) fn penalty(self) -> Penalty {
+        match self {
+            Violation::InvalidHeader
+            | Violation::InvalidBlock
+            | Violation::PreHandshakeMessage
+            | Violation::OversizedMessage
+            | Violation::OversizedHeadersMessage
+            | Violation::OversizedInvMessage => Penalty::DisconnectAndDiscourage,
+            Violation::MutatedBlock => Penalty::Disconnect,
+        }
+    }
+
+    pub(crate) fn of_handshake(error: &crate::net::HandshakeError) -> Option<Violation> {
+        match error {
+            crate::net::HandshakeError::Transport(error) => Violation::of_transport(*error),
+            crate::net::HandshakeError::NetProcessing(
+                crate::net_processing::HandshakeError::TooManyMessages,
+            ) => Some(Violation::PreHandshakeMessage),
+            crate::net::HandshakeError::NetProcessing(
+                crate::net_processing::HandshakeError::Version(_)
+                | crate::net_processing::HandshakeError::Obsolete(_)
+                | crate::net_processing::HandshakeError::SelfConnection
+                | crate::net_processing::HandshakeError::MissingServices(_),
+            )
+            | crate::net::HandshakeError::Lookup(_)
+            | crate::net::HandshakeError::Connect { .. }
+            | crate::net::HandshakeError::HandshakeTimeout
+            | crate::net::HandshakeError::Io(_)
+            | crate::net::HandshakeError::Closed
+            | crate::net::HandshakeError::Salt(_)
+            | crate::net::HandshakeError::Entropy(_)
+            | crate::net::HandshakeError::Storage(_) => None,
+        }
+    }
+
+    pub(crate) fn of_run(error: &crate::net::RunError) -> Option<Violation> {
+        match error {
+            crate::net::RunError::Transport(error) => Violation::of_transport(*error),
+            crate::net::RunError::NetProcessing(error) => Violation::of_peer(*error),
+            crate::net::RunError::SendTimeout
+            | crate::net::RunError::Io(_)
+            | crate::net::RunError::Closed
+            | crate::net::RunError::Addr(_)
+            | crate::net::RunError::Storage(_) => None,
+        }
+    }
+
+    fn of_transport(error: crate::transport::Error) -> Option<Violation> {
+        match error {
+            crate::transport::Error::TooLarge(_) | crate::transport::Error::PacketTooLarge(_) => {
+                Some(Violation::OversizedMessage)
+            }
+            crate::transport::Error::WrongMagic(_)
+            | crate::transport::Error::InvalidMessageType(_)
+            | crate::transport::Error::BadChecksum
+            | crate::transport::Error::MissingGarbageTerminator
+            | crate::transport::Error::DecryptionFailed
+            | crate::transport::Error::MalformedV2Message => None,
+        }
+    }
+
+    fn of_peer(error: crate::net_processing::PeerError) -> Option<Violation> {
+        match error {
+            crate::net_processing::PeerError::Headers(crate::protocol::HeadersError::TooMany(
+                _,
+            )) => Some(Violation::OversizedHeadersMessage),
+            crate::net_processing::PeerError::Headers(
+                crate::protocol::HeadersError::Payload(_)
+                | crate::protocol::HeadersError::TxCount(_),
+            )
+            | crate::net_processing::PeerError::Extend(
+                crate::chain::ExtendError::NotContinuous
+                | crate::chain::ExtendError::ProofOfWork
+                | crate::chain::ExtendError::WrongBits
+                | crate::chain::ExtendError::TimeTooOld
+                | crate::chain::ExtendError::TimeTimewarpAttack
+                | crate::chain::ExtendError::VersionTooLow,
+            )
+            | crate::net_processing::PeerError::HeadersSync(
+                crate::headerssync::HeadersSyncError::NotContinuous
+                | crate::headerssync::HeadersSyncError::ProofOfWork,
+            ) => Some(Violation::InvalidHeader),
+            crate::net_processing::PeerError::Block(_)
+            | crate::net_processing::PeerError::BlockInvalid(_)
+            | crate::net_processing::PeerError::BlockConnect(
+                crate::utxo::ConnectError::DuplicateTxId
+                | crate::utxo::ConnectError::MissingInputs
+                | crate::utxo::ConnectError::PrematureCoinbaseSpend
+                | crate::utxo::ConnectError::InputsBelowOutputs
+                | crate::utxo::ConnectError::NonFinalSequence
+                | crate::utxo::ConnectError::SigOpsTooMany
+                | crate::utxo::ConnectError::CoinbaseAmount
+                | crate::utxo::ConnectError::OutNumOverflow
+                | crate::utxo::ConnectError::Script(_),
+            ) => Some(Violation::InvalidBlock),
+            crate::net_processing::PeerError::BlockMutation(_) => Some(Violation::MutatedBlock),
+            crate::net_processing::PeerError::Inv(crate::protocol::InvError::TooMany(_)) => {
+                Some(Violation::OversizedInvMessage)
+            }
+            crate::net_processing::PeerError::Extend(
+                crate::chain::ExtendError::NotOnTip
+                | crate::chain::ExtendError::NotOnBranch
+                | crate::chain::ExtendError::TimeTooNew
+                | crate::chain::ExtendError::Storage(_),
+            )
+            | crate::net_processing::PeerError::HeadersSync(
+                crate::headerssync::HeadersSyncError::NotOnLast
+                | crate::headerssync::HeadersSyncError::BitsChange
+                | crate::headerssync::HeadersSyncError::TooLong
+                | crate::headerssync::HeadersSyncError::WorkTooLow
+                | crate::headerssync::HeadersSyncError::CommitmentMismatch,
+            )
+            | crate::net_processing::PeerError::BlockConnect(crate::utxo::ConnectError::Storage(
+                _,
+            ))
+            | crate::net_processing::PeerError::Inv(crate::protocol::InvError::Payload(_))
+            | crate::net_processing::PeerError::Ping(_)
+            | crate::net_processing::PeerError::Pong(_)
+            | crate::net_processing::PeerError::UnsolicitedPong
+            | crate::net_processing::PeerError::PongNonce
+            | crate::net_processing::PeerError::PingTimeout
+            | crate::net_processing::PeerError::UnsolicitedHeaders
+            | crate::net_processing::PeerError::HeadersTimeout
+            | crate::net_processing::PeerError::HeadersSyncTimeout
+            | crate::net_processing::PeerError::ChainSyncTimeout
+            | crate::net_processing::PeerError::ChainWorkTooLow
+            | crate::net_processing::PeerError::SecondLowWorkSync
+            | crate::net_processing::PeerError::BlockTimeout
+            | crate::net_processing::PeerError::LateWtxidRelay
+            | crate::net_processing::PeerError::LateSendAddrV2 => None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Discouraged {
+    order: std::collections::VecDeque<std::net::IpAddr>,
+    members: std::collections::HashSet<std::net::IpAddr>,
+}
+
+impl Discouraged {
+    pub fn new() -> Discouraged {
+        Discouraged::default()
+    }
+
+    pub(crate) fn contains(&self, ip: std::net::IpAddr) -> bool {
+        self.members.contains(&ip.to_canonical())
+    }
+
+    pub(crate) fn punish(&mut self, ip: std::net::IpAddr, violation: Option<Violation>) {
+        match violation.map(Violation::penalty) {
+            Some(Penalty::DisconnectAndDiscourage) => self.discourage(ip),
+            Some(Penalty::Disconnect) | None => {}
+        }
+    }
+
+    fn discourage(&mut self, ip: std::net::IpAddr) {
+        assert_eq!(self.order.len(), self.members.len());
+        assert!(self.order.len() <= DISCOURAGED_MAX);
+        let canonical = ip.to_canonical();
+        if !self.members.insert(canonical) {
+            return;
+        }
+        if self.order.len() == DISCOURAGED_MAX
+            && let Some(oldest) = self.order.pop_front()
+        {
+            let removed = self.members.remove(&oldest);
+            assert!(removed);
+        }
+        self.order.push_back(canonical);
+        assert_eq!(self.order.len(), self.members.len());
+        assert!(self.order.len() <= DISCOURAGED_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn ip(index: u32) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(0xc633_6400 + index))
+    }
+
+    #[test]
+    fn each_violation_but_a_mutated_block_discourages() {
+        for (violation, penalty) in [
+            (
+                super::Violation::InvalidHeader,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::InvalidBlock,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (super::Violation::MutatedBlock, super::Penalty::Disconnect),
+            (
+                super::Violation::PreHandshakeMessage,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::OversizedMessage,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::OversizedHeadersMessage,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::OversizedInvMessage,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+        ] {
+            assert_eq!(violation.penalty(), penalty, "{violation:?}");
+            let mut discouraged = super::Discouraged::new();
+            discouraged.punish(ip(1), Some(violation));
+            assert_eq!(
+                discouraged.contains(ip(1)),
+                penalty == super::Penalty::DisconnectAndDiscourage,
+                "{violation:?}"
+            );
+        }
+        let mut discouraged = super::Discouraged::new();
+        discouraged.punish(ip(1), None);
+        assert!(!discouraged.contains(ip(1)));
+    }
+
+    #[test]
+    fn a_full_set_drops_the_oldest_address() {
+        let mut discouraged = super::Discouraged::new();
+        let max = u32::try_from(super::DISCOURAGED_MAX).unwrap();
+        for index in 0..max {
+            discouraged.discourage(ip(index));
+        }
+        assert_eq!(discouraged.order.len(), super::DISCOURAGED_MAX);
+        assert!(discouraged.contains(ip(0)));
+        discouraged.discourage(ip(0));
+        assert_eq!(discouraged.order.front(), Some(&ip(0)));
+        discouraged.discourage(ip(max));
+        assert_eq!(discouraged.order.len(), super::DISCOURAGED_MAX);
+        assert!(!discouraged.contains(ip(0)));
+        assert!(discouraged.contains(ip(1)));
+        assert!(discouraged.contains(ip(max)));
+    }
+
+    #[test]
+    fn a_mapped_address_is_its_ipv4_address() {
+        let mut discouraged = super::Discouraged::new();
+        let std::net::IpAddr::V4(v4) = ip(7) else {
+            unreachable!()
+        };
+        let mapped = std::net::IpAddr::V6(v4.to_ipv6_mapped());
+        discouraged.discourage(mapped);
+        assert!(discouraged.contains(ip(7)));
+        discouraged.discourage(ip(7));
+        assert_eq!(discouraged.order.len(), 1);
+    }
+
+    #[test]
+    fn a_fault_of_this_host_or_a_timeout_is_no_violation() {
+        assert_eq!(
+            super::Violation::of_run(&crate::net::RunError::SendTimeout),
+            None
+        );
+        for error in [
+            crate::net_processing::PeerError::Extend(crate::chain::ExtendError::TimeTooNew),
+            crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotOnTip),
+            crate::net_processing::PeerError::HeadersSync(
+                crate::headerssync::HeadersSyncError::WorkTooLow,
+            ),
+            crate::net_processing::PeerError::BlockTimeout,
+            crate::net_processing::PeerError::HeadersTimeout,
+            crate::net_processing::PeerError::HeadersSyncTimeout,
+            crate::net_processing::PeerError::PingTimeout,
+        ] {
+            assert_eq!(
+                super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
+                None,
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            super::Violation::of_handshake(&crate::net::HandshakeError::NetProcessing(
+                crate::net_processing::HandshakeError::SelfConnection
+            )),
+            None
+        );
+        assert_eq!(
+            super::Violation::of_handshake(&crate::net::HandshakeError::Transport(
+                crate::transport::Error::BadChecksum
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn an_answer_off_the_last_header_is_no_violation_but_a_break_in_it_is() {
+        for (error, violation) in [
+            (
+                crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotOnBranch),
+                None,
+            ),
+            (
+                crate::net_processing::PeerError::HeadersSync(
+                    crate::headerssync::HeadersSyncError::NotOnLast,
+                ),
+                None,
+            ),
+            (
+                crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotContinuous),
+                Some(super::Violation::InvalidHeader),
+            ),
+        ] {
+            assert_eq!(
+                super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
+                violation,
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_violation_comes_from_its_error() {
+        for (error, violation) in [
+            (
+                crate::net_processing::PeerError::Headers(crate::protocol::HeadersError::TooMany(
+                    2_001,
+                )),
+                super::Violation::OversizedHeadersMessage,
+            ),
+            (
+                crate::net_processing::PeerError::Extend(crate::chain::ExtendError::ProofOfWork),
+                super::Violation::InvalidHeader,
+            ),
+            (
+                crate::net_processing::PeerError::HeadersSync(
+                    crate::headerssync::HeadersSyncError::NotContinuous,
+                ),
+                super::Violation::InvalidHeader,
+            ),
+            (
+                crate::net_processing::PeerError::BlockConnect(
+                    crate::utxo::ConnectError::CoinbaseAmount,
+                ),
+                super::Violation::InvalidBlock,
+            ),
+            (
+                crate::net_processing::PeerError::BlockMutation(
+                    crate::block::MutationError::MerkleRoot,
+                ),
+                super::Violation::MutatedBlock,
+            ),
+            (
+                crate::net_processing::PeerError::Inv(crate::protocol::InvError::TooMany(50_001)),
+                super::Violation::OversizedInvMessage,
+            ),
+        ] {
+            assert_eq!(
+                super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
+                Some(violation),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            super::Violation::of_run(&crate::net::RunError::Transport(
+                crate::transport::Error::TooLarge(4_000_001)
+            )),
+            Some(super::Violation::OversizedMessage)
+        );
+        assert_eq!(
+            super::Violation::of_handshake(&crate::net::HandshakeError::Transport(
+                crate::transport::Error::PacketTooLarge(4_000_001)
+            )),
+            Some(super::Violation::OversizedMessage)
+        );
+        assert_eq!(
+            super::Violation::of_handshake(&crate::net::HandshakeError::NetProcessing(
+                crate::net_processing::HandshakeError::TooManyMessages
+            )),
+            Some(super::Violation::PreHandshakeMessage)
+        );
+    }
+}

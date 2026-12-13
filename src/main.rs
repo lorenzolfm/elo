@@ -359,14 +359,25 @@ async fn node(
     signals: &mut Signals,
 ) -> NodeEnd {
     let mut next_peer_id: u64 = 0;
+    let mut discouraged = elo::misbehavior::Discouraged::new();
     loop {
-        let destination = match anchors.dial_first.next() {
-            Some(anchor) => std::borrow::Cow::Owned(elo::net::Destination::Anchor(anchor)),
-            None => source.destination(),
+        let (destination, discouraging) = match (anchors.dial_first.next(), source) {
+            (Some(anchor), _) => (
+                std::borrow::Cow::Owned(elo::net::Destination::Anchor(anchor)),
+                Some(&mut discouraged),
+            ),
+            (None, elo::net::Source::Destination(destination)) => {
+                (std::borrow::Cow::Borrowed(destination), None)
+            }
+            (None, elo::net::Source::Seeds(_)) => (source.destination(), Some(&mut discouraged)),
+        };
+        let target = Target {
+            destination: &destination,
+            discouraged: discouraging,
         };
         let end = match signals
             .unless(dial(
-                &destination,
+                target,
                 transport,
                 chain,
                 metrics,
@@ -562,8 +573,13 @@ impl Drop for ActivePeer<'_> {
     }
 }
 
+struct Target<'a> {
+    destination: &'a elo::net::Destination,
+    discouraged: Option<&'a mut elo::misbehavior::Discouraged>,
+}
+
 async fn dial(
-    destination: &elo::net::Destination,
+    target: Target<'_>,
     transport: elo::net::Transport,
     chain: &mut elo::chain::Chain,
     metrics: &elo::metrics::Metrics,
@@ -571,11 +587,18 @@ async fn dial(
     connected: &std::cell::Cell<Option<std::net::SocketAddr>>,
     next_peer_id: &mut u64,
 ) -> Result<End, std::io::Error> {
-    let (connection, version) =
-        match elo::net::handshake(destination, transport, chain, metrics).await {
-            Ok(handshake) => handshake,
-            Err(error) => return Ok(End::Handshake(error)),
-        };
+    let (connection, version) = match elo::net::handshake(
+        target.destination,
+        transport,
+        target.discouraged,
+        chain,
+        metrics,
+    )
+    .await
+    {
+        Ok(handshake) => handshake,
+        Err(error) => return Ok(End::Handshake(error)),
+    };
     metrics.peer_sync();
     let address = connection.address();
     connected.set(Some(address));
