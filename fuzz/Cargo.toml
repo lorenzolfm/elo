@@ -137,4 +137,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "simulator"
+path = "fuzz_targets/simulator.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
