@@ -201,15 +201,26 @@ pub(crate) mod fuzz {
 
     const PAYLOAD_MAX: usize = 64 * 1024;
 
-    const SETTINGS_SIZE: usize = 3 * size_of::<u16>();
+    const SETTINGS_SIZE: usize = 3 * size_of::<u16>() + 2;
 
     const WRITTEN_ENTRY_SIZE: usize = size_of::<u32>() + 16 + size_of::<u16>();
+
+    const NETWORK_UNASSIGNED: u8 = 0;
+
+    const KNOWN_LENGTHS: [(u8, usize); 5] = [
+        (super::NETWORK_IPV4, 4),
+        (super::NETWORK_IPV6, 16),
+        (super::NETWORK_TORV3, super::TORV3_LENGTH),
+        (super::NETWORK_I2P, super::I2P_LENGTH),
+        (super::NETWORK_CJDNS, super::CJDNS_LENGTH),
+    ];
 
     const BUCKET_TENTHS_MAX: u64 = super::ADDRESS_COST_TENTHS + super::TOKENS_TENTHS_MAX;
 
     const _: () = assert!(PAYLOAD_MAX <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
     const _: () = assert!(crate::p2p_bounds::ADDR_COUNT_MAX < u16::MAX as usize);
     const _: () = assert!(BUCKET_TENTHS_MAX < u16::MAX as u64);
+    const _: () = assert!(u8::MAX as usize * 2 <= super::BIP155_ADDRESS_LENGTH_MAX);
 
     struct Session {
         bucket: super::AddrBucket,
@@ -258,12 +269,72 @@ pub(crate) mod fuzz {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Tail {
+        None,
+        TooMany,
+        Dropped { network: u8, length: usize },
+        WrongLength { network: u8, length: usize },
+    }
+
+    impl Tail {
+        fn new(mode: u8, choice: u8) -> Tail {
+            match mode % 4 {
+                0 => Tail::None,
+                1 => Tail::TooMany,
+                2 => match KNOWN_LENGTHS.iter().find(|(network, _)| *network == choice) {
+                    Some(&(network, length))
+                        if network != super::NETWORK_IPV4 && network != super::NETWORK_IPV6 =>
+                    {
+                        Tail::Dropped { network, length }
+                    }
+                    Some(_) => Tail::Dropped {
+                        network: NETWORK_UNASSIGNED,
+                        length: usize::from(choice),
+                    },
+                    None => Tail::Dropped {
+                        network: choice,
+                        length: usize::from(choice) * 2,
+                    },
+                },
+                _ => {
+                    let (network, length) =
+                        KNOWN_LENGTHS[usize::from(choice) % KNOWN_LENGTHS.len()];
+                    let length = if choice < 0x80 {
+                        length + 1
+                    } else {
+                        length - 1
+                    };
+                    Tail::WrongLength { network, length }
+                }
+            }
+        }
+
+        fn entry(self) -> Option<(u8, usize)> {
+            match self {
+                Tail::None | Tail::TooMany => None,
+                Tail::Dropped { network, length } | Tail::WrongLength { network, length } => {
+                    Some((network, length))
+                }
+            }
+        }
+    }
+
     pub fn addr(data: &[u8]) {
         let mut settings = [0; SETTINGS_SIZE];
         for (setting, byte) in settings.iter_mut().zip(data) {
             *setting = *byte;
         }
-        let [count_0, count_1, tokens_0, tokens_1, step_0, step_1] = settings;
+        let [
+            count_0,
+            count_1,
+            tokens_0,
+            tokens_1,
+            step_0,
+            step_1,
+            mode,
+            choice,
+        ] = settings;
         let count = usize::from(u16::from_le_bytes([count_0, count_1]))
             % (crate::p2p_bounds::ADDR_COUNT_MAX + 1);
         let tokens_tenths =
@@ -288,12 +359,43 @@ pub(crate) mod fuzz {
 
         let addresses = written_addresses(data, count);
         check_addresses(&addresses);
-        for (msg_type, payload) in [
-            (crate::protocol::ADDR, v1_payload(&addresses)),
-            (crate::protocol::ADDRV2, v2_payload(&addresses)),
+        let tail = Tail::new(mode, choice);
+
+        let v1_count = match tail {
+            Tail::TooMany => crate::p2p_bounds::ADDR_COUNT_MAX + 1 + count,
+            Tail::None | Tail::Dropped { .. } | Tail::WrongLength { .. } => count,
+        };
+        let v1_expected = if v1_count > crate::p2p_bounds::ADDR_COUNT_MAX {
+            Err(super::AddrError::TooMany(v1_count))
+        } else {
+            Ok(addresses.clone())
+        };
+
+        let v2_count = v1_count + usize::from(tail.entry().is_some());
+        let v2_expected = match tail {
+            _ if v2_count > crate::p2p_bounds::ADDR_COUNT_MAX => {
+                Err(super::AddrError::TooMany(v2_count))
+            }
+            Tail::WrongLength { network, length } => {
+                Err(super::AddrError::AddressLength { network, length })
+            }
+            Tail::None | Tail::TooMany | Tail::Dropped { .. } => Ok(addresses.clone()),
+        };
+
+        for (msg_type, payload, expected) in [
+            (
+                crate::protocol::ADDR,
+                v1_payload(&addresses, v1_count),
+                v1_expected,
+            ),
+            (
+                crate::protocol::ADDRV2,
+                v2_payload(&addresses, v2_count, tail.entry()),
+                v2_expected,
+            ),
         ] {
             let decoded = decode(msg_type, &payload);
-            assert_eq!(decoded, Ok(addresses.clone()));
+            assert_eq!(decoded, expected, "{tail:?}");
             session.receive(msg_type, &payload, decoded);
         }
     }
@@ -354,9 +456,9 @@ pub(crate) mod fuzz {
             .collect()
     }
 
-    fn v1_payload(addresses: &[std::net::SocketAddr]) -> Vec<u8> {
+    fn v1_payload(addresses: &[std::net::SocketAddr], count: usize) -> Vec<u8> {
         let mut payload = Vec::new();
-        crate::serialize::write_compact_size(&mut payload, addresses.len());
+        crate::serialize::write_compact_size(&mut payload, count);
         for (index, address) in addresses.iter().enumerate() {
             let ip = match address.ip() {
                 std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
@@ -374,9 +476,13 @@ pub(crate) mod fuzz {
         payload
     }
 
-    fn v2_payload(addresses: &[std::net::SocketAddr]) -> Vec<u8> {
+    fn v2_payload(
+        addresses: &[std::net::SocketAddr],
+        count: usize,
+        tail: Option<(u8, usize)>,
+    ) -> Vec<u8> {
         let mut payload = Vec::new();
-        crate::serialize::write_compact_size(&mut payload, addresses.len());
+        crate::serialize::write_compact_size(&mut payload, count);
         for (index, address) in addresses.iter().enumerate() {
             payload.extend(
                 u32::try_from(index)
@@ -395,6 +501,14 @@ pub(crate) mod fuzz {
                 }
             }
             payload.extend(address.port().to_be_bytes());
+        }
+        if let Some((network, length)) = tail {
+            payload.extend(u32::MAX.to_le_bytes());
+            crate::serialize::write_compact_size(&mut payload, 0);
+            payload.push(network);
+            crate::serialize::write_compact_size(&mut payload, length);
+            payload.extend(std::iter::repeat_n(network, length));
+            payload.extend(u16::MAX.to_be_bytes());
         }
         payload
     }
