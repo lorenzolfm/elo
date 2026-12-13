@@ -126,7 +126,8 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics`, a write to stdout fails, a read of
 `/dev/urandom` fails, its storage fails or is locked or corrupt, or the read or
 delete of `anchors.dat` at a start or its write at a stop fails. A bug panics:
-elo logs the panic and exits with 101. Bad usage exits with 2.
+elo logs the panic and exits with 101. Bad usage exits with 2. `--help` and
+`--version` print to stdout and exit with 0.
 
 ## Log
 

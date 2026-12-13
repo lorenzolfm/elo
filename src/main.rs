@@ -74,16 +74,14 @@ fn main() -> std::process::ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let options = match parse(&args) {
         Ok(CliAction::Run(options)) => *options,
-        Ok(CliAction::Help) => {
-            print!("{HELP}");
-            return std::process::ExitCode::SUCCESS;
-        }
-        Ok(CliAction::Version) => {
-            println!("{VERSION}");
-            return std::process::ExitCode::SUCCESS;
-        }
+        Ok(CliAction::Help) => return print(format_args!("{HELP}")),
+        Ok(CliAction::Version) => return print(format_args!("{VERSION}\n")),
         Err(error) => {
-            eprintln!("elo: {error}\n{USAGE}\nTry 'elo --help' for more information.");
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "elo: {error}\n{USAGE}\nTry 'elo --help' for more information."
+            );
             return std::process::ExitCode::from(EXIT_USAGE);
         }
     };
@@ -484,6 +482,15 @@ fn exit(reason: &dyn std::fmt::Display) -> std::process::ExitCode {
 fn exit_stdout(error: std::io::Error) -> std::process::ExitCode {
     last(&elo::logging::Last::Stdout { error: &error });
     std::process::ExitCode::FAILURE
+}
+
+fn print(text: std::fmt::Arguments<'_>) -> std::process::ExitCode {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_fmt(text).and_then(|()| stdout.flush()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => exit_stdout(error),
+    }
 }
 
 fn log(event: &elo::logging::Event<'_>) -> Result<(), std::io::Error> {
