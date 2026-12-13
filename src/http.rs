@@ -717,6 +717,14 @@ mod tests {
             super::parse_head(b"GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n").unwrap();
         assert!(keep_10.keep_alive);
 
+        let other_expect =
+            super::parse_head(b"POST / HTTP/1.1\r\nExpect: something-else\r\n\r\n").unwrap();
+        assert!(!other_expect.expect_continue);
+
+        let other_header =
+            super::parse_head(b"POST / HTTP/1.1\r\nX-Other: 100-continue\r\n\r\n").unwrap();
+        assert!(!other_header.expect_continue);
+
         for bad in [
             &b"POST / HTTP/1.1\r\nNoColon\r\n\r\n"[..],
             b"POST / HTTP/1.1\r\n: value\r\n\r\n",
@@ -1233,6 +1241,45 @@ mod tests {
     }
 
     #[test]
+    fn read_head_consumes_pending_bytes_before_reading_stream() {
+        block_on(async {
+            let mut empty = &b""[..];
+            let mut pending = b"GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n".to_vec();
+            let mut started = false;
+            let first = super::read_head(&mut empty, &mut pending, &mut started)
+                .await
+                .unwrap();
+            assert_eq!(first, b"GET /a HTTP/1.1\r\n\r\n");
+            assert_eq!(pending, b"GET /b HTTP/1.1\r\n\r\n");
+            assert!(started);
+
+            started = false;
+            let second = super::read_head(&mut empty, &mut pending, &mut started)
+                .await
+                .unwrap();
+            assert_eq!(second, b"GET /b HTTP/1.1\r\n\r\n");
+            assert!(pending.is_empty());
+            assert!(started);
+
+            let mut rest = &b"HTTP/1.1\r\n\r\ntail"[..];
+            let mut partial = b"GET /part ".to_vec();
+            started = false;
+            let combined = super::read_head(&mut rest, &mut partial, &mut started)
+                .await
+                .unwrap();
+            assert_eq!(combined, b"GET /part HTTP/1.1\r\n\r\n");
+            assert_eq!(partial, b"tail");
+            assert!(started);
+
+            let mut oversized = vec![b'a'; super::HEAD_LENGTH_MAX];
+            started = false;
+            let too_long = super::read_head(&mut empty, &mut oversized, &mut started).await;
+            assert!(matches!(too_long, Err(super::HeadError::TooLong)));
+            assert!(started);
+        });
+    }
+
+    #[test]
     fn wrap_around_reuses_free_slots_without_evicting_active_connection() {
         let ((slow_still_open, oldest_evicted, newer_still_open), failures) =
             served(async |address| {
@@ -1368,6 +1415,20 @@ mod tests {
             assert!(!http10.contains("100 Continue"), "{http10}");
             assert!(http10.contains("Connection: close\r\n"), "{http10}");
             assert!(http10.ends_with("\r\n\r\nhi"), "{http10}");
+
+            let zero_length = exchange_with(
+                &listener,
+                config,
+                echo,
+                b"POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await;
+            assert!(!zero_length.contains("100 Continue"), "{zero_length}");
+            assert!(
+                zero_length.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{zero_length}"
+            );
         });
     }
 
