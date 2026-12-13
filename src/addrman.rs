@@ -65,10 +65,10 @@ const FILE_BYTES_MAX: usize = HEADER_BYTES_MAX
     + CHECKSUM_LEN;
 const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
 
-const FLAG_LAST_TRY: u8 = 1 << 0;
-const FLAG_LAST_COUNT_ATTEMPT: u8 = 1 << 1;
-const FLAG_LAST_SUCCESS: u8 = 1 << 2;
-const FLAGS_KNOWN_MASK: u8 = FLAG_LAST_TRY | FLAG_LAST_COUNT_ATTEMPT | FLAG_LAST_SUCCESS;
+const FLAG_LAST_TRY: u8 = 0x01;
+const FLAG_LAST_COUNT_ATTEMPT: u8 = 0x02;
+const FLAG_LAST_SUCCESS: u8 = 0x04;
+const FLAGS_KNOWN_MASK: u8 = 0x07;
 
 const ADDR_TIME_MIN_SECS: u64 = 100_000_000;
 const ADDR_TIME_FALLBACK_AGE_SECS: u64 = 5 * 86_400;
@@ -96,6 +96,11 @@ const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(SAVE_INTERVAL.as_secs() == 900);
+const _: () = assert!(FLAG_LAST_TRY == 1 << 0);
+const _: () = assert!(FLAG_LAST_COUNT_ATTEMPT == 1 << 1);
+const _: () = assert!(FLAG_LAST_SUCCESS == 1 << 2);
+const _: () =
+    assert!(FLAGS_KNOWN_MASK == (FLAG_LAST_TRY | FLAG_LAST_COUNT_ATTEMPT | FLAG_LAST_SUCCESS));
 
 pub trait AddrRng {
     fn next_u64(&mut self) -> u64;
@@ -2757,6 +2762,33 @@ mod tests {
         );
 
         assert_eq!(
+            super::AddrMan::decode(net, mapper, &vec![0_u8; super::FILE_BYTES_MAX]).err(),
+            Some(super::DecodeError::ChecksumMismatch)
+        );
+        let max_tried = file_header(
+            net,
+            secret,
+            None,
+            u32::try_from(super::TRIED_CAPACITY).unwrap(),
+            0,
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(max_tried)).err(),
+            Some(super::DecodeError::TooShort)
+        );
+        let max_new = file_header(
+            net,
+            secret,
+            None,
+            0,
+            u32::try_from(super::NEW_CAPACITY).unwrap(),
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(max_new)).err(),
+            Some(super::DecodeError::TooShort)
+        );
+
+        assert_eq!(
             super::AddrMan::decode(
                 net,
                 mapper,
@@ -2840,6 +2872,23 @@ mod tests {
             Some(super::DecodeError::InvalidRefs(
                 u8::try_from(super::NEW_BUCKETS_PER_ADDRESS + 1).unwrap()
             ))
+        );
+
+        let mut max_refs = file_header(net, secret, None, 0, 1);
+        max_refs.extend_from_slice(&make_entry(a2, 0));
+        max_refs.push(u8::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap());
+        for bucket in 0..u16::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap() {
+            max_refs.extend_from_slice(&bucket.to_le_bytes());
+        }
+        let decoded_max_refs = super::AddrMan::decode(net, mapper, &sign_body(max_refs)).unwrap();
+        assert_eq!(
+            decoded_max_refs.get(a2).unwrap().table,
+            super::Table::New {
+                refs: std::num::NonZeroU8::new(
+                    u8::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap()
+                )
+                .unwrap(),
+            }
         );
 
         let mut bad_bucket = file_header(net, secret, None, 0, 1);

@@ -731,6 +731,18 @@ enum NodeEnd {
     Exit(std::process::ExitCode),
 }
 
+fn next_priority_candidate(
+    priority_candidates: &mut std::collections::VecDeque<elo::net::PeerAddress>,
+    discouraged: &elo::misbehavior::Discouraged,
+) -> Option<elo::net::PeerAddress> {
+    while let Some(candidate) = priority_candidates.pop_front() {
+        if !discouraged.contains(candidate.socket_addr().ip()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "node coordinates anchors, address book, chain, metrics, rpc peer, and signals"
@@ -768,14 +780,8 @@ async fn node(
                 (std::borrow::Cow::Borrowed(destination), None)
             }
             (None, elo::net::Source::Seeds(_)) => {
-                let mut next_priority = None;
-                while let Some(candidate) = priority_candidates.pop_front() {
-                    if !discouraged.contains(candidate.socket_addr().ip()) {
-                        next_priority = Some(candidate);
-                        break;
-                    }
-                }
-                if let Some(peer) = next_priority {
+                if let Some(peer) = next_priority_candidate(&mut priority_candidates, &discouraged)
+                {
                     addresses.record_attempt(peer.socket_addr(), clock());
                     (
                         std::borrow::Cow::Owned(elo::net::Destination::Address(peer)),
@@ -3462,6 +3468,31 @@ mod tests {
             assert_eq!(outcome, elo::addrman::LoadOutcome::Loaded);
             assert!(reloaded.get(extra_addr).is_some());
             assert!(reloaded.get(after_addr).is_some());
+
+            let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drained_flag = std::sync::Arc::clone(&drained);
+            let drain_dir = dir.clone();
+            let drain_addr = std::net::SocketAddr::from(([47, 4, 5, 6], 48333));
+            assert!(addrman.borrow_mut().add(
+                drain_addr,
+                elo::seeds::SEED_SERVICES,
+                1_700_000_030,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(70, 1, 1, 1)),
+                0,
+                1_700_000_030,
+                &mut rng,
+            ));
+            let drain_snapshot = addrman.borrow().snapshot_if_dirty().unwrap();
+            in_flight
+                .borrow_mut()
+                .replace(tokio::task::spawn_blocking(move || {
+                    let result = drain_snapshot.write(&drain_dir);
+                    drained_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    result
+                }));
+            super::drain_in_flight_addrman_save(&in_flight).await;
+            assert!(in_flight.borrow().is_none());
+            assert!(drained.load(std::sync::atomic::Ordering::SeqCst));
         });
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3543,5 +3574,20 @@ mod tests {
         assert!(candidates.iter().all(|c| c.socket_addr() != fixed[0]));
         assert!(addrman.borrow().get(fixed[1]).is_some());
         assert!(addrman.borrow().get(fixed[0]).is_none());
+
+        let mut priority = std::collections::VecDeque::from([
+            elo::net::PeerAddress::new(fixed[0]).unwrap(),
+            elo::net::PeerAddress::new(fixed[1]).unwrap(),
+        ]);
+        assert_eq!(
+            super::next_priority_candidate(&mut priority, &discouraged)
+                .unwrap()
+                .socket_addr(),
+            fixed[1]
+        );
+        assert_eq!(
+            super::next_priority_candidate(&mut priority, &discouraged),
+            None
+        );
     }
 }

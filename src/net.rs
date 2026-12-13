@@ -4631,6 +4631,9 @@ mod tests {
         assert_eq!(queried_timeout, vec!["x9.seed.example."]);
         assert!(matches!(timed_out, Err(super::LookupError::Timeout { .. })));
 
+        let local_seed = block_on(super::lookup_seed("localhost", port, None));
+        assert!(local_seed.is_err(), "{local_seed:?}");
+
         let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let metrics = crate::metrics::Metrics::new(&chain);
         let frame = |msg_type, payload: &[u8]| {
