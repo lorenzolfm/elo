@@ -54,6 +54,13 @@
           filter = asmapFilter;
         };
 
+        testSrc = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            asmapFilter path type
+            || baseNameOf path == "README.md";
+        };
+
         commonArgs = {
           inherit src;
           strictDeps = true;
@@ -81,7 +88,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasPrefix "*" glob
@@ -176,6 +183,7 @@
 
           elo-test = craneLib.cargoNextest (devArgs
             // {
+              src = testSrc;
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
               __darwinAllowLocalNetworking = true;
@@ -209,6 +217,23 @@
               fi
               ast-grep test --config ${commentsConfig} --custom-languages allow
               ast-grep scan --config ${commentsConfig} --custom-languages allow -- "''${tree[@]}"
+              touch "$out"
+            '';
+
+          elo-ci-lint = let
+            workflows = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = ./.github/workflows;
+            };
+          in
+            pkgs.runCommand "elo-ci-lint" {
+              nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
+            } ''
+              cd ${workflows}
+              mapfile -d "" files < <(find .github/workflows -type f -print0)
+              wait $!
+              (( ''${#files[@]} > 0 ))
+              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${files[@]}"
               touch "$out"
             '';
 
@@ -360,7 +385,7 @@
         };
 
         devShells.default = craneLibDev.devShell {
-          packages = [pkgs.cargo-nextest pkgs.cargo-fuzz pkgs.cargo-mutants];
+          packages = [pkgs.cargo-nextest pkgs.cargo-fuzz pkgs.cargo-mutants pkgs.cargo-audit];
           BITCOIND = bitcoind;
           BITCOIN_CLI = bitcoinCli;
         };
