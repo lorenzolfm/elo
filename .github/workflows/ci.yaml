@@ -510,6 +510,13 @@ jobs:
           set -euo pipefail
           [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          head="$(git -C "$RUNNER_TEMP" ls-remote --exit-code https://github.com/lorenzolfm/elo.git refs/heads/main)"
+          head_sha="${head%%[[:space:]]*}"
+          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
+          if test "$head_sha" != "$GITHUB_SHA"; then
+            echo "main moved on to $head_sha, skipping deploy of $GITHUB_SHA"
+            exit 0
+          fi
           pattern='^( +image: ghcr\.io/lorenzolfm/elo:main@)sha256:[0-9a-f]{64}$'
           for manifest in apps/elo/signet.yaml apps/elo/testnet4.yaml; do
             test "$(grep --count --extended-regexp "$pattern" "$manifest")" -eq 1
@@ -527,10 +534,16 @@ jobs:
           git switch --create elo-deploy
           git commit --all --message "$title"
           git push --force origin elo-deploy
-          open="$(gh pr list --repo lorenzolfm/homelab --head elo-deploy --state open --json number --jq '.[].number')"
+          open="$(gh pr list --repo lorenzolfm/homelab --base main --head elo-deploy --state open --json number --jq '.[].number')"
           if test -z "$open"; then
-            gh pr create --repo lorenzolfm/homelab --base main --head elo-deploy --title "$title" --body "$body"
+            url="$(gh pr create --repo lorenzolfm/homelab --base main --head elo-deploy --title "$title" --body "$body")"
+            echo "$url"
+            pr="${url##*/}"
           else
-            gh pr edit "$open" --repo lorenzolfm/homelab --title "$title" --body "$body"
+            pr="$open"
+            [[ $pr =~ ^[0-9]+$ ]]
+            gh pr edit "$pr" --repo lorenzolfm/homelab --title "$title" --body "$body"
           fi
-          gh pr merge elo-deploy --repo lorenzolfm/homelab --auto --squash
+          [[ $pr =~ ^[0-9]+$ ]]
+          gh pr merge "$pr" --repo lorenzolfm/homelab --auto --squash || \
+            gh pr merge "$pr" --repo lorenzolfm/homelab --squash
