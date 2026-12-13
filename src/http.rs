@@ -1492,6 +1492,7 @@ mod tests {
                     let eof = idle.read(&mut [0; 1]).await.unwrap();
                     assert_eq!(eof, 0);
                     assert!(start.elapsed() >= config.exchange_timeout);
+                    assert_eq!(*failures.borrow(), []);
 
                     let mut partial = tokio::net::TcpStream::connect(address).await.unwrap();
                     partial
