@@ -245,9 +245,13 @@ nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
 Entering `nix develop` (or `direnv allow`) automatically runs
-`git config --local core.hooksPath .githooks` in local git worktrees (skipped when `CI` is set).
+`git config --local core.hooksPath .githooks` in local git worktrees. It skips this when `CI` is
+set, when `core.hooksPath` is already set, or when the repository hooks directory already has an
+executable hook, so it never turns off hooks you already have. In that case, run the
+`git config` command yourself to use the tracked hooks.
 On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
-fuzz targets when `src/` or `fuzz/` changes), and `alejandra --check` on staged `.nix` files.
+fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change), and
+`alejandra --check` on staged `.nix` files.
 
 Run the pre-commit hook or individual checks manually inside `nix develop`:
 

@@ -73,7 +73,7 @@
         commentGlobs = {
           rust = ["*.rs"];
           nix = ["*.nix"];
-          bash = ["*.sh" ".envrc" ".gitignore" ".githooks/pre-commit"];
+          bash = ["*.sh" ".envrc" ".gitignore" "pre-commit"];
           yaml = ["*.yml" "*.yaml"];
           toml = ["*.toml"];
           html = ["*.html" "*.svg"];
@@ -84,7 +84,9 @@
         commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
-            if pkgs.lib.hasPrefix "*" glob
+            if pkgs.lib.hasInfix "/" glob
+            then throw "commentGlobs match file names only, so ${glob} matches no file"
+            else if pkgs.lib.hasPrefix "*" glob
             then glob
             else "*/${glob}")
           (pkgs.lib.concatLists (builtins.attrValues commentGlobs))
@@ -152,7 +154,7 @@
               = "$(printf '%s\n' ./a.py ./a/Cargo.lock)"
             if (( $# > 0 )); then
               tree=("$@")
-            elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            elif test "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true; then
               root="$(git rev-parse --show-toplevel)"
               cd "$root"
               mapfile -d "" raw_tree < <(git ls-files -z --cached)
@@ -394,7 +396,11 @@
           BITCOIND = bitcoind;
           BITCOIN_CLI = bitcoinCli;
           shellHook = ''
-            if [ -z "''${CI:-}" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            if [ -z "''${CI:-}" ] && command -v git >/dev/null 2>&1 \
+              && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] \
+              && [ -x "$(git rev-parse --show-toplevel)/.githooks/pre-commit" ] \
+              && [ -z "$(git config core.hooksPath)" ] \
+              && [ -z "$(find -L "$(git rev-parse --git-path hooks)" -maxdepth 1 -type f -perm -u+x ! -name '*.sample' 2>/dev/null)" ]; then
               git config --local core.hooksPath .githooks
             fi
           '';
