@@ -469,6 +469,7 @@ jobs:
           subject-name: ghcr.io/lorenzolfm/elo-fuzz
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
   image:
     name: image
@@ -544,6 +545,7 @@ jobs:
           subject-name: ghcr.io/lorenzolfm/elo
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
   deploy:
     name: deploy
