@@ -8,7 +8,8 @@ pub(crate) const LEAVES_MAX: u64 = 1u64 << FOREST_ROWS_MAX;
 
 pub(crate) const PROOF_TARGETS_MAX: usize = 65_536;
 
-pub(crate) const PROOF_HASHES_MAX: usize = 262_144;
+pub(crate) const PROOF_HASHES_MAX: usize =
+    proof_hashes_max(crate::transaction::TX_INPUTS_COUNT_MAX, FOREST_ROWS_MAX);
 
 pub(crate) const BLOCK_TTLS_MAX: usize = 131_072;
 
@@ -24,6 +25,9 @@ const _: () = assert!(LEAVES_MAX == (1u64 << FOREST_ROWS_MAX));
 const _: () = assert!(SHA512_PAD_THRESHOLD + size_of::<u128>() == SHA512_BLOCK_SIZE);
 const _: () = assert!(PROOF_TARGETS_MAX <= 0x0200_0000);
 const _: () = assert!(PROOF_HASHES_MAX <= 0x0200_0000);
+const _: () = assert!(crate::transaction::TX_INPUTS_COUNT_MAX <= PROOF_TARGETS_MAX);
+const _: () =
+    assert!(PROOF_HASHES_MAX <= crate::transaction::TX_INPUTS_COUNT_MAX * FOREST_ROWS_MAX as usize);
 const _: () = assert!(BLOCK_TTLS_MAX <= 0x0200_0000);
 
 const SHA512_256_IV: [u64; 8] = [
@@ -322,6 +326,29 @@ pub(crate) fn parent_hash(left: Hash, right: Hash) -> Hash {
     buffer[..32].copy_from_slice(&left);
     buffer[32..].copy_from_slice(&right);
     sha512_256(&buffer)
+}
+
+const fn proof_hashes_max(targets_count: usize, rows: u8) -> usize {
+    assert!(rows <= FOREST_ROWS_MAX);
+    let mut hashes_max: usize = 0;
+    let mut row: u8 = 0;
+    while row < rows {
+        let ancestors = row_ancestors_max(targets_count, rows - row);
+        let parents = row_ancestors_max(targets_count, rows - row - 1);
+        assert!(parents <= ancestors);
+        assert!(ancestors <= 2 * parents);
+        hashes_max += 2 * parents - ancestors;
+        row += 1;
+    }
+    assert!(hashes_max <= targets_count.saturating_mul(rows as usize));
+    hashes_max
+}
+
+const fn row_ancestors_max(targets_count: usize, nodes_log2: u8) -> usize {
+    match targets_count.checked_shr(nodes_log2 as u32) {
+        Some(0) | None => targets_count,
+        Some(_) => 1usize << nodes_log2,
+    }
 }
 
 fn forest_rows(num_leaves: u64) -> u8 {
@@ -5233,6 +5260,60 @@ mod tests {
     }
 
     #[test]
+    fn proof_hashes_max_bounds_every_proof_and_full_forests_reach_it() {
+        for num_leaves in 1u64..=16 {
+            let mut forest = super::Forest::new();
+            let leaves: Vec<super::Hash> = (0..num_leaves).map(leaf_hash).collect();
+            forest.add(&leaves).unwrap();
+            let rows = super::forest_rows(num_leaves);
+            let mut hashes_seen_max = vec![0usize; leaves.len() + 1];
+            for mask in 1u32..(1u32 << num_leaves) {
+                let targets: Vec<u64> = (0..num_leaves)
+                    .filter(|&leaf| mask & (1u32 << leaf) != 0)
+                    .collect();
+                let proof = forest.prove(&targets).unwrap();
+                let seen_max = &mut hashes_seen_max[targets.len()];
+                *seen_max = (*seen_max).max(proof.hashes().len());
+            }
+            for (targets_count, &seen_max) in hashes_seen_max.iter().enumerate() {
+                let hashes_max = super::proof_hashes_max(targets_count, rows);
+                assert!(seen_max <= hashes_max);
+                if num_leaves.is_power_of_two() {
+                    assert_eq!(seen_max, hashes_max);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_hashes_max_bounds_proofs_of_promoted_leaves() {
+        for num_leaves in 1u64..=10 {
+            let leaves: Vec<super::Hash> = (0..num_leaves).map(leaf_hash).collect();
+            let rows = super::forest_rows(num_leaves);
+            for delete_mask in 0u32..(1u32 << num_leaves) - 1 {
+                let mut forest = super::Forest::new();
+                forest.add(&leaves).unwrap();
+                let deletes: Vec<u64> = (0..num_leaves)
+                    .filter(|&leaf| delete_mask & (1u32 << leaf) != 0)
+                    .collect();
+                forest.delete(&deletes).unwrap();
+                let live: Vec<u64> = forest.live_leaves().iter().map(|&(pos, _)| pos).collect();
+                assert_eq!(live.len() + deletes.len(), leaves.len());
+                for mask in 1u32..(1u32 << live.len()) {
+                    let targets: Vec<u64> = live
+                        .iter()
+                        .enumerate()
+                        .filter(|&(index, _)| mask & (1u32 << index) != 0)
+                        .map(|(_, &pos)| pos)
+                        .collect();
+                    let proof = forest.prove(&targets).unwrap();
+                    assert!(proof.hashes().len() <= super::proof_hashes_max(targets.len(), rows));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn proof_binary_encoding_is_canonical_and_rejects_malformed_inputs() {
         let empty = super::Proof::new(Vec::new(), Vec::new()).unwrap();
         assert_eq!(empty.to_bytes(), vec![0x00, 0x00]);
@@ -5355,12 +5436,14 @@ mod tests {
         let min_targets_for_max_hashes =
             super::PROOF_HASHES_MAX.div_ceil(usize::from(super::FOREST_ROWS_MAX));
         let targets_for_max_hashes: Vec<u64> = (0..min_targets_for_max_hashes as u64).collect();
-        assert!(
-            super::Proof::new(
-                targets_for_max_hashes.clone(),
-                vec![[0u8; 32]; super::PROOF_HASHES_MAX]
-            )
-            .is_ok()
+        let at_max_hashes_proof = super::Proof::new(
+            targets_for_max_hashes.clone(),
+            vec![[0u8; 32]; super::PROOF_HASHES_MAX],
+        )
+        .unwrap();
+        assert_eq!(
+            super::Proof::from_bytes(&at_max_hashes_proof.to_bytes()),
+            Ok(at_max_hashes_proof)
         );
         for extra in [1usize, 2usize] {
             assert_eq!(
