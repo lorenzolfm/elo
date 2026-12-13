@@ -1,3 +1,5 @@
+use crate::addrman::GroupMapper;
+
 pub(crate) const NODES_MAX: usize = 256;
 
 const _: () = assert!(NODES_MAX >= 1);
@@ -46,6 +48,34 @@ const SPLITMIX_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
+pub(crate) const ADDR_RATE_BURST: u64 = 1_001;
+
+const _: () = assert!(ADDR_RATE_BURST == crate::p2p_bounds::ADDR_COUNT_MAX as u64 + 1);
+
+pub(crate) const ADDR_RATE_REFILL_SECS: u64 = 10;
+
+const _: () = assert!(ADDR_RATE_REFILL_SECS == 10);
+
+pub(crate) const ADDR_FLOOD_BURST: usize = 8;
+
+const _: () = assert!(ADDR_FLOOD_BURST * TOTAL_PEERS_MAX <= EVENTS_QUEUE_MAX / 2);
+
+pub(crate) const ADDR_FLOOD_OVERSIZED_BPS: u16 = 500;
+
+const _: () = assert!(ADDR_FLOOD_OVERSIZED_BPS < BPS_SCALE);
+
+pub(crate) const ADDR_FLOOD_PREFIXES: [[u8; 2]; 4] = [[23, 0], [23, 1], [45, 7], [91, 200]];
+
+const ADDR_COUNT_MAX: u16 = 1_000;
+
+const _: () = assert!(ADDR_COUNT_MAX as usize == crate::p2p_bounds::ADDR_COUNT_MAX);
+
+const ADDR_TIME_PENALTY_SECS: u64 = 2 * 60 * 60;
+
+const ADDR_PORT: u16 = 8333;
+
+const ADDR_NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
+
 const DEFAULT_PEER_TIMEOUT: SimDuration = SimDuration::from_secs(30);
 const DEFAULT_POLL_INTERVAL: SimDuration = SimDuration::from_secs(5);
 
@@ -90,6 +120,10 @@ impl SimTime {
 
     pub(crate) const fn as_millis(self) -> u64 {
         self.0
+    }
+
+    pub(crate) const fn as_secs(self) -> u64 {
+        self.0 / MILLIS_PER_SECOND
     }
 
     pub(crate) const fn saturating_add(self, duration: SimDuration) -> Self {
@@ -153,6 +187,12 @@ impl SimRng {
             return true;
         }
         self.gen_range(u64::from(BPS_SCALE)) < u64::from(bps)
+    }
+}
+
+impl crate::addrman::AddrRng for SimRng {
+    fn next_u64(&mut self) -> u64 {
+        SimRng::next_u64(self)
     }
 }
 
@@ -228,6 +268,73 @@ pub(crate) enum SimMessage {
     Headers { tip_height: u64, count: u16 },
     Ping(u64),
     Pong(u64),
+    GetAddr,
+    Addr(AddrBatch),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddrVersion {
+    V1,
+    V2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AddrBatch {
+    pub(crate) version: AddrVersion,
+    pub(crate) prefix: [u8; 2],
+    pub(crate) first: u16,
+    pub(crate) count: u16,
+}
+
+impl AddrBatch {
+    pub(crate) fn ip(self, index: u16) -> std::net::Ipv4Addr {
+        assert!(index < self.count);
+        let [a, b] = self.prefix;
+        let [c, d] = self.first.wrapping_add(index).to_be_bytes();
+        std::net::Ipv4Addr::new(a, b, c, d)
+    }
+
+    pub(crate) fn group(self) -> crate::addrman::NetGroup {
+        let [a, b] = self.prefix;
+        crate::addrman::DefaultGroupMapper
+            .group(std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, 0, 0)))
+    }
+
+    pub(crate) fn is_oversized(self) -> bool {
+        self.count > ADDR_COUNT_MAX
+    }
+
+    pub(crate) fn message(self) -> crate::transport::Message {
+        let mut payload = Vec::new();
+        crate::serialize::write_compact_size(&mut payload, usize::from(self.count));
+        for index in 0..self.count {
+            let ip = self.ip(index);
+            payload.extend_from_slice(&0_u32.to_le_bytes());
+            match self.version {
+                AddrVersion::V1 => {
+                    payload.extend_from_slice(&0_u64.to_le_bytes());
+                    payload.extend_from_slice(&ip.to_ipv6_mapped().octets());
+                }
+                AddrVersion::V2 => {
+                    crate::serialize::write_compact_size(&mut payload, 0);
+                    payload.push(1);
+                    crate::serialize::write_compact_size(&mut payload, 4);
+                    payload.extend_from_slice(&ip.octets());
+                }
+            }
+            payload.extend_from_slice(&ADDR_PORT.to_be_bytes());
+        }
+        let msg_type = match self.version {
+            AddrVersion::V1 => crate::protocol::ADDR,
+            AddrVersion::V2 => crate::protocol::ADDRV2,
+        };
+        let frame = crate::transport::encode(ADDR_NETWORK, msg_type, &payload);
+        let (header, payload) = frame.split_first_chunk().expect("a frame holds a header");
+        let header = crate::transport::decode_header(ADDR_NETWORK, header)
+            .expect("the encode writes a header");
+        crate::transport::check_payload(header, payload.to_vec())
+            .expect("the encode writes the checksum")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,15 +404,32 @@ pub(crate) struct ManagerSnapshot {
     pub(crate) best_tip_height: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AddressesAccepted {
+    pub(crate) peer: PeerId,
+    pub(crate) count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AddressView {
+    pub(crate) new: usize,
+    pub(crate) tried: usize,
+    pub(crate) accepted: Vec<AddressesAccepted>,
+}
+
 pub(crate) trait PeerManager {
     fn handle(&mut self, event: PeerEvent, rng: &mut SimRng, actions: &mut Vec<PeerAction>);
     fn snapshot(&self) -> ManagerSnapshot;
+    fn addresses(&self) -> AddressView {
+        AddressView::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeBehavior {
     Honest,
     Silent,
+    AddrFlood,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,6 +494,23 @@ pub(crate) enum InvariantViolation {
         expected_height: u64,
         observed_height: u64,
         stalled_for: SimDuration,
+    },
+    AddrRateExceeded {
+        peer: PeerId,
+        accepted: u64,
+        limit: u64,
+    },
+    OversizedAddrKept {
+        peer: PeerId,
+        count: u16,
+    },
+    TooManyNewAddresses {
+        count: usize,
+        limit: usize,
+    },
+    TooManyTriedAddresses {
+        count: usize,
+        limit: usize,
     },
 }
 
@@ -449,6 +590,7 @@ impl std::cmp::PartialOrd for ScheduledEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LiveConnection {
     node_index: usize,
+    getaddr_sent: Option<SimTime>,
 }
 
 pub(crate) struct Simulation<M: PeerManager> {
@@ -467,6 +609,8 @@ pub(crate) struct Simulation<M: PeerManager> {
     nodes: Vec<SimNode>,
     addr_to_node: std::collections::BTreeMap<std::net::SocketAddr, usize>,
     connections: std::collections::BTreeMap<PeerId, LiveConnection>,
+    address_groups:
+        std::collections::BTreeSet<(crate::addrman::NetGroup, crate::addrman::NetGroup)>,
     queue: std::collections::BinaryHeap<std::cmp::Reverse<ScheduledEvent>>,
     manager: M,
 }
@@ -507,6 +651,7 @@ impl<M: PeerManager> Simulation<M> {
             nodes,
             addr_to_node,
             connections: std::collections::BTreeMap::new(),
+            address_groups: std::collections::BTreeSet::new(),
             queue: std::collections::BinaryHeap::new(),
             manager,
         };
@@ -577,13 +722,29 @@ impl<M: PeerManager> Simulation<M> {
             NetworkEvent::DeliverToManager { peer, message } => {
                 self.trace.mix_u8(3);
                 self.trace.mix_u64(peer.get());
-                if self.connections.contains_key(&peer) {
+                if let Some(&conn) = self.connections.get(&peer) {
                     self.messages_delivered = self.messages_delivered.saturating_add(1);
+                    if let SimMessage::Addr(batch) = message {
+                        assert!(conn.node_index < self.nodes.len());
+                        let source = crate::addrman::DefaultGroupMapper
+                            .group(self.nodes[conn.node_index].addr.ip());
+                        self.address_groups.insert((batch.group(), source));
+                    }
                     self.dispatch_to_manager(PeerEvent::Message {
                         peer,
                         message,
                         now: self.now,
                     })?;
+                    if let SimMessage::Addr(batch) = message
+                        && batch.is_oversized()
+                        && conn.getaddr_sent.is_some()
+                        && self.connections.contains_key(&peer)
+                    {
+                        return Err(SimError::Invariant(InvariantViolation::OversizedAddrKept {
+                            peer,
+                            count: batch.count,
+                        }));
+                    }
                 }
             }
             NetworkEvent::DeliverToNode { peer, message } => {
@@ -746,7 +907,13 @@ impl<M: PeerManager> Simulation<M> {
         }
         let peer = PeerId::new(self.next_peer_id);
         self.next_peer_id = self.next_peer_id.checked_add(1).expect("peer id overflow");
-        let previous = self.connections.insert(peer, LiveConnection { node_index });
+        let previous = self.connections.insert(
+            peer,
+            LiveConnection {
+                node_index,
+                getaddr_sent: None,
+            },
+        );
         assert!(previous.is_none());
         self.connections_opened = self
             .connections_opened
@@ -771,35 +938,73 @@ impl<M: PeerManager> Simulation<M> {
         if !node.reachable {
             return Ok(());
         }
-        let reply = match node.behavior {
-            NodeBehavior::Honest => match message {
-                SimMessage::GetHeaders { from_height } => {
-                    let delta = node.chain_height.saturating_sub(from_height);
-                    let count = u16::try_from(delta)
-                        .unwrap_or(HEADERS_PER_MESSAGE_MAX)
-                        .min(HEADERS_PER_MESSAGE_MAX);
-                    assert!(count <= HEADERS_PER_MESSAGE_MAX);
-                    let tip_height = from_height.saturating_add(u64::from(count));
-                    Some(SimMessage::Headers { tip_height, count })
+        match node.behavior {
+            NodeBehavior::Honest => {
+                let reply = match message {
+                    SimMessage::GetHeaders { from_height } => {
+                        let delta = node.chain_height.saturating_sub(from_height);
+                        let count = u16::try_from(delta)
+                            .unwrap_or(HEADERS_PER_MESSAGE_MAX)
+                            .min(HEADERS_PER_MESSAGE_MAX);
+                        assert!(count <= HEADERS_PER_MESSAGE_MAX);
+                        let tip_height = from_height.saturating_add(u64::from(count));
+                        Some(SimMessage::Headers { tip_height, count })
+                    }
+                    SimMessage::Ping(nonce) => Some(SimMessage::Pong(nonce)),
+                    SimMessage::Headers { .. }
+                    | SimMessage::Pong(_)
+                    | SimMessage::GetAddr
+                    | SimMessage::Addr(_) => None,
+                };
+                if let Some(reply_message) = reply {
+                    self.reply_to_manager(peer, reply_message)?;
                 }
-                SimMessage::Ping(nonce) => Some(SimMessage::Pong(nonce)),
-                SimMessage::Headers { .. } | SimMessage::Pong(_) => None,
-            },
-            NodeBehavior::Silent => None,
-        };
-        if let Some(reply_message) = reply
-            && !self.rng.chance_bps(self.config.drop_bps)
-        {
-            let latency = self.sample_latency();
-            self.schedule_after(
-                latency,
-                NetworkEvent::DeliverToManager {
-                    peer,
-                    message: reply_message,
-                },
-            )?;
+            }
+            NodeBehavior::Silent => {}
+            NodeBehavior::AddrFlood => {
+                for _ in 0..ADDR_FLOOD_BURST {
+                    let batch = self.flood_batch();
+                    self.reply_to_manager(peer, SimMessage::Addr(batch))?;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn reply_to_manager(&mut self, peer: PeerId, message: SimMessage) -> Result<(), SimError> {
+        if self.rng.chance_bps(self.config.drop_bps) {
+            return Ok(());
+        }
+        let latency = self.sample_latency();
+        self.schedule_after(latency, NetworkEvent::DeliverToManager { peer, message })
+    }
+
+    fn flood_batch(&mut self) -> AddrBatch {
+        let version = if self.rng.next_u64() & 1 == 0 {
+            AddrVersion::V1
+        } else {
+            AddrVersion::V2
+        };
+        let prefix = ADDR_FLOOD_PREFIXES[self.rng.gen_index(ADDR_FLOOD_PREFIXES.len())];
+        let first =
+            u16::try_from(self.rng.gen_range(1 << u16::BITS)).expect("the range holds u16 values");
+        let base = if self.rng.chance_bps(ADDR_FLOOD_OVERSIZED_BPS) {
+            ADDR_COUNT_MAX
+        } else {
+            0
+        };
+        let extra = u16::try_from(self.rng.gen_range(u64::from(ADDR_COUNT_MAX)))
+            .expect("the range holds counts below ADDR_COUNT_MAX");
+        let count = base + extra + 1;
+        assert!(count >= 1);
+        assert!(count <= 2 * ADDR_COUNT_MAX);
+        assert_eq!(base == ADDR_COUNT_MAX, count > ADDR_COUNT_MAX);
+        AddrBatch {
+            version,
+            prefix,
+            first,
+            count,
+        }
     }
 
     fn dispatch_to_manager(&mut self, event: PeerEvent) -> Result<(), SimError> {
@@ -827,6 +1032,11 @@ impl<M: PeerManager> Simulation<M> {
             PeerAction::Send { peer, message } => {
                 self.trace.mix_u8(11);
                 self.trace.mix_u64(peer.get());
+                if message == SimMessage::GetAddr
+                    && let Some(conn) = self.connections.get_mut(&peer)
+                {
+                    conn.getaddr_sent.get_or_insert(self.now);
+                }
                 if self.connections.contains_key(&peer)
                     && !self.rng.chance_bps(self.config.drop_bps)
                 {
@@ -890,6 +1100,51 @@ impl<M: PeerManager> Simulation<M> {
                     limit: self.config.bounds.max_automatic_outbound,
                 },
             ));
+        }
+
+        let addresses = self.manager.addresses();
+        if addresses.tried > crate::addrman::TRIED_CAPACITY {
+            return Err(SimError::Invariant(
+                InvariantViolation::TooManyTriedAddresses {
+                    count: addresses.tried,
+                    limit: crate::addrman::TRIED_CAPACITY,
+                },
+            ));
+        }
+        let new_limit = self
+            .address_groups
+            .len()
+            .saturating_mul(crate::addrman::BUCKET_SIZE)
+            .min(crate::addrman::NEW_CAPACITY);
+        if addresses.new > new_limit {
+            return Err(SimError::Invariant(
+                InvariantViolation::TooManyNewAddresses {
+                    count: addresses.new,
+                    limit: new_limit,
+                },
+            ));
+        }
+        for accepted in &addresses.accepted {
+            let limit = match self.connections.get(&accepted.peer) {
+                Some(LiveConnection {
+                    getaddr_sent: Some(sent),
+                    ..
+                }) => {
+                    let elapsed = self.now.as_secs().saturating_sub(sent.as_secs());
+                    ADDR_RATE_BURST.saturating_add(elapsed / ADDR_RATE_REFILL_SECS)
+                }
+                Some(LiveConnection {
+                    getaddr_sent: None, ..
+                })
+                | None => 0,
+            };
+            if accepted.count > limit {
+                return Err(SimError::Invariant(InvariantViolation::AddrRateExceeded {
+                    peer: accepted.peer,
+                    accepted: accepted.count,
+                    limit,
+                }));
+            }
         }
 
         let honest_tip = self
@@ -990,6 +1245,10 @@ impl ActivePeerRole {
     const fn is_automatic_outbound(self) -> bool {
         matches!(self, Self::OutboundFull | Self::BlockRelayOnly)
     }
+
+    const fn relays_addresses(self) -> bool {
+        matches!(self, Self::OutboundFull | Self::Manual)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1006,6 +1265,8 @@ struct ActivePeer {
     last_activity: SimTime,
     last_poll: SimTime,
     next_poll: PollKind,
+    addr_bucket: Option<crate::addr_relay::AddrBucket>,
+    addresses_accepted: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1021,6 +1282,7 @@ pub(crate) struct SkeletonPeerManager {
     peer_timeout: SimDuration,
     poll_interval: SimDuration,
     peers: std::collections::BTreeMap<PeerId, ActivePeer>,
+    addresses: crate::addrman::AddrMan<crate::addrman::DefaultGroupMapper>,
     best_tip_height: u64,
     next_ping_nonce: u64,
 }
@@ -1035,9 +1297,21 @@ impl SkeletonPeerManager {
             peer_timeout: DEFAULT_PEER_TIMEOUT,
             poll_interval: DEFAULT_POLL_INTERVAL,
             peers: std::collections::BTreeMap::new(),
+            addresses: crate::addrman::AddrMan::new(
+                [0; 32],
+                ADDR_NETWORK,
+                crate::addrman::DefaultGroupMapper,
+            ),
             best_tip_height: 0,
             next_ping_nonce: 1,
         }
+    }
+
+    pub(crate) fn with_address_key(mut self, key: [u8; 32]) -> Self {
+        assert_eq!(self.addresses.len(), 0);
+        self.addresses =
+            crate::addrman::AddrMan::new(key, ADDR_NETWORK, crate::addrman::DefaultGroupMapper);
+        self
     }
 
     pub(crate) fn with_manual_peers(mut self, manual_peers: Vec<std::net::SocketAddr>) -> Self {
@@ -1094,6 +1368,9 @@ impl SkeletonPeerManager {
                         return;
                     }
                 }
+                let addr_bucket = active_role
+                    .relays_addresses()
+                    .then(|| crate::addr_relay::AddrBucket::getaddr_sent(now.as_secs()));
                 let previous = self.peers.insert(
                     peer,
                     ActivePeer {
@@ -1103,6 +1380,8 @@ impl SkeletonPeerManager {
                         last_activity: now,
                         last_poll: now,
                         next_poll: PollKind::GetHeaders,
+                        addr_bucket,
+                        addresses_accepted: 0,
                     },
                 );
                 assert!(previous.is_none());
@@ -1112,6 +1391,12 @@ impl SkeletonPeerManager {
                         from_height: self.best_tip_height,
                     },
                 });
+                if addr_bucket.is_some() {
+                    actions.push(PeerAction::Send {
+                        peer,
+                        message: SimMessage::GetAddr,
+                    });
+                }
             }
             PeerEvent::Message { peer, message, now } => {
                 let Some(active) = self.peers.get_mut(&peer) else {
@@ -1135,7 +1420,35 @@ impl SkeletonPeerManager {
                             message: SimMessage::Pong(nonce),
                         });
                     }
-                    SimMessage::GetHeaders { .. } | SimMessage::Pong(_) => {}
+                    SimMessage::Addr(batch) => {
+                        let Some(bucket) = active.addr_bucket.as_mut() else {
+                            return;
+                        };
+                        let Ok(received) = bucket.receive(&batch.message(), now.as_secs()) else {
+                            self.peers.remove(&peer);
+                            actions.push(PeerAction::Disconnect { peer });
+                            return;
+                        };
+                        let accepted = u64::try_from(received.accepted().len())
+                            .expect("a message holds at most ADDR_COUNT_MAX addresses");
+                        active.addresses_accepted = active
+                            .addresses_accepted
+                            .checked_add(accepted)
+                            .expect("accepted addresses overflow");
+                        let source = active.addr.ip();
+                        for &address in received.accepted() {
+                            self.addresses.add(
+                                address,
+                                0,
+                                now.as_secs(),
+                                source,
+                                ADDR_TIME_PENALTY_SECS,
+                                now.as_secs(),
+                                rng,
+                            );
+                        }
+                    }
+                    SimMessage::GetHeaders { .. } | SimMessage::Pong(_) | SimMessage::GetAddr => {}
                 }
             }
             PeerEvent::Tick { now } => {
@@ -1282,6 +1595,21 @@ impl PeerManager for SkeletonPeerManager {
             best_tip_height: self.best_tip_height,
         }
     }
+
+    fn addresses(&self) -> AddressView {
+        AddressView {
+            new: self.addresses.new_len(),
+            tried: self.addresses.tried_len(),
+            accepted: self
+                .peers
+                .iter()
+                .map(|(&peer, active)| AddressesAccepted {
+                    peer,
+                    count: active.addresses_accepted,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[cfg(fuzzing)]
@@ -1349,6 +1677,14 @@ pub(crate) mod fuzz {
         let toggle_at_ms = u64::from(data.get(cursor).copied().unwrap_or(0)) * 100;
         cursor = cursor.saturating_add(1);
         let drop_peer_id = u64::from(data.get(cursor).copied().unwrap_or(1));
+        cursor = cursor.saturating_add(1);
+        let flood_mask = data.get(cursor).copied().unwrap_or(0);
+
+        for (index, node) in nodes.iter_mut().enumerate().take(u8::BITS as usize) {
+            if flood_mask & (1 << index) != 0 {
+                node.behavior = super::NodeBehavior::AddrFlood;
+            }
+        }
 
         let toggle_addr = nodes[toggle_index].addr;
         let toggle_target = !nodes[toggle_index].reachable;
@@ -1372,9 +1708,14 @@ pub(crate) mod fuzz {
             Vec::new()
         };
         let end = super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(1));
+        let mut address_key = [0; 32];
+        for chunk in address_key.as_chunks_mut::<8>().0 {
+            *chunk = seed.to_le_bytes();
+        }
         let run_once = || {
             let manager = super::SkeletonPeerManager::new(candidates.clone(), max_outbound)
-                .with_manual_peers(manual_peers.clone());
+                .with_manual_peers(manual_peers.clone())
+                .with_address_key(address_key);
             let mut sim = super::Simulation::new(seed, config.clone(), manager)
                 .expect("fuzz config is valid");
             sim.schedule_reachability(
@@ -1431,6 +1772,10 @@ pub(crate) mod fuzz {
             (
                 "short-input",
                 include_bytes!("../fuzz/corpus/simulator/short-input").as_slice(),
+            ),
+            (
+                "addr-flood",
+                include_bytes!("../fuzz/corpus/simulator/addr-flood").as_slice(),
             ),
         ];
 
@@ -2105,10 +2450,16 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![super::PeerAction::Send {
-                peer: super::PeerId::new(1),
-                message: super::SimMessage::GetHeaders { from_height: 0 },
-            }]
+            vec![
+                super::PeerAction::Send {
+                    peer: super::PeerId::new(1),
+                    message: super::SimMessage::GetHeaders { from_height: 0 },
+                },
+                super::PeerAction::Send {
+                    peer: super::PeerId::new(1),
+                    message: super::SimMessage::GetAddr,
+                },
+            ]
         );
 
         actions.clear();
@@ -2518,7 +2869,10 @@ mod tests {
                         super::SimMessage::Pong(nonce) => {
                             self.got_pongs.push(nonce);
                         }
-                        super::SimMessage::GetHeaders { .. } | super::SimMessage::Ping(_) => {}
+                        super::SimMessage::GetHeaders { .. }
+                        | super::SimMessage::Ping(_)
+                        | super::SimMessage::GetAddr
+                        | super::SimMessage::Addr(_) => {}
                     },
                     super::PeerEvent::Disconnected { .. } => {
                         self.peer = None;
@@ -3329,5 +3683,439 @@ mod tests {
         assert_eq!(sim.now(), super::SimTime::from_millis(u64::MAX));
         assert_eq!(sim.step(), Ok(true));
         assert_eq!(sim.step(), Ok(false));
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)),
+            8333,
+        )
+    }
+
+    fn flood_node(octet: u8, asn: u32) -> super::SimNodeConfig {
+        super::SimNodeConfig {
+            addr: addr(octet),
+            group: super::NetGroup::Asn(asn),
+            behavior: super::NodeBehavior::AddrFlood,
+            reachable: true,
+            initial_height: 0,
+        }
+    }
+
+    #[test]
+    fn addr_batch_writes_v1_and_v2_payloads_of_the_addresses_it_names() {
+        for (version, msg_type) in [
+            (super::AddrVersion::V1, crate::protocol::ADDR),
+            (super::AddrVersion::V2, crate::protocol::ADDRV2),
+        ] {
+            let batch = super::AddrBatch {
+                version,
+                prefix: [23, 1],
+                first: u16::MAX,
+                count: 3,
+            };
+            let message = batch.message();
+            assert_eq!(message.msg_type(), msg_type);
+            let mut bucket = crate::addr_relay::AddrBucket::getaddr_sent(0);
+            let received = bucket.receive(&message, 0).unwrap();
+            assert_eq!(
+                received.accepted(),
+                &[v4(23, 1, 255, 255), v4(23, 1, 0, 0), v4(23, 1, 0, 1)]
+            );
+            assert_eq!(received.rate_limited(), 0);
+
+            let full = super::AddrBatch {
+                count: 1_000,
+                ..batch
+            };
+            assert!(!full.is_oversized());
+            assert_eq!(
+                bucket.receive(&full.message(), 0).unwrap().accepted().len(),
+                998
+            );
+            let oversized = super::AddrBatch {
+                count: 1_001,
+                ..batch
+            };
+            assert!(oversized.is_oversized());
+            assert_eq!(
+                bucket.receive(&oversized.message(), 0).err(),
+                Some(crate::addr_relay::AddrError::TooMany(1_001))
+            );
+            assert_eq!(
+                batch.group(),
+                crate::addrman::NetGroup::Ipv4Prefix16([23, 1])
+            );
+        }
+    }
+
+    #[test]
+    fn skeleton_manager_takes_addresses_at_the_bucket_rate_only_from_relay_peers() {
+        let mut rng = super::SimRng::new(9);
+        let mut mgr = super::SkeletonPeerManager::new(Vec::new(), 2).with_address_key([7; 32]);
+        let mut actions = Vec::new();
+        let start = super::SimTime::from_millis(1_000);
+        let roles = [
+            super::PeerRole::OutboundFull,
+            super::PeerRole::BlockRelayOnly,
+            super::PeerRole::Manual,
+        ];
+        for (id, role) in (1_u8..).zip(roles) {
+            <super::SkeletonPeerManager as super::PeerManager>::handle(
+                &mut mgr,
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new(u64::from(id)),
+                    addr: addr(id),
+                    group: super::NetGroup::Asn(u32::from(id)),
+                    role,
+                    now: start,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        let get_addr: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                super::PeerAction::Send {
+                    peer,
+                    message: super::SimMessage::GetAddr,
+                } => Some(peer.get()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(get_addr, vec![1, 3]);
+
+        let mut send = |mgr: &mut super::SkeletonPeerManager, peer: u64, batch, now| {
+            let mut actions = Vec::new();
+            <super::SkeletonPeerManager as super::PeerManager>::handle(
+                mgr,
+                super::PeerEvent::Message {
+                    peer: super::PeerId::new(peer),
+                    message: super::SimMessage::Addr(batch),
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            actions
+        };
+        let accepted = |mgr: &super::SkeletonPeerManager| -> Vec<(u64, u64)> {
+            <super::SkeletonPeerManager as super::PeerManager>::addresses(mgr)
+                .accepted
+                .iter()
+                .map(|accepted| (accepted.peer.get(), accepted.count))
+                .collect()
+        };
+        let batch = |first: u16, count: u16| super::AddrBatch {
+            version: super::AddrVersion::V1,
+            prefix: [23, 0],
+            first,
+            count,
+        };
+
+        assert_eq!(send(&mut mgr, 1, batch(0, 1_000), start), vec![]);
+        assert_eq!(send(&mut mgr, 1, batch(1_000, 1_000), start), vec![]);
+        assert_eq!(accepted(&mgr), vec![(1, 1_001), (2, 0), (3, 0)]);
+        let view = <super::SkeletonPeerManager as super::PeerManager>::addresses(&mgr);
+        assert!(view.new >= 1);
+        assert!(view.new <= crate::addrman::BUCKET_SIZE);
+        assert_eq!(view.tried, 0);
+
+        let almost = start.saturating_add(super::SimDuration::from_millis(9_999));
+        assert_eq!(send(&mut mgr, 1, batch(5_000, 1), almost), vec![]);
+        assert_eq!(accepted(&mgr), vec![(1, 1_001), (2, 0), (3, 0)]);
+        let refilled = start.saturating_add(super::SimDuration::from_secs(10));
+        assert_eq!(send(&mut mgr, 1, batch(5_000, 1), refilled), vec![]);
+        assert_eq!(accepted(&mgr), vec![(1, 1_002), (2, 0), (3, 0)]);
+
+        assert_eq!(send(&mut mgr, 2, batch(0, 1_000), start), vec![]);
+        assert_eq!(send(&mut mgr, 2, batch(0, 1_001), start), vec![]);
+        assert_eq!(send(&mut mgr, 3, batch(0, 7), start), vec![]);
+        assert_eq!(accepted(&mgr), vec![(1, 1_002), (2, 0), (3, 7)]);
+
+        assert_eq!(
+            send(&mut mgr, 1, batch(0, 1_001), refilled),
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+            }]
+        );
+        assert_eq!(accepted(&mgr), vec![(2, 0), (3, 7)]);
+    }
+
+    #[test]
+    fn address_flood_keeps_rate_size_and_table_bounds() {
+        let nodes = vec![
+            super::SimNodeConfig {
+                addr: addr(1),
+                group: super::NetGroup::Asn(1),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 3,
+            },
+            flood_node(2, 2),
+            flood_node(3, 3),
+        ];
+        let candidates: Vec<_> = nodes
+            .iter()
+            .map(|node| super::CandidatePeer {
+                addr: node.addr,
+                group: node.group,
+            })
+            .collect();
+        let mut config = base_config(nodes);
+        config.block_interval = Some(super::SimDuration::from_mins(1));
+        let mgr = super::SkeletonPeerManager::new(candidates, super::OUTBOUND_AUTOMATIC_MAX)
+            .with_address_key([3; 32]);
+        let mut sim = super::Simulation::new(180, config, mgr).unwrap();
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(5)),
+                1_000_000,
+            )
+            .unwrap();
+
+        assert!(outcome.best_tip_height >= 7);
+        assert!(outcome.connections_closed >= 4);
+        let view = <super::SkeletonPeerManager as super::PeerManager>::addresses(sim.manager());
+        assert!(view.new > crate::addrman::BUCKET_SIZE);
+        assert!(view.new <= super::ADDR_FLOOD_PREFIXES.len() * crate::addrman::BUCKET_SIZE);
+        assert_eq!(view.tried, 0);
+    }
+
+    struct AddrLiar {
+        getaddr: bool,
+        accepted_base: u64,
+        refill: bool,
+        new: usize,
+        tried: usize,
+        keep_oversized: bool,
+        now: super::SimTime,
+        peer: Option<(super::PeerId, super::SimTime)>,
+        addr_seen: bool,
+    }
+
+    impl AddrLiar {
+        fn new(getaddr: bool) -> Self {
+            Self {
+                getaddr,
+                accepted_base: 0,
+                refill: false,
+                new: 0,
+                tried: 0,
+                keep_oversized: false,
+                now: super::SimTime::ZERO,
+                peer: None,
+                addr_seen: false,
+            }
+        }
+    }
+
+    impl super::PeerManager for AddrLiar {
+        fn handle(
+            &mut self,
+            event: super::PeerEvent,
+            _rng: &mut super::SimRng,
+            actions: &mut Vec<super::PeerAction>,
+        ) {
+            match event {
+                super::PeerEvent::Tick { now } => {
+                    self.now = now;
+                    match self.peer {
+                        None => actions.push(super::PeerAction::Dial {
+                            addr: addr(1),
+                            role: super::PeerRole::OutboundFull,
+                        }),
+                        Some((peer, _)) => actions.push(super::PeerAction::Send {
+                            peer,
+                            message: super::SimMessage::Ping(1),
+                        }),
+                    }
+                }
+                super::PeerEvent::Connected { peer, now, .. } => {
+                    self.now = now;
+                    self.peer = Some((peer, now));
+                    let message = if self.getaddr {
+                        super::SimMessage::GetAddr
+                    } else {
+                        super::SimMessage::Ping(0)
+                    };
+                    actions.push(super::PeerAction::Send { peer, message });
+                }
+                super::PeerEvent::Message { peer, message, now } => {
+                    self.now = now;
+                    if let super::SimMessage::Addr(batch) = message {
+                        self.addr_seen = true;
+                        if batch.is_oversized() && !self.keep_oversized {
+                            self.peer = None;
+                            actions.push(super::PeerAction::Disconnect { peer });
+                        }
+                    }
+                }
+                super::PeerEvent::Disconnected { now, .. } => {
+                    self.now = now;
+                    self.peer = None;
+                }
+            }
+        }
+
+        fn snapshot(&self) -> super::ManagerSnapshot {
+            super::ManagerSnapshot {
+                peers: self
+                    .peer
+                    .iter()
+                    .map(|&(peer, _)| super::ConnectedPeerView {
+                        peer,
+                        group: super::NetGroup::Asn(1),
+                        role: super::PeerRole::OutboundFull,
+                        in_flight: 0,
+                    })
+                    .collect(),
+                best_tip_height: 0,
+            }
+        }
+
+        fn addresses(&self) -> super::AddressView {
+            super::AddressView {
+                new: if self.addr_seen { self.new } else { 0 },
+                tried: self.tried,
+                accepted: self
+                    .peer
+                    .iter()
+                    .map(|&(peer, connected)| {
+                        let elapsed = self.now.as_secs() - connected.as_secs();
+                        let refilled = if self.refill { elapsed / 10 } else { 0 };
+                        super::AddressesAccepted {
+                            peer,
+                            count: self.accepted_base + refilled,
+                        }
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    fn run_liar(liar: AddrLiar, mins: u64) -> Result<super::SimOutcome, super::SimError> {
+        let mut sim = super::Simulation::new(4, base_config(vec![flood_node(1, 1)]), liar).unwrap();
+        sim.run_until(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(mins)),
+            1_000_000,
+        )
+    }
+
+    fn violation(result: Result<super::SimOutcome, super::SimError>) -> super::InvariantViolation {
+        match result {
+            Err(super::SimError::Invariant(violation)) => violation,
+            other => panic!("expected an invariant violation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn address_invariants_catch_a_manager_over_the_rate() {
+        let exact = AddrLiar {
+            accepted_base: super::ADDR_RATE_BURST,
+            refill: true,
+            ..AddrLiar::new(true)
+        };
+        assert!(run_liar(exact, 3).is_ok());
+
+        let over = AddrLiar {
+            accepted_base: super::ADDR_RATE_BURST + 1,
+            refill: true,
+            ..AddrLiar::new(true)
+        };
+        assert_eq!(
+            violation(run_liar(over, 3)),
+            super::InvariantViolation::AddrRateExceeded {
+                peer: super::PeerId::new(1),
+                accepted: 1_002,
+                limit: 1_001,
+            }
+        );
+
+        let without_getaddr = AddrLiar {
+            accepted_base: 1,
+            ..AddrLiar::new(false)
+        };
+        assert_eq!(
+            violation(run_liar(without_getaddr, 3)),
+            super::InvariantViolation::AddrRateExceeded {
+                peer: super::PeerId::new(1),
+                accepted: 1,
+                limit: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn address_invariants_catch_an_oversized_addr_kept_only_after_getaddr() {
+        let keep = |getaddr| AddrLiar {
+            keep_oversized: true,
+            ..AddrLiar::new(getaddr)
+        };
+        assert!(run_liar(AddrLiar::new(true), 10).is_ok());
+        assert!(run_liar(keep(false), 10).is_ok());
+        match violation(run_liar(keep(true), 10)) {
+            super::InvariantViolation::OversizedAddrKept { peer, count } => {
+                assert_eq!(peer, super::PeerId::new(1));
+                assert!(count > 1_000);
+                assert!(count <= 2_000);
+            }
+            other => panic!("expected OversizedAddrKept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn address_invariants_catch_tables_over_their_bounds() {
+        let tried_full = AddrLiar {
+            tried: crate::addrman::TRIED_CAPACITY,
+            ..AddrLiar::new(false)
+        };
+        assert!(run_liar(tried_full, 1).is_ok());
+        let tried_over = AddrLiar {
+            tried: crate::addrman::TRIED_CAPACITY + 1,
+            ..AddrLiar::new(false)
+        };
+        assert_eq!(
+            violation(run_liar(tried_over, 1)),
+            super::InvariantViolation::TooManyTriedAddresses {
+                count: crate::addrman::TRIED_CAPACITY + 1,
+                limit: crate::addrman::TRIED_CAPACITY,
+            }
+        );
+
+        let one_bucket = AddrLiar {
+            new: crate::addrman::BUCKET_SIZE,
+            ..AddrLiar::new(false)
+        };
+        assert!(run_liar(one_bucket, 1).is_ok());
+        let over_one_bucket = AddrLiar {
+            new: crate::addrman::BUCKET_SIZE + 1,
+            ..AddrLiar::new(false)
+        };
+        assert_eq!(
+            violation(run_liar(over_one_bucket, 1)),
+            super::InvariantViolation::TooManyNewAddresses {
+                count: crate::addrman::BUCKET_SIZE + 1,
+                limit: crate::addrman::BUCKET_SIZE,
+            }
+        );
+
+        let mut sim = super::Simulation::new(
+            4,
+            base_config(vec![flood_node(1, 1)]),
+            AddrLiar {
+                new: 1,
+                addr_seen: true,
+                ..AddrLiar::new(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sim.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::TooManyNewAddresses { count: 1, limit: 0 }
+            ))
+        );
     }
 }
