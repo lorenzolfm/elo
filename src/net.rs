@@ -4808,14 +4808,24 @@ mod tests {
             start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
         ));
         assert!(throttle.should_emit(
+            6,
+            100,
+            start + super::BLOCK_PROGRESS_INTERVAL * 2 + std::time::Duration::from_secs(1)
+        ));
+        assert!(throttle.should_emit(
             100,
             100,
-            start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
+            start + super::BLOCK_PROGRESS_INTERVAL * 2 + std::time::Duration::from_secs(2)
         ));
         assert!(throttle.should_emit(
             101,
             101,
-            start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
+            start + super::BLOCK_PROGRESS_INTERVAL * 2 + std::time::Duration::from_secs(2)
+        ));
+        assert!(throttle.should_emit(
+            102,
+            101,
+            start + super::BLOCK_PROGRESS_INTERVAL * 2 + std::time::Duration::from_secs(2)
         ));
     }
 

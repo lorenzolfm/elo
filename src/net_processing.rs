@@ -2532,11 +2532,12 @@ impl ChainSync {
             ChainSyncTimer::Off => None,
             ChainSyncTimer::Behind {
                 since,
-                deadline,
                 warned: false,
+                ..
             } => {
-                let next = (since + CHAIN_SYNC_STALL_WARN).min(deadline);
-                (next > now).then_some(next)
+                let next = since + CHAIN_SYNC_STALL_WARN;
+                assert!(next > now);
+                Some(next)
             }
             ChainSyncTimer::Behind {
                 deadline,

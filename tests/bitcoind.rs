@@ -2988,6 +2988,14 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     );
     let conntime: u64 = raw_field(&elo_peers, "conntime").parse().unwrap();
     assert!(conntime > 0);
+    let bytessent: u64 = raw_field(&elo_peers, "bytessent").parse().unwrap();
+    let bytesrecv: u64 = raw_field(&elo_peers, "bytesrecv").parse().unwrap();
+    let lastsend: u64 = raw_field(&elo_peers, "lastsend").parse().unwrap();
+    let lastrecv: u64 = raw_field(&elo_peers, "lastrecv").parse().unwrap();
+    assert!(bytessent > 0, "{elo_peers}");
+    assert!(bytesrecv > 0, "{elo_peers}");
+    assert!(lastsend > 0, "{elo_peers}");
+    assert!(lastrecv > 0, "{elo_peers}");
     assert!(elo_peers.contains("\"NETWORK\""), "{elo_peers}");
     assert!(elo_peers.contains("\"WITNESS\""), "{elo_peers}");
 
