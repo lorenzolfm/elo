@@ -3411,7 +3411,11 @@ impl ChainInner {
     }
 
     fn tip_bits(&self) -> u32 {
-        self.header_at(self.connected_height()).bits
+        let blocks = self.connected_height();
+        assert!(blocks <= self.below_tip.len());
+        let bits = self.header_at(blocks).bits;
+        assert!(crate::pow::target_bytes(bits, self.network()).is_some());
+        bits
     }
 
     fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
