@@ -9,7 +9,7 @@ pub(crate) enum Penalty {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Violation {
+pub enum Violation {
     InvalidHeader,
     InvalidBlock,
     MutatedBlock,
