@@ -1,4 +1,3 @@
-use crate::serialize::Encode;
 use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
 use std::os::unix::fs::OpenOptionsExt;
@@ -650,34 +649,18 @@ impl Server {
         };
         let hash = parse_display_hash(hash_str)?;
         let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
-        let (info, raw) = match self.chain.read_block(hash) {
-            Ok(data) => data,
-            Err(crate::chain::ReadStoredBlockError::NotFound) => {
-                return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"));
-            }
-            Err(crate::chain::ReadStoredBlockError::NoDatadir) => {
-                return Err(RpcError::new(
-                    RPC_MISC_ERROR,
-                    "Block not available (no datadir)",
-                ));
-            }
-            Err(crate::chain::ReadStoredBlockError::NotStored) => {
-                return Err(RpcError::new(
-                    RPC_MISC_ERROR,
-                    "Block not available (not stored)",
-                ));
-            }
-            Err(crate::chain::ReadStoredBlockError::ReadFailed) => {
-                return Err(RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    "Block data could not be read",
-                ));
-            }
-        };
-
         if verbosity == BlockVerbosity::Hex {
+            let raw = self
+                .chain
+                .read_raw_block(hash)
+                .map_err(read_stored_block_error)?;
             return Ok(crate::json::Value::String(hex_lower(&raw)));
         }
+
+        let (info, raw) = self
+            .chain
+            .read_block(hash)
+            .map_err(read_stored_block_error)?;
 
         let Some(block) = crate::block::Block::decode_exact(&raw) else {
             return Err(RpcError::new(
@@ -804,16 +787,18 @@ impl Server {
                 RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
             })?,
         };
+        if !verbose {
+            let header = self
+                .chain
+                .header(hash)
+                .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+            return Ok(crate::json::Value::String(hex_lower(&header.to_bytes())));
+        }
+
         let info = self
             .chain
             .header_info(hash)
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-
-        if !verbose {
-            let mut raw = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
-            info.header.encode(&mut raw);
-            return Ok(crate::json::Value::String(hex_lower(&raw)));
-        }
 
         Ok(crate::json::Value::Object(header_fields(info)))
     }
@@ -1154,6 +1139,23 @@ fn parse_block_verbosity(value: Option<&crate::json::Value>) -> Result<BlockVerb
             RPC_INVALID_PARAMETER,
             "Verbosity must be 0 or 1",
         )),
+    }
+}
+
+fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcError {
+    match error {
+        crate::chain::ReadStoredBlockError::NotFound => {
+            RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+        }
+        crate::chain::ReadStoredBlockError::NoDatadir => {
+            RpcError::new(RPC_MISC_ERROR, "Block not available (no datadir)")
+        }
+        crate::chain::ReadStoredBlockError::NotStored => {
+            RpcError::new(RPC_MISC_ERROR, "Block not available (not stored)")
+        }
+        crate::chain::ReadStoredBlockError::ReadFailed => {
+            RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be read")
+        }
     }
 }
 
@@ -2328,11 +2330,33 @@ mod tests {
             Some(super::hex_lower(&raw).as_str())
         );
 
+        let genesis_hex = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"getblockheader","params":["{genesis_hash}",false]}}"#
+        ));
+        assert_eq!(
+            field(&genesis_hex, "result").as_str(),
+            Some(
+                super::hex_lower(&crate::chainparams::Network::Regtest.genesis().to_bytes())
+                    .as_str()
+            )
+        );
+
         let unknown_hash = "0".repeat(64);
         let not_found = call(&format!(
             r#"{{"jsonrpc":"2.0","id":11,"method":"getblockheader","params":["{unknown_hash}"]}}"#
         ));
         assert_eq!(field(field(&not_found, "error"), "code").as_i64(), Some(-5));
+        let not_found_raw = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"getblockheader","params":["{unknown_hash}",false]}}"#
+        ));
+        assert_eq!(
+            field(field(&not_found_raw, "error"), "code").as_i64(),
+            Some(-5)
+        );
+        assert_eq!(
+            field(field(&not_found_raw, "error"), "message").as_str(),
+            field(field(&not_found, "error"), "message").as_str()
+        );
 
         let bad_hex = call(
             r#"{"jsonrpc":"2.0","id":12,"method":"getblockheader","params":["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]}"#,
@@ -3251,6 +3275,17 @@ mod tests {
             field(field(&unstored_err, "error"), "code").as_i64(),
             Some(-1)
         );
+        let unstored_hex_err = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"getblock","params":["{hash_3}",0]}}"#
+        ));
+        assert_eq!(
+            field(field(&unstored_hex_err, "error"), "code").as_i64(),
+            Some(-1)
+        );
+        assert_eq!(
+            field(field(&unstored_hex_err, "error"), "message").as_str(),
+            field(field(&unstored_err, "error"), "message").as_str()
+        );
 
         for (params, expected_code) in [
             ("[]".to_owned(), -1),
@@ -3266,6 +3301,7 @@ mod tests {
                 -8,
             ),
             (format!("[\"{}\"]", "0".repeat(64)), -5),
+            (format!("[\"{}\",0]", "0".repeat(64)), -5),
         ] {
             let err = call(&format!(
                 r#"{{"jsonrpc":"2.0","id":6,"method":"getblock","params":{params}}}"#
@@ -3316,6 +3352,19 @@ mod tests {
         assert_eq!(
             field(field(&no_datadir, "error"), "code").as_i64(),
             Some(-1)
+        );
+        let no_datadir_hex = ok_json(post(
+            &mem_server,
+            Some(&mem_auth),
+            &format!(r#"{{"jsonrpc":"2.0","id":8,"method":"getblock","params":["{mem_hash}",0]}}"#),
+        ));
+        assert_eq!(
+            field(field(&no_datadir_hex, "error"), "code").as_i64(),
+            Some(-1)
+        );
+        assert_eq!(
+            field(field(&no_datadir_hex, "error"), "message").as_str(),
+            field(field(&no_datadir, "error"), "message").as_str()
         );
     }
 
