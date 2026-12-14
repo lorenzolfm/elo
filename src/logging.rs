@@ -180,9 +180,10 @@ impl Event<'_> {
                 }
             }
             Event::Stall { peer, stall } => {
+                assert!(stall.elapsed() >= stall.kind().warn_after());
                 line.field("peer", peer);
-                line.field("kind", stall.kind.name());
-                line.field("elapsed_s", stall.elapsed.as_secs());
+                line.field("kind", stall.kind().name());
+                line.field("elapsed_s", stall.elapsed().as_secs());
             }
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address, cookie } => {
@@ -893,10 +894,10 @@ mod tests {
         ] {
             let formatted = line(super::Event::Stall {
                 peer: ipv6_peer,
-                stall: crate::net::StallWarning {
+                stall: crate::net::StallWarning::new(
                     kind,
-                    elapsed: std::time::Duration::from_secs(elapsed_s),
-                },
+                    std::time::Duration::from_secs(elapsed_s),
+                ),
             });
             assert!(formatted.len() <= super::LINE_LENGTH_MAX);
             assert_eq!(

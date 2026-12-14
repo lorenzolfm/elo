@@ -1115,9 +1115,8 @@ impl<'a> ActivePeer<'a> {
 
     fn update_stats(&self, stats: elo::net::PeerStats) {
         let mut guard = self.0.borrow_mut();
-        if let Some(info) = guard.as_mut() {
-            info.update_stats(stats);
-        }
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.update_stats(stats);
     }
 }
 
@@ -1185,7 +1184,7 @@ async fn dial(
             &version,
             clock(),
             connection.session_id(),
-            connection.addr_relay(),
+            elo::rpc::ConnectionType::from_addr_relay(connection.addr_relay()),
         ),
     );
     active_peer.update_stats(connection.stats());
@@ -1202,7 +1201,14 @@ async fn dial(
                     progress,
                 })
             },
+            |stall| {
+                log(&elo::logging::Event::Stall {
+                    peer: address,
+                    stall,
+                })
+            },
             |received| addresses.record_received(address.ip(), received, clock()),
+            |stats| active_peer.update_stats(stats),
         )
         .await?
     {

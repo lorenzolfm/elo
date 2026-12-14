@@ -53,6 +53,8 @@ const CHAIN_SYNC_STALL_WARN: std::time::Duration = std::time::Duration::from_min
 const _: () = assert!(!CHAIN_SYNC_STALL_WARN.is_zero());
 const _: () = assert!(CHAIN_SYNC_STALL_WARN.as_secs() < CHAIN_SYNC_TIMEOUT.as_secs());
 
+const STALL_KINDS_COUNT: usize = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StallKind {
     Block,
@@ -61,19 +63,141 @@ pub enum StallKind {
 }
 
 impl StallKind {
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             StallKind::Block => "block",
             StallKind::Ping => "ping",
             StallKind::ChainSync => "chain_sync",
         }
     }
+
+    pub const fn warn_after(self) -> std::time::Duration {
+        match self {
+            StallKind::Block => BLOCK_STALL_WARN,
+            StallKind::Ping => PING_STALL_WARN,
+            StallKind::ChainSync => CHAIN_SYNC_STALL_WARN,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StallWarning {
-    pub kind: StallKind,
-    pub elapsed: std::time::Duration,
+    kind: StallKind,
+    elapsed: std::time::Duration,
+}
+
+impl StallWarning {
+    pub fn new(kind: StallKind, elapsed: std::time::Duration) -> StallWarning {
+        assert!(elapsed >= kind.warn_after());
+        StallWarning { kind, elapsed }
+    }
+
+    pub const fn kind(self) -> StallKind {
+        self.kind
+    }
+
+    pub const fn elapsed(self) -> std::time::Duration {
+        self.elapsed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedStall {
+    warning: StallWarning,
+    recorded_at: std::time::Instant,
+}
+
+impl TrackedStall {
+    pub(crate) fn new(warning: StallWarning, recorded_at: std::time::Instant) -> TrackedStall {
+        assert!(warning.elapsed() >= warning.kind().warn_after());
+        TrackedStall {
+            warning,
+            recorded_at,
+        }
+    }
+
+    pub(crate) const fn kind(self) -> StallKind {
+        self.warning.kind()
+    }
+
+    pub(crate) fn elapsed_at(self, now: std::time::Instant) -> std::time::Duration {
+        self.warning
+            .elapsed()
+            .saturating_add(now.saturating_duration_since(self.recorded_at))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StallWarnings {
+    items: [Option<StallWarning>; STALL_KINDS_COUNT],
+    len: usize,
+}
+
+impl StallWarnings {
+    pub(crate) fn push(&mut self, warning: StallWarning) {
+        assert!(self.len < STALL_KINDS_COUNT);
+        for existing in self.items[..self.len].iter().flatten() {
+            assert_ne!(existing.kind(), warning.kind());
+        }
+        self.items[self.len] = Some(warning);
+        self.len += 1;
+    }
+
+    pub(crate) fn into_non_empty(self) -> Option<(StallWarning, PendingStalls)> {
+        let first = self.items[0]?;
+        assert!(self.len >= 1);
+        assert!(self.len <= STALL_KINDS_COUNT);
+        let mut rest = [None; STALL_KINDS_COUNT - 1];
+        let rest_len = self.len - 1;
+        let mut index = 0;
+        while index < rest_len {
+            rest[index] = self.items[index + 1];
+            assert!(rest[index].is_some());
+            index += 1;
+        }
+        Some((
+            first,
+            PendingStalls {
+                items: rest,
+                next: 0,
+                len: rest_len,
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_vec(self) -> Vec<StallWarning> {
+        self.items[..self.len]
+            .iter()
+            .map(|item| item.expect("populated stall warning slot"))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingStalls {
+    items: [Option<StallWarning>; STALL_KINDS_COUNT - 1],
+    next: usize,
+    len: usize,
+}
+
+impl PendingStalls {
+    pub(crate) fn is_empty(&self) -> bool {
+        assert!(self.next <= self.len);
+        assert!(self.len < STALL_KINDS_COUNT);
+        self.next == self.len
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<StallWarning> {
+        assert!(self.next <= self.len);
+        assert!(self.len < STALL_KINDS_COUNT);
+        if self.next == self.len {
+            return None;
+        }
+        let warning = self.items[self.next].take().expect("pending stall slot");
+        self.next += 1;
+        Some(warning)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,13 +389,14 @@ pub(crate) enum PeerOutbound {
 pub(crate) struct SyncingOutbound {
     ping: Option<u64>,
     get_headers: Option<crate::protocol::GetHeaders>,
+    stall: Option<StallWarning>,
 }
 
 impl SyncingOutbound {
-    pub(crate) fn into_outbounds(self) -> impl Iterator<Item = PeerOutbound> {
+    pub(crate) fn into_parts(self) -> (impl Iterator<Item = PeerOutbound>, Option<StallWarning>) {
         let ping = self.ping.map(PeerOutbound::Ping);
         let get_headers = self.get_headers.map(PeerOutbound::GetHeaders);
-        ping.into_iter().chain(get_headers)
+        (ping.into_iter().chain(get_headers), self.stall)
     }
 }
 
@@ -279,7 +404,7 @@ impl SyncingOutbound {
 pub(crate) struct SyncedOutbound {
     ping: Option<u64>,
     action: SyncedAction,
-    stalls: Vec<StallWarning>,
+    stalls: StallWarnings,
 }
 
 #[derive(Debug)]
@@ -291,7 +416,7 @@ enum SyncedAction {
 }
 
 impl SyncedOutbound {
-    pub(crate) fn into_parts(self) -> (impl Iterator<Item = PeerOutbound>, Vec<StallWarning>) {
+    pub(crate) fn into_parts(self) -> (impl Iterator<Item = PeerOutbound>, StallWarnings) {
         let ping = self.ping.map(PeerOutbound::Ping);
         let (send_headers, get_headers, get_data) = match self.action {
             SyncedAction::None => (None, None, None),
@@ -311,12 +436,6 @@ impl SyncedOutbound {
             .chain(get_headers)
             .chain(get_data);
         (outbounds, self.stalls)
-    }
-
-    #[cfg(fuzzing)]
-    #[cfg_attr(false, mutants::skip)]
-    pub(crate) fn into_outbounds(self) -> impl Iterator<Item = PeerOutbound> {
-        self.into_parts().0
     }
 }
 
@@ -849,10 +968,8 @@ struct BlockWindow {
 #[derive(Clone, Copy, Debug)]
 enum BlockTimer {
     Reset,
-    Waiting {
-        since: std::time::Instant,
-        warned: bool,
-    },
+    Waiting(std::time::Instant),
+    Warned(std::time::Instant),
 }
 
 #[derive(Debug)]
@@ -861,7 +978,11 @@ enum PingState {
     Outstanding {
         nonce: u64,
         sent: std::time::Instant,
-        warned: bool,
+        last_rtt: Option<std::time::Duration>,
+    },
+    Warned {
+        nonce: u64,
+        sent: std::time::Instant,
         last_rtt: Option<std::time::Duration>,
     },
     Answered {
@@ -885,11 +1006,8 @@ struct ChainSync {
 #[derive(Clone, Copy, Debug)]
 enum ChainSyncTimer {
     Off,
-    Behind {
-        since: std::time::Instant,
-        deadline: std::time::Instant,
-        warned: bool,
-    },
+    Behind(std::time::Instant),
+    BehindWarned(std::time::Instant),
     Asked {
         since: std::time::Instant,
         deadline: std::time::Instant,
@@ -955,7 +1073,7 @@ pub(crate) struct Progress {
     blocks_connected: u64,
     blocks_scripts_skipped: u64,
     blocks_in_flight: usize,
-    peer_stall_seconds: u64,
+    peer_stall: Option<TrackedStall>,
 }
 
 impl Progress {
@@ -967,14 +1085,14 @@ impl Progress {
         chain: &crate::chain::Chain,
         low_work_download: Option<LowWorkDownload>,
     ) -> Progress {
-        Progress::from_chain_with_peer(chain, low_work_download, 0, 0)
+        Progress::from_chain_with_peer(chain, low_work_download, 0, None)
     }
 
     pub(crate) fn from_chain_with_peer(
         chain: &crate::chain::Chain,
         low_work_download: Option<LowWorkDownload>,
         blocks_in_flight: usize,
-        peer_stall_seconds: u64,
+        peer_stall: Option<TrackedStall>,
     ) -> Progress {
         let chain_id = chain.id();
         let tip = chain.tip();
@@ -999,7 +1117,7 @@ impl Progress {
             blocks_connected,
             blocks_scripts_skipped,
             blocks_in_flight,
-            peer_stall_seconds,
+            peer_stall,
         }
     }
 
@@ -1035,8 +1153,9 @@ impl Progress {
         self.blocks_in_flight
     }
 
-    pub(crate) fn peer_stall_seconds(self) -> u64 {
-        self.peer_stall_seconds
+    pub(crate) fn peer_stall_seconds_at(self, now: std::time::Instant) -> u64 {
+        self.peer_stall
+            .map_or(0, |stall| stall.elapsed_at(now).as_secs())
     }
 }
 
@@ -1390,22 +1509,45 @@ impl ChainStore for SyncedChain<'_> {
 }
 
 impl<'a> SyncingPeer<'a> {
-    pub(crate) fn progress(&self) -> Progress {
+    pub(crate) fn progress(&self, now: std::time::Instant) -> Progress {
         let low_work_download = match &self.sync {
             InitialSync::Due(download) | InitialSync::Outstanding { download, .. } => {
                 download.low_work_download(self.chain)
             }
         };
-        Progress::from_chain(self.chain, low_work_download)
+        let peer_stall = self
+            .active_stall(now)
+            .map(|warning| TrackedStall::new(warning, std::time::Instant::now()));
+        Progress::from_chain_with_peer(self.chain, low_work_download, 0, peer_stall)
     }
 
-    #[cfg(any(test, fuzzing))]
+    pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
+        self.ping.last_rtt()
+    }
+
+    pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
+        self.ping
+            .stall_elapsed(now)
+            .map(|elapsed| StallWarning::new(StallKind::Ping, elapsed))
+    }
+
+    #[cfg(test)]
     pub(crate) fn receive(
         self,
         message: &crate::transport::Message,
         clock: u64,
     ) -> Result<SyncingReceived<'a>, PeerError> {
-        match self.receive_step(message, clock, std::time::Instant::now())? {
+        self.receive_at(message, clock, std::time::Instant::now())
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn receive_at(
+        self,
+        message: &crate::transport::Message,
+        clock: u64,
+        now: std::time::Instant,
+    ) -> Result<SyncingReceived<'a>, PeerError> {
+        match self.receive_step(message, clock, now)? {
             SyncingStep::Done(received) => Ok(received),
             SyncingStep::Commit(pending, commit) => {
                 let completed = commit.run();
@@ -1546,7 +1688,7 @@ impl<'a> SyncingPeer<'a> {
             branch_tip,
             best,
         } = self;
-        let (ping, ping_nonce, ping_wake, _) = ping.tick(now, nonce)?;
+        let (ping, ping_nonce, ping_wake, ping_stall) = ping.tick(now, nonce)?;
         let (sync_timer, sync_wake) = sync_timer.tick(now)?;
         let (sync, get_headers, headers_wake) = match sync {
             InitialSync::Due(download) => {
@@ -1574,6 +1716,7 @@ impl<'a> SyncingPeer<'a> {
         let outbound = SyncingOutbound {
             ping: ping_nonce,
             get_headers,
+            stall: ping_stall,
         };
         let peer = SyncingPeer {
             ping,
@@ -1598,14 +1741,14 @@ impl<'a> SyncedPeer<'a> {
             PostSyncState::Synced => None,
         };
         let blocks_in_flight = self.chain.blocks.in_flight_count();
-        let peer_stall_seconds = self
+        let peer_stall = self
             .active_stall(now)
-            .map_or(0, |stall| stall.elapsed.as_secs());
+            .map(|warning| TrackedStall::new(warning, std::time::Instant::now()));
         Progress::from_chain_with_peer(
             self.chain.chain(),
             low_work_download,
             blocks_in_flight,
-            peer_stall_seconds,
+            peer_stall,
         )
     }
 
@@ -1622,28 +1765,21 @@ impl<'a> SyncedPeer<'a> {
             self.chain
                 .blocks
                 .stall_elapsed(now)
-                .map(|elapsed| StallWarning {
-                    kind: StallKind::Block,
-                    elapsed,
-                }),
-            self.ping.stall_elapsed(now).map(|elapsed| StallWarning {
-                kind: StallKind::Ping,
-                elapsed,
-            }),
+                .map(|elapsed| StallWarning::new(StallKind::Block, elapsed)),
+            self.ping
+                .stall_elapsed(now)
+                .map(|elapsed| StallWarning::new(StallKind::Ping, elapsed)),
             self.chain_sync
                 .stall_elapsed(now)
-                .map(|elapsed| StallWarning {
-                    kind: StallKind::ChainSync,
-                    elapsed,
-                }),
+                .map(|elapsed| StallWarning::new(StallKind::ChainSync, elapsed)),
         ];
         candidates
             .into_iter()
             .flatten()
-            .max_by_key(|stall| stall.elapsed)
+            .max_by_key(|stall| stall.elapsed())
     }
 
-    #[cfg(any(test, fuzzing))]
+    #[cfg(test)]
     pub(crate) fn receive(
         self,
         message: &crate::transport::Message,
@@ -1874,7 +2010,7 @@ impl<'a> SyncedPeer<'a> {
             branch_tip,
             chain_sync,
         } = self;
-        let mut stalls = Vec::new();
+        let mut stalls = StallWarnings::default();
         let (ping, ping_nonce, ping_wake, ping_stall) = ping.tick(now, nonce)?;
         if let Some(stall) = ping_stall {
             stalls.push(stall);
@@ -1963,7 +2099,7 @@ impl<'a> SyncedPeer<'a> {
                 .blocks
                 .window
                 .as_ref()
-                .is_none_or(|window| matches!(window.timer, BlockTimer::Waiting { .. }))
+                .is_none_or(|window| !matches!(window.timer, BlockTimer::Reset))
         );
         assert!(wake > now);
         let outbound = SyncedOutbound {
@@ -2145,10 +2281,7 @@ impl BlockWindow {
         BlockWindow {
             oldest,
             above,
-            timer: BlockTimer::Waiting {
-                since: now,
-                warned: false,
-            },
+            timer: BlockTimer::Waiting(now),
         }
     }
 
@@ -2157,31 +2290,35 @@ impl BlockWindow {
     }
 
     fn in_flight_count(&self) -> usize {
-        1 + self
+        let count = 1 + self
             .above
             .iter()
             .filter(|slot| matches!(slot, WindowSlot::InFlight(_)))
-            .count()
+            .count();
+        assert!(count <= BLOCKS_WINDOW_MAX);
+        count
     }
 
     fn in_flight_heights(&self) -> Vec<usize> {
-        let mut heights = Vec::with_capacity(self.in_flight_count());
+        let count = self.in_flight_count();
+        let mut heights = Vec::with_capacity(count);
         heights.push(self.oldest.height().get());
         for slot in &self.above {
             if let WindowSlot::InFlight(position) = slot {
                 heights.push(position.height().get());
             }
         }
+        assert_eq!(heights.len(), count);
         heights
     }
 
     fn stall_elapsed(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         match self.timer {
-            BlockTimer::Waiting {
-                since,
-                warned: true,
-            } => Some(now.saturating_duration_since(since)),
-            BlockTimer::Reset | BlockTimer::Waiting { warned: false, .. } => None,
+            BlockTimer::Warned(since) => {
+                assert!(since <= now);
+                Some(now.duration_since(since))
+            }
+            BlockTimer::Reset | BlockTimer::Waiting(_) => None,
         }
     }
 
@@ -2190,43 +2327,44 @@ impl BlockWindow {
         now: std::time::Instant,
     ) -> Result<(std::time::Instant, Option<StallWarning>), PeerError> {
         match self.timer {
-            BlockTimer::Waiting { since, warned } => {
+            BlockTimer::Waiting(since) => {
                 assert!(since <= now);
                 let timeout = since + BLOCK_TIMEOUT;
                 if now >= timeout {
                     return Err(PeerError::BlockTimeout);
                 }
                 let warn_at = since + BLOCK_STALL_WARN;
-                if !warned && now >= warn_at {
-                    self.timer = BlockTimer::Waiting {
-                        since,
-                        warned: true,
-                    };
-                    Ok((
-                        timeout,
-                        Some(StallWarning {
-                            kind: StallKind::Block,
-                            elapsed: now.saturating_duration_since(since),
-                        }),
-                    ))
-                } else if !warned {
+                if now < warn_at {
                     Ok((warn_at, None))
                 } else {
+                    self.timer = BlockTimer::Warned(since);
+                    Ok((
+                        timeout,
+                        Some(StallWarning::new(
+                            StallKind::Block,
+                            now.duration_since(since),
+                        )),
+                    ))
+                }
+            }
+            BlockTimer::Warned(since) => {
+                assert!(since <= now);
+                let timeout = since + BLOCK_TIMEOUT;
+                if now < timeout {
                     Ok((timeout, None))
+                } else {
+                    Err(PeerError::BlockTimeout)
                 }
             }
             BlockTimer::Reset => {
-                self.timer = BlockTimer::Waiting {
-                    since: now,
-                    warned: false,
-                };
+                self.timer = BlockTimer::Waiting(now);
                 Ok((now + BLOCK_STALL_WARN, None))
             }
         }
     }
 
     fn push(&mut self, first: crate::chain::BlockPosition, more: Vec<crate::chain::BlockPosition>) {
-        assert!(matches!(self.timer, BlockTimer::Waiting { .. }));
+        assert!(!matches!(self.timer, BlockTimer::Reset));
         let len_before = self.unresolved_len();
         assert!(len_before < BLOCKS_WINDOW_MAX);
         for position in std::iter::once(first).chain(more) {
@@ -2331,19 +2469,20 @@ impl PingState {
     fn last_rtt(&self) -> Option<std::time::Duration> {
         match *self {
             PingState::Unsent => None,
-            PingState::Outstanding { last_rtt, .. } => last_rtt,
+            PingState::Outstanding { last_rtt, .. } | PingState::Warned { last_rtt, .. } => {
+                last_rtt
+            }
             PingState::Answered { last_rtt, .. } => Some(last_rtt),
         }
     }
 
     fn stall_elapsed(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         match *self {
-            PingState::Outstanding {
-                sent, warned: true, ..
-            } => Some(now.saturating_duration_since(sent)),
-            PingState::Unsent
-            | PingState::Outstanding { warned: false, .. }
-            | PingState::Answered { .. } => None,
+            PingState::Warned { sent, .. } => {
+                assert!(sent <= now);
+                Some(now.duration_since(sent))
+            }
+            PingState::Unsent | PingState::Outstanding { .. } | PingState::Answered { .. } => None,
         }
     }
 
@@ -2359,11 +2498,15 @@ impl PingState {
         match self {
             PingState::Outstanding {
                 nonce: ours, sent, ..
+            }
+            | PingState::Warned {
+                nonce: ours, sent, ..
             } => {
+                assert!(sent <= now);
                 if theirs == ours {
                     Ok(PingState::Answered {
                         sent,
-                        last_rtt: now.saturating_duration_since(sent),
+                        last_rtt: now.duration_since(sent),
                     })
                 } else {
                     Err(PeerError::PongNonce)
@@ -2391,7 +2534,6 @@ impl PingState {
             PingState::Outstanding {
                 nonce,
                 sent,
-                warned,
                 last_rtt,
             } => {
                 assert!(sent <= now);
@@ -2400,25 +2542,28 @@ impl PingState {
                     return Err(PeerError::PingTimeout);
                 }
                 let warn_at = sent + PING_STALL_WARN;
-                if !warned && now >= warn_at {
+                if now < warn_at {
+                    Ok((self, None, warn_at, None))
+                } else {
                     Ok((
-                        PingState::Outstanding {
+                        PingState::Warned {
                             nonce,
                             sent,
-                            warned: true,
                             last_rtt,
                         },
                         None,
                         timeout,
-                        Some(StallWarning {
-                            kind: StallKind::Ping,
-                            elapsed: now.saturating_duration_since(sent),
-                        }),
+                        Some(StallWarning::new(StallKind::Ping, now.duration_since(sent))),
                     ))
-                } else if !warned {
-                    Ok((self, None, warn_at, None))
-                } else {
+                }
+            }
+            PingState::Warned { sent, .. } => {
+                assert!(sent <= now);
+                let timeout = sent + PING_TIMEOUT;
+                if now < timeout {
                     Ok((self, None, timeout, None))
+                } else {
+                    Err(PeerError::PingTimeout)
                 }
             }
             PingState::Answered { sent, last_rtt } => {
@@ -2446,7 +2591,6 @@ impl PingState {
         let ping = PingState::Outstanding {
             nonce,
             sent: now,
-            warned: false,
             last_rtt,
         };
         (ping, Some(nonce), now + PING_STALL_WARN, None)
@@ -2480,13 +2624,11 @@ impl HeadersSyncTimer {
 impl ChainSync {
     fn stall_elapsed(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         match self.timer {
-            ChainSyncTimer::Behind {
-                since,
-                warned: true,
-                ..
+            ChainSyncTimer::BehindWarned(since) | ChainSyncTimer::Asked { since, .. } => {
+                assert!(since <= now);
+                Some(now.duration_since(since))
             }
-            | ChainSyncTimer::Asked { since, .. } => Some(now.saturating_duration_since(since)),
-            ChainSyncTimer::Off | ChainSyncTimer::Behind { warned: false, .. } => None,
+            ChainSyncTimer::Off | ChainSyncTimer::Behind(_) => None,
         }
     }
 
@@ -2499,50 +2641,64 @@ impl ChainSync {
         let behind = tip.height() > 0 && self.best.is_none_or(|best| best < tip.work());
         let (timer, ask, stall) = match self.timer {
             _ if !behind => (ChainSyncTimer::Off, false, None),
-            ChainSyncTimer::Off => (
-                ChainSyncTimer::Behind {
-                    since: now,
-                    deadline: now + CHAIN_SYNC_TIMEOUT,
-                    warned: false,
-                },
-                false,
-                None,
-            ),
-            ChainSyncTimer::Behind {
-                since,
-                deadline,
-                warned,
-            } if synced && now >= deadline => (
-                ChainSyncTimer::Asked {
-                    since,
-                    deadline: now + HEADERS_TIMEOUT,
-                },
-                true,
-                (!warned).then(|| StallWarning {
-                    kind: StallKind::ChainSync,
-                    elapsed: now.saturating_duration_since(since),
-                }),
-            ),
-            ChainSyncTimer::Behind {
-                since,
-                deadline,
-                warned: false,
-            } if now >= since + CHAIN_SYNC_STALL_WARN => (
-                ChainSyncTimer::Behind {
-                    since,
-                    deadline,
-                    warned: true,
-                },
-                false,
-                Some(StallWarning {
-                    kind: StallKind::ChainSync,
-                    elapsed: now.saturating_duration_since(since),
-                }),
-            ),
-            ChainSyncTimer::Asked { deadline, .. } if now >= deadline => {
-                return Err(PeerError::ChainSyncTimeout);
+            ChainSyncTimer::Off => (ChainSyncTimer::Behind(now), false, None),
+            ChainSyncTimer::Behind(since) => {
+                assert!(since <= now);
+                let deadline = since + CHAIN_SYNC_TIMEOUT;
+                let warn_at = since + CHAIN_SYNC_STALL_WARN;
+                if synced && now >= deadline {
+                    let ask_deadline = now + HEADERS_TIMEOUT;
+                    assert!(since < ask_deadline);
+                    (
+                        ChainSyncTimer::Asked {
+                            since,
+                            deadline: ask_deadline,
+                        },
+                        true,
+                        Some(StallWarning::new(
+                            StallKind::ChainSync,
+                            now.duration_since(since),
+                        )),
+                    )
+                } else if now >= warn_at {
+                    (
+                        ChainSyncTimer::BehindWarned(since),
+                        false,
+                        Some(StallWarning::new(
+                            StallKind::ChainSync,
+                            now.duration_since(since),
+                        )),
+                    )
+                } else {
+                    (ChainSyncTimer::Behind(since), false, None)
+                }
             }
-            timer => (timer, false, None),
+            ChainSyncTimer::BehindWarned(since) => {
+                assert!(since <= now);
+                let deadline = since + CHAIN_SYNC_TIMEOUT;
+                if synced && now >= deadline {
+                    let ask_deadline = now + HEADERS_TIMEOUT;
+                    assert!(since < ask_deadline);
+                    (
+                        ChainSyncTimer::Asked {
+                            since,
+                            deadline: ask_deadline,
+                        },
+                        true,
+                        None,
+                    )
+                } else {
+                    (ChainSyncTimer::BehindWarned(since), false, None)
+                }
+            }
+            ChainSyncTimer::Asked { since, deadline } => {
+                assert!(since <= now);
+                assert!(since < deadline);
+                if now >= deadline {
+                    return Err(PeerError::ChainSyncTimeout);
+                }
+                (ChainSyncTimer::Asked { since, deadline }, false, None)
+            }
         };
         assert!(!ask || synced);
         Ok((ChainSync { timer, ..self }, ask, stall))
@@ -2551,20 +2707,15 @@ impl ChainSync {
     fn wake(self, now: std::time::Instant) -> Option<std::time::Instant> {
         match self.timer {
             ChainSyncTimer::Off => None,
-            ChainSyncTimer::Behind {
-                since,
-                warned: false,
-                ..
-            } => {
+            ChainSyncTimer::Behind(since) => {
                 let next = since + CHAIN_SYNC_STALL_WARN;
                 assert!(next > now);
                 Some(next)
             }
-            ChainSyncTimer::Behind {
-                deadline,
-                warned: true,
-                ..
-            } => (deadline > now).then_some(deadline),
+            ChainSyncTimer::BehindWarned(since) => {
+                let deadline = since + CHAIN_SYNC_TIMEOUT;
+                (deadline > now).then_some(deadline)
+            }
             ChainSyncTimer::Asked { deadline, .. } => {
                 assert!(deadline > now);
                 Some(deadline)
@@ -3454,7 +3605,7 @@ pub(crate) mod fuzz {
     impl FuzzPeer<'_> {
         fn progress(&self, now: std::time::Instant) -> super::Progress {
             match self {
-                FuzzPeer::Syncing(peer) => peer.progress(),
+                FuzzPeer::Syncing(peer) => peer.progress(now),
                 FuzzPeer::Synced(peer) => peer.progress(now),
             }
         }
@@ -3558,26 +3709,40 @@ pub(crate) mod fuzz {
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<(FuzzPeer<'a>, std::time::Instant), super::PeerError> {
-        let actual: Result<(FuzzPeer<'a>, Vec<super::PeerOutbound>, std::time::Instant), _> =
-            match peer {
-                FuzzPeer::Syncing(peer) => peer.tick(now, nonce).map(|(peer, outbound, wake)| {
-                    (
-                        FuzzPeer::Syncing(peer),
-                        outbound.into_outbounds().collect(),
-                        wake,
-                    )
-                }),
-                FuzzPeer::Synced(peer) => peer.tick(now, nonce).map(|(peer, outbound, wake)| {
-                    (
-                        FuzzPeer::Synced(peer),
-                        outbound.into_outbounds().collect(),
-                        wake,
-                    )
-                }),
-            };
+        let actual: Result<
+            (
+                FuzzPeer<'a>,
+                Vec<super::PeerOutbound>,
+                super::StallWarnings,
+                std::time::Instant,
+            ),
+            _,
+        > = match peer {
+            FuzzPeer::Syncing(peer) => peer.tick(now, nonce).map(|(peer, outbound, wake)| {
+                let (outbounds, stall) = outbound.into_parts();
+                let mut stalls = super::StallWarnings::default();
+                if let Some(stall) = stall {
+                    stalls.push(stall);
+                }
+                (FuzzPeer::Syncing(peer), outbounds.collect(), stalls, wake)
+            }),
+            FuzzPeer::Synced(peer) => peer.tick(now, nonce).map(|(peer, outbound, wake)| {
+                let (outbounds, stalls) = outbound.into_parts();
+                (FuzzPeer::Synced(peer), outbounds.collect(), stalls, wake)
+            }),
+        };
         match (actual, model.tick(now, nonce)) {
-            (Ok((peer, outbounds, wake)), Ok(expected)) => {
+            (Ok((peer, outbounds, stalls, wake)), Ok(expected)) => {
                 assert_eq!(wake, expected.wake);
+                assert_eq!(stalls, expected.stalls);
+                if let FuzzPeer::Synced(synced) = &peer {
+                    let expected_in_flight: Vec<usize> = model
+                        .blocks_in_flight
+                        .iter()
+                        .map(|(height, _)| *height)
+                        .collect();
+                    assert_eq!(synced.in_flight_heights(), expected_in_flight);
+                }
                 let mut outbounds = outbounds.into_iter();
                 if expected.ping {
                     match outbounds.next() {
@@ -3663,20 +3828,21 @@ pub(crate) mod fuzz {
     ) -> Result<FuzzPeer<'a>, super::PeerError> {
         let actual: Result<(FuzzPeer<'a>, super::SyncedReceived), _> = match peer {
             FuzzPeer::Syncing(peer) => {
-                peer.receive(message, clock).map(|received| match received {
-                    super::SyncingReceived::NoReply(peer) => {
-                        (FuzzPeer::Syncing(peer), super::SyncedReceived::NoReply)
-                    }
-                    super::SyncingReceived::Pong(peer, nonce) => {
-                        (FuzzPeer::Syncing(peer), super::SyncedReceived::Pong(nonce))
-                    }
-                    super::SyncingReceived::Synced(peer, tip) => {
-                        (FuzzPeer::Synced(*peer), super::SyncedReceived::Tip(tip))
-                    }
-                })
+                peer.receive_at(message, clock, now)
+                    .map(|received| match received {
+                        super::SyncingReceived::NoReply(peer) => {
+                            (FuzzPeer::Syncing(peer), super::SyncedReceived::NoReply)
+                        }
+                        super::SyncingReceived::Pong(peer, nonce) => {
+                            (FuzzPeer::Syncing(peer), super::SyncedReceived::Pong(nonce))
+                        }
+                        super::SyncingReceived::Synced(peer, tip) => {
+                            (FuzzPeer::Synced(*peer), super::SyncedReceived::Tip(tip))
+                        }
+                    })
             }
             FuzzPeer::Synced(peer) => peer
-                .receive(message, clock)
+                .receive_at(message, clock, now)
                 .map(|(peer, received)| (FuzzPeer::Synced(peer), received)),
         };
         let received = match (actual, model.receive(message)) {
@@ -4174,6 +4340,7 @@ pub(crate) mod fuzz {
         send_headers: bool,
         get_headers: Option<Vec<bitcoin_hashes::sha256d::Hash>>,
         get_data: Option<Vec<bitcoin_hashes::sha256d::Hash>>,
+        stalls: super::StallWarnings,
         wake: std::time::Instant,
     }
 
@@ -4300,12 +4467,18 @@ pub(crate) mod fuzz {
             now: std::time::Instant,
             nonce: u64,
         ) -> Result<TickExpected, super::PeerError> {
+            let mut stalls = super::StallWarnings::default();
             let ping = if now < self.ping_deadline {
+                let sent = self.ping_deadline - super::PING_TIMEOUT;
                 if self.ping_outstanding
                     && !self.ping_warned
-                    && now >= self.ping_deadline - (super::PING_TIMEOUT - super::PING_STALL_WARN)
+                    && now >= sent + super::PING_STALL_WARN
                 {
                     self.ping_warned = true;
+                    stalls.push(super::StallWarning::new(
+                        super::StallKind::Ping,
+                        now.duration_since(sent),
+                    ));
                 }
                 false
             } else if self.ping_outstanding {
@@ -4318,7 +4491,10 @@ pub(crate) mod fuzz {
             {
                 return Err(super::PeerError::HeadersSyncTimeout);
             }
-            let ask = self.chain_sync_tick(now)?;
+            let (ask, chain_sync_stall) = self.chain_sync_tick(now)?;
+            if let Some(stall) = chain_sync_stall {
+                stalls.push(stall);
+            }
             let locator = if ask {
                 self.get_headers = GetHeadersModel::Due;
                 self.locator_below()
@@ -4338,10 +4514,13 @@ pub(crate) mod fuzz {
                 if now >= deadline {
                     return Err(super::PeerError::BlockTimeout);
                 }
-                if !self.block_warned
-                    && now >= deadline - (super::BLOCK_TIMEOUT - super::BLOCK_STALL_WARN)
-                {
+                let since = deadline - super::BLOCK_TIMEOUT;
+                if !self.block_warned && now >= since + super::BLOCK_STALL_WARN {
                     self.block_warned = true;
+                    stalls.push(super::StallWarning::new(
+                        super::StallKind::Block,
+                        now.duration_since(since),
+                    ));
                 }
             }
 
@@ -4414,16 +4593,20 @@ pub(crate) mod fuzz {
                 send_headers,
                 get_headers: get_headers.then_some(locator),
                 get_data,
+                stalls,
                 wake,
             })
         }
 
-        fn chain_sync_tick(&mut self, now: std::time::Instant) -> Result<bool, super::PeerError> {
+        fn chain_sync_tick(
+            &mut self,
+            now: std::time::Instant,
+        ) -> Result<(bool, Option<super::StallWarning>), super::PeerError> {
             let behind = self.height() > 0 && self.best.is_none_or(|best| best < self.work());
             let synced = matches!(self.get_headers, GetHeadersModel::Ended);
-            let (chain_sync, ask) = match self.chain_sync {
-                ChainSyncModel::Syncing => (ChainSyncModel::Syncing, false),
-                _ if !behind => (ChainSyncModel::Off, false),
+            let (chain_sync, ask, stall) = match self.chain_sync {
+                ChainSyncModel::Syncing => (ChainSyncModel::Syncing, false, None),
+                _ if !behind => (ChainSyncModel::Off, false, None),
                 ChainSyncModel::Off => (
                     ChainSyncModel::Behind {
                         since: now,
@@ -4431,10 +4614,22 @@ pub(crate) mod fuzz {
                         warned: false,
                     },
                     false,
+                    None,
                 ),
-                ChainSyncModel::Behind { deadline, .. } if synced && now >= deadline => {
-                    (ChainSyncModel::Asked(now + super::HEADERS_TIMEOUT), true)
-                }
+                ChainSyncModel::Behind {
+                    since,
+                    deadline,
+                    warned,
+                } if synced && now >= deadline => (
+                    ChainSyncModel::Asked(now + super::HEADERS_TIMEOUT),
+                    true,
+                    (!warned).then(|| {
+                        super::StallWarning::new(
+                            super::StallKind::ChainSync,
+                            now.duration_since(since),
+                        )
+                    }),
+                ),
                 ChainSyncModel::Behind {
                     since,
                     deadline,
@@ -4446,14 +4641,18 @@ pub(crate) mod fuzz {
                         warned: true,
                     },
                     false,
+                    Some(super::StallWarning::new(
+                        super::StallKind::ChainSync,
+                        now.duration_since(since),
+                    )),
                 ),
                 ChainSyncModel::Asked(deadline) if now >= deadline => {
                     return Err(super::PeerError::ChainSyncTimeout);
                 }
-                chain_sync => (chain_sync, false),
+                chain_sync => (chain_sync, false, None),
             };
             self.chain_sync = chain_sync;
-            Ok(ask)
+            Ok((ask, stall))
         }
 
         fn receive(
@@ -5168,6 +5367,7 @@ mod tests {
                 super::SyncingOutbound {
                     ping: None,
                     get_headers: Some(get_headers),
+                    ..
                 },
                 _,
             )) => (peer, get_headers),
@@ -5284,6 +5484,7 @@ mod tests {
                 super::SyncingOutbound {
                     ping: Some(sent),
                     get_headers: Some(_),
+                    ..
                 },
                 _,
             )) if sent == nonce => peer,
@@ -5301,6 +5502,7 @@ mod tests {
                 super::SyncingOutbound {
                     ping: Some(_),
                     get_headers: Some(get_headers),
+                    ..
                 },
                 _,
             )) => (peer, get_headers),
@@ -5358,6 +5560,7 @@ mod tests {
                 super::SyncingOutbound {
                     ping: None,
                     get_headers: None,
+                    ..
                 },
                 wake,
             )) => (peer, wake),
@@ -5608,7 +5811,9 @@ mod tests {
         let Ok((_, outbound, wake)) = ticked else {
             panic!("{ticked:?}");
         };
-        let outbounds: Vec<_> = outbound.into_outbounds().collect();
+        let (outbounds, stall) = outbound.into_parts();
+        assert!(stall.is_none());
+        let outbounds: Vec<_> = outbounds.collect();
         let genesis = get_headers_on(&[]);
         assert!(
             matches!(
@@ -5797,6 +6002,7 @@ mod tests {
             super::SyncingOutbound {
                 ping: None,
                 get_headers: Some(get_headers),
+                ..
             },
             wake,
         )) = ticked
@@ -6388,7 +6594,7 @@ mod tests {
     }
 
     fn heights(peer: &super::SyncingPeer<'_>) -> (usize, Option<super::LowWorkDownload>) {
-        let progress = peer.progress();
+        let progress = peer.progress(std::time::Instant::now());
         (progress.tip.height(), progress.low_work_download)
     }
 
@@ -6956,6 +7162,7 @@ mod tests {
                 super::SyncingOutbound {
                     ping: None,
                     get_headers: Some(_),
+                    ..
                 },
                 wake_ticked,
             )) = ticked
@@ -8098,52 +8305,114 @@ mod tests {
 
         let headers = crate::fixtures::headers_on_genesis(2);
         let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let syncing = asked(&mut chain, start, 1);
+        assert_eq!(syncing.ping_time(), None);
+        assert_eq!(syncing.active_stall(start), None);
+        assert_eq!(syncing.progress(start).peer_stall_seconds_at(start), 0);
+        let (syncing, sync_outbound, sync_wake) =
+            syncing.tick(start + super::PING_STALL_WARN, 100).unwrap();
+        let (_, sync_stall) = sync_outbound.into_parts();
+        assert_eq!(
+            sync_stall,
+            Some(super::StallWarning::new(
+                super::StallKind::Ping,
+                super::PING_STALL_WARN,
+            ))
+        );
+        assert_eq!(sync_wake, start + super::HEADERS_TIMEOUT);
+        assert_eq!(
+            syncing
+                .active_stall(start + super::PING_STALL_WARN + std::time::Duration::from_secs(4)),
+            Some(super::StallWarning::new(
+                super::StallKind::Ping,
+                super::PING_STALL_WARN + std::time::Duration::from_secs(4),
+            ))
+        );
+        let sync_progress =
+            syncing.progress(start + super::PING_STALL_WARN + std::time::Duration::from_secs(4));
+        assert_eq!(
+            sync_progress.peer_stall_seconds_at(
+                std::time::Instant::now() + std::time::Duration::from_secs(10)
+            ),
+            74
+        );
+        let sync_pong_at = start + super::PING_STALL_WARN + std::time::Duration::from_secs(5);
+        let super::SyncingReceived::NoReply(syncing) = syncing
+            .receive_at(&pong(1), crate::fixtures::CLOCK, sync_pong_at)
+            .unwrap()
+        else {
+            panic!("expected pong no-reply");
+        };
+        assert_eq!(
+            syncing.ping_time(),
+            Some(super::PING_STALL_WARN + std::time::Duration::from_secs(5))
+        );
+        assert_eq!(syncing.active_stall(sync_pong_at), None);
+        drop(syncing);
+
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let peer = synced(asked(&mut chain, start, 1), &headers);
         let (peer, outbound, wake) = peer.tick(start, 2).unwrap();
         let (_, stalls) = outbound.into_parts();
-        assert!(stalls.is_empty());
+        assert!(stalls.into_non_empty().is_none());
         assert_eq!(peer.in_flight_heights(), vec![1, 2]);
         assert_eq!(wake, start + super::BLOCK_STALL_WARN);
         assert_eq!(peer.progress(start).blocks_in_flight(), 2);
-        assert_eq!(peer.progress(start).peer_stall_seconds(), 0);
+        assert_eq!(peer.progress(start).peer_stall_seconds_at(start), 0);
         assert!(peer.active_stall(start).is_none());
         assert_eq!(peer.ping_time(), None);
 
         let before_warn = start + super::BLOCK_STALL_WARN - std::time::Duration::from_millis(1);
         let (peer, outbound, wake) = peer.tick(before_warn, 3).unwrap();
-        assert!(outbound.into_parts().1.is_empty());
+        assert!(outbound.into_parts().1.into_non_empty().is_none());
         assert_eq!(wake, start + super::BLOCK_STALL_WARN);
         assert!(peer.active_stall(before_warn).is_none());
 
         let warn_at = start + super::BLOCK_STALL_WARN;
         let (peer, outbound, wake) = peer.tick(warn_at, 4).unwrap();
         let (_, stalls) = outbound.into_parts();
-        assert!(stalls.contains(&super::StallWarning {
-            kind: super::StallKind::Block,
-            elapsed: super::BLOCK_STALL_WARN,
-        }));
-        assert!(stalls.contains(&super::StallWarning {
-            kind: super::StallKind::Ping,
-            elapsed: super::PING_STALL_WARN,
-        }));
+        let stalls_vec = stalls.as_vec();
+        assert!(stalls_vec.contains(&super::StallWarning::new(
+            super::StallKind::Block,
+            super::BLOCK_STALL_WARN,
+        )));
+        assert!(stalls_vec.contains(&super::StallWarning::new(
+            super::StallKind::Ping,
+            super::PING_STALL_WARN,
+        )));
+        let (first_stall, mut pending_stalls) = stalls.into_non_empty().unwrap();
+        assert_eq!(first_stall.kind(), super::StallKind::Ping);
+        assert!(!pending_stalls.is_empty());
+        assert_eq!(
+            pending_stalls.pop_front(),
+            Some(super::StallWarning::new(
+                super::StallKind::Block,
+                super::BLOCK_STALL_WARN,
+            ))
+        );
+        assert!(pending_stalls.is_empty());
+        assert_eq!(pending_stalls.pop_front(), None);
         assert_eq!(wake, start + super::BLOCK_TIMEOUT);
         let active = peer.active_stall(warn_at + std::time::Duration::from_secs(5));
         assert!(matches!(
             active,
-            Some(super::StallWarning {
-                elapsed,
-                ..
-            }) if elapsed == super::BLOCK_STALL_WARN + std::time::Duration::from_secs(5)
+            Some(stall) if stall.elapsed() == super::BLOCK_STALL_WARN + std::time::Duration::from_secs(5)
         ));
+        let stalled_progress = peer.progress(warn_at + std::time::Duration::from_secs(5));
         assert_eq!(
-            peer.progress(warn_at + std::time::Duration::from_secs(5))
-                .peer_stall_seconds(),
+            stalled_progress.peer_stall_seconds_at(std::time::Instant::now()),
             65
+        );
+        assert_eq!(
+            stalled_progress.peer_stall_seconds_at(
+                std::time::Instant::now() + std::time::Duration::from_secs(30)
+            ),
+            95
         );
         let (peer, outbound, _) = peer
             .tick(warn_at + std::time::Duration::from_secs(5), 5)
             .unwrap();
-        assert!(outbound.into_parts().1.is_empty());
+        assert!(outbound.into_parts().1.into_non_empty().is_none());
 
         let pong_at = start + super::BLOCK_STALL_WARN + std::time::Duration::from_millis(42);
         let (peer, received) = peer
@@ -8154,10 +8423,10 @@ mod tests {
         assert_eq!(peer.ping_time(), Some(expected_rtt));
         assert_eq!(
             peer.active_stall(pong_at),
-            Some(super::StallWarning {
-                kind: super::StallKind::Block,
-                elapsed: expected_rtt,
-            })
+            Some(super::StallWarning::new(
+                super::StallKind::Block,
+                expected_rtt,
+            ))
         );
         assert_eq!(
             peer.tick(start + super::BLOCK_TIMEOUT, 6).unwrap_err(),
@@ -8173,42 +8442,35 @@ mod tests {
                 8,
             )
             .unwrap();
-        assert!(outbound.into_parts().1.is_empty());
+        assert!(outbound.into_parts().1.into_non_empty().is_none());
         assert_eq!(wake, start + super::PING_STALL_WARN);
         assert!(peer.active_stall(start + super::PING_STALL_WARN).is_none());
         let (peer, outbound, wake) = peer.tick(start + super::PING_STALL_WARN, 9).unwrap();
         assert_eq!(
-            outbound.into_parts().1,
-            vec![super::StallWarning {
-                kind: super::StallKind::Ping,
-                elapsed: super::PING_STALL_WARN,
-            }]
+            outbound.into_parts().1.as_vec(),
+            vec![super::StallWarning::new(
+                super::StallKind::Ping,
+                super::PING_STALL_WARN,
+            )]
         );
         assert_eq!(wake, start + super::PING_TIMEOUT);
         assert_eq!(
             peer.active_stall(start + super::PING_STALL_WARN + std::time::Duration::from_secs(3)),
-            Some(super::StallWarning {
-                kind: super::StallKind::Ping,
-                elapsed: super::PING_STALL_WARN + std::time::Duration::from_secs(3),
-            })
+            Some(super::StallWarning::new(
+                super::StallKind::Ping,
+                super::PING_STALL_WARN + std::time::Duration::from_secs(3),
+            ))
         );
+        let pong_after_stall =
+            start + super::PING_STALL_WARN + std::time::Duration::from_millis(123);
         let (peer, received) = peer
-            .receive_at(
-                &pong(7),
-                crate::fixtures::CLOCK,
-                start + std::time::Duration::from_millis(123),
-            )
+            .receive_at(&pong(7), crate::fixtures::CLOCK, pong_after_stall)
             .unwrap();
         assert!(matches!(received, super::SyncedReceived::NoReply));
-        assert_eq!(
-            peer.ping_time(),
-            Some(std::time::Duration::from_millis(123))
-        );
+        let expected_ping_rtt = super::PING_STALL_WARN + std::time::Duration::from_millis(123);
+        assert_eq!(peer.ping_time(), Some(expected_ping_rtt));
         let (peer, _, _) = peer.tick(start + super::PING_INTERVAL, 10).unwrap();
-        assert_eq!(
-            peer.ping_time(),
-            Some(std::time::Duration::from_millis(123))
-        );
+        assert_eq!(peer.ping_time(), Some(expected_ping_rtt));
         assert_eq!(
             peer.tick(start + super::PING_INTERVAL + super::PING_TIMEOUT, 11)
                 .unwrap_err(),
@@ -8252,10 +8514,10 @@ mod tests {
         assert!(ask);
         assert_eq!(
             stall,
-            Some(super::StallWarning {
-                kind: super::StallKind::ChainSync,
-                elapsed: super::CHAIN_SYNC_TIMEOUT,
-            })
+            Some(super::StallWarning::new(
+                super::StallKind::ChainSync,
+                super::CHAIN_SYNC_TIMEOUT,
+            ))
         );
         assert_eq!(
             unwarned_asked.stall_elapsed(start + super::CHAIN_SYNC_TIMEOUT),
@@ -8267,10 +8529,10 @@ mod tests {
         assert!(!ask);
         assert_eq!(
             stall,
-            Some(super::StallWarning {
-                kind: super::StallKind::ChainSync,
-                elapsed: super::CHAIN_SYNC_STALL_WARN,
-            })
+            Some(super::StallWarning::new(
+                super::StallKind::ChainSync,
+                super::CHAIN_SYNC_STALL_WARN,
+            ))
         );
         assert_eq!(
             chain_sync.stall_elapsed(start + super::CHAIN_SYNC_STALL_WARN),
@@ -8278,6 +8540,15 @@ mod tests {
         );
         assert_eq!(
             chain_sync.wake(start + super::CHAIN_SYNC_STALL_WARN),
+            Some(start + super::CHAIN_SYNC_TIMEOUT)
+        );
+        let before_chain_timeout =
+            start + super::CHAIN_SYNC_TIMEOUT - std::time::Duration::from_millis(1);
+        let (chain_sync, ask, stall) = chain_sync.tick(before_chain_timeout, tip, true).unwrap();
+        assert!(!ask);
+        assert!(stall.is_none());
+        assert_eq!(
+            chain_sync.wake(before_chain_timeout),
             Some(start + super::CHAIN_SYNC_TIMEOUT)
         );
         let (chain_sync, ask, stall) = chain_sync

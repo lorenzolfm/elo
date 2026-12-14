@@ -340,6 +340,10 @@ impl Metrics {
     }
 
     fn text(&self) -> String {
+        self.text_at(std::time::Instant::now())
+    }
+
+    fn text_at(&self, now: std::time::Instant) -> String {
         let tip = self.tip.get();
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
@@ -389,7 +393,7 @@ impl Metrics {
             family.sample_labelled("state", state.name(), u8::from(state == peer));
         }
         text.family(PEER_STALL_SECONDS)
-            .sample(progress.peer_stall_seconds());
+            .sample(progress.peer_stall_seconds_at(now));
         text.family(RECONNECTS).sample(self.reconnects.get());
         for (definition, counts) in [
             (RECEIVED_MESSAGES, &self.received.messages),
@@ -1788,16 +1792,31 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let metrics = super::Metrics::new(&chain);
         metrics.peer_sync();
         metrics.peer_synced();
+        let recorded_at = std::time::Instant::now();
+        let stall = crate::net_processing::TrackedStall::new(
+            crate::net_processing::StallWarning::new(
+                crate::net_processing::StallKind::Block,
+                std::time::Duration::from_secs(135),
+            ),
+            recorded_at,
+        );
         metrics.progress(crate::net_processing::Progress::from_chain_with_peer(
-            &chain, None, 7, 135,
+            &chain,
+            None,
+            7,
+            Some(stall),
         ));
-        let text = metrics.text();
+        let text = metrics.text_at(recorded_at);
         assert!(text.contains("elo_blocks_in_flight 7\n"), "{text}");
         assert!(text.contains("elo_peer_stall_seconds 135\n"), "{text}");
         assert!(text.len() <= super::BODY_LENGTH_MAX);
 
+        let later = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        assert!(later.contains("elo_peer_stall_seconds 175\n"), "{later}");
+        assert!(later.len() <= super::BODY_LENGTH_MAX);
+
         metrics.peer_wait(&chain);
-        let reset = metrics.text();
+        let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
         assert!(reset.contains("elo_blocks_in_flight 0\n"), "{reset}");
         assert!(reset.contains("elo_peer_stall_seconds 0\n"), "{reset}");
     }

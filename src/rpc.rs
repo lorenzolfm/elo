@@ -333,7 +333,7 @@ pub enum ConnectionType {
 }
 
 impl ConnectionType {
-    fn from_addr_relay(addr_relay: bool) -> ConnectionType {
+    pub fn from_addr_relay(addr_relay: bool) -> ConnectionType {
         if addr_relay {
             ConnectionType::OutboundFullRelay
         } else {
@@ -367,7 +367,7 @@ pub struct PeerInfo {
     bytes_recv: u64,
     ping_time: Option<std::time::Duration>,
     in_flight: Vec<usize>,
-    stall: Option<crate::net::StallWarning>,
+    stall: Option<crate::net_processing::TrackedStall>,
     synced_headers: Option<usize>,
     synced_blocks: Option<usize>,
 }
@@ -379,7 +379,7 @@ impl PeerInfo {
         version: &crate::protocol::Version,
         conntime: u64,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
-        addr_relay: bool,
+        connection_type: ConnectionType,
     ) -> PeerInfo {
         let offset = i128::from(version.timestamp()) - i128::from(conntime);
         let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
@@ -393,7 +393,7 @@ impl PeerInfo {
             conntime,
             time_offset,
             session_id,
-            connection_type: ConnectionType::from_addr_relay(addr_relay),
+            connection_type,
             starting_height: version.start_height(),
             last_send: 0,
             last_recv: 0,
@@ -417,13 +417,22 @@ impl PeerInfo {
     }
 
     pub fn update_stats(&mut self, stats: crate::net::PeerStats) {
+        self.update_stats_at(stats, std::time::Instant::now());
+    }
+
+    fn update_stats_at(&mut self, stats: crate::net::PeerStats, now: std::time::Instant) {
+        assert!(stats.bytes_sent >= self.bytes_sent);
+        assert!(stats.bytes_recv >= self.bytes_recv);
+        assert!(stats.in_flight.len() <= crate::net_processing::BLOCKS_WINDOW_MAX);
         self.last_send = stats.last_send;
         self.last_recv = stats.last_recv;
         self.bytes_sent = stats.bytes_sent;
         self.bytes_recv = stats.bytes_recv;
         self.ping_time = stats.ping_time;
         self.in_flight = stats.in_flight;
-        self.stall = stats.stall;
+        self.stall = stats
+            .stall
+            .map(|warning| crate::net_processing::TrackedStall::new(warning, now));
     }
 }
 
@@ -468,6 +477,11 @@ impl Server {
     }
 
     fn warnings(&self, peers: &[PeerInfo]) -> Vec<crate::json::Value> {
+        self.warnings_at(peers, std::time::Instant::now())
+    }
+
+    fn warnings_at(&self, peers: &[PeerInfo], now: std::time::Instant) -> Vec<crate::json::Value> {
+        assert!(peers.len() <= PEERS_COUNT_MAX);
         let mut warnings = Vec::new();
         if peers.is_empty() {
             warnings.push(crate::json::Value::String(String::from(
@@ -480,8 +494,8 @@ impl Server {
                 warnings.push(crate::json::Value::String(format!(
                     "Peer {} stalled on {} for {}s",
                     peer.address,
-                    stall.kind.name(),
-                    stall.elapsed.as_secs()
+                    stall.kind().name(),
+                    stall.elapsed_at(now).as_secs()
                 )));
             }
         }
@@ -3614,11 +3628,24 @@ mod tests {
             start_height: 10,
             relay: false,
         };
-        let peer_1 = super::PeerInfo::outbound(0, addr_1, &version_1, 1_700_000_000, None, false);
+        let peer_1 = super::PeerInfo::outbound(
+            0,
+            addr_1,
+            &version_1,
+            1_700_000_000,
+            None,
+            super::ConnectionType::BlockRelayOnly,
+        );
         let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
             std::array::from_fn(|index| u8::try_from(index).unwrap());
-        let mut peer_2 =
-            super::PeerInfo::outbound(1, addr_2, &version_2, 1_700_000_000, Some(session_id), true);
+        let mut peer_2 = super::PeerInfo::outbound(
+            1,
+            addr_2,
+            &version_2,
+            1_700_000_000,
+            Some(session_id),
+            super::ConnectionType::OutboundFullRelay,
+        );
         peer_2.set_synced_headers(10);
         peer_2.set_synced_blocks(8);
         *peers_cell.borrow_mut() = vec![peer_1, peer_2];
@@ -3788,7 +3815,15 @@ mod tests {
             relay: false,
         };
         assert_eq!(
-            super::PeerInfo::outbound(0, addr, &version, u64::MAX, None, false).time_offset,
+            super::PeerInfo::outbound(
+                0,
+                addr,
+                &version,
+                u64::MAX,
+                None,
+                super::ConnectionType::BlockRelayOnly,
+            )
+            .time_offset,
             i64::MIN
         );
 
@@ -4003,7 +4038,14 @@ mod tests {
         .unwrap();
         version.start_height = 42;
 
-        let mut peer = super::PeerInfo::outbound(1, addr, &version, 1_700_000_000, None, false);
+        let mut peer = super::PeerInfo::outbound(
+            1,
+            addr,
+            &version,
+            1_700_000_000,
+            None,
+            super::ConnectionType::from_addr_relay(false),
+        );
         peer.update_stats(crate::net::PeerStats {
             last_send: 1_700_000_010,
             last_recv: 1_700_000_012,
@@ -4053,20 +4095,39 @@ mod tests {
 
         let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
             std::array::from_fn(|index| u8::try_from(index).unwrap());
-        let mut full_relay =
-            super::PeerInfo::outbound(2, addr, &version, 1_700_000_020, Some(session_id), true);
-        full_relay.update_stats(crate::net::PeerStats {
-            last_send: 1_700_000_030,
-            last_recv: 1_700_000_031,
-            bytes_sent: 100,
-            bytes_recv: 200,
-            ping_time: None,
-            in_flight: vec![12],
-            stall: Some(crate::net::StallWarning {
-                kind: crate::net::StallKind::Block,
-                elapsed: std::time::Duration::from_secs(75),
-            }),
-        });
+        let recorded_at = std::time::Instant::now();
+        let mut full_relay = super::PeerInfo::outbound(
+            2,
+            addr,
+            &version,
+            1_700_000_020,
+            Some(session_id),
+            super::ConnectionType::from_addr_relay(true),
+        );
+        full_relay.update_stats_at(
+            crate::net::PeerStats {
+                last_send: 1_700_000_030,
+                last_recv: 1_700_000_031,
+                bytes_sent: 100,
+                bytes_recv: 200,
+                ping_time: None,
+                in_flight: vec![12],
+                stall: Some(crate::net::StallWarning::new(
+                    crate::net::StallKind::Block,
+                    std::time::Duration::from_secs(75),
+                )),
+            },
+            recorded_at,
+        );
+        assert_eq!(
+            server.warnings_at(
+                std::slice::from_ref(&full_relay),
+                recorded_at + std::time::Duration::from_secs(45),
+            ),
+            vec![crate::json::Value::String(String::from(
+                "Peer 127.0.0.1:18444 stalled on block for 120s"
+            ))]
+        );
         *peers_cell.borrow_mut() = vec![full_relay];
 
         let peers_resp = call(r#"{"jsonrpc":"2.0","id":4,"method":"getpeerinfo","params":[]}"#);
