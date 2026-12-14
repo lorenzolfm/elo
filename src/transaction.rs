@@ -204,7 +204,7 @@ impl Encode for Amount {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(Vec<u8>);
 
-fn is_spendable_script(script_pubkey: &[u8]) -> bool {
+pub(crate) fn is_spendable_script(script_pubkey: &[u8]) -> bool {
     script_pubkey.first() != Some(&crate::script::OP_RETURN)
         && script_pubkey.len() <= crate::script::SCRIPT_SIZE_MAX
 }
@@ -1211,7 +1211,6 @@ impl Transaction {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }

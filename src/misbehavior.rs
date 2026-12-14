@@ -167,7 +167,7 @@ impl Discouraged {
         Discouraged::default()
     }
 
-    pub(crate) fn contains(&self, ip: std::net::IpAddr) -> bool {
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
         self.members.contains(&ip.to_canonical())
     }
 
@@ -178,7 +178,7 @@ impl Discouraged {
         }
     }
 
-    fn discourage(&mut self, ip: std::net::IpAddr) {
+    pub fn discourage(&mut self, ip: std::net::IpAddr) {
         assert_eq!(self.order.len(), self.members.len());
         assert!(self.order.len() <= DISCOURAGED_MAX);
         let canonical = ip.to_canonical();

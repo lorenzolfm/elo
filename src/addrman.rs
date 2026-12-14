@@ -44,6 +44,36 @@ pub(crate) const TEST_WINDOW_SECS: u64 = 2_400;
 pub(crate) const COLLISION_TRY_GRACE_SECS: u64 = 60;
 pub(crate) const TRIED_COLLISIONS_MAX: usize = 10;
 
+pub const SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
+pub const ADDR_TIME_PENALTY_SECS: u64 = 7_200;
+
+const FILENAME: &str = "addrman.dat";
+const FILENAME_TMP: &str = "addrman.dat.tmp";
+const FILE_MAGIC: [u8; 8] = *b"ELOADDR1";
+const KIND_IPV4: u8 = 4;
+const KIND_IPV6: u8 = 6;
+const CHECKSUM_LEN: usize = 32;
+const HEADER_BYTES_MIN: usize = 8 + 4 + 32 + 1 + 4 + 4;
+const HEADER_BYTES_MAX: usize = HEADER_BYTES_MIN + 8;
+const ENTRY_COMMON_BYTES_MAX: usize = 19 + 8 + 17 + 8 + 1 + 24 + 4;
+const NEW_ENTRY_FIXED_BYTES_MAX: usize = ENTRY_COMMON_BYTES_MAX + 1;
+const FILE_BYTES_MIN: usize = HEADER_BYTES_MIN + CHECKSUM_LEN;
+const FILE_BYTES_MAX: usize = HEADER_BYTES_MAX
+    + TRIED_CAPACITY * ENTRY_COMMON_BYTES_MAX
+    + NEW_CAPACITY * NEW_ENTRY_FIXED_BYTES_MAX
+    + NEW_CAPACITY * size_of::<u16>()
+    + CHECKSUM_LEN;
+const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
+
+const FLAG_LAST_TRY: u8 = 0x01;
+const FLAG_LAST_COUNT_ATTEMPT: u8 = 0x02;
+const FLAG_LAST_SUCCESS: u8 = 0x04;
+const FLAGS_KNOWN_MASK: u8 = 0x07;
+
+const ADDR_TIME_MIN_SECS: u64 = 100_000_000;
+const ADDR_TIME_FALLBACK_AGE_SECS: u64 = 5 * 86_400;
+const RANDOM_SOURCE: &str = "/dev/urandom";
+
 const ONLINE_WINDOW_SECS: u64 = 86_400;
 const UPDATE_INTERVAL_ONLINE_SECS: u64 = 3_600;
 const UPDATE_INTERVAL_OFFLINE_SECS: u64 = 86_400;
@@ -56,69 +86,70 @@ const _: () = assert!(REPLACEMENT_SECS == 14_400);
 const _: () = assert!(TEST_WINDOW_SECS == 2_400);
 const _: () = assert!(TRIED_COLLISIONS_MAX == 10);
 const _: () = assert!(SELECT_ITERS_MAX >= NEW_BUCKET_COUNT);
+const _: () = assert!(HEADER_BYTES_MIN == 53);
+const _: () = assert!(HEADER_BYTES_MAX == 61);
+const _: () = assert!(ENTRY_COMMON_BYTES_MAX == 81);
+const _: () = assert!(FILE_BYTES_MIN == 85);
+const _: () = assert!(FILE_BYTES_MAX == 6_832_221);
+const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
+const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
+const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
+const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
+const _: () = assert!(SAVE_INTERVAL.as_secs() == 900);
+const _: () = assert!(ADDR_TIME_FALLBACK_AGE_SECS == 432_000);
+const _: () = assert!(FLAG_LAST_TRY == 1 << 0);
+const _: () = assert!(FLAG_LAST_COUNT_ATTEMPT == 1 << 1);
+const _: () = assert!(FLAG_LAST_SUCCESS == 1 << 2);
+const _: () =
+    assert!(FLAGS_KNOWN_MASK == (FLAG_LAST_TRY | FLAG_LAST_COUNT_ATTEMPT | FLAG_LAST_SUCCESS));
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-pub(crate) trait AddrRng {
+pub trait AddrRng {
     fn next_u64(&mut self) -> u64;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum NetGroup {
-    Asn(u32),
-    Ipv4Prefix16([u8; 2]),
-    Ipv6Prefix32([u8; 4]),
-    Local,
+pub fn random_secret_key() -> Result<[u8; 32], std::io::Error> {
+    let mut key = [0_u8; 32];
+    let mut source = std::fs::File::open(RANDOM_SOURCE)?;
+    std::io::Read::read_exact(&mut source, &mut key)?;
+    Ok(key)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-pub(crate) trait GroupMapper {
-    fn group(&self, ip: std::net::IpAddr) -> NetGroup;
-}
+#[derive(Clone, Copy, Debug)]
+pub struct SystemAddrRng(u64);
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DefaultGroupMapper;
+impl SystemAddrRng {
+    pub fn from_urandom() -> Result<Self, std::io::Error> {
+        let mut bytes = [0_u8; size_of::<u64>()];
+        let mut source = std::fs::File::open(RANDOM_SOURCE)?;
+        std::io::Read::read_exact(&mut source, &mut bytes)?;
+        Ok(Self(u64::from_le_bytes(bytes)))
+    }
 
-impl GroupMapper for DefaultGroupMapper {
-    fn group(&self, ip: std::net::IpAddr) -> NetGroup {
-        let canonical = ip.to_canonical();
-        if crate::net::is_reserved(canonical) {
-            return NetGroup::Local;
-        }
-        match canonical {
-            std::net::IpAddr::V4(v4) => {
-                let [a, b, _, _] = v4.octets();
-                NetGroup::Ipv4Prefix16([a, b])
-            }
-            std::net::IpAddr::V6(v6) => {
-                let [a, b, c, d, ..] = v6.octets();
-                NetGroup::Ipv6Prefix32([a, b, c, d])
-            }
-        }
+    pub const fn from_seed(seed: u64) -> Self {
+        Self(seed)
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-pub(crate) fn is_acceptable(
-    addr: std::net::SocketAddr,
-    network: crate::chainparams::Network,
-) -> bool {
+impl AddrRng for SystemAddrRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+pub fn sanitize_addr_time(raw_time: u32, now: u64) -> u64 {
+    let time = u64::from(raw_time);
+    if time <= ADDR_TIME_MIN_SECS || time > now.saturating_add(FUTURE_MARGIN_SECS) {
+        now.saturating_sub(ADDR_TIME_FALLBACK_AGE_SECS)
+    } else {
+        time
+    }
+}
+
+pub fn is_acceptable(addr: std::net::SocketAddr, network: crate::chainparams::Network) -> bool {
     if addr.port() == 0 {
         return false;
     }
@@ -141,18 +172,6 @@ fn pick_index(draw: u64, len: usize) -> usize {
 
 fn canonical_socket(addr: std::net::SocketAddr) -> std::net::SocketAddr {
     std::net::SocketAddr::new(addr.ip().to_canonical(), addr.port())
-}
-
-fn encode_group(group: NetGroup) -> [u8; 5] {
-    match group {
-        NetGroup::Asn(asn) => {
-            let [b0, b1, b2, b3] = asn.to_le_bytes();
-            [1, b0, b1, b2, b3]
-        }
-        NetGroup::Ipv4Prefix16([a, b]) => [2, a, b, 0, 0],
-        NetGroup::Ipv6Prefix32([a, b, c, d]) => [3, a, b, c, d],
-        NetGroup::Local => [4, 0, 0, 0, 0],
-    }
 }
 
 fn encode_addr_key(addr: std::net::SocketAddr) -> [u8; 18] {
@@ -178,9 +197,13 @@ fn cheap_hash(parts: &[&[u8]]) -> u64 {
     ])
 }
 
-fn tried_bucket(secret: &[u8; 32], addr: std::net::SocketAddr, group: NetGroup) -> usize {
+fn tried_bucket(
+    secret: &[u8; 32],
+    addr: std::net::SocketAddr,
+    group: crate::netgroup::NetGroup,
+) -> usize {
     let addr_key = encode_addr_key(addr);
-    let group_bytes = encode_group(group);
+    let group_bytes = group.to_bytes();
     let hash1 = cheap_hash(&[secret, &addr_key]);
     let slot = (hash1 % TRIED_BUCKETS_PER_GROUP).to_le_bytes();
     let hash2 = cheap_hash(&[secret, &group_bytes, &slot]);
@@ -188,9 +211,13 @@ fn tried_bucket(secret: &[u8; 32], addr: std::net::SocketAddr, group: NetGroup) 
     usize::try_from(hash2 % bucket_count).unwrap_or(0)
 }
 
-fn new_bucket(secret: &[u8; 32], addr_group: NetGroup, source_group: NetGroup) -> usize {
-    let addr_bytes = encode_group(addr_group);
-    let source_bytes = encode_group(source_group);
+fn new_bucket(
+    secret: &[u8; 32],
+    addr_group: crate::netgroup::NetGroup,
+    source_group: crate::netgroup::NetGroup,
+) -> usize {
+    let addr_bytes = addr_group.to_bytes();
+    let source_bytes = source_group.to_bytes();
     let hash1 = cheap_hash(&[secret, &addr_bytes, &source_bytes]);
     let slot = (hash1 % NEW_BUCKETS_PER_SOURCE_GROUP).to_le_bytes();
     let hash2 = cheap_hash(&[secret, &source_bytes, &slot]);
@@ -215,39 +242,27 @@ fn bucket_position(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct AddrId(u64);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Table {
+pub enum Table {
     New { refs: std::num::NonZeroU8 },
     Tried,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AddrEntry {
-    pub(crate) addr: std::net::SocketAddr,
-    pub(crate) services: u64,
-    pub(crate) source: std::net::IpAddr,
-    pub(crate) last_seen: u64,
-    pub(crate) last_try: Option<u64>,
-    pub(crate) last_count_attempt: Option<u64>,
-    pub(crate) last_success: Option<u64>,
-    pub(crate) attempts: u32,
-    pub(crate) table: Table,
+pub struct AddrEntry {
+    pub addr: std::net::SocketAddr,
+    pub services: u64,
+    pub source: std::net::IpAddr,
+    pub last_seen: u64,
+    pub last_try: Option<u64>,
+    pub last_count_attempt: Option<u64>,
+    pub last_success: Option<u64>,
+    pub attempts: u32,
+    pub table: Table,
 }
 
 impl AddrEntry {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn is_terrible(&self, now: u64) -> bool {
+    pub fn is_terrible(&self, now: u64) -> bool {
         if let Some(last_try) = self.last_try
             && now.saturating_sub(last_try) <= RECENT_TRY_GRACE_SECS
         {
@@ -267,11 +282,7 @@ impl AddrEntry {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn chance_scaled(&self, now: u64) -> u64 {
+    pub fn chance_scaled(&self, now: u64) -> u64 {
         let mut chance = CHANCE_SCALE;
         if let Some(last_try) = self.last_try
             && now.saturating_sub(last_try) < RECENT_TRY_DEPRIORITIZE_SECS
@@ -286,23 +297,62 @@ impl AddrEntry {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SelectedAddr {
-    pub(crate) addr: std::net::SocketAddr,
-    pub(crate) services: u64,
-    pub(crate) last_try: Option<u64>,
-    pub(crate) from_tried: bool,
+pub struct SelectedAddr {
+    pub addr: std::net::SocketAddr,
+    pub services: u64,
+    pub last_try: Option<u64>,
+    pub from_tried: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #190-#193")
-)]
-pub(crate) struct AddrMan<G: GroupMapper> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    TooShort,
+    TooLarge,
+    BadMagic,
+    WrongNetwork,
+    ChecksumMismatch,
+    InvalidFlag(u8),
+    TooManyTried(u32),
+    TooManyNew(u32),
+    InvalidKind(u8),
+    InvalidAddress,
+    DuplicateAddress,
+    InvalidRefs(u8),
+    InvalidBucket(u16),
+    UnsortedBucket,
+    BucketCollision,
+    TrailingBytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadOutcome {
+    Loaded,
+    Missing,
+    Corrupt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+impl Snapshot {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn write(&self, dir: &std::path::Path) -> Result<SavedGeneration, std::io::Error> {
+        write_encoded(dir, &self.bytes)?;
+        Ok(SavedGeneration(self.generation))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedGeneration(u64);
+
+pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     secret_key: [u8; 32],
     network: crate::chainparams::Network,
     mapper: G,
@@ -315,18 +365,12 @@ pub(crate) struct AddrMan<G: GroupMapper> {
     entries: std::collections::BTreeMap<AddrId, AddrEntry>,
     addr_to_id: std::collections::BTreeMap<std::net::SocketAddr, AddrId>,
     tried_collisions: std::collections::BTreeSet<AddrId>,
+    generation: u64,
+    saved_generation: u64,
 }
 
-impl<G: GroupMapper> AddrMan<G> {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn new(
-        secret_key: [u8; 32],
-        network: crate::chainparams::Network,
-        mapper: G,
-    ) -> Self {
+impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
+    pub fn new(secret_key: [u8; 32], network: crate::chainparams::Network, mapper: G) -> Self {
         Self {
             secret_key,
             network,
@@ -340,65 +384,348 @@ impl<G: GroupMapper> AddrMan<G> {
             entries: std::collections::BTreeMap::new(),
             addr_to_id: std::collections::BTreeMap::new(),
             tried_collisions: std::collections::BTreeSet::new(),
+            generation: 1,
+            saved_generation: 0,
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn secret_key(&self) -> &[u8; 32] {
+    pub fn load(
+        dir: &std::path::Path,
+        network: crate::chainparams::Network,
+        mapper: G,
+        fresh_secret_key: [u8; 32],
+    ) -> Result<(Self, LoadOutcome), std::io::Error>
+    where
+        G: Clone,
+    {
+        let path = dir.join(FILENAME);
+        let bytes = match read_file(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((
+                    Self::new(fresh_secret_key, network, mapper),
+                    LoadOutcome::Missing,
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        match Self::decode(network, mapper.clone(), &bytes) {
+            Ok(am) => Ok((am, LoadOutcome::Loaded)),
+            Err(_) => Ok((
+                Self::new(fresh_secret_key, network, mapper),
+                LoadOutcome::Corrupt,
+            )),
+        }
+    }
+
+    pub fn save(&mut self, dir: &std::path::Path) -> Result<(), std::io::Error> {
+        let encoded = self.encode();
+        write_encoded(dir, &encoded)?;
+        self.saved_generation = self.generation;
+        Ok(())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.generation != self.saved_generation
+    }
+
+    pub fn snapshot_if_dirty(&self) -> Option<Snapshot> {
+        if !self.is_dirty() {
+            return None;
+        }
+        Some(Snapshot {
+            bytes: self.encode(),
+            generation: self.generation,
+        })
+    }
+
+    pub fn mark_saved(&mut self, saved: SavedGeneration) {
+        assert!(saved.0 <= self.generation);
+        self.saved_generation = self.saved_generation.max(saved.0);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        assert!(self.tried_count <= TRIED_CAPACITY);
+        assert!(self.new_count <= NEW_CAPACITY);
+        assert_eq!(self.entries.len(), self.addr_to_id.len());
+        assert_eq!(self.len(), self.entries.len());
+
+        let mut new_entry_buckets: std::collections::BTreeMap<AddrId, Vec<u16>> =
+            std::collections::BTreeMap::new();
+        for (bucket_idx, bucket) in self.new_buckets.iter().enumerate() {
+            let bucket_u16 = u16::try_from(bucket_idx).expect("NEW_BUCKET_COUNT fits in u16");
+            for id in bucket.iter().flatten() {
+                new_entry_buckets.entry(*id).or_default().push(bucket_u16);
+            }
+        }
+
+        let mut tried_entries: Vec<&AddrEntry> = Vec::with_capacity(self.tried_count);
+        let mut new_entries: Vec<(&AddrEntry, Vec<u16>)> = Vec::with_capacity(self.new_count);
+        for id in self.addr_to_id.values() {
+            let entry = self.entries.get(id).expect("addr_to_id matches entries");
+            match entry.table {
+                Table::Tried => tried_entries.push(entry),
+                Table::New { refs } => {
+                    let buckets = new_entry_buckets
+                        .remove(id)
+                        .expect("new entry appears in new_buckets");
+                    assert_eq!(buckets.len(), usize::from(refs.get()));
+                    new_entries.push((entry, buckets));
+                }
+            }
+        }
+        assert_eq!(tried_entries.len(), self.tried_count);
+        assert_eq!(new_entries.len(), self.new_count);
+        assert!(new_entry_buckets.is_empty());
+
+        let mut out = Vec::with_capacity(HEADER_BYTES_MAX + CHECKSUM_LEN);
+        out.extend_from_slice(&FILE_MAGIC);
+        out.extend_from_slice(&self.network.magic());
+        out.extend_from_slice(&self.secret_key);
+        match self.last_good {
+            None => out.push(0),
+            Some(ts) => {
+                out.push(1);
+                out.extend_from_slice(&ts.to_le_bytes());
+            }
+        }
+        let tried_u32 = u32::try_from(self.tried_count).expect("TRIED_CAPACITY fits in u32");
+        let new_u32 = u32::try_from(self.new_count).expect("NEW_CAPACITY fits in u32");
+        out.extend_from_slice(&tried_u32.to_le_bytes());
+        out.extend_from_slice(&new_u32.to_le_bytes());
+
+        for entry in tried_entries {
+            assert!(is_acceptable(entry.addr, self.network));
+            encode_entry_common(&mut out, entry);
+        }
+        for (entry, buckets) in new_entries {
+            assert!(is_acceptable(entry.addr, self.network));
+            assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
+            encode_entry_common(&mut out, entry);
+            let refs = u8::try_from(buckets.len()).expect("refs fits in u8");
+            out.push(refs);
+            for bucket in buckets {
+                out.extend_from_slice(&bucket.to_le_bytes());
+            }
+        }
+
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
+        out.extend_from_slice(checksum.as_byte_array());
+        assert!(out.len() >= FILE_BYTES_MIN, "{}", out.len());
+        assert!(out.len() <= FILE_BYTES_MAX, "{}", out.len());
+        out
+    }
+
+    pub fn decode(
+        network: crate::chainparams::Network,
+        mapper: G,
+        bytes: &[u8],
+    ) -> Result<Self, DecodeError> {
+        if bytes.len() < FILE_BYTES_MIN {
+            return Err(DecodeError::TooShort);
+        }
+        if bytes.len() > FILE_BYTES_MAX {
+            return Err(DecodeError::TooLarge);
+        }
+        let Some((body, stored_checksum)) = bytes.split_last_chunk::<CHECKSUM_LEN>() else {
+            return Err(DecodeError::TooShort);
+        };
+        let computed = bitcoin_hashes::sha256d::Hash::hash(body);
+        if computed.as_byte_array() != stored_checksum {
+            return Err(DecodeError::ChecksumMismatch);
+        }
+
+        let mut cursor = body;
+        let magic = take_array::<8>(&mut cursor)?;
+        if magic != FILE_MAGIC {
+            return Err(DecodeError::BadMagic);
+        }
+        let net_magic = take_array::<4>(&mut cursor)?;
+        if net_magic != network.magic() {
+            return Err(DecodeError::WrongNetwork);
+        }
+        let secret_key = take_array::<32>(&mut cursor)?;
+        let last_good = match take_u8(&mut cursor)? {
+            0 => None,
+            1 => Some(take_u64_le(&mut cursor)?),
+            other => return Err(DecodeError::InvalidFlag(other)),
+        };
+        let tried_count = take_u32_le(&mut cursor)?;
+        let tried_count_usize =
+            usize::try_from(tried_count).map_err(|_| DecodeError::TooManyTried(tried_count))?;
+        if tried_count_usize > TRIED_CAPACITY {
+            return Err(DecodeError::TooManyTried(tried_count));
+        }
+        let new_count = take_u32_le(&mut cursor)?;
+        let new_count_usize =
+            usize::try_from(new_count).map_err(|_| DecodeError::TooManyNew(new_count))?;
+        if new_count_usize > NEW_CAPACITY {
+            return Err(DecodeError::TooManyNew(new_count));
+        }
+
+        let mut am = Self {
+            secret_key,
+            network,
+            mapper,
+            next_id: 1,
+            last_good,
+            new_count: 0,
+            tried_count: 0,
+            new_buckets: vec![[None; BUCKET_SIZE]; NEW_BUCKET_COUNT],
+            tried_buckets: vec![[None; BUCKET_SIZE]; TRIED_BUCKET_COUNT],
+            entries: std::collections::BTreeMap::new(),
+            addr_to_id: std::collections::BTreeMap::new(),
+            tried_collisions: std::collections::BTreeSet::new(),
+            generation: 0,
+            saved_generation: 0,
+        };
+
+        let mut seen_addrs: std::collections::BTreeSet<std::net::SocketAddr> =
+            std::collections::BTreeSet::new();
+        let mut demoted: Vec<AddrEntry> = Vec::new();
+
+        for _ in 0..tried_count_usize {
+            let entry = decode_entry_common(&mut cursor, network, Table::Tried)?;
+            if !seen_addrs.insert(entry.addr) {
+                return Err(DecodeError::DuplicateAddress);
+            }
+            let group = am.mapper.group(entry.addr.ip());
+            let bucket = tried_bucket(&am.secret_key, entry.addr, group);
+            let pos = bucket_position(&am.secret_key, false, bucket, entry.addr);
+            if am.tried_buckets[bucket][pos].is_none() {
+                let id = AddrId(am.next_id);
+                am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
+                am.tried_buckets[bucket][pos] = Some(id);
+                assert!(am.entries.insert(id, entry).is_none());
+                assert!(am.addr_to_id.insert(entry.addr, id).is_none());
+                am.tried_count += 1;
+            } else {
+                demoted.push(entry);
+            }
+        }
+
+        for _ in 0..new_count_usize {
+            let mut entry = decode_entry_common(
+                &mut cursor,
+                network,
+                Table::New {
+                    refs: std::num::NonZeroU8::MIN,
+                },
+            )?;
+            if !seen_addrs.insert(entry.addr) {
+                return Err(DecodeError::DuplicateAddress);
+            }
+            let refs_raw = take_u8(&mut cursor)?;
+            let Some(refs) = std::num::NonZeroU8::new(refs_raw) else {
+                return Err(DecodeError::InvalidRefs(refs_raw));
+            };
+            if usize::from(refs_raw) > NEW_BUCKETS_PER_ADDRESS {
+                return Err(DecodeError::InvalidRefs(refs_raw));
+            }
+            entry.table = Table::New { refs };
+
+            let mut placements: Vec<(usize, usize)> = Vec::with_capacity(usize::from(refs_raw));
+            let mut prev_bucket: Option<u16> = None;
+            for _ in 0..refs_raw {
+                let bucket_u16 = take_u16_le(&mut cursor)?;
+                let bucket = usize::from(bucket_u16);
+                if bucket >= NEW_BUCKET_COUNT {
+                    return Err(DecodeError::InvalidBucket(bucket_u16));
+                }
+                if prev_bucket.is_some_and(|prev| bucket_u16 <= prev) {
+                    return Err(DecodeError::UnsortedBucket);
+                }
+                prev_bucket = Some(bucket_u16);
+                let pos = bucket_position(&am.secret_key, true, bucket, entry.addr);
+                if am.new_buckets[bucket][pos].is_some() {
+                    return Err(DecodeError::BucketCollision);
+                }
+                placements.push((bucket, pos));
+            }
+
+            let id = AddrId(am.next_id);
+            am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
+            for (bucket, pos) in placements {
+                am.new_buckets[bucket][pos] = Some(id);
+            }
+            assert!(am.entries.insert(id, entry).is_none());
+            assert!(am.addr_to_id.insert(entry.addr, id).is_none());
+            am.new_count += 1;
+        }
+
+        if !cursor.is_empty() {
+            return Err(DecodeError::TrailingBytes);
+        }
+
+        if !demoted.is_empty() {
+            am.generation = 1;
+            for mut entry in demoted {
+                let bucket = new_bucket(
+                    &am.secret_key,
+                    am.mapper.group(entry.addr.ip()),
+                    am.mapper.group(entry.source),
+                );
+                let pos = bucket_position(&am.secret_key, true, bucket, entry.addr);
+                if am.new_buckets[bucket][pos].is_none() {
+                    let id = AddrId(am.next_id);
+                    am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
+                    entry.table = Table::New {
+                        refs: std::num::NonZeroU8::MIN,
+                    };
+                    am.new_buckets[bucket][pos] = Some(id);
+                    assert!(am.entries.insert(id, entry).is_none());
+                    assert!(am.addr_to_id.insert(entry.addr, id).is_none());
+                    am.new_count += 1;
+                }
+            }
+        }
+
+        assert_eq!(am.entries.len(), am.addr_to_id.len());
+        assert_eq!(am.len(), am.entries.len());
+        assert!(am.tried_count <= TRIED_CAPACITY);
+        assert!(am.new_count <= NEW_CAPACITY);
+        Ok(am)
+    }
+
+    fn mark_dirty(&mut self) {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("addrman generation overflow");
+    }
+
+    pub fn secret_key(&self) -> &[u8; 32] {
         &self.secret_key
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.new_count.saturating_add(self.tried_count)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn new_len(&self) -> usize {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn new_len(&self) -> usize {
         self.new_count
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn tried_len(&self) -> usize {
+    pub fn tried_len(&self) -> usize {
         self.tried_count
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn tried_collisions_len(&self) -> usize {
+    pub fn tried_collisions_len(&self) -> usize {
         self.tried_collisions.len()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn get(&self, addr: std::net::SocketAddr) -> Option<&AddrEntry> {
+    pub fn get(&self, addr: std::net::SocketAddr) -> Option<&AddrEntry> {
         let canonical = canonical_socket(addr);
         let id = self.addr_to_id.get(&canonical)?;
         self.entries.get(id)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add(
+    pub fn add(
         &mut self,
         addr: std::net::SocketAddr,
         services: u64,
@@ -422,38 +749,49 @@ impl<G: GroupMapper> AddrMan<G> {
         let existing = match self.addr_to_id.get(&canonical_addr) {
             None => None,
             Some(&existing_id) => {
-                let Some(entry) = self.entries.get_mut(&existing_id) else {
+                let mut mutated = false;
+                let result = {
+                    let Some(entry) = self.entries.get_mut(&existing_id) else {
+                        return false;
+                    };
+                    let currently_online = now.saturating_sub(last_seen) < ONLINE_WINDOW_SECS;
+                    let update_interval = if currently_online {
+                        UPDATE_INTERVAL_ONLINE_SECS
+                    } else {
+                        UPDATE_INTERVAL_OFFLINE_SECS
+                    };
+                    if entry
+                        .last_seen
+                        .saturating_add(update_interval)
+                        .saturating_add(penalty)
+                        < last_seen
+                    {
+                        entry.last_seen = last_seen.saturating_sub(penalty);
+                        mutated = true;
+                    }
+                    let new_services = entry.services | services;
+                    if new_services != entry.services {
+                        entry.services = new_services;
+                        mutated = true;
+                    }
+                    if last_seen <= entry.last_seen {
+                        None
+                    } else if let Table::New { refs } = entry.table
+                        && usize::from(refs.get()) < NEW_BUCKETS_PER_ADDRESS
+                        && rng.next_u64().is_multiple_of(1_u64 << refs.get())
+                    {
+                        Some((existing_id, refs))
+                    } else {
+                        None
+                    }
+                };
+                if mutated {
+                    self.mark_dirty();
+                }
+                let Some(found) = result else {
                     return false;
                 };
-                let currently_online = now.saturating_sub(last_seen) < ONLINE_WINDOW_SECS;
-                let update_interval = if currently_online {
-                    UPDATE_INTERVAL_ONLINE_SECS
-                } else {
-                    UPDATE_INTERVAL_OFFLINE_SECS
-                };
-                if entry
-                    .last_seen
-                    .saturating_add(update_interval)
-                    .saturating_add(penalty)
-                    < last_seen
-                {
-                    entry.last_seen = last_seen.saturating_sub(penalty);
-                }
-                entry.services |= services;
-                if last_seen <= entry.last_seen {
-                    return false;
-                }
-                let Table::New { refs } = entry.table else {
-                    return false;
-                };
-                if usize::from(refs.get()) >= NEW_BUCKETS_PER_ADDRESS {
-                    return false;
-                }
-                let factor = 1_u64 << refs.get();
-                if !rng.next_u64().is_multiple_of(factor) {
-                    return false;
-                }
-                Some((existing_id, refs))
+                Some(found)
             }
         };
 
@@ -510,20 +848,13 @@ impl<G: GroupMapper> AddrMan<G> {
             }
         };
         self.new_buckets[bucket][pos] = Some(id);
+        self.mark_dirty();
         true
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn good(
-        &mut self,
-        addr: std::net::SocketAddr,
-        test_before_evict: bool,
-        now: u64,
-    ) -> bool {
+    pub fn good(&mut self, addr: std::net::SocketAddr, test_before_evict: bool, now: u64) -> bool {
         self.last_good = Some(now);
+        self.mark_dirty();
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return false;
@@ -555,11 +886,7 @@ impl<G: GroupMapper> AddrMan<G> {
         true
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn attempt(&mut self, addr: std::net::SocketAddr, count_failure: bool, now: u64) {
+    pub fn attempt(&mut self, addr: std::net::SocketAddr, count_failure: bool, now: u64) {
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
@@ -576,13 +903,10 @@ impl<G: GroupMapper> AddrMan<G> {
             entry.last_count_attempt = Some(now);
             entry.attempts = entry.attempts.saturating_add(1);
         }
+        self.mark_dirty();
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn connected(&mut self, addr: std::net::SocketAddr, now: u64) {
+    pub fn connected(&mut self, addr: std::net::SocketAddr, now: u64) {
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
@@ -592,20 +916,27 @@ impl<G: GroupMapper> AddrMan<G> {
         };
         if now.saturating_sub(entry.last_seen) > CONNECTED_UPDATE_INTERVAL_SECS {
             entry.last_seen = now;
+            self.mark_dirty();
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn select(
-        &self,
-        new_only: bool,
-        now: u64,
-        rng: &mut impl AddrRng,
-    ) -> Option<SelectedAddr> {
-        if self.len() == 0 {
+    pub fn set_services(&mut self, addr: std::net::SocketAddr, services: u64) {
+        let canonical = canonical_socket(addr);
+        let Some(&id) = self.addr_to_id.get(&canonical) else {
+            return;
+        };
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .expect("addr_to_id matches entries");
+        if entry.services != services {
+            entry.services = services;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn select(&self, new_only: bool, now: u64, rng: &mut impl AddrRng) -> Option<SelectedAddr> {
+        if self.is_empty() {
             return None;
         }
         if new_only && self.new_count == 0 {
@@ -661,14 +992,7 @@ impl<G: GroupMapper> AddrMan<G> {
         None
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn select_tried_collision(
-        &mut self,
-        rng: &mut impl AddrRng,
-    ) -> Option<SelectedAddr> {
+    pub fn select_tried_collision(&mut self, rng: &mut impl AddrRng) -> Option<SelectedAddr> {
         let count = self.tried_collisions.len();
         if count == 0 {
             return None;
@@ -693,11 +1017,7 @@ impl<G: GroupMapper> AddrMan<G> {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #190-#193")
-    )]
-    pub(crate) fn resolve_collisions(&mut self, now: u64) {
+    pub fn resolve_collisions(&mut self, now: u64) {
         let pending: Vec<AddrId> = self.tried_collisions.iter().copied().collect();
         for new_id in pending {
             let Some(&new_entry) = self.entries.get(&new_id) else {
@@ -849,6 +1169,161 @@ impl<G: GroupMapper> AddrMan<G> {
     }
 }
 
+fn write_encoded(dir: &std::path::Path, encoded: &[u8]) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    assert!(encoded.len() >= FILE_BYTES_MIN, "{}", encoded.len());
+    assert!(encoded.len() <= FILE_BYTES_MAX, "{}", encoded.len());
+    let tmp_path = dir.join(FILENAME_TMP);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    std::io::Write::write_all(&mut file, encoded)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, dir.join(FILENAME))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+fn read_file(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
+    assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
+    Ok(bytes)
+}
+
+fn encode_ip(out: &mut Vec<u8>, ip: std::net::IpAddr) {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            out.push(KIND_IPV4);
+            out.extend_from_slice(&v4.octets());
+        }
+        std::net::IpAddr::V6(v6) => {
+            out.push(KIND_IPV6);
+            out.extend_from_slice(&v6.octets());
+        }
+    }
+}
+
+fn encode_entry_common(out: &mut Vec<u8>, entry: &AddrEntry) {
+    encode_ip(out, entry.addr.ip());
+    out.extend_from_slice(&entry.addr.port().to_be_bytes());
+    out.extend_from_slice(&entry.services.to_le_bytes());
+    encode_ip(out, entry.source);
+    out.extend_from_slice(&entry.last_seen.to_le_bytes());
+    let mut flags = 0_u8;
+    if entry.last_try.is_some() {
+        flags |= FLAG_LAST_TRY;
+    }
+    if entry.last_count_attempt.is_some() {
+        flags |= FLAG_LAST_COUNT_ATTEMPT;
+    }
+    if entry.last_success.is_some() {
+        flags |= FLAG_LAST_SUCCESS;
+    }
+    assert_eq!(flags & !FLAGS_KNOWN_MASK, 0);
+    out.push(flags);
+    if let Some(ts) = entry.last_try {
+        out.extend_from_slice(&ts.to_le_bytes());
+    }
+    if let Some(ts) = entry.last_count_attempt {
+        out.extend_from_slice(&ts.to_le_bytes());
+    }
+    if let Some(ts) = entry.last_success {
+        out.extend_from_slice(&ts.to_le_bytes());
+    }
+    out.extend_from_slice(&entry.attempts.to_le_bytes());
+}
+
+fn take_array<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], DecodeError> {
+    let Some((&chunk, rest)) = cursor.split_first_chunk::<N>() else {
+        return Err(DecodeError::TooShort);
+    };
+    *cursor = rest;
+    Ok(chunk)
+}
+
+fn take_u8(cursor: &mut &[u8]) -> Result<u8, DecodeError> {
+    let [byte] = take_array::<1>(cursor)?;
+    Ok(byte)
+}
+
+fn take_u16_le(cursor: &mut &[u8]) -> Result<u16, DecodeError> {
+    Ok(u16::from_le_bytes(take_array::<2>(cursor)?))
+}
+
+fn take_u32_le(cursor: &mut &[u8]) -> Result<u32, DecodeError> {
+    Ok(u32::from_le_bytes(take_array::<4>(cursor)?))
+}
+
+fn take_u64_le(cursor: &mut &[u8]) -> Result<u64, DecodeError> {
+    Ok(u64::from_le_bytes(take_array::<8>(cursor)?))
+}
+
+fn decode_ip(cursor: &mut &[u8]) -> Result<std::net::IpAddr, DecodeError> {
+    match take_u8(cursor)? {
+        KIND_IPV4 => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+            take_array::<4>(cursor)?,
+        ))),
+        KIND_IPV6 => Ok(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(take_array::<16>(cursor)?))
+                .to_canonical(),
+        ),
+        other => Err(DecodeError::InvalidKind(other)),
+    }
+}
+
+fn decode_entry_common(
+    cursor: &mut &[u8],
+    network: crate::chainparams::Network,
+    table: Table,
+) -> Result<AddrEntry, DecodeError> {
+    let ip = decode_ip(cursor)?;
+    let port = u16::from_be_bytes(take_array::<2>(cursor)?);
+    let addr = std::net::SocketAddr::new(ip, port);
+    if !is_acceptable(addr, network) {
+        return Err(DecodeError::InvalidAddress);
+    }
+    let services = take_u64_le(cursor)?;
+    let source = decode_ip(cursor)?;
+    let last_seen = take_u64_le(cursor)?;
+    let flags = take_u8(cursor)?;
+    if (flags & !FLAGS_KNOWN_MASK) != 0 {
+        return Err(DecodeError::InvalidFlag(flags));
+    }
+    let last_try = if (flags & FLAG_LAST_TRY) != 0 {
+        Some(take_u64_le(cursor)?)
+    } else {
+        None
+    };
+    let last_count_attempt = if (flags & FLAG_LAST_COUNT_ATTEMPT) != 0 {
+        Some(take_u64_le(cursor)?)
+    } else {
+        None
+    };
+    let last_success = if (flags & FLAG_LAST_SUCCESS) != 0 {
+        Some(take_u64_le(cursor)?)
+    } else {
+        None
+    };
+    let attempts = take_u32_le(cursor)?;
+    Ok(AddrEntry {
+        addr,
+        services,
+        source,
+        last_seen,
+        last_try,
+        last_count_attempt,
+        last_success,
+        attempts,
+        table,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     struct TestRng(u64);
@@ -887,7 +1362,16 @@ mod tests {
         }
     }
 
-    fn assert_invariants<G: super::GroupMapper>(am: &super::AddrMan<G>) {
+    #[derive(Clone, Copy)]
+    struct TestPrefixMapper;
+
+    impl crate::netgroup::GroupMapper for TestPrefixMapper {
+        fn group(&self, ip: std::net::IpAddr) -> crate::netgroup::NetGroup {
+            crate::netgroup::NetGroupManager::disabled().group(ip)
+        }
+    }
+
+    fn assert_invariants<G: crate::netgroup::GroupMapper>(am: &super::AddrMan<G>) {
         assert_eq!(am.new_buckets.len(), super::NEW_BUCKET_COUNT);
         assert_eq!(am.tried_buckets.len(), super::TRIED_BUCKET_COUNT);
         assert!(am.tried_collisions.len() <= super::TRIED_COLLISIONS_MAX);
@@ -1043,18 +1527,18 @@ mod tests {
             crate::chainparams::Network::Mainnet
         ));
 
-        let mapper = super::DefaultGroupMapper;
+        let mapper = TestPrefixMapper;
         assert_eq!(
-            super::GroupMapper::group(&mapper, v4_ip(127, 0, 0, 1)),
-            super::NetGroup::Local
+            crate::netgroup::GroupMapper::group(&mapper, v4_ip(127, 0, 0, 1)),
+            crate::netgroup::NetGroup::Local
         );
         assert_eq!(
-            super::GroupMapper::group(&mapper, v4_ip(8, 8, 8, 8)),
-            super::NetGroup::Ipv4Prefix16([8, 8])
+            crate::netgroup::GroupMapper::group(&mapper, v4_ip(8, 8, 8, 8)),
+            crate::netgroup::NetGroup::Ipv4Prefix16([8, 8])
         );
         assert_eq!(
-            super::GroupMapper::group(&mapper, routable_v6),
-            super::NetGroup::Ipv6Prefix32([0x26, 0x06, 0x47, 0x00])
+            crate::netgroup::GroupMapper::group(&mapper, routable_v6),
+            crate::netgroup::NetGroup::Ipv6Prefix32([0x26, 0x06, 0x47, 0x00])
         );
     }
 
@@ -1065,7 +1549,7 @@ mod tests {
         let mut am = super::AddrMan::new(
             [0x07; 32],
             crate::chainparams::Network::Mainnet,
-            super::DefaultGroupMapper,
+            TestPrefixMapper,
         );
         let a = v4_addr(45, 3, 3, 3, 8333);
         let b = v4_addr(46, 4, 4, 4, 8333);
@@ -1092,12 +1576,13 @@ mod tests {
     fn secret_key_bounds_source_and_target_bucket_reach() {
         let secret_a = [0x11_u8; 32];
         let secret_b = [0x22_u8; 32];
-        let src_group = super::NetGroup::Asn(64512);
+        let src_group = crate::netgroup::NetGroup::Asn(std::num::NonZeroU32::new(64512).unwrap());
 
         let mut new_buckets_a = std::collections::BTreeSet::new();
         let mut new_buckets_b = std::collections::BTreeSet::new();
         for i in 0_u32..5_000 {
-            let target_group = super::NetGroup::Asn(i + 1);
+            let target_group =
+                crate::netgroup::NetGroup::Asn(std::num::NonZeroU32::new(i + 1).unwrap());
             new_buckets_a.insert(super::new_bucket(&secret_a, target_group, src_group));
             new_buckets_b.insert(super::new_bucket(&secret_b, target_group, src_group));
         }
@@ -1109,7 +1594,7 @@ mod tests {
 
         let mut tried_buckets_a = std::collections::BTreeSet::new();
         let mut tried_buckets_b = std::collections::BTreeSet::new();
-        let target_group = super::NetGroup::Ipv4Prefix16([45, 77]);
+        let target_group = crate::netgroup::NetGroup::Ipv4Prefix16([45, 77]);
         for i in 0_u16..2_000 {
             let addr = v4_addr(
                 45,
@@ -1205,7 +1690,7 @@ mod tests {
         let mut am = super::AddrMan::new(
             [0x42; 32],
             crate::chainparams::Network::Mainnet,
-            super::DefaultGroupMapper,
+            TestPrefixMapper,
         );
         assert_eq!(am.secret_key(), &[0x42; 32]);
         assert_eq!(am.select(false, now, &mut rng), None);
@@ -1293,9 +1778,9 @@ mod tests {
     #[test]
     fn test_before_evict_collision_keep_replace_and_window_expiry() {
         let secret = [0x99; 32];
-        let mapper = super::DefaultGroupMapper;
+        let mapper = TestPrefixMapper;
         let base_addr = v4_addr(80, 1, 0, 1, 8333);
-        let group = super::GroupMapper::group(&mapper, base_addr.ip());
+        let group = crate::netgroup::GroupMapper::group(&mapper, base_addr.ip());
         let target_bucket = super::tried_bucket(&secret, base_addr, group);
         let target_pos = super::bucket_position(&secret, false, target_bucket, base_addr);
 
@@ -1389,7 +1874,7 @@ mod tests {
         let mut am = super::AddrMan::new(
             [0x5a; 32],
             crate::chainparams::Network::Mainnet,
-            super::DefaultGroupMapper,
+            TestPrefixMapper,
         );
         let mut now = 100_000_000_u64;
         let mut known = Vec::new();
@@ -1441,7 +1926,7 @@ mod tests {
             }
         }
         assert_invariants(&am);
-        assert!(am.len() > 0);
+        assert!(!am.is_empty());
         assert!(am.tried_len() > 0);
     }
 
@@ -1455,10 +1940,10 @@ mod tests {
 
     #[test]
     fn ipv6_boundaries_and_encoding_distinctness() {
-        let g_asn = super::encode_group(super::NetGroup::Asn(1));
-        let g_v4 = super::encode_group(super::NetGroup::Ipv4Prefix16([1, 0]));
-        let g_v6 = super::encode_group(super::NetGroup::Ipv6Prefix32([1, 0, 0, 0]));
-        let g_local = super::encode_group(super::NetGroup::Local);
+        let g_asn = crate::netgroup::NetGroup::Asn(std::num::NonZeroU32::MIN).to_bytes();
+        let g_v4 = crate::netgroup::NetGroup::Ipv4Prefix16([1, 0]).to_bytes();
+        let g_v6 = crate::netgroup::NetGroup::Ipv6Prefix32([1, 0, 0, 0]).to_bytes();
+        let g_local = crate::netgroup::NetGroup::Local.to_bytes();
         assert_ne!(g_asn, g_v4);
         assert_ne!(g_v4, g_v6);
         assert_ne!(g_v6, g_local);
@@ -1484,7 +1969,7 @@ mod tests {
         let mut zero_rng = ConstRng(0);
         let mut one_rng = ConstRng(1);
         let secret = [0x33; 32];
-        let mapper = super::DefaultGroupMapper;
+        let mapper = TestPrefixMapper;
         let now = 30_000_000_u64;
         let a = v4_addr(55, 1, 1, 1, 8333);
         let src0 = v4_ip(70, 1, 1, 1);
@@ -1571,8 +2056,8 @@ mod tests {
         assert_eq!(am_refs.get(a).unwrap().services, 5);
         assert_invariants(&am_refs);
 
-        let a_group = super::GroupMapper::group(&mapper, a.ip());
-        let src_group = super::GroupMapper::group(&mapper, src0);
+        let a_group = crate::netgroup::GroupMapper::group(&mapper, a.ip());
+        let src_group = crate::netgroup::GroupMapper::group(&mapper, src0);
         let b_a = super::new_bucket(&secret, a_group, src_group);
         let p_a = super::bucket_position(&secret, true, b_a, a);
         let mut new_collider = None;
@@ -1603,7 +2088,7 @@ mod tests {
         let mut extra_src = None;
         for sb in 1_u8..=200 {
             let s = v4_ip(75, sb, 1, 1);
-            let sg = super::GroupMapper::group(&mapper, s);
+            let sg = crate::netgroup::GroupMapper::group(&mapper, s);
             if super::new_bucket(&secret, a_group, sg) != b_a {
                 extra_src = Some(s);
                 break;
@@ -1670,7 +2155,7 @@ mod tests {
     #[test]
     fn selection_penalizes_failures_and_fallback_and_collision_cap() {
         let secret = [0x77; 32];
-        let mapper = super::DefaultGroupMapper;
+        let mapper = TestPrefixMapper;
         let now = 60_000_000_u64;
         let src = v4_ip(88, 1, 1, 1);
         let mut rng = TestRng::new(2026);
@@ -1714,7 +2199,7 @@ mod tests {
 
         let mut am_cap = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         let base_addr = v4_addr(81, 1, 0, 1, 8333);
-        let group = super::GroupMapper::group(&mapper, base_addr.ip());
+        let group = crate::netgroup::GroupMapper::group(&mapper, base_addr.ip());
         let target_bucket = super::tried_bucket(&secret, base_addr, group);
         let target_pos = super::bucket_position(&secret, false, target_bucket, base_addr);
         assert!(am_cap.add(base_addr, 1, now, src, 0, now, &mut rng));
@@ -1804,7 +2289,7 @@ mod tests {
     #[test]
     fn exact_selection_hash_position_never_tried_and_never_succeeded_guards() {
         let secret = [0xab; 32];
-        let mapper = super::DefaultGroupMapper;
+        let mapper = TestPrefixMapper;
 
         let mut positions = std::collections::BTreeSet::new();
         for i in 1_u8..=200 {
@@ -1842,11 +2327,20 @@ mod tests {
         let mut rng_two = ConstRng(2);
         assert!(am.add(a1, 1, now - 10_000, src1, 0, now, &mut rng_two));
         let mut src2 = None;
-        let g1 = super::GroupMapper::group(&mapper, a1.ip());
-        let b1 = super::new_bucket(&secret, g1, super::GroupMapper::group(&mapper, src1));
+        let g1 = crate::netgroup::GroupMapper::group(&mapper, a1.ip());
+        let b1 = super::new_bucket(
+            &secret,
+            g1,
+            crate::netgroup::GroupMapper::group(&mapper, src1),
+        );
         for sb in 2_u8..=200 {
             let cand = v4_ip(70, sb, 1, 1);
-            if super::new_bucket(&secret, g1, super::GroupMapper::group(&mapper, cand)) != b1 {
+            if super::new_bucket(
+                &secret,
+                g1,
+                crate::netgroup::GroupMapper::group(&mapper, cand),
+            ) != b1
+            {
                 src2 = Some(cand);
                 break;
             }
@@ -1878,8 +2372,12 @@ mod tests {
         let mut am_same_bucket =
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         let s_addr1 = v4_addr(66, 1, 1, 1, 8333);
-        let s_group = super::GroupMapper::group(&mapper, s_addr1.ip());
-        let sb = super::new_bucket(&secret, s_group, super::GroupMapper::group(&mapper, src1));
+        let s_group = crate::netgroup::GroupMapper::group(&mapper, s_addr1.ip());
+        let sb = super::new_bucket(
+            &secret,
+            s_group,
+            crate::netgroup::GroupMapper::group(&mapper, src1),
+        );
         let sp1 = super::bucket_position(&secret, true, sb, s_addr1);
         let mut s_addr2 = None;
         for d in 2_u8..=250 {
@@ -1970,16 +2468,16 @@ mod tests {
         let fb1 = v4_addr(67, 1, 1, 1, 8333);
         let fb_b1 = super::new_bucket(
             &secret,
-            super::GroupMapper::group(&mapper, fb1.ip()),
-            super::GroupMapper::group(&mapper, src1),
+            crate::netgroup::GroupMapper::group(&mapper, fb1.ip()),
+            crate::netgroup::GroupMapper::group(&mapper, src1),
         );
         let mut fb2 = None;
         for b_oct in 2_u8..=200 {
             let cand = v4_addr(67, b_oct, 1, 1, 8333);
             let b = super::new_bucket(
                 &secret,
-                super::GroupMapper::group(&mapper, cand.ip()),
-                super::GroupMapper::group(&mapper, src1),
+                crate::netgroup::GroupMapper::group(&mapper, cand.ip()),
+                crate::netgroup::GroupMapper::group(&mapper, src1),
             );
             if b != fb_b1 {
                 fb2 = Some((cand, b));
@@ -2013,7 +2511,7 @@ mod tests {
         );
 
         let base_addr = v4_addr(82, 1, 0, 1, 8333);
-        let group = super::GroupMapper::group(&mapper, base_addr.ip());
+        let group = crate::netgroup::GroupMapper::group(&mapper, base_addr.ip());
         let tb = super::tried_bucket(&secret, base_addr, group);
         let tp = super::bucket_position(&secret, false, tb, base_addr);
         let mut collider = None;
@@ -2065,5 +2563,644 @@ mod tests {
             super::Table::Tried
         );
         assert_invariants(&am_zero_guard);
+    }
+
+    fn sign_body(mut body: Vec<u8>) -> Vec<u8> {
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&body);
+        body.extend_from_slice(checksum.as_byte_array());
+        body
+    }
+
+    fn file_header(
+        network: crate::chainparams::Network,
+        secret: [u8; 32],
+        last_good: Option<u64>,
+        tried_count: u32,
+        new_count: u32,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&super::FILE_MAGIC);
+        body.extend_from_slice(&network.magic());
+        body.extend_from_slice(&secret);
+        match last_good {
+            None => body.push(0),
+            Some(ts) => {
+                body.push(1);
+                body.extend_from_slice(&ts.to_le_bytes());
+            }
+        }
+        body.extend_from_slice(&tried_count.to_le_bytes());
+        body.extend_from_slice(&new_count.to_le_bytes());
+        body
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "elo-addrman-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn persistence_round_trips_secret_key_tried_and_multi_ref_new_entries() {
+        let secret = [0x42_u8; 32];
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = crate::netgroup::NetGroupManager::disabled();
+        let now = 50_000_000_u64;
+        let mut am = super::AddrMan::new(secret, net, mapper.clone());
+        assert!(am.is_empty());
+        assert!(am.is_dirty());
+
+        let empty_encoded = am.encode();
+        assert_eq!(empty_encoded.len(), super::FILE_BYTES_MIN);
+        let decoded_empty = super::AddrMan::decode(net, mapper.clone(), &empty_encoded).unwrap();
+        assert_eq!(decoded_empty.secret_key(), &secret);
+        assert!(decoded_empty.is_empty());
+        assert!(!decoded_empty.is_dirty());
+        assert_eq!(decoded_empty.last_good, None);
+        assert_eq!(decoded_empty.encode(), empty_encoded);
+        assert_invariants(&decoded_empty);
+
+        let tried_v4 = v4_addr(44, 1, 2, 3, 8333);
+        let tried_v6 = std::net::SocketAddr::new("2606:4700:4700::1111".parse().unwrap(), 8333);
+        let new_multi = v4_addr(45, 2, 3, 4, 8333);
+        let new_v6 = std::net::SocketAddr::new("2001:4860:4860::8888".parse().unwrap(), 8333);
+        let src_v4 = v4_ip(70, 1, 1, 1);
+        let src_v6: std::net::IpAddr = "2606:4700:4700::2222".parse().unwrap();
+
+        let mut zero_rng = ConstRng(0);
+        assert!(am.add(tried_v4, 9, now - 5_000, src_v4, 0, now, &mut zero_rng));
+        assert!(am.good(tried_v4, true, now - 4_000));
+        am.attempt(tried_v4, true, now - 3_000);
+
+        assert!(am.add(tried_v6, 1, now - 5_000, src_v6, 0, now, &mut zero_rng));
+        assert!(am.good(tried_v6, true, now - 2_000));
+
+        assert!(am.add(new_multi, 5, now - 10_000, src_v4, 0, now, &mut zero_rng));
+        let mut added_second_ref = false;
+        for b in 2_u8..=200 {
+            if am.add(
+                new_multi,
+                8,
+                now - 9_000,
+                v4_ip(71, b, 1, 1),
+                0,
+                now,
+                &mut zero_rng,
+            ) {
+                added_second_ref = true;
+                break;
+            }
+        }
+        assert!(added_second_ref);
+        assert_eq!(refs(am.get(new_multi).unwrap()), 2);
+        am.attempt(new_multi, true, now - 500);
+
+        assert!(am.add(new_v6, 1, now - 20_000, src_v6, 0, now, &mut zero_rng));
+        am.connected(new_v6, now);
+
+        let encoded = am.encode();
+        let loaded = super::AddrMan::decode(net, mapper.clone(), &encoded).unwrap();
+        assert_invariants(&loaded);
+        assert_eq!(loaded.secret_key(), &secret);
+        assert_eq!(loaded.last_good, Some(now - 2_000));
+        assert_eq!(loaded.tried_len(), 2);
+        assert_eq!(loaded.new_len(), 2);
+        assert_eq!(loaded.len(), 4);
+        assert!(!loaded.is_empty());
+        assert!(!loaded.is_dirty());
+        for addr in [tried_v4, tried_v6, new_multi, new_v6] {
+            assert_eq!(loaded.get(addr), am.get(addr), "{addr}");
+        }
+        assert_eq!(loaded.encode(), encoded);
+    }
+
+    #[test]
+    fn decode_rejects_every_corruption_and_invariant_violation() {
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = TestPrefixMapper;
+        let secret = [0x55_u8; 32];
+        let now = 50_000_000_u64;
+
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &[0_u8; super::FILE_BYTES_MIN - 1]).err(),
+            Some(super::DecodeError::TooShort)
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &vec![0_u8; super::FILE_BYTES_MAX + 1]).err(),
+            Some(super::DecodeError::TooLarge)
+        );
+
+        let mut am = super::AddrMan::new(secret, net, mapper);
+        let a1 = v4_addr(44, 1, 1, 1, 8333);
+        let a2 = v4_addr(45, 2, 2, 2, 8333);
+        let src = v4_ip(70, 1, 1, 1);
+        let mut rng = ConstRng(0);
+        assert!(am.add(a1, 1, now, src, 0, now, &mut rng));
+        assert!(am.good(a1, true, now));
+        assert!(am.add(a2, 1, now, src, 0, now, &mut rng));
+        let valid = am.encode();
+
+        let mut bad_checksum = valid.clone();
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0xff;
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &bad_checksum).err(),
+            Some(super::DecodeError::ChecksumMismatch)
+        );
+
+        let mut bad_magic = file_header(net, secret, None, 0, 0);
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(bad_magic)).err(),
+            Some(super::DecodeError::BadMagic)
+        );
+
+        assert_eq!(
+            super::AddrMan::decode(crate::chainparams::Network::Testnet4, mapper, &valid).err(),
+            Some(super::DecodeError::WrongNetwork)
+        );
+
+        let mut bad_last_good_flag = file_header(net, secret, None, 0, 0);
+        bad_last_good_flag[44] = 2;
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(bad_last_good_flag)).err(),
+            Some(super::DecodeError::InvalidFlag(2))
+        );
+
+        let too_many_tried = file_header(
+            net,
+            secret,
+            None,
+            u32::try_from(super::TRIED_CAPACITY + 1).unwrap(),
+            0,
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(too_many_tried)).err(),
+            Some(super::DecodeError::TooManyTried(
+                u32::try_from(super::TRIED_CAPACITY + 1).unwrap()
+            ))
+        );
+
+        let too_many_new = file_header(
+            net,
+            secret,
+            None,
+            0,
+            u32::try_from(super::NEW_CAPACITY + 1).unwrap(),
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(too_many_new)).err(),
+            Some(super::DecodeError::TooManyNew(
+                u32::try_from(super::NEW_CAPACITY + 1).unwrap()
+            ))
+        );
+
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &vec![0_u8; super::FILE_BYTES_MAX]).err(),
+            Some(super::DecodeError::ChecksumMismatch)
+        );
+        let max_tried = file_header(
+            net,
+            secret,
+            None,
+            u32::try_from(super::TRIED_CAPACITY).unwrap(),
+            0,
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(max_tried)).err(),
+            Some(super::DecodeError::TooShort)
+        );
+        let max_new = file_header(
+            net,
+            secret,
+            None,
+            0,
+            u32::try_from(super::NEW_CAPACITY).unwrap(),
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(max_new)).err(),
+            Some(super::DecodeError::TooShort)
+        );
+
+        assert_eq!(
+            super::AddrMan::decode(
+                net,
+                mapper,
+                &sign_body(file_header(net, secret, None, 1, 0))
+            )
+            .err(),
+            Some(super::DecodeError::TooShort)
+        );
+
+        let mut trailing = file_header(net, secret, None, 0, 0);
+        trailing.push(0x99);
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(trailing)).err(),
+            Some(super::DecodeError::TrailingBytes)
+        );
+
+        let mut bad_kind = file_header(net, secret, None, 1, 0);
+        bad_kind.push(99);
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(bad_kind)).err(),
+            Some(super::DecodeError::InvalidKind(99))
+        );
+
+        let make_entry = |addr: std::net::SocketAddr, flags: u8| {
+            let mut buf = Vec::new();
+            super::encode_ip(&mut buf, addr.ip());
+            buf.extend_from_slice(&addr.port().to_be_bytes());
+            buf.extend_from_slice(&1_u64.to_le_bytes());
+            super::encode_ip(&mut buf, src);
+            buf.extend_from_slice(&now.to_le_bytes());
+            buf.push(flags);
+            buf.extend_from_slice(&0_u32.to_le_bytes());
+            buf
+        };
+
+        let mut unroutable = file_header(net, secret, None, 1, 0);
+        unroutable.extend_from_slice(&make_entry(v4_addr(127, 0, 0, 1, 8333), 0));
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(unroutable)).err(),
+            Some(super::DecodeError::InvalidAddress)
+        );
+
+        let mut bad_entry_flag = file_header(net, secret, None, 1, 0);
+        bad_entry_flag.extend_from_slice(&make_entry(a1, 0x08));
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(bad_entry_flag)).err(),
+            Some(super::DecodeError::InvalidFlag(0x08))
+        );
+
+        let mut dup_tried = file_header(net, secret, None, 2, 0);
+        dup_tried.extend_from_slice(&make_entry(a1, 0));
+        dup_tried.extend_from_slice(&make_entry(a1, 0));
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(dup_tried)).err(),
+            Some(super::DecodeError::DuplicateAddress)
+        );
+
+        let mut dup_cross = file_header(net, secret, None, 1, 1);
+        dup_cross.extend_from_slice(&make_entry(a1, 0));
+        dup_cross.extend_from_slice(&make_entry(a1, 0));
+        dup_cross.push(1);
+        dup_cross.extend_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(dup_cross)).err(),
+            Some(super::DecodeError::DuplicateAddress)
+        );
+
+        let mut zero_refs = file_header(net, secret, None, 0, 1);
+        zero_refs.extend_from_slice(&make_entry(a2, 0));
+        zero_refs.push(0);
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(zero_refs)).err(),
+            Some(super::DecodeError::InvalidRefs(0))
+        );
+
+        let mut too_many_refs = file_header(net, secret, None, 0, 1);
+        too_many_refs.extend_from_slice(&make_entry(a2, 0));
+        too_many_refs.push(u8::try_from(super::NEW_BUCKETS_PER_ADDRESS + 1).unwrap());
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(too_many_refs)).err(),
+            Some(super::DecodeError::InvalidRefs(
+                u8::try_from(super::NEW_BUCKETS_PER_ADDRESS + 1).unwrap()
+            ))
+        );
+
+        let mut max_refs = file_header(net, secret, None, 0, 1);
+        max_refs.extend_from_slice(&make_entry(a2, 0));
+        max_refs.push(u8::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap());
+        for bucket in 0..u16::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap() {
+            max_refs.extend_from_slice(&bucket.to_le_bytes());
+        }
+        let decoded_max_refs = super::AddrMan::decode(net, mapper, &sign_body(max_refs)).unwrap();
+        assert_eq!(
+            decoded_max_refs.get(a2).unwrap().table,
+            super::Table::New {
+                refs: std::num::NonZeroU8::new(
+                    u8::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap()
+                )
+                .unwrap(),
+            }
+        );
+
+        let mut bad_bucket = file_header(net, secret, None, 0, 1);
+        bad_bucket.extend_from_slice(&make_entry(a2, 0));
+        bad_bucket.push(1);
+        bad_bucket.extend_from_slice(
+            &u16::try_from(super::NEW_BUCKET_COUNT)
+                .unwrap()
+                .to_le_bytes(),
+        );
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(bad_bucket)).err(),
+            Some(super::DecodeError::InvalidBucket(
+                u16::try_from(super::NEW_BUCKET_COUNT).unwrap()
+            ))
+        );
+
+        let mut unsorted_bucket = file_header(net, secret, None, 0, 1);
+        unsorted_bucket.extend_from_slice(&make_entry(a2, 0));
+        unsorted_bucket.push(2);
+        unsorted_bucket.extend_from_slice(&5_u16.to_le_bytes());
+        unsorted_bucket.extend_from_slice(&5_u16.to_le_bytes());
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(unsorted_bucket)).err(),
+            Some(super::DecodeError::UnsortedBucket)
+        );
+
+        let mut decreasing_bucket = file_header(net, secret, None, 0, 1);
+        decreasing_bucket.extend_from_slice(&make_entry(a2, 0));
+        decreasing_bucket.push(2);
+        decreasing_bucket.extend_from_slice(&5_u16.to_le_bytes());
+        decreasing_bucket.extend_from_slice(&4_u16.to_le_bytes());
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(decreasing_bucket)).err(),
+            Some(super::DecodeError::UnsortedBucket)
+        );
+
+        let target_pos = super::bucket_position(&secret, true, 0, a2);
+        let mut same_pos = None;
+        for d in 1_u8..=254 {
+            let cand = v4_addr(46, 3, 4, d, 8333);
+            if super::bucket_position(&secret, true, 0, cand) == target_pos {
+                same_pos = Some(cand);
+                break;
+            }
+        }
+        let same_pos = same_pos.unwrap();
+        let mut collision = file_header(net, secret, None, 0, 2);
+        collision.extend_from_slice(&make_entry(a2, 0));
+        collision.push(1);
+        collision.extend_from_slice(&0_u16.to_le_bytes());
+        collision.extend_from_slice(&make_entry(same_pos, 0));
+        collision.push(1);
+        collision.extend_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(
+            super::AddrMan::decode(net, mapper, &sign_body(collision)).err(),
+            Some(super::DecodeError::BucketCollision)
+        );
+    }
+
+    #[test]
+    fn tried_collision_on_asmap_change_demotes_cleanly_and_marks_dirty() {
+        #[derive(Clone, Copy)]
+        struct FixedGroupMapper(crate::netgroup::NetGroup);
+
+        impl crate::netgroup::GroupMapper for FixedGroupMapper {
+            fn group(&self, _: std::net::IpAddr) -> crate::netgroup::NetGroup {
+                self.0
+            }
+        }
+
+        let secret = [0x91_u8; 32];
+        let net = crate::chainparams::Network::Mainnet;
+        let now = 50_000_000_u64;
+        let src = v4_ip(70, 1, 1, 1);
+
+        let unified_group =
+            crate::netgroup::NetGroup::Asn(std::num::NonZeroU32::new(64_500).unwrap());
+        let base = v4_addr(44, 1, 0, 1, 8333);
+        let tb = super::tried_bucket(&secret, base, unified_group);
+        let tp = super::bucket_position(&secret, false, tb, base);
+
+        let mut collider = None;
+        for third in 0_u8..=255 {
+            for fourth in 1_u8..=254 {
+                let cand = v4_addr(45, 2, third, fourth, 8333);
+                if super::tried_bucket(&secret, cand, unified_group) == tb
+                    && super::bucket_position(&secret, false, tb, cand) == tp
+                {
+                    collider = Some(cand);
+                    break;
+                }
+            }
+            if collider.is_some() {
+                break;
+            }
+        }
+        let collider = collider.unwrap();
+
+        let mut am = super::AddrMan::new(secret, net, TestPrefixMapper);
+        let mut rng = ConstRng(0);
+        assert!(am.add(base, 1, now, src, 0, now, &mut rng));
+        assert!(am.good(base, true, now));
+        assert!(am.add(collider, 1, now, src, 0, now, &mut rng));
+        assert!(am.good(collider, true, now));
+        assert_eq!(am.tried_len(), 2);
+        let encoded = am.encode();
+
+        let reloaded =
+            super::AddrMan::decode(net, FixedGroupMapper(unified_group), &encoded).unwrap();
+        assert_invariants(&reloaded);
+        assert!(reloaded.is_dirty());
+        assert_eq!(reloaded.tried_len(), 1);
+        assert_eq!(reloaded.new_len(), 1);
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded.get(base).unwrap().table, super::Table::Tried);
+        assert_eq!(
+            reloaded.get(collider).unwrap().table,
+            super::Table::New {
+                refs: std::num::NonZeroU8::MIN
+            }
+        );
+    }
+
+    #[test]
+    fn load_and_save_handle_missing_corrupt_torn_oversized_and_io_errors() {
+        let dir = temp_dir("io");
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = crate::netgroup::NetGroupManager::disabled();
+        let path = dir.join(super::FILENAME);
+        let fresh_key = [0xaa_u8; 32];
+
+        let (mut am, outcome) = super::AddrMan::load(&dir, net, mapper.clone(), fresh_key).unwrap();
+        assert_eq!(outcome, super::LoadOutcome::Missing);
+        assert_eq!(am.secret_key(), &fresh_key);
+        assert!(am.is_empty());
+        assert!(am.is_dirty());
+
+        let addr = v4_addr(44, 1, 2, 3, 8333);
+        let src = v4_ip(70, 1, 1, 1);
+        let now = 50_000_000_u64;
+        let mut rng = super::SystemAddrRng::from_seed(7);
+        assert!(am.add(addr, 1, now, src, 0, now, &mut rng));
+        assert!(am.good(addr, true, now));
+        am.save(&dir).unwrap();
+        assert!(!am.is_dirty());
+        assert!(path.exists());
+        assert!(!dir.join(super::FILENAME_TMP).exists());
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path).unwrap().permissions(),
+        ) & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let (loaded, outcome) =
+            super::AddrMan::load(&dir, net, mapper.clone(), [0xbb; 32]).unwrap();
+        assert_eq!(outcome, super::LoadOutcome::Loaded);
+        assert_eq!(loaded.secret_key(), &fresh_key);
+        assert_eq!(loaded.tried_len(), 1);
+        assert_eq!(loaded.get(addr).unwrap().table, super::Table::Tried);
+        assert!(!loaded.is_dirty());
+
+        let (wrong_net, outcome) = super::AddrMan::load(
+            &dir,
+            crate::chainparams::Network::Testnet4,
+            mapper.clone(),
+            [0xcc; 32],
+        )
+        .unwrap();
+        assert_eq!(outcome, super::LoadOutcome::Corrupt);
+        assert_eq!(wrong_net.secret_key(), &[0xcc; 32]);
+        assert!(wrong_net.is_empty());
+
+        let full_bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &full_bytes[..full_bytes.len() / 2]).unwrap();
+        let (torn, outcome) = super::AddrMan::load(&dir, net, mapper.clone(), [0xdd; 32]).unwrap();
+        assert_eq!(outcome, super::LoadOutcome::Corrupt);
+        assert_eq!(torn.secret_key(), &[0xdd; 32]);
+        assert!(torn.is_empty());
+
+        std::fs::write(&path, b"not an addrman file").unwrap();
+        let (corrupt, outcome) =
+            super::AddrMan::load(&dir, net, mapper.clone(), [0xee; 32]).unwrap();
+        assert_eq!(outcome, super::LoadOutcome::Corrupt);
+        assert_eq!(corrupt.secret_key(), &[0xee; 32]);
+        assert!(corrupt.is_empty());
+
+        std::fs::write(&path, vec![0_u8; super::FILE_BYTES_MAX + 16]).unwrap();
+        let (oversized, outcome) =
+            super::AddrMan::load(&dir, net, mapper.clone(), [0xff; 32]).unwrap();
+        assert_eq!(outcome, super::LoadOutcome::Corrupt);
+        assert_eq!(oversized.secret_key(), &[0xff; 32]);
+        assert!(oversized.is_empty());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(super::AddrMan::load(&dir, net, mapper.clone(), fresh_key).is_err());
+        std::fs::remove_dir(&path).unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(am.save(&dir).is_err());
+    }
+
+    #[test]
+    fn dirty_tracking_preserves_mutations_occurring_after_snapshot() {
+        let secret = [0x12_u8; 32];
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = TestPrefixMapper;
+        let now = 50_000_000_u64;
+        let src = v4_ip(70, 1, 1, 1);
+        let a1 = v4_addr(44, 1, 1, 1, 8333);
+        let a2 = v4_addr(45, 2, 2, 2, 8333);
+        let mut rng = super::SystemAddrRng::from_seed(1);
+
+        let mut am = super::AddrMan::new(secret, net, mapper);
+        let dir = temp_dir("dirty");
+        assert!(am.is_dirty());
+        let snap1 = am.snapshot_if_dirty().unwrap();
+        assert_eq!(snap1.bytes().len(), super::FILE_BYTES_MIN);
+        let gen1 = snap1.write(&dir).unwrap();
+        am.mark_saved(gen1);
+        assert!(!am.is_dirty());
+        assert!(am.snapshot_if_dirty().is_none());
+
+        assert!(am.add(a1, 1, now - 10_000, src, 0, now, &mut rng));
+        assert!(am.is_dirty());
+        let snap2 = am.snapshot_if_dirty().unwrap();
+        assert!(am.add(a2, 1, now, src, 0, now, &mut rng));
+        let gen2 = snap2.write(&dir).unwrap();
+        am.mark_saved(gen2);
+        assert!(am.is_dirty());
+        let gen3 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(gen3);
+        assert!(!am.is_dirty());
+
+        assert!(!am.add(a1, 2, now - 10_000, src, 0, now, &mut rng));
+        assert!(am.is_dirty());
+        let gen4 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(gen4);
+        assert!(!am.is_dirty());
+
+        assert!(!am.add(a1, 2, now - 10_000, src, 0, now, &mut rng));
+        assert!(!am.is_dirty());
+
+        am.set_services(a1, 9);
+        assert_eq!(am.get(a1).unwrap().services, 9);
+        assert!(am.is_dirty());
+        let gen_svc = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(gen_svc);
+        assert!(!am.is_dirty());
+        am.set_services(a1, 9);
+        assert!(!am.is_dirty());
+
+        am.attempt(a1, true, now);
+        assert!(am.is_dirty());
+        let gen5 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(gen5);
+        assert!(!am.is_dirty());
+
+        am.connected(a1, now);
+        assert!(am.is_dirty());
+        let gen6 = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(gen6);
+        assert!(!am.is_dirty());
+
+        am.connected(a1, now + super::CONNECTED_UPDATE_INTERVAL_SECS);
+        assert!(!am.is_dirty());
+
+        assert!(am.good(a1, true, now + 10));
+        assert!(am.is_dirty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn random_helpers_and_sanitize_addr_time_behave_as_specified() {
+        let k1 = super::random_secret_key().unwrap();
+        let k2 = super::random_secret_key().unwrap();
+        assert_ne!(k1, k2);
+
+        let mut os_rng = super::SystemAddrRng::from_urandom().unwrap();
+        assert_ne!(
+            super::AddrRng::next_u64(&mut os_rng),
+            super::AddrRng::next_u64(&mut os_rng)
+        );
+
+        let mut seeded = super::SystemAddrRng::from_seed(0);
+        assert_eq!(super::AddrRng::next_u64(&mut seeded), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(super::AddrRng::next_u64(&mut seeded), 0x6e78_9e6a_a1b9_65f4);
+
+        let now = 1_700_000_000_u64;
+        let fallback = now - 432_000;
+        assert_eq!(super::sanitize_addr_time(0, now), fallback);
+        assert_eq!(
+            super::sanitize_addr_time(u32::try_from(super::ADDR_TIME_MIN_SECS).unwrap(), now),
+            fallback
+        );
+        assert_eq!(
+            super::sanitize_addr_time(u32::try_from(super::ADDR_TIME_MIN_SECS + 1).unwrap(), now),
+            super::ADDR_TIME_MIN_SECS + 1
+        );
+        assert_eq!(
+            super::sanitize_addr_time(u32::try_from(now + super::FUTURE_MARGIN_SECS).unwrap(), now),
+            now + super::FUTURE_MARGIN_SECS
+        );
+        assert_eq!(
+            super::sanitize_addr_time(
+                u32::try_from(now + super::FUTURE_MARGIN_SECS + 1).unwrap(),
+                now
+            ),
+            fallback
+        );
+        assert_eq!(super::sanitize_addr_time(0, 100), 0);
     }
 }
