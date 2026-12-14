@@ -263,7 +263,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # every PR gate: build, image (Linux), clippy, tests, rustfmt, no comments, CI lint
+nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, no comments, CI lint (not fuzz)
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 

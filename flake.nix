@@ -217,7 +217,7 @@
             };
           });
 
-        gates = {
+        portableGates = {
           inherit elo;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
@@ -388,26 +388,28 @@
             };
           };
         };
+
+        prGates =
+          portableGates
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit elo-image;
+          };
       in {
         _module.args.pkgs = import nixpkgs {
           inherit system;
           overlays = [(import rust-overlay)];
         };
 
-        checks =
-          gates
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-image;
-          };
+        checks = prGates;
 
         packages =
-          gates
+          prGates
           // {
             default = elo;
             inherit elo-fuzz;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-fuzz-image elo-image;
+            inherit elo-fuzz-image;
           };
 
         apps.default = {

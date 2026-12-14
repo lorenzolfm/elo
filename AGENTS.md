@@ -36,7 +36,7 @@ RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked 
 alejandra --check flake.nix
 ```
 
-Run all or individual flake CI gates locally:
+Run the PR flake checks (`elo`, `elo-image` on Linux, `elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-clippy`, `elo-test`) or individual flake CI gates locally (`elo-fuzz` and `elo-fuzz-image` stay outside `nix flake check`):
 
 ```sh
 nix flake check
@@ -46,6 +46,7 @@ nix build --no-link --print-build-logs .#elo-fmt
 nix build --no-link --print-build-logs .#elo-clippy
 nix build --no-link --print-build-logs .#elo-test
 nix build --no-link --print-build-logs .#elo-fuzz
+nix build --no-link --print-build-logs .#elo-image
 nix build --no-link --print-build-logs .#elo
 ```
 
