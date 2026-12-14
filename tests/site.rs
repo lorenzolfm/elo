@@ -294,7 +294,7 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
     let usage_box = extract_tag_inner(html, "<div class=\"usage-box\">", "</div>\n\n")?;
     let raw_synopsis = extract_tag_inner(
         usage_box,
-        "<pre tabindex=\"0\" role=\"region\" aria-label=\"CLI synopsis\"><code>",
+        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"usage-heading\"><code>",
         "</code></pre>",
     )?;
     let synopsis = unescape_html(raw_synopsis);

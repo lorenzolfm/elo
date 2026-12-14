@@ -161,7 +161,10 @@
     assert(typeof announce === "function", "status announcer must be a function");
     assert(wrap_element.querySelector(".copy-btn") === null, "code-wrap already has a copy button");
 
-    const code_element = wrap_element.querySelector("code");
+    const pre_element = wrap_element.querySelector("pre");
+    assert(pre_element !== null, "code-wrap missing pre element");
+
+    const code_element = pre_element.querySelector("code");
     assert(code_element !== null, "code-wrap missing code element");
 
     const command_text = code_element.textContent.trim();
@@ -196,8 +199,12 @@
       }
     });
 
+    const toolbar = document.createElement("div");
+    toolbar.className = "code-toolbar";
+    toolbar.appendChild(button);
+
     wrap_element.classList.add("has-copy");
-    wrap_element.appendChild(button);
+    wrap_element.insertBefore(toolbar, pre_element);
   }
 
   const announce = create_status_announcer(document.getElementById("copy-status"));
