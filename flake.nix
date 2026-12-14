@@ -368,7 +368,10 @@
               "ELO_COMMIT=${inputs.self.rev or "dirty"}"
               "RUST_BACKTRACE=1"
             ];
-            Labels."org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
+            Labels = {
+              "org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
+              "org.opencontainers.image.revision" = inputs.self.rev or "dirty";
+            };
           };
         };
 
