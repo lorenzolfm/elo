@@ -254,8 +254,12 @@ jobs:
             shards="[0,1,2,3,4,5]"
           elif (( lines <= 2000 )); then
             shards="[0,1,2,3,4,5,6,7,8,9]"
-          else
+          elif (( lines <= 5000 )); then
             shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]"
+          elif (( lines <= 10000 )); then
+            shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]"
+          else
+            shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]"
           fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
@@ -325,8 +329,9 @@ jobs:
                 ;;
             esac
             if [[ -n $filter ]]; then
+              overrides+="$(printf '\n[[profile.mutants.overrides]]\nfilter = "(%s) & test(/(out_of_order_flushes|crash_at_every|posix|survive_crashes)/)"\npriority = 50\n' "$filter")"
               overrides+="$(printf '\n[[profile.mutants.overrides]]\nfilter = "%s"\npriority = %d\n' "$filter" "$priority")"
-              if (( priority > 1 )); then
+              if (( priority > 51 )); then
                 priority=$((priority - 1))
               fi
             fi
@@ -413,7 +418,7 @@ jobs:
           test "$PLAN_RESULT" = success
           case "$PLAN_SHARDS" in
             '[]') test "$MUTANTS_RESULT" = skipped ;;
-            '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]') test "$MUTANTS_RESULT" = success ;;
+            '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]') test "$MUTANTS_RESULT" = success ;;
             *) exit 1 ;;
           esac
 

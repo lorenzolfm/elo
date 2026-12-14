@@ -895,8 +895,9 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorr
         min_key == max_key && min_tx_num == max_tx_num && min_tx_num == min_key.tx_num().get()
     } else {
         min_key < max_key
-            && min_tx_num < max_tx_num
-            && (max_tx_num - min_tx_num) >= u64::from(entry_count_u32 - 1)
+            && max_tx_num
+                .checked_sub(min_tx_num)
+                .is_some_and(|span| span >= u64::from(entry_count_u32 - 1))
     };
     let valid_tx_nums = max_tx_num <= TX_NUM_MAX
         && min_key.tx_num().get() >= min_tx_num
@@ -3329,6 +3330,10 @@ mod tests {
         let encoded_idx = encode_index_block(&idx);
         assert!(decode_index_block(&encoded_idx).is_ok());
 
+        let mut at_chunk_max = encoded_idx.clone();
+        at_chunk_max[12..16].copy_from_slice(&(2 * TXID_DATA_KEYS_MAX as u32).to_le_bytes());
+        assert!(decode_index_block(&at_chunk_max).is_ok());
+
         let mut too_many_for_chunks = encoded_idx.clone();
         too_many_for_chunks[12..16]
             .copy_from_slice(&((2 * TXID_DATA_KEYS_MAX as u32) + 1).to_le_bytes());
@@ -3337,8 +3342,22 @@ mod tests {
             Err(TxidCorruptReason::IndexBlockHeader)
         );
 
-        let mut over_table_max = encoded_idx.clone();
-        over_table_max[12..16].copy_from_slice(&((TXID_TABLE_KEYS_MAX as u32) + 1).to_le_bytes());
+        let wide_chunks: Vec<TxidIndexEntry> = (0..300u64)
+            .map(|i| TxidIndexEntry {
+                first_key: key(i + 1, i),
+                pointer: ptr1,
+            })
+            .collect();
+        let wide_idx = TxidIndexBlock {
+            entry_count: TXID_TABLE_KEYS_MAX as u32,
+            max_key: key(300, 299),
+            chunks: wide_chunks,
+        };
+        let encoded_wide = encode_index_block(&wide_idx);
+        assert!(decode_index_block(&encoded_wide).is_ok());
+
+        let mut over_table_max = encoded_wide.clone();
+        over_table_max[12..16].copy_from_slice(&((TXID_TABLE_KEYS_MAX as u32) + 2).to_le_bytes());
         assert_eq!(
             decode_index_block(&over_table_max),
             Err(TxidCorruptReason::IndexBlockHeader)
@@ -3378,6 +3397,63 @@ mod tests {
         assert_eq!(
             decode_raw_table_meta(&mut meta_short_span.as_slice()).err(),
             Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        let mut meta_nonzero_min_short_span = meta_bytes.clone();
+        meta_nonzero_min_short_span[53..57].copy_from_slice(&4u32.to_le_bytes());
+        meta_nonzero_min_short_span[57..70].copy_from_slice(key(10, 10).as_bytes());
+        meta_nonzero_min_short_span[70..83].copy_from_slice(key(20, 11).as_bytes());
+        meta_nonzero_min_short_span[83..91].copy_from_slice(&10u64.to_le_bytes());
+        meta_nonzero_min_short_span[91..99].copy_from_slice(&11u64.to_le_bytes());
+        assert_eq!(
+            decode_raw_table_meta(&mut meta_nonzero_min_short_span.as_slice()).err(),
+            Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        struct DummyGridWriter(u64);
+        impl GridWriter for DummyGridWriter {
+            fn write_block(
+                &mut self,
+                _kind: crate::grid::UserBlockKind,
+                _payload: &[u8],
+            ) -> Result<crate::grid::BlockPointer, crate::grid::GridWriteError> {
+                self.0 += 1;
+                Ok(crate::grid::BlockPointer {
+                    address: crate::grid::BlockAddress::new(self.0).unwrap(),
+                    checksum: [0; 32],
+                })
+            }
+        }
+        let mut dummy_writer = DummyGridWriter(0);
+        let max_manifest = vec![0u8; TXID_MANIFEST_INDEX_CHUNKS_MAX * TXID_MANIFEST_CHUNK_DATA_MAX];
+        assert!(write_manifest_to_grid(&mut dummy_writer, &max_manifest).is_ok());
+        let over_manifest =
+            vec![0u8; (TXID_MANIFEST_INDEX_CHUNKS_MAX + 1) * TXID_MANIFEST_CHUNK_DATA_MAX + 1];
+        assert_eq!(
+            write_manifest_to_grid(&mut dummy_writer, &over_manifest),
+            Err(TxidError::ManifestTooLarge)
+        );
+
+        let three_keys = vec![key(1, 0), key(2, 1), key(3, 2)];
+        let table_meta = write_table_to_grid(&mut grid, 99, &three_keys).unwrap();
+        assert!(read_table_keys_and_blocks(&grid, &table_meta).is_ok());
+        let mut bad_count = table_meta.clone();
+        bad_count.entry_count = std::num::NonZeroU32::new(4).unwrap();
+        assert_eq!(
+            read_table_keys_and_blocks(&grid, &bad_count),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+        let mut bad_min = table_meta.clone();
+        bad_min.min_key = key(0, 0);
+        assert_eq!(
+            read_table_keys_and_blocks(&grid, &bad_min),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+        let mut bad_max = table_meta.clone();
+        bad_max.max_key = key(4, 2);
+        assert_eq!(
+            read_table_keys_and_blocks(&grid, &bad_max),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
         );
 
         let file = crate::storage::FileId::TxidGrid;
