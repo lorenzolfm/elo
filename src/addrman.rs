@@ -979,21 +979,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         if new_only && self.new_count == 0 {
             return None;
         }
-        let first_tried = if new_only || self.tried_count == 0 {
-            false
-        } else if self.new_count == 0 {
-            true
-        } else {
-            (rng.next_u64() & 1) == 0
-        };
-
         let tables: &[bool] = if new_only || self.tried_count == 0 {
             &[false]
         } else if self.new_count == 0 {
             &[true]
-        } else if required_services == 0 {
-            if first_tried { &[true] } else { &[false] }
-        } else if first_tried {
+        } else if (rng.next_u64() & 1) == 0 {
             &[true, false]
         } else {
             &[false, true]
@@ -3446,16 +3436,18 @@ mod tests {
             assert_ne!(selected.addr, plain_addr);
         }
 
-        let new_only = am
-            .select_with_services(
-                crate::protocol::ServiceFlags::UTREEXO.bits(),
-                true,
-                now,
-                &mut rng,
-            )
-            .expect("new utreexo peer exists");
-        assert_eq!(new_only.addr, utreexo_addr);
-        assert!(!new_only.from_tried);
+        for _ in 0..16 {
+            let new_only = am
+                .select_with_services(
+                    crate::protocol::ServiceFlags::UTREEXO.bits(),
+                    true,
+                    now,
+                    &mut rng,
+                )
+                .expect("new utreexo peer exists");
+            assert_eq!(new_only.addr, utreexo_addr);
+            assert!(!new_only.from_tried);
+        }
 
         assert!(
             am.select_with_services(

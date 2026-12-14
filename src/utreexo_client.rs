@@ -55,10 +55,20 @@ const _: () = assert!(
         + UPROOF_HEADER_OVERHEAD_BYTES
         <= PART_PAYLOAD_LIMIT_DEFAULT
 );
+const _: () = assert!(proof_hashes_per_part(PART_PAYLOAD_LIMIT_DEFAULT) == 124_998);
+const _: () = assert!(
+    (proof_hashes_per_part(PART_PAYLOAD_LIMIT_DEFAULT) + 1) * size_of::<crate::utreexo::Hash>()
+        + UPROOF_HEADER_OVERHEAD_BYTES
+        > PART_PAYLOAD_LIMIT_DEFAULT
+);
 const _: () = assert!(
     leaf_data_per_part(PART_PAYLOAD_LIMIT_DEFAULT) * COMPACT_LEAF_DATA_BYTES_MAX
         + UPROOF_HEADER_OVERHEAD_BYTES
         <= PART_PAYLOAD_LIMIT_DEFAULT
+);
+const _: () = assert!(leaf_data_per_part(PART_PAYLOAD_LIMIT_DEFAULT) == 399);
+const _: () = assert!(
+    leaf_data_per_part(UPROOF_HEADER_OVERHEAD_BYTES + 2 * COMPACT_LEAF_DATA_BYTES_MAX - 1) == 1
 );
 const _: () = assert!(
     32 + 5 + crate::utreexo::PROOF_TARGETS_MAX * MAX_COMPACT_U64_BYTES + 2
@@ -311,6 +321,7 @@ impl Default for UtreexoClientConfig {
 }
 
 impl UtreexoClientConfig {
+    #[cfg_attr(false, mutants::skip)]
     fn assert_valid(&self) {
         assert!(!self.proof_timeout.is_zero());
         assert!(!self.peer_cooldown.is_zero());
@@ -378,6 +389,7 @@ impl PeerPool {
         }
     }
 
+    #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
         assert_eq!(self.history.len(), self.history_order.len());
         assert!(self.history.len() <= PEER_HISTORY_MAX);
@@ -512,9 +524,7 @@ impl PeerPool {
             ProofFailureReason::MalformedReply
             | ProofFailureReason::InvalidProof
             | ProofFailureReason::AssemblyConflict => {
-                if entry.claim == ServiceClaim::Claimed {
-                    entry.claim = ServiceClaim::Refuted;
-                }
+                entry.claim = ServiceClaim::Refuted;
                 entry.failure_score = self.rotation_score_threshold;
                 should_rotate = true;
             }
@@ -536,41 +546,40 @@ impl PeerPool {
         full_failed_peers: &std::collections::BTreeSet<PeerKey>,
         prefer_verified: bool,
     ) -> Option<PeerKey> {
-        let mut best: Option<((u8, u32, usize, PeerKey), PeerKey)> = None;
-        for (&key, peer) in &self.connected {
-            if peer.rotated_out {
-                continue;
-            }
-            if peer.in_flight.len() >= self.in_flight_per_peer_max {
-                continue;
-            }
-            if peer.in_flight.contains_key(&block_hash) {
-                continue;
-            }
-            if failed_peers.contains(&key) {
-                continue;
-            }
-            if is_full_request && full_failed_peers.contains(&key) {
-                continue;
-            }
-            let history = self
-                .history
-                .get(&key)
-                .expect("connected peer exists in history");
-            if history.claim == ServiceClaim::Refuted {
-                continue;
-            }
-            let claim_rank = match history.claim {
-                ServiceClaim::Verified => 0u8,
-                ServiceClaim::Claimed => u8::from(prefer_verified),
-                ServiceClaim::Refuted => continue,
-            };
-            let rank = (claim_rank, history.failure_score, peer.in_flight.len(), key);
-            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-                best = Some((rank, key));
-            }
-        }
-        best.map(|(_, key)| key)
+        self.connected
+            .iter()
+            .filter_map(|(&key, peer)| {
+                if peer.rotated_out {
+                    return None;
+                }
+                if peer.in_flight.len() >= self.in_flight_per_peer_max {
+                    return None;
+                }
+                if peer.in_flight.contains_key(&block_hash) {
+                    return None;
+                }
+                if failed_peers.contains(&key) {
+                    return None;
+                }
+                if is_full_request && full_failed_peers.contains(&key) {
+                    return None;
+                }
+                let history = self
+                    .history
+                    .get(&key)
+                    .expect("connected peer exists in history");
+                let claim_rank = match history.claim {
+                    ServiceClaim::Verified => 0u8,
+                    ServiceClaim::Claimed => u8::from(prefer_verified),
+                    ServiceClaim::Refuted => return None,
+                };
+                Some((
+                    (claim_rank, history.failure_score, peer.in_flight.len(), key),
+                    key,
+                ))
+            })
+            .min_by_key(|&(rank, _)| rank)
+            .map(|(_, key)| key)
     }
 }
 
@@ -630,33 +639,35 @@ impl BlockSyncEntry {
         matches!(self.state, FetchState::Ready(_))
     }
 
-    fn clear_in_flight_for(&mut self, peer: PeerKey, kind: RequestKind) {
+    fn record_request_failure(&mut self, peer: PeerKey, kind: RequestKind, full_notfound: bool) {
         match (&mut self.state, kind) {
             (FetchState::Full { in_flight }, RequestKind::Full) => {
-                if *in_flight == Some(peer) {
-                    *in_flight = None;
+                assert_eq!(*in_flight, Some(peer));
+                if full_notfound {
+                    self.full_failed_peers.insert(peer);
+                } else {
+                    self.failed_peers.insert(peer);
                 }
+                self.state = FetchState::NeedTargets { in_flight: None };
             }
             (FetchState::NeedTargets { in_flight }, RequestKind::Targets) => {
-                if *in_flight == Some(peer) {
-                    *in_flight = None;
-                }
+                assert_eq!(*in_flight, Some(peer));
+                *in_flight = None;
+                self.failed_peers.insert(peer);
             }
             (FetchState::PartialChunks(chunks), RequestKind::ProofHashes { chunk_index }) => {
-                if let Some(chunk) = chunks.hash_chunks.get_mut(chunk_index)
-                    && chunk.status == ChunkStatus::InFlight(peer)
-                {
-                    chunk.status = ChunkStatus::Pending;
-                }
+                let chunk = &mut chunks.hash_chunks[chunk_index];
+                assert_eq!(chunk.status, ChunkStatus::InFlight(peer));
+                chunk.status = ChunkStatus::Pending;
+                self.failed_peers.insert(peer);
             }
             (FetchState::PartialChunks(chunks), RequestKind::LeafData { chunk_index }) => {
-                if let Some(chunk) = chunks.leaf_chunks.get_mut(chunk_index)
-                    && chunk.status == ChunkStatus::InFlight(peer)
-                {
-                    chunk.status = ChunkStatus::Pending;
-                }
+                let chunk = &mut chunks.leaf_chunks[chunk_index];
+                assert_eq!(chunk.status, ChunkStatus::InFlight(peer));
+                chunk.status = ChunkStatus::Pending;
+                self.failed_peers.insert(peer);
             }
-            _ => {}
+            _ => unreachable!("in-flight request kind matches entry fetch state"),
         }
     }
 }
@@ -717,6 +728,7 @@ impl UtreexoClient {
         }
     }
 
+    #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
         self.peers.assert_invariants();
         assert_eq!(self.queue.len(), self.queued_hashes.len());
@@ -1049,17 +1061,12 @@ impl UtreexoClient {
             return step;
         };
         for (_, in_flight) in removed.in_flight {
-            let is_full = in_flight.kind == RequestKind::Full;
             if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                entry.clear_in_flight_for(key, in_flight.kind);
-                entry.failed_peers.insert(key);
-                if is_full {
-                    entry.state = FetchState::NeedTargets { in_flight: None };
-                }
+                entry.record_request_failure(key, in_flight.kind, false);
             }
             let _ = self
                 .peers
-                .record_penalty(key, ProofFailureReason::Disconnected, is_full, now);
+                .record_penalty(key, ProofFailureReason::Disconnected, false, now);
             step.failures.push(ProofFailureEvent {
                 peer: key.addr(),
                 height: in_flight.height,
@@ -1092,17 +1099,12 @@ impl UtreexoClient {
             let Some(in_flight) = peer.in_flight.remove(&block_hash) else {
                 continue;
             };
-            let is_full = in_flight.kind == RequestKind::Full;
             if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                entry.clear_in_flight_for(peer_key, in_flight.kind);
-                entry.failed_peers.insert(peer_key);
-                if is_full {
-                    entry.state = FetchState::NeedTargets { in_flight: None };
-                }
+                entry.record_request_failure(peer_key, in_flight.kind, false);
             }
             let should_rotate =
                 self.peers
-                    .record_penalty(peer_key, ProofFailureReason::Timeout, is_full, now);
+                    .record_penalty(peer_key, ProofFailureReason::Timeout, false, now);
             if should_rotate {
                 rotated.insert(peer_key);
             }
@@ -1142,13 +1144,7 @@ impl UtreexoClient {
             };
             let is_full = in_flight.kind == RequestKind::Full;
             if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                entry.clear_in_flight_for(peer_key, in_flight.kind);
-                if is_full {
-                    entry.full_failed_peers.insert(peer_key);
-                    entry.state = FetchState::NeedTargets { in_flight: None };
-                } else {
-                    entry.failed_peers.insert(peer_key);
-                }
+                entry.record_request_failure(peer_key, in_flight.kind, is_full);
             }
             let should_rotate =
                 self.peers
@@ -1183,16 +1179,9 @@ impl UtreexoClient {
             step.next_deadline = self.next_deadline();
             return step;
         };
-        let mut had_in_flight = false;
         for (_, in_flight) in removed.in_flight {
-            had_in_flight = true;
-            let is_full = in_flight.kind == RequestKind::Full;
             if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                entry.clear_in_flight_for(peer_key, in_flight.kind);
-                entry.failed_peers.insert(peer_key);
-                if is_full {
-                    entry.state = FetchState::NeedTargets { in_flight: None };
-                }
+                entry.record_request_failure(peer_key, in_flight.kind, false);
             }
             step.failures.push(ProofFailureEvent {
                 peer: peer_key.addr(),
@@ -1204,9 +1193,7 @@ impl UtreexoClient {
         let _ = self
             .peers
             .record_penalty(peer_key, ProofFailureReason::MalformedReply, false, now);
-        if had_in_flight || self.peers.history.contains_key(&peer_key) {
-            step.disconnect_peers.push(peer_key.addr());
-        }
+        step.disconnect_peers.push(peer_key.addr());
         step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
         step.next_deadline = self.next_deadline();
         self.assert_invariants();
@@ -1235,7 +1222,6 @@ impl UtreexoClient {
         };
 
         let height = in_flight.height;
-        let is_full = in_flight.kind == RequestKind::Full;
         let part_limit = self.effective_part_payload_limit();
         let Some(entry) = self.queue.get_mut(&height) else {
             step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
@@ -1268,16 +1254,14 @@ impl UtreexoClient {
         let mut rotated = std::collections::BTreeSet::new();
         match failure_reason {
             Ok(()) => {
-                self.peers.mark_verified(peer_key);
                 self.drain_ready_blocks(now, &mut step, &mut rotated);
+                if !rotated.contains(&peer_key) {
+                    self.peers.mark_verified(peer_key);
+                }
             }
             Err(reason) => {
-                entry.clear_in_flight_for(peer_key, in_flight.kind);
-                entry.failed_peers.insert(peer_key);
-                if is_full {
-                    entry.state = FetchState::NeedTargets { in_flight: None };
-                }
-                let should_rotate = self.peers.record_penalty(peer_key, reason, is_full, now);
+                entry.record_request_failure(peer_key, in_flight.kind, false);
+                let should_rotate = self.peers.record_penalty(peer_key, reason, false, now);
                 if should_rotate {
                     rotated.insert(peer_key);
                 }
@@ -1381,13 +1365,8 @@ impl UtreexoClient {
                 continue;
             };
             for (_, in_flight) in removed.in_flight {
-                let is_full = in_flight.kind == RequestKind::Full;
                 if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                    entry.clear_in_flight_for(peer_key, in_flight.kind);
-                    entry.failed_peers.insert(peer_key);
-                    if is_full {
-                        entry.state = FetchState::NeedTargets { in_flight: None };
-                    }
+                    entry.record_request_failure(peer_key, in_flight.kind, false);
                 }
                 step.failures.push(ProofFailureEvent {
                     peer: peer_key.addr(),
@@ -1454,9 +1433,6 @@ fn handle_targets_uproof(
     reply: &crate::protocol::UtreexoProofMessage,
     part_payload_limit: usize,
 ) -> Result<(), ProofFailureReason> {
-    if !reply.proof_hashes().is_empty() || !reply.leaf_data().is_empty() {
-        return Err(ProofFailureReason::MalformedReply);
-    }
     let total_proof_hashes = validate_targets_and_expected_hashes(
         reply.targets(),
         entry.block.spent_leaf_hashes.len(),
@@ -1532,7 +1508,10 @@ fn handle_chunk_uproof(
         else {
             unreachable!("state was PartialChunks");
         };
-        let block_proof = done_chunks.assembler.finish().map_err(map_assembly_error)?;
+        let block_proof = done_chunks
+            .assembler
+            .finish()
+            .expect("all partial chunks validated and assembled");
         entry.state = FetchState::Ready(block_proof);
     }
     Ok(())
@@ -1881,21 +1860,15 @@ where
                 std::task::Poll::Ready(Err(_)) => return Err(()),
             }
         }
-        if !self.write_buf.is_empty() {
-            self.write_buf.clear();
-            self.write_offset = 0;
-            match tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.stream), cx) {
-                std::task::Poll::Pending | std::task::Poll::Ready(Ok(())) => {}
-                std::task::Poll::Ready(Err(_)) => return Err(()),
-            }
+        self.write_buf.clear();
+        self.write_offset = 0;
+        match tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.stream), cx) {
+            std::task::Poll::Pending | std::task::Poll::Ready(Ok(())) => Ok(()),
+            std::task::Poll::Ready(Err(_)) => Err(()),
         }
-        Ok(())
     }
 
     fn poll_io(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<PeerIoEvent> {
-        if self.poll_flush_writes(cx).is_err() {
-            return std::task::Poll::Ready(PeerIoEvent::Disconnected { peer: self.addr });
-        }
         loop {
             match self.framing.poll_read_message(&mut self.stream, cx) {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
@@ -1989,7 +1962,10 @@ where
         }
 
         if remaining_blocks.is_empty() && client.queued_blocks_len() == 0 {
-            break;
+            if let Some(metrics) = metrics {
+                metrics.set_utreexo_blocks_waiting_proof(0);
+            }
+            return Ok(report);
         }
 
         let now = std::time::Instant::now();
@@ -2010,10 +1986,6 @@ where
                     &mut on_failure,
                 );
             }
-        }
-
-        if client.queued_blocks_len() == 0 && remaining_blocks.is_empty() {
-            break;
         }
 
         let Some(deadline) = client.next_deadline() else {
@@ -2065,13 +2037,7 @@ where
         );
     }
 
-    if !remaining_blocks.is_empty() || client.queued_blocks_len() > 0 {
-        return Err(SyncError::StepLimitExceeded);
-    }
-    if let Some(metrics) = metrics {
-        metrics.set_utreexo_blocks_waiting_proof(0);
-    }
-    Ok(report)
+    Err(SyncError::StepLimitExceeded)
 }
 
 fn record_step<S>(
@@ -2663,6 +2629,7 @@ mod tests {
                 line.contains("level=warn event=proof_failed")
                     && line.contains("height=978274")
                     && line.contains(BLOCK_978274_HASH)
+                    && (line.contains("reason=disconnected") || line.contains("reason=notfound"))
             }));
 
             castor_task.await.unwrap();
@@ -2928,9 +2895,48 @@ mod tests {
                 now,
             )
             .unwrap();
+        assert_eq!(client.connected_peers_len(), 1);
         assert_eq!(
             client.peer_claim(fake_peer),
             Some(super::ServiceClaim::Claimed)
+        );
+        assert_eq!(
+            super::PeerRejectReason::AllServiceBits.to_string(),
+            "peer advertises all service bits (0xffffffffffffffff)"
+        );
+        assert_eq!(
+            super::PeerRejectReason::MissingUtreexoService.to_string(),
+            "peer does not advertise utreexo service bit"
+        );
+        assert_eq!(
+            super::PeerRejectReason::AlreadyConnected.to_string(),
+            "peer is already connected"
+        );
+        assert_eq!(
+            super::PeerRejectReason::PoolFull.to_string(),
+            "utreexo peer pool is full"
+        );
+        assert_eq!(
+            super::PeerRejectReason::InCooldown.to_string(),
+            "peer is in rotation cooldown"
+        );
+        assert_eq!(super::ProofFailureReason::NotFound.to_string(), "notfound");
+        assert_eq!(
+            super::ProofFailureReason::Disconnected.to_string(),
+            "disconnected"
+        );
+        assert_eq!(super::ProofFailureReason::Timeout.to_string(), "timeout");
+        assert_eq!(
+            super::ProofFailureReason::MalformedReply.to_string(),
+            "malformed_reply"
+        );
+        assert_eq!(
+            super::ProofFailureReason::InvalidProof.to_string(),
+            "invalid_proof"
+        );
+        assert_eq!(
+            super::ProofFailureReason::AssemblyConflict.to_string(),
+            "assembly_conflict"
         );
 
         client.enqueue_block(blocks[0].clone()).unwrap();
@@ -3089,6 +3095,10 @@ mod tests {
         let reqs_h4 = client.next_requests(t1);
         assert_eq!(reqs_h4.len(), 1);
         assert_eq!(reqs_h4[0].height, 4);
+        assert_eq!(client.next_deadline(), Some(t1 + config.proof_timeout));
+        let early_timeout =
+            client.on_timeout(t1 + config.proof_timeout - std::time::Duration::from_millis(1));
+        assert!(early_timeout.failures.is_empty());
         let timeout_step = client.on_timeout(t1 + config.proof_timeout);
         assert_eq!(timeout_step.failures.len(), 1);
         assert_eq!(
@@ -3300,6 +3310,10 @@ mod tests {
         let bad_step = client.on_uproof(bad_peer, corrupt_msg, now);
         assert!(bad_step.connected_blocks.is_empty());
         assert_eq!(bad_step.disconnect_peers, vec![bad_peer]);
+        assert_eq!(
+            client.peer_claim(bad_peer),
+            Some(super::ServiceClaim::Refuted)
+        );
         assert!(bad_step.failures.iter().any(|f| {
             f.peer == bad_peer
                 && f.height == 1
@@ -3725,6 +3739,587 @@ mod tests {
 
             v1_task.await.unwrap().unwrap();
             v2_task.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn peer_history_evicts_oldest_disconnected_peer_and_preserves_connected_peers() {
+        let (initial_stump, _, blocks, _) = build_small_chain(1);
+        let now = std::time::Instant::now();
+        let mut client =
+            super::UtreexoClient::new(initial_stump, 1, super::UtreexoClientConfig::default());
+
+        let pinned = std::net::SocketAddr::from(([198, 51, 100, 1], 8333));
+        let evicted = std::net::SocketAddr::from(([198, 51, 100, 2], 8333));
+        client
+            .add_peer(
+                pinned,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        client
+            .add_peer(
+                evicted,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        client.enqueue_block(blocks[0].clone()).unwrap();
+        let reqs = client.next_requests(now);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].peer, pinned);
+        let _ = client.on_malformed_reply(evicted, now);
+        assert_eq!(
+            client.peer_claim(evicted),
+            Some(super::ServiceClaim::Refuted)
+        );
+        assert_eq!(
+            client.add_peer(
+                evicted,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now + std::time::Duration::from_secs(1),
+            ),
+            Err(super::PeerRejectReason::InCooldown)
+        );
+
+        for index in 2..super::PEER_HISTORY_MAX {
+            let port = u16::try_from(10_000 + index).unwrap();
+            let peer = std::net::SocketAddr::from(([198, 51, 100, 3], port));
+            client
+                .add_peer(
+                    peer,
+                    utreexo_services(),
+                    crate::transport::WireVersion::V1,
+                    now,
+                )
+                .unwrap();
+            client.remove_peer(peer, now);
+        }
+        assert_eq!(
+            client.peer_claim(evicted),
+            Some(super::ServiceClaim::Refuted)
+        );
+
+        let overflow_peer = std::net::SocketAddr::from(([198, 51, 100, 4], 9000));
+        client
+            .add_peer(
+                overflow_peer,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        client.remove_peer(overflow_peer, now);
+
+        assert_eq!(client.peer_claim(evicted), None);
+        assert_eq!(
+            client.peer_claim(pinned),
+            Some(super::ServiceClaim::Claimed)
+        );
+        assert_eq!(client.connected_peers_len(), 1);
+    }
+
+    #[test]
+    fn claimed_peer_notfound_on_full_is_unpenalized_while_partial_notfound_rotates_out() {
+        let (initial_stump, _, blocks, _) = build_small_chain(3);
+        let now = std::time::Instant::now();
+        let config = super::UtreexoClientConfig {
+            rotation_score_threshold: 3,
+            ..super::UtreexoClientConfig::default()
+        };
+        let mut client = super::UtreexoClient::new(initial_stump, 1, config);
+        let peer = peer_addr(50, 8333);
+        client
+            .add_peer(
+                peer,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+
+        for block in &blocks {
+            client.enqueue_block(block.clone()).unwrap();
+        }
+        let full_reqs = client.next_requests(now);
+        assert_eq!(full_reqs.len(), 3);
+        for req in &full_reqs {
+            let nf = crate::protocol::NotFound::utreexo_proof(req.request.block_hash());
+            let step = client.on_notfound(peer, &nf, now);
+            assert!(step.disconnect_peers.is_empty());
+        }
+        assert_eq!(client.peer_failure_score(peer), Some(0));
+        assert_eq!(client.peer_claim(peer), Some(super::ServiceClaim::Claimed));
+
+        let partial_reqs = client.next_requests(now);
+        assert_eq!(partial_reqs.len(), 3);
+        for (idx, req) in partial_reqs.iter().enumerate() {
+            let nf = crate::protocol::NotFound::utreexo_proof(req.request.block_hash());
+            let step = client.on_notfound(peer, &nf, now);
+            let expected_score = u32::try_from(idx + 1).unwrap();
+            assert_eq!(client.peer_failure_score(peer), Some(expected_score));
+            if idx < 2 {
+                assert!(step.disconnect_peers.is_empty());
+                assert_eq!(client.connected_peers_len(), 1);
+            } else {
+                assert_eq!(step.disconnect_peers, vec![peer]);
+                assert_eq!(client.connected_peers_len(), 0);
+                assert_eq!(client.peer_claim(peer), Some(super::ServiceClaim::Refuted));
+            }
+        }
+    }
+
+    #[test]
+    fn select_peer_prefers_verified_higher_key_and_retries_failed_hash_and_leaf_chunks() {
+        let rows = 16u8;
+        let num_leaves = 1u64 << rows;
+        let targets_count = 64usize;
+        let sorted_targets: Vec<u64> = (0..targets_count).map(|i| (i as u64) * 512 + 3).collect();
+        let spent_hashes: Vec<crate::utreexo::Hash> = sorted_targets
+            .iter()
+            .map(|&pos| deterministic_hash(0x55, pos))
+            .collect();
+        let (root_hash, proof_hashes) =
+            synthesize_subtree_root_and_proof_hashes(rows, rows, &sorted_targets, &spent_hashes);
+        let initial_stump =
+            crate::utreexo::Stump::from_parts(vec![Some(root_hash)], num_leaves).unwrap();
+        let hash = block_hash(888);
+        let leaf_data: Vec<crate::protocol::CompactLeafData> = (0..targets_count)
+            .map(|i| {
+                crate::protocol::CompactLeafData::new(
+                    200 + u32::try_from(i).unwrap(),
+                    i == 0,
+                    crate::transaction::Amount::from_satoshis(5_000 + i as i64).unwrap(),
+                    crate::protocol::CompactScriptPubKey::WitnessV0PubKeyHash,
+                )
+            })
+            .collect();
+        let proof =
+            crate::utreexo_bridge::BlockProof::new(hash, sorted_targets, proof_hashes, leaf_data)
+                .unwrap();
+        let pending =
+            super::PendingBlock::new(1, hash, spent_hashes, vec![deterministic_hash(0x56, 0)])
+                .with_estimated_proof_bytes(super::PART_PAYLOAD_LIMIT_MIN + 1);
+        let mut expected_stump = initial_stump.clone();
+        super::apply_block_proof(&mut expected_stump, &proof, &pending).unwrap();
+
+        let mut store = crate::utreexo_bridge::ProofStore::new();
+        store.insert(1, proof);
+        store.set_bridge_tip(Some(1));
+
+        let now = std::time::Instant::now();
+        let mut client = super::UtreexoClient::new(
+            initial_stump,
+            1,
+            super::UtreexoClientConfig {
+                part_payload_limit_override: Some(super::PART_PAYLOAD_LIMIT_MIN),
+                ..super::UtreexoClientConfig::default()
+            },
+        );
+        let low_claimed = peer_addr(60, 8333);
+        let high_verified = peer_addr(61, 8333);
+        client
+            .add_peer(
+                high_verified,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        client.enqueue_block(pending).unwrap();
+        let target_reqs = client.next_requests(now);
+        assert_eq!(target_reqs.len(), 1);
+        assert_eq!(target_reqs[0].peer, high_verified);
+        let crate::utreexo_bridge::BridgeReply::Proof(targets_reply) =
+            crate::utreexo_bridge::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V1,
+                &target_reqs[0].request,
+            )
+        else {
+            panic!("expected targets");
+        };
+        client.on_uproof(high_verified, targets_reply, now);
+        assert_eq!(
+            client.peer_claim(high_verified),
+            Some(super::ServiceClaim::Verified)
+        );
+
+        client
+            .add_peer(
+                low_claimed,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        let chunk_reqs = client.next_requests(now);
+        assert_eq!(chunk_reqs.len(), 2);
+        assert_eq!(chunk_reqs[0].peer, high_verified);
+        assert_eq!(chunk_reqs[1].peer, low_claimed);
+        assert!(!chunk_reqs[1].request.proof_bitmap().is_empty());
+
+        let drop_step = client.remove_peer(low_claimed, now);
+        assert_eq!(drop_step.failures.len(), 1);
+        assert_eq!(
+            drop_step.failures[0].reason,
+            super::ProofFailureReason::Disconnected
+        );
+
+        let crate::utreexo_bridge::BridgeReply::Proof(first_chunk_reply) =
+            crate::utreexo_bridge::serve_getuproof(
+                &store,
+                crate::transport::WireVersion::V1,
+                &chunk_reqs[0].request,
+            )
+        else {
+            panic!("expected proof hash chunk");
+        };
+        client.on_uproof(high_verified, first_chunk_reply, now);
+
+        let leaf_flaky = peer_addr(62, 8333);
+        client
+            .add_peer(
+                leaf_flaky,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        let mut failed_leaf_once = false;
+        for _ in 0..256 {
+            let outbound = client.next_requests(now);
+            if outbound.is_empty() {
+                break;
+            }
+            for req in outbound {
+                if !failed_leaf_once
+                    && req.peer == leaf_flaky
+                    && !req.request.leaf_bitmap().is_empty()
+                {
+                    failed_leaf_once = true;
+                    let nf = crate::protocol::NotFound::utreexo_proof(req.request.block_hash());
+                    let step = client.on_notfound(leaf_flaky, &nf, now);
+                    assert_eq!(step.failures.len(), 1);
+                    continue;
+                }
+                let crate::utreexo_bridge::BridgeReply::Proof(msg) =
+                    crate::utreexo_bridge::serve_getuproof(
+                        &store,
+                        crate::transport::WireVersion::V1,
+                        &req.request,
+                    )
+                else {
+                    panic!("expected chunk proof");
+                };
+                client.on_uproof(req.peer, msg, now);
+            }
+        }
+        assert!(failed_leaf_once);
+        assert_eq!(client.stump(), &expected_stump);
+        assert_eq!(client.blocks_waiting_on_proof(), 0);
+    }
+
+    #[test]
+    fn enqueue_block_and_targets_reply_enforce_bounds_and_one_leaf_forest() {
+        let leaf0 = deterministic_hash(0x90, 0);
+        let one_leaf_stump = crate::utreexo::Stump::from_parts(vec![Some(leaf0)], 1).unwrap();
+        let now = std::time::Instant::now();
+        let mut client = super::UtreexoClient::new(
+            one_leaf_stump.clone(),
+            1,
+            super::UtreexoClientConfig::default(),
+        );
+        let bad_a = peer_addr(70, 8333);
+        let bad_b = peer_addr(71, 8333);
+        let good = peer_addr(72, 8333);
+        for peer in [bad_a, bad_b, good] {
+            client
+                .add_peer(
+                    peer,
+                    utreexo_services(),
+                    crate::transport::WireVersion::V1,
+                    now,
+                )
+                .unwrap();
+        }
+
+        let too_many_spent = vec![leaf0; crate::utreexo::PROOF_TARGETS_MAX + 2];
+        assert_eq!(
+            client.enqueue_block(super::PendingBlock::new(
+                1,
+                block_hash(901),
+                too_many_spent,
+                Vec::new(),
+            )),
+            Err(super::EnqueueError::TooManySpentLeaves {
+                count: crate::utreexo::PROOF_TARGETS_MAX + 2,
+                max: crate::utreexo::PROOF_TARGETS_MAX,
+            })
+        );
+
+        let mut max_client = super::UtreexoClient::new(
+            one_leaf_stump.clone(),
+            1,
+            super::UtreexoClientConfig::default(),
+        );
+        assert_eq!(
+            max_client.enqueue_block(
+                super::PendingBlock::new(
+                    1,
+                    block_hash(902),
+                    vec![leaf0; crate::utreexo::PROOF_TARGETS_MAX],
+                    Vec::new(),
+                )
+                .with_estimated_proof_bytes(super::PART_PAYLOAD_LIMIT_DEFAULT),
+            ),
+            Ok(())
+        );
+        max_client
+            .add_peer(
+                good,
+                utreexo_services(),
+                crate::transport::WireVersion::V1,
+                now,
+            )
+            .unwrap();
+        let exact_limit_reqs = max_client.next_requests(now);
+        assert_eq!(exact_limit_reqs.len(), 1);
+        assert_eq!(
+            exact_limit_reqs[0].request.request_mask(),
+            crate::protocol::GETUPROOF_MASK_ALL
+        );
+
+        let hash_1 = block_hash(903);
+        let leaf_data_1 = crate::protocol::CompactLeafData::new(
+            1,
+            true,
+            crate::transaction::Amount::from_satoshis(50_000).unwrap(),
+            crate::protocol::CompactScriptPubKey::WitnessV0PubKeyHash,
+        );
+        let added_1 = vec![deterministic_hash(0x91, 1)];
+        let pending_1 = super::PendingBlock::new(1, hash_1, vec![leaf0], added_1)
+            .with_estimated_proof_bytes(super::PART_PAYLOAD_LIMIT_DEFAULT + 1);
+        client.enqueue_block(pending_1.clone()).unwrap();
+
+        let req_a = client.next_requests(now);
+        assert_eq!(req_a.len(), 1);
+        assert_eq!(req_a[0].peer, bad_a);
+        assert_eq!(
+            req_a[0].request.request_mask(),
+            crate::protocol::GETUPROOF_MASK_TARGETS
+        );
+        let extra_hash_reply =
+            crate::protocol::UtreexoProofMessage::new(hash_1, vec![leaf0], vec![0], Vec::new())
+                .unwrap();
+        let step_a = client.on_uproof(bad_a, extra_hash_reply, now);
+        assert_eq!(step_a.failures.len(), 1);
+        assert_eq!(
+            step_a.failures[0].reason,
+            super::ProofFailureReason::MalformedReply
+        );
+
+        let req_b = client.next_requests(now);
+        assert_eq!(req_b.len(), 1);
+        assert_eq!(req_b[0].peer, bad_b);
+        let extra_leaf_reply = crate::protocol::UtreexoProofMessage::new(
+            hash_1,
+            Vec::new(),
+            vec![0],
+            vec![leaf_data_1.clone()],
+        )
+        .unwrap();
+        let step_b = client.on_uproof(bad_b, extra_leaf_reply, now);
+        assert_eq!(step_b.failures.len(), 1);
+        assert_eq!(
+            step_b.failures[0].reason,
+            super::ProofFailureReason::MalformedReply
+        );
+
+        let req_good = client.next_requests(now);
+        assert_eq!(req_good.len(), 1);
+        assert_eq!(req_good[0].peer, good);
+        let targets_only =
+            crate::protocol::UtreexoProofMessage::new(hash_1, Vec::new(), vec![0], Vec::new())
+                .unwrap();
+        let step_targets = client.on_uproof(good, targets_only, now);
+        assert!(step_targets.failures.is_empty());
+        assert!(step_targets.connected_blocks.is_empty());
+
+        let leaf_req = client.next_requests(now);
+        assert_eq!(leaf_req.len(), 1);
+        assert_eq!(leaf_req[0].peer, good);
+        assert!(!leaf_req[0].request.leaf_bitmap().is_empty());
+        let leaf_only = crate::protocol::UtreexoProofMessage::new(
+            hash_1,
+            Vec::new(),
+            Vec::new(),
+            vec![leaf_data_1.clone()],
+        )
+        .unwrap();
+        let step_done = client.on_uproof(good, leaf_only, now);
+        assert_eq!(step_done.connected_blocks.len(), 1);
+        assert_eq!(client.blocks_waiting_on_proof(), 0);
+
+        let proof_1 =
+            crate::utreexo_bridge::BlockProof::new(hash_1, vec![0], Vec::new(), vec![leaf_data_1])
+                .unwrap();
+        let mut expected_stump = one_leaf_stump;
+        super::apply_block_proof(&mut expected_stump, &proof_1, &pending_1).unwrap();
+        assert_eq!(client.stump(), &expected_stump);
+    }
+
+    #[test]
+    fn v1_bridge_notfound_on_oversized_block_978274_recovers_in_parts_over_same_tcp_connection() {
+        let (initial_stump, expected_stump, blocks, store) = build_978273_to_978275_chain();
+        let network = crate::chainparams::Network::Mainnet;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bridge_store = store.clone();
+            let server_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                crate::utreexo_bridge::serve_connection(
+                    stream,
+                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    &bridge_store,
+                )
+                .await
+            });
+
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut client = super::UtreexoClient::new(
+                initial_stump,
+                BLOCK_978273_HEIGHT,
+                super::UtreexoClientConfig::default(),
+            );
+            let report = super::sync_blocks_over_network(
+                &mut client,
+                vec![super::PeerConnection {
+                    addr,
+                    services: utreexo_services(),
+                    framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    stream,
+                }],
+                blocks,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.connected_blocks.len(), 3);
+            assert_eq!(client.stump(), &expected_stump);
+            assert!(report.failures.iter().any(|f| {
+                f.peer == addr
+                    && f.height == BLOCK_978274_HEIGHT
+                    && f.reason == super::ProofFailureReason::NotFound
+            }));
+            assert!(report.disconnected_peers.is_empty());
+            server_task.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn malformed_tcp_reply_evicts_bad_peer_and_syncs_more_than_window_blocks() {
+        let block_count = u32::try_from(super::IN_FLIGHT_BLOCKS_MAX + 2).unwrap();
+        let (initial_stump, expected_stump, blocks, store) = build_small_chain(block_count);
+        let network = crate::chainparams::Network::Regtest;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bad_addr = bad_listener.local_addr().unwrap();
+            let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let good_addr = good_listener.local_addr().unwrap();
+
+            let bad_task = tokio::spawn(async move {
+                let (mut stream, _) = bad_listener.accept().await.unwrap();
+                let mut framing = super::ClientPeerFraming::V1 {
+                    network,
+                    frame: super::V1PartialFrame::new(),
+                };
+                if let Ok(Some(_)) = framing.read_message(&mut stream).await {
+                    let garbage = crate::transport::encode(
+                        network,
+                        crate::protocol::UPROOF,
+                        &[0xff, 0xfe, 0xfd],
+                    );
+                    let _ = stream.write_all(&garbage).await;
+                    let _ = stream.flush().await;
+                }
+            });
+
+            let good_store = store.clone();
+            let good_task = tokio::spawn(async move {
+                let (stream, _) = good_listener.accept().await.unwrap();
+                crate::utreexo_bridge::serve_connection(
+                    stream,
+                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    &good_store,
+                )
+                .await
+            });
+
+            let bad_stream = tokio::net::TcpStream::connect(bad_addr).await.unwrap();
+            let good_stream = tokio::net::TcpStream::connect(good_addr).await.unwrap();
+
+            let mut client =
+                super::UtreexoClient::new(initial_stump, 1, super::UtreexoClientConfig::default());
+            let report = super::sync_blocks_over_network(
+                &mut client,
+                vec![
+                    super::PeerConnection {
+                        addr: bad_addr,
+                        services: utreexo_services(),
+                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        stream: bad_stream,
+                    },
+                    super::PeerConnection {
+                        addr: good_addr,
+                        services: utreexo_services(),
+                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        stream: good_stream,
+                    },
+                ],
+                blocks,
+                None,
+                |_| {},
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.connected_blocks.len(), block_count as usize);
+            assert_eq!(client.stump(), &expected_stump);
+            assert!(report.failures.iter().any(|f| {
+                f.peer == bad_addr && f.reason == super::ProofFailureReason::MalformedReply
+            }));
+            assert!(report.disconnected_peers.contains(&bad_addr));
+            assert_eq!(
+                client.peer_claim(bad_addr),
+                Some(super::ServiceClaim::Refuted)
+            );
+            assert_eq!(
+                client.peer_claim(good_addr),
+                Some(super::ServiceClaim::Verified)
+            );
+
+            bad_task.await.unwrap();
+            good_task.await.unwrap().unwrap();
         });
     }
 }

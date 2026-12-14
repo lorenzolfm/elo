@@ -7694,9 +7694,23 @@ mod tests {
     #[test]
     fn expected_proof_hashes_matches_prove_across_forest_shapes() {
         assert_eq!(super::expected_proof_hashes(0, &[]), Ok(0));
+        assert_eq!(super::expected_proof_hashes(super::LEAVES_MAX, &[]), Ok(0));
         assert_eq!(
             super::expected_proof_hashes(super::LEAVES_MAX + 1, &[]),
             Err(super::Error::ForestFull)
+        );
+        let max_targets: Vec<u64> = (0..super::PROOF_TARGETS_MAX as u64).collect();
+        assert_eq!(
+            super::expected_proof_hashes(super::PROOF_TARGETS_MAX as u64, &max_targets),
+            Ok(0)
+        );
+        let over_max_targets = vec![0u64; super::PROOF_TARGETS_MAX + 2];
+        assert_eq!(
+            super::expected_proof_hashes(super::PROOF_TARGETS_MAX as u64, &over_max_targets),
+            Err(super::Error::TooManyTargets {
+                count: super::PROOF_TARGETS_MAX + 2,
+                max: super::PROOF_TARGETS_MAX,
+            })
         );
         assert_eq!(
             super::expected_proof_hashes(8, &[3, 3]),
