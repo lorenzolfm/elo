@@ -4043,7 +4043,7 @@ impl HeaderStore {
         Ok(())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by HeaderStore tests"))]
+    #[cfg(test)]
     pub(crate) fn append_blocks(
         &mut self,
         records: &[BlockRecord<'_>],
@@ -4446,7 +4446,7 @@ impl HeaderStore {
         )
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by HeaderStore tests"))]
+    #[cfg(test)]
     pub(crate) fn truncate_blocks_to(&mut self, target_height: usize) -> Result<(), StorageError> {
         self.ensure_healthy()?;
         assert!(target_height <= self.blocks_height());
