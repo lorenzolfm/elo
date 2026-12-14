@@ -5,6 +5,7 @@
   --surface-alt: #efece4;
   --border: #dcd8ce;
   --border-strong: #787164;
+  --border-control: #7e796d;
   --ink: #161513;
   --ink-muted: #524f47;
   --accent: #9e4708;
@@ -17,6 +18,7 @@
   --code-surface: #201f1c;
   --code-border: #757166;
   --code-btn-border: #7c786e;
+  --code-stroke: #78756c;
   --code-ink: #f2f0ea;
   --code-muted: #a8a49a;
   --code-accent: #f09a29;
@@ -44,6 +46,7 @@
     --surface-alt: #141412;
     --border: #2a2924;
     --border-strong: #737066;
+    --border-control: #726f66;
     --ink: #f2f0ea;
     --ink-muted: #a8a49a;
     --accent: #f09a29;
@@ -56,6 +59,7 @@
     --code-surface: #141411;
     --code-border: #737066;
     --code-btn-border: #78746a;
+    --code-stroke: #757269;
     --code-ink: #f2f0ea;
     --code-muted: #9c988e;
     --code-accent: #f09a29;
@@ -358,7 +362,7 @@ h3 code {
 .btn-secondary {
   background: var(--surface);
   color: var(--ink);
-  border-color: var(--border-strong);
+  border-color: var(--border-control);
 }
 
 .btn-secondary:hover {
@@ -445,14 +449,14 @@ h3 code {
 }
 
 .pipe-line-muted {
-  stroke: var(--code-border);
+  stroke: var(--code-stroke);
   stroke-width: 1.5;
   stroke-dasharray: 4 3;
 }
 
 .pipe-node rect {
   fill: var(--code-surface);
-  stroke: var(--code-border);
+  stroke: var(--code-stroke);
   stroke-width: 1.25;
 }
 
@@ -462,7 +466,7 @@ h3 code {
 
 .pipe-pill rect {
   fill: #1b1a17;
-  stroke: var(--code-border);
+  stroke: var(--code-stroke);
   stroke-width: 1;
 }
 
