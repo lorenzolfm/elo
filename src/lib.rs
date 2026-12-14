@@ -39,6 +39,7 @@ mod transaction;
 mod transport;
 mod utreexo;
 mod utreexo_bridge;
+mod utreexo_client;
 mod utreexo_forest;
 mod utxo;
 mod utxo_forest;

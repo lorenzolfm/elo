@@ -3,6 +3,8 @@ use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
 use std::os::unix::fs::OpenOptionsExt;
 
+pub use crate::http::Failure;
+
 const COOKIE_USER: &str = "__cookie__";
 
 const COOKIE_SECRET_BYTES: usize = 32;
@@ -508,7 +510,11 @@ impl Server {
         crate::http::listen(address)
     }
 
-    pub async fn serve(&self, listener: tokio::net::TcpListener) {
+    pub async fn serve<E>(
+        &self,
+        listener: tokio::net::TcpListener,
+        failed: impl Fn(Failure) -> Result<(), E>,
+    ) -> Result<(), E> {
         let config = crate::http::Config {
             body_length_max: BODY_LENGTH_MAX,
             exchange_timeout: EXCHANGE_TIMEOUT,
@@ -517,10 +523,10 @@ impl Server {
             listener,
             config,
             |request| self.answer(request),
-            |_| {},
+            failed,
             || self.stop.get(),
         )
-        .await;
+        .await
     }
 
     fn authorized(&self, header: Option<&str>) -> bool {
@@ -991,8 +997,7 @@ impl Server {
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info(crate::net::clock());
-        crate::json::Value::float(crate::pow::difficulty(info.bits))
+        crate::json::Value::float(crate::pow::difficulty(self.chain.tip_bits()))
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -2962,7 +2967,7 @@ mod tests {
                 let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
                 let request = format!(
                     "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
-                     Content-Length: {}\r\n\r\n{body}",
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(request.as_bytes()).await.unwrap();
@@ -2977,7 +2982,7 @@ mod tests {
             assert_eq!(exact_fit.len(), super::BODY_LENGTH_MAX);
             let too_big = format!("{exact_fit} ");
 
-            let serve = server.serve(listener);
+            let serve = server.serve(listener, |_| Ok::<(), ()>(()));
             let client = async {
                 let ok_reply = send(exact_fit).await;
                 assert!(ok_reply.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_reply}");
@@ -3008,7 +3013,9 @@ mod tests {
                 if !client_done && client.as_mut().poll(context).is_ready() {
                     client_done = true;
                 }
-                if !serve_done && serve.as_mut().poll(context).is_ready() {
+                if !serve_done && let std::task::Poll::Ready(result) = serve.as_mut().poll(context)
+                {
+                    result.unwrap();
                     serve_done = true;
                 }
                 if serve_done && client_done {
@@ -3018,6 +3025,117 @@ mod tests {
                 }
             })
             .await;
+        });
+    }
+
+    #[test]
+    fn serve_reports_http_failures() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = temp_cookie("rpc-failures");
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let server = start_server(&chain, path).unwrap();
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let auth = format!(
+                "Basic {}",
+                encode_base64(server.cookie.credentials.as_bytes())
+            );
+            let failures = std::cell::RefCell::new(Vec::new());
+            {
+                let serve = server.serve(listener, |failure| {
+                    failures.borrow_mut().push(failure);
+                    Ok::<(), ()>(())
+                });
+                let client = async {
+                    let reset = tokio::net::TcpStream::connect(address).await.unwrap();
+                    reset.set_zero_linger().unwrap();
+                    drop(reset);
+
+                    let mut idle = Vec::new();
+                    for _ in 0..crate::http::EXCHANGES_MAX {
+                        idle.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                    }
+
+                    let body = r#"{"jsonrpc":"2.0","id":1,"method":"stop","params":[]}"#;
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let request = format!(
+                        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(request.as_bytes()).await.unwrap();
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response).await.unwrap();
+                    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                    assert!(response.contains(super::STOP_RESULT), "{response}");
+                    drop(idle);
+                };
+                let mut serve = std::pin::pin!(serve);
+                let mut client = std::pin::pin!(client);
+                let mut serve_done = false;
+                let mut client_done = false;
+                std::future::poll_fn(|context| {
+                    if !client_done && client.as_mut().poll(context).is_ready() {
+                        client_done = true;
+                    }
+                    if !serve_done && serve.as_mut().poll(context).is_ready() {
+                        serve_done = true;
+                    }
+                    if serve_done && client_done {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
+            let recorded = failures.into_inner();
+            assert!(
+                recorded.contains(&super::Failure::Io),
+                "expected Io failure in {recorded:?}"
+            );
+            assert!(
+                recorded.contains(&super::Failure::Evicted),
+                "expected Evicted failure in {recorded:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn serve_propagates_failure_callback_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = temp_cookie("rpc-failure-err");
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let server = start_server(&chain, path).unwrap();
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let serve = server.serve(listener, Err);
+            let client = async {
+                let reset = tokio::net::TcpStream::connect(address).await.unwrap();
+                reset.set_zero_linger().unwrap();
+                drop(reset);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut client = std::pin::pin!(client);
+            let mut client_done = false;
+            let result = std::future::poll_fn(|context| {
+                if !client_done && client.as_mut().poll(context).is_ready() {
+                    client_done = true;
+                }
+                serve.as_mut().poll(context)
+            })
+            .await;
+            assert_eq!(result, Err(super::Failure::Io));
         });
     }
 
@@ -3512,9 +3630,18 @@ mod tests {
         assert_eq!(field(&tips[1], "branchlen").as_i64(), Some(0));
         assert_eq!(field(&tips[1], "status").as_str(), Some("active"));
 
+        let diff_ahead_reply =
+            call(r#"{"jsonrpc":"2.0","id":4,"method":"getdifficulty","params":[]}"#);
+        let diff_ahead: f64 = match field(&diff_ahead_reply, "result") {
+            crate::json::Value::Number(number) => number.as_str().parse().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!((diff_ahead - crate::pow::difficulty(block_1.header.bits)).abs() < 1e-24);
+        assert_eq!(chain.view().tip_bits(), block_1.header.bits);
+
         for method in ["getchaintips", "getdifficulty"] {
             let err = call(&format!(
-                r#"{{"jsonrpc":"2.0","id":4,"method":"{method}","params":[1]}}"#
+                r#"{{"jsonrpc":"2.0","id":5,"method":"{method}","params":[1]}}"#
             ));
             assert_eq!(field(field(&err, "error"), "code").as_i64(), Some(-1));
         }
