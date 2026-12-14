@@ -116,7 +116,7 @@ impl Value {
         out
     }
 
-    fn write_to(&self, out: &mut String) {
+    pub(crate) fn write_to(&self, out: &mut String) {
         let mut stack: Vec<WriteFrame<'_>> = Vec::new();
         let mut current = Some(self);
         loop {
