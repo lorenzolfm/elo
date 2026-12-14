@@ -294,8 +294,22 @@ impl AddrBatch {
         self.count > ADDR_COUNT_MAX
     }
 
-    pub(crate) fn message(self) -> crate::transport::Message {
-        let mut payload = Vec::new();
+    pub(crate) const fn format(self) -> crate::addr_relay::AddrFormat {
+        match self.version {
+            AddrVersion::V1 => crate::addr_relay::AddrFormat::V1,
+            AddrVersion::V2 => crate::addr_relay::AddrFormat::V2,
+        }
+    }
+
+    pub(crate) fn payload(self) -> Vec<u8> {
+        let entry_bytes = match self.version {
+            AddrVersion::V1 => 30,
+            AddrVersion::V2 => 13,
+        };
+        let expected_len = crate::serialize::compact_size_length(usize::from(self.count))
+            + usize::from(self.count) * entry_bytes;
+        assert!(expected_len <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
+        let mut payload = Vec::with_capacity(expected_len);
         crate::serialize::write_compact_size(&mut payload, usize::from(self.count));
         for index in 0..self.count {
             let ip = self.ip(index);
@@ -314,6 +328,13 @@ impl AddrBatch {
             }
             payload.extend_from_slice(&ADDR_PORT.to_be_bytes());
         }
+        assert_eq!(payload.len(), expected_len);
+        payload
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message(self) -> crate::transport::Message {
+        let payload = self.payload();
         let msg_type = match self.version {
             AddrVersion::V1 => crate::protocol::ADDR,
             AddrVersion::V2 => crate::protocol::ADDRV2,
@@ -1537,11 +1558,12 @@ impl PeerManager for SimPeerManager {
                         });
                     }
                     SimMessage::Addr(batch) => {
-                        let wire = batch.message();
+                        let payload = batch.payload();
                         self.inner.handle(
                             crate::peer_manager::PeerEvent::AddrMessage {
                                 peer,
-                                message: &wire,
+                                format: batch.format(),
+                                payload: &payload,
                                 now_secs: now.as_secs(),
                             },
                             rng,

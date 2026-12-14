@@ -1,6 +1,5 @@
-pub use crate::addr_relay::AddrError;
+pub use crate::addr_relay::{AddrError, AddrFormat};
 pub use crate::p2p_bounds::PeerId;
-pub use crate::transport::Message;
 
 pub const OUTBOUND_FULL_MAX: usize = 8;
 
@@ -276,7 +275,8 @@ pub enum PeerEvent<'a> {
     },
     AddrMessage {
         peer: PeerId,
-        message: &'a crate::transport::Message,
+        format: AddrFormat,
+        payload: &'a [u8],
         now_secs: u64,
     },
     Misbehavior {
@@ -481,9 +481,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             } => self.on_dial_failed(addr, role, now_secs),
             PeerEvent::AddrMessage {
                 peer,
-                message,
+                format,
+                payload,
                 now_secs,
-            } => self.on_addr_message(peer, message, now_secs, rng, actions),
+            } => self.on_addr_message(peer, format, payload, now_secs, rng, actions),
             PeerEvent::Misbehavior { peer, violation } => {
                 self.on_misbehavior(peer, violation, actions);
             }
@@ -912,19 +913,19 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     fn on_addr_message(
         &mut self,
         peer: PeerId,
-        message: &crate::transport::Message,
+        format: AddrFormat,
+        payload: &[u8],
         now_secs: u64,
         rng: &mut impl crate::addrman::AddrRng,
         actions: &mut Vec<PeerAction>,
     ) {
-        assert!(crate::addr_relay::is_addr(message.msg_type()));
         let Some(active) = self.peers.get_mut(&peer) else {
             return;
         };
         let Some(relay) = active.addr_relay.as_mut() else {
             return;
         };
-        let received = match relay.bucket.receive(message, now_secs) {
+        let received = match relay.bucket.receive_payload(format, payload, now_secs) {
             Ok(received) => received,
             Err(error) => {
                 let removed = self.peers.remove(&peer);
@@ -1287,7 +1288,7 @@ mod tests {
         }
     }
 
-    fn addr_v1_message(addrs: &[std::net::SocketAddr]) -> crate::transport::Message {
+    fn addr_v1_payload(addrs: &[std::net::SocketAddr]) -> Vec<u8> {
         let mut payload = Vec::new();
         crate::serialize::write_compact_size(&mut payload, addrs.len());
         for &addr in addrs {
@@ -1300,11 +1301,7 @@ mod tests {
             payload.extend_from_slice(&ip.octets());
             payload.extend_from_slice(&addr.port().to_be_bytes());
         }
-        let network = crate::chainparams::Network::Regtest;
-        let frame = crate::transport::encode(network, crate::protocol::ADDR, &payload);
-        let (header, rest) = frame.split_first_chunk().unwrap();
-        let header = crate::transport::decode_header(network, header).unwrap();
-        crate::transport::check_payload(header, rest.to_vec()).unwrap()
+        payload
     }
 
     #[test]
@@ -1882,12 +1879,13 @@ mod tests {
                 )
             })
             .collect();
-        let oversized = addr_v1_message(&oversized_addrs);
+        let oversized = addr_v1_payload(&oversized_addrs);
         actions.clear();
         mgr.handle(
             super::PeerEvent::AddrMessage {
                 peer: super::PeerId::new(1),
-                message: &oversized,
+                format: super::AddrFormat::V1,
+                payload: &oversized,
                 now_secs: 103,
             },
             &mut rng,
@@ -2436,12 +2434,13 @@ mod tests {
             );
         }
 
-        let valid_msg = addr_v1_message(&[v4(45, 1, 0, 1, 18444), v4(45, 2, 0, 1, 18444)]);
+        let valid_v1 = addr_v1_payload(&[v4(45, 1, 0, 1, 18444), v4(45, 2, 0, 1, 18444)]);
         actions.clear();
         mgr.handle(
             super::PeerEvent::AddrMessage {
                 peer: super::PeerId::new(1),
-                message: &valid_msg,
+                format: super::AddrFormat::V1,
+                payload: &valid_v1,
                 now_secs: 201,
             },
             &mut rng,
@@ -2451,11 +2450,33 @@ mod tests {
         assert_eq!(mgr.peer(super::PeerId::new(1)).unwrap().addr_accepted(), 2);
         assert!(mgr.addrman().get(v4(45, 1, 0, 1, 18444)).is_some());
 
+        let valid_v2 = crate::addr_relay::encode_v2(&[crate::addr_relay::WireAddr {
+            addr: v4(45, 3, 0, 1, 18444),
+            services: 1,
+            time: 1_700_000_000,
+        }])
+        .unwrap();
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::AddrMessage {
+                peer: super::PeerId::new(1),
+                format: super::AddrFormat::V2,
+                payload: &valid_v2,
+                now_secs: 201,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.peer(super::PeerId::new(1)).unwrap().addr_accepted(), 3);
+        assert!(mgr.addrman().get(v4(45, 3, 0, 1, 18444)).is_some());
+
         actions.clear();
         mgr.handle(
             super::PeerEvent::AddrMessage {
                 peer: super::PeerId::new(2),
-                message: &valid_msg,
+                format: super::AddrFormat::V1,
+                payload: &valid_v1,
                 now_secs: 201,
             },
             &mut rng,
@@ -2468,7 +2489,8 @@ mod tests {
         mgr.handle(
             super::PeerEvent::AddrMessage {
                 peer: super::PeerId::new(999),
-                message: &valid_msg,
+                format: super::AddrFormat::V1,
+                payload: &valid_v1,
                 now_secs: 201,
             },
             &mut rng,
@@ -2487,12 +2509,13 @@ mod tests {
                 )
             })
             .collect();
-        let oversized_msg = addr_v1_message(&oversized_addrs);
+        let oversized_payload = addr_v1_payload(&oversized_addrs);
         actions.clear();
         mgr.handle(
             super::PeerEvent::AddrMessage {
                 peer: super::PeerId::new(1),
-                message: &oversized_msg,
+                format: super::AddrFormat::V1,
+                payload: &oversized_payload,
                 now_secs: 202,
             },
             &mut rng,
@@ -2819,32 +2842,5 @@ mod tests {
             &mut rng,
         ));
         assert_eq!(conn_new_mgr.select_feeler_addr(103, &mut rng), None);
-    }
-
-    #[test]
-    #[should_panic]
-    fn addr_message_rejects_non_addr_message_type() {
-        let mut rng = TestRng::new(61);
-        let addrman = make_addrman(
-            crate::chainparams::Network::Regtest,
-            crate::netgroup::NetGroupManager::disabled(),
-        );
-        let mut mgr =
-            super::PeerManager::new(super::PeerManagerConfig::default_automatic(), addrman);
-        let network = crate::chainparams::Network::Regtest;
-        let frame = crate::transport::encode(network, crate::protocol::PING, &0_u64.to_le_bytes());
-        let (header, rest) = frame.split_first_chunk().unwrap();
-        let header = crate::transport::decode_header(network, header).unwrap();
-        let ping = crate::transport::check_payload(header, rest.to_vec()).unwrap();
-        let mut actions = Vec::new();
-        mgr.handle(
-            super::PeerEvent::AddrMessage {
-                peer: super::PeerId::new(1),
-                message: &ping,
-                now_secs: 100,
-            },
-            &mut rng,
-            &mut actions,
-        );
     }
 }
