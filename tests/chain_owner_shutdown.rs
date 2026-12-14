@@ -186,7 +186,7 @@ fn rpc_post(addr: std::net::SocketAddr, cookie: &str, body: &str) -> std::io::Re
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let auth = encode_base64(cookie.trim().as_bytes());
     let request = format!(
-        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes())?;

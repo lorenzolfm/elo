@@ -956,7 +956,8 @@ mod tests {
 
     async fn http_get(address: std::net::SocketAddr, target: &str) -> String {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let request =
+            format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
@@ -990,7 +991,7 @@ mod tests {
     async fn rpc_post(address: std::net::SocketAddr, auth: &str, body: &str) -> String {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
         let request = format!(
-            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -1194,7 +1195,8 @@ mod tests {
             let meta_latencies = std::cell::RefCell::new(Vec::new());
 
             {
-                let server = rpc_server.serve(rpc_listener);
+                let server =
+                    rpc_server.serve(rpc_listener, |_| Ok::<(), std::convert::Infallible>(()));
                 let work = async {
                     let connect_handle = handle.clone();
                     let connector = async {

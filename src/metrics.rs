@@ -87,6 +87,11 @@ const UTXO_COMPACTION_BYTES: Definition = Definition::counter(
     "The table bytes written by UTXO Coin Forest compactions.",
 );
 
+const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
+    "elo_utreexo_blocks_waiting_proof",
+    "The blocks waiting on a utreexo proof before they can be verified and connected.",
+);
+
 const PEER_STATE: Definition = Definition::gauge(
     "elo_peer_state",
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
@@ -133,6 +138,7 @@ pub struct Metrics {
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
     snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+    utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     reconnects: std::cell::Cell<u64>,
     received: Traffic,
@@ -179,6 +185,7 @@ impl Metrics {
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
             snapshot: None,
+            utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
@@ -200,6 +207,7 @@ impl Metrics {
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
             snapshot: Some(snapshot),
+            utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
@@ -267,6 +275,11 @@ impl Metrics {
             }
         }
         self.progress.set(progress);
+    }
+
+    pub fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
+        let count = u64::try_from(count).expect("usize fits in u64");
+        self.utreexo_blocks_waiting_proof.set(count);
     }
 
     pub fn peer_dial(&self) {
@@ -411,6 +424,8 @@ impl Metrics {
             .sample(forest.flush_bytes_total);
         text.family(UTXO_COMPACTION_BYTES)
             .sample(forest.compaction_bytes_total);
+        text.family(UTREEXO_BLOCKS_WAITING_PROOF)
+            .sample(self.utreexo_blocks_waiting_proof.get());
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -696,6 +711,9 @@ elo_utxo_flush_bytes_total 0
 # HELP elo_utxo_compaction_bytes_total The table bytes written by UTXO Coin Forest compactions.
 # TYPE elo_utxo_compaction_bytes_total counter
 elo_utxo_compaction_bytes_total 0
+# HELP elo_utreexo_blocks_waiting_proof The blocks waiting on a utreexo proof before they can be verified and connected.
+# TYPE elo_utreexo_blocks_waiting_proof gauge
+elo_utreexo_blocks_waiting_proof 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
@@ -1799,6 +1817,28 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 forest.compaction_bytes_total
             )),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn utreexo_blocks_waiting_proof_gauge_updates_and_resets() {
+        let metrics = metrics();
+        assert!(
+            metrics
+                .text()
+                .contains("elo_utreexo_blocks_waiting_proof 0\n")
+        );
+        metrics.set_utreexo_blocks_waiting_proof(7);
+        assert!(
+            metrics
+                .text()
+                .contains("elo_utreexo_blocks_waiting_proof 7\n")
+        );
+        metrics.set_utreexo_blocks_waiting_proof(0);
+        assert!(
+            metrics
+                .text()
+                .contains("elo_utreexo_blocks_waiting_proof 0\n")
         );
     }
 }
