@@ -332,7 +332,7 @@
               <h3>Build &amp; run all CI gates</h3>
             </div>
             <p class="step-desc">Clone the repository, build <code>./result/bin/elo</code>, or run clippy, tests, formatting, comment lint, and fuzz corpus replay.</p>
-            <div class="code-wrap">
+            <div class="code-wrap" data-copy-label="Build and run all CI gates">
               <pre><code>git clone https://github.com/lorenzolfm/elo.git
 cd elo
 nix build
@@ -346,9 +346,19 @@ nix flake check</code></pre>
               <h3>Run the daemon</h3>
             </div>
             <p class="step-desc">Sync from a network&rsquo;s DNS seeds with persistent storage and Prometheus metrics, or point at a local regtest peer with JSON-RPC enabled.</p>
-            <div class="code-wrap">
-              <pre><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet
-./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 regtest 127.0.0.1:18444</code></pre>
+            <div class="code-stack">
+              <div class="code-group">
+                <p class="code-label">Signet</p>
+                <div class="code-wrap" data-copy-label="Run the daemon (signet)">
+                  <pre><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet</code></pre>
+                </div>
+              </div>
+              <div class="code-group">
+                <p class="code-label">Regtest</p>
+                <div class="code-wrap" data-copy-label="Run the daemon (regtest)">
+                  <pre><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 regtest 127.0.0.1:18444</code></pre>
+                </div>
+              </div>
             </div>
           </article>
 
@@ -358,7 +368,7 @@ nix flake check</code></pre>
               <h3>Or run the hardened image</h3>
             </div>
             <p class="step-desc">Build and load the rootless OCI image (UID <code>65534</code>) or pull <code>ghcr.io/lorenzolfm/elo:main</code>.</p>
-            <div class="code-wrap">
+            <div class="code-wrap" data-copy-label="Run the hardened image">
               <pre><code>nix build .#elo-image &amp;&amp; docker load --input result
 docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.0.0.1</code></pre>
             </div>
@@ -370,7 +380,7 @@ docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.
               <h3>Verify reproducibility</h3>
             </div>
             <p class="step-desc">Rebuild the package and its compiled dependencies and fail if the output bytes differ.</p>
-            <div class="code-wrap">
+            <div class="code-wrap" data-copy-label="Verify reproducibility">
               <pre><code>nix build .#elo .#elo.cargoArtifacts
 nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
             </div>
@@ -379,7 +389,9 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
 
         <div class="usage-box">
           <h3>CLI synopsis</h3>
-          <pre><code>elo [--datadir &lt;path&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid=&lt;hash|0&gt;] &lt;mainnet|testnet4|signet|regtest&gt; [&lt;ip|name&gt;[:port]]</code></pre>
+          <div class="code-wrap" data-copy-label="CLI synopsis">
+            <pre><code>elo [--datadir &lt;path&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid=&lt;hash|0&gt;] &lt;mainnet|testnet4|signet|regtest&gt; [&lt;ip|name&gt;[:port]]</code></pre>
+          </div>
           <p class="usage-note">
             IPv6 peers use brackets such as <code>[::1]:8333</code>. <code>regtest</code> has no DNS seeds so it requires a peer; <code>--rpc</code> requires <code>--datadir</code> or <code>--rpc-cookie</code>.
           </p>
