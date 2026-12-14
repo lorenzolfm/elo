@@ -423,7 +423,11 @@ impl Server {
         crate::http::listen(address)
     }
 
-    pub async fn serve(&self, listener: tokio::net::TcpListener, failed: impl Fn(Failure)) {
+    pub async fn serve<E>(
+        &self,
+        listener: tokio::net::TcpListener,
+        failed: impl Fn(Failure) -> Result<(), E>,
+    ) -> Result<(), E> {
         let config = crate::http::Config {
             body_length_max: BODY_LENGTH_MAX,
             exchange_timeout: EXCHANGE_TIMEOUT,
@@ -435,7 +439,7 @@ impl Server {
             failed,
             || self.stop.get(),
         )
-        .await;
+        .await
     }
 
     fn authorized(&self, header: Option<&str>) -> bool {
@@ -2852,7 +2856,7 @@ mod tests {
             assert_eq!(exact_fit.len(), super::BODY_LENGTH_MAX);
             let too_big = format!("{exact_fit} ");
 
-            let serve = server.serve(listener, |_| {});
+            let serve = server.serve(listener, |_| Ok::<(), ()>(()));
             let client = async {
                 let ok_reply = send(exact_fit).await;
                 assert!(ok_reply.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_reply}");
@@ -2883,7 +2887,9 @@ mod tests {
                 if !client_done && client.as_mut().poll(context).is_ready() {
                     client_done = true;
                 }
-                if !serve_done && serve.as_mut().poll(context).is_ready() {
+                if !serve_done && let std::task::Poll::Ready(result) = serve.as_mut().poll(context)
+                {
+                    result.unwrap();
                     serve_done = true;
                 }
                 if serve_done && client_done {
@@ -2915,7 +2921,10 @@ mod tests {
             );
             let failures = std::cell::RefCell::new(Vec::new());
             {
-                let serve = server.serve(listener, |failure| failures.borrow_mut().push(failure));
+                let serve = server.serve(listener, |failure| {
+                    failures.borrow_mut().push(failure);
+                    Ok::<(), ()>(())
+                });
                 let client = async {
                     let reset = tokio::net::TcpStream::connect(address).await.unwrap();
                     reset.set_zero_linger().unwrap();
@@ -2968,6 +2977,39 @@ mod tests {
                 recorded.contains(&super::Failure::Evicted),
                 "expected Evicted failure in {recorded:?}"
             );
+        });
+    }
+
+    #[test]
+    fn serve_propagates_failure_callback_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = temp_cookie("rpc-failure-err");
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let server = start_server(&chain, path).unwrap();
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let serve = server.serve(listener, Err);
+            let client = async {
+                let reset = tokio::net::TcpStream::connect(address).await.unwrap();
+                reset.set_zero_linger().unwrap();
+                drop(reset);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut client = std::pin::pin!(client);
+            let mut client_done = false;
+            let result = std::future::poll_fn(|context| {
+                if !client_done && client.as_mut().poll(context).is_ready() {
+                    client_done = true;
+                }
+                serve.as_mut().poll(context)
+            })
+            .await;
+            assert_eq!(result, Err(super::Failure::Io));
         });
     }
 

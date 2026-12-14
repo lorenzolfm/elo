@@ -320,7 +320,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             Some((server, listener)) => {
                 server
                     .serve(listener, |kind| {
-                        let _ = log(&elo::logging::Event::RpcFailure { kind });
+                        log(&elo::logging::Event::RpcFailure { kind })
                     })
                     .await
             }
@@ -381,7 +381,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             exit_stdout(error)
         }
         Either::Second(Either::First(Ok(never))) => match never {},
-        Either::Second(Either::Second(Either::First(()))) => {
+        Either::Second(Either::Second(Either::First(Ok(())))) => {
             if let Err(error) = chain.flush() {
                 drain_in_flight_addrman_save(&in_flight_addrman_save).await;
                 return exit(&format_args!("storage: {error}"));
@@ -401,6 +401,10 @@ async fn run(options: Options) -> std::process::ExitCode {
             }
             last(&elo::logging::Last::StopRpc);
             std::process::ExitCode::SUCCESS
+        }
+        Either::Second(Either::Second(Either::First(Err(error)))) => {
+            drain_in_flight_addrman_save(&in_flight_addrman_save).await;
+            exit_stdout(error)
         }
         Either::Second(Either::Second(Either::Second(NodeEnd::Stop(signal)))) => {
             if let Err(error) = chain.flush() {
