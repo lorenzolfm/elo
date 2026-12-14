@@ -4924,4 +4924,99 @@ mod tests {
             }]
         );
     }
+
+    #[test]
+    fn peer_traffic_and_connection_stats_track_bytes_timestamps_and_relay() {
+        let mut traffic = super::PeerTraffic::default();
+        traffic.record_send(120, 1_700_000_001);
+        traffic.record_send(80, 1_700_000_002);
+        assert_eq!(traffic.bytes_sent, 200);
+        assert_eq!(traffic.last_send, 1_700_000_002);
+        assert_eq!(traffic.bytes_recv, 0);
+        assert_eq!(traffic.last_recv, 0);
+
+        traffic.record_recv(64, 1_700_000_003);
+        traffic.record_recv(36, 1_700_000_004);
+        assert_eq!(traffic.bytes_recv, 100);
+        assert_eq!(traffic.last_recv, 1_700_000_004);
+        assert_eq!(traffic.bytes_sent, 200);
+        assert_eq!(traffic.last_send, 1_700_000_002);
+
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            let ping = read_message(&mut stream);
+            assert_ping(&ping);
+            let pong = crate::transport::encode(
+                crate::chainparams::Network::Regtest,
+                crate::protocol::PONG,
+                ping.payload(),
+            );
+            read_first_get_headers(&mut stream);
+            stream.write_all(&empty_headers_frame()).unwrap();
+            read_send_headers(&mut stream);
+            stream.write_all(&pong).unwrap();
+        });
+        let mut observed_stats = Vec::new();
+        let (addr_relay, conn_stats, synced_stats, ended) = block_on(async {
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            let addr_relay = connection.addr_relay();
+            let conn_stats = connection.stats();
+            let (synced, _tip) = connection.sync().await.unwrap();
+            let synced_stats = synced.stats();
+            let ended = synced
+                .next_with_handlers(|_| {}, |stats| observed_stats.push(stats))
+                .await;
+            (addr_relay, conn_stats, synced_stats, ended)
+        });
+        peer_thread.join().unwrap();
+        assert!(matches!(ended, Err(super::RunError::Closed)));
+        assert!(addr_relay);
+        assert!(conn_stats.bytes_sent > 0);
+        assert!(conn_stats.bytes_recv > 0);
+        assert!(conn_stats.last_send > 0);
+        assert!(conn_stats.last_recv > 0);
+        assert!(conn_stats.ping_time.is_none());
+        assert!(conn_stats.in_flight.is_empty());
+        assert!(conn_stats.stall.is_none());
+        assert!(synced_stats.bytes_sent > conn_stats.bytes_sent);
+        assert!(synced_stats.bytes_recv > conn_stats.bytes_recv);
+        assert!(synced_stats.last_send >= conn_stats.last_send);
+        assert!(synced_stats.last_recv >= conn_stats.last_recv);
+        assert!(!observed_stats.is_empty());
+        assert!(observed_stats[0].bytes_sent >= synced_stats.bytes_sent);
+        assert!(observed_stats[0].bytes_recv > synced_stats.bytes_recv);
+        assert!(observed_stats[0].ping_time.is_some());
+
+        let anchor_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let anchor_peer = anchor_listener.local_addr().unwrap();
+        let anchor_thread = std::thread::spawn(move || {
+            let _stream = accept_handshake(&anchor_listener);
+        });
+        let anchor_relay = block_on(async {
+            let (connection, _theirs) = super::handshake(
+                &super::Destination::Anchor(super::PeerAddress::new(anchor_peer).unwrap()),
+                super::Transport::V1Only,
+                None,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            connection.addr_relay()
+        });
+        anchor_thread.join().unwrap();
+        assert!(!anchor_relay);
+    }
 }

@@ -311,6 +311,7 @@ impl SyncedOutbound {
     }
 
     #[cfg(fuzzing)]
+    #[cfg_attr(false, mutants::skip)]
     pub(crate) fn into_outbounds(self) -> impl Iterator<Item = PeerOutbound> {
         self.into_parts().0
     }
@@ -8055,9 +8056,16 @@ mod tests {
         assert_eq!(peer.progress(start).blocks_in_flight(), 2);
         assert_eq!(peer.progress(start).peer_stall_seconds(), 0);
         assert!(peer.active_stall(start).is_none());
+        assert_eq!(peer.ping_time(), None);
+
+        let before_warn = start + super::BLOCK_STALL_WARN - std::time::Duration::from_millis(1);
+        let (peer, outbound, wake) = peer.tick(before_warn, 3).unwrap();
+        assert!(outbound.into_parts().1.is_empty());
+        assert_eq!(wake, start + super::BLOCK_STALL_WARN);
+        assert!(peer.active_stall(before_warn).is_none());
 
         let warn_at = start + super::BLOCK_STALL_WARN;
-        let (peer, outbound, wake) = peer.tick(warn_at, 3).unwrap();
+        let (peer, outbound, wake) = peer.tick(warn_at, 4).unwrap();
         let (_, stalls) = outbound.into_parts();
         assert!(stalls.contains(&super::StallWarning {
             kind: super::StallKind::Block,
@@ -8082,21 +8090,42 @@ mod tests {
             65
         );
         let (peer, outbound, _) = peer
-            .tick(warn_at + std::time::Duration::from_secs(5), 4)
+            .tick(warn_at + std::time::Duration::from_secs(5), 5)
             .unwrap();
         assert!(outbound.into_parts().1.is_empty());
 
-        let (peer, received) = peer.receive(&pong(1), crate::fixtures::CLOCK).unwrap();
+        let pong_at = start + super::BLOCK_STALL_WARN + std::time::Duration::from_millis(42);
+        let (peer, received) = peer
+            .receive_at(&pong(1), crate::fixtures::CLOCK, pong_at)
+            .unwrap();
         assert!(matches!(received, super::SyncedReceived::NoReply));
-        assert!(peer.ping_time().is_some());
+        let expected_rtt = super::BLOCK_STALL_WARN + std::time::Duration::from_millis(42);
+        assert_eq!(peer.ping_time(), Some(expected_rtt));
         assert_eq!(
-            peer.tick(start + super::BLOCK_TIMEOUT, 5).unwrap_err(),
+            peer.active_stall(pong_at),
+            Some(super::StallWarning {
+                kind: super::StallKind::Block,
+                elapsed: expected_rtt,
+            })
+        );
+        assert_eq!(
+            peer.tick(start + super::BLOCK_TIMEOUT, 6).unwrap_err(),
             super::PeerError::BlockTimeout
         );
 
         let mut ping_chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let peer = pinged(&mut ping_chain, start, 7);
-        let (peer, outbound, wake) = peer.tick(start + super::PING_STALL_WARN, 8).unwrap();
+        assert_eq!(peer.ping_time(), None);
+        let (peer, outbound, wake) = peer
+            .tick(
+                start + super::PING_STALL_WARN - std::time::Duration::from_millis(1),
+                8,
+            )
+            .unwrap();
+        assert!(outbound.into_parts().1.is_empty());
+        assert_eq!(wake, start + super::PING_STALL_WARN);
+        assert!(peer.active_stall(start + super::PING_STALL_WARN).is_none());
+        let (peer, outbound, wake) = peer.tick(start + super::PING_STALL_WARN, 9).unwrap();
         assert_eq!(
             outbound.into_parts().1,
             vec![super::StallWarning {
@@ -8106,7 +8135,32 @@ mod tests {
         );
         assert_eq!(wake, start + super::PING_TIMEOUT);
         assert_eq!(
-            peer.tick(start + super::PING_TIMEOUT, 9).unwrap_err(),
+            peer.active_stall(start + super::PING_STALL_WARN + std::time::Duration::from_secs(3)),
+            Some(super::StallWarning {
+                kind: super::StallKind::Ping,
+                elapsed: super::PING_STALL_WARN + std::time::Duration::from_secs(3),
+            })
+        );
+        let (peer, received) = peer
+            .receive_at(
+                &pong(7),
+                crate::fixtures::CLOCK,
+                start + std::time::Duration::from_millis(123),
+            )
+            .unwrap();
+        assert!(matches!(received, super::SyncedReceived::NoReply));
+        assert_eq!(
+            peer.ping_time(),
+            Some(std::time::Duration::from_millis(123))
+        );
+        let (peer, _, _) = peer.tick(start + super::PING_INTERVAL, 10).unwrap();
+        assert_eq!(
+            peer.ping_time(),
+            Some(std::time::Duration::from_millis(123))
+        );
+        assert_eq!(
+            peer.tick(start + super::PING_INTERVAL + super::PING_TIMEOUT, 11)
+                .unwrap_err(),
             super::PeerError::PingTimeout
         );
 
@@ -8122,12 +8176,39 @@ mod tests {
             best: None,
             timer: super::ChainSyncTimer::Off,
         };
+        assert_eq!(chain_sync.stall_elapsed(start), None);
         let (chain_sync, ask, stall) = chain_sync.tick(start, tip, true).unwrap();
         assert!(!ask);
         assert!(stall.is_none());
+        assert_eq!(chain_sync.stall_elapsed(start), None);
         assert_eq!(
             chain_sync.wake(start),
             Some(start + super::CHAIN_SYNC_STALL_WARN)
+        );
+        let before_chain_warn =
+            start + super::CHAIN_SYNC_STALL_WARN - std::time::Duration::from_millis(1);
+        let (chain_sync, ask, stall) = chain_sync.tick(before_chain_warn, tip, true).unwrap();
+        assert!(!ask);
+        assert!(stall.is_none());
+        assert_eq!(chain_sync.stall_elapsed(before_chain_warn), None);
+        assert_eq!(
+            chain_sync.wake(before_chain_warn),
+            Some(start + super::CHAIN_SYNC_STALL_WARN)
+        );
+        let (unwarned_asked, ask, stall) = chain_sync
+            .tick(start + super::CHAIN_SYNC_TIMEOUT, tip, true)
+            .unwrap();
+        assert!(ask);
+        assert_eq!(
+            stall,
+            Some(super::StallWarning {
+                kind: super::StallKind::ChainSync,
+                elapsed: super::CHAIN_SYNC_TIMEOUT,
+            })
+        );
+        assert_eq!(
+            unwarned_asked.stall_elapsed(start + super::CHAIN_SYNC_TIMEOUT),
+            Some(super::CHAIN_SYNC_TIMEOUT)
         );
         let (chain_sync, ask, stall) = chain_sync
             .tick(start + super::CHAIN_SYNC_STALL_WARN, tip, true)
@@ -8141,6 +8222,10 @@ mod tests {
             })
         );
         assert_eq!(
+            chain_sync.stall_elapsed(start + super::CHAIN_SYNC_STALL_WARN),
+            Some(super::CHAIN_SYNC_STALL_WARN)
+        );
+        assert_eq!(
             chain_sync.wake(start + super::CHAIN_SYNC_STALL_WARN),
             Some(start + super::CHAIN_SYNC_TIMEOUT)
         );
@@ -8149,6 +8234,10 @@ mod tests {
             .unwrap();
         assert!(ask);
         assert!(stall.is_none());
+        assert_eq!(
+            chain_sync.stall_elapsed(start + super::CHAIN_SYNC_TIMEOUT),
+            Some(super::CHAIN_SYNC_TIMEOUT)
+        );
         assert_eq!(
             chain_sync
                 .tick(
