@@ -1794,10 +1794,7 @@ fn compact_tables_with_entries_max(
     Table::build_with_entries_max(merged, entries_max)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
+#[cfg(test)]
 pub(crate) fn lookup_tables<'a>(
     tables: &[&'a Table],
     outpoint: crate::transaction::NonNullOutPoint,
@@ -1812,10 +1809,7 @@ pub(crate) fn lookup_tables<'a>(
     None
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
+#[cfg(test)]
 pub(crate) fn lookup_coin<'a>(
     nursery: &'a Nursery,
     tables: &[&'a Table],
@@ -2487,6 +2481,7 @@ fn read_indexed_table_entries_from_grid<G: GridReader>(
     Ok((entries, addresses, index))
 }
 
+#[cfg(any(test, fuzzing))]
 fn read_indexed_table_from_grid<G: GridReader>(
     grid: &G,
     index_address: crate::grid::BlockAddress,
@@ -2498,10 +2493,7 @@ fn read_indexed_table_from_grid<G: GridReader>(
     Ok((table, addresses, index))
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "tested directly via Grid<S>")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn read_table_from_grid<G: GridReader>(
     grid: &G,
     root: crate::grid::BlockPointer,

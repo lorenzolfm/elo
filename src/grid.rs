@@ -1330,6 +1330,7 @@ impl<S: crate::storage::Storage> Grid<S> {
         Ok(extract_block_payload(&sectors, header.payload_len as usize))
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn read_user_block(
         &self,
         pointer: BlockPointer,
@@ -1457,6 +1458,7 @@ pub(crate) trait GridReader {
         expected_kind: UserBlockKind,
     ) -> Result<Vec<u8>, GridError>;
 
+    #[cfg(any(test, fuzzing))]
     fn read_user_block(&self, pointer: BlockPointer)
     -> Result<(UserBlockKind, Vec<u8>), GridError>;
 
@@ -1485,6 +1487,7 @@ impl<S: crate::storage::Storage> GridReader for Grid<S> {
         Grid::read_block(self, pointer, expected_kind)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn read_user_block(
         &self,
         pointer: BlockPointer,
@@ -1733,6 +1736,7 @@ impl ExternalGrid {
         Ok(extract_block_payload(&sectors, payload_len))
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn read_user_block(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -1859,6 +1863,7 @@ impl GridReader for ExternalGridRef<'_> {
         self.grid.read_block(self.storage, pointer, expected_kind)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn read_user_block(
         &self,
         pointer: BlockPointer,
