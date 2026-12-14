@@ -328,7 +328,7 @@ pub(crate) fn parent_hash(left: Hash, right: Hash) -> Hash {
     sha512_256(&buffer)
 }
 
-const fn proof_hashes_max(targets_count: usize, rows: u8) -> usize {
+pub(crate) const fn proof_hashes_max(targets_count: usize, rows: u8) -> usize {
     assert!(rows <= FOREST_ROWS_MAX);
     let mut hashes_max: usize = 0;
     let mut row: u8 = 0;
@@ -515,6 +515,69 @@ pub(crate) fn merge_sorted_pos_values<T>(
     merged.extend(right_iter);
     assert_eq!(merged.len(), total);
     Ok(merged)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired to utreexo client in follow-up slices of #123"
+    )
+)]
+pub(crate) fn expected_proof_hashes(
+    num_leaves: u64,
+    sorted_targets: &[u64],
+) -> Result<usize, Error> {
+    if num_leaves > LEAVES_MAX {
+        return Err(Error::ForestFull);
+    }
+    if sorted_targets.len() > PROOF_TARGETS_MAX {
+        return Err(Error::TooManyTargets {
+            count: sorted_targets.len(),
+            max: PROOF_TARGETS_MAX,
+        });
+    }
+    validate_strictly_increasing(sorted_targets)?;
+    if sorted_targets.is_empty() {
+        return Ok(0);
+    }
+    let rows = forest_rows(num_leaves);
+    let row_count = usize::from(rows) + 1;
+    let mut targets_by_row: Vec<Vec<(u64, ())>> = vec![Vec::new(); row_count];
+    for &pos in sorted_targets {
+        let Some((row, _)) = pos_to_row_col(pos, num_leaves) else {
+            return Err(Error::InvalidPosition(pos));
+        };
+        targets_by_row[usize::from(row)].push((pos, ()));
+    }
+    let mut proof_count = 0usize;
+    let mut current: Vec<(u64, ())> = Vec::new();
+    for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
+        let row = u8::try_from(row_usize).expect("row index fits in u8");
+        current = merge_sorted_pos_values(current, row_targets)?;
+        let root_pos =
+            (((num_leaves >> row) & 1) == 1).then(|| root_position(num_leaves, row, rows));
+        let mut next = Vec::with_capacity(current.len());
+        let mut iter = current.into_iter().peekable();
+        while let Some((pos, ())) = iter.next() {
+            if root_pos == Some(pos) {
+            } else if (pos & 1) == 0
+                && iter
+                    .peek()
+                    .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
+            {
+                let _ = iter.next().expect("peeked sibling exists");
+                next.push((parent_pos(pos, rows), ()));
+            } else {
+                proof_count += 1;
+                next.push((parent_pos(pos, rows), ()));
+            }
+        }
+        current = next;
+    }
+    assert!(current.is_empty());
+    validate_proof_hash_count(sorted_targets.len(), proof_count)?;
+    Ok(proof_count)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7625,6 +7688,69 @@ mod tests {
         assert_eq!(
             gf_mismatch.rollback_block(),
             Err(super::GridForestError::Utreexo(super::Error::UndoMismatch))
+        );
+    }
+
+    #[test]
+    fn expected_proof_hashes_matches_prove_across_forest_shapes() {
+        assert_eq!(super::expected_proof_hashes(0, &[]), Ok(0));
+        assert_eq!(
+            super::expected_proof_hashes(super::LEAVES_MAX + 1, &[]),
+            Err(super::Error::ForestFull)
+        );
+        assert_eq!(
+            super::expected_proof_hashes(8, &[3, 3]),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        assert_eq!(
+            super::expected_proof_hashes(8, &[3, 1]),
+            Err(super::Error::UnsortedOrDuplicateTarget)
+        );
+        assert_eq!(
+            super::expected_proof_hashes(8, &[99]),
+            Err(super::Error::InvalidPosition(99))
+        );
+
+        let mut forest = super::Forest::new();
+        for n in 1u64..=25 {
+            forest.add(&[leaf_hash(n)]).unwrap();
+            let live = forest.live_leaves();
+            let all_targets: Vec<u64> = live.iter().map(|&(pos, _)| pos).collect();
+            let proof_all = forest.prove(&all_targets).unwrap();
+            assert_eq!(
+                super::expected_proof_hashes(forest.num_leaves(), &all_targets),
+                Ok(proof_all.hashes().len())
+            );
+            let odd_targets: Vec<u64> = all_targets
+                .iter()
+                .enumerate()
+                .filter(|&(index, _)| index % 2 == 1)
+                .map(|(_, &pos)| pos)
+                .collect();
+            let proof_odd = forest.prove(&odd_targets).unwrap();
+            assert_eq!(
+                super::expected_proof_hashes(forest.num_leaves(), &odd_targets),
+                Ok(proof_odd.hashes().len())
+            );
+        }
+        forest.delete(&[0, 3, 7, 12]).unwrap();
+        let remaining: Vec<u64> = forest
+            .live_leaves()
+            .into_iter()
+            .step_by(3)
+            .map(|(pos, _)| pos)
+            .collect();
+        let proof = forest.prove(&remaining).unwrap();
+        assert_eq!(
+            super::expected_proof_hashes(forest.num_leaves(), &remaining),
+            Ok(proof.hashes().len())
+        );
+
+        let rows = super::forest_rows(8);
+        let parent_of_0_1 = super::parent_pos(0, rows);
+        assert_eq!(
+            super::expected_proof_hashes(8, &[0, parent_of_0_1]),
+            Err(super::Error::AncestorTarget(parent_of_0_1))
         );
     }
 }
