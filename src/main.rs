@@ -318,6 +318,11 @@ async fn run(options: Options) -> std::process::ExitCode {
             }) {
                 return exit_stdout(error);
             }
+            if let Some(event) = rpc_exposed_event(address)
+                && let Err(error) = log(&event)
+            {
+                return exit_stdout(error);
+            }
             Some((server, rpc_listener))
         }
     };
@@ -691,6 +696,24 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+fn rpc_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Event<'static>> {
+    if address.ip().is_loopback() {
+        None
+    } else {
+        Some(elo::logging::Event::RpcExposed { address })
+    }
+}
+
+fn looks_like_flag(value: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    match value.as_bytes() {
+        [b'-', b'-', ..] => true,
+        [b'-', byte, ..] => byte.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
 fn take_value<'a>(
     flag: &'static str,
     inline: Option<&'a std::ffi::OsStr>,
@@ -703,6 +726,9 @@ fn take_value<'a>(
     let Some(value) = args.get(*index) else {
         return Err(ParseError::MissingValue(flag));
     };
+    if looks_like_flag(value.as_os_str()) {
+        return Err(ParseError::MissingValue(flag));
+    }
     *index += 1;
     Ok(value.as_os_str())
 }
@@ -1098,6 +1124,15 @@ fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
             port,
         )));
     }
+    if let Some((host, port)) = text.split_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port = port.parse().ok()?;
+        return Some(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            port,
+        )));
+    }
     text.parse().ok()
 }
 
@@ -1377,7 +1412,6 @@ mod tests {
             ),
             (".localhost", None),
             ("local..host", None),
-            ("-localhost", None),
             ("localhost-", None),
             ("local_host", None),
             ("local host", None),
@@ -1424,6 +1458,28 @@ mod tests {
                 "--connect {peer}"
             );
         }
+        assert_eq!(
+            parse(&["regtest", "--peer", "-localhost"]),
+            Err(super::ParseError::MissingValue("--peer"))
+        );
+        assert_eq!(
+            parse(&["regtest", "--peer=-localhost"]),
+            Err(super::ParseError::InvalidPeer {
+                flag: "--peer",
+                value: String::from("-localhost"),
+            })
+        );
+        assert_eq!(
+            parse(&["regtest", "--connect", "-localhost"]),
+            Err(super::ParseError::MissingValue("--connect"))
+        );
+        assert_eq!(
+            parse(&["regtest", "--connect=-localhost"]),
+            Err(super::ParseError::InvalidPeer {
+                flag: "--connect",
+                value: String::from("-localhost"),
+            })
+        );
 
         let eight_peer_args: Vec<String> = (1_u8..=8)
             .flat_map(|i| [String::from("--peer"), format!("127.0.0.{i}")])
@@ -1531,7 +1587,14 @@ mod tests {
             ("65536", None),
             ("-1", None),
             ("127.0.0.1", None),
-            ("localhost:9332", None),
+            ("localhost:9332", Some(localhost(9332))),
+            ("LOCALHOST:9332", Some(localhost(9332))),
+            ("LocalHost:0", Some(localhost(0))),
+            ("localhost:", None),
+            ("localhost:65536", None),
+            ("localhost:-1", None),
+            ("localhost", None),
+            ("example.com:9332", None),
             (":9332", None),
             ("", None),
         ] {
@@ -2109,6 +2172,155 @@ mod tests {
         assert_eq!(
             parse_result(&["--", "--"]),
             Err(super::ParseError::UnknownNetwork(String::from("--")))
+        );
+
+        assert_eq!(
+            parse_options(&["--datadir", "--help", "regtest", "--connect", "127.0.0.1"]),
+            Err(super::ParseError::MissingValue("--datadir"))
+        );
+        let datadir_is_help =
+            parse_options(&["--datadir=--help", "regtest", "--connect", "127.0.0.1"]).unwrap();
+        assert_eq!(
+            datadir_is_help.storage.unwrap().datadir,
+            std::path::PathBuf::from("--help")
+        );
+
+        for (args, flag) in [
+            (
+                &["--datadir", "--v1", "regtest", "--connect", "127.0.0.1"][..],
+                "--datadir",
+            ),
+            (
+                &["--datadir", "-h", "regtest", "--connect", "127.0.0.1"][..],
+                "--datadir",
+            ),
+            (
+                &["--datadir", "--", "regtest", "--connect", "127.0.0.1"][..],
+                "--datadir",
+            ),
+            (
+                &["--asmap", "--no-asmap", "regtest", "--connect", "127.0.0.1"][..],
+                "--asmap",
+            ),
+            (
+                &[
+                    "--rpc",
+                    "--v1",
+                    "--datadir",
+                    "/tmp/elo",
+                    "regtest",
+                    "--connect",
+                    "127.0.0.1",
+                ][..],
+                "--rpc",
+            ),
+            (
+                &[
+                    "--rpc",
+                    "18443",
+                    "--rpc-cookie",
+                    "-V",
+                    "regtest",
+                    "--connect",
+                    "127.0.0.1",
+                ][..],
+                "--rpc-cookie",
+            ),
+            (
+                &["--metrics", "--v1", "regtest", "--connect", "127.0.0.1"][..],
+                "--metrics",
+            ),
+            (
+                &["--assumevalid", "--v1", "regtest", "--connect", "127.0.0.1"][..],
+                "--assumevalid",
+            ),
+            (
+                &[
+                    "--datadir",
+                    "/tmp/elo",
+                    "--nursery-bytes",
+                    "--v1",
+                    "regtest",
+                    "--connect",
+                    "127.0.0.1",
+                ][..],
+                "--nursery-bytes",
+            ),
+            (
+                &[
+                    "--script-threads",
+                    "--v1",
+                    "regtest",
+                    "--connect",
+                    "127.0.0.1",
+                ][..],
+                "--script-threads",
+            ),
+            (&["--peer", "--v1", "regtest"][..], "--peer"),
+            (&["--connect", "--v1", "regtest"][..], "--connect"),
+        ] {
+            assert_eq!(
+                parse_options(args),
+                Err(super::ParseError::MissingValue(flag)),
+                "{args:?}"
+            );
+        }
+
+        let rpc_localhost = parse_options(&[
+            "--rpc",
+            "localhost:8332",
+            "--datadir",
+            "/tmp/elo",
+            "regtest",
+            "--connect",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            rpc_localhost.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
+                cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
+            })
+        );
+        assert_eq!(
+            parse_options(&[
+                "--rpc=LocalHost:8332",
+                "--datadir=/tmp/elo",
+                "regtest",
+                "--connect=127.0.0.1",
+            ])
+            .unwrap(),
+            rpc_localhost
+        );
+
+        assert!(
+            super::rpc_exposed_event(std::net::SocketAddr::from(([127, 0, 0, 1], 8332))).is_none()
+        );
+        assert!(
+            super::rpc_exposed_event(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                8332
+            )))
+            .is_none()
+        );
+        let exposed =
+            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332))).unwrap();
+        let mut exposed_line = Vec::new();
+        exposed.write(&mut exposed_line).unwrap();
+        assert_eq!(
+            String::from_utf8(exposed_line).unwrap(),
+            "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"\n"
+        );
+        assert!(
+            super::rpc_exposed_event(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::UNSPECIFIED,
+                8332
+            )))
+            .is_some()
+        );
+        assert!(
+            super::rpc_exposed_event(std::net::SocketAddr::from(([192, 0, 2, 1], 8332))).is_some()
         );
 
         let raw_datadir = std::ffi::OsStr::from_bytes(b"/tmp/elo-\xff/data");
