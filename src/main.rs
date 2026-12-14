@@ -3572,8 +3572,34 @@ mod tests {
         let candidates = book.record_fixed_seeds(fixed, &discouraged, now + 40);
         assert_eq!(candidates.len(), fixed.len() - 1);
         assert!(candidates.iter().all(|c| c.socket_addr() != fixed[0]));
-        assert!(addrman.borrow().get(fixed[1]).is_some());
+        assert_eq!(
+            addrman.borrow().get(fixed[1]).unwrap().last_seen,
+            now + 40 - 604_800
+        );
         assert!(addrman.borrow().get(fixed[0]).is_none());
+
+        let pair = [candidates[0].socket_addr(), candidates[1].socket_addr()];
+        let mut kept_order = false;
+        let mut swapped_order = false;
+        for seed in 0_u64..16 {
+            let mut shuffle_book = super::AddressBook {
+                addrman: &addrman,
+                rng: elo::addrman::SystemAddrRng::from_seed(seed),
+            };
+            let order: Vec<std::net::SocketAddr> = shuffle_book
+                .record_fixed_seeds(&pair, &discouraged, now + 40)
+                .into_iter()
+                .map(elo::net::PeerAddress::socket_addr)
+                .collect();
+            if order == pair {
+                kept_order = true;
+            } else if order == [pair[1], pair[0]] {
+                swapped_order = true;
+            } else {
+                panic!("unexpected fixed-seed permutation: {order:?}");
+            }
+        }
+        assert!(kept_order && swapped_order);
 
         let mut priority = std::collections::VecDeque::from([
             elo::net::PeerAddress::new(fixed[0]).unwrap(),

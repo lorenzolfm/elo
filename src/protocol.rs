@@ -2005,7 +2005,9 @@ mod tests {
     fn version_decodes_core_bytes() {
         let payload = crate::fixtures::version_payload();
         let mut input = payload.as_slice();
-        assert_eq!(super::Version::decode(&mut input), Ok(core_version()));
+        let version = super::Version::decode(&mut input).unwrap();
+        assert_eq!(version, core_version());
+        assert_eq!(version.service_bits(), 0x0c09);
         assert!(input.is_empty());
     }
 

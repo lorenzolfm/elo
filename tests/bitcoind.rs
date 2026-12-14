@@ -4585,9 +4585,11 @@ fn addrman_persists_secret_key_and_recovers_from_corrupt_file() {
     )
     .unwrap();
     let first_secret = *first_am.secret_key();
+    let first_entry = first_am.get(bitcoind.peer).unwrap();
+    assert_eq!(first_entry.table, elo::addrman::Table::Tried);
     assert_eq!(
-        first_am.get(bitcoind.peer).unwrap().table,
-        elo::addrman::Table::Tried
+        first_entry.services & elo::seeds::SEED_SERVICES,
+        elo::seeds::SEED_SERVICES
     );
 
     {

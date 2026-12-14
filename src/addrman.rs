@@ -96,6 +96,7 @@ const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(SAVE_INTERVAL.as_secs() == 900);
+const _: () = assert!(ADDR_TIME_FALLBACK_AGE_SECS == 432_000);
 const _: () = assert!(FLAG_LAST_TRY == 1 << 0);
 const _: () = assert!(FLAG_LAST_COUNT_ATTEMPT == 1 << 1);
 const _: () = assert!(FLAG_LAST_SUCCESS == 1 << 2);
@@ -3179,7 +3180,7 @@ mod tests {
         assert_eq!(super::AddrRng::next_u64(&mut seeded), 0x6e78_9e6a_a1b9_65f4);
 
         let now = 1_700_000_000_u64;
-        let fallback = now - super::ADDR_TIME_FALLBACK_AGE_SECS;
+        let fallback = now - 432_000;
         assert_eq!(super::sanitize_addr_time(0, now), fallback);
         assert_eq!(
             super::sanitize_addr_time(u32::try_from(super::ADDR_TIME_MIN_SECS).unwrap(), now),

@@ -8,6 +8,8 @@ pub const SEED_SERVICES: u64 = crate::protocol::ServiceFlags::NETWORK_WITNESS.bi
 const _: () = assert!(TABLE_SMALL_THRESHOLD == 1_000);
 const _: () = assert!(DNS_SEED_NO_CONNECTION_TIMEOUT_SECS == 60);
 const _: () = assert!(DNS_SEED_COOLDOWN_SECS >= DNS_SEED_NO_CONNECTION_TIMEOUT_SECS);
+const _: () = assert!(DNS_SEED_AGE_SECS == 259_200);
+const _: () = assert!(FIXED_SEED_AGE_SECS == 604_800);
 const _: () = assert!(DNS_SEED_AGE_SECS < crate::addrman::HORIZON_SECS);
 const _: () = assert!(FIXED_SEED_AGE_SECS < crate::addrman::HORIZON_SECS);
 const _: () = assert!(DNS_SEED_AGE_SECS < FIXED_SEED_AGE_SECS);
