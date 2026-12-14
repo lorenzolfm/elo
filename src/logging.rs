@@ -66,6 +66,7 @@ pub enum Event<'a> {
         name: &'static str,
         height: usize,
     },
+    Migrate(crate::storage::MigrationEvent),
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -103,6 +104,7 @@ impl Event<'_> {
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
             Event::Index { .. } => "index",
+            Event::Migrate(_) => "migrate",
             Event::End { .. } => "end",
         }
     }
@@ -117,7 +119,8 @@ impl Event<'_> {
             | Event::Block { .. }
             | Event::Metrics { .. }
             | Event::Rpc { .. }
-            | Event::Index { .. } => Level::Info,
+            | Event::Index { .. }
+            | Event::Migrate(_) => Level::Info,
             Event::Stall { .. } | Event::End { .. } => Level::Warn,
         }
     }
@@ -190,6 +193,56 @@ impl Event<'_> {
                 line.field("name", name);
                 line.field("height", height);
             }
+            Event::Migrate(event) => match event {
+                crate::storage::MigrationEvent::Start {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "start");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Replay {
+                    from,
+                    to,
+                    height,
+                    blocks,
+                } => {
+                    line.field("phase", "replay");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("height", height);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Done {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "done");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Recover {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "recover");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+            },
             Event::End {
                 destination,
                 reason,
@@ -853,5 +906,53 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn migrate_events_format_all_phases() {
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Start {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=start from=3 to=4 headers=105 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Replay {
+                    from: 3,
+                    to: 4,
+                    height: 50,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=replay from=3 to=4 height=50 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Done {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=done from=3 to=4 headers=105 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Recover {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=recover from=3 to=4 headers=105 blocks=105\n"
+        );
     }
 }
