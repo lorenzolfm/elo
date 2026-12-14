@@ -16,6 +16,9 @@ Arguments:
       Uses network DNS seeds when omitted; regtest has no seeds and requires a peer.
 
 Options:
+  --conf <path>
+      Load TOML configuration from <path>.
+      Default: <datadir>/elo.toml if present.
   --datadir <path>
       Store chain state, blocks, undo data, and anchors under <path>/<network>/.
       Default: in-memory only.
@@ -53,10 +56,16 @@ Options:
 Value options accept both --flag value and --flag=value. Options may appear
 before, between, or after positional arguments. Use -- to end option parsing.
 
+Configuration files use TOML with top-level global keys and optional [main],
+[testnet4], [signet], and [regtest] sections. Supported keys match the runtime
+flags (datadir, blockfilterindex, nursery-bytes, metrics, rpc, rpc-cookie,
+assumevalid, v1, script-threads, asmap, no-asmap). Precedence from highest to
+lowest: CLI flags, active network section, global section, built-in defaults.
+
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
   1    Host, runtime, or storage fault
-  2    Invalid command-line arguments
+  2    Invalid command-line arguments or configuration
   101  Internal panic
 ";
 
@@ -106,6 +115,9 @@ fn main() -> std::process::ExitCode {
         Ok(CliAction::Run(options)) => *options,
         Ok(CliAction::Help) => return print(format_args!("{HELP}")),
         Ok(CliAction::Version) => return print(format_args!("{VERSION}\n")),
+        Err(ParseError::ConfigIo { path, message }) => {
+            return exit(&format_args!("config: {}: {message}", path.display()));
+        }
         Err(error) => {
             use std::io::Write;
             let _ = writeln!(
@@ -820,7 +832,10 @@ enum ParseError {
     ConflictingFlags(&'static str, &'static str),
     MissingValue(&'static str),
     EmptyPath(&'static str),
-    InvalidAddress { flag: &'static str, value: String },
+    InvalidAddress {
+        flag: &'static str,
+        value: String,
+    },
     InvalidAssumeValid(String),
     InvalidNurseryBytes(String),
     InvalidScriptThreads(String),
@@ -832,6 +847,11 @@ enum ParseError {
     RpcRequiresDatadirOrCookie,
     RpcCookieRequiresRpc,
     RequiresDatadir(&'static str),
+    Config(elo::config::ConfigError),
+    ConfigIo {
+        path: std::path::PathBuf,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ParseError {
@@ -885,6 +905,10 @@ impl std::fmt::Display for ParseError {
             }
             ParseError::RpcCookieRequiresRpc => write!(f, "'--rpc-cookie' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
+            ParseError::Config(error) => write!(f, "{error}"),
+            ParseError::ConfigIo { path, message } => {
+                write!(f, "config: {}: {message}", path.display())
+            }
         }
     }
 }
@@ -961,6 +985,7 @@ fn parse_assume_valid(
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     use std::os::unix::ffi::OsStrExt;
 
+    let mut conf = None;
     let mut datadir = None;
     let mut blockfilterindex = false;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
@@ -1010,6 +1035,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::UnexpectedValue("--version"));
                         }
                         return Ok(CliAction::Version);
+                    }
+                    b"--conf" => {
+                        if conf.is_some() {
+                            return Err(ParseError::DuplicateFlag("--conf"));
+                        }
+                        let value = take_value("--conf", inline, args, &mut index)?;
+                        conf = Some(parse_path("--conf", value)?);
                     }
                     b"--datadir" => {
                         if datadir.is_some() {
@@ -1140,6 +1172,78 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 network.to_string_lossy().into_owned(),
             ));
         }
+    };
+    let loaded = match (&conf, &datadir) {
+        (Some(path), _) => Some(elo::config::load_required(path)),
+        (None, Some(dir)) => {
+            let path = dir.join(elo::config::DEFAULT_FILE_NAME);
+            match elo::config::load_optional(&path) {
+                Ok(Some(config)) => Some(Ok(config)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            }
+        }
+        (None, None) => None,
+    };
+    let config_section = match loaded {
+        Some(Ok(config)) => config.for_network(network),
+        Some(Err(elo::config::LoadError::Io { path, message })) => {
+            return Err(ParseError::ConfigIo { path, message });
+        }
+        Some(Err(elo::config::LoadError::Parse(error))) => {
+            return Err(ParseError::Config(error));
+        }
+        None => elo::config::Section::default(),
+    };
+    let datadir = match (datadir, config_section.datadir) {
+        (Some(path), _) => Some(path),
+        (None, Some(value)) => Some(parse_path("--datadir", std::ffi::OsStr::new(&value))?),
+        (None, None) => None,
+    };
+    let blockfilterindex = blockfilterindex || config_section.blockfilterindex.unwrap_or(false);
+    let nursery_bytes = match (nursery_bytes, config_section.nursery_bytes) {
+        (Some(bytes), _) => Some(bytes),
+        (None, Some(value)) => Some(parse_nursery_bytes(std::ffi::OsStr::new(&value))?),
+        (None, None) => None,
+    };
+    let metrics = match (metrics, config_section.metrics) {
+        (Some(address), _) => Some(address),
+        (None, Some(value)) => Some(parse_bind_address(
+            "--metrics",
+            std::ffi::OsStr::new(&value),
+        )?),
+        (None, None) => None,
+    };
+    let rpc_address = match (rpc_address, config_section.rpc) {
+        (Some(address), _) => Some(address),
+        (None, Some(value)) => Some(parse_bind_address("--rpc", std::ffi::OsStr::new(&value))?),
+        (None, None) => None,
+    };
+    let rpc_cookie = match (rpc_cookie, config_section.rpc_cookie) {
+        (Some(path), _) => Some(path),
+        (None, Some(value)) => Some(parse_path("--rpc-cookie", std::ffi::OsStr::new(&value))?),
+        (None, None) => None,
+    };
+    let assume_valid = match (assume_valid, config_section.assumevalid) {
+        (Some(value), _) => Some(value),
+        (None, Some(value)) => Some(parse_assume_valid(std::ffi::OsStr::new(&value))?),
+        (None, None) => None,
+    };
+    let force_v1 = force_v1 || config_section.v1.unwrap_or(false);
+    let script_threads = match (script_threads, config_section.script_threads) {
+        (Some(threads), _) => Some(threads),
+        (None, Some(value)) => Some(parse_script_threads(std::ffi::OsStr::new(&value))?),
+        (None, None) => None,
+    };
+    let asmap = match (asmap, config_section.asmap) {
+        (Some(option), _) => Some(option),
+        (None, Some(elo::config::AsmapConfig::Embedded)) => Some(AsmapOption::Embedded),
+        (None, Some(elo::config::AsmapConfig::Disabled)) => Some(AsmapOption::Disabled),
+        (None, Some(elo::config::AsmapConfig::File(value))) => Some(AsmapOption::File(parse_path(
+            "--asmap",
+            std::ffi::OsStr::new(&value),
+        )?)),
+        (None, None) => None,
     };
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let storage = match (datadir, blockfilterindex, nursery_bytes) {
@@ -2918,5 +3022,365 @@ mod tests {
             ended,
             super::NodeEnd::Exit(code) if format!("{code:?}") == format!("{:?}", std::process::ExitCode::FAILURE)
         ));
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "elo-main-config-test-{}-{}-{name}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn conf_loads_all_runtime_options_and_network_sections() {
+        let dir = temp_dir("all-opts");
+        let conf_path = dir.join("elo.toml");
+        let hash = "0000000000000000000000000000000000000000000000000000000000000001";
+        std::fs::write(
+            &conf_path,
+            format!(
+                "\
+datadir = \"/var/lib/elo\"
+blockfilterindex = true
+nursery-bytes = 1_048_576
+metrics = 9090
+rpc = \"127.0.0.1:8332\"
+rpc-cookie = \"/run/elo/.cookie\"
+assumevalid = \"{hash}\"
+v1 = true
+script-threads = 4
+asmap = \"/etc/elo/asmap.dat\"
+
+[testnet4]
+datadir = \"/var/lib/elo-t4\"
+blockfilterindex = false
+v1 = false
+no-asmap = true
+assumevalid = 0
+script-threads = 2
+
+[regtest]
+no-asmap = false
+"
+            ),
+        )
+        .unwrap();
+
+        let conf_str = conf_path.to_str().unwrap();
+        let main_opts = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(main_opts.network, elo::chainparams::Network::Mainnet);
+        assert_eq!(main_opts.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            main_opts.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/var/lib/elo"),
+                blockfilterindex: true,
+                nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
+            })
+        );
+        assert_eq!(
+            main_opts.metrics,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9090)))
+        );
+        assert_eq!(
+            main_opts.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
+                cookie: std::path::PathBuf::from("/run/elo/.cookie"),
+            })
+        );
+        assert_eq!(
+            main_opts.assume_valid,
+            elo::chainparams::AssumeValid::parse(hash).unwrap()
+        );
+        assert_eq!(
+            main_opts.script_threads,
+            elo::script_pool::ScriptThreads::new(4).unwrap()
+        );
+        assert_eq!(
+            main_opts.asmap,
+            super::AsmapOption::File(std::path::PathBuf::from("/etc/elo/asmap.dat"))
+        );
+
+        let t4_opts = parse_options(&["--conf", conf_str, "testnet4"]).unwrap();
+        assert_eq!(t4_opts.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(
+            t4_opts.storage.as_ref().unwrap().datadir,
+            std::path::PathBuf::from("/var/lib/elo-t4")
+        );
+        assert!(!t4_opts.storage.as_ref().unwrap().blockfilterindex);
+        assert_eq!(
+            t4_opts.assume_valid,
+            elo::chainparams::AssumeValid::parse("0").unwrap()
+        );
+        assert_eq!(
+            t4_opts.script_threads,
+            elo::script_pool::ScriptThreads::new(2).unwrap()
+        );
+        assert_eq!(t4_opts.asmap, super::AsmapOption::Disabled);
+
+        let reg_opts = parse_options(&["--conf", conf_str, "regtest", "127.0.0.1:18444"]).unwrap();
+        assert_eq!(reg_opts.asmap, super::AsmapOption::Embedded);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_flags_override_config_file_without_conflicts() {
+        let dir = temp_dir("cli-override");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+datadir = \"/from/conf\"
+blockfilterindex = false
+nursery-bytes = 2048
+metrics = 9090
+rpc = 8332
+rpc-cookie = \"/from/conf/.cookie\"
+assumevalid = \"0000000000000000000000000000000000000000000000000000000000000001\"
+v1 = false
+script-threads = 2
+asmap = \"/from/conf/asmap.dat\"
+
+[testnet4]
+no-asmap = true
+",
+        )
+        .unwrap();
+
+        let conf_str = conf_path.to_str().unwrap();
+        let main_opts = parse_options(&[
+            "--conf",
+            conf_str,
+            "--datadir",
+            "/from/cli",
+            "--blockfilterindex",
+            "--nursery-bytes",
+            "4096",
+            "--metrics",
+            "9191",
+            "--rpc",
+            "8442",
+            "--rpc-cookie",
+            "/from/cli/.cookie",
+            "--assumevalid=0",
+            "--v1",
+            "--script-threads",
+            "3",
+            "--no-asmap",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            main_opts.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/from/cli"),
+                blockfilterindex: true,
+                nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
+            })
+        );
+        assert_eq!(
+            main_opts.metrics,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9191)))
+        );
+        assert_eq!(
+            main_opts.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 8442)),
+                cookie: std::path::PathBuf::from("/from/cli/.cookie"),
+            })
+        );
+        assert_eq!(
+            main_opts.assume_valid,
+            elo::chainparams::AssumeValid::parse("0").unwrap()
+        );
+        assert_eq!(main_opts.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            main_opts.script_threads,
+            elo::script_pool::ScriptThreads::new(3).unwrap()
+        );
+        assert_eq!(main_opts.asmap, super::AsmapOption::Disabled);
+
+        let t4_opts = parse_options(&[
+            "--conf",
+            conf_str,
+            "--asmap",
+            "/from/cli/asmap.dat",
+            "testnet4",
+        ])
+        .unwrap();
+        assert_eq!(
+            t4_opts.asmap,
+            super::AsmapOption::File(std::path::PathBuf::from("/from/cli/asmap.dat"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datadir_autoloads_elo_toml_when_present_and_ignores_when_absent() {
+        let dir = temp_dir("autoload");
+        let dir_str = dir.to_str().unwrap();
+
+        let without_file = parse_options(&["--datadir", dir_str, "mainnet"]).unwrap();
+        assert_eq!(without_file.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(without_file.metrics, None);
+
+        std::fs::write(dir.join("elo.toml"), "v1 = true\nmetrics = 9095\n").unwrap();
+        let with_file = parse_options(&["--datadir", dir_str, "mainnet"]).unwrap();
+        assert_eq!(with_file.transport, elo::net::Transport::V1Only);
+        assert_eq!(
+            with_file.metrics,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9095)))
+        );
+
+        let explicit = dir.join("custom.toml");
+        std::fs::write(&explicit, "metrics = 9099\n").unwrap();
+        let with_explicit = parse_options(&[
+            "--conf",
+            explicit.to_str().unwrap(),
+            "--datadir",
+            dir_str,
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(with_explicit.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(
+            with_explicit.metrics,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9099)))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conf_validation_and_error_cases() {
+        let dir = temp_dir("errors");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+
+        assert_eq!(
+            parse_result(&["--conf"]),
+            Err(super::ParseError::MissingValue("--conf"))
+        );
+        assert_eq!(
+            parse_result(&["--conf=", "mainnet"]),
+            Err(super::ParseError::EmptyPath("--conf"))
+        );
+        assert_eq!(
+            parse_result(&["--conf", "a.toml", "--conf", "b.toml", "mainnet"]),
+            Err(super::ParseError::DuplicateFlag("--conf"))
+        );
+
+        let missing = dir.join("does-not-exist.toml");
+        assert!(matches!(
+            parse_result(&["--conf", missing.to_str().unwrap(), "mainnet"]),
+            Err(super::ParseError::ConfigIo { .. })
+        ));
+
+        std::fs::write(&conf_path, "blockfilterindex = true\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--blockfilterindex"))
+        );
+
+        std::fs::write(&conf_path, "rpc = 8332\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::RpcRequiresDatadirOrCookie)
+        );
+        let merged_rpc =
+            parse_options(&["--conf", conf_str, "--datadir", "/var/lib/elo", "mainnet"]).unwrap();
+        assert_eq!(
+            merged_rpc.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
+                cookie: std::path::PathBuf::from("/var/lib/elo/.cookie"),
+            })
+        );
+
+        std::fs::write(&conf_path, "rpc-cookie = \"/tmp/.cookie\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::RpcCookieRequiresRpc)
+        );
+
+        std::fs::write(&conf_path, "datadir = \"\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::EmptyPath("--datadir"))
+        );
+
+        std::fs::write(&conf_path, "nursery-bytes = 0\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::InvalidNurseryBytes("0".to_owned()))
+        );
+
+        std::fs::write(&conf_path, "script-threads = 0\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::InvalidScriptThreads("0".to_owned()))
+        );
+
+        std::fs::write(&conf_path, "metrics = \"not-an-addr\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::InvalidAddress {
+                flag: "--metrics",
+                value: "not-an-addr".to_owned(),
+            })
+        );
+
+        std::fs::write(&conf_path, "rpc = \"not-an-addr\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::InvalidAddress {
+                flag: "--rpc",
+                value: "not-an-addr".to_owned(),
+            })
+        );
+
+        std::fs::write(&conf_path, "rpc-cookie = \"\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::EmptyPath("--rpc-cookie"))
+        );
+
+        std::fs::write(&conf_path, "assumevalid = \"bad\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::InvalidAssumeValid("bad".to_owned()))
+        );
+
+        std::fs::write(&conf_path, "asmap = \"\"\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::EmptyPath("--asmap"))
+        );
+
+        std::fs::write(&conf_path, "bogus = true\n").unwrap();
+        assert!(matches!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::Config(_))
+        ));
+
+        let bad_dir = temp_dir("bad-autoload");
+        std::fs::create_dir(bad_dir.join("elo.toml")).unwrap();
+        assert!(matches!(
+            parse_result(&["--datadir", bad_dir.to_str().unwrap(), "mainnet"]),
+            Err(super::ParseError::ConfigIo { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
     }
 }

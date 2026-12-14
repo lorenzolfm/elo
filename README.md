@@ -91,8 +91,18 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
+elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
 ```
+
+With `--conf <path>`, elo loads runtime options from a TOML configuration file
+(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
+automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Supported TOML keys match the 11 runtime flags (`datadir`, `blockfilterindex`,
+`nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`, `v1`,
+`script-threads`, `asmap`, and `no-asmap`), placed at top level for global
+defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
+sections. Precedence from highest to lowest is: CLI arguments, active network
+section, global section, and built-in defaults.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
