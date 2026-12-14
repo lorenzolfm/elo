@@ -14,6 +14,7 @@ pub(crate) struct BlockHeader {
 
 impl BlockHeader {
     pub(crate) fn to_bytes(self) -> [u8; BLOCK_HEADER_SIZE] {
+        const { assert!(BLOCK_HEADER_SIZE == 4 + 32 + 32 + 4 + 4 + 4) };
         let mut bytes = [0u8; BLOCK_HEADER_SIZE];
         bytes[0..4].copy_from_slice(&self.version.to_le_bytes());
         bytes[4..36].copy_from_slice(self.prev.as_byte_array());

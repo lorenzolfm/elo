@@ -144,10 +144,10 @@ impl AssumeValidState {
     fn observe_header(
         &mut self,
         height: std::num::NonZeroUsize,
-        header: &crate::block::BlockHeader,
+        header_hash: bitcoin_hashes::sha256d::Hash,
     ) {
         if let AssumeValidState::Pending(hash) = *self
-            && header.hash() == hash
+            && header_hash == hash
         {
             *self = AssumeValidState::Matched { hash, height };
         }
@@ -1274,6 +1274,7 @@ impl ChainInner {
             ));
         }
         assert_eq!(chain.below_tip.len() + 1, loaded.headers.len());
+        assert_eq!(chain.header_heights.len(), chain.below_tip.len() + 1);
         assert_eq!(chain.tip.hash(), loaded.tip_hash);
         assert_eq!(chain.work, loaded.tip_work);
 
@@ -1506,10 +1507,7 @@ impl ChainInner {
                     plan,
                 )));
             }
-            self.below_tip.clear();
-            self.tip = genesis;
-            self.header_heights.clear();
-            self.header_heights.insert(genesis_hash, 0);
+            self.reset_headers_to_genesis(genesis, genesis_hash);
             self.work = genesis_work;
             self.connected_work = genesis_work;
             self.truncate_connected_tx_counts(1);
@@ -1541,10 +1539,7 @@ impl ChainInner {
                 else {
                     panic!("the genesis of {network:?} has no proof of work");
                 };
-                self.below_tip.clear();
-                self.tip = genesis;
-                self.header_heights.clear();
-                self.header_heights.insert(genesis_hash, 0);
+                self.reset_headers_to_genesis(genesis, genesis_hash);
                 self.work = genesis_work;
                 self.connected_work = genesis_work;
                 self.truncate_connected_tx_counts(1);
@@ -2235,21 +2230,7 @@ impl ChainInner {
                     self.utxo.best_block(),
                     self.header_at(self.utxo.height()).hash()
                 );
-                assert_eq!(
-                    self.header_heights.remove(&self.tip.hash()),
-                    Some(self.below_tip.len())
-                );
-                for (offset, header) in self.below_tip[validated.fork_height + 1..]
-                    .iter()
-                    .enumerate()
-                {
-                    assert_eq!(
-                        self.header_heights.remove(&header.hash()),
-                        Some(validated.fork_height + 1 + offset)
-                    );
-                }
-                self.tip = self.below_tip[validated.fork_height];
-                self.below_tip.truncate(validated.fork_height);
+                self.truncate_headers_to(validated.fork_height);
                 self.assume_valid.truncate(validated.fork_height);
                 self.work = validated.work_at_fork;
                 self.extend_store(
@@ -2260,6 +2241,7 @@ impl ChainInner {
                 );
                 assert_eq!(self.tip.hash(), validated.last_hash);
                 assert_eq!(self.below_tip.len(), validated.expected_len);
+                assert_eq!(self.header_heights.len(), self.below_tip.len() + 1);
                 assert_eq!(
                     self.utxo.best_block(),
                     self.header_at(self.utxo.height()).hash()
@@ -2446,6 +2428,49 @@ impl ChainInner {
         header_at(&self.below_tip, &self.tip, height)
     }
 
+    fn header_height(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<usize> {
+        let &height = self.header_heights.get(&hash)?;
+        assert!(height <= self.below_tip.len());
+        assert_eq!(self.header_at(height).hash(), hash);
+        Some(height)
+    }
+
+    fn reset_headers_to_genesis(
+        &mut self,
+        genesis: crate::block::BlockHeader,
+        genesis_hash: bitcoin_hashes::sha256d::Hash,
+    ) {
+        assert_eq!(genesis.hash(), genesis_hash);
+        self.below_tip.clear();
+        self.tip = genesis;
+        self.header_heights.clear();
+        assert_eq!(self.header_heights.insert(genesis_hash, 0), None);
+        assert!(self.below_tip.is_empty());
+        assert_eq!(self.header_heights.len(), 1);
+    }
+
+    fn truncate_headers_to(&mut self, fork_height: usize) {
+        assert!(fork_height < self.below_tip.len());
+        assert_eq!(self.header_heights.len(), self.below_tip.len() + 1);
+        assert_eq!(
+            self.header_heights.remove(&self.tip.hash()),
+            Some(self.below_tip.len())
+        );
+        for (offset, header) in self.below_tip[fork_height + 1..].iter().enumerate() {
+            assert_eq!(
+                self.header_heights.remove(&header.hash()),
+                Some(fork_height + 1 + offset)
+            );
+        }
+        self.tip = self.below_tip[fork_height];
+        self.below_tip.truncate(fork_height);
+        assert_eq!(self.header_heights.len(), self.below_tip.len() + 1);
+        assert_eq!(
+            self.header_heights.get(&self.tip.hash()),
+            Some(&fork_height)
+        );
+    }
+
     fn stored_work(&self, header: &crate::block::BlockHeader) -> crate::pow::Work {
         match crate::pow::work(header.bits, self.network()) {
             Some(work) => work,
@@ -2461,8 +2486,12 @@ impl ChainInner {
         work_cache: &mut crate::pow::WorkCache,
     ) {
         let network = self.network();
-        assert!(!headers.is_empty());
+        let headers_count = headers.len();
+        assert!(headers_count > 0);
         assert!(work > self.work);
+        let index_len_before = self.header_heights.len();
+        self.below_tip.reserve(headers_count);
+        self.header_heights.reserve(headers_count);
         let mut stored_work = Some(self.work);
         self.work = work;
         let genesis_time = network.genesis().time;
@@ -2471,12 +2500,9 @@ impl ChainInner {
                 .push(std::mem::replace(&mut self.tip, header));
             let tip_height = std::num::NonZeroUsize::new(self.below_tip.len())
                 .expect("pushed header makes height nonzero");
-            assert_eq!(
-                self.header_heights
-                    .insert(self.tip.hash(), tip_height.get()),
-                None
-            );
-            self.assume_valid.observe_header(tip_height, &self.tip);
+            let tip_hash = self.tip.hash();
+            assert_eq!(self.header_heights.insert(tip_hash, tip_height.get()), None);
+            self.assume_valid.observe_header(tip_height, tip_hash);
             stored_work = stored_work
                 .zip(work_cache.work(self.tip.bits))
                 .map(|(sum, header_work)| sum.saturating_add(header_work));
@@ -2487,6 +2513,7 @@ impl ChainInner {
                 self.tip.time >= crate::pow::timewarp_time_min(network, self.ancestors_of_tip())
             );
         }
+        assert_eq!(self.header_heights.len(), index_len_before + headers_count);
         if let AssumeValidState::Matched { hash, height } = self.assume_valid {
             assert!(height.get() <= self.below_tip.len());
             assert_eq!(self.header_at(height.get()).hash(), hash);
@@ -3114,16 +3141,13 @@ impl ChainInner {
     }
 
     fn header(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<crate::block::BlockHeader> {
-        let &height = self.header_heights.get(&hash)?;
-        let header = *self.header_at(height);
-        assert_eq!(header.hash(), hash);
-        Some(header)
+        let height = self.header_height(hash)?;
+        Some(*self.header_at(height))
     }
 
     fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
-        let &height = self.header_heights.get(&hash)?;
+        let height = self.header_height(hash)?;
         let header = *self.header_at(height);
-        assert_eq!(header.hash(), hash);
         let connected_height = self.connected_height();
         assert_eq!(self.connected_tx_counts.len(), connected_height + 1);
         let status = if height <= connected_height {
@@ -3233,26 +3257,35 @@ impl ChainInner {
         }
     }
 
-    fn read_raw_block_at(
-        &self,
-        height: usize,
-        header: crate::block::BlockHeader,
-    ) -> Result<Vec<u8>, ReadStoredBlockError> {
+    fn read_raw_block_at(&self, height: usize) -> Result<Vec<u8>, ReadStoredBlockError> {
+        let header = self.header_at(height);
         let Some(height) = std::num::NonZeroUsize::new(height) else {
-            return Ok(self.network().genesis_block_bytes());
+            assert_eq!(*header, self.network().genesis());
+            let raw = self.network().genesis_block_bytes();
+            assert_eq!(
+                raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>(),
+                Some(&header.to_bytes())
+            );
+            return Ok(raw);
         };
-        if matches!(self.store, StoreState::Memory) {
-            return Err(ReadStoredBlockError::NoDatadir);
-        }
-        if height.get() > self.connected_height() {
-            return Err(ReadStoredBlockError::NotStored);
-        }
         let store = match &self.store {
-            StoreState::Persistent(store) => store,
-            StoreState::CommitInFlight => return Err(ReadStoredBlockError::ReadFailed),
-            StoreState::Memory => unreachable!("checked above"),
+            StoreState::Memory => return Err(ReadStoredBlockError::NoDatadir),
+            StoreState::CommitInFlight => {
+                if height.get() <= self.connected_height() {
+                    return Err(ReadStoredBlockError::ReadFailed);
+                }
+                return Err(ReadStoredBlockError::NotStored);
+            }
+            StoreState::Persistent(store) => {
+                let connected_height = self.connected_height();
+                if height.get() <= connected_height {
+                    assert_eq!(store.staged_blocks_height(), connected_height);
+                    store
+                } else {
+                    return Err(ReadStoredBlockError::NotStored);
+                }
+            }
         };
-        assert_eq!(store.staged_blocks_height(), self.connected_height());
         let raw = match store.read_block(height) {
             Ok(raw) => raw,
             Err(
@@ -3262,11 +3295,9 @@ impl ChainInner {
         let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>() else {
             return Err(ReadStoredBlockError::ReadFailed);
         };
-        let mut header_input = raw_header.as_slice();
-        if crate::serialize::Decode::decode(&mut header_input) != Ok(header) {
+        if *raw_header != header.to_bytes() {
             return Err(ReadStoredBlockError::ReadFailed);
         }
-        assert!(header_input.is_empty());
         Ok(raw)
     }
 
@@ -3274,13 +3305,10 @@ impl ChainInner {
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Vec<u8>, ReadStoredBlockError> {
-        let &height = self
-            .header_heights
-            .get(&hash)
+        let height = self
+            .header_height(hash)
             .ok_or(ReadStoredBlockError::NotFound)?;
-        let header = *self.header_at(height);
-        assert_eq!(header.hash(), hash);
-        self.read_raw_block_at(height, header)
+        self.read_raw_block_at(height)
     }
 
     fn read_block(
@@ -3291,7 +3319,7 @@ impl ChainInner {
             .header_info(hash)
             .ok_or(ReadStoredBlockError::NotFound)?;
         assert_eq!(info.hash, hash);
-        let raw = self.read_raw_block_at(info.height, info.header)?;
+        let raw = self.read_raw_block_at(info.height)?;
         assert!(matches!(info.status, HeaderStatus::Connected { .. }));
         Ok((info, raw))
     }
@@ -7543,18 +7571,35 @@ mod tests {
         assert_eq!(genesis_info.height, 0);
         assert_eq!(genesis_raw, regtest.genesis_block_bytes());
         assert_eq!(
+            view.read_raw_block(genesis.hash()),
+            Ok(regtest.genesis_block_bytes())
+        );
+        assert_eq!(
             view.read_block(block_1.header.hash()),
+            Err(super::ReadStoredBlockError::ReadFailed)
+        );
+        assert_eq!(
+            view.read_raw_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::ReadFailed)
         );
         assert_eq!(
             view.read_block(header_2.hash()),
             Err(super::ReadStoredBlockError::NotStored)
         );
+        assert_eq!(
+            view.read_raw_block(header_2.hash()),
+            Err(super::ReadStoredBlockError::NotStored)
+        );
 
         let completed = commit.run();
         chain.finish_header_commit(token, completed).unwrap();
-        let (info, _raw) = view.read_block(block_1.header.hash()).unwrap();
+        let (info, raw) = view.read_block(block_1.header.hash()).unwrap();
         assert_eq!(info.height, 1);
+        assert_eq!(view.read_raw_block(block_1.header.hash()), Ok(raw));
+        assert_eq!(
+            view.read_raw_block(header_2.hash()),
+            Err(super::ReadStoredBlockError::NotStored)
+        );
     }
 
     #[test]

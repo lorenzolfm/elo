@@ -649,12 +649,15 @@ impl Server {
         };
         let hash = parse_display_hash(hash_str)?;
         let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
-        if verbosity == BlockVerbosity::Hex {
-            let raw = self
-                .chain
-                .read_raw_block(hash)
-                .map_err(read_stored_block_error)?;
-            return Ok(crate::json::Value::String(hex_lower(&raw)));
+        match verbosity {
+            BlockVerbosity::Hex => {
+                let raw = self
+                    .chain
+                    .read_raw_block(hash)
+                    .map_err(read_stored_block_error)?;
+                return Ok(crate::json::Value::String(hex_lower(&raw)));
+            }
+            BlockVerbosity::Json => {}
         }
 
         let (info, raw) = self
@@ -787,20 +790,19 @@ impl Server {
                 RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
             })?,
         };
-        if !verbose {
+        if verbose {
+            let info = self
+                .chain
+                .header_info(hash)
+                .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+            Ok(crate::json::Value::Object(header_fields(info)))
+        } else {
             let header = self
                 .chain
                 .header(hash)
                 .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-            return Ok(crate::json::Value::String(hex_lower(&header.to_bytes())));
+            Ok(crate::json::Value::String(hex_lower(&header.to_bytes())))
         }
-
-        let info = self
-            .chain
-            .header_info(hash)
-            .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-
-        Ok(crate::json::Value::Object(header_fields(info)))
     }
 
     fn get_blockchain_info(&self) -> crate::json::Value {
