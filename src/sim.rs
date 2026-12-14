@@ -755,6 +755,14 @@ impl<M: PeerManager> Simulation<M> {
                         assert!(conn.node_index < self.nodes.len());
                         let source = sim_group_to_netgroup(self.nodes[conn.node_index].group);
                         self.address_groups.insert((batch.group(), source));
+                        for node in &self.nodes {
+                            if let std::net::IpAddr::V4(v4) = node.addr.ip().to_canonical()
+                                && v4.octets()[..2] == batch.prefix
+                            {
+                                self.address_groups
+                                    .insert((sim_group_to_netgroup(node.group), source));
+                            }
+                        }
                     }
                     self.dispatch_to_manager(PeerEvent::Message {
                         peer,
@@ -1334,12 +1342,13 @@ pub(crate) struct SimGroupMapper {
 
 impl SimGroupMapper {
     pub(crate) fn from_nodes(nodes: &[SimNodeConfig]) -> Self {
+        assert!(nodes.len() <= NODES_MAX);
         let mut groups = std::collections::BTreeMap::new();
         for node in nodes {
-            groups.insert(
-                node.addr.ip().to_canonical(),
-                sim_group_to_netgroup(node.group),
-            );
+            let group = sim_group_to_netgroup(node.group);
+            if let Some(previous) = groups.insert(node.addr.ip().to_canonical(), group) {
+                assert_eq!(previous, group);
+            }
         }
         Self { groups }
     }
@@ -1423,6 +1432,7 @@ impl SimPeerManager {
         pm_actions: &[crate::peer_manager::PeerAction],
         actions: &mut Vec<PeerAction>,
     ) {
+        assert!(pm_actions.len() <= ACTIONS_PER_STEP_MAX);
         for &action in pm_actions {
             match action {
                 crate::peer_manager::PeerAction::Dial { addr, role } => {
@@ -1552,7 +1562,8 @@ impl PeerManager for SimPeerManager {
                     })
                     .collect();
                 for peer in stale {
-                    self.sync.remove(&peer);
+                    let removed = self.sync.remove(&peer);
+                    assert!(removed.is_some());
                     self.inner.handle(
                         crate::peer_manager::PeerEvent::Disconnected {
                             peer,
