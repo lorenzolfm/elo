@@ -8516,7 +8516,7 @@ impl HeaderStore {
         for record in records {
             assert!(!record.keys.is_empty());
             for &key in record.keys {
-                assert!(key.tx_num().get() >= self.txid.tx_count());
+                assert!(key.tx_num().get() >= tx_count);
                 all_keys.push(key);
             }
             let block_max_end = record
@@ -10561,6 +10561,35 @@ pub(crate) mod fuzz {
                 assert_eq!(super::encode_filter_meta_tail_sector(&metas), sector);
             }
         }
+        let tx_meta_counts = [
+            first % super::TX_INDEX_HEIGHT_METAS_PER_SECTOR,
+            (data.len() / super::TX_INDEX_HEIGHT_META_ROW_SIZE)
+                .min(super::TX_INDEX_HEIGHT_METAS_PER_SECTOR - 1),
+        ];
+        for tx_meta_tail_count in tx_meta_counts {
+            if let Some(metas) =
+                super::decode_tx_index_height_meta_tail_sector(&sector, tx_meta_tail_count)
+            {
+                assert_eq!(metas.len(), tx_meta_tail_count);
+                assert_eq!(
+                    super::encode_tx_index_height_meta_tail_sector(&metas),
+                    sector
+                );
+            }
+        }
+        let txpos_dir_counts = [
+            first % super::TXPOS_DIR_PER_SECTOR,
+            (data.len() / super::TXPOS_DIR_ROW_SIZE).min(super::TXPOS_DIR_PER_SECTOR - 1),
+        ];
+        for dir_tail_count in txpos_dir_counts {
+            if let Some(entries) = super::decode_txpos_dir_tail_sector(&sector, dir_tail_count) {
+                assert_eq!(entries.len(), dir_tail_count);
+                assert_eq!(super::encode_txpos_dir_tail_sector(&entries), sector);
+            }
+        }
+        if let Some(data_tail) = super::decode_txpos_data_tail_sector(&sector) {
+            assert_eq!(super::encode_txpos_data_tail_sector(&data_tail), sector);
+        }
     }
 
     fn check_full_sector_instance(sector: &super::Sector) {
@@ -10608,6 +10637,63 @@ pub(crate) mod fuzz {
                 super::encode_filter_meta_sector(network, sector_index, prev_digest, &filter_metas);
             assert_eq!(reencoded, *sector);
             assert_eq!(reencoded_digest, digest);
+        }
+
+        for layout in [
+            super::TXPOS_META_SECTOR_LAYOUT,
+            super::TXID_META_SECTOR_LAYOUT,
+        ] {
+            let mut tx_metas = Vec::with_capacity(super::TX_INDEX_HEIGHT_METAS_PER_SECTOR);
+            if let Some(digest) = super::decode_tx_index_height_meta_sector(
+                layout,
+                network,
+                sector_index,
+                prev_digest,
+                sector,
+                &mut tx_metas,
+            ) {
+                assert_eq!(tx_metas.len(), super::TX_INDEX_HEIGHT_METAS_PER_SECTOR);
+                let (reencoded, reencoded_digest) = super::encode_tx_index_height_meta_sector(
+                    layout,
+                    network,
+                    sector_index,
+                    prev_digest,
+                    &tx_metas,
+                );
+                assert_eq!(reencoded, *sector);
+                assert_eq!(reencoded_digest, digest);
+            }
+        }
+
+        let mut dir_entries = Vec::with_capacity(super::TXPOS_DIR_PER_SECTOR);
+        if let Some(digest) = super::decode_txpos_dir_sector(
+            network,
+            sector_index,
+            prev_digest,
+            sector,
+            &mut dir_entries,
+        ) {
+            assert_eq!(dir_entries.len(), super::TXPOS_DIR_PER_SECTOR);
+            let (reencoded, reencoded_digest) =
+                super::encode_txpos_dir_sector(network, sector_index, prev_digest, &dir_entries);
+            assert_eq!(reencoded, *sector);
+            assert_eq!(reencoded_digest, digest);
+        }
+
+        if let Some((first_chunk_index, chunks, digest)) =
+            super::decode_txpos_data_sector_chunks(network, sector_index, prev_digest, sector)
+            && let Ok(sector_u32) = u32::try_from(sector_index)
+        {
+            let (reencoded, reencoded_digest, dir_rows) = super::encode_txpos_data_sector(
+                network,
+                u64::from(sector_u32),
+                prev_digest,
+                first_chunk_index,
+                &chunks,
+            );
+            assert_eq!(reencoded, *sector);
+            assert_eq!(reencoded_digest, digest);
+            assert_eq!(dir_rows.len(), chunks.len());
         }
     }
 
@@ -10804,9 +10890,16 @@ pub(crate) mod fuzz {
         }
     }
 
+    fn check_txpos_chunk(data: &[u8]) {
+        if let Ok(entries) = crate::txindex::decode_txpos_chunk(data) {
+            assert_eq!(crate::txindex::encode_txpos_chunk(&entries), data);
+        }
+    }
+
     pub fn storage(data: &[u8]) {
         check_block_meta(data);
         check_filter_meta(data);
+        check_txpos_chunk(data);
         check_tail_sectors(data);
         check_full_sectors(data);
         check_superblock(data);

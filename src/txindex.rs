@@ -1043,7 +1043,12 @@ fn read_manifest_payload_from_grid<G: GridReader>(
     {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
     }
-    let mut payload = Vec::with_capacity(payload_len);
+    let min_payload_len = (chunk_count - 1) * TXID_MANIFEST_CHUNK_DATA_MAX + 1;
+    let max_payload_len = chunk_count * TXID_MANIFEST_CHUNK_DATA_MAX;
+    if !(min_payload_len..=max_payload_len).contains(&payload_len) {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    let mut payload = Vec::with_capacity(payload_len.min(TXID_MANIFEST_CHUNK_DATA_MAX * 4));
     let mut all_blocks = Vec::with_capacity(chunk_count + 1);
     for chunk_index in 0..chunk_count {
         let pointer = decode_block_pointer(
@@ -2677,6 +2682,14 @@ mod tests {
             Box::new(|b| {
                 b[12..16].copy_from_slice(&((big_payload.len() - 1) as u32).to_le_bytes());
             }),
+            Box::new(|b| {
+                b[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+            }),
+            Box::new(|b| {
+                b[12..16].copy_from_slice(
+                    &((TXID_MANIFEST_CHUNK_DATA_MAX * 3 + 1) as u32).to_le_bytes(),
+                );
+            }),
         ];
         for (idx, mutate) in corrupt_root_mutations.iter().enumerate() {
             let mut mutated = valid_root_bytes.clone();
@@ -2690,6 +2703,27 @@ mod tests {
                 "corrupt_root_mutations[{idx}]"
             );
         }
+
+        let mut huge_len_root_bytes = valid_root_bytes.clone();
+        huge_len_root_bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let huge_len_root = grid.put(crate::grid::UserBlockKind::Manifest, huge_len_root_bytes);
+        grid.clear_reads();
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, huge_len_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        assert_eq!(grid.read_count(), 1);
+
+        let mut short_len_root_bytes = valid_root_bytes.clone();
+        short_len_root_bytes[12..16]
+            .copy_from_slice(&((TXID_MANIFEST_CHUNK_DATA_MAX * 2) as u32).to_le_bytes());
+        let short_len_root = grid.put(crate::grid::UserBlockKind::Manifest, short_len_root_bytes);
+        grid.clear_reads();
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, short_len_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        assert_eq!(grid.read_count(), 1);
 
         let mut empty_last_root_bytes = valid_root_bytes.clone();
         empty_last_root_bytes[12..16]
