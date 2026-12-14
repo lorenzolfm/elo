@@ -2898,23 +2898,47 @@ mod tests {
             }],
         );
         let block3 = mine_block(block2.header, cb3.clone(), Vec::new());
+        let cb4 = make_coinbase(
+            4,
+            4,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x54],
+            }],
+        );
+        let block4 = mine_block(block3.header, cb4.clone(), Vec::new());
+        let cb5 = make_coinbase(
+            5,
+            5,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x55],
+            }],
+        );
+        let block5 = mine_block(block4.header, cb5.clone(), Vec::new());
         connect_blocks_on_chain(
             &mut chain,
             1,
-            &[block1.clone(), block2.clone(), block3.clone()],
+            &[
+                block1.clone(),
+                block2.clone(),
+                block3.clone(),
+                block4.clone(),
+                block5.clone(),
+            ],
         );
 
         let view = chain.view();
         let mut txpos = view.with_store(super::TxposConsumer::open).unwrap();
         assert_eq!(
             super::step_consumer(&view, &mut txpos, 10),
-            Ok(super::StepOutcome::Advanced { height: 3 })
+            Ok(super::StepOutcome::Advanced { height: 5 })
         );
 
         let cb2_txid = cb2.txid();
         let cb2_prefix: [u8; 8] = cb2_txid.as_byte_array()[..8].try_into().unwrap();
-        let cb3_txid = cb3.txid();
-        let cb3_prefix: [u8; 8] = cb3_txid.as_byte_array()[..8].try_into().unwrap();
+        let cb5_txid = cb5.txid();
+        let cb5_prefix: [u8; 8] = cb5_txid.as_byte_array()[..8].try_into().unwrap();
         let genesis_txid =
             bitcoin_hashes::sha256d::Hash::from_byte_array(network.genesis().merkle_root);
 
@@ -2923,22 +2947,26 @@ mod tests {
                 genesis_txid,
                 crate::txindex::TxNum::new(0).unwrap(),
             )];
-            let k1 = [
-                crate::txindex::TxidKey::from_txid(
-                    cb1.txid(),
-                    crate::txindex::TxNum::new(1).unwrap(),
-                ),
-                crate::txindex::TxidKey::new(cb2_prefix, crate::txindex::TxNum::new(1).unwrap()),
-                crate::txindex::TxidKey::new(cb3_prefix, crate::txindex::TxNum::new(1).unwrap()),
-            ];
-            let k2 = [
-                crate::txindex::TxidKey::new(cb2_prefix, crate::txindex::TxNum::new(2).unwrap()),
-                crate::txindex::TxidKey::new(cb3_prefix, crate::txindex::TxNum::new(2).unwrap()),
-            ];
-            let k3 = [
-                crate::txindex::TxidKey::new(cb2_prefix, crate::txindex::TxNum::new(3).unwrap()),
-                crate::txindex::TxidKey::new(cb3_prefix, crate::txindex::TxNum::new(3).unwrap()),
-            ];
+            let k1 = [crate::txindex::TxidKey::new(
+                cb2_prefix,
+                crate::txindex::TxNum::new(1).unwrap(),
+            )];
+            let k2 = [crate::txindex::TxidKey::new(
+                cb2_prefix,
+                crate::txindex::TxNum::new(2).unwrap(),
+            )];
+            let k3 = [crate::txindex::TxidKey::new(
+                cb2_prefix,
+                crate::txindex::TxNum::new(3).unwrap(),
+            )];
+            let k4 = [crate::txindex::TxidKey::new(
+                cb5_prefix,
+                crate::txindex::TxNum::new(4).unwrap(),
+            )];
+            let k5 = [crate::txindex::TxidKey::new(
+                cb5_prefix,
+                crate::txindex::TxNum::new(5).unwrap(),
+            )];
             store
                 .append_txid(&[
                     crate::storage::TxidBlockRecord {
@@ -2957,6 +2985,14 @@ mod tests {
                         block_hash: *block3.header.hash().as_byte_array(),
                         keys: &k3,
                     },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block4.header.hash().as_byte_array(),
+                        keys: &k4,
+                    },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block5.header.hash().as_byte_array(),
+                        keys: &k5,
+                    },
                 ])
                 .unwrap();
         })
@@ -2974,12 +3010,12 @@ mod tests {
         assert_eq!(found_cb2.block_height(), 2);
         assert_eq!(found_cb2.bytes(), encode_tx_bytes(&cb2).as_slice());
 
-        let found_cb3 = chain
-            .read_transaction_by_txid(*cb3_txid.as_byte_array())
+        let found_cb5 = chain
+            .read_transaction_by_txid(*cb5_txid.as_byte_array())
             .unwrap()
             .unwrap();
-        assert_eq!(found_cb3.block_height(), 3);
-        assert_eq!(found_cb3.bytes(), encode_tx_bytes(&cb3).as_slice());
+        assert_eq!(found_cb5.block_height(), 5);
+        assert_eq!(found_cb5.bytes(), encode_tx_bytes(&cb5).as_slice());
 
         let mut fake_txid = *cb2_txid.as_byte_array();
         fake_txid[31] ^= 0xff;

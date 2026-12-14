@@ -1913,6 +1913,11 @@ impl ChainInner {
                     ));
                 }
             };
+            if tx_num >= txpos_meta.end_tx_num {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                ));
+            }
             let expected_hash = self.header_at(height).hash();
             if txpos_meta.block_hash != *expected_hash.as_byte_array() {
                 continue;

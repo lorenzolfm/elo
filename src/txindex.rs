@@ -666,11 +666,15 @@ fn decode_index_block(bytes: &[u8]) -> Result<TxidIndexBlock, TxidCorruptReason>
     if version != TXID_GRID_VERSION {
         return Err(TxidCorruptReason::IndexBlockHeader);
     }
-    let chunk_count = u32_to_usize(decode_u32(&mut input, TxidCorruptReason::IndexBlockHeader)?);
+    let chunk_count_u32 = decode_u32(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+    let chunk_count = u32_to_usize(chunk_count_u32);
     let entry_count = decode_u32(&mut input, TxidCorruptReason::IndexBlockHeader)?;
     let max_key = decode_txid_key(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+    let max_entries = u64::from(chunk_count_u32) * usize_to_u64(TXID_DATA_KEYS_MAX);
     if !(2..=TXID_INDEX_CHUNKS_MAX).contains(&chunk_count)
         || u32_to_usize(entry_count) < chunk_count
+        || u32_to_usize(entry_count) > TXID_TABLE_KEYS_MAX
+        || u64::from(entry_count) > max_entries
         || input.len() != chunk_count * TXID_INDEX_ENTRY_SIZE
     {
         return Err(TxidCorruptReason::IndexBlockHeader);
@@ -709,6 +713,8 @@ fn write_filter_to_grid<G: GridWriter>(
 ) -> Result<(u32, Vec<crate::grid::BlockPointer>), TxidError> {
     let mut bytes = Vec::with_capacity(TXID_FILTER_HEADER_SIZE + filter.fingerprints_len());
     filter.encode(&mut bytes);
+    assert!(bytes.len() >= TXID_FILTER_HEADER_SIZE);
+    assert!(bytes.len() <= TXID_FILTER_ENCODED_SIZE_MAX);
     let filter_len = u32::try_from(bytes.len()).map_err(|_| TxidError::ManifestTooLarge)?;
     let mut pointers = Vec::with_capacity(bytes.len().div_ceil(crate::grid::BLOCK_PAYLOAD_MAX));
     for chunk in bytes.chunks(crate::grid::BLOCK_PAYLOAD_MAX) {
@@ -883,11 +889,14 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorr
         return Err(TxidCorruptReason::ManifestTableMeta);
     };
     let max_entries = u64::from(data_block_count) * usize_to_u64(TXID_DATA_KEYS_MAX);
-    let valid_entries = u64::from(entry_count_u32) <= max_entries;
+    let valid_entries = u32_to_usize(entry_count_u32) <= TXID_TABLE_KEYS_MAX
+        && u64::from(entry_count_u32) <= max_entries;
     let valid_keys = if entry_count_u32 == 1 {
         min_key == max_key && min_tx_num == max_tx_num && min_tx_num == min_key.tx_num().get()
     } else {
-        min_key < max_key && min_tx_num < max_tx_num
+        min_key < max_key
+            && min_tx_num < max_tx_num
+            && (max_tx_num - min_tx_num) >= u64::from(entry_count_u32 - 1)
     };
     let valid_tx_nums = max_tx_num <= TX_NUM_MAX
         && min_key.tx_num().get() >= min_tx_num
@@ -1172,6 +1181,12 @@ fn write_table_to_grid<G: GridWriter>(
         max_tx_num = max_tx_num.max(tx_num);
         prefix_hashes.push(key.prefix_u64());
         prev = Some(key);
+    }
+    if keys.len() == 1 {
+        assert_eq!(min_tx_num, max_tx_num);
+    } else {
+        assert!(min_tx_num < max_tx_num);
+        assert!(max_tx_num - min_tx_num >= usize_to_u64(keys.len() - 1));
     }
     let filter = crate::utxo_forest::BinaryFuse8::build(&prefix_hashes)?;
     let (filter_len, filter_blocks) = write_filter_to_grid(grid, &filter)?;
@@ -1561,6 +1576,20 @@ impl TxidLsm {
         self.grid.needs_recovery()
     }
 
+    pub(crate) fn tx_num_bounds(&self) -> Option<(u64, u64)> {
+        let mut min_tx_num = u64::MAX;
+        let mut max_tx_num = 0u64;
+        let mut found = false;
+        for level in &self.manifest.levels {
+            for table in level {
+                min_tx_num = min_tx_num.min(table.min_tx_num);
+                max_tx_num = max_tx_num.max(table.max_tx_num);
+                found = true;
+            }
+        }
+        found.then_some((min_tx_num, max_tx_num))
+    }
+
     pub(crate) fn mark_needs_recovery(&mut self) {
         self.has_pending_checkpoint = false;
         self.grid.mark_needs_recovery();
@@ -1824,6 +1853,39 @@ impl TxidLsm {
             return Err(TxidError::Corrupt(TxidCorruptReason::ManifestBlockLeak));
         }
         Ok(usize_to_u64(unique.len()))
+    }
+}
+
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) fn fuzz_codecs(data: &[u8]) {
+    if let Ok(keys) = decode_data_block(data) {
+        assert_eq!(encode_data_block(&keys), data);
+    }
+    if let Ok(index) = decode_index_block(data) {
+        assert_eq!(encode_index_block(&index), data);
+    }
+    let mut input = data;
+    if let Ok(raw) = decode_raw_table_meta(&mut input) {
+        let consumed = data.len() - input.len();
+        let filter = crate::utxo_forest::BinaryFuse8::build(&[raw.min_key.prefix_u64()])
+            .expect("single-key filter builds");
+        let meta = TxidTableMeta {
+            id: raw.id,
+            storage: raw.storage,
+            entry_count: raw.entry_count,
+            min_key: raw.min_key,
+            max_key: raw.max_key,
+            min_tx_num: raw.min_tx_num,
+            max_tx_num: raw.max_tx_num,
+            filter_len: raw.filter_len,
+            filter_blocks: raw.filter_blocks,
+            filter,
+        };
+        let mut reencoded = Vec::with_capacity(consumed);
+        meta.encode_record(&mut reencoded)
+            .expect("decoded table meta reencodes");
+        assert_eq!(reencoded.as_slice(), &data[..consumed]);
     }
 }
 
@@ -3237,5 +3299,108 @@ mod tests {
                 crate::grid::GridCheckpointError::NeedsRecovery
             ))
         ));
+    }
+
+    #[test]
+    fn txid_table_meta_and_index_reject_oversized_entry_counts_and_report_bounds() {
+        let mut grid = FakeGrid::new();
+        let ptr1 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(1, 0)]),
+        );
+        let ptr2 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(2, 1)]),
+        );
+        let idx = TxidIndexBlock {
+            entry_count: 2,
+            max_key: key(2, 1),
+            chunks: vec![
+                TxidIndexEntry {
+                    first_key: key(1, 0),
+                    pointer: ptr1,
+                },
+                TxidIndexEntry {
+                    first_key: key(2, 1),
+                    pointer: ptr2,
+                },
+            ],
+        };
+        let encoded_idx = encode_index_block(&idx);
+        assert!(decode_index_block(&encoded_idx).is_ok());
+
+        let mut too_many_for_chunks = encoded_idx.clone();
+        too_many_for_chunks[12..16]
+            .copy_from_slice(&((2 * TXID_DATA_KEYS_MAX as u32) + 1).to_le_bytes());
+        assert_eq!(
+            decode_index_block(&too_many_for_chunks),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+
+        let mut over_table_max = encoded_idx.clone();
+        over_table_max[12..16].copy_from_slice(&((TXID_TABLE_KEYS_MAX as u32) + 1).to_le_bytes());
+        assert_eq!(
+            decode_index_block(&over_table_max),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+
+        let filter = crate::utxo_forest::BinaryFuse8::build(&[1u64, 2u64]).unwrap();
+        let (filter_len, filter_blocks) = write_filter_to_grid(&mut grid, &filter).unwrap();
+        let meta = TxidTableMeta {
+            id: 0,
+            storage: TxidTableStorage::Indexed {
+                index_root: ptr1,
+                data_block_count: 300,
+            },
+            entry_count: std::num::NonZeroU32::new(TXID_TABLE_KEYS_MAX as u32).unwrap(),
+            min_key: key(10, 0),
+            max_key: key(20, TXID_TABLE_KEYS_MAX as u64 - 1),
+            min_tx_num: 0,
+            max_tx_num: TXID_TABLE_KEYS_MAX as u64 - 1,
+            filter_len,
+            filter_blocks: filter_blocks.clone(),
+            filter,
+        };
+        let mut meta_bytes = Vec::new();
+        meta.encode_record(&mut meta_bytes).unwrap();
+        assert!(decode_raw_table_meta(&mut meta_bytes.as_slice()).is_ok());
+
+        let mut meta_over_max = meta_bytes.clone();
+        meta_over_max[53..57].copy_from_slice(&((TXID_TABLE_KEYS_MAX as u32) + 1).to_le_bytes());
+        meta_over_max[91..99].copy_from_slice(&(TXID_TABLE_KEYS_MAX as u64).to_le_bytes());
+        assert_eq!(
+            decode_raw_table_meta(&mut meta_over_max.as_slice()).err(),
+            Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        let mut meta_short_span = meta_bytes.clone();
+        meta_short_span[91..99].copy_from_slice(&(TXID_TABLE_KEYS_MAX as u64 - 2).to_le_bytes());
+        assert_eq!(
+            decode_raw_table_meta(&mut meta_short_span.as_slice()).err(),
+            Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        let file = crate::storage::FileId::TxidGrid;
+        let config = TxidLsmConfig {
+            l0_compaction_trigger: 2,
+            target_table_keys: 4,
+        };
+        let mut storage =
+            CountingStorage::new(crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ));
+        let mut lsm = TxidLsm::new_empty(file, 256, config);
+        assert_eq!(lsm.tx_num_bounds(), None);
+        let prep = lsm
+            .prepare_append(
+                &mut storage,
+                vec![key(10, 0), key(20, 1), key(30, 2), key(40, 3)],
+            )
+            .unwrap();
+        lsm.finish_update(prep);
+        assert_eq!(lsm.tx_num_bounds(), Some((0, 3)));
+        let prep_rw = lsm.prepare_rewind(&mut storage, 2).unwrap();
+        lsm.finish_update(prep_rw);
+        assert_eq!(lsm.tx_num_bounds(), Some((0, 1)));
     }
 }

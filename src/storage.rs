@@ -1437,8 +1437,13 @@ impl Storage for PosixStorage {
     fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
         match file {
             file if file.is_lazy_file() => {
-                if self.lazy_file(file).is_none() && !self.dir.join(file.name()).exists() {
-                    return Ok(());
+                if self.lazy_file(file).is_none() {
+                    let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
+                        StorageError::from_io(file, Operation::Metadata, &error)
+                    })?;
+                    if !exists {
+                        return Ok(());
+                    }
                 }
                 self.ensure_lazy_file_open(file)?
                     .sync_all()
@@ -1458,11 +1463,13 @@ impl Storage for PosixStorage {
         let byte_len = sector_byte_offset(sector_count);
         let handle = match file {
             file if file.is_lazy_file() => {
-                if sector_count == 0
-                    && self.lazy_file(file).is_none()
-                    && !self.dir.join(file.name()).exists()
-                {
-                    return Ok(());
+                if sector_count == 0 && self.lazy_file(file).is_none() {
+                    let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
+                        StorageError::from_io(file, Operation::Metadata, &error)
+                    })?;
+                    if !exists {
+                        return Ok(());
+                    }
                 }
                 self.ensure_lazy_file_open(file)?
             }
@@ -2774,6 +2781,11 @@ fn encode_superblock(
         superblock.txpos.flushed_chunk_count() == 0,
         superblock.txpos.data_full_sectors() == 0
     );
+    assert!(superblock.txpos.data_full_sectors() <= superblock.txpos.flushed_chunk_count());
+    assert!(superblock.txpos.data_full_sectors() <= u64::from(u32::MAX) + 1);
+    for entry in &superblock.txpos_dir_tail {
+        assert!(u64::from(entry.data_sector) < superblock.txpos.data_full_sectors());
+    }
     assert!(
         superblock.txpos.data_full_sectors() != 0
             || superblock.txpos.data_last_digest() == [0; DIGEST_SIZE]
@@ -3475,6 +3487,8 @@ fn decode_superblock_inner(
         || txpos_dir_full_sectors != txpos_flushed_chunks / TXPOS_DIR_PER_SECTOR as u64
         || u64::from(txpos_dir_tail_count) != txpos_flushed_chunks % TXPOS_DIR_PER_SECTOR as u64
         || (txpos_flushed_chunks == 0) != (txpos_data_full_sectors == 0)
+        || txpos_data_full_sectors > txpos_flushed_chunks
+        || txpos_data_full_sectors > u64::from(u32::MAX) + 1
         || (txpos_data_full_sectors == 0 && txpos_data_last_digest != [0; DIGEST_SIZE])
         || (txpos_dir_full_sectors == 0 && txpos_dir_last_digest != [0; DIGEST_SIZE])
         || (txpos_meta_full_sectors == 0 && txpos_meta_last_digest != [0; DIGEST_SIZE])
@@ -3498,6 +3512,12 @@ fn decode_superblock_inner(
     else {
         return DecodedSuperblock::Corrupt;
     };
+    if txpos_dir_tail
+        .iter()
+        .any(|entry| u64::from(entry.data_sector) >= txpos_data_full_sectors)
+    {
+        return DecodedSuperblock::Corrupt;
+    }
     let Some(txpos_data_tail) = decode_txpos_data_tail_sector(txpos_data_tail_sector) else {
         return DecodedSuperblock::Corrupt;
     };
@@ -4217,7 +4237,10 @@ fn decode_txpos_data_sector_chunks(
     }
     let chunk_count = u32::from_le_bytes(read_array(&sector.0[12..16])) as usize;
     let sector_index = u64::from_le_bytes(read_array(&sector.0[16..24]));
-    if chunk_count == 0 || sector_index != expected_sector_index {
+    if chunk_count == 0
+        || sector_index != expected_sector_index
+        || u32::try_from(sector_index).is_err()
+    {
         return None;
     }
     let prev_digest = read_array::<DIGEST_SIZE>(&sector.0[24..56]);
@@ -5530,6 +5553,14 @@ impl HeaderStore {
                     }
                     _ => OpenError::Corrupt(CorruptReason::TxidGrid),
                 })?;
+                let expected_max_tx_num = active
+                    .txid
+                    .tx_count()
+                    .checked_sub(1)
+                    .expect("populated txid cursor has nonzero tx_count");
+                if lsm.tx_num_bounds() != Some((0, expected_max_tx_num)) {
+                    return Err(OpenError::Corrupt(CorruptReason::TxidGrid));
+                }
                 Some(lsm)
             }
         };
@@ -7910,10 +7941,15 @@ impl HeaderStore {
         let mut appended_metas = Vec::with_capacity(records.len());
         let mut tip_block_hash = self.txpos.tip_block_hash();
 
-        for record in records {
+        let base_height = self.txpos.height_count();
+        for (record_index, record) in records.iter().enumerate() {
             assert!(!record.positions.is_empty());
+            let expected_height = base_height
+                .checked_add(u64::try_from(record_index).expect("record index fits in u64"))
+                .expect("txpos block height fits in u64");
             for &pos in record.positions {
                 assert!(pos.is_valid());
+                assert_eq!(u64::from(pos.block_height), expected_height);
                 partial_txs.push(pos);
                 tx_count = tx_count.checked_add(1).expect("txpos tx count fits in u64");
                 assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
@@ -8091,7 +8127,10 @@ impl HeaderStore {
         self.txpos_data_tail = new_data_tail;
         self.txpos_dir_tail = new_dir_tail;
         self.txpos_meta_tail = new_meta_tail;
-        assert_eq!(self.txpos_count(), new_height_count as usize);
+        assert_eq!(
+            self.txpos_count(),
+            usize::try_from(new_height_count).expect("txpos height count fits in usize")
+        );
         Ok(())
     }
 
@@ -8141,31 +8180,41 @@ impl HeaderStore {
 
         self.sequence = next_sequence;
         self.txpos = new_txpos;
-        self.txpos_meta_sector_digests
-            .truncate(new_txpos.meta_full_sectors() as usize);
-        self.txpos_dir_sector_digests
-            .truncate(new_txpos.dir_full_sectors() as usize);
-        self.txpos_data_sector_digests
-            .truncate(new_txpos.data_full_sectors() as usize);
+        self.txpos_meta_sector_digests.truncate(
+            usize::try_from(new_txpos.meta_full_sectors()).expect("txpos meta sectors fit usize"),
+        );
+        self.txpos_dir_sector_digests.truncate(
+            usize::try_from(new_txpos.dir_full_sectors()).expect("txpos dir sectors fit usize"),
+        );
+        self.txpos_data_sector_digests.truncate(
+            usize::try_from(new_txpos.data_full_sectors()).expect("txpos data sectors fit usize"),
+        );
         self.txpos_meta_tail = new_meta_tail;
         self.txpos_dir_tail = new_dir_tail;
         self.txpos_data_tail = new_data_tail;
         assert_eq!(self.txpos_count(), target_count);
 
-        if new_txpos.meta_full_sectors() < old_txpos.meta_full_sectors() {
-            self.storage
-                .truncate_sectors(FileId::TxposMeta, new_txpos.meta_full_sectors())?;
-            self.storage.sync(FileId::TxposMeta)?;
-        }
-        if new_txpos.dir_full_sectors() < old_txpos.dir_full_sectors() {
-            self.storage
-                .truncate_sectors(FileId::TxposDir, new_txpos.dir_full_sectors())?;
-            self.storage.sync(FileId::TxposDir)?;
-        }
-        if new_txpos.data_full_sectors() < old_txpos.data_full_sectors() {
-            self.storage
-                .truncate_sectors(FileId::TxposData, new_txpos.data_full_sectors())?;
-            self.storage.sync(FileId::TxposData)?;
+        let cleanup = (|| -> Result<(), StorageError> {
+            if new_txpos.meta_full_sectors() < old_txpos.meta_full_sectors() {
+                self.storage
+                    .truncate_sectors(FileId::TxposMeta, new_txpos.meta_full_sectors())?;
+                self.storage.sync(FileId::TxposMeta)?;
+            }
+            if new_txpos.dir_full_sectors() < old_txpos.dir_full_sectors() {
+                self.storage
+                    .truncate_sectors(FileId::TxposDir, new_txpos.dir_full_sectors())?;
+                self.storage.sync(FileId::TxposDir)?;
+            }
+            if new_txpos.data_full_sectors() < old_txpos.data_full_sectors() {
+                self.storage
+                    .truncate_sectors(FileId::TxposData, new_txpos.data_full_sectors())?;
+                self.storage.sync(FileId::TxposData)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = cleanup {
+            self.needs_recovery = true;
+            return Err(error);
         }
         Ok(())
     }
@@ -8266,7 +8315,19 @@ impl HeaderStore {
                     ));
                 }
             };
-            let cut_sector = dir.data_sector as usize;
+            let cut_sector =
+                usize::try_from(dir.data_sector).expect("txpos data sector fits in usize");
+            if cut_sector >= self.txpos_data_sector_digests.len() {
+                let io = std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt txpos_dir data sector",
+                );
+                return Err(StorageError::from_io(
+                    FileId::TxposDir,
+                    Operation::Read,
+                    &io,
+                ));
+            }
             let (first_chunk_index, sector_chunks, _) = match self
                 .read_txpos_data_sector_verified(cut_sector)
             {
@@ -8282,7 +8343,10 @@ impl HeaderStore {
                     ));
                 }
             };
-            let Some(keep_in_cut_u64) = target_full_chunks.checked_sub(first_chunk_index) else {
+            let Some(keep_in_cut) = target_full_chunks
+                .checked_sub(first_chunk_index)
+                .and_then(|value| usize::try_from(value).ok())
+            else {
                 let io = std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "corrupt txpos_dir sector index",
@@ -8293,7 +8357,6 @@ impl HeaderStore {
                     &io,
                 ));
             };
-            let keep_in_cut = keep_in_cut_u64 as usize;
             if keep_in_cut >= sector_chunks.len() {
                 let io = std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -8341,9 +8404,12 @@ impl HeaderStore {
             };
             let new_flushed_chunks = first_chunk_index;
             let new_dir_full_sectors_usize =
-                (new_flushed_chunks / TXPOS_DIR_PER_SECTOR as u64) as usize;
+                usize::try_from(new_flushed_chunks / TXPOS_DIR_PER_SECTOR as u64)
+                    .expect("txpos dir full sectors fit usize");
             let new_dir_full_sectors = new_dir_full_sectors_usize as u64;
-            let new_dir_tail_count = (new_flushed_chunks % TXPOS_DIR_PER_SECTOR as u64) as usize;
+            let new_dir_tail_count =
+                usize::try_from(new_flushed_chunks % TXPOS_DIR_PER_SECTOR as u64)
+                    .expect("txpos dir tail count fits usize");
             let new_dir_tail = if new_dir_tail_count == 0 {
                 Vec::new()
             } else if new_dir_full_sectors == self.txpos.dir_full_sectors() {
@@ -8381,7 +8447,9 @@ impl HeaderStore {
                 new_data_tail,
             )
         } else {
-            let keep_tail_chunks = (target_full_chunks - self.txpos.flushed_chunk_count()) as usize;
+            let keep_tail_chunks =
+                usize::try_from(target_full_chunks - self.txpos.flushed_chunk_count())
+                    .expect("txpos tail chunk count fits usize");
             assert!(keep_tail_chunks <= self.txpos_data_tail.packed_chunks.len());
             let partial_txs = if target_partial_count == 0 {
                 Vec::new()
@@ -8475,6 +8543,9 @@ impl HeaderStore {
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
     ) -> Result<Vec<crate::txindex::TxNum>, ReadBlockError> {
+        if self.needs_recovery {
+            return Err(ReadBlockError::Io(StorageError::needs_recovery()));
+        }
         let Some(lsm) = &self.txid_lsm else {
             return Ok(Vec::new());
         };
@@ -8483,6 +8554,9 @@ impl HeaderStore {
                 crate::txindex::TxidError::Grid(crate::grid::GridError::Io(io)) => {
                     ReadBlockError::Io(io)
                 }
+                crate::txindex::TxidError::Checkpoint(
+                    crate::grid::GridCheckpointError::NeedsRecovery,
+                ) => ReadBlockError::Io(StorageError::needs_recovery()),
                 _ => ReadBlockError::Corrupt,
             })
     }
@@ -8506,6 +8580,7 @@ impl HeaderStore {
                 records[0].block_hash,
                 *self.network.genesis().hash().as_byte_array()
             );
+            assert_eq!(records[0].keys.len(), 1);
         }
         let next_sequence = self.sequence.next()?;
 
@@ -8516,18 +8591,11 @@ impl HeaderStore {
         for record in records {
             assert!(!record.keys.is_empty());
             for &key in record.keys {
-                assert!(key.tx_num().get() >= tx_count);
+                assert_eq!(key.tx_num().get(), tx_count);
                 all_keys.push(key);
+                tx_count = tx_count.checked_add(1).expect("txid tx count fits in u64");
+                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
             }
-            let block_max_end = record
-                .keys
-                .iter()
-                .map(|key| key.tx_num().get() + 1)
-                .max()
-                .expect("record keys non-empty");
-            assert!(block_max_end > tx_count);
-            assert!(block_max_end <= crate::txindex::TX_NUM_COUNT_MAX);
-            tx_count = block_max_end;
             appended_metas.push(TxIndexHeightMeta {
                 block_hash: record.block_hash,
                 end_tx_num: tx_count,
@@ -8646,7 +8714,10 @@ impl HeaderStore {
         self.txid_meta_sector_digests
             .extend_from_slice(&new_meta_digests);
         self.txid_meta_tail = new_meta_tail;
-        assert_eq!(self.txid_count(), new_height_count as usize);
+        assert_eq!(
+            self.txid_count(),
+            usize::try_from(new_height_count).expect("txid height count fits in usize")
+        );
         Ok(())
     }
 
@@ -8726,6 +8797,19 @@ impl HeaderStore {
                     return Err(txid_error_to_storage(error));
                 }
             };
+            if prepared.grid_checkpoint().user_root.is_none() {
+                lsm.rollback_prepared();
+                self.txid_lsm = Some(lsm);
+                let io = std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "corrupt txid grid missing retained keys",
+                );
+                return Err(StorageError::from_io(
+                    FileId::TxidGrid,
+                    Operation::Read,
+                    &io,
+                ));
+            }
             let cursor = TxidCursor::Populated(NonEmptyTxidCursor {
                 height_count: target_count_nz,
                 tx_count: target_tx_count_nz,
@@ -8783,19 +8867,27 @@ impl HeaderStore {
         self.sequence = next_sequence;
         let new_meta_full_sectors = new_txid.meta_full_sectors();
         self.txid = new_txid;
-        self.txid_meta_sector_digests
-            .truncate(new_meta_full_sectors as usize);
+        self.txid_meta_sector_digests.truncate(
+            usize::try_from(new_meta_full_sectors).expect("txid meta full sectors fit usize"),
+        );
         self.txid_meta_tail = new_meta_tail;
         assert_eq!(self.txid_count(), target_count);
 
-        if new_meta_full_sectors < old_meta_full_sectors {
-            self.storage
-                .truncate_sectors(FileId::TxidMeta, new_meta_full_sectors)?;
-            self.storage.sync(FileId::TxidMeta)?;
-        }
-        if target_count == 0 && self.storage.file_bytes(FileId::TxidGrid)? != 0 {
-            self.storage.truncate_sectors(FileId::TxidGrid, 0)?;
-            self.storage.sync(FileId::TxidGrid)?;
+        let cleanup = (|| -> Result<(), StorageError> {
+            if new_meta_full_sectors < old_meta_full_sectors {
+                self.storage
+                    .truncate_sectors(FileId::TxidMeta, new_meta_full_sectors)?;
+                self.storage.sync(FileId::TxidMeta)?;
+            }
+            if target_count == 0 && self.storage.file_bytes(FileId::TxidGrid)? != 0 {
+                self.storage.truncate_sectors(FileId::TxidGrid, 0)?;
+                self.storage.sync(FileId::TxidGrid)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = cleanup {
+            self.needs_recovery = true;
+            return Err(error);
         }
         Ok(())
     }
@@ -10682,11 +10774,10 @@ pub(crate) mod fuzz {
 
         if let Some((first_chunk_index, chunks, digest)) =
             super::decode_txpos_data_sector_chunks(network, sector_index, prev_digest, sector)
-            && let Ok(sector_u32) = u32::try_from(sector_index)
         {
             let (reencoded, reencoded_digest, dir_rows) = super::encode_txpos_data_sector(
                 network,
-                u64::from(sector_u32),
+                sector_index,
                 prev_digest,
                 first_chunk_index,
                 &chunks,
@@ -10827,6 +10918,30 @@ pub(crate) mod fuzz {
         let filter_meta_tail_take = rest.len().min(super::SECTOR_SIZE);
         filter_meta_tail_sector.0[..filter_meta_tail_take]
             .copy_from_slice(&rest[..filter_meta_tail_take]);
+        rest = &rest[filter_meta_tail_take..];
+
+        let mut txpos_meta_tail_sector = super::Sector::ZERO;
+        let txpos_meta_tail_take = rest.len().min(super::SECTOR_SIZE);
+        txpos_meta_tail_sector.0[..txpos_meta_tail_take]
+            .copy_from_slice(&rest[..txpos_meta_tail_take]);
+        rest = &rest[txpos_meta_tail_take..];
+
+        let mut txpos_dir_tail_sector = super::Sector::ZERO;
+        let txpos_dir_tail_take = rest.len().min(super::SECTOR_SIZE);
+        txpos_dir_tail_sector.0[..txpos_dir_tail_take]
+            .copy_from_slice(&rest[..txpos_dir_tail_take]);
+        rest = &rest[txpos_dir_tail_take..];
+
+        let mut txpos_data_tail_sector = super::Sector::ZERO;
+        let txpos_data_tail_take = rest.len().min(super::SECTOR_SIZE);
+        txpos_data_tail_sector.0[..txpos_data_tail_take]
+            .copy_from_slice(&rest[..txpos_data_tail_take]);
+        rest = &rest[txpos_data_tail_take..];
+
+        let mut txid_meta_tail_sector = super::Sector::ZERO;
+        let txid_meta_tail_take = rest.len().min(super::SECTOR_SIZE);
+        txid_meta_tail_sector.0[..txid_meta_tail_take]
+            .copy_from_slice(&rest[..txid_meta_tail_take]);
 
         let copy_index = u32::from((flags >> 5) & 3);
         let magic = super::read_array::<{ crate::chainparams::MAGIC_SIZE }>(&meta.0[8..12]);
@@ -10850,20 +10965,23 @@ pub(crate) mod fuzz {
             let tail_digest = super::sha256_bytes(tail_sector.as_bytes());
             meta.0[144..176].copy_from_slice(&tail_digest);
         }
-        let zero_digest = super::sha256_bytes(super::Sector::ZERO.as_bytes());
         if (flags & 0x04) != 0 {
             let meta_tail_digest = super::sha256_bytes(meta_tail_sector.as_bytes());
             meta.0[312..344].copy_from_slice(&meta_tail_digest);
             let filter_meta_tail_digest = super::sha256_bytes(filter_meta_tail_sector.as_bytes());
             meta.0[408..440].copy_from_slice(&filter_meta_tail_digest);
+            let txpos_meta_tail_digest = super::sha256_bytes(txpos_meta_tail_sector.as_bytes());
             meta.0[super::SUPERBLOCK_TXPOS_OFFSET + 152..super::SUPERBLOCK_TXPOS_OFFSET + 184]
-                .copy_from_slice(&zero_digest);
+                .copy_from_slice(&txpos_meta_tail_digest);
+            let txpos_dir_tail_digest = super::sha256_bytes(txpos_dir_tail_sector.as_bytes());
             meta.0[super::SUPERBLOCK_TXPOS_OFFSET + 184..super::SUPERBLOCK_TXPOS_OFFSET + 216]
-                .copy_from_slice(&zero_digest);
+                .copy_from_slice(&txpos_dir_tail_digest);
+            let txpos_data_tail_digest = super::sha256_bytes(txpos_data_tail_sector.as_bytes());
             meta.0[super::SUPERBLOCK_TXPOS_OFFSET + 216..super::SUPERBLOCK_TXPOS_OFFSET + 248]
-                .copy_from_slice(&zero_digest);
+                .copy_from_slice(&txpos_data_tail_digest);
+            let txid_meta_tail_digest = super::sha256_bytes(txid_meta_tail_sector.as_bytes());
             meta.0[super::SUPERBLOCK_TXID_OFFSET + 64..super::SUPERBLOCK_TXID_OFFSET + 96]
-                .copy_from_slice(&zero_digest);
+                .copy_from_slice(&txid_meta_tail_digest);
         }
         let corrupt_padding = (flags & 0x10) != 0;
         if corrupt_padding {
@@ -10879,10 +10997,10 @@ pub(crate) mod fuzz {
             tail_sector,
             meta_tail_sector,
             filter_meta_tail_sector,
-            super::Sector::ZERO,
-            super::Sector::ZERO,
-            super::Sector::ZERO,
-            super::Sector::ZERO,
+            txpos_meta_tail_sector,
+            txpos_dir_tail_sector,
+            txpos_data_tail_sector,
+            txid_meta_tail_sector,
         ];
         let valid = verify_decoded_superblock(network, copy_index, &sectors);
         if corrupt_padding {
@@ -10900,6 +11018,7 @@ pub(crate) mod fuzz {
         check_block_meta(data);
         check_filter_meta(data);
         check_txpos_chunk(data);
+        crate::txindex::fuzz_codecs(data);
         check_tail_sectors(data);
         check_full_sectors(data);
         check_superblock(data);
@@ -18644,6 +18763,17 @@ mod tests {
                 s[0].0[q + 64..q + 96].copy_from_slice(&d);
             }),
             Box::new(move |s| {
+                s[0].0[p + 24..p + 32].copy_from_slice(&2u64.to_le_bytes());
+            }),
+            Box::new(move |s| {
+                s[0].0[p + 24..p + 32].copy_from_slice(&u64::MAX.to_le_bytes());
+            }),
+            Box::new(move |s| {
+                s[5].0[0..4].copy_from_slice(&1u32.to_le_bytes());
+                let d = super::sha256_bytes(s[5].as_bytes());
+                s[0].0[p + 184..p + 216].copy_from_slice(&d);
+            }),
+            Box::new(move |s| {
                 s[7].0[2 * super::TX_INDEX_HEIGHT_META_ROW_SIZE] = 1;
                 let d = super::sha256_bytes(s[7].as_bytes());
                 s[0].0[q + 64..q + 96].copy_from_slice(&d);
@@ -18659,5 +18789,210 @@ mod tests {
                 "pop_corrupt[{idx}]"
             );
         }
+
+        let (valid_data_sector, _, _) = super::encode_txpos_data_sector(
+            network,
+            0,
+            [0; super::DIGEST_SIZE],
+            0,
+            &[vec![1u8, 2u8, 3u8]],
+        );
+        let mut oversized_idx_sector = valid_data_sector;
+        let big_sector_index = u64::from(u32::MAX) + 1;
+        oversized_idx_sector.0[16..24].copy_from_slice(&big_sector_index.to_le_bytes());
+        oversized_idx_sector.0[24..56].fill(0x11);
+        let body_end = super::SECTOR_SIZE - super::DIGEST_SIZE;
+        let digest = super::sha256_bytes(&oversized_idx_sector.0[..body_end]);
+        oversized_idx_sector.0[body_end..].copy_from_slice(&digest);
+        assert!(
+            super::decode_txpos_data_sector_chunks(
+                network,
+                big_sector_index,
+                [0x11; super::DIGEST_SIZE],
+                &oversized_idx_sector,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn txpos_and_txid_truncate_cleanup_failure_marks_needs_recovery_and_open_checks_bounds() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(105);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 64)
+                .unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(3, 180);
+        let dummy_undo = synthetic_payload(4, 64);
+        let block_records: Vec<_> = (1..=105)
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: 1,
+                out_count: 1,
+            })
+            .collect();
+        store.append_blocks(&block_records).unwrap();
+
+        for (height, header) in headers.iter().enumerate() {
+            let hash = header.hash().to_byte_array();
+            let pos = crate::txindex::TxPos {
+                block_height: height as u32,
+                offset: 82,
+                len: 100,
+            };
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hash,
+                    positions: &[pos],
+                }])
+                .unwrap();
+            let mut prefix = [0u8; 8];
+            prefix.copy_from_slice(&(height as u64 + 1).to_le_bytes());
+            let key = crate::txindex::TxidKey::new(
+                prefix,
+                crate::txindex::TxNum::new(height as u64).unwrap(),
+            );
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hash,
+                    keys: &[key],
+                }])
+                .unwrap();
+        }
+
+        let probe_txpos = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut probe_txpos_store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(probe_txpos.clone()), network, 64)
+                .unwrap();
+        probe_txpos.disk().clear_trace();
+        probe_txpos_store.truncate_txpos_to(10).unwrap();
+        let txpos_trunc_op = probe_txpos
+            .disk()
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Truncate {
+                        file: super::FileId::TxposMeta,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+
+        let shared_txpos = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut txpos_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(shared_txpos.clone()),
+            network,
+            64,
+        )
+        .unwrap();
+        shared_txpos
+            .disk()
+            .set_fail_at(txpos_trunc_op, std::io::ErrorKind::Other);
+        assert!(txpos_store.truncate_txpos_to(10).is_err());
+        assert!(txpos_store.needs_recovery());
+        assert_eq!(
+            txpos_store.find_txid_candidates(1u64.to_le_bytes()),
+            Err(super::ReadBlockError::Io(
+                super::StorageError::needs_recovery()
+            ))
+        );
+
+        let probe_txid = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut probe_txid_store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(probe_txid.clone()), network, 64)
+                .unwrap();
+        probe_txid.disk().clear_trace();
+        probe_txid_store.truncate_txid_to(10).unwrap();
+        let txid_trunc_op = probe_txid
+            .disk()
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Truncate {
+                        file: super::FileId::TxidMeta,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+
+        let shared_txid = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut txid_store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared_txid.clone()), network, 64)
+                .unwrap();
+        shared_txid
+            .disk()
+            .set_fail_at(txid_trunc_op, std::io::ErrorKind::Other);
+        assert!(txid_store.truncate_txid_to(10).is_err());
+        assert!(txid_store.needs_recovery());
+        assert_eq!(
+            txid_store.find_txid_candidates(1u64.to_le_bytes()),
+            Err(super::ReadBlockError::Io(
+                super::StorageError::needs_recovery()
+            ))
+        );
+
+        let mut mismatch_storage =
+            super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let mut stale_lsm = crate::txindex::TxidLsm::new_empty(
+            super::FileId::TxidGrid,
+            crate::txindex::TXID_GRID_BLOCKS_MAX,
+            crate::txindex::TxidLsmConfig::DEFAULT,
+        );
+        let prep = stale_lsm
+            .prepare_append(
+                &mut mismatch_storage,
+                vec![crate::txindex::TxidKey::new(
+                    1u64.to_le_bytes(),
+                    crate::txindex::TxNum::new(1).unwrap(),
+                )],
+            )
+            .unwrap();
+        let bad_cp = prep.grid_checkpoint().clone();
+        stale_lsm.finish_update(prep);
+        let mut sb = (0..super::SUPERBLOCK_COPIES_COUNT as u32)
+            .filter_map(|copy| {
+                match super::read_superblock_copy(&mismatch_storage, network, copy).ok()? {
+                    super::DecodedSuperblock::Valid(sb) => Some(*sb),
+                    _ => None,
+                }
+            })
+            .max_by_key(super::Superblock::sequence)
+            .unwrap();
+        if let super::TxidCursor::Populated(ref mut cursor) = sb.txid {
+            cursor.grid = bad_cp;
+        }
+        sb.state = super::SuperblockState::Clean {
+            sequence: sb.sequence().next().unwrap(),
+        };
+        super::write_superblock_slot(&mut mismatch_storage, network, &sb).unwrap();
+        assert!(matches!(
+            super::HeaderStore::open_with_segment_limit(
+                Box::new(super::test_support::SharedSimStorage::new(
+                    mismatch_storage.disk().reboot()
+                )),
+                network,
+                64,
+            ),
+            Err(super::OpenError::Corrupt(super::CorruptReason::TxidGrid))
+        ));
     }
 }
