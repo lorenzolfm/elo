@@ -65,13 +65,68 @@
 
   function step_heading_text(wrap_element) {
     assert(wrap_element !== null, "code-wrap element missing");
-    const step_card = wrap_element.closest(".step-card");
-    assert(step_card !== null, "code-wrap must be inside a step-card");
-    const heading = step_card.querySelector("h3");
-    assert(heading !== null, "step-card must have an h3 heading");
+    const explicit_label = wrap_element.getAttribute("data-copy-label");
+    if (explicit_label !== null) {
+      const trimmed_label = explicit_label.trim();
+      assert(trimmed_label.length > 0, "data-copy-label must be non-empty");
+      return trimmed_label;
+    }
+    const container = wrap_element.closest(".step-card, .usage-box");
+    assert(container !== null, "code-wrap must be inside a step-card or usage-box");
+    const heading = container.querySelector("h3");
+    assert(heading !== null, "code-wrap container must have an h3 heading");
     const title = heading.textContent.trim();
-    assert(title.length > 0, "step heading must be non-empty");
+    assert(title.length > 0, "code-wrap heading must be non-empty");
     return title;
+  }
+
+  function copy_with_textarea(text) {
+    assert(typeof text === "string", "clipboard text must be a string");
+    assert(document.body !== null, "document body missing");
+
+    const active_element = document.activeElement;
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.top = "0";
+    textarea.style.left = "-9999px";
+    textarea.style.opacity = "0";
+
+    document.body.appendChild(textarea);
+    let copied = false;
+    try {
+      textarea.focus({ preventScroll: true });
+      textarea.select();
+      textarea.setSelectionRange(0, textarea.value.length);
+      copied = typeof document.execCommand === "function" && document.execCommand("copy");
+    } finally {
+      textarea.remove();
+      if (active_element instanceof HTMLElement) {
+        active_element.focus({ preventScroll: true });
+      }
+    }
+
+    if (!copied) {
+      throw new Error("clipboard copy command failed");
+    }
+  }
+
+  async function write_clipboard_text(text) {
+    assert(typeof text === "string", "clipboard text must be a string");
+    assert(text.length > 0, "clipboard text must be non-empty");
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        copy_with_textarea(text);
+        return;
+      }
+    }
+
+    copy_with_textarea(text);
   }
 
   function transition_copy_state(controller, next_state) {
@@ -129,7 +184,7 @@
 
       transition_copy_state(controller, COPY_STATE.COPYING);
       try {
-        await navigator.clipboard.writeText(command_text);
+        await write_clipboard_text(command_text);
         transition_copy_state(controller, COPY_STATE.COPIED);
         announce(`Copied ${step_title} commands to clipboard.`);
       } catch {
@@ -140,10 +195,6 @@
 
     wrap_element.classList.add("has-copy");
     wrap_element.appendChild(button);
-  }
-
-  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-    return;
   }
 
   const announce = create_status_announcer(document.getElementById("copy-status"));
