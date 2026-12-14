@@ -51,6 +51,10 @@ pub enum Event<'a> {
         peer: std::net::SocketAddr,
         block: &'a crate::utxo::ConnectedBlock,
     },
+    Stall {
+        peer: std::net::SocketAddr,
+        stall: crate::net::StallWarning,
+    },
     Metrics {
         address: std::net::SocketAddr,
     },
@@ -95,6 +99,7 @@ impl Event<'_> {
             Event::Sync { .. } => "sync",
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
+            Event::Stall { .. } => "stall",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
             Event::Index { .. } => "index",
@@ -113,7 +118,7 @@ impl Event<'_> {
             | Event::Metrics { .. }
             | Event::Rpc { .. }
             | Event::Index { .. } => Level::Info,
-            Event::End { .. } => Level::Warn,
+            Event::Stall { .. } | Event::End { .. } => Level::Warn,
         }
     }
 
@@ -170,6 +175,11 @@ impl Event<'_> {
                     crate::utxo::ScriptCheck::Verify => {}
                     crate::utxo::ScriptCheck::Skip => line.field("scripts", "skipped"),
                 }
+            }
+            Event::Stall { peer, stall } => {
+                line.field("peer", peer);
+                line.field("kind", stall.kind.name());
+                line.field("elapsed_s", stall.elapsed.as_secs());
             }
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address, cookie } => {
@@ -813,5 +823,35 @@ mod tests {
         assert!(sync_line.starts_with(
             "level=info event=sync peer=[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535 phase=redownload height="
         ));
+    }
+
+    #[test]
+    fn stall_event_formats_at_warn_within_limits() {
+        let ipv6_peer = std::net::SocketAddr::from((
+            std::net::Ipv6Addr::new(
+                0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            ),
+            65535,
+        ));
+        for (kind, name, elapsed_s) in [
+            (crate::net::StallKind::Block, "block", 60),
+            (crate::net::StallKind::Ping, "ping", 125),
+            (crate::net::StallKind::ChainSync, "chain_sync", 300),
+        ] {
+            let formatted = line(super::Event::Stall {
+                peer: ipv6_peer,
+                stall: crate::net::StallWarning {
+                    kind,
+                    elapsed: std::time::Duration::from_secs(elapsed_s),
+                },
+            });
+            assert!(formatted.len() <= super::LINE_LENGTH_MAX);
+            assert_eq!(
+                formatted,
+                format!(
+                    "level=warn event=stall peer=[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535 kind={name} elapsed_s={elapsed_s}\n"
+                )
+            );
+        }
     }
 }

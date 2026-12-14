@@ -3086,7 +3086,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert_eq!(raw_field(&elo_peers, "synced_blocks"), "5");
     assert_eq!(
         string_field(&elo_peers, "connection_type"),
-        "block-relay-only"
+        "outbound-full-relay"
     );
     assert_eq!(
         string_field(&elo_peers, "transport_protocol_type"),

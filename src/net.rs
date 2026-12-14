@@ -9,6 +9,8 @@ const DIAL_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_se
 
 const SYNC_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+const BLOCK_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
@@ -31,6 +33,7 @@ const _: () = assert!(V2_READ_BUF_LEN > 0);
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
 pub use crate::net_processing::HandshakeError as PeerHandshakeError;
+pub use crate::net_processing::{StallKind, StallWarning};
 pub use crate::transport::Error as TransportError;
 pub use crate::transport::Transport;
 
@@ -120,6 +123,65 @@ impl SyncProgressThrottle {
             self.last = Some((progress.phase, now));
         }
         emit
+    }
+}
+
+#[derive(Default)]
+pub struct BlockProgressThrottle {
+    last: Option<tokio::time::Instant>,
+}
+
+impl BlockProgressThrottle {
+    pub fn should_emit(
+        &mut self,
+        block_height: usize,
+        tip_height: usize,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let emit = block_height >= tip_height
+            || match self.last {
+                None => true,
+                Some(last_time) => {
+                    now.saturating_duration_since(last_time) >= BLOCK_PROGRESS_INTERVAL
+                }
+            };
+        if emit {
+            self.last = Some(now);
+        }
+        emit
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerStats {
+    pub last_send: u64,
+    pub last_recv: u64,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub ping_time: Option<std::time::Duration>,
+    pub in_flight: Vec<usize>,
+    pub stall: Option<StallWarning>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerTraffic {
+    last_send: u64,
+    last_recv: u64,
+    bytes_sent: u64,
+    bytes_recv: u64,
+}
+
+impl PeerTraffic {
+    fn record_send(&mut self, wire_length: usize, now: u64) {
+        const { assert!(usize::BITS <= u64::BITS) };
+        self.bytes_sent = self.bytes_sent.saturating_add(wire_length as u64);
+        self.last_send = now;
+    }
+
+    fn record_recv(&mut self, wire_length: usize, now: u64) {
+        const { assert!(usize::BITS <= u64::BITS) };
+        self.bytes_recv = self.bytes_recv.saturating_add(wire_length as u64);
+        self.last_recv = now;
     }
 }
 
@@ -605,6 +667,7 @@ pub struct Synced<'a> {
     addresses: Option<crate::addr_relay::AddrBucket>,
     tip: crate::chain::Tip,
     connected_blocks: std::collections::VecDeque<crate::utxo::ConnectedBlock>,
+    pending_stalls: std::collections::VecDeque<StallWarning>,
     misbehavior: Misbehavior<'a>,
 }
 
@@ -612,6 +675,7 @@ pub struct Synced<'a> {
 pub enum Event {
     Tip(crate::chain::Tip),
     Block(crate::utxo::ConnectedBlock),
+    Stall(StallWarning),
 }
 
 #[derive(Debug)]
@@ -619,6 +683,7 @@ struct Socket<'a> {
     stream: tokio::net::TcpStream,
     framing: Framing,
     metrics: &'a crate::metrics::Metrics,
+    traffic: PeerTraffic,
 }
 
 #[derive(Debug)]
@@ -1041,8 +1106,24 @@ impl<'a> Connection<'a> {
         self.address
     }
 
+    pub fn addr_relay(&self) -> bool {
+        self.addr_relay
+    }
+
     pub fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
         self.socket.session_id()
+    }
+
+    pub fn stats(&self) -> PeerStats {
+        PeerStats {
+            last_send: self.socket.traffic.last_send,
+            last_recv: self.socket.traffic.last_recv,
+            bytes_sent: self.socket.traffic.bytes_sent,
+            bytes_recv: self.socket.traffic.bytes_recv,
+            ping_time: None,
+            in_flight: Vec::new(),
+            stall: None,
+        }
     }
 
     pub async fn sync(self) -> Result<(Synced<'a>, crate::chain::Tip), RunError> {
@@ -1073,6 +1154,7 @@ impl<'a> Connection<'a> {
                     connected_blocks: std::collections::VecDeque::with_capacity(
                         crate::net_processing::BLOCKS_WINDOW_MAX - 1,
                     ),
+                    pending_stalls: std::collections::VecDeque::new(),
                     misbehavior,
                 },
                 tip,
@@ -1143,7 +1225,7 @@ async fn sync_turns<'a, E>(
             Err(error) => return Ok(Err(error)),
         }
         let received = match ticked
-            .receive_step(&message, clock())
+            .receive_step(&message, clock(), tokio::time::Instant::now().into_std())
             .map_err(RunError::from)
         {
             Ok(crate::net_processing::SyncingStep::Done(received)) => received,
@@ -1180,7 +1262,9 @@ async fn sync_turns<'a, E>(
             }
             crate::net_processing::SyncingReceived::Synced(synced, tip) => {
                 assert_eq!(message.msg_type(), crate::protocol::HEADERS);
-                socket.metrics.progress(synced.progress());
+                socket
+                    .metrics
+                    .progress(synced.progress(tokio::time::Instant::now().into_std()));
                 socket.metrics.synced();
                 return Ok(Ok((socket, *synced, addresses, tip)));
             }
@@ -1191,18 +1275,49 @@ async fn sync_turns<'a, E>(
 enum SyncedTurnEvent {
     Tip(crate::chain::Tip),
     Blocks(crate::net_processing::ConnectedBlocks),
+    Stalls(Vec<StallWarning>),
 }
 
 impl<'a> Synced<'a> {
+    pub fn stats(&self) -> PeerStats {
+        synced_stats(
+            &self.socket,
+            &self.peer,
+            tokio::time::Instant::now().into_std(),
+        )
+    }
+
     pub async fn next(self) -> Result<(Synced<'a>, Event), RunError> {
+        self.next_with_stats(|_| {}).await
+    }
+
+    pub async fn next_with_stats(
+        self,
+        mut on_stats: impl FnMut(PeerStats),
+    ) -> Result<(Synced<'a>, Event), RunError> {
         let Synced {
             mut socket,
             mut peer,
             mut addresses,
             tip: previous,
             mut connected_blocks,
+            mut pending_stalls,
             mut misbehavior,
         } = self;
+        if let Some(stall) = pending_stalls.pop_front() {
+            return Ok((
+                Synced {
+                    socket,
+                    peer,
+                    addresses,
+                    tip: previous,
+                    connected_blocks,
+                    pending_stalls,
+                    misbehavior,
+                },
+                Event::Stall(stall),
+            ));
+        }
         if let Some(block) = connected_blocks.pop_front() {
             assert!(connected_blocks.len() < crate::net_processing::BLOCKS_WINDOW_MAX - 1);
             assert!(block.height().get() <= previous.height());
@@ -1213,6 +1328,7 @@ impl<'a> Synced<'a> {
                     addresses,
                     tip: previous,
                     connected_blocks,
+                    pending_stalls,
                     misbehavior,
                 },
                 Event::Block(block),
@@ -1220,6 +1336,7 @@ impl<'a> Synced<'a> {
         }
         loop {
             assert!(connected_blocks.is_empty());
+            assert!(pending_stalls.is_empty());
             let turn = match run_synced_turn(&mut socket, &mut addresses, peer).await {
                 Ok(turn) => turn,
                 Err(error) => {
@@ -1227,7 +1344,10 @@ impl<'a> Synced<'a> {
                     return Err(error);
                 }
             };
-            match turn {
+            let (next_peer, turn_event) = turn;
+            let now = tokio::time::Instant::now().into_std();
+            on_stats(synced_stats(&socket, &next_peer, now));
+            match (next_peer, turn_event) {
                 (next, None) => peer = next,
                 (next, Some(SyncedTurnEvent::Tip(tip))) if tip == previous => peer = next,
                 (peer, Some(SyncedTurnEvent::Tip(tip))) => {
@@ -1239,6 +1359,7 @@ impl<'a> Synced<'a> {
                             addresses,
                             tip,
                             connected_blocks,
+                            pending_stalls,
                             misbehavior,
                         },
                         Event::Tip(tip),
@@ -1259,13 +1380,60 @@ impl<'a> Synced<'a> {
                             addresses,
                             tip: previous,
                             connected_blocks,
+                            pending_stalls,
                             misbehavior,
                         },
                         Event::Block(first),
                     ));
                 }
+                (peer, Some(SyncedTurnEvent::Stalls(stalls))) => {
+                    let mut iter = stalls.into_iter();
+                    if let Some(first) = iter.next() {
+                        pending_stalls.extend(iter);
+                        return Ok((
+                            Synced {
+                                socket,
+                                peer,
+                                addresses,
+                                tip: previous,
+                                connected_blocks,
+                                pending_stalls,
+                                misbehavior,
+                            },
+                            Event::Stall(first),
+                        ));
+                    }
+                    return Ok((
+                        Synced {
+                            socket,
+                            peer,
+                            addresses,
+                            tip: previous,
+                            connected_blocks,
+                            pending_stalls,
+                            misbehavior,
+                        },
+                        Event::Tip(previous),
+                    ));
+                }
             }
         }
+    }
+}
+
+fn synced_stats(
+    socket: &Socket<'_>,
+    peer: &crate::net_processing::SyncedPeer<'_>,
+    now: std::time::Instant,
+) -> PeerStats {
+    PeerStats {
+        last_send: socket.traffic.last_send,
+        last_recv: socket.traffic.last_recv,
+        bytes_sent: socket.traffic.bytes_sent,
+        bytes_recv: socket.traffic.bytes_recv,
+        ping_time: peer.ping_time(),
+        in_flight: peer.in_flight_heights(),
+        stall: peer.active_stall(now),
     }
 }
 
@@ -1283,8 +1451,13 @@ async fn run_synced_turn<'a>(
     let now = tokio::time::Instant::now().into_std();
     let (peer, tick_outbound, wake) = peer.tick(now, nonce()).map_err(RunError::from)?;
     assert!(wake > now);
-    for outbound in tick_outbound.into_outbounds() {
+    let (outbounds, stalls) = tick_outbound.into_parts();
+    for outbound in outbounds {
         run_send(socket, &outbound).await?;
+    }
+    socket.metrics.progress(peer.progress(now));
+    if !stalls.is_empty() {
+        return Ok((peer, Some(SyncedTurnEvent::Stalls(stalls))));
     }
     let receive = socket.receive();
     match tokio::time::timeout_at(tokio::time::Instant::from_std(wake), receive).await {
@@ -1328,8 +1501,9 @@ async fn run_synced_exchange<'a>(
     ),
     RunError,
 > {
+    let now = tokio::time::Instant::now().into_std();
     let (peer, received) = match peer
-        .receive_step(message, clock())
+        .receive_step(message, clock(), now)
         .map_err(RunError::from)?
     {
         crate::net_processing::SyncedStep::Done(peer, received) => (peer, received),
@@ -1338,7 +1512,7 @@ async fn run_synced_exchange<'a>(
             pending.finish(completed).map_err(RunError::from)?
         }
     };
-    socket.metrics.progress(peer.progress());
+    socket.metrics.progress(peer.progress(now));
     match received {
         crate::net_processing::SyncedReceived::NoReply => {
             assert_ne!(message.msg_type(), crate::protocol::PING);
@@ -1386,6 +1560,7 @@ impl<'a> Socket<'a> {
                 frame: PartialFrame::new(),
             },
             metrics,
+            traffic: PeerTraffic::default(),
         }
     }
 
@@ -1398,6 +1573,7 @@ impl<'a> Socket<'a> {
             stream,
             framing: Framing::V2(transport),
             metrics,
+            traffic: PeerTraffic::default(),
         }
     }
 
@@ -1463,6 +1639,7 @@ impl<'a> Socket<'a> {
         };
         self.stream.write_all(&frame).await?;
         self.metrics.sent(msg_type, frame.len());
+        self.traffic.record_send(frame.len(), clock());
         Ok(())
     }
 
@@ -1516,6 +1693,7 @@ impl<'a> Socket<'a> {
         };
         self.metrics
             .received(message.msg_type(), message.wire_length());
+        self.traffic.record_recv(message.wire_length(), clock());
         Ok(message)
     }
 }
@@ -2407,7 +2585,21 @@ mod tests {
             let (synced, event) = synced.next().await.unwrap();
             tokio::time::pause();
             let start = tokio::time::Instant::now();
-            let error = synced.next().await.unwrap_err();
+            let mut synced = synced;
+            let mut saw_block_stall = false;
+            let error = loop {
+                match synced.next().await {
+                    Ok((next, super::Event::Stall(stall))) => {
+                        if stall.kind == super::StallKind::Block {
+                            saw_block_stall = true;
+                        }
+                        synced = next;
+                    }
+                    Ok((_, other)) => panic!("unexpected event before timeout: {other:?}"),
+                    Err(error) => break error,
+                }
+            };
+            assert!(saw_block_stall);
             (event, error, start.elapsed())
         });
         let (getdata, rest) = peer_thread.join().unwrap();
@@ -2462,6 +2654,17 @@ mod tests {
             let start = tokio::time::Instant::now();
             let (synced, _tip) = connection.sync().await.unwrap();
             tokio::time::pause();
+            let (synced, stall) = synced.next().await.unwrap();
+            assert!(
+                matches!(
+                    stall,
+                    super::Event::Stall(super::StallWarning {
+                        kind: super::StallKind::Ping,
+                        ..
+                    })
+                ),
+                "{stall:?}"
+            );
             let error = synced.next().await.unwrap_err();
             (error, start.elapsed())
         });
@@ -2688,6 +2891,17 @@ mod tests {
             let start = tokio::time::Instant::now();
             let (synced, _tip) = connection.sync().await.unwrap();
             tokio::time::pause();
+            let (synced, stall) = synced.next().await.unwrap();
+            assert!(
+                matches!(
+                    stall,
+                    super::Event::Stall(super::StallWarning {
+                        kind: super::StallKind::Ping,
+                        ..
+                    })
+                ),
+                "{stall:?}"
+            );
             let error = synced.next().await.unwrap_err();
             (error, start.elapsed())
         });
@@ -4006,6 +4220,7 @@ mod tests {
                 match event {
                     super::Event::Tip(tip) => tip,
                     super::Event::Block(block) => panic!("unexpected block: {block:?}"),
+                    super::Event::Stall(stall) => panic!("unexpected stall: {stall:?}"),
                 }
             })
             .await;
@@ -4471,5 +4686,34 @@ mod tests {
                 height: 2_000,
             }]
         );
+    }
+
+    #[test]
+    fn block_progress_throttle_limits_ibd_logs_and_bypasses_at_tip() {
+        let mut throttle = super::BlockProgressThrottle::default();
+        let start = tokio::time::Instant::now();
+        assert!(throttle.should_emit(1, 100, start));
+        assert!(!throttle.should_emit(2, 100, start + std::time::Duration::from_secs(1)));
+        assert!(!throttle.should_emit(
+            3,
+            100,
+            start + super::BLOCK_PROGRESS_INTERVAL - std::time::Duration::from_millis(1)
+        ));
+        assert!(throttle.should_emit(4, 100, start + super::BLOCK_PROGRESS_INTERVAL));
+        assert!(!throttle.should_emit(
+            5,
+            100,
+            start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
+        ));
+        assert!(throttle.should_emit(
+            100,
+            100,
+            start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
+        ));
+        assert!(throttle.should_emit(
+            101,
+            101,
+            start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
+        ));
     }
 }
