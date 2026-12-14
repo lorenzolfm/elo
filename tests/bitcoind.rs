@@ -4860,3 +4860,46 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
         assert_eq!(restarted.process.exit_code(), Some(0));
     }
 }
+
+#[test]
+fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("format3")
+        .join("regtest");
+    assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-migrate-v3-stdout-err-{}", std::process::id())),
+    );
+    let regtest_dir = datadir.0.join("regtest");
+    copy_dir_recursive(&fixture_dir, &regtest_dir);
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut elo = Process(
+        std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--datadir")
+            .arg(datadir.0.to_str().unwrap())
+            .arg("regtest")
+            .arg("127.0.0.1:1")
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = lines(elo.0.stderr.take().unwrap());
+    let end = stderr
+        .recv_timeout(END_TIMEOUT)
+        .expect("elo wrote no exit line");
+    assert!(
+        end.starts_with("level=error event=exit reason=\"stdout: "),
+        "{end}"
+    );
+    assert_eq!(elo.exit_code(), Some(1));
+
+    let sb_after = std::fs::read(regtest_dir.join("superblock")).unwrap();
+    assert_eq!(u32::from_le_bytes(sb_after[4..8].try_into().unwrap()), 3);
+}

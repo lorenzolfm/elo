@@ -114,6 +114,18 @@ pub(crate) struct BlockchainInfo {
     pub(crate) size_on_disk: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenProgressError<E> {
+    Open(crate::storage::OpenError),
+    Progress(E),
+}
+
+impl<E> From<crate::storage::OpenError> for OpenProgressError<E> {
+    fn from(error: crate::storage::OpenError) -> OpenProgressError<E> {
+        OpenProgressError::Open(error)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AssumeValidState {
     Disabled,
@@ -711,27 +723,32 @@ impl Chain {
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
-        Chain::open_async_with_nursery_bytes_and_progress(
+        match Chain::open_async_with_nursery_bytes_and_progress(
             network,
             dir,
             clock,
             assume_valid,
             nursery_bytes_budget,
             script_pool,
-            |_| {},
+            |_| Ok::<(), std::convert::Infallible>(()),
         )
         .await
+        {
+            Ok(chain) => Ok(chain),
+            Err(OpenProgressError::Open(error)) => Err(error),
+            Err(OpenProgressError::Progress(never)) => match never {},
+        }
     }
 
-    pub async fn open_async_with_nursery_bytes_and_progress(
+    pub async fn open_async_with_nursery_bytes_and_progress<E: Send + 'static>(
         network: crate::chainparams::Network,
         dir: std::path::PathBuf,
         clock: u64,
         assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        mut on_migration: impl FnMut(crate::storage::MigrationEvent) + Send + 'static,
-    ) -> Result<Chain, crate::storage::OpenError> {
+        mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
+    ) -> Result<Chain, OpenProgressError<E>> {
         let inner = tokio::task::spawn_blocking(move || {
             let storage = crate::storage::PosixStorage::open(&dir)?;
             ChainInner::open_with_storage_work_min_and_nursery(
@@ -868,7 +885,7 @@ impl Chain {
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
-        ChainInner::open_with_storage_work_min_and_nursery(
+        match ChainInner::open_with_storage_work_min_and_nursery(
             network,
             storage,
             clock,
@@ -876,14 +893,17 @@ impl Chain {
             assume_valid,
             nursery_bytes_budget,
             script_pool,
-            &mut |_| {},
-        )
-        .map(Chain::wrap)
+            &mut |_| Ok::<(), std::convert::Infallible>(()),
+        ) {
+            Ok(inner) => Ok(Chain::wrap(inner)),
+            Err(OpenProgressError::Open(error)) => Err(error),
+            Err(OpenProgressError::Progress(never)) => match never {},
+        }
     }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    fn open_with_storage_work_min_nursery_and_progress(
+    fn open_with_storage_work_min_nursery_and_progress<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
@@ -891,8 +911,8 @@ impl Chain {
         assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent),
-    ) -> Result<Chain, crate::storage::OpenError> {
+        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
+    ) -> Result<Chain, OpenProgressError<E>> {
         ChainInner::open_with_storage_work_min_and_nursery(
             network,
             storage,
@@ -1299,12 +1319,14 @@ fn flush_and_compact_migration_forest(
         };
         utxo.record_compaction(output_bytes);
     }
+    assert!(utxo.nursery().is_empty());
+    assert!(last_grid_checkpoint.is_some());
     Ok(())
 }
 
 impl ChainInner {
     #[allow(clippy::too_many_arguments)]
-    fn open_with_storage_work_min_and_nursery(
+    fn open_with_storage_work_min_and_nursery<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
@@ -1312,8 +1334,8 @@ impl ChainInner {
         assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent),
-    ) -> Result<ChainInner, crate::storage::OpenError> {
+        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
+    ) -> Result<ChainInner, OpenProgressError<E>> {
         let opened = crate::storage::HeaderStore::open_or_migrate(storage, network)?;
         let loaded = match &opened {
             crate::storage::OpenedStore::Ready { loaded, .. }
@@ -1328,32 +1350,35 @@ impl ChainInner {
             script_pool,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
-            return Err(crate::storage::OpenError::Corrupt(
+            return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::Superblock,
-            ));
+            )));
         };
         if first != network.genesis() {
-            return Err(crate::storage::OpenError::Corrupt(
+            return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::GenesisMismatch,
-            ));
+            )));
         }
         let mut work_cache = crate::pow::WorkCache::new(network);
         if !rest.is_empty() {
             let limit = time_max(clock);
-            let (last_hash, work_batch) = chain
-                .check(0, rest, 0, limit, &mut work_cache)
-                .map_err(crate::storage::OpenError::InvalidHeader)?;
+            let (last_hash, work_batch) =
+                chain
+                    .check(0, rest, 0, limit, &mut work_cache)
+                    .map_err(|error| {
+                        OpenProgressError::Open(crate::storage::OpenError::InvalidHeader(error))
+                    })?;
             let total_work = chain.work.saturating_add(work_batch);
             if last_hash != loaded.tip_hash || total_work != loaded.tip_work {
-                return Err(crate::storage::OpenError::Corrupt(
+                return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                     crate::storage::CorruptReason::TipMismatch,
-                ));
+                )));
             }
             chain.extend_store(rest.to_vec(), limit, total_work, &mut work_cache);
         } else if chain.tip.hash() != loaded.tip_hash || chain.work != loaded.tip_work {
-            return Err(crate::storage::OpenError::Corrupt(
+            return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::TipMismatch,
-            ));
+            )));
         }
         assert_eq!(chain.below_tip.len() + 1, loaded.headers.len());
         assert_eq!(chain.tip.hash(), loaded.tip_hash);
@@ -1381,7 +1406,8 @@ impl ChainInner {
                         to: crate::storage::FORMAT_VERSION,
                         headers: chain.below_tip.len(),
                         blocks: store.blocks_height(),
-                    });
+                    })
+                    .map_err(OpenProgressError::Progress)?;
                 }
                 let stored_blocks = store.blocks_height();
                 assert!(stored_blocks <= chain.below_tip.len());
@@ -1396,8 +1422,10 @@ impl ChainInner {
                     None => {
                         assert_eq!(store.utxo_checkpoint().coins_count, 0);
                         if stored_blocks != 0 {
-                            return Err(crate::storage::OpenError::Corrupt(
-                                crate::storage::CorruptReason::UtxoGrid,
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::UtxoGrid,
+                                ),
                             ));
                         }
                         crate::utxo_forest::ExternalCoinForest::new_empty(
@@ -1422,7 +1450,9 @@ impl ChainInner {
                         };
                         if let Err(error) = store.reset_blocks_and_utxo(reset_utxo) {
                             forest.mark_needs_recovery();
-                            return Err(crate::storage::OpenError::Io(error));
+                            return Err(OpenProgressError::Open(crate::storage::OpenError::Io(
+                                error,
+                            )));
                         }
                         if let Some(reset) = prepared {
                             forest.finish_reset_empty(reset);
@@ -1479,7 +1509,8 @@ impl ChainInner {
                     to: crate::storage::FORMAT_VERSION,
                     headers: header_height,
                     blocks: stored_blocks,
-                });
+                })
+                .map_err(OpenProgressError::Progress)?;
                 let forest = crate::utxo_forest::ExternalCoinForest::new_empty(
                     crate::storage::FileId::UtxoGrid,
                     UTXO_GRID_BLOCKS_MAX,
@@ -1504,7 +1535,8 @@ impl ChainInner {
                         to: crate::storage::FORMAT_VERSION,
                         headers: header_height,
                         blocks: 0,
-                    });
+                    })
+                    .map_err(OpenProgressError::Progress)?;
                     migrated
                 } else {
                     chain.utxo = crate::utxo::UtxoSet::from_forest(
@@ -1524,11 +1556,15 @@ impl ChainInner {
                             match legacy.read_block_and_undo(height_nz) {
                                 Ok(data) => data,
                                 Err(crate::storage::ReadBlockError::Io(io)) => {
-                                    return Err(crate::storage::OpenError::Io(io));
+                                    return Err(OpenProgressError::Open(
+                                        crate::storage::OpenError::Io(io),
+                                    ));
                                 }
                                 Err(crate::storage::ReadBlockError::Corrupt) => {
-                                    return Err(crate::storage::OpenError::Corrupt(
-                                        crate::storage::CorruptReason::BlockData,
+                                    return Err(OpenProgressError::Open(
+                                        crate::storage::OpenError::Corrupt(
+                                            crate::storage::CorruptReason::BlockData,
+                                        ),
                                     ));
                                 }
                             };
@@ -1538,16 +1574,21 @@ impl ChainInner {
                         let Some(checked) =
                             crate::block::CheckedBlock::decode_raw(position, &raw_block)
                         else {
-                            return Err(crate::storage::OpenError::Corrupt(
-                                crate::storage::CorruptReason::BlockData,
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::BlockData,
+                                ),
                             ));
                         };
                         assert_eq!(meta.first_out_num, chain.utxo.next_out_num());
-                        if meta.tx_count as usize != checked.transactions_count().get()
+                        if usize::try_from(meta.tx_count).ok()
+                            != Some(checked.transactions_count().get())
                             || meta.out_count != checked.outputs_count()
                         {
-                            return Err(crate::storage::OpenError::Corrupt(
-                                crate::storage::CorruptReason::BlockData,
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::BlockData,
+                                ),
                             ));
                         }
                         let block_work =
@@ -1566,17 +1607,23 @@ impl ChainInner {
                         ) {
                             Ok(outcome) => outcome,
                             Err(crate::utxo::ConnectError::Storage(io)) => {
-                                return Err(crate::storage::OpenError::Io(io));
+                                return Err(OpenProgressError::Open(
+                                    crate::storage::OpenError::Io(io),
+                                ));
                             }
                             Err(_) => {
-                                return Err(crate::storage::OpenError::Corrupt(
-                                    crate::storage::CorruptReason::BlockData,
+                                return Err(OpenProgressError::Open(
+                                    crate::storage::OpenError::Corrupt(
+                                        crate::storage::CorruptReason::BlockData,
+                                    ),
                                 ));
                             }
                         };
                         if outcome.raw_undo != stored_undo {
-                            return Err(crate::storage::OpenError::Corrupt(
-                                crate::storage::CorruptReason::BlockData,
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::BlockData,
+                                ),
                             ));
                         }
                         assert_eq!(
@@ -1606,7 +1653,8 @@ impl ChainInner {
                                 to: crate::storage::FORMAT_VERSION,
                                 height,
                                 blocks: stored_blocks,
-                            });
+                            })
+                            .map_err(OpenProgressError::Progress)?;
                         }
                     }
                     flush_and_compact_migration_forest(
@@ -1615,15 +1663,13 @@ impl ChainInner {
                         &mut last_grid_checkpoint,
                         forest_open_error,
                     )?;
-                    assert!(last_grid_checkpoint.is_some());
+                    let grid = last_grid_checkpoint
+                        .expect("final migration flush produces grid checkpoint");
                     assert!(chain.utxo.nursery().is_empty());
-                    let utxo_checkpoint = crate::storage::UtxoCheckpoint {
-                        coins_count: chain.utxo.coins_count(),
-                        grid: last_grid_checkpoint,
-                    };
                     let migrated = legacy.finish_migration(
                         crate::storage::V3MigrationOutcome::KeepBlocks {
-                            utxo: utxo_checkpoint,
+                            coins_count: chain.utxo.coins_count(),
+                            grid,
                         },
                     )?;
                     on_migration(crate::storage::MigrationEvent::Done {
@@ -1631,7 +1677,8 @@ impl ChainInner {
                         to: crate::storage::FORMAT_VERSION,
                         headers: header_height,
                         blocks: stored_blocks,
-                    });
+                    })
+                    .map_err(OpenProgressError::Progress)?;
                     migrated
                 }
             }
@@ -9857,7 +9904,10 @@ mod tests {
             network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
-            &mut |event| events.push(event),
+            &mut |event| {
+                events.push(event);
+                Ok::<(), std::convert::Infallible>(())
+            },
         )
         .unwrap();
         assert_eq!(
@@ -9991,13 +10041,17 @@ mod tests {
             network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
-            &mut |event| reopen_events.push(event),
+            &mut |event| {
+                reopen_events.push(event);
+                Ok::<(), std::convert::Infallible>(())
+            },
         )
         .unwrap();
         assert!(reopen_events.is_empty());
         assert_eq!(reopened.connected_height(), 103);
 
         let mut saw_recover = false;
+        let mut recover_prefix: Option<usize> = None;
         let stride = (migrate_ops.len() / 25).max(1);
         let mut crash_indices: Vec<usize> = (0..=migrate_ops.len()).step_by(stride).collect();
         let tail_start = migrate_ops.len().saturating_sub(24);
@@ -10023,7 +10077,10 @@ mod tests {
                 network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
-                &mut |event| crash_events.push(event),
+                &mut |event| {
+                    crash_events.push(event);
+                    Ok::<(), std::convert::Infallible>(())
+                },
             )
             .unwrap();
             if crash_events
@@ -10031,6 +10088,7 @@ mod tests {
                 .any(|e| matches!(e, crate::storage::MigrationEvent::Recover { .. }))
             {
                 saw_recover = true;
+                recover_prefix.get_or_insert(prefix_len);
             }
             assert_eq!(recovered.connected_height(), 105);
             assert_eq!(recovered.tip().hash(), expected_tip);
@@ -10050,7 +10108,10 @@ mod tests {
                 network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
-                &mut |event| again_events.push(event),
+                &mut |event| {
+                    again_events.push(event);
+                    Ok::<(), std::convert::Infallible>(())
+                },
             )
             .unwrap();
             assert!(again_events.is_empty());
@@ -10058,8 +10119,110 @@ mod tests {
         }
         assert!(saw_recover);
 
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Start { .. } => Err(1u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(1u8)
+        );
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Replay { .. } => Err(2u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(2u8)
+        );
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Done { .. } => Err(3u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(3u8)
+        );
+        let recover_err_disk = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+            &v3_disk,
+            &migrate_ops,
+            recover_prefix.expect("recorded pending migration prefix"),
+            None,
+        );
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    recover_err_disk,
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Recover { .. } => Err(4u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(4u8)
+        );
+
         let mut work_min_events = Vec::new();
         let high_work_min = crate::pow::Work::from_be_bytes([0xff; 32]);
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                high_work_min,
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Done { .. } => Err(5u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(5u8)
+        );
         let reset_shared = crate::storage::test_support::SharedSimStorage::new(v3_disk.clone());
         let reset_chain = super::Chain::open_with_storage_work_min_nursery_and_progress(
             network,
@@ -10069,7 +10232,10 @@ mod tests {
             network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
-            &mut |event| work_min_events.push(event),
+            &mut |event| {
+                work_min_events.push(event);
+                Ok::<(), std::convert::Infallible>(())
+            },
         )
         .unwrap();
         assert_eq!(reset_chain.connected_height(), 0);

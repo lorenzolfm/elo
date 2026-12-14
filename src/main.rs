@@ -203,16 +203,17 @@ async fn run(options: Options) -> std::process::ExitCode {
                         options.assume_valid,
                         storage.nursery_bytes,
                         script_pool,
-                        |event| {
-                            let _ = log(&elo::logging::Event::Migrate(event));
-                        },
+                        |event| log(&elo::logging::Event::Migrate(event)),
                     ),
                 )
                 .await
             {
                 Ok(Ok(chain)) => chain,
-                Ok(Err(error)) => {
+                Ok(Err(elo::chain::OpenProgressError::Open(error))) => {
                     return exit(&format_args!("storage: {}: {error}", network_dir.display()));
+                }
+                Ok(Err(elo::chain::OpenProgressError::Progress(error))) => {
+                    return exit_stdout(error);
                 }
                 Err(signal) => return stop(signal),
             };
