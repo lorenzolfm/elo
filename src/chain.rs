@@ -321,7 +321,6 @@ pub struct ChainSnapshot {
     work_min: crate::pow::Work,
     connected_tx_total: u64,
     size_on_disk: u64,
-    change_generation: u64,
 }
 
 impl ChainSnapshot {
@@ -359,10 +358,6 @@ impl ChainSnapshot {
 
     pub fn best_block_hash(self) -> bitcoin_hashes::sha256d::Hash {
         self.best_block_hash
-    }
-
-    pub(crate) fn change_generation(self) -> u64 {
-        self.change_generation
     }
 
     pub(crate) fn blockchain_info(self, clock: u64) -> BlockchainInfo {
@@ -2084,7 +2079,6 @@ impl ChainInner {
             work_min: self.work_min,
             connected_tx_total: self.connected_tx_total,
             size_on_disk,
-            change_generation: self.change_generation,
         }
     }
 
@@ -3396,6 +3390,7 @@ impl ChainInner {
 
     pub(crate) fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         self.checkpoint_utxo()?;
+        self.notify_change();
         self.maybe_compact()
     }
 
@@ -3448,7 +3443,6 @@ impl ChainInner {
         }
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
-        self.notify_change();
         Ok(())
     }
 
@@ -10808,7 +10802,6 @@ mod tests {
             crate::script_pool::ScriptPool::single_thread(),
         );
         let snap0 = inner.snapshot();
-        assert_eq!(snap0.change_generation(), 0);
         assert_eq!(snap0.block_count(), 0);
         assert_eq!(snap0.blocks_scripts_skipped(), 0);
         assert_eq!(snap0.best_block_hash(), genesis.hash());
@@ -10874,7 +10867,6 @@ mod tests {
         inner.connect_blocks(&checked1, &[]).unwrap();
 
         let snap1 = inner.snapshot();
-        assert!(snap1.change_generation() > snap0.change_generation());
         assert_eq!(snap1.block_count(), 1);
         assert_eq!(snap1.best_block_hash(), b1.header.hash());
         let t1 = u64::from(b1.header.time);
@@ -10889,8 +10881,6 @@ mod tests {
             crate::block::CheckedBlock::from_checked(pos2, positioned2.check().unwrap()).unwrap();
         inner.connect_blocks(&checked2, &[]).unwrap();
         let snap2 = inner.snapshot();
-        assert!(snap2.change_generation() > snap1.change_generation());
-        assert_ne!(snap2.change_generation(), 1);
         assert_eq!(snap2.block_count(), 2);
         let t2 = u64::from(b2.header.time);
         assert!(

@@ -1770,34 +1770,33 @@ async fn sync_turns_handle<'a, E>(
 
     loop {
         let now = tokio::time::Instant::now().into_std();
-        if in_flight.is_none() && (need_sync_tick || now >= sync_wake) {
-            let ticked = match chain.peer_syncing_tick(now).await {
-                Ok(Ok(ticked)) => ticked,
-                Ok(Err(error)) => return Ok(Err(RunError::from(error))),
-                Err(_) => return Ok(Err(RunError::ChainClosed)),
-            };
-            need_sync_tick = false;
-            let (get_headers, next_wake) = ticked;
-            sync_wake = next_wake;
-            if let Some(get_headers) = get_headers {
-                let outbound = crate::net_processing::PeerOutbound::GetHeaders(get_headers);
-                if let Err(error) = run_send(&mut socket, &outbound).await {
-                    return Ok(Err(error));
+        if in_flight.is_none() {
+            if need_sync_tick {
+                let ticked = match chain.peer_syncing_tick(now).await {
+                    Ok(Ok(ticked)) => ticked,
+                    Ok(Err(error)) => return Ok(Err(RunError::from(error))),
+                    Err(_) => return Ok(Err(RunError::ChainClosed)),
+                };
+                need_sync_tick = false;
+                let (get_headers, next_wake) = ticked;
+                sync_wake = next_wake;
+                if let Some(get_headers) = get_headers {
+                    let outbound = crate::net_processing::PeerOutbound::GetHeaders(get_headers);
+                    if let Err(error) = run_send(&mut socket, &outbound).await {
+                        return Ok(Err(error));
+                    }
                 }
             }
-        }
-
-        if in_flight.is_none()
-            && let Some(message) = stashed.take()
-        {
-            let msg_type = message.msg_type();
-            match chain.try_send_syncing_receive(message, clock()) {
-                Ok(rx) => in_flight = Some((msg_type, rx)),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
-                    stashed = Some(message);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    return Ok(Err(RunError::ChainClosed));
+            if let Some(message) = stashed.take() {
+                let msg_type = message.msg_type();
+                match chain.try_send_syncing_receive(message, clock()) {
+                    Ok(rx) => in_flight = Some((msg_type, rx)),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                        stashed = Some(message);
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        return Ok(Err(RunError::ChainClosed));
+                    }
                 }
             }
         }
@@ -1901,7 +1900,9 @@ async fn sync_turns_handle<'a, E>(
                     stashed = Some(message);
                 }
             }
-            ReactorSelect::Wake => {}
+            ReactorSelect::Wake => {
+                need_sync_tick = true;
+            }
         }
     }
 }
@@ -5518,6 +5519,73 @@ mod tests {
             assert!(matches!(ev2, super::Event::Tip(t) if t.height() == 2));
             let (_synced, ev3) = synced.next().await.unwrap();
             assert!(matches!(ev3, super::Event::Tip(t) if t.height() == 3));
+            let _ = done_tx.send(());
+            owner.shutdown().await.unwrap();
+        });
+        peer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn sync_turns_handle_emits_progress_only_for_headers() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let h1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x11; 32],
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let sendheaders_frame =
+            crate::transport::encode(network, crate::protocol::SENDHEADERS, &[]);
+        let hdr1_frame = crate::transport::encode(
+            network,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&[h1]),
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            read_first_get_headers(&mut stream);
+            assert_ping(&read_message(&mut stream));
+            stream.write_all(&sendheaders_frame).unwrap();
+            stream.write_all(&hdr1_frame).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::from_handle(&handle);
+        block_on(async {
+            let (connection, _theirs) = super::handshake_with_handle::<std::convert::Infallible>(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &handle,
+                &metrics,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut progress_events = Vec::new();
+            let (_synced, tip) = connection
+                .sync_with_progress(|progress| {
+                    progress_events.push(progress);
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tip.height(), 1);
+            assert!(progress_events.is_empty());
             let _ = done_tx.send(());
             owner.shutdown().await.unwrap();
         });

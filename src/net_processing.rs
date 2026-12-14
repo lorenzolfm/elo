@@ -8738,6 +8738,29 @@ mod tests {
             .unwrap();
         let (mut peer, _) = peer.handshake_receive(&mut reorg_inner, &verack).unwrap();
         let _ = peer.syncing_tick(&reorg_inner, t0).unwrap();
+        let tip_time = i64::from(network.genesis().time);
+        let (tip_peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut reorg_inner,
+            peer_addr,
+            tip_time,
+            18,
+            genesis_work,
+            salt(),
+        )
+        .unwrap();
+        let (tip_peer, _) = tip_peer
+            .handshake_receive(&mut reorg_inner, &their_ver)
+            .unwrap();
+        let (mut tip_peer, _) = tip_peer
+            .handshake_receive(&mut reorg_inner, &verack)
+            .unwrap();
+        let _ = tip_peer.syncing_tick(&reorg_inner, t0).unwrap();
+        assert_eq!(
+            tip_peer
+                .syncing_tick(&reorg_inner, t0 + super::HEADERS_SYNC_TIMEOUT_BASE)
+                .unwrap_err(),
+            super::PeerError::HeadersSyncTimeout
+        );
         let (mut peer, _) = peer
             .syncing_receive(
                 &mut reorg_inner,

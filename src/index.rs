@@ -699,7 +699,7 @@ impl IndexRunner {
                 }
             },
             IndexRunnerMode::Handle { chain, watch, name } => loop {
-                let generation = watch.borrow_and_update().change_generation();
+                let _ = watch.borrow_and_update();
                 let outcome = match chain.step_block_filter_index(BATCH_BLOCKS_MAX).await {
                     Ok(Ok(outcome)) => outcome,
                     Ok(Err(error)) => return Err(RunError::Index(error)),
@@ -709,9 +709,7 @@ impl IndexRunner {
                 };
                 match outcome {
                     StepOutcome::Idle => {
-                        if watch.borrow().change_generation() == generation
-                            && watch.changed().await.is_err()
-                        {
+                        if watch.changed().await.is_err() {
                             return std::future::pending().await;
                         }
                     }

@@ -1568,4 +1568,47 @@ mod tests {
         peer_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn chain_handle_flush_and_peer_end() {
+        let network = crate::chainparams::Network::Regtest;
+        let (owner, handle) = super::ChainOwner::spawn_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let peer_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
+        let verack_frame = crate::transport::encode(network, crate::protocol::VERACK, &[]);
+        let verack_header =
+            crate::transport::decode_header(network, verack_frame.as_slice().try_into().unwrap())
+                .unwrap();
+        let verack_msg = crate::transport::check_payload(verack_header, Vec::new()).unwrap();
+
+        block_on(async {
+            handle.flush().await.unwrap().unwrap();
+            let _ = handle
+                .peer_begin_handshake(
+                    peer_addr,
+                    1_700_000_000,
+                    1,
+                    handle.snapshot().tip().work(),
+                    crate::headerssync::Salt::new([1, 2], 0),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            handle.peer_end().await;
+            let ended = handle.peer_handshake_receive(verack_msg).await.unwrap();
+            assert!(matches!(
+                ended,
+                Err(crate::net_processing::HandshakeError::TooManyMessages)
+            ));
+            owner.shutdown().await.unwrap();
+            assert!(matches!(
+                handle.flush().await,
+                Err(crate::chain::ChainCallError::Closed)
+            ));
+        });
+    }
 }
