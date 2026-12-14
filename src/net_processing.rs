@@ -1271,7 +1271,7 @@ impl ChainStore for crate::chain::ChainInner {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError> {
-        crate::chain::ChainAccess::prepare_extend_on_locator(self, headers, clock, work_min)
+        crate::chain::ChainInner::prepare_extend_on_locator(self, headers, clock, work_min)
     }
 
     fn prepare_extend_branch(
@@ -1281,7 +1281,7 @@ impl ChainStore for crate::chain::ChainInner {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        crate::chain::ChainAccess::prepare_extend_branch(self, branch, headers, clock, work_min)
+        crate::chain::ChainInner::prepare_extend_branch(self, branch, headers, clock, work_min)
     }
 
     fn prepare_extend_low_work_branch(
@@ -1292,7 +1292,7 @@ impl ChainStore for crate::chain::ChainInner {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        crate::chain::ChainAccess::prepare_extend_low_work_branch(
+        crate::chain::ChainInner::prepare_extend_low_work_branch(
             self, start, headers, full, clock, work_min,
         )
     }
@@ -1302,7 +1302,7 @@ impl ChainStore for crate::chain::ChainInner {
         token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
         completed: crate::chain::CompletedStoreCommit,
     ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError> {
-        crate::chain::ChainAccess::finish_header_commit(self, token, completed)
+        crate::chain::ChainInner::finish_header_commit(self, token, completed)
     }
 }
 
@@ -2760,9 +2760,9 @@ impl ChainStore for SyncedChainInner<'_> {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError> {
-        let step = crate::chain::ChainAccess::prepare_extend_on_locator(
-            self.chain, headers, clock, work_min,
-        )?;
+        let step = self
+            .chain
+            .prepare_extend_on_locator(headers, clock, work_min)?;
         if let Some(crate::chain::ExtendStep::Done(extended)) = &step {
             self.apply_reorg_if_needed(extended);
         }
@@ -2776,9 +2776,9 @@ impl ChainStore for SyncedChainInner<'_> {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        let step = crate::chain::ChainAccess::prepare_extend_branch(
-            self.chain, branch, headers, clock, work_min,
-        )?;
+        let step = self
+            .chain
+            .prepare_extend_branch(branch, headers, clock, work_min)?;
         if let crate::chain::ExtendStep::Done(extended) = &step {
             self.apply_reorg_if_needed(extended);
         }
@@ -2793,9 +2793,9 @@ impl ChainStore for SyncedChainInner<'_> {
         clock: u64,
         work_min: crate::pow::Work,
     ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        let step = crate::chain::ChainAccess::prepare_extend_low_work_branch(
-            self.chain, start, headers, full, clock, work_min,
-        )?;
+        let step = self
+            .chain
+            .prepare_extend_low_work_branch(start, headers, full, clock, work_min)?;
         if let crate::chain::ExtendStep::Done(extended) = &step {
             self.apply_reorg_if_needed(extended);
         }
@@ -2807,8 +2807,7 @@ impl ChainStore for SyncedChainInner<'_> {
         token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
         completed: crate::chain::CompletedStoreCommit,
     ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError> {
-        let committed =
-            crate::chain::ChainAccess::finish_header_commit(self.chain, token, completed)?;
+        let committed = self.chain.finish_header_commit(token, completed)?;
         if let crate::chain::CommittedExtended::Reorged { fork_height, .. } = committed {
             self.apply_reorg(fork_height);
         }
@@ -2891,10 +2890,9 @@ impl OwnerPeer {
         assert!(input.is_empty());
 
         let outbound = HandshakeOutbound::Version(payload);
-        if let Some(commit) = crate::chain::ChainAccess::prepare_restart_if_below(chain, work_min)?
-        {
+        if let Some(commit) = chain.prepare_restart_if_below(work_min)? {
             let completed = commit.run();
-            crate::chain::ChainAccess::finish_restart(chain, completed)?;
+            chain.finish_restart(completed)?;
             assert_eq!(crate::chain::ChainAccess::tip(chain).height(), 0);
         } else if crate::chain::ChainAccess::tip(chain).work() < work_min {
             assert_eq!(crate::chain::ChainAccess::tip(chain).height(), 0);
@@ -2959,7 +2957,7 @@ impl OwnerPeer {
                         };
                     let sync_timer = HeadersSyncTimer::Unstarted(headers_sync_timeout(
                         handshake.timestamp,
-                        crate::chain::ChainAccess::tip_time(chain),
+                        chain.tip_time(),
                     ));
                     let low_work = download.low_work_download(chain);
                     let progress = Progress::from_chain_access(chain, low_work);
@@ -3093,10 +3091,9 @@ impl OwnerPeer {
                                 let completed = commit.run();
                                 match kind {
                                     SyncingCommitKind::Genesis { token, salt } => {
-                                        crate::chain::ChainAccess::finish_header_commit(
-                                            chain, token, completed,
-                                        )
-                                        .map_err(PeerError::Extend)?;
+                                        chain
+                                            .finish_header_commit(token, completed)
+                                            .map_err(PeerError::Extend)?;
                                         assert!(syncing.salt.replace(salt).is_none());
                                         if crate::chain::ChainAccess::tip(chain).work()
                                             >= syncing.work_min
@@ -3107,27 +3104,23 @@ impl OwnerPeer {
                                         }
                                     }
                                     SyncingCommitKind::RedownloadMore { token, redownload } => {
-                                        crate::chain::ChainAccess::finish_header_commit(
-                                            chain, token, completed,
-                                        )
-                                        .map_err(PeerError::Extend)?;
+                                        chain
+                                            .finish_header_commit(token, completed)
+                                            .map_err(PeerError::Extend)?;
                                         Some(InitialDownload::Redownload(redownload))
                                     }
                                     SyncingCommitKind::RedownloadDone { token, full } => {
-                                        crate::chain::ChainAccess::finish_header_commit(
-                                            chain, token, completed,
-                                        )
-                                        .map_err(PeerError::Extend)?;
+                                        chain
+                                            .finish_header_commit(token, completed)
+                                            .map_err(PeerError::Extend)?;
                                         let next = InitialDownload::PostSync(
                                             PostSyncDownload::on_tip(chain, syncing.work_min),
                                         );
                                         full.then_some(next)
                                     }
                                     SyncingCommitKind::PostSync { token } => {
-                                        let committed =
-                                            crate::chain::ChainAccess::finish_header_commit(
-                                                chain, token, completed,
-                                            )
+                                        let committed = chain
+                                            .finish_header_commit(token, completed)
                                             .map_err(PeerError::Extend)?;
                                         let next = InitialDownload::PostSync(
                                             PostSyncDownload::on_tip(chain, syncing.work_min),
@@ -3372,10 +3365,9 @@ impl OwnerPeer {
                             full,
                         } => {
                             let completed = commit.run();
-                            crate::chain::ChainAccess::finish_header_commit(
-                                chain, token, completed,
-                            )
-                            .map_err(PeerError::Extend)?;
+                            chain
+                                .finish_header_commit(token, completed)
+                                .map_err(PeerError::Extend)?;
                             let next = PostSyncDownload::on_tip(chain, synced.work_min);
                             full.then_some(next)
                         }
@@ -3433,9 +3425,9 @@ impl OwnerPeer {
             }
             assert_eq!(height, expected);
             let buffered: Vec<_> = synced.blocks.contiguous_buffered(position).collect();
-            let (first, rest) =
-                crate::chain::ChainAccess::connect_blocks(chain, &checked, &buffered)
-                    .map_err(PeerError::BlockConnect)?;
+            let (first, rest) = chain
+                .connect_blocks(&checked, &buffered)
+                .map_err(PeerError::BlockConnect)?;
             assert!(rest.len() < BLOCKS_WINDOW_MAX);
             synced.blocks.commit_oldest(position, rest.len());
             synced
@@ -8457,5 +8449,399 @@ mod tests {
             .to_string(),
             "peer missing required service NODE_WITNESS (services 0000000000000801)"
         );
+    }
+
+    #[test]
+    fn owner_peer_handshake_syncing_synced_and_reorg_paths() {
+        let network = crate::chainparams::Network::Regtest;
+        let peer_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
+        let salt = || crate::headerssync::Salt::new([1, 2], 0);
+        let genesis_work = crate::chain::Chain::new(network).tip().work();
+        let clock_i64 = i64::try_from(crate::fixtures::CLOCK).unwrap();
+        let make_msg = |msg_type, payload: &[u8]| {
+            message(&crate::transport::encode(network, msg_type, payload))
+        };
+
+        let mut inner = crate::chain::ChainInner::new_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let (mut peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut inner,
+            peer_addr,
+            clock_i64,
+            7,
+            genesis_work,
+            salt(),
+        )
+        .unwrap();
+        let ping_msg = make_msg(crate::protocol::PING, &1u64.to_le_bytes());
+        for _ in 0..(super::MESSAGE_COUNT_MAX - 1) {
+            let (next, reply) = peer.handshake_receive(&mut inner, &ping_msg).unwrap();
+            assert!(matches!(reply, super::OwnerHandshakeReply::Wait));
+            peer = next;
+        }
+        assert_eq!(
+            peer.handshake_receive(&mut inner, &ping_msg).unwrap_err(),
+            super::HandshakeError::TooManyMessages
+        );
+
+        let headers = crate::fixtures::headers_on_genesis(2);
+        let two_headers_work = tip_after(&headers).work();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut persistent = crate::chain::ChainInner::open_with_storage_work_min_and_nursery::<
+            std::convert::Infallible,
+        >(
+            network,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+            two_headers_work,
+            crate::chainparams::AssumeValid::disabled(),
+            std::num::NonZeroUsize::new(1 << 20).unwrap(),
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut persistent,
+            peer_addr,
+            clock_i64,
+            11,
+            two_headers_work,
+            salt(),
+        )
+        .unwrap();
+        let their_ver = version_message(|_| {});
+        let (peer, reply) = peer.handshake_receive(&mut persistent, &their_ver).unwrap();
+        assert!(matches!(
+            reply,
+            super::OwnerHandshakeReply::Reply(super::HandshakeOutbound::SendAddrV2AndVerack)
+        ));
+        let verack = make_msg(crate::protocol::VERACK, &[]);
+        let (mut peer, reply) = peer.handshake_receive(&mut persistent, &verack).unwrap();
+        assert!(matches!(reply, super::OwnerHandshakeReply::Done(_)));
+        let t0 = std::time::Instant::now();
+        let (gh, wake) = peer.syncing_tick(&persistent, t0).unwrap();
+        assert!(gh.is_some());
+        assert_eq!(wake, t0 + super::HEADERS_TIMEOUT);
+        let (gh_none, wake2) = peer
+            .syncing_tick(&persistent, t0 + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(gh_none.is_none());
+        assert_eq!(wake2, t0 + super::HEADERS_TIMEOUT);
+        assert_eq!(
+            peer.syncing_tick(&persistent, t0 + super::HEADERS_TIMEOUT)
+                .unwrap_err(),
+            super::PeerError::HeadersTimeout
+        );
+
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut persistent,
+            peer_addr,
+            clock_i64,
+            12,
+            two_headers_work,
+            salt(),
+        )
+        .unwrap();
+        let (peer, _) = peer.handshake_receive(&mut persistent, &their_ver).unwrap();
+        let (mut peer, _) = peer.handshake_receive(&mut persistent, &verack).unwrap();
+        let (gh, _) = peer.syncing_tick(&persistent, t0).unwrap();
+        assert!(gh.is_some());
+        let one_hdr_msg = headers_message(&headers[..1]);
+        assert_eq!(
+            peer.syncing_receive(&mut persistent, &one_hdr_msg, crate::fixtures::CLOCK)
+                .unwrap_err(),
+            super::PeerError::ChainWorkTooLow
+        );
+
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut persistent,
+            peer_addr,
+            clock_i64,
+            13,
+            two_headers_work,
+            salt(),
+        )
+        .unwrap();
+        let (peer, _) = peer.handshake_receive(&mut persistent, &their_ver).unwrap();
+        let (mut peer, _) = peer.handshake_receive(&mut persistent, &verack).unwrap();
+        let (gh, _) = peer.syncing_tick(&persistent, t0).unwrap();
+        assert!(gh.is_some());
+        let two_hdr_msg = headers_message(&headers);
+        let (peer, event) = peer
+            .syncing_receive(&mut persistent, &two_hdr_msg, crate::fixtures::CLOCK)
+            .unwrap();
+        assert!(matches!(event, super::OwnerSyncingEvent::Synced(_, _)));
+        assert_eq!(crate::chain::ChainAccess::tip(&persistent).height(), 2);
+
+        let (peer_eq, _, _) = super::OwnerPeer::begin_handshake(
+            &mut persistent,
+            peer_addr,
+            clock_i64,
+            14,
+            two_headers_work,
+            salt(),
+        )
+        .unwrap();
+        let (peer_eq, _) = peer_eq
+            .handshake_receive(&mut persistent, &their_ver)
+            .unwrap();
+        let (mut peer_eq, _) = peer_eq.handshake_receive(&mut persistent, &verack).unwrap();
+        let (gh_eq, _) = peer_eq.syncing_tick(&persistent, t0).unwrap();
+        let gh_eq = gh_eq.unwrap();
+        assert_eq!(
+            gh_eq,
+            crate::protocol::GetHeaders::new(vec![
+                headers[1].hash(),
+                headers[0].hash(),
+                network.genesis().hash(),
+            ])
+        );
+
+        let _ = peer;
+        let blocks = blocks_on(&network.genesis(), 1, 2, 0);
+        let mut chain_inner = crate::chain::ChainInner::new_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut chain_inner,
+            peer_addr,
+            clock_i64,
+            15,
+            genesis_work,
+            salt(),
+        )
+        .unwrap();
+        let (peer, _) = peer
+            .handshake_receive(&mut chain_inner, &their_ver)
+            .unwrap();
+        let (mut peer, _) = peer.handshake_receive(&mut chain_inner, &verack).unwrap();
+        let _ = peer.syncing_tick(&chain_inner, t0).unwrap();
+        let b_headers = headers_message(&[blocks[0].header, blocks[1].header]);
+        let (mut peer, ev) = peer
+            .syncing_receive(&mut chain_inner, &b_headers, crate::fixtures::CLOCK)
+            .unwrap();
+        assert!(matches!(ev, super::OwnerSyncingEvent::Synced(_, _)));
+
+        let (outbounds, wake_opt) = peer.synced_tick(&chain_inner, t0).unwrap();
+        assert!(
+            outbounds
+                .iter()
+                .any(|o| matches!(o, super::PeerOutbound::GetData(_)))
+        );
+        assert!(wake_opt.is_some());
+
+        let wtxid = make_msg(crate::protocol::WTXIDRELAY, &[]);
+        assert_eq!(
+            peer.synced_receive(&mut chain_inner, &wtxid, crate::fixtures::CLOCK)
+                .unwrap_err(),
+            super::PeerError::LateWtxidRelay
+        );
+        let sendaddrv2 = make_msg(crate::protocol::SENDADDRV2, &[]);
+        assert_eq!(
+            peer.synced_receive(&mut chain_inner, &sendaddrv2, crate::fixtures::CLOCK)
+                .unwrap_err(),
+            super::PeerError::LateSendAddrV2
+        );
+        let unknown = make_msg(crate::protocol::NOTFOUND, &[]);
+        assert!(matches!(
+            peer.synced_receive(&mut chain_inner, &unknown, crate::fixtures::CLOCK)
+                .unwrap(),
+            super::OwnerSyncedEvent::NoReply(_)
+        ));
+        let (outbounds_after_unknown, _) = peer.synced_tick(&chain_inner, t0).unwrap();
+        assert!(
+            !outbounds_after_unknown
+                .iter()
+                .any(|o| matches!(o, super::PeerOutbound::GetHeaders(_)))
+        );
+
+        let b2_msg = block_message(&blocks[1]);
+        let ev_b2 = peer
+            .synced_receive(&mut chain_inner, &b2_msg, crate::fixtures::CLOCK)
+            .unwrap();
+        assert!(matches!(ev_b2, super::OwnerSyncedEvent::NoReply(_)));
+        assert_eq!(crate::chain::ChainAccess::connected_height(&chain_inner), 0);
+
+        let b1_msg = block_message(&blocks[0]);
+        let ev_b1 = peer
+            .synced_receive(&mut chain_inner, &b1_msg, crate::fixtures::CLOCK)
+            .unwrap();
+        match ev_b1 {
+            super::OwnerSyncedEvent::Blocks(connected, _) => {
+                let (first, rest) = connected.into_parts();
+                assert_eq!(first.height().get(), 1);
+                assert_eq!(rest.len(), 1);
+                assert_eq!(rest[0].height().get(), 2);
+            }
+            other => panic!("expected connected blocks, got {other:?}"),
+        }
+        assert_eq!(crate::chain::ChainAccess::connected_height(&chain_inner), 2);
+
+        let inv_payload = inv_block_payload(blocks[1].header.hash());
+        let inv_msg = make_msg(crate::protocol::INV, &inv_payload);
+        assert!(matches!(
+            peer.synced_receive(&mut chain_inner, &inv_msg, crate::fixtures::CLOCK)
+                .unwrap(),
+            super::OwnerSyncedEvent::NoReply(_)
+        ));
+        let (outbounds_inv, wake_inv) = peer.synced_tick(&chain_inner, t0).unwrap();
+        assert!(
+            outbounds_inv
+                .iter()
+                .any(|o| matches!(o, super::PeerOutbound::GetHeaders(_)))
+        );
+        assert_eq!(wake_inv, Some(t0 + super::HEADERS_TIMEOUT));
+        let empty_hdrs = headers_message(&[]);
+        assert!(matches!(
+            peer.synced_receive(&mut chain_inner, &empty_hdrs, crate::fixtures::CLOCK)
+                .unwrap(),
+            super::OwnerSyncedEvent::Tip(_, _)
+        ));
+
+        let fork_a = crate::fixtures::headers_on_genesis(1);
+        let mut fork_b_hdrs = Vec::new();
+        let mut prev = network.genesis();
+        for i in 0..3u32 {
+            let h = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: [0x99; 32],
+                time: prev.time + 10 + i,
+                ..network.genesis()
+            });
+            fork_b_hdrs.push(h);
+            prev = h;
+        }
+        let mut reorg_inner = crate::chain::ChainInner::new_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut reorg_inner,
+            peer_addr,
+            clock_i64,
+            16,
+            genesis_work,
+            salt(),
+        )
+        .unwrap();
+        let (peer, _) = peer
+            .handshake_receive(&mut reorg_inner, &their_ver)
+            .unwrap();
+        let (mut peer, _) = peer.handshake_receive(&mut reorg_inner, &verack).unwrap();
+        let _ = peer.syncing_tick(&reorg_inner, t0).unwrap();
+        let (mut peer, _) = peer
+            .syncing_receive(
+                &mut reorg_inner,
+                &headers_message(&fork_a),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let (outbounds_a, _) = peer.synced_tick(&reorg_inner, t0).unwrap();
+        assert!(
+            outbounds_a
+                .iter()
+                .any(|o| matches!(o, super::PeerOutbound::GetData(_)))
+        );
+        let reorg_inv = make_msg(
+            crate::protocol::INV,
+            &inv_block_payload(fork_b_hdrs[2].hash()),
+        );
+        peer.synced_receive(&mut reorg_inner, &reorg_inv, crate::fixtures::CLOCK)
+            .unwrap();
+        let (outbounds_gh, _) = peer.synced_tick(&reorg_inner, t0).unwrap();
+        assert!(
+            outbounds_gh
+                .iter()
+                .any(|o| matches!(o, super::PeerOutbound::GetHeaders(_)))
+        );
+        let ev_reorg = peer
+            .synced_receive(
+                &mut reorg_inner,
+                &headers_message(&fork_b_hdrs),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        assert!(matches!(ev_reorg, super::OwnerSyncedEvent::Tip(t, _) if t.height() == 3));
+        let (outbounds_b, _) = peer.synced_tick(&reorg_inner, t0).unwrap();
+        let requested_b = outbounds_b.iter().find_map(|o| match o {
+            super::PeerOutbound::GetData(gd) => Some(gd.clone()),
+            _ => None,
+        });
+        let expected_b = crate::protocol::GetData::witness_blocks(
+            fork_b_hdrs[0].hash(),
+            vec![fork_b_hdrs[1].hash(), fork_b_hdrs[2].hash()],
+        );
+        assert_eq!(requested_b, Some(expected_b));
+
+        let mut ask_inner = crate::chain::ChainInner::new_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut ask_inner,
+            peer_addr,
+            clock_i64,
+            17,
+            genesis_work,
+            salt(),
+        )
+        .unwrap();
+        let (peer, _) = peer.handshake_receive(&mut ask_inner, &their_ver).unwrap();
+        let (mut peer, _) = peer.handshake_receive(&mut ask_inner, &verack).unwrap();
+        let _ = peer.syncing_tick(&ask_inner, t0).unwrap();
+        let (mut peer, _) = peer
+            .syncing_receive(
+                &mut ask_inner,
+                &headers_message(&[]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let step_ext = crate::chain::ChainAccess::prepare_extend(
+            &mut ask_inner,
+            crate::fixtures::headers_batch(&[blocks[0].header]),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert!(matches!(step_ext, crate::chain::ChainStep::Done(())));
+        let pos_ask = crate::chain::ChainAccess::block_position(
+            &ask_inner,
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let positioned_ask = crate::block::PositionedBlock::new(
+            blocks[0].clone(),
+            crate::chain::Position::Block(pos_ask),
+        )
+        .unwrap();
+        let checked_ask =
+            crate::block::CheckedBlock::from_checked(pos_ask, positioned_ask.check().unwrap())
+                .unwrap();
+        ask_inner.connect_blocks(&checked_ask, &[]).unwrap();
+        let _ = peer.synced_tick(&ask_inner, t0).unwrap();
+        let (outbounds_ask, _) = peer
+            .synced_tick(&ask_inner, t0 + super::CHAIN_SYNC_TIMEOUT)
+            .unwrap();
+        assert!(
+            outbounds_ask
+                .iter()
+                .any(|o| matches!(o, super::PeerOutbound::GetHeaders(_)))
+        );
+    }
+
+    fn inv_block_payload(hash: bitcoin_hashes::sha256d::Hash) -> Vec<u8> {
+        let mut payload = vec![1];
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        payload.extend_from_slice(hash.as_byte_array());
+        payload
     }
 }

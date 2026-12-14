@@ -1889,6 +1889,7 @@ async fn sync_turns_handle<'a, E>(
                     match chain.try_send_syncing_receive(message, clock()) {
                         Ok(rx) => in_flight = Some((msg_type, rx)),
                         Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                            assert!(stashed.is_none());
                             stashed = Some(message);
                         }
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -1896,6 +1897,7 @@ async fn sync_turns_handle<'a, E>(
                         }
                     }
                 } else {
+                    assert!(stashed.is_none());
                     stashed = Some(message);
                 }
             }
@@ -1948,35 +1950,39 @@ impl<'a> HandleSynced<'a> {
             ));
         }
 
+        let has_non_block = |in_flight: &std::collections::VecDeque<SyncedInFlight>| {
+            in_flight
+                .iter()
+                .any(|(msg_type, _)| *msg_type != crate::protocol::BLOCK)
+        };
         let outcome: Result<Event, RunError> = loop {
             assert!(connected_blocks.is_empty());
             let now = tokio::time::Instant::now().into_std();
-            let chain_due = next_chain_wake.is_some_and(|wake| now >= wake);
-            if in_flight.is_empty() && (need_chain_tick || chain_due) {
-                let ticked = match chain.peer_synced_tick(now).await {
-                    Ok(Ok(ticked)) => ticked,
-                    Ok(Err(error)) => break Err(RunError::from(error)),
-                    Err(_) => break Err(RunError::ChainClosed),
-                };
-                need_chain_tick = false;
-                let (outbounds, wake) = ticked;
-                next_chain_wake = wake;
-                let mut send_error = None;
-                for outbound in outbounds {
-                    if let Err(error) = run_send(&mut socket, &outbound).await {
-                        send_error = Some(error);
-                        break;
+            if in_flight.is_empty() {
+                let chain_due = next_chain_wake.is_some_and(|wake| now >= wake);
+                if need_chain_tick || chain_due {
+                    let ticked = match chain.peer_synced_tick(now).await {
+                        Ok(Ok(ticked)) => ticked,
+                        Ok(Err(error)) => break Err(RunError::from(error)),
+                        Err(_) => break Err(RunError::ChainClosed),
+                    };
+                    need_chain_tick = false;
+                    let (outbounds, wake) = ticked;
+                    next_chain_wake = wake;
+                    let mut send_error = None;
+                    for outbound in outbounds {
+                        if let Err(error) = run_send(&mut socket, &outbound).await {
+                            send_error = Some(error);
+                            break;
+                        }
                     }
-                }
-                if let Some(error) = send_error {
-                    break Err(error);
+                    if let Some(error) = send_error {
+                        break Err(error);
+                    }
                 }
             }
 
-            let has_non_block_in_flight = in_flight
-                .iter()
-                .any(|(msg_type, _)| *msg_type != crate::protocol::BLOCK);
-            if !has_non_block_in_flight
+            if !has_non_block(&in_flight)
                 && in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX
                 && let Some(message) = stashed.take()
             {
@@ -2013,9 +2019,7 @@ impl<'a> HandleSynced<'a> {
             } else {
                 ping_wake
             };
-            let has_non_block_in_flight = in_flight
-                .iter()
-                .any(|(msg_type, _)| *msg_type != crate::protocol::BLOCK);
+            let has_non_block_in_flight = has_non_block(&in_flight);
             let allow_receive =
                 stashed.is_none() && in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX;
             let selected = poll_reactor_or_reply(
@@ -2092,12 +2096,14 @@ impl<'a> HandleSynced<'a> {
                         continue;
                     }
                     if has_non_block_in_flight {
+                        assert!(stashed.is_none());
                         stashed = Some(message);
                     } else {
                         let msg_type = message.msg_type();
                         match chain.try_send_synced_receive(message, clock()) {
                             Ok(rx) => in_flight.push_back((msg_type, rx)),
                             Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                                assert!(stashed.is_none());
                                 stashed = Some(message);
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
@@ -5378,5 +5384,143 @@ mod tests {
                 time: 0x0403_0201,
             }]
         );
+    }
+
+    #[test]
+    fn handle_synced_serializes_stashed_non_block_messages_with_peer_ticks() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mine_cb = |height: usize, prev: crate::block::BlockHeader| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x51);
+            let tx = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x6a],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: *tx.txid().as_byte_array(),
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: tx,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+        let b0 = mine_cb(1, genesis);
+        let b1 = mine_cb(2, b0.header);
+        let b2 = mine_cb(3, b1.header);
+        let blocks = [b0, b1, b2];
+        let frame = |msg_type, payload: &[u8]| crate::transport::encode(network, msg_type, payload);
+        let headers_payload =
+            |headers: &[crate::block::BlockHeader]| crate::fixtures::headers_payload_with(headers);
+        let block_payload = |block: &crate::block::Block| {
+            let mut out = Vec::new();
+            crate::serialize::Encode::encode(block, &mut out);
+            out
+        };
+        let inv_payload = |hash: bitcoin_hashes::sha256d::Hash| {
+            let mut out = vec![1];
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(hash.as_byte_array());
+            out
+        };
+
+        let hdr1_frame = frame(
+            crate::protocol::HEADERS,
+            &headers_payload(&[blocks[0].header]),
+        );
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&frame(crate::protocol::BLOCK, &block_payload(&blocks[0])));
+        burst.extend_from_slice(&frame(
+            crate::protocol::INV,
+            &inv_payload(blocks[1].header.hash()),
+        ));
+        burst.extend_from_slice(&frame(
+            crate::protocol::HEADERS,
+            &headers_payload(&[blocks[1].header]),
+        ));
+        burst.extend_from_slice(&frame(
+            crate::protocol::HEADERS,
+            &headers_payload(&[blocks[2].header]),
+        ));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            read_first_get_headers(&mut stream);
+            assert_ping(&read_message(&mut stream));
+            stream.write_all(&hdr1_frame).unwrap();
+            read_send_headers(&mut stream);
+            let getdata = read_message(&mut stream);
+            assert_eq!(getdata.msg_type(), crate::protocol::GETDATA);
+            stream.write_all(&burst).unwrap();
+            let mut saw_getheaders = false;
+            for _ in 0..4 {
+                let msg = read_message(&mut stream);
+                if msg.msg_type() == crate::protocol::GETHEADERS {
+                    saw_getheaders = true;
+                    break;
+                }
+            }
+            assert!(saw_getheaders);
+            let _ = done_rx.recv();
+        });
+
+        let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::from_handle(&handle);
+        block_on(async {
+            let (connection, _theirs) = super::handshake_with_handle::<std::convert::Infallible>(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &handle,
+                &metrics,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (synced, tip1) = connection.sync().await.unwrap();
+            assert_eq!(tip1.height(), 1);
+            let (synced, ev1) = synced.next().await.unwrap();
+            assert!(matches!(ev1, super::Event::Block(b) if b.height().get() == 1));
+            let (synced, ev2) = synced.next().await.unwrap();
+            assert!(matches!(ev2, super::Event::Tip(t) if t.height() == 2));
+            let (_synced, ev3) = synced.next().await.unwrap();
+            assert!(matches!(ev3, super::Event::Tip(t) if t.height() == 3));
+            let _ = done_tx.send(());
+            owner.shutdown().await.unwrap();
+        });
+        peer_thread.join().unwrap();
     }
 }

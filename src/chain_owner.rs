@@ -368,12 +368,6 @@ impl ChainOwner {
     }
 }
 
-impl Drop for ChainOwner {
-    fn drop(&mut self) {
-        drop(self.tx.take());
-    }
-}
-
 impl ChainHandle {
     pub fn snapshot(&self) -> crate::chain::ChainSnapshot {
         *self.snapshot.borrow()
@@ -797,9 +791,7 @@ fn owner_loop(
                         Ok(crate::chain::ChainStep::Done(())) => Ok(()),
                         Ok(crate::chain::ChainStep::Pending(token, commit)) => {
                             let completed = commit.run();
-                            crate::chain::ChainAccess::finish_header_commit(
-                                &mut inner, token, completed,
-                            )
+                            inner.finish_header_commit(token, completed)
                         }
                         Err(error) => Err(error),
                     };
@@ -813,26 +805,24 @@ fn owner_loop(
                 work_min,
                 reply,
             } => {
-                let result = match crate::chain::ChainAccess::prepare_extend_on_locator(
-                    &mut inner, headers, clock, work_min,
-                ) {
+                let result = match inner.prepare_extend_on_locator(headers, clock, work_min) {
                     Ok(None) => Ok(None),
                     Ok(Some(crate::chain::ExtendStep::Done(extended))) => Ok(Some(extended)),
                     Ok(Some(crate::chain::ExtendStep::Pending(token, commit))) => {
                         let completed = commit.run();
-                        crate::chain::ChainAccess::finish_header_commit(
-                            &mut inner, token, completed,
-                        )
-                        .map(|committed| {
-                            Some(match committed {
-                                crate::chain::CommittedExtended::Tip { full } => {
-                                    crate::chain::Extended::Tip { full }
-                                }
-                                crate::chain::CommittedExtended::Reorged { full, fork_height } => {
-                                    crate::chain::Extended::Reorged { full, fork_height }
-                                }
+                        inner
+                            .finish_header_commit(token, completed)
+                            .map(|committed| {
+                                Some(match committed {
+                                    crate::chain::CommittedExtended::Tip { full } => {
+                                        crate::chain::Extended::Tip { full }
+                                    }
+                                    crate::chain::CommittedExtended::Reorged {
+                                        full,
+                                        fork_height,
+                                    } => crate::chain::Extended::Reorged { full, fork_height },
+                                })
                             })
-                        })
                     }
                     Err(error) => Err(error),
                 };
@@ -846,8 +836,7 @@ fn owner_loop(
             #[cfg(test)]
             ChainCommand::ConnectBlocks { first, rest, reply } => {
                 let rest_refs: Vec<&crate::block::CheckedBlock> = rest.iter().collect();
-                let result =
-                    crate::chain::ChainAccess::connect_blocks(&mut inner, &first, &rest_refs);
+                let result = inner.connect_blocks(&first, &rest_refs);
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }

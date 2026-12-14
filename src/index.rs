@@ -2048,4 +2048,90 @@ mod tests {
         );
         assert_eq!(chain.filter_height(), Some(1));
     }
+
+    #[test]
+    fn step_consumer_on_inner_idles_while_header_commit_is_in_flight() {
+        let network = crate::chainparams::Network::Regtest;
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut inner = crate::chain::ChainInner::open_with_storage_work_min_and_nursery::<
+            std::convert::Infallible,
+        >(
+            network,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::from_be_bytes(network.chain_work_min()),
+            crate::chainparams::AssumeValid::disabled(),
+            std::num::NonZeroUsize::new(1 << 20).unwrap(),
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let cb1 = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block1 = mine_block(network.genesis(), cb1, Vec::new());
+        let cb2 = make_coinbase(
+            2,
+            2,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block2 = mine_block(block1.header, cb2, Vec::new());
+
+        let step1 = crate::chain::ChainAccess::prepare_extend(
+            &mut inner,
+            crate::fixtures::headers_batch(&[block1.header]),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let crate::chain::ChainStep::Pending(token1, commit1) = step1 else {
+            panic!("persistent chain extend must yield a pending commit");
+        };
+        let completed1 = commit1.run();
+        inner.finish_header_commit(token1, completed1).unwrap();
+        let pos1 = crate::chain::ChainAccess::block_position(
+            &inner,
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let mut raw1 = Vec::new();
+        block1.encode(&mut raw1);
+        let checked1 = crate::block::CheckedBlock::decode_raw(pos1, &raw1).unwrap();
+        inner.connect_blocks(&checked1, &[]).unwrap();
+
+        let mut consumer = inner.with_store(super::BlockFilterConsumer::open).unwrap();
+        assert!(!inner.is_commit_in_flight());
+
+        let step2 = crate::chain::ChainAccess::prepare_extend(
+            &mut inner,
+            crate::fixtures::headers_batch(&[block2.header]),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let crate::chain::ChainStep::Pending(token2, commit2) = step2 else {
+            panic!("persistent chain extend must yield a pending commit");
+        };
+        assert!(inner.is_commit_in_flight());
+        assert_eq!(
+            super::step_consumer_on_inner(&mut inner, &mut consumer, 2).unwrap(),
+            super::StepOutcome::Idle
+        );
+
+        let completed2 = commit2.run();
+        inner.finish_header_commit(token2, completed2).unwrap();
+        assert!(!inner.is_commit_in_flight());
+        assert_eq!(
+            super::step_consumer_on_inner(&mut inner, &mut consumer, 2).unwrap(),
+            super::StepOutcome::Advanced { height: 1 }
+        );
+    }
 }
