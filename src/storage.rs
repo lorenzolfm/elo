@@ -2818,6 +2818,59 @@ pub(crate) struct HeaderCommitPlan {
     new_utxo: Option<UtxoCheckpoint>,
 }
 
+#[derive(Debug, Default)]
+struct SealedSegmentBytes {
+    sealed_bytes: Vec<u64>,
+    sealed_total: u64,
+}
+
+impl SealedSegmentBytes {
+    fn from_storage(
+        storage: &dyn Storage,
+        kind: SegmentKind,
+        active_segment: u32,
+    ) -> Result<SealedSegmentBytes, StorageError> {
+        const { assert!(u32::BITS <= usize::BITS) };
+        let mut sealed_bytes = Vec::with_capacity(active_segment as usize);
+        let mut sealed_total = 0_u64;
+        for segment in 0..active_segment {
+            let bytes = storage.file_bytes(kind.file_id(segment))?;
+            sealed_bytes.push(bytes);
+            sealed_total = sealed_total.saturating_add(bytes);
+        }
+        Ok(SealedSegmentBytes {
+            sealed_bytes,
+            sealed_total,
+        })
+    }
+
+    fn extend(&mut self, newly_sealed: &[u64]) {
+        for &bytes in newly_sealed {
+            self.sealed_bytes.push(bytes);
+            self.sealed_total = self.sealed_total.saturating_add(bytes);
+        }
+    }
+
+    fn truncate(&mut self, active_segment: u32) {
+        const { assert!(u32::BITS <= usize::BITS) };
+        self.sealed_bytes.truncate(active_segment as usize);
+        self.sealed_total = self
+            .sealed_bytes
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+    }
+
+    fn clear(&mut self) {
+        self.sealed_bytes.clear();
+        self.sealed_total = 0;
+    }
+
+    fn total(&self) -> u64 {
+        self.sealed_total
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct HeaderStore {
     storage: Box<dyn Storage>,
@@ -2836,6 +2889,8 @@ pub(crate) struct HeaderStore {
     filter_meta_tail: Vec<FilterMeta>,
     utxo: UtxoCheckpoint,
     staged: StagedBlocks,
+    blk_sealed_bytes: SealedSegmentBytes,
+    undo_sealed_bytes: SealedSegmentBytes,
     segment_sectors_max: u32,
     needs_recovery: bool,
 }
@@ -3099,6 +3154,16 @@ impl HeaderStore {
         )?;
         storage.remove_segments_above(SegmentKind::Block, active.blocks.blk_active_segment)?;
         storage.remove_segments_above(SegmentKind::Undo, active.blocks.undo_active_segment)?;
+        let blk_sealed_bytes = SealedSegmentBytes::from_storage(
+            storage.as_ref(),
+            SegmentKind::Block,
+            active.blocks.blk_active_segment,
+        )?;
+        let undo_sealed_bytes = SealedSegmentBytes::from_storage(
+            storage.as_ref(),
+            SegmentKind::Undo,
+            active.blocks.undo_active_segment,
+        )?;
         if active.utxo.grid.is_none() && storage.file_bytes(FileId::UtxoGrid)? != 0 {
             storage.truncate_sectors(FileId::UtxoGrid, 0)?;
             storage.sync(FileId::UtxoGrid)?;
@@ -3187,6 +3252,8 @@ impl HeaderStore {
             filter_meta_tail: active.filter_meta_tail,
             utxo: active.utxo,
             staged,
+            blk_sealed_bytes,
+            undo_sealed_bytes,
             segment_sectors_max,
             needs_recovery: false,
         };
@@ -3234,18 +3301,19 @@ impl HeaderStore {
         if self.staged_blocks_height() == 0 {
             return 0;
         }
-        let mut total = 0_u64;
-        for segment in 0..=self.staged.blk_active_segment {
-            if let Ok(bytes) = self.storage.file_bytes(FileId::BlockSegment(segment)) {
-                total = total.saturating_add(bytes);
-            }
-        }
-        for segment in 0..=self.staged.undo_active_segment {
-            if let Ok(bytes) = self.storage.file_bytes(FileId::UndoSegment(segment)) {
-                total = total.saturating_add(bytes);
-            }
-        }
-        total
+        let blk_active = self
+            .storage
+            .file_bytes(FileId::BlockSegment(self.staged.blk_active_segment))
+            .unwrap_or(0);
+        let undo_active = self
+            .storage
+            .file_bytes(FileId::UndoSegment(self.staged.undo_active_segment))
+            .unwrap_or(0);
+        self.blk_sealed_bytes
+            .total()
+            .saturating_add(blk_active)
+            .saturating_add(self.undo_sealed_bytes.total())
+            .saturating_add(undo_active)
     }
 
     pub(crate) fn staged_next_out_num(&self) -> u64 {
@@ -3587,6 +3655,10 @@ impl HeaderStore {
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
             self.staged = StagedBlocks::from_cursor(new_blocks);
+            self.blk_sealed_bytes
+                .truncate(new_blocks.blk_active_segment);
+            self.undo_sealed_bytes
+                .truncate(new_blocks.undo_active_segment);
         } else {
             self.discard_staged_blocks_to(fork_height.min(self.staged_blocks_height()));
         }
@@ -3638,6 +3710,8 @@ impl HeaderStore {
 
         let mut touched_blk_segments = Vec::new();
         let mut touched_undo_segments = Vec::new();
+        let mut sealed_blk_bytes = Vec::new();
+        let mut sealed_undo_bytes = Vec::new();
         let mut appended_metas = Vec::with_capacity(records.len());
 
         for record in records {
@@ -3675,12 +3749,19 @@ impl HeaderStore {
                     &io,
                 ));
             };
+            let prev_blk_segment = blk_segment;
             (blk_segment, blk_sectors_used) = next_segment_slot(
                 blk_segment,
                 blk_sectors_used,
                 blk_sector_count,
                 self.segment_sectors_max,
             );
+            if blk_segment != prev_blk_segment {
+                let sealed_len = self
+                    .storage
+                    .file_bytes(FileId::BlockSegment(prev_blk_segment))?;
+                sealed_blk_bytes.push(sealed_len);
+            }
             let blk_start = blk_sectors_used;
             self.storage.write_sectors(
                 FileId::BlockSegment(blk_segment),
@@ -3703,12 +3784,19 @@ impl HeaderStore {
                     &io,
                 ));
             };
+            let prev_undo_segment = undo_segment;
             (undo_segment, undo_sectors_used) = next_segment_slot(
                 undo_segment,
                 undo_sectors_used,
                 undo_sector_count,
                 self.segment_sectors_max,
             );
+            if undo_segment != prev_undo_segment {
+                let sealed_len = self
+                    .storage
+                    .file_bytes(FileId::UndoSegment(prev_undo_segment))?;
+                sealed_undo_bytes.push(sealed_len);
+            }
             let undo_start = undo_sectors_used;
             self.storage.write_sectors(
                 FileId::UndoSegment(undo_segment),
@@ -3752,6 +3840,8 @@ impl HeaderStore {
         self.staged.next_tx_num = next_tx_num;
         self.staged.next_out_num = next_out_num;
         self.staged.metas.extend_from_slice(&appended_metas);
+        self.blk_sealed_bytes.extend(&sealed_blk_bytes);
+        self.undo_sealed_bytes.extend(&sealed_undo_bytes);
         for segment in touched_blk_segments {
             if self.staged.touched_blk_segments.last() != Some(&segment) {
                 self.staged.touched_blk_segments.push(segment);
@@ -3793,6 +3883,10 @@ impl HeaderStore {
         } else {
             self.staged = StagedBlocks::from_cursor(self.blocks);
         }
+        self.blk_sealed_bytes
+            .truncate(self.staged.blk_active_segment);
+        self.undo_sealed_bytes
+            .truncate(self.staged.undo_active_segment);
     }
 
     pub(crate) fn prepare_staged_blocks_for_commit(
@@ -4040,6 +4134,8 @@ impl HeaderStore {
         self.block_meta_tail.clear();
         self.utxo = utxo;
         self.staged = StagedBlocks::from_cursor(BlockCursor::EMPTY);
+        self.blk_sealed_bytes.clear();
+        self.undo_sealed_bytes.clear();
         Ok(())
     }
 
@@ -4076,6 +4172,8 @@ impl HeaderStore {
 
         let mut touched_blk_segments = Vec::new();
         let mut touched_undo_segments = Vec::new();
+        let mut sealed_blk_bytes = Vec::new();
+        let mut sealed_undo_bytes = Vec::new();
         let mut appended_metas = Vec::with_capacity(records.len());
 
         for record in records {
@@ -4095,12 +4193,19 @@ impl HeaderStore {
             let blk_sectors = pad_bytes_to_sectors(record.raw_block);
             let blk_sector_count =
                 u32::try_from(blk_sectors.len()).expect("block sector count fits in u32");
+            let prev_blk_segment = blk_segment;
             (blk_segment, blk_sectors_used) = next_segment_slot(
                 blk_segment,
                 blk_sectors_used,
                 blk_sector_count,
                 self.segment_sectors_max,
             );
+            if blk_segment != prev_blk_segment {
+                let sealed_len = self
+                    .storage
+                    .file_bytes(FileId::BlockSegment(prev_blk_segment))?;
+                sealed_blk_bytes.push(sealed_len);
+            }
             let blk_start = blk_sectors_used;
             self.storage.write_sectors(
                 FileId::BlockSegment(blk_segment),
@@ -4117,12 +4222,19 @@ impl HeaderStore {
             let undo_sectors = pad_bytes_to_sectors(record.raw_undo);
             let undo_sector_count =
                 u32::try_from(undo_sectors.len()).expect("undo sector count fits in u32");
+            let prev_undo_segment = undo_segment;
             (undo_segment, undo_sectors_used) = next_segment_slot(
                 undo_segment,
                 undo_sectors_used,
                 undo_sector_count,
                 self.segment_sectors_max,
             );
+            if undo_segment != prev_undo_segment {
+                let sealed_len = self
+                    .storage
+                    .file_bytes(FileId::UndoSegment(prev_undo_segment))?;
+                sealed_undo_bytes.push(sealed_len);
+            }
             let undo_start = undo_sectors_used;
             self.storage.write_sectors(
                 FileId::UndoSegment(undo_segment),
@@ -4241,6 +4353,8 @@ impl HeaderStore {
             .extend_from_slice(&new_meta_digests);
         self.block_meta_tail = new_meta_tail;
         self.staged = StagedBlocks::from_cursor(new_blocks);
+        self.blk_sealed_bytes.extend(&sealed_blk_bytes);
+        self.undo_sealed_bytes.extend(&sealed_undo_bytes);
         assert_eq!(
             self.block_meta_sector_digests.len() as u64,
             self.blocks.meta_full_sectors
@@ -4492,6 +4606,10 @@ impl HeaderStore {
             .truncate(new_blocks.meta_full_sectors as usize);
         self.block_meta_tail = new_meta_tail;
         self.staged = StagedBlocks::from_cursor(new_blocks);
+        self.blk_sealed_bytes
+            .truncate(new_blocks.blk_active_segment);
+        self.undo_sealed_bytes
+            .truncate(new_blocks.undo_active_segment);
         assert_eq!(self.blocks_height(), target_height);
         Ok(())
     }
@@ -11449,6 +11567,247 @@ mod tests {
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
             .unwrap();
         assert_eq!(store.size_on_disk(), 0);
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountingFileBytesStorage {
+        inner: super::test_support::SharedSimStorage,
+        file_bytes_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingFileBytesStorage {
+        fn new(inner: super::test_support::SharedSimStorage) -> CountingFileBytesStorage {
+            CountingFileBytesStorage {
+                inner,
+                file_bytes_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn take_file_bytes_calls(&self) -> usize {
+            self.file_bytes_calls
+                .swap(0, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl super::Storage for CountingFileBytesStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            self.file_bytes_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: super::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
+    fn sum_active_and_sealed_segments(
+        storage: &super::test_support::SharedSimStorage,
+        blk_active: u32,
+        undo_active: u32,
+    ) -> u64 {
+        let mut total = 0_u64;
+        for segment in 0..=blk_active {
+            total = total.saturating_add(
+                super::Storage::file_bytes(storage, super::FileId::BlockSegment(segment))
+                    .unwrap_or(0),
+            );
+        }
+        for segment in 0..=undo_active {
+            total = total.saturating_add(
+                super::Storage::file_bytes(storage, super::FileId::UndoSegment(segment))
+                    .unwrap_or(0),
+            );
+        }
+        total
+    }
+
+    #[test]
+    fn size_on_disk_caches_sealed_segments_across_all_lifecycle_transitions() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(12);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let counting = CountingFileBytesStorage::new(shared.clone());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(counting.clone()), network, 2)
+                .unwrap();
+
+        let assert_cached_size =
+            |store: &super::HeaderStore, counting: &CountingFileBytesStorage| {
+                let _ = counting.take_file_bytes_calls();
+                let actual = store.size_on_disk();
+                let calls = counting.take_file_bytes_calls();
+                if store.staged_blocks_height() == 0 {
+                    assert_eq!(actual, 0);
+                    assert_eq!(calls, 0);
+                } else {
+                    assert_eq!(calls, 2);
+                    let expected = sum_active_and_sealed_segments(
+                        &shared,
+                        store.staged.blk_active_segment,
+                        store.staged.undo_active_segment,
+                    );
+                    assert_eq!(actual, expected);
+                }
+            };
+
+        assert_cached_size(&store, &counting);
+
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers,
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_cached_size(&store, &counting);
+
+        let blk_two_sectors = vec![0x11_u8; super::SECTOR_SIZE + 100];
+        let blk_one_sector = vec![0x33_u8; 300];
+        let undo_one_sector = vec![0x22_u8; 64];
+
+        fn make_records<'a>(
+            count: usize,
+            blk: &'a [u8],
+            undo: &'a [u8],
+        ) -> Vec<super::BlockRecord<'a>> {
+            (0..count)
+                .map(|_| super::BlockRecord {
+                    raw_block: blk,
+                    raw_undo: undo,
+                    tx_count: 1,
+                    out_count: 1,
+                })
+                .collect()
+        }
+
+        store
+            .stage_blocks(&make_records(6, &blk_two_sectors, &undo_one_sector))
+            .unwrap();
+        assert_eq!(store.staged.blk_active_segment, 5);
+        assert_eq!(store.staged.undo_active_segment, 2);
+        assert_cached_size(&store, &counting);
+
+        store.discard_staged_blocks_to(3);
+        assert_eq!(store.staged.blk_active_segment, 2);
+        assert_eq!(store.staged.undo_active_segment, 1);
+        assert_cached_size(&store, &counting);
+
+        store
+            .stage_blocks(&make_records(3, &blk_one_sector, &undo_one_sector))
+            .unwrap();
+        assert_cached_size(&store, &counting);
+
+        shared
+            .disk()
+            .set_fail_at(1, std::io::ErrorKind::StorageFull);
+        assert!(
+            store
+                .stage_blocks(&make_records(2, &blk_two_sectors, &undo_one_sector))
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert_cached_size(&store, &counting);
+
+        let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_cached_size(&store, &counting);
+
+        drop(store);
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(counting.clone()), network, 2)
+                .unwrap();
+        assert_cached_size(&store, &counting);
+
+        store
+            .append_blocks(&make_records(4, &blk_two_sectors, &undo_one_sector))
+            .unwrap();
+        assert!(store.staged.blk_active_segment >= 7);
+        assert!(store.staged.undo_active_segment >= 4);
+        assert_cached_size(&store, &counting);
+
+        store.truncate_blocks_to(4).unwrap();
+        assert_cached_size(&store, &counting);
+
+        let mut fork_headers = Vec::new();
+        let mut prev = headers[1];
+        for i in 0..4_u32 {
+            let next = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: [0x90 + (i as u8); 32],
+                time: prev.time + 10,
+                ..prev
+            });
+            fork_headers.push(next);
+            prev = next;
+        }
+        let mut kept_headers = Vec::with_capacity(3);
+        kept_headers.push(genesis);
+        kept_headers.extend_from_slice(&headers[..2]);
+        store
+            .commit(
+                2,
+                &kept_headers,
+                &headers[1],
+                &fork_headers,
+                fork_headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(store.blocks_height(), 2);
+        assert_cached_size(&store, &counting);
+
+        store
+            .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+        assert_cached_size(&store, &counting);
+
+        store
+            .stage_blocks(&make_records(2, &blk_two_sectors, &undo_one_sector))
+            .unwrap();
+        assert_cached_size(&store, &counting);
     }
 
     #[test]

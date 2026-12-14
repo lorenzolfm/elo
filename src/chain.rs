@@ -1127,6 +1127,10 @@ impl ChainView {
         self.inner.borrow().blockchain_info(clock)
     }
 
+    pub(crate) fn tip_bits(&self) -> u32 {
+        self.inner.borrow().tip_bits()
+    }
+
     pub(crate) fn chain_tips(&self) -> ChainTips {
         self.inner.borrow().chain_tips()
     }
@@ -3068,6 +3072,10 @@ impl ChainInner {
 
     fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.header_at(self.connected_height()).hash()
+    }
+
+    fn tip_bits(&self) -> u32 {
+        self.header_at(self.connected_height()).bits
     }
 
     fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {

@@ -904,8 +904,7 @@ impl Server {
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info(crate::net::clock());
-        crate::json::Value::float(crate::pow::difficulty(info.bits))
+        crate::json::Value::float(crate::pow::difficulty(self.chain.tip_bits()))
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
