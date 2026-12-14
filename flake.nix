@@ -58,7 +58,11 @@
           src = ./.;
           filter = path: type:
             asmapFilter path type
-            || baseNameOf path == "README.md";
+            || baseNameOf path == "README.md"
+            || (type == "directory" && baseNameOf path == "site")
+            || pkgs.lib.hasSuffix "/site/index.html" path
+            || (type == "directory" && baseNameOf path == "fuzz")
+            || pkgs.lib.hasSuffix "/fuzz/Cargo.toml" path;
         };
 
         commonArgs = {
