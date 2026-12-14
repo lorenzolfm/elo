@@ -1391,9 +1391,9 @@ fn receive_addresses(
     message: &crate::transport::Message,
     on_addresses: &mut impl FnMut(&[ReceivedAddr]),
 ) -> Result<bool, RunError> {
-    if crate::addr_relay::is_addr(message.msg_type()) {
+    if let Some(format) = crate::addr_relay::AddrFormat::from_msg_type(message.msg_type()) {
         if let Some(received) = addresses
-            .on_addr(message, clock())
+            .on_addr_payload(format, message.payload(), clock())
             .map_err(RunError::Addr)?
         {
             socket.metrics.addresses(&received);

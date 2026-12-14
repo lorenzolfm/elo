@@ -3429,6 +3429,7 @@ pub(crate) mod fuzz {
                     crate::protocol::HEADERS,
                     self.headers_payload(base.last, false, false),
                 ),
+                2 if kind / 8 == 30 => (crate::protocol::SENDADDRV2, Vec::new()),
                 2 => (crate::protocol::VERACK, Vec::new()),
                 3 => (crate::protocol::PING, self.nonce().to_le_bytes().to_vec()),
                 4 => (crate::protocol::PONG, self.pong_payload(base.ping_nonce)),

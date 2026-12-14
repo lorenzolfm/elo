@@ -95,6 +95,7 @@ const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
+const _: () = assert!((TRIED_CAPACITY + NEW_CAPACITY).checked_mul(100).is_some());
 const _: () = assert!(SAVE_INTERVAL.as_secs() == 900);
 const _: () = assert!(ADDR_TIME_FALLBACK_AGE_SECS == 432_000);
 const _: () = assert!(FLAG_LAST_TRY == 1 << 0);
@@ -1071,6 +1072,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         rng: &mut impl AddrRng,
     ) -> Vec<crate::addr_relay::WireAddr> {
         assert!(max_pct <= 100);
+        assert!(self.entries.len() <= TRIED_CAPACITY + NEW_CAPACITY);
         let mut eligible: Vec<crate::addr_relay::WireAddr> = self
             .entries
             .values()
@@ -1081,13 +1083,23 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 time: u32::try_from(entry.last_seen).unwrap_or(u32::MAX),
             })
             .collect();
-        let target = (eligible.len().saturating_mul(usize::from(max_pct)) / 100).min(max_addresses);
+        let target = (eligible
+            .len()
+            .checked_mul(usize::from(max_pct))
+            .expect("eligible count times percentage fits in usize")
+            / 100)
+            .min(max_addresses);
+        assert!(target <= eligible.len());
         for index in 0..target {
             let remaining = eligible.len() - index;
-            let swap_idx = index + pick_index(rng.next_u64(), remaining);
-            eligible.swap(index, swap_idx);
+            assert!(remaining >= 1);
+            let swap_index = index + pick_index(rng.next_u64(), remaining);
+            assert!(swap_index >= index);
+            assert!(swap_index < eligible.len());
+            eligible.swap(index, swap_index);
         }
         eligible.truncate(target);
+        assert_eq!(eligible.len(), target);
         assert!(eligible.len() <= max_addresses);
         assert!(eligible.len() <= self.entries.len());
         eligible
