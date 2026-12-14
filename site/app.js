@@ -63,35 +63,26 @@
     };
   }
 
-  function step_heading_text(wrap_element) {
+  function copy_label_text(wrap_element) {
     assert(wrap_element !== null, "code-wrap element missing");
     const explicit_label = wrap_element.getAttribute("data-copy-label");
-    if (explicit_label !== null) {
-      const trimmed_label = explicit_label.trim();
-      assert(trimmed_label.length > 0, "data-copy-label must be non-empty");
-      return trimmed_label;
-    }
-    const container = wrap_element.closest(".step-card, .usage-box");
-    assert(container !== null, "code-wrap must be inside a step-card or usage-box");
-    const heading = container.querySelector("h3");
-    assert(heading !== null, "code-wrap container must have an h3 heading");
-    const title = heading.textContent.trim();
-    assert(title.length > 0, "code-wrap heading must be non-empty");
-    return title;
+    assert(explicit_label !== null, "code-wrap missing data-copy-label");
+    const trimmed_label = explicit_label.trim();
+    assert(trimmed_label.length > 0, "data-copy-label must be non-empty");
+    return trimmed_label;
   }
 
   function copy_with_textarea(text) {
     assert(typeof text === "string", "clipboard text must be a string");
+    assert(text.length > 0, "clipboard text must be non-empty");
     assert(document.body !== null, "document body missing");
 
     const active_element = document.activeElement;
     const textarea = document.createElement("textarea");
     textarea.value = text;
+    textarea.className = "copy-fallback";
+    textarea.tabIndex = -1;
     textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.top = "0";
-    textarea.style.left = "-9999px";
-    textarea.style.opacity = "0";
 
     document.body.appendChild(textarea);
     let copied = false;
@@ -99,17 +90,25 @@
       textarea.focus({ preventScroll: true });
       textarea.select();
       textarea.setSelectionRange(0, textarea.value.length);
-      copied = typeof document.execCommand === "function" && document.execCommand("copy");
+      if (typeof document.execCommand === "function") {
+        copied = document.execCommand("copy");
+      }
+    } catch {
+      copied = false;
     } finally {
       textarea.remove();
-      if (active_element instanceof HTMLElement) {
+      if (
+        active_element instanceof HTMLElement &&
+        active_element !== document.body &&
+        active_element.isConnected
+      ) {
         active_element.focus({ preventScroll: true });
       }
     }
 
-    if (!copied) {
-      throw new Error("clipboard copy command failed");
-    }
+    assert(!textarea.isConnected, "temporary copy textarea must be removed");
+    assert(typeof copied === "boolean", "copy result must be a boolean");
+    return copied;
   }
 
   async function write_clipboard_text(text) {
@@ -119,14 +118,13 @@
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       try {
         await navigator.clipboard.writeText(text);
-        return;
+        return true;
       } catch {
-        copy_with_textarea(text);
-        return;
+        return copy_with_textarea(text);
       }
     }
 
-    copy_with_textarea(text);
+    return copy_with_textarea(text);
   }
 
   function transition_copy_state(controller, next_state) {
@@ -156,20 +154,24 @@
     }
   }
 
-  function attach_copy_button(wrap_element, announce) {
+  function attach_copy_button(wrap_element, copy_label, announce) {
+    assert(wrap_element !== null, "code-wrap element missing");
+    assert(typeof copy_label === "string", "copy label must be a string");
+    assert(copy_label.length > 0, "copy label must be non-empty");
+    assert(typeof announce === "function", "status announcer must be a function");
+    assert(wrap_element.querySelector(".copy-btn") === null, "code-wrap already has a copy button");
+
     const code_element = wrap_element.querySelector("code");
     assert(code_element !== null, "code-wrap missing code element");
 
     const command_text = code_element.textContent.trim();
     assert(command_text.length > 0, "code block text must be non-empty");
 
-    const step_title = step_heading_text(wrap_element);
-
     const button = document.createElement("button");
     button.type = "button";
     button.className = "copy-btn";
     button.textContent = COPY_LABEL[COPY_STATE.IDLE];
-    button.setAttribute("aria-label", `Copy commands: ${step_title}`);
+    button.setAttribute("aria-label", `Copy: ${copy_label}`);
 
     const controller = {
       button,
@@ -183,13 +185,14 @@
       }
 
       transition_copy_state(controller, COPY_STATE.COPYING);
-      try {
-        await write_clipboard_text(command_text);
+      const copied = await write_clipboard_text(command_text);
+      assert(typeof copied === "boolean", "clipboard write result must be a boolean");
+      if (copied) {
         transition_copy_state(controller, COPY_STATE.COPIED);
-        announce(`Copied ${step_title} commands to clipboard.`);
-      } catch {
+        announce(`Copied ${copy_label} to clipboard.`);
+      } else {
         transition_copy_state(controller, COPY_STATE.FAILED);
-        announce(`Could not copy ${step_title} commands to clipboard.`);
+        announce(`Could not copy ${copy_label} to clipboard.`);
       }
     });
 
@@ -202,7 +205,12 @@
   assert(code_blocks.length > 0, "expected at least one code-wrap block");
   assert(code_blocks.length <= CODE_BLOCKS_MAX, "code-wrap block count exceeds bound");
 
+  const seen_labels = new Set();
   for (let block_index = 0; block_index < code_blocks.length; block_index += 1) {
-    attach_copy_button(code_blocks[block_index], announce);
+    const wrap_element = code_blocks[block_index];
+    const copy_label = copy_label_text(wrap_element);
+    assert(!seen_labels.has(copy_label), `duplicate data-copy-label: ${copy_label}`);
+    seen_labels.add(copy_label);
+    attach_copy_button(wrap_element, copy_label, announce);
   }
 })();

@@ -368,7 +368,7 @@ nix flake check</code></pre>
               <h3>Or run the hardened image</h3>
             </div>
             <p class="step-desc">Build and load the rootless OCI image (UID <code>65534</code>) or pull <code>ghcr.io/lorenzolfm/elo:main</code>.</p>
-            <div class="code-wrap" data-copy-label="Or run the hardened image">
+            <div class="code-wrap" data-copy-label="Run the hardened image">
               <pre><code>nix build .#elo-image &amp;&amp; docker load --input result
 docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.0.0.1</code></pre>
             </div>
