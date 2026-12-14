@@ -124,9 +124,7 @@ fn main() -> std::process::ExitCode {
         Ok(runtime) => runtime,
         Err(error) => return exit(&format_args!("runtime: {error}")),
     };
-    let code = runtime.block_on(run(options));
-    runtime.shutdown_background();
-    code
+    runtime.block_on(run(options))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -188,11 +186,11 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
     };
-    let (mut chain, mut index_runner) = match &options.storage {
+    let (chain_owner, chain, mut index_runner) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
-            let chain = match signals
-                .unless(elo::chain::Chain::open_async_with_nursery_bytes(
+            let (chain_owner, chain) = match signals
+                .unless(elo::chain::ChainOwner::open_with_nursery_bytes(
                     options.network,
                     network_dir.clone(),
                     clock(),
@@ -202,26 +200,33 @@ async fn run(options: Options) -> std::process::ExitCode {
                 ))
                 .await
             {
-                Ok(Ok(chain)) => chain,
+                Ok(Ok(opened)) => opened,
                 Ok(Err(error)) => {
                     return exit(&format_args!("storage: {}: {error}", network_dir.display()));
                 }
                 Err(signal) => return stop(signal),
             };
             let runner = if storage.blockfilterindex {
-                match elo::index::IndexRunner::with_block_filter(chain.view()) {
+                match elo::index::IndexRunner::with_block_filter_handle(chain.clone()).await {
                     Ok(runner) => Some(runner),
-                    Err(error) => return exit(&format_args!("index: {error}")),
+                    Err(error) => {
+                        let _ = chain_owner.shutdown().await;
+                        return exit(&format_args!("index: {error}"));
+                    }
                 }
             } else {
                 None
             };
-            (chain, runner)
+            (chain_owner, chain, runner)
         }
-        None => (
-            elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
-            None,
-        ),
+        None => match elo::chain::ChainOwner::spawn_with_config(
+            options.network,
+            options.assume_valid,
+            script_pool,
+        ) {
+            Ok((chain_owner, chain)) => (chain_owner, chain, None),
+            Err(error) => return exit(&format_args!("chain: {error}")),
+        },
     };
     if let Some((map, source)) = &asmap
         && let Err(error) = log(&elo::logging::Event::Asmap {
@@ -229,13 +234,17 @@ async fn run(options: Options) -> std::process::ExitCode {
             asmap: map,
         })
     {
+        let _ = chain_owner.shutdown().await;
         return exit_stdout(error);
     }
     let anchors_dir = anchors_dir(&options);
     let anchors = match &anchors_dir {
         Some(dir) => match elo::anchors::load(dir, options.network) {
             Ok(anchors) => anchors,
-            Err(error) => return exit(&format_args!("anchors: {error}")),
+            Err(error) => {
+                let _ = chain_owner.shutdown().await;
+                return exit(&format_args!("anchors: {error}"));
+            }
         },
         None => Vec::new(),
     };
@@ -247,17 +256,21 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(rpc_options) => {
             let (rpc_listener, address) = match listen_rpc(rpc_options.address) {
                 Ok(bound) => bound,
-                Err(error) => return exit(&format_args!("rpc: {}: {error}", rpc_options.address)),
+                Err(error) => {
+                    let _ = chain_owner.shutdown().await;
+                    return exit(&format_args!("rpc: {}: {error}", rpc_options.address));
+                }
             };
             let peer_view = std::rc::Rc::clone(&peer);
-            let server = match elo::rpc::Server::start(
-                chain.view(),
+            let server = match elo::rpc::Server::start_with_handle(
+                chain.clone(),
                 rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().iter().cloned().collect(),
             ) {
                 Ok(server) => server,
                 Err(error) => {
+                    let _ = chain_owner.shutdown().await;
                     return exit(&format_args!(
                         "rpc: {}: {error}",
                         rpc_options.cookie.display()
@@ -268,12 +281,13 @@ async fn run(options: Options) -> std::process::ExitCode {
                 address,
                 cookie: &rpc_options.cookie,
             }) {
+                let _ = chain_owner.shutdown().await;
                 return exit_stdout(error);
             }
             Some((server, rpc_listener))
         }
     };
-    let metrics = elo::metrics::Metrics::new(&chain);
+    let metrics = elo::metrics::Metrics::from_handle(&chain);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
@@ -309,7 +323,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                         connected: &connected,
                     },
                     options.transport,
-                    &mut chain,
+                    &chain,
                     &metrics,
                     &peer,
                     &mut signals,
@@ -320,12 +334,16 @@ async fn run(options: Options) -> std::process::ExitCode {
     .await;
     match done {
         Either::First(Err(elo::index::RunError::Index(error))) => {
+            let _ = chain_owner.shutdown().await;
             exit(&format_args!("index: {error}"))
         }
-        Either::First(Err(elo::index::RunError::Stdout(error))) => exit_stdout(error),
+        Either::First(Err(elo::index::RunError::Stdout(error))) => {
+            let _ = chain_owner.shutdown().await;
+            exit_stdout(error)
+        }
         Either::First(Ok(never)) => match never {},
         Either::Second(Either::First(())) => {
-            if let Err(error) = chain.flush() {
+            if let Err(error) = chain_owner.shutdown().await {
                 return exit(&format_args!("storage: {error}"));
             }
             if let Err(error) = save_anchors(anchors_dir.as_deref(), options.network, &connected) {
@@ -335,7 +353,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Either::Second(Either::Second(NodeEnd::Stop(signal))) => {
-            if let Err(error) = chain.flush() {
+            if let Err(error) = chain_owner.shutdown().await {
                 return exit(&format_args!("storage: {error}"));
             }
             if let Err(error) = save_anchors(anchors_dir.as_deref(), options.network, &connected) {
@@ -343,7 +361,10 @@ async fn run(options: Options) -> std::process::ExitCode {
             }
             stop(signal)
         }
-        Either::Second(Either::Second(NodeEnd::Exit(code))) => code,
+        Either::Second(Either::Second(NodeEnd::Exit(code))) => {
+            let _ = chain_owner.shutdown().await;
+            code
+        }
     }
 }
 
@@ -460,7 +481,7 @@ async fn node(
     source: &elo::net::Source,
     mut anchors: Anchors<'_>,
     transport: elo::net::Transport,
-    chain: &mut elo::chain::Chain,
+    chain: &elo::chain::ChainHandle,
     metrics: &elo::metrics::Metrics,
     peer: &std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
     signals: &mut Signals,
@@ -506,7 +527,7 @@ async fn node(
             return NodeEnd::Exit(exit(&end));
         }
         let wait = backoff.wait_after(&end);
-        metrics.peer_wait(chain);
+        metrics.peer_wait_handle(chain);
         let logged = log(&elo::logging::Event::End {
             destination: &destination,
             reason: &end,
@@ -619,9 +640,10 @@ impl End {
             End::Handshake(
                 elo::net::HandshakeError::Salt(_)
                 | elo::net::HandshakeError::Entropy(_)
-                | elo::net::HandshakeError::Storage(_),
+                | elo::net::HandshakeError::Storage(_)
+                | elo::net::HandshakeError::ChainClosed,
             )
-            | End::Run(elo::net::RunError::Storage(_)) => false,
+            | End::Run(elo::net::RunError::Storage(_) | elo::net::RunError::ChainClosed) => false,
             End::Handshake(
                 elo::net::HandshakeError::Transport(elo::net::TransportError::WrongMagic {
                     ..
@@ -720,7 +742,7 @@ struct Target<'a> {
 async fn dial(
     target: Target<'_>,
     transport: elo::net::Transport,
-    chain: &mut elo::chain::Chain,
+    chain: &elo::chain::ChainHandle,
     metrics: &elo::metrics::Metrics,
     peer: &std::cell::RefCell<Option<elo::rpc::PeerInfo>>,
     connected: &std::cell::Cell<Option<std::net::SocketAddr>>,
@@ -730,7 +752,7 @@ async fn dial(
         destination: target.destination,
         failure: None,
     })?;
-    let (connection, version) = match elo::net::handshake_with_progress(
+    let (connection, version) = match elo::net::handshake_with_handle(
         target.destination,
         transport,
         target.discouraged,
@@ -2823,13 +2845,14 @@ mod tests {
                     .unwrap();
             let anchor = elo::net::PeerAddress::new(listener.local_addr().unwrap()).unwrap();
             let network = elo::chainparams::Network::Testnet4;
-            let mut chain = elo::chain::Chain::with_config(
+            let (chain_owner, chain) = elo::chain::ChainOwner::spawn_with_config(
                 network,
                 network.default_assume_valid(),
                 elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                     .unwrap(),
-            );
-            let metrics = elo::metrics::Metrics::new(&chain);
+            )
+            .unwrap();
+            let metrics = elo::metrics::Metrics::from_handle(&chain);
             let peer = std::cell::RefCell::new(None);
             let connected = std::cell::Cell::new(None);
             let mut signals = super::Signals::new().unwrap();
@@ -2841,7 +2864,7 @@ mod tests {
                     connected: &connected,
                 },
                 elo::net::Transport::V1Only,
-                &mut chain,
+                &chain,
                 &metrics,
                 &peer,
                 &mut signals,
@@ -2852,6 +2875,7 @@ mod tests {
             )
             .await
             .unwrap();
+            chain_owner.shutdown().await.unwrap();
             assert!(matches!(first, super::Either::Second(Ok(_))));
             assert_eq!(connected.get(), None);
         });
@@ -2882,20 +2906,21 @@ mod tests {
             .unwrap();
         let ended = runtime.block_on(async {
             let network = elo::chainparams::Network::Regtest;
-            let mut chain = elo::chain::Chain::with_config(
+            let (chain_owner, chain) = elo::chain::ChainOwner::spawn_with_config(
                 network,
                 network.default_assume_valid(),
                 elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                     .unwrap(),
-            );
-            let metrics = elo::metrics::Metrics::new(&chain);
+            )
+            .unwrap();
+            let metrics = elo::metrics::Metrics::from_handle(&chain);
             let peer = std::cell::RefCell::new(None);
             let connected = std::cell::Cell::new(None);
             let mut signals = super::Signals::new().unwrap();
             let source = elo::net::Source::Destination(elo::net::Destination::Address(
                 elo::net::PeerAddress::new(peer_addr).unwrap(),
             ));
-            tokio::time::timeout(
+            let ended = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 super::node(
                     &source,
@@ -2904,14 +2929,16 @@ mod tests {
                         connected: &connected,
                     },
                     elo::net::Transport::V1Only,
-                    &mut chain,
+                    &chain,
                     &metrics,
                     &peer,
                     &mut signals,
                 ),
             )
             .await
-            .unwrap()
+            .unwrap();
+            chain_owner.shutdown().await.unwrap();
+            ended
         });
         peer_thread.join().unwrap();
         assert!(matches!(

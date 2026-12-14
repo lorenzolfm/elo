@@ -1,3 +1,7 @@
+pub use crate::chain_owner::{
+    ChainCallError, ChainHandle, ChainOwner, ChainShutdownError, ChainThreadError, OpenChainError,
+};
+
 const MEDIAN_TIME_HEADERS_COUNT_MAX: usize = 11;
 
 const _: () = assert!(!MEDIAN_TIME_HEADERS_COUNT_MAX.is_multiple_of(2));
@@ -285,8 +289,201 @@ impl DisconnectStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainSnapshot {
+    chain_id: ChainId,
+    network: crate::chainparams::Network,
+    tip: Tip,
+    tip_time: u32,
+    utxo: crate::utxo::UtxoSummary,
+    forest: crate::utxo::UtxoForestMetrics,
+    blocks_connected: u64,
+    blocks_scripts_skipped: u64,
+    best_block_hash: bitcoin_hashes::sha256d::Hash,
+    best_block_bits: u32,
+    best_block_target: [u8; 32],
+    best_block_time: u32,
+    best_block_median_time: u32,
+    connected_work: crate::pow::Work,
+    work_min: crate::pow::Work,
+    connected_tx_total: u64,
+    size_on_disk: u64,
+    change_generation: u64,
+}
+
+impl ChainSnapshot {
+    pub(crate) fn chain_id(self) -> ChainId {
+        self.chain_id
+    }
+
+    pub fn network(self) -> crate::chainparams::Network {
+        self.network
+    }
+
+    pub fn tip(self) -> Tip {
+        self.tip
+    }
+
+    pub(crate) fn utxo(self) -> crate::utxo::UtxoSummary {
+        self.utxo
+    }
+
+    pub(crate) fn forest(self) -> crate::utxo::UtxoForestMetrics {
+        self.forest
+    }
+
+    pub fn blocks_connected(self) -> u64 {
+        self.blocks_connected
+    }
+
+    pub fn blocks_scripts_skipped(self) -> u64 {
+        self.blocks_scripts_skipped
+    }
+
+    pub fn block_count(self) -> usize {
+        self.utxo.height()
+    }
+
+    pub fn best_block_hash(self) -> bitcoin_hashes::sha256d::Hash {
+        self.best_block_hash
+    }
+
+    pub(crate) fn change_generation(self) -> u64 {
+        self.change_generation
+    }
+
+    pub(crate) fn blockchain_info(self, clock: u64) -> BlockchainInfo {
+        let blocks = self.utxo.height();
+        let headers = self.tip.height();
+        assert!(blocks <= headers);
+        assert!(self.connected_work <= self.tip.work());
+        if blocks == headers {
+            assert_eq!(self.connected_work, self.tip.work());
+        }
+        let initial_block_download = self.connected_work < self.work_min
+            || u64::from(self.best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX);
+        let verification_progress = verification_progress(
+            self.network.chain_tx_data(),
+            self.connected_tx_total,
+            self.best_block_time,
+            headers - blocks,
+            clock,
+        );
+        BlockchainInfo {
+            network: self.network,
+            blocks,
+            headers,
+            best_block_hash: self.best_block_hash,
+            bits: self.best_block_bits,
+            target: self.best_block_target,
+            time: self.best_block_time,
+            median_time: self.best_block_median_time,
+            chain_work: self.connected_work,
+            initial_block_download,
+            verification_progress,
+            size_on_disk: self.size_on_disk,
+        }
+    }
+
+    pub(crate) fn chain_tips(self) -> ChainTips {
+        let blocks = self.utxo.height();
+        let headers = self.tip.height();
+        assert!(blocks <= headers);
+        let headers_only =
+            std::num::NonZeroUsize::new(headers - blocks).map(|branch_len| HeadersOnlyChainTip {
+                height: headers,
+                hash: self.tip.hash(),
+                branch_len,
+            });
+        let active = ActiveChainTip {
+            height: blocks,
+            hash: self.best_block_hash,
+        };
+        ChainTips {
+            headers_only,
+            active,
+        }
+    }
+}
+
+pub(crate) trait ChainAccess {
+    fn id(&self) -> ChainId;
+    fn network(&self) -> crate::chainparams::Network;
+    fn tip(&self) -> Tip;
+    fn tip_time(&self) -> u32;
+    fn connected_height(&self) -> usize;
+    fn utxo_summary(&self) -> crate::utxo::UtxoSummary;
+    fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics;
+    fn blocks_connected(&self) -> u64;
+    fn blocks_scripts_skipped(&self) -> u64;
+    fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash>;
+    fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition>;
+    fn sync_start_on_tip(&self) -> SyncStart;
+    fn branch_tip_current(&self, tip: BranchTip) -> Option<BranchTip>;
+    fn extend_branch_tip(
+        &self,
+        tip: BranchTip,
+        headers: &crate::protocol::Headers,
+    ) -> Result<Announced, ExtendError>;
+    fn prepare_restart_if_below(
+        &mut self,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<StoreCommit>, crate::storage::StorageError>;
+    fn finish_restart(
+        &mut self,
+        completed: CompletedStoreCommit,
+    ) -> Result<(), crate::storage::StorageError>;
+    fn prepare_extend(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError>;
+    fn prepare_extend_headers(
+        &mut self,
+        headers: Vec<crate::block::BlockHeader>,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError>;
+    fn prepare_extend_on_locator(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<ExtendStep>, ExtendError>;
+    fn prepare_extend_branch(
+        &mut self,
+        branch: Branch,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ExtendStep, ExtendError>;
+    fn prepare_extend_low_work_branch(
+        &mut self,
+        start: SyncStart,
+        headers: Vec<crate::block::BlockHeader>,
+        full: bool,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ExtendStep, ExtendError>;
+    fn finish_header_commit<T>(
+        &mut self,
+        token: PendingCommitToken<T>,
+        completed: CompletedStoreCommit,
+    ) -> Result<T, ExtendError>;
+    fn connect_blocks(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        crate::utxo::ConnectError,
+    >;
+}
+
 #[derive(Debug)]
-struct ChainInner {
+pub(crate) struct ChainInner {
     id: ChainId,
     below_tip: Vec<crate::block::BlockHeader>,
     tip: crate::block::BlockHeader,
@@ -303,6 +500,7 @@ struct ChainInner {
     store: StoreState,
     change_generation: u64,
     change_wakers: Vec<std::task::Waker>,
+    snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1106,6 +1304,294 @@ impl Chain {
     }
 }
 
+impl ChainAccess for Chain {
+    fn id(&self) -> ChainId {
+        Chain::id(self)
+    }
+
+    fn network(&self) -> crate::chainparams::Network {
+        Chain::network(self)
+    }
+
+    fn tip(&self) -> Tip {
+        Chain::tip(self)
+    }
+
+    fn tip_time(&self) -> u32 {
+        Chain::tip_time(self)
+    }
+
+    fn connected_height(&self) -> usize {
+        Chain::connected_height(self)
+    }
+
+    fn utxo_summary(&self) -> crate::utxo::UtxoSummary {
+        Chain::utxo_summary(self)
+    }
+
+    fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics {
+        Chain::forest_metrics(self)
+    }
+
+    fn blocks_connected(&self) -> u64 {
+        Chain::blocks_connected(self)
+    }
+
+    fn blocks_scripts_skipped(&self) -> u64 {
+        Chain::blocks_scripts_skipped(self)
+    }
+
+    fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
+        Chain::locator(self)
+    }
+
+    fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition> {
+        Chain::block_position(self, height)
+    }
+
+    fn sync_start_on_tip(&self) -> SyncStart {
+        Chain::sync_start_on_tip(self)
+    }
+
+    fn branch_tip_current(&self, tip: BranchTip) -> Option<BranchTip> {
+        Chain::branch_tip_current(self, tip)
+    }
+
+    fn extend_branch_tip(
+        &self,
+        tip: BranchTip,
+        headers: &crate::protocol::Headers,
+    ) -> Result<Announced, ExtendError> {
+        Chain::extend_branch_tip(self, tip, headers)
+    }
+
+    fn prepare_restart_if_below(
+        &mut self,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<StoreCommit>, crate::storage::StorageError> {
+        Chain::prepare_restart_if_below(self, work_min)
+    }
+
+    fn finish_restart(
+        &mut self,
+        completed: CompletedStoreCommit,
+    ) -> Result<(), crate::storage::StorageError> {
+        Chain::finish_restart(self, completed)
+    }
+
+    fn prepare_extend(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
+        Chain::prepare_extend(self, headers, clock)
+    }
+
+    fn prepare_extend_headers(
+        &mut self,
+        headers: Vec<crate::block::BlockHeader>,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
+        Chain::prepare_extend_headers(self, headers, clock)
+    }
+
+    fn prepare_extend_on_locator(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<ExtendStep>, ExtendError> {
+        Chain::prepare_extend_on_locator(self, headers, clock, work_min)
+    }
+
+    fn prepare_extend_branch(
+        &mut self,
+        branch: Branch,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ExtendStep, ExtendError> {
+        Chain::prepare_extend_branch(self, branch, headers, clock, work_min)
+    }
+
+    fn prepare_extend_low_work_branch(
+        &mut self,
+        start: SyncStart,
+        headers: Vec<crate::block::BlockHeader>,
+        full: bool,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ExtendStep, ExtendError> {
+        Chain::prepare_extend_low_work_branch(self, start, headers, full, clock, work_min)
+    }
+
+    fn finish_header_commit<T>(
+        &mut self,
+        token: PendingCommitToken<T>,
+        completed: CompletedStoreCommit,
+    ) -> Result<T, ExtendError> {
+        Chain::finish_header_commit(self, token, completed)
+    }
+
+    fn connect_blocks(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        crate::utxo::ConnectError,
+    > {
+        Chain::connect_blocks(self, first, rest)
+    }
+}
+
+impl ChainAccess for ChainInner {
+    fn id(&self) -> ChainId {
+        ChainInner::id(self)
+    }
+
+    fn network(&self) -> crate::chainparams::Network {
+        ChainInner::network(self)
+    }
+
+    fn tip(&self) -> Tip {
+        ChainInner::tip(self)
+    }
+
+    fn tip_time(&self) -> u32 {
+        self.tip.time
+    }
+
+    fn connected_height(&self) -> usize {
+        ChainInner::connected_height(self)
+    }
+
+    fn utxo_summary(&self) -> crate::utxo::UtxoSummary {
+        ChainInner::utxo_summary(self)
+    }
+
+    fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics {
+        ChainInner::forest_metrics(self)
+    }
+
+    fn blocks_connected(&self) -> u64 {
+        ChainInner::blocks_connected(self)
+    }
+
+    fn blocks_scripts_skipped(&self) -> u64 {
+        ChainInner::blocks_scripts_skipped(self)
+    }
+
+    fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
+        ChainInner::locator(self)
+    }
+
+    fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition> {
+        ChainInner::block_position(self, height)
+    }
+
+    fn sync_start_on_tip(&self) -> SyncStart {
+        ChainInner::sync_start_on_tip(self)
+    }
+
+    fn branch_tip_current(&self, tip: BranchTip) -> Option<BranchTip> {
+        ChainInner::branch_tip_current(self, tip)
+    }
+
+    fn extend_branch_tip(
+        &self,
+        tip: BranchTip,
+        headers: &crate::protocol::Headers,
+    ) -> Result<Announced, ExtendError> {
+        ChainInner::extend_branch_tip(self, tip, headers)
+    }
+
+    fn prepare_restart_if_below(
+        &mut self,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<StoreCommit>, crate::storage::StorageError> {
+        ChainInner::prepare_restart_if_below(self, work_min)
+    }
+
+    fn finish_restart(
+        &mut self,
+        completed: CompletedStoreCommit,
+    ) -> Result<(), crate::storage::StorageError> {
+        ChainInner::finish_restart(self, completed)
+    }
+
+    fn prepare_extend(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
+        ChainInner::prepare_extend(self, headers, clock)
+    }
+
+    fn prepare_extend_headers(
+        &mut self,
+        headers: Vec<crate::block::BlockHeader>,
+        clock: u64,
+    ) -> Result<ChainStep<()>, ExtendError> {
+        ChainInner::prepare_extend_headers(self, headers, clock)
+    }
+
+    fn prepare_extend_on_locator(
+        &mut self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<Option<ExtendStep>, ExtendError> {
+        ChainInner::prepare_extend_on_locator(self, headers, clock, work_min)
+    }
+
+    fn prepare_extend_branch(
+        &mut self,
+        branch: Branch,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ExtendStep, ExtendError> {
+        ChainInner::prepare_extend_branch(self, branch, headers, clock, work_min)
+    }
+
+    fn prepare_extend_low_work_branch(
+        &mut self,
+        start: SyncStart,
+        headers: Vec<crate::block::BlockHeader>,
+        full: bool,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<ExtendStep, ExtendError> {
+        ChainInner::prepare_extend_low_work_branch(self, start, headers, full, clock, work_min)
+    }
+
+    fn finish_header_commit<T>(
+        &mut self,
+        token: PendingCommitToken<T>,
+        completed: CompletedStoreCommit,
+    ) -> Result<T, ExtendError> {
+        ChainInner::finish_header_commit(self, token, completed)
+    }
+
+    fn connect_blocks(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        crate::utxo::ConnectError,
+    > {
+        ChainInner::connect_blocks(self, first, rest)
+    }
+}
+
 impl ChainView {
     pub(crate) fn block_count(&self) -> usize {
         self.inner.borrow().connected_height()
@@ -1212,7 +1698,22 @@ impl ChainView {
 }
 
 impl ChainInner {
-    fn open_with_storage_work_min_and_nursery(
+    pub(crate) fn new_with_config(
+        network: crate::chainparams::Network,
+        assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> ChainInner {
+        ChainInner::from_id_with_nursery_bytes(
+            ChainId::next(),
+            network,
+            AssumeValidState::from_config(assume_valid),
+            crate::pow::chain_work_min(network),
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            script_pool,
+        )
+    }
+
+    pub(crate) fn open_with_storage_work_min_and_nursery(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
@@ -1388,6 +1889,92 @@ impl ChainInner {
             store: StoreState::Memory,
             change_generation: 0,
             change_wakers: Vec::new(),
+            snapshot_tx: None,
+        }
+    }
+
+    pub(crate) fn attach_snapshot_sender(&mut self, tx: tokio::sync::watch::Sender<ChainSnapshot>) {
+        self.snapshot_tx = Some(tx);
+    }
+
+    pub(crate) fn publish_snapshot(&self) {
+        if let Some(tx) = &self.snapshot_tx {
+            tx.send_replace(self.snapshot());
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ChainSnapshot {
+        let blocks = self.connected_height();
+        let header = *self.header_at(blocks);
+        let network = self.network();
+        let Some(best_block_target) = crate::pow::target_bytes(header.bits, network) else {
+            unreachable!("a header of the chain has bits with no target");
+        };
+        let best_block_median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
+        let size_on_disk = match &self.store {
+            StoreState::Persistent(store) => store.size_on_disk(),
+            StoreState::Memory | StoreState::CommitInFlight => 0,
+        };
+        ChainSnapshot {
+            chain_id: self.id,
+            network,
+            tip: self.tip(),
+            tip_time: self.tip.time,
+            utxo: self.utxo_summary(),
+            forest: self.forest_metrics(),
+            blocks_connected: self.blocks_connected,
+            blocks_scripts_skipped: self.blocks_scripts_skipped,
+            best_block_hash: header.hash(),
+            best_block_bits: header.bits,
+            best_block_target,
+            best_block_time: header.time,
+            best_block_median_time,
+            connected_work: self.connected_work,
+            work_min: self.work_min,
+            connected_tx_total: self.connected_tx_total,
+            size_on_disk,
+            change_generation: self.change_generation,
+        }
+    }
+
+    pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
+        match &self.store {
+            StoreState::Persistent(store) => Some(store.staged_blocks_height()),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        }
+    }
+
+    pub(crate) fn committed_block_hash(
+        &self,
+        height: usize,
+    ) -> Option<bitcoin_hashes::sha256d::Hash> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        (height <= store.staged_blocks_height()).then(|| self.header_at(height).hash())
+    }
+
+    pub(crate) fn is_commit_in_flight(&self) -> bool {
+        matches!(self.store, StoreState::CommitInFlight)
+    }
+
+    pub(crate) fn with_store<R>(
+        &self,
+        f: impl FnOnce(&crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        match &self.store {
+            StoreState::Persistent(store) => Some(f(store)),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        }
+    }
+
+    pub(crate) fn with_store_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        match &mut self.store {
+            StoreState::Persistent(store) => Some(f(store)),
+            StoreState::Memory | StoreState::CommitInFlight => None,
         }
     }
 
@@ -1396,9 +1983,10 @@ impl ChainInner {
         for waker in self.change_wakers.drain(..) {
             waker.wake();
         }
+        self.publish_snapshot();
     }
 
-    fn filter_height(&self) -> Option<usize> {
+    pub(crate) fn filter_height(&self) -> Option<usize> {
         let StoreState::Persistent(store) = &self.store else {
             return None;
         };
@@ -1408,7 +1996,7 @@ impl ChainInner {
             .then_some(tip.height)
     }
 
-    fn read_block_filter(
+    pub(crate) fn read_block_filter(
         &self,
         height: usize,
     ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
@@ -2651,7 +3239,7 @@ impl ChainInner {
                 .is_some_and(crate::utxo_forest::ExternalCoinForest::needs_recovery)
     }
 
-    fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
+    pub(crate) fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         self.checkpoint_utxo()?;
         self.maybe_compact()
     }
@@ -2710,16 +3298,21 @@ impl ChainInner {
     }
 
     fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
-        let StoreState::Persistent(store) = &mut self.store else {
-            return Ok(());
-        };
-        assert_eq!(store.staged_blocks_height(), store.blocks_height());
-        assert_eq!(self.utxo.height(), store.blocks_height());
-        assert_eq!(self.utxo.coins_count(), store.utxo_checkpoint().coins_count);
-        assert!(self.utxo.nursery().is_empty());
-        assert!(self.utxo.forest().is_some());
+        {
+            let StoreState::Persistent(store) = &self.store else {
+                return Ok(());
+            };
+            assert_eq!(store.staged_blocks_height(), store.blocks_height());
+            assert_eq!(self.utxo.height(), store.blocks_height());
+            assert_eq!(self.utxo.coins_count(), store.utxo_checkpoint().coins_count);
+            assert!(self.utxo.nursery().is_empty());
+            assert!(self.utxo.forest().is_some());
+        }
         for _ in 0..COMPACTION_STEPS_PER_CHECKPOINT_MAX {
             let prepared = {
+                let StoreState::Persistent(store) = &mut self.store else {
+                    break;
+                };
                 let Some(forest) = self.utxo.forest_mut() else {
                     break;
                 };
@@ -2737,7 +3330,13 @@ impl ChainInner {
                 coins_count: self.utxo.coins_count(),
                 grid: Some(prepared.grid_checkpoint().clone()),
             };
-            if let Err(error) = store.commit_utxo_only(utxo_checkpoint) {
+            let commit_result = {
+                let StoreState::Persistent(store) = &mut self.store else {
+                    break;
+                };
+                store.commit_utxo_only(utxo_checkpoint)
+            };
+            if let Err(error) = commit_result {
                 if let Some(forest) = self.utxo.forest_mut() {
                     forest.mark_needs_recovery();
                 }
@@ -2747,6 +3346,7 @@ impl ChainInner {
                 let report = forest.finish_compact_step(prepared);
                 self.utxo.record_compaction(report.output_bytes);
             }
+            self.publish_snapshot();
         }
         Ok(())
     }
@@ -3070,11 +3670,11 @@ impl ChainInner {
         self.header_at(self.connected_height()).hash()
     }
 
-    fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
+    pub(crate) fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
         (height <= self.connected_height()).then(|| self.header_at(height).hash())
     }
 
-    fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
+    pub(crate) fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
         let tip_height = self.below_tip.len();
         let height = (0..=tip_height)
             .rev()
@@ -3190,7 +3790,7 @@ impl ChainInner {
         }
     }
 
-    fn read_block(
+    pub(crate) fn read_block(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
@@ -3928,6 +4528,7 @@ mod tests {
             store: super::StoreState::Memory,
             change_generation: 0,
             change_wakers: Vec::new(),
+            snapshot_tx: None,
         })
     }
 

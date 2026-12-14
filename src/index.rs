@@ -379,6 +379,76 @@ impl IndexConsumer for BlockFilterConsumer {
     }
 }
 
+trait IndexChainAccess {
+    fn is_commit_in_flight(&self) -> bool;
+    fn committed_blocks_height(&self) -> Option<usize>;
+    fn committed_block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash>;
+    fn network(&self) -> crate::chainparams::Network;
+    fn with_store<R>(&self, f: impl FnOnce(&crate::storage::HeaderStore) -> R) -> Option<R>;
+    fn with_store_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R>;
+}
+
+impl IndexChainAccess for crate::chain::ChainView {
+    fn is_commit_in_flight(&self) -> bool {
+        crate::chain::ChainView::is_commit_in_flight(self)
+    }
+
+    fn committed_blocks_height(&self) -> Option<usize> {
+        crate::chain::ChainView::committed_blocks_height(self)
+    }
+
+    fn committed_block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
+        crate::chain::ChainView::committed_block_hash(self, height)
+    }
+
+    fn network(&self) -> crate::chainparams::Network {
+        crate::chain::ChainView::network(self)
+    }
+
+    fn with_store<R>(&self, f: impl FnOnce(&crate::storage::HeaderStore) -> R) -> Option<R> {
+        crate::chain::ChainView::with_store(self, f)
+    }
+
+    fn with_store_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        crate::chain::ChainView::with_store_mut(self, f)
+    }
+}
+
+impl IndexChainAccess for crate::chain::ChainInner {
+    fn is_commit_in_flight(&self) -> bool {
+        crate::chain::ChainInner::is_commit_in_flight(self)
+    }
+
+    fn committed_blocks_height(&self) -> Option<usize> {
+        crate::chain::ChainInner::committed_blocks_height(self)
+    }
+
+    fn committed_block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
+        crate::chain::ChainInner::committed_block_hash(self, height)
+    }
+
+    fn network(&self) -> crate::chainparams::Network {
+        crate::chain::ChainAccess::network(self)
+    }
+
+    fn with_store<R>(&self, f: impl FnOnce(&crate::storage::HeaderStore) -> R) -> Option<R> {
+        crate::chain::ChainInner::with_store(self, f)
+    }
+
+    fn with_store_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        crate::chain::ChainInner::with_store_mut(self, f)
+    }
+}
+
 pub(crate) fn step_consumer(
     chain: &crate::chain::ChainView,
     consumer: &mut dyn IndexConsumer,
@@ -386,7 +456,8 @@ pub(crate) fn step_consumer(
 ) -> Result<StepOutcome, IndexError> {
     assert!(batch_max >= 1);
     assert!(batch_max <= BATCH_BLOCKS_MAX);
-    match step_consumer_inner(chain, consumer, batch_max) {
+    let mut chain_view = chain.clone();
+    match step_consumer_inner(&mut chain_view, consumer, batch_max) {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             consumer.rollback();
@@ -395,8 +466,29 @@ pub(crate) fn step_consumer(
     }
 }
 
+pub(crate) fn step_consumer_on_inner(
+    chain: &mut crate::chain::ChainInner,
+    consumer: &mut dyn IndexConsumer,
+    batch_max: usize,
+) -> Result<StepOutcome, IndexError> {
+    assert!(batch_max >= 1);
+    assert!(batch_max <= BATCH_BLOCKS_MAX);
+    match step_consumer_inner(chain, consumer, batch_max) {
+        Ok(outcome) => {
+            if !matches!(outcome, StepOutcome::Idle) {
+                chain.publish_snapshot();
+            }
+            Ok(outcome)
+        }
+        Err(error) => {
+            consumer.rollback();
+            Err(error)
+        }
+    }
+}
+
 fn step_consumer_inner(
-    chain: &crate::chain::ChainView,
+    chain: &mut impl IndexChainAccess,
     consumer: &mut dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<StepOutcome, IndexError> {
@@ -537,9 +629,20 @@ fn step_consumer_inner(
     })
 }
 
+enum IndexRunnerMode {
+    Sync {
+        chain: crate::chain::ChainView,
+        consumer: Box<dyn IndexConsumer>,
+    },
+    Handle {
+        chain: crate::chain::ChainHandle,
+        watch: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        name: &'static str,
+    },
+}
+
 pub struct IndexRunner {
-    chain: crate::chain::ChainView,
-    consumer: Box<dyn IndexConsumer>,
+    mode: IndexRunnerMode,
 }
 
 impl IndexRunner {
@@ -548,28 +651,76 @@ impl IndexRunner {
             return Err(IndexError::new(IndexErrorKind::NoStore));
         };
         Ok(IndexRunner {
-            chain,
-            consumer: Box::new(consumer),
+            mode: IndexRunnerMode::Sync {
+                chain,
+                consumer: Box::new(consumer),
+            },
         })
+    }
+
+    pub async fn with_block_filter_handle(
+        chain: crate::chain::ChainHandle,
+    ) -> Result<IndexRunner, IndexError> {
+        match chain.open_block_filter_index().await {
+            Ok(Ok(())) => {
+                let watch = chain.watch_receiver();
+                Ok(IndexRunner {
+                    mode: IndexRunnerMode::Handle {
+                        chain,
+                        watch,
+                        name: "blockfilter",
+                    },
+                })
+            }
+            Ok(Err(error)) => Err(error),
+            Err(crate::chain::ChainCallError::Closed) => {
+                Err(IndexError::new(IndexErrorKind::NoStore))
+            }
+        }
     }
 
     pub async fn run(
         &mut self,
         mut on_commit: impl FnMut(&'static str, usize) -> Result<(), std::io::Error>,
     ) -> Result<std::convert::Infallible, RunError> {
-        loop {
-            let generation = self.chain.change_generation();
-            match step_consumer(&self.chain, self.consumer.as_mut(), BATCH_BLOCKS_MAX)
-                .map_err(RunError::Index)?
-            {
-                StepOutcome::Idle => {
-                    self.chain.wait_change(generation).await;
+        match &mut self.mode {
+            IndexRunnerMode::Sync { chain, consumer } => loop {
+                let generation = chain.change_generation();
+                match step_consumer(chain, consumer.as_mut(), BATCH_BLOCKS_MAX)
+                    .map_err(RunError::Index)?
+                {
+                    StepOutcome::Idle => {
+                        chain.wait_change(generation).await;
+                    }
+                    StepOutcome::Advanced { height } | StepOutcome::Rewound { height } => {
+                        on_commit(consumer.name(), height).map_err(RunError::Stdout)?;
+                        yield_now().await;
+                    }
                 }
-                StepOutcome::Advanced { height } | StepOutcome::Rewound { height } => {
-                    on_commit(self.consumer.name(), height).map_err(RunError::Stdout)?;
-                    yield_now().await;
+            },
+            IndexRunnerMode::Handle { chain, watch, name } => loop {
+                let generation = watch.borrow_and_update().change_generation();
+                let outcome = match chain.step_block_filter_index(BATCH_BLOCKS_MAX).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => return Err(RunError::Index(error)),
+                    Err(crate::chain::ChainCallError::Closed) => {
+                        return std::future::pending().await;
+                    }
+                };
+                match outcome {
+                    StepOutcome::Idle => {
+                        if watch.borrow().change_generation() == generation
+                            && watch.changed().await.is_err()
+                        {
+                            return std::future::pending().await;
+                        }
+                    }
+                    StepOutcome::Advanced { height } | StepOutcome::Rewound { height } => {
+                        on_commit(name, height).map_err(RunError::Stdout)?;
+                        yield_now().await;
+                    }
                 }
-            }
+            },
         }
     }
 }

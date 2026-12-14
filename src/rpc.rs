@@ -375,8 +375,76 @@ impl PeerInfo {
     }
 }
 
+enum RpcChain {
+    View(crate::chain::ChainView),
+    Handle(crate::chain::ChainHandle),
+}
+
+impl RpcChain {
+    fn block_count(&self) -> usize {
+        match self {
+            RpcChain::View(view) => view.block_count(),
+            RpcChain::Handle(handle) => handle.snapshot().block_count(),
+        }
+    }
+
+    fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        match self {
+            RpcChain::View(view) => view.best_block_hash(),
+            RpcChain::Handle(handle) => handle.snapshot().best_block_hash(),
+        }
+    }
+
+    fn blockchain_info(&self, clock: u64) -> crate::chain::BlockchainInfo {
+        match self {
+            RpcChain::View(view) => view.blockchain_info(clock),
+            RpcChain::Handle(handle) => handle.snapshot().blockchain_info(clock),
+        }
+    }
+
+    fn chain_tips(&self) -> crate::chain::ChainTips {
+        match self {
+            RpcChain::View(view) => view.chain_tips(),
+            RpcChain::Handle(handle) => handle.snapshot().chain_tips(),
+        }
+    }
+
+    async fn block_hash(
+        &self,
+        height: usize,
+    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, crate::chain::ChainCallError> {
+        match self {
+            RpcChain::View(view) => Ok(view.block_hash(height)),
+            RpcChain::Handle(handle) => handle.block_hash(height).await,
+        }
+    }
+
+    async fn header_info(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::HeaderInfo>, crate::chain::ChainCallError> {
+        match self {
+            RpcChain::View(view) => Ok(view.header_info(hash)),
+            RpcChain::Handle(handle) => handle.header_info(hash).await,
+        }
+    }
+
+    async fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+        crate::chain::ChainCallError,
+    > {
+        match self {
+            RpcChain::View(view) => Ok(view.read_block(hash)),
+            RpcChain::Handle(handle) => handle.read_block(hash).await,
+        }
+    }
+}
+
 pub struct Server {
-    chain: crate::chain::ChainView,
+    chain: RpcChain,
     cookie: CookieFile,
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
@@ -401,7 +469,23 @@ impl Server {
     ) -> Result<Server, std::io::Error> {
         let cookie = CookieFile::create(cookie_path)?;
         Ok(Server {
-            chain,
+            chain: RpcChain::View(chain),
+            cookie,
+            started,
+            peers: Box::new(peers),
+            stop: std::cell::Cell::new(false),
+        })
+    }
+
+    pub fn start_with_handle(
+        chain: crate::chain::ChainHandle,
+        cookie_path: std::path::PathBuf,
+        started: std::time::Instant,
+        peers: impl Fn() -> Vec<PeerInfo> + 'static,
+    ) -> Result<Server, std::io::Error> {
+        let cookie = CookieFile::create(cookie_path)?;
+        Ok(Server {
+            chain: RpcChain::Handle(chain),
             cookie,
             started,
             peers: Box::new(peers),
@@ -426,10 +510,10 @@ impl Server {
             body_length_max: BODY_LENGTH_MAX,
             exchange_timeout: EXCHANGE_TIMEOUT,
         };
-        crate::http::serve_until(
+        crate::http::serve_until_async(
             listener,
             config,
-            |request| self.answer(request),
+            async |request| self.answer_async(request).await,
             |_| {},
             || self.stop.get(),
         )
@@ -452,7 +536,17 @@ impl Server {
         constant_time_eq(&decoded, self.cookie.credentials.as_bytes())
     }
 
+    #[cfg(test)]
     fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Response {
+        let mut future = std::pin::pin!(self.answer_async(request));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(response) => response,
+            std::task::Poll::Pending => panic!("sync test Server::answer pended"),
+        }
+    }
+
+    async fn answer_async(&self, request: crate::http::Request<'_>) -> crate::http::Response {
         if request.target != "/" {
             return crate::http::Response::NotFound;
         }
@@ -476,8 +570,10 @@ impl Server {
         };
 
         match &mut value {
-            crate::json::Value::Object(entries) => self.handle_singleton(std::mem::take(entries)),
-            crate::json::Value::Array(items) => self.handle_batch(std::mem::take(items)),
+            crate::json::Value::Object(entries) => {
+                self.handle_singleton(std::mem::take(entries)).await
+            }
+            crate::json::Value::Array(items) => self.handle_batch(std::mem::take(items)).await,
             _ => legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Top-level object parse error"),
                 crate::json::Value::Null,
@@ -485,7 +581,7 @@ impl Server {
         }
     }
 
-    fn handle_singleton(
+    async fn handle_singleton(
         &self,
         entries: Vec<(String, crate::json::Value)>,
     ) -> crate::http::Response {
@@ -502,7 +598,7 @@ impl Server {
             }
         };
 
-        let result = self.dispatch(&request.method, request.params);
+        let result = self.dispatch(&request.method, request.params).await;
         match request.reply {
             ReplyMode::V2Notification => crate::http::Response::NoContent,
             ReplyMode::V2 { id } => {
@@ -525,7 +621,7 @@ impl Server {
         }
     }
 
-    fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
+    async fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
         if items.len() > BATCH_REQUESTS_MAX {
             return legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
@@ -559,7 +655,7 @@ impl Server {
                     continue;
                 }
             };
-            let result = self.dispatch(&request.method, request.params);
+            let result = self.dispatch(&request.method, request.params).await;
             let (version, id) = match request.reply {
                 ReplyMode::V2Notification => continue,
                 ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
@@ -581,7 +677,7 @@ impl Server {
         }
     }
 
-    fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
         let Some(method) = RpcMethod::parse(method) else {
             return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
         };
@@ -597,9 +693,9 @@ impl Server {
                 let hash = crate::chain::hash_display(self.chain.best_block_hash()).to_string();
                 Ok(crate::json::Value::String(hash))
             }
-            RpcMethod::GetBlock => self.get_block(params),
-            RpcMethod::GetBlockHash => self.get_block_hash(params),
-            RpcMethod::GetBlockHeader => self.get_block_header(params),
+            RpcMethod::GetBlock => self.get_block(params).await,
+            RpcMethod::GetBlockHash => self.get_block_hash(params).await,
+            RpcMethod::GetBlockHeader => self.get_block_header(params).await,
             RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
                 Ok(self.get_blockchain_info())
@@ -637,7 +733,7 @@ impl Server {
         }
     }
 
-    fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbosity_value] =
             take_params(params, &[&["blockhash"], &["verbosity", "verbose"]])?;
         let hash_value = hash_value
@@ -650,7 +746,12 @@ impl Server {
         };
         let hash = parse_display_hash(hash_str)?;
         let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
-        let (info, raw) = match self.chain.read_block(hash) {
+        let read = self
+            .chain
+            .read_block(hash)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?;
+        let (info, raw) = match read {
             Ok(data) => data,
             Err(crate::chain::ReadStoredBlockError::NotFound) => {
                 return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"));
@@ -767,7 +868,7 @@ impl Server {
         Ok(crate::json::Value::Object(fields))
     }
 
-    fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [height_value] = take_params(params, &[&["height"]])?;
         let height_value = height_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: height"))?;
@@ -777,16 +878,24 @@ impl Server {
                 "JSON value is not an integer as expected",
             ));
         };
-        let hash = usize::try_from(height)
-            .ok()
-            .and_then(|height| self.chain.block_hash(height))
+        let Ok(height) = usize::try_from(height) else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Block height out of range",
+            ));
+        };
+        let hash = self
+            .chain
+            .block_hash(height)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "Block height out of range"))?;
         Ok(crate::json::Value::String(
             crate::chain::hash_display(hash).to_string(),
         ))
     }
 
-    fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbose_value] = take_params(params, &[&["blockhash"], &["verbose"]])?;
         let hash_value = hash_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
@@ -807,6 +916,8 @@ impl Server {
         let info = self
             .chain
             .header_info(hash)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
 
         if !verbose {
@@ -1759,7 +1870,7 @@ pub(crate) mod fuzz {
         static SERVER: (super::Server, String) = {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let server = super::Server {
-                chain: chain.view(),
+                chain: super::RpcChain::View(chain.view()),
                 cookie: super::CookieFile {
                     path: std::path::PathBuf::new(),
                     credentials: String::from(FUZZ_CREDENTIALS),
@@ -1944,12 +2055,21 @@ pub(crate) mod fuzz {
                     Some(FUZZ_CREDENTIALS.as_bytes().to_vec())
                 );
             }
-            let response = server.answer(crate::http::Request {
-                method: "POST",
-                target: "/",
-                authorization: Some(auth.as_str()),
-                body: data,
-            });
+            let response = {
+                let mut future = std::pin::pin!(server.answer_async(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(auth.as_str()),
+                    body: data,
+                }));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                match future.as_mut().poll(&mut context) {
+                    std::task::Poll::Ready(response) => response,
+                    std::task::Poll::Pending => {
+                        panic!("sync RpcChain::View answer_async suspended")
+                    }
+                }
+            };
             server.stop.set(false);
             if let Some(crate::json::Value::Array(items)) = &parsed
                 && items.len() > super::BATCH_REQUESTS_MAX

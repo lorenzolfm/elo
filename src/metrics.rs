@@ -132,6 +132,7 @@ pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
+    snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
     peer: std::cell::Cell<PeerState>,
     reconnects: std::cell::Cell<u64>,
     received: Traffic,
@@ -177,6 +178,28 @@ impl Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
+            snapshot: None,
+            peer: std::cell::Cell::new(PeerState::Dial),
+            reconnects: std::cell::Cell::new(0),
+            received: Traffic::new(),
+            sent: Traffic::new(),
+            addresses_accepted: std::cell::Cell::new(0),
+            addresses_rate_limited: std::cell::Cell::new(0),
+            accept_failures: std::cell::Cell::new(0),
+            io_failures: std::cell::Cell::new(0),
+            timeout_failures: std::cell::Cell::new(0),
+            evicted_failures: std::cell::Cell::new(0),
+        }
+    }
+
+    pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
+        let snapshot = handle.watch_receiver();
+        let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
+        Metrics {
+            chain_id: progress.chain_id(),
+            tip: std::cell::Cell::new(progress.tip()),
+            progress: std::cell::Cell::new(progress),
+            snapshot: Some(snapshot),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
@@ -272,6 +295,16 @@ impl Metrics {
         self.progress(progress);
     }
 
+    pub fn peer_wait_handle(&self, handle: &crate::chain::ChainHandle) {
+        assert_ne!(self.peer.get(), PeerState::Wait);
+        let progress = crate::net_processing::Progress::from_snapshot(handle.snapshot(), None);
+        assert_eq!(progress.chain_id(), self.chain_id);
+        assert!(progress.tip().work() >= self.progress.get().tip().work());
+        self.peer.set(PeerState::Wait);
+        self.reconnects.set(self.reconnects.get().saturating_add(1));
+        self.progress.set(progress);
+    }
+
     pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
         self.received.count(msg_type, wire_length);
     }
@@ -334,7 +367,14 @@ impl Metrics {
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
-        let progress = self.progress.get();
+        let stored_progress = self.progress.get();
+        let progress = match &self.snapshot {
+            Some(snapshot) => crate::net_processing::Progress::from_snapshot(
+                *snapshot.borrow(),
+                stored_progress.low_work_download(),
+            ),
+            None => stored_progress,
+        };
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
         let (presync_height, redownload_height) = match progress.low_work_download() {

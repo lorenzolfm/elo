@@ -8,6 +8,7 @@ mod bip324;
 mod block;
 mod blockfilter;
 pub mod chain;
+mod chain_owner;
 pub mod chainparams;
 mod grid;
 mod headerssync;

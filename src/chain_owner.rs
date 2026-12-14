@@ -1,0 +1,1543 @@
+const CHAIN_THREAD_NAME: &str = "elo-chain";
+
+pub(crate) const CHAIN_COMMAND_CAPACITY: usize = 32;
+
+const _: () = assert!(CHAIN_COMMAND_CAPACITY >= 1);
+
+#[derive(Debug)]
+pub enum ChainThreadError {
+    Spawn(std::io::Error),
+}
+
+impl std::fmt::Display for ChainThreadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChainThreadError::Spawn(error) => write!(f, "spawn chain thread: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ChainThreadError {}
+
+#[derive(Debug)]
+pub enum OpenChainError {
+    Spawn(std::io::Error),
+    Open(crate::storage::OpenError),
+    ChannelClosed,
+}
+
+impl std::fmt::Display for OpenChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenChainError::Spawn(error) => write!(f, "spawn chain thread: {error}"),
+            OpenChainError::Open(error) => write!(f, "{error}"),
+            OpenChainError::ChannelClosed => write!(f, "chain thread stopped during open"),
+        }
+    }
+}
+
+impl std::error::Error for OpenChainError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainCallError {
+    Closed,
+}
+
+impl std::fmt::Display for ChainCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChainCallError::Closed => write!(f, "chain owner thread is not running"),
+        }
+    }
+}
+
+impl std::error::Error for ChainCallError {}
+
+#[derive(Debug)]
+pub enum ChainShutdownError {
+    ChannelClosed,
+    Storage(crate::storage::StorageError),
+    ThreadPanicked,
+}
+
+impl std::fmt::Display for ChainShutdownError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChainShutdownError::ChannelClosed => {
+                write!(f, "chain owner thread stopped before shutdown completed")
+            }
+            ChainShutdownError::Storage(error) => write!(f, "{error}"),
+            ChainShutdownError::ThreadPanicked => write!(f, "chain owner thread panicked"),
+        }
+    }
+}
+
+impl std::error::Error for ChainShutdownError {}
+
+type SyncedTickResult = Result<
+    (
+        Vec<crate::net_processing::PeerOutbound>,
+        Option<std::time::Instant>,
+    ),
+    crate::net_processing::PeerError,
+>;
+
+enum ChainCommand {
+    BlockHash {
+        height: usize,
+        reply: tokio::sync::oneshot::Sender<Option<bitcoin_hashes::sha256d::Hash>>,
+    },
+    HeaderInfo {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
+    },
+    ReadBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<
+            Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+        >,
+    },
+    Flush {
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
+    },
+    FilterHeight {
+        reply: tokio::sync::oneshot::Sender<Option<usize>>,
+    },
+    ReadBlockFilter {
+        height: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::index::StoredFilter>, crate::index::IndexError>,
+        >,
+    },
+    OpenBlockFilterIndex {
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::index::IndexError>>,
+    },
+    StepBlockFilterIndex {
+        batch_max: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::index::StepOutcome, crate::index::IndexError>,
+        >,
+    },
+    PeerBeginHandshake {
+        peer: std::net::SocketAddr,
+        timestamp: i64,
+        nonce: u64,
+        work_min: crate::pow::Work,
+        salt: crate::headerssync::Salt,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (
+                    crate::net_processing::HandshakeOutbound,
+                    crate::net_processing::Progress,
+                ),
+                crate::storage::StorageError,
+            >,
+        >,
+    },
+    PeerHandshakeReceive {
+        message: crate::transport::Message,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                crate::net_processing::OwnerHandshakeReply,
+                crate::net_processing::HandshakeError,
+            >,
+        >,
+    },
+    PeerSyncingTick {
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (Option<crate::protocol::GetHeaders>, std::time::Instant),
+                crate::net_processing::PeerError,
+            >,
+        >,
+    },
+    PeerSyncingReceive {
+        message: crate::transport::Message,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::net_processing::OwnerSyncingEvent, crate::net_processing::PeerError>,
+        >,
+    },
+    PeerSyncedTick {
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<SyncedTickResult>,
+    },
+    PeerSyncedReceive {
+        message: crate::transport::Message,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::net_processing::OwnerSyncedEvent, crate::net_processing::PeerError>,
+        >,
+    },
+    PeerEnd,
+    #[cfg(test)]
+    ExtendHeaders {
+        headers: crate::protocol::Headers,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::chain::ExtendError>>,
+    },
+    #[cfg(test)]
+    ExtendOnLocator {
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::chain::Extended>, crate::chain::ExtendError>,
+        >,
+    },
+    #[cfg(test)]
+    BlockPosition {
+        height: std::num::NonZeroUsize,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::BlockPosition>>,
+    },
+    #[cfg(test)]
+    ConnectBlocks {
+        first: Box<crate::block::CheckedBlock>,
+        rest: Vec<crate::block::CheckedBlock>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (
+                    crate::utxo::ConnectedBlock,
+                    Vec<crate::utxo::ConnectedBlock>,
+                ),
+                crate::utxo::ConnectError,
+            >,
+        >,
+    },
+    Shutdown {
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ChainHandle {
+    tx: tokio::sync::mpsc::Sender<ChainCommand>,
+    snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+}
+
+#[derive(Debug)]
+pub struct ChainOwner {
+    tx: Option<tokio::sync::mpsc::Sender<ChainCommand>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ChainOwner {
+    pub fn spawn_with_config(
+        network: crate::chainparams::Network,
+        assume_valid: crate::chainparams::AssumeValid,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
+        let mut inner =
+            crate::chain::ChainInner::new_with_config(network, assume_valid, script_pool);
+        let initial = inner.snapshot();
+        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
+        inner.attach_snapshot_sender(snapshot_tx);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
+        let join = std::thread::Builder::new()
+            .name(String::from(CHAIN_THREAD_NAME))
+            .spawn(move || owner_loop(inner, cmd_rx))
+            .map_err(ChainThreadError::Spawn)?;
+        let handle = ChainHandle {
+            tx: cmd_tx.clone(),
+            snapshot: snapshot_rx,
+        };
+        let owner = ChainOwner {
+            tx: Some(cmd_tx),
+            join: Some(join),
+        };
+        Ok((owner, handle))
+    }
+
+    pub async fn open_with_nursery_bytes(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        script_pool: crate::script_pool::ScriptPool,
+    ) -> Result<(ChainOwner, ChainHandle), OpenChainError> {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
+        let (open_tx, open_rx) = tokio::sync::oneshot::channel();
+        let join = std::thread::Builder::new()
+            .name(String::from(CHAIN_THREAD_NAME))
+            .spawn(move || {
+                let opened = crate::storage::PosixStorage::open(&dir).and_then(|storage| {
+                    crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
+                        network,
+                        Box::new(storage),
+                        clock,
+                        crate::pow::chain_work_min(network),
+                        assume_valid,
+                        nursery_bytes_budget,
+                        script_pool,
+                    )
+                });
+                match opened {
+                    Ok(mut inner) => {
+                        let initial = inner.snapshot();
+                        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
+                        inner.attach_snapshot_sender(snapshot_tx);
+                        if open_tx.send(Ok(snapshot_rx)).is_err() {
+                            return;
+                        }
+                        owner_loop(inner, cmd_rx);
+                    }
+                    Err(error) => {
+                        let _ = open_tx.send(Err(error));
+                    }
+                }
+            })
+            .map_err(OpenChainError::Spawn)?;
+
+        let snapshot_rx = match open_rx.await {
+            Ok(Ok(snapshot_rx)) => snapshot_rx,
+            Ok(Err(error)) => {
+                let _ = join.join();
+                return Err(OpenChainError::Open(error));
+            }
+            Err(_) => {
+                let _ = join.join();
+                return Err(OpenChainError::ChannelClosed);
+            }
+        };
+        let handle = ChainHandle {
+            tx: cmd_tx.clone(),
+            snapshot: snapshot_rx,
+        };
+        let owner = ChainOwner {
+            tx: Some(cmd_tx),
+            join: Some(join),
+        };
+        Ok((owner, handle))
+    }
+
+    pub async fn shutdown(mut self) -> Result<(), ChainShutdownError> {
+        let tx = self.tx.take().ok_or(ChainShutdownError::ChannelClosed)?;
+        let join = self.join.take().ok_or(ChainShutdownError::ChannelClosed)?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(ChainCommand::Shutdown { reply: reply_tx })
+            .await
+            .map_err(|_| ChainShutdownError::ChannelClosed)?;
+        drop(tx);
+        let flush_result = reply_rx
+            .await
+            .map_err(|_| ChainShutdownError::ChannelClosed)?;
+        join.join()
+            .map_err(|_| ChainShutdownError::ThreadPanicked)?;
+        flush_result.map_err(ChainShutdownError::Storage)
+    }
+}
+
+impl Drop for ChainOwner {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+    }
+}
+
+impl ChainHandle {
+    pub fn snapshot(&self) -> crate::chain::ChainSnapshot {
+        *self.snapshot.borrow()
+    }
+
+    pub fn network(&self) -> crate::chainparams::Network {
+        self.snapshot().network()
+    }
+
+    pub(crate) fn watch_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::chain::ChainSnapshot> {
+        self.snapshot.clone()
+    }
+
+    async fn call<R>(
+        &self,
+        make_cmd: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> ChainCommand,
+    ) -> Result<R, ChainCallError> {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(make_cmd(reply_tx))
+            .await
+            .map_err(|_| ChainCallError::Closed)?;
+        reply_rx.await.map_err(|_| ChainCallError::Closed)
+    }
+
+    pub(crate) async fn block_hash(
+        &self,
+        height: usize,
+    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, ChainCallError> {
+        self.call(|reply| ChainCommand::BlockHash { height, reply })
+            .await
+    }
+
+    pub(crate) async fn header_info(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeaderInfo { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ReadBlock { hash, reply })
+            .await
+    }
+
+    pub async fn flush(&self) -> Result<Result<(), crate::storage::StorageError>, ChainCallError> {
+        self.call(|reply| ChainCommand::Flush { reply }).await
+    }
+
+    pub async fn filter_height(&self) -> Result<Option<usize>, ChainCallError> {
+        self.call(|reply| ChainCommand::FilterHeight { reply })
+            .await
+    }
+
+    pub async fn read_block_filter(
+        &self,
+        height: usize,
+    ) -> Result<Result<Option<crate::index::StoredFilter>, crate::index::IndexError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::ReadBlockFilter { height, reply })
+            .await
+    }
+
+    pub(crate) async fn open_block_filter_index(
+        &self,
+    ) -> Result<Result<(), crate::index::IndexError>, ChainCallError> {
+        self.call(|reply| ChainCommand::OpenBlockFilterIndex { reply })
+            .await
+    }
+
+    pub(crate) async fn step_block_filter_index(
+        &self,
+        batch_max: usize,
+    ) -> Result<Result<crate::index::StepOutcome, crate::index::IndexError>, ChainCallError> {
+        self.call(|reply| ChainCommand::StepBlockFilterIndex { batch_max, reply })
+            .await
+    }
+
+    pub(crate) async fn peer_begin_handshake(
+        &self,
+        peer: std::net::SocketAddr,
+        timestamp: i64,
+        nonce: u64,
+        work_min: crate::pow::Work,
+        salt: crate::headerssync::Salt,
+    ) -> Result<
+        Result<
+            (
+                crate::net_processing::HandshakeOutbound,
+                crate::net_processing::Progress,
+            ),
+            crate::storage::StorageError,
+        >,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::PeerBeginHandshake {
+            peer,
+            timestamp,
+            nonce,
+            work_min,
+            salt,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn peer_handshake_receive(
+        &self,
+        message: crate::transport::Message,
+    ) -> Result<
+        Result<crate::net_processing::OwnerHandshakeReply, crate::net_processing::HandshakeError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::PeerHandshakeReceive { message, reply })
+            .await
+    }
+
+    pub(crate) async fn peer_syncing_tick(
+        &self,
+        now: std::time::Instant,
+    ) -> Result<
+        Result<
+            (Option<crate::protocol::GetHeaders>, std::time::Instant),
+            crate::net_processing::PeerError,
+        >,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::PeerSyncingTick { now, reply })
+            .await
+    }
+
+    pub(crate) fn try_send_syncing_receive(
+        &self,
+        message: crate::transport::Message,
+        clock: u64,
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<
+            Result<crate::net_processing::OwnerSyncingEvent, crate::net_processing::PeerError>,
+        >,
+        tokio::sync::mpsc::error::TrySendError<crate::transport::Message>,
+    > {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        match self.tx.try_send(ChainCommand::PeerSyncingReceive {
+            message,
+            clock,
+            reply: reply_tx,
+        }) {
+            Ok(()) => Ok(reply_rx),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                ChainCommand::PeerSyncingReceive { message, .. },
+            )) => Err(tokio::sync::mpsc::error::TrySendError::Full(message)),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(
+                ChainCommand::PeerSyncingReceive { message, .. },
+            )) => Err(tokio::sync::mpsc::error::TrySendError::Closed(message)),
+            Err(_) => unreachable!("try_send returns the same command variant"),
+        }
+    }
+
+    pub(crate) async fn peer_synced_tick(
+        &self,
+        now: std::time::Instant,
+    ) -> Result<
+        Result<
+            (
+                Vec<crate::net_processing::PeerOutbound>,
+                Option<std::time::Instant>,
+            ),
+            crate::net_processing::PeerError,
+        >,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::PeerSyncedTick { now, reply })
+            .await
+    }
+
+    pub(crate) fn try_send_synced_receive(
+        &self,
+        message: crate::transport::Message,
+        clock: u64,
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<
+            Result<crate::net_processing::OwnerSyncedEvent, crate::net_processing::PeerError>,
+        >,
+        tokio::sync::mpsc::error::TrySendError<crate::transport::Message>,
+    > {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        match self.tx.try_send(ChainCommand::PeerSyncedReceive {
+            message,
+            clock,
+            reply: reply_tx,
+        }) {
+            Ok(()) => Ok(reply_rx),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                ChainCommand::PeerSyncedReceive { message, .. },
+            )) => Err(tokio::sync::mpsc::error::TrySendError::Full(message)),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(
+                ChainCommand::PeerSyncedReceive { message, .. },
+            )) => Err(tokio::sync::mpsc::error::TrySendError::Closed(message)),
+            Err(_) => unreachable!("try_send returns the same command variant"),
+        }
+    }
+
+    pub(crate) async fn peer_end(&self) {
+        let _ = self.tx.send(ChainCommand::PeerEnd).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn extend_headers(
+        &self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+    ) -> Result<Result<(), crate::chain::ExtendError>, ChainCallError> {
+        self.call(|reply| ChainCommand::ExtendHeaders {
+            headers,
+            clock,
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn extend_on_locator(
+        &self,
+        headers: crate::protocol::Headers,
+        clock: u64,
+        work_min: crate::pow::Work,
+    ) -> Result<Result<Option<crate::chain::Extended>, crate::chain::ExtendError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::ExtendOnLocator {
+            headers,
+            clock,
+            work_min,
+            reply,
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn block_position(
+        &self,
+        height: std::num::NonZeroUsize,
+    ) -> Result<Option<crate::chain::BlockPosition>, ChainCallError> {
+        self.call(|reply| ChainCommand::BlockPosition { height, reply })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn connect_blocks(
+        &self,
+        first: crate::block::CheckedBlock,
+        rest: Vec<crate::block::CheckedBlock>,
+    ) -> Result<
+        Result<
+            (
+                crate::utxo::ConnectedBlock,
+                Vec<crate::utxo::ConnectedBlock>,
+            ),
+            crate::utxo::ConnectError,
+        >,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ConnectBlocks {
+            first: Box::new(first),
+            rest,
+            reply,
+        })
+        .await
+    }
+}
+
+fn owner_loop(
+    mut inner: crate::chain::ChainInner,
+    mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
+) {
+    let mut peer: Option<crate::net_processing::OwnerPeer> = None;
+    let mut block_filter: Option<crate::index::BlockFilterConsumer> = None;
+
+    while let Some(cmd) = rx.blocking_recv() {
+        match cmd {
+            ChainCommand::BlockHash { height, reply } => {
+                let _ = reply.send(inner.block_hash(height));
+            }
+            ChainCommand::HeaderInfo { hash, reply } => {
+                let _ = reply.send(inner.header_info(hash));
+            }
+            ChainCommand::ReadBlock { hash, reply } => {
+                let _ = reply.send(inner.read_block(hash));
+            }
+            ChainCommand::Flush { reply } => {
+                let result = inner.flush();
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::FilterHeight { reply } => {
+                let _ = reply.send(inner.filter_height());
+            }
+            ChainCommand::ReadBlockFilter { height, reply } => {
+                let _ = reply.send(inner.read_block_filter(height));
+            }
+            ChainCommand::OpenBlockFilterIndex { reply } => {
+                let result = match inner.with_store(crate::index::BlockFilterConsumer::open) {
+                    Some(consumer) => {
+                        block_filter = Some(consumer);
+                        Ok(())
+                    }
+                    None => Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::NoStore,
+                    )),
+                };
+                let _ = reply.send(result);
+            }
+            ChainCommand::StepBlockFilterIndex { batch_max, reply } => {
+                let result = match &mut block_filter {
+                    Some(consumer) => {
+                        crate::index::step_consumer_on_inner(&mut inner, consumer, batch_max)
+                    }
+                    None => Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::NoStore,
+                    )),
+                };
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerBeginHandshake {
+                peer: addr,
+                timestamp,
+                nonce,
+                work_min,
+                salt,
+                reply,
+            } => {
+                peer = None;
+                let result = match crate::net_processing::OwnerPeer::begin_handshake(
+                    &mut inner, addr, timestamp, nonce, work_min, salt,
+                ) {
+                    Ok((new_peer, outbound, progress)) => {
+                        peer = Some(new_peer);
+                        Ok((outbound, progress))
+                    }
+                    Err(error) => Err(error),
+                };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerHandshakeReceive { message, reply } => {
+                let result = match peer.take() {
+                    Some(active) => match active.handshake_receive(&mut inner, &message) {
+                        Ok((next_peer, event)) => {
+                            peer = Some(next_peer);
+                            Ok(event)
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => Err(crate::net_processing::HandshakeError::TooManyMessages),
+                };
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerSyncingTick { now, reply } => {
+                let result = match &mut peer {
+                    Some(active) => active.syncing_tick(&inner, now),
+                    None => Err(crate::net_processing::PeerError::HeadersTimeout),
+                };
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerSyncingReceive {
+                message,
+                clock,
+                reply,
+            } => {
+                let result = match peer.take() {
+                    Some(active) => match active.syncing_receive(&mut inner, &message, clock) {
+                        Ok((next_peer, event)) => {
+                            peer = Some(next_peer);
+                            Ok(event)
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => Err(crate::net_processing::PeerError::UnsolicitedHeaders),
+                };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerSyncedTick { now, reply } => {
+                let result = match &mut peer {
+                    Some(active) => active.synced_tick(&inner, now),
+                    None => Err(crate::net_processing::PeerError::HeadersTimeout),
+                };
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerSyncedReceive {
+                message,
+                clock,
+                reply,
+            } => {
+                let result = match &mut peer {
+                    Some(active) => active.synced_receive(&mut inner, &message, clock),
+                    None => Err(crate::net_processing::PeerError::UnsolicitedHeaders),
+                };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::PeerEnd => {
+                peer = None;
+            }
+            #[cfg(test)]
+            ChainCommand::ExtendHeaders {
+                headers,
+                clock,
+                reply,
+            } => {
+                let result =
+                    match crate::chain::ChainAccess::prepare_extend(&mut inner, headers, clock) {
+                        Ok(crate::chain::ChainStep::Done(())) => Ok(()),
+                        Ok(crate::chain::ChainStep::Pending(token, commit)) => {
+                            let completed = commit.run();
+                            crate::chain::ChainAccess::finish_header_commit(
+                                &mut inner, token, completed,
+                            )
+                        }
+                        Err(error) => Err(error),
+                    };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            ChainCommand::ExtendOnLocator {
+                headers,
+                clock,
+                work_min,
+                reply,
+            } => {
+                let result = match crate::chain::ChainAccess::prepare_extend_on_locator(
+                    &mut inner, headers, clock, work_min,
+                ) {
+                    Ok(None) => Ok(None),
+                    Ok(Some(crate::chain::ExtendStep::Done(extended))) => Ok(Some(extended)),
+                    Ok(Some(crate::chain::ExtendStep::Pending(token, commit))) => {
+                        let completed = commit.run();
+                        crate::chain::ChainAccess::finish_header_commit(
+                            &mut inner, token, completed,
+                        )
+                        .map(|committed| {
+                            Some(match committed {
+                                crate::chain::CommittedExtended::Tip { full } => {
+                                    crate::chain::Extended::Tip { full }
+                                }
+                                crate::chain::CommittedExtended::Reorged { full, fork_height } => {
+                                    crate::chain::Extended::Reorged { full, fork_height }
+                                }
+                            })
+                        })
+                    }
+                    Err(error) => Err(error),
+                };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            ChainCommand::BlockPosition { height, reply } => {
+                let _ = reply.send(crate::chain::ChainAccess::block_position(&inner, height));
+            }
+            #[cfg(test)]
+            ChainCommand::ConnectBlocks { first, rest, reply } => {
+                let rest_refs: Vec<&crate::block::CheckedBlock> = rest.iter().collect();
+                let result =
+                    crate::chain::ChainAccess::connect_blocks(&mut inner, &first, &rest_refs);
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::Shutdown { reply } => {
+                drop(peer);
+                let result = inner.flush();
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::serialize::Encode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "elo-chain-owner-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn regtest_block(
+        height: usize,
+        prev: crate::block::BlockHeader,
+        tag: u32,
+        outputs_count: usize,
+    ) -> crate::block::Block {
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let mut script_sig =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig.extend_from_slice(&tag.to_le_bytes());
+        let outputs: Vec<_> = (0..outputs_count)
+            .map(|_| crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![0x51],
+            })
+            .collect();
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            outputs,
+            0,
+        )
+        .unwrap();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: prev.hash(),
+            merkle_root: coinbase.txid().to_byte_array(),
+            time: prev.time + 1,
+            ..genesis
+        });
+        crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest: Vec::new(),
+            }),
+        }
+    }
+
+    fn build_regtest_chain(
+        count: usize,
+        tag: u32,
+        outputs_count: usize,
+    ) -> Vec<crate::block::Block> {
+        let mut prev = crate::chainparams::Network::Regtest.genesis();
+        let mut blocks = Vec::with_capacity(count);
+        for height in 1..=count {
+            let block = regtest_block(height, prev, tag, outputs_count);
+            prev = block.header;
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    fn check_block_at(
+        block: &crate::block::Block,
+        position: crate::chain::BlockPosition,
+    ) -> crate::block::CheckedBlock {
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        let mut body = &raw[crate::block::BLOCK_HEADER_SIZE..];
+        let matched = crate::block::MatchedHeader::new(position, block.header).unwrap();
+        let downloaded = matched.decode_body(&mut body).unwrap();
+        assert!(body.is_empty());
+        downloaded.check().unwrap()
+    }
+
+    async fn http_get(address: std::net::SocketAddr, target: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    async fn rpc_post(address: std::net::SocketAddr, auth: &str, body: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    fn metric_value(body: &str, name: &str) -> u64 {
+        let prefix = format!("{name} ");
+        body.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn metrics_scrape_stays_responsive_during_disk_backed_connect_blocks() {
+        let dir = temp_dir("metrics");
+        let blocks = build_regtest_chain(40, 1, 1_500);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+
+        block_on(async {
+            let (owner, handle) = super::ChainOwner::open_with_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                dir.clone(),
+                clock,
+                crate::chainparams::Network::Regtest.default_assume_valid(),
+                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .await
+            .unwrap();
+
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let listener = crate::metrics::Metrics::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+
+            let done = std::cell::Cell::new(false);
+            let latencies = std::cell::RefCell::new(Vec::new());
+
+            let server = metrics.serve(listener);
+            let mut server = std::pin::pin!(server);
+            {
+                let work = async {
+                    let connect_handle = handle.clone();
+                    let connector = async {
+                        for (index, block) in blocks.iter().enumerate() {
+                            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                            let pos = connect_handle
+                                .block_position(height)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            let checked = check_block_at(block, pos);
+                            connect_handle
+                                .connect_blocks(checked, Vec::new())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        }
+                        done.set(true);
+                    };
+                    let scraper = async {
+                        let mut interval =
+                            tokio::time::interval(std::time::Duration::from_millis(50));
+                        loop {
+                            interval.tick().await;
+                            let start = std::time::Instant::now();
+                            let response = tokio::time::timeout(
+                                std::time::Duration::from_millis(200),
+                                http_get(address, "/metrics"),
+                            )
+                            .await
+                            .unwrap();
+                            let elapsed = start.elapsed();
+                            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                            latencies.borrow_mut().push(elapsed);
+                            if done.get() {
+                                break;
+                            }
+                        }
+                    };
+                    let mut connector = std::pin::pin!(connector);
+                    let mut scraper = std::pin::pin!(scraper);
+                    let mut connector_done = false;
+                    let mut scraper_done = false;
+                    std::future::poll_fn(|cx| {
+                        if !connector_done && connector.as_mut().poll(cx).is_ready() {
+                            connector_done = true;
+                        }
+                        if !scraper_done && scraper.as_mut().poll(cx).is_ready() {
+                            scraper_done = true;
+                        }
+                        if connector_done && scraper_done {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                };
+                let mut work = std::pin::pin!(work);
+                std::future::poll_fn(|cx| {
+                    if work.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    match server.as_mut().poll(cx) {
+                        std::task::Poll::Ready(never) => match never {},
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+            }
+
+            let final_body = {
+                let mut fetch = std::pin::pin!(http_get(address, "/metrics"));
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(body) = fetch.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(body);
+                    }
+                    match server.as_mut().poll(cx) {
+                        std::task::Poll::Ready(never) => match never {},
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await
+            };
+
+            let mut samples = latencies.into_inner();
+            assert!(!samples.is_empty());
+            samples.sort_unstable();
+            let p99 = samples[(samples.len() * 99) / 100];
+            assert!(
+                p99 < std::time::Duration::from_millis(50),
+                "metrics scrape p99 latency {p99:?} exceeded 50ms"
+            );
+            assert_eq!(metric_value(&final_body, "elo_block_height"), 40);
+            assert!(
+                metric_value(&final_body, "elo_utxo_flushes_total") > 0,
+                "expected at least one nursery flush under 64 KiB budget"
+            );
+
+            owner.shutdown().await.unwrap();
+            assert_eq!(
+                handle.block_hash(0).await,
+                Err(super::ChainCallError::Closed)
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_metadata_stays_fast_and_getblock_accurate_during_disk_backed_connect() {
+        let dir = temp_dir("rpc");
+        let cookie_path = dir.join(".cookie");
+        let blocks = build_regtest_chain(32, 2, 1_500);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+
+        block_on(async {
+            let (owner, handle) = super::ChainOwner::open_with_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                dir.clone(),
+                clock,
+                crate::chainparams::Network::Regtest.default_assume_valid(),
+                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .await
+            .unwrap();
+
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let rpc_listener = crate::rpc::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let rpc_addr = rpc_listener.local_addr().unwrap();
+            let rpc_server = crate::rpc::Server::start_with_handle(
+                handle.clone(),
+                cookie_path.clone(),
+                std::time::Instant::now(),
+                Vec::new,
+            )
+            .unwrap();
+            let cookie = std::fs::read_to_string(&cookie_path).unwrap();
+            let auth = encode_base64(cookie.as_bytes());
+
+            let done = std::cell::Cell::new(false);
+            let meta_latencies = std::cell::RefCell::new(Vec::new());
+
+            {
+                let server = rpc_server.serve(rpc_listener);
+                let work = async {
+                    let connect_handle = handle.clone();
+                    let connector = async {
+                        for (index, block) in blocks.iter().enumerate() {
+                            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                            let pos = connect_handle
+                                .block_position(height)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            let checked = check_block_at(block, pos);
+                            connect_handle
+                                .connect_blocks(checked, Vec::new())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        }
+                        done.set(true);
+                    };
+                    let client = async {
+                        let mut interval =
+                            tokio::time::interval(std::time::Duration::from_millis(25));
+                        loop {
+                            interval.tick().await;
+                            for body in [
+                                r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
+                                r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
+                            ] {
+                                let start = std::time::Instant::now();
+                                let response = rpc_post(rpc_addr, &auth, body).await;
+                                let elapsed = start.elapsed();
+                                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                                meta_latencies.borrow_mut().push(elapsed);
+                            }
+                            if done.get() {
+                                break;
+                            }
+                        }
+
+                        let tip_hash =
+                            crate::chain::hash_display(blocks.last().unwrap().header.hash())
+                                .to_string();
+                        let getblock_body = format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
+                        );
+                        let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                        assert!(response.contains(&tip_hash), "{response}");
+                        assert!(response.contains("\"height\":32"), "{response}");
+                    };
+                    let mut connector = std::pin::pin!(connector);
+                    let mut client = std::pin::pin!(client);
+                    let mut connector_done = false;
+                    let mut client_done = false;
+                    std::future::poll_fn(|cx| {
+                        if !connector_done && connector.as_mut().poll(cx).is_ready() {
+                            connector_done = true;
+                        }
+                        if !client_done && client.as_mut().poll(cx).is_ready() {
+                            client_done = true;
+                        }
+                        if connector_done && client_done {
+                            std::task::Poll::Ready(())
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                };
+
+                let mut server = std::pin::pin!(server);
+                let mut work = std::pin::pin!(work);
+                std::future::poll_fn(|cx| {
+                    if work.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    let _ = server.as_mut().poll(cx);
+                    std::task::Poll::Pending
+                })
+                .await;
+            }
+
+            let mut samples = meta_latencies.into_inner();
+            assert!(!samples.is_empty());
+            samples.sort_unstable();
+            let p99 = samples[(samples.len() * 99) / 100];
+            assert!(
+                p99 < std::time::Duration::from_millis(20),
+                "metadata RPC p99 latency {p99:?} exceeded 20ms"
+            );
+
+            owner.shutdown().await.unwrap();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_runner_advances_and_rewinds_filters_with_chain_handle() {
+        let dir = temp_dir("index");
+        let chain_a = build_regtest_chain(8, 10, 16);
+        let headers_a: Vec<_> = chain_a.iter().map(|b| b.header).collect();
+
+        let mut fork_prev = chain_a[3].header;
+        let mut fork_blocks = Vec::new();
+        for height in 5..=10 {
+            let block = regtest_block(height, fork_prev, 20, 16);
+            fork_prev = block.header;
+            fork_blocks.push(block);
+        }
+        let fork_headers: Vec<_> = fork_blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(fork_headers.last().unwrap().time) + 10;
+
+        block_on(async {
+            let (owner, handle) = super::ChainOwner::open_with_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                dir.clone(),
+                clock,
+                crate::chainparams::Network::Regtest.default_assume_valid(),
+                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .await
+            .unwrap();
+
+            let mut runner = crate::index::IndexRunner::with_block_filter_handle(handle.clone())
+                .await
+                .unwrap();
+
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&headers_a), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            for (index, block) in chain_a.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                let pos = handle.block_position(height).await.unwrap().unwrap();
+                let checked = check_block_at(block, pos);
+                handle
+                    .connect_blocks(checked, Vec::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            async fn run_to_height(
+                runner: &mut crate::index::IndexRunner,
+                handle: crate::chain::ChainHandle,
+                target: usize,
+                heights: &std::cell::RefCell<Vec<usize>>,
+            ) {
+                let index_fut = runner.run(|_name, height| {
+                    heights.borrow_mut().push(height);
+                    Ok::<(), std::io::Error>(())
+                });
+                let wait_fut = async {
+                    loop {
+                        if handle.filter_height().await.unwrap() == Some(target) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let mut index_fut = std::pin::pin!(index_fut);
+                let mut wait_fut = std::pin::pin!(wait_fut);
+                std::future::poll_fn(|cx| {
+                    if wait_fut.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    match index_fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(Err(error)) => panic!("index error: {error:?}"),
+                        std::task::Poll::Ready(Ok(never)) => match never {},
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await;
+            }
+
+            let indexed_heights = std::cell::RefCell::new(Vec::new());
+
+            run_to_height(&mut runner, handle.clone(), 8, &indexed_heights).await;
+            let filter_8_a = handle.read_block_filter(8).await.unwrap().unwrap().unwrap();
+            assert_eq!(filter_8_a.block_hash, chain_a[7].header.hash());
+
+            let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+            let extended = handle
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&fork_headers),
+                    clock,
+                    work_min,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                extended,
+                Some(crate::chain::Extended::Reorged { fork_height: 4, .. })
+            ));
+            for (index, block) in fork_blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(5 + index).unwrap();
+                let pos = handle.block_position(height).await.unwrap().unwrap();
+                let checked = check_block_at(block, pos);
+                handle
+                    .connect_blocks(checked, Vec::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            run_to_height(&mut runner, handle.clone(), 10, &indexed_heights).await;
+            let filter_8_b = handle.read_block_filter(8).await.unwrap().unwrap().unwrap();
+            assert_eq!(filter_8_b.block_hash, fork_blocks[3].header.hash());
+            assert_ne!(filter_8_b.block_hash, filter_8_a.block_hash);
+            let filter_10 = handle
+                .read_block_filter(10)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(filter_10.block_hash, fork_blocks[5].header.hash());
+
+            owner.shutdown().await.unwrap();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2p_heartbeat_stays_responsive_while_owner_thread_connects_blocks() {
+        use std::io::{Read, Write};
+
+        let dir = temp_dir("p2p");
+        let blocks = build_regtest_chain(12, 3, 1_500);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        let blocks_for_peer = blocks.clone();
+        let headers_for_peer = headers.clone();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let peer_thread = std::thread::spawn(move || {
+            let network = crate::chainparams::Network::Regtest;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+
+            let read_msg =
+                |stream: &mut std::net::TcpStream| -> (crate::protocol::MessageType, Vec<u8>) {
+                    let mut hdr = [0u8; 24];
+                    stream.read_exact(&mut hdr).unwrap();
+                    let mut cmd = [0u8; 12];
+                    cmd.copy_from_slice(&hdr[4..16]);
+                    let len = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+                    let mut payload = vec![0u8; len];
+                    stream.read_exact(&mut payload).unwrap();
+                    (crate::protocol::MessageType::new(cmd).unwrap(), payload)
+                };
+            let send_msg = |stream: &mut std::net::TcpStream,
+                            msg_type: crate::protocol::MessageType,
+                            payload: &[u8]| {
+                let frame = crate::transport::encode(network, msg_type, payload);
+                stream.write_all(&frame).unwrap();
+            };
+
+            let (msg_type, _) = read_msg(&mut stream);
+            assert_eq!(msg_type, crate::protocol::VERSION);
+            let version_payload = crate::fixtures::version_payload();
+            send_msg(&mut stream, crate::protocol::VERSION, &version_payload);
+            send_msg(&mut stream, crate::protocol::VERACK, &[]);
+
+            let mut headers_sent = false;
+            let mut pongs_received = 0usize;
+            let mut blocks_sent = 0usize;
+            let mut ping_sent_at: Option<(u64, std::time::Instant)> = None;
+            let mut max_pong_rtt = std::time::Duration::ZERO;
+
+            while blocks_sent < blocks_for_peer.len() || ping_sent_at.is_some() {
+                let (msg_type, payload) = read_msg(&mut stream);
+                if msg_type == crate::protocol::GETHEADERS {
+                    let out = if !headers_sent {
+                        headers_sent = true;
+                        crate::fixtures::headers_payload_with(&headers_for_peer)
+                    } else {
+                        crate::fixtures::headers_payload_with(&[])
+                    };
+                    send_msg(&mut stream, crate::protocol::HEADERS, &out);
+                } else if msg_type == crate::protocol::GETDATA {
+                    let count = usize::from(payload[0]);
+                    for idx in 0..count {
+                        let start = 1 + idx * 36 + 4;
+                        let hash_bytes: [u8; 32] = payload[start..start + 32].try_into().unwrap();
+                        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(hash_bytes);
+                        if let Some(block) =
+                            blocks_for_peer.iter().find(|b| b.header.hash() == hash)
+                        {
+                            let mut raw = Vec::new();
+                            block.encode(&mut raw);
+                            send_msg(&mut stream, crate::protocol::BLOCK, &raw);
+                            blocks_sent += 1;
+                            if ping_sent_at.is_none() {
+                                let nonce = 0xdead_beef_0000_0000 + blocks_sent as u64;
+                                send_msg(&mut stream, crate::protocol::PING, &nonce.to_le_bytes());
+                                ping_sent_at = Some((nonce, std::time::Instant::now()));
+                            }
+                        }
+                    }
+                } else if msg_type == crate::protocol::PONG {
+                    let nonce = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                    if let Some((expected, sent_at)) = ping_sent_at.take() {
+                        assert_eq!(nonce, expected);
+                        max_pong_rtt = max_pong_rtt.max(sent_at.elapsed());
+                        pongs_received += 1;
+                    }
+                }
+            }
+            assert!(pongs_received >= 1);
+            assert!(
+                max_pong_rtt < std::time::Duration::from_millis(500),
+                "pong RTT too high: {max_pong_rtt:?}"
+            );
+            let _ = close_rx.recv();
+            drop(stream);
+        });
+
+        block_on(async {
+            let (owner, handle) = super::ChainOwner::open_with_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                dir.clone(),
+                clock,
+                crate::chainparams::Network::Regtest.default_assume_valid(),
+                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .await
+            .unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let destination =
+                crate::net::Destination::Address(crate::net::PeerAddress::new(peer_addr).unwrap());
+            let (connection, _) = crate::net::handshake_with_handle(
+                &destination,
+                crate::net::Transport::V1Only,
+                None,
+                &handle,
+                &metrics,
+                |_| Ok::<(), std::convert::Infallible>(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (mut synced, tip) = connection.sync().await.unwrap();
+            assert_eq!(tip.height(), 12);
+
+            let mut connected = 0usize;
+            while connected < 12 {
+                let (next_synced, event) = synced.next().await.unwrap();
+                synced = next_synced;
+                if matches!(event, crate::net::Event::Block(_)) {
+                    connected += 1;
+                }
+            }
+            assert_eq!(handle.snapshot().block_count(), 12);
+            let _ = close_tx.send(());
+            let ended = synced.next().await;
+            assert!(matches!(ended, Err(crate::net::RunError::Closed)));
+            owner.shutdown().await.unwrap();
+        });
+
+        peer_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

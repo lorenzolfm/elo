@@ -123,6 +123,24 @@ pub(crate) async fn serve_until(
     should_stop: impl Fn() -> bool,
 ) {
     let answer = &answer;
+    serve_until_async(
+        listener,
+        config,
+        async move |request| answer(request),
+        failed,
+        should_stop,
+    )
+    .await
+}
+
+pub(crate) async fn serve_until_async(
+    listener: tokio::net::TcpListener,
+    config: Config,
+    answer: impl AsyncFn(Request<'_>) -> Response,
+    failed: impl Fn(Failure),
+    should_stop: impl Fn() -> bool,
+) {
+    let answer = &answer;
     let mut exchanges: [Option<_>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
     let mut next: usize = 0;
     let mut accept_wait = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
@@ -145,7 +163,7 @@ pub(crate) async fn serve_until(
                         }
                         *slot = Some(Box::pin(tokio::time::timeout(
                             config.exchange_timeout,
-                            async move { exchange(&mut stream, config, answer).await },
+                            async move { exchange_async(&mut stream, config, answer).await },
                         )));
                         next = (next + 1) % EXCHANGES_MAX;
                     }
@@ -192,10 +210,19 @@ pub(crate) async fn serve_until(
     .await
 }
 
+#[cfg(test)]
 async fn exchange(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     answer: impl Fn(Request<'_>) -> Response,
+) -> Result<(), std::io::Error> {
+    exchange_async(stream, config, async move |request| answer(request)).await
+}
+
+async fn exchange_async(
+    stream: &mut tokio::net::TcpStream,
+    config: Config,
+    answer: impl AsyncFn(Request<'_>) -> Response,
 ) -> Result<(), std::io::Error> {
     let response = match read_head(stream).await {
         Ok((head, leftover)) => match parse_head(&head) {
@@ -205,12 +232,15 @@ async fn exchange(
                 } else {
                     assert!(parsed.content_length <= config.body_length_max);
                     match read_body(stream, &leftover, parsed.content_length).await {
-                        Ok(body) => answer(Request {
-                            method: parsed.method,
-                            target: parsed.target,
-                            authorization: parsed.authorization,
-                            body: &body,
-                        }),
+                        Ok(body) => {
+                            answer(Request {
+                                method: parsed.method,
+                                target: parsed.target,
+                                authorization: parsed.authorization,
+                                body: &body,
+                            })
+                            .await
+                        }
                         Err(BodyError::Closed) => return Ok(()),
                         Err(BodyError::Io(error)) => return Err(error),
                     }
