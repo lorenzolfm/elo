@@ -254,8 +254,8 @@ impl Metrics {
     }
 
     pub fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
-        const { assert!(usize::BITS <= u64::BITS) };
-        self.utreexo_blocks_waiting_proof.set(count as u64);
+        let count = u64::try_from(count).expect("usize fits in u64");
+        self.utreexo_blocks_waiting_proof.set(count);
     }
 
     pub fn peer_dial(&self) {

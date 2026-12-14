@@ -577,6 +577,7 @@ pub(crate) fn expected_proof_hashes(
     }
     assert!(current.is_empty());
     validate_proof_hash_count(sorted_targets.len(), proof_count)?;
+    assert!(proof_count <= PROOF_HASHES_MAX);
     Ok(proof_count)
 }
 
