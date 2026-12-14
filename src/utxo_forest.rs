@@ -4820,9 +4820,10 @@ impl PrefetchPool {
         assert!(worker_count >= 2);
         assert!(worker_count <= PREFETCH_IN_FLIGHT_CAP);
         let mut workers = lock_prefetch_workers(&self.workers);
-        if workers.len() < worker_count {
+        let mut spawn_range = workers.len()..worker_count;
+        if let Some(first_index) = spawn_range.next() {
             let initial_generation = lock_prefetch_state(&self.shared.state).generation;
-            for index in workers.len()..worker_count {
+            for index in std::iter::once(first_index).chain(spawn_range) {
                 let shared = std::sync::Arc::clone(&self.shared);
                 match std::thread::Builder::new()
                     .name(format!("prefetch-{index}"))
@@ -12099,8 +12100,18 @@ mod tests {
 
         storage.reset_stats();
         storage.set_delay_us(1_500);
+        let initial = reopened.prefetch(&storage, &keys, 2).unwrap();
+        assert_eq!(initial.len(), keys.len());
+        let initial_threads = storage.reader_threads();
+        assert_eq!(initial_threads.len(), 2);
+        assert_eq!(
+            super::lock_prefetch_workers(&reopened.prefetch_pool.workers).len(),
+            2
+        );
+
+        storage.reset_stats();
         let first = reopened.prefetch(&storage, &keys, 4).unwrap();
-        assert_eq!(first.len(), keys.len());
+        assert_eq!(first, initial);
         let first_threads = storage.reader_threads();
         assert!(first_threads.len() >= 2);
         assert!(first_threads.len() <= 4);
