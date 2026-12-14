@@ -62,6 +62,11 @@ const BLOCKS_SCRIPTS_SKIPPED: Definition = Definition::counter(
     "The blocks that connected with script checks skipped under assumevalid.",
 );
 
+const BLOCKS_IN_FLIGHT: Definition = Definition::gauge(
+    "elo_blocks_in_flight",
+    "The requested blocks currently in flight from the peer.",
+);
+
 const UTXO_COINS: Definition = Definition::gauge(
     "elo_utxo_coins",
     "The unspent transaction outputs in the UTXO set.",
@@ -95,6 +100,11 @@ const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
 const PEER_STATE: Definition = Definition::gauge(
     "elo_peer_state",
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
+);
+
+const PEER_STALL_SECONDS: Definition = Definition::gauge(
+    "elo_peer_stall_seconds",
+    "The age in seconds of the longest active peer stall warning, or 0 when no stall is active.",
 );
 
 const RECONNECTS: Definition = Definition::counter(
@@ -342,6 +352,10 @@ impl Metrics {
     }
 
     fn text(&self) -> String {
+        self.text_at(std::time::Instant::now())
+    }
+
+    fn text_at(&self, now: std::time::Instant) -> String {
         let tip = self.tip.get();
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
@@ -375,6 +389,8 @@ impl Metrics {
             .sample(progress.blocks_connected());
         text.family(BLOCKS_SCRIPTS_SKIPPED)
             .sample(progress.blocks_scripts_skipped());
+        text.family(BLOCKS_IN_FLIGHT)
+            .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
         let forest = progress.forest();
         text.family(UTXO_NURSERY_BYTES).sample(forest.nursery_bytes);
@@ -390,6 +406,8 @@ impl Metrics {
         for state in PeerState::ALL {
             family.sample_labelled("state", state.name(), u8::from(state == peer));
         }
+        text.family(PEER_STALL_SECONDS)
+            .sample(progress.peer_stall_seconds_at(now));
         text.family(RECONNECTS).sample(self.reconnects.get());
         for (definition, counts) in [
             (RECEIVED_MESSAGES, &self.received.messages),
@@ -655,6 +673,9 @@ elo_blocks_connected_total 0
 # HELP elo_blocks_scripts_skipped_total The blocks that connected with script checks skipped under assumevalid.
 # TYPE elo_blocks_scripts_skipped_total counter
 elo_blocks_scripts_skipped_total 0
+# HELP elo_blocks_in_flight The requested blocks currently in flight from the peer.
+# TYPE elo_blocks_in_flight gauge
+elo_blocks_in_flight 0
 # HELP elo_utxo_coins The unspent transaction outputs in the UTXO set.
 # TYPE elo_utxo_coins gauge
 elo_utxo_coins 0
@@ -678,6 +699,9 @@ elo_utreexo_blocks_waiting_proof 0
 ";
 
     const EXPECTED_END: &str = "\
+# HELP elo_peer_stall_seconds The age in seconds of the longest active peer stall warning, or 0 when no stall is active.
+# TYPE elo_peer_stall_seconds gauge
+elo_peer_stall_seconds 0
 # HELP elo_reconnects_total Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again.
 # TYPE elo_reconnects_total counter
 ";
@@ -1777,6 +1801,41 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             )),
             "{text}"
         );
+    }
+
+    #[test]
+    fn blocks_in_flight_and_peer_stall_seconds_update_and_reset_on_peer_wait() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = super::Metrics::new(&chain);
+        metrics.peer_sync();
+        metrics.peer_synced();
+        let recorded_at = std::time::Instant::now();
+        let stall = crate::net_processing::TrackedStall::new(
+            crate::net_processing::StallWarning::new(
+                crate::net_processing::StallKind::Block,
+                std::time::Duration::from_secs(135),
+            ),
+            recorded_at,
+        );
+        metrics.progress(crate::net_processing::Progress::from_chain_with_peer(
+            &chain,
+            None,
+            7,
+            Some(stall),
+        ));
+        let text = metrics.text_at(recorded_at);
+        assert!(text.contains("elo_blocks_in_flight 7\n"), "{text}");
+        assert!(text.contains("elo_peer_stall_seconds 135\n"), "{text}");
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+
+        let later = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        assert!(later.contains("elo_peer_stall_seconds 175\n"), "{later}");
+        assert!(later.len() <= super::BODY_LENGTH_MAX);
+
+        metrics.peer_wait(&chain);
+        let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        assert!(reset.contains("elo_blocks_in_flight 0\n"), "{reset}");
+        assert!(reset.contains("elo_peer_stall_seconds 0\n"), "{reset}");
     }
 
     #[test]

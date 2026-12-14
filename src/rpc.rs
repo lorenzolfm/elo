@@ -327,6 +327,29 @@ impl Drop for CookieFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionType {
+    BlockRelayOnly,
+    OutboundFullRelay,
+}
+
+impl ConnectionType {
+    pub fn from_addr_relay(addr_relay: bool) -> ConnectionType {
+        if addr_relay {
+            ConnectionType::OutboundFullRelay
+        } else {
+            ConnectionType::BlockRelayOnly
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            ConnectionType::BlockRelayOnly => "block-relay-only",
+            ConnectionType::OutboundFullRelay => "outbound-full-relay",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
     id: u64,
@@ -337,6 +360,15 @@ pub struct PeerInfo {
     conntime: u64,
     time_offset: i64,
     session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    connection_type: ConnectionType,
+    starting_height: i32,
+    last_send: u64,
+    last_recv: u64,
+    bytes_sent: u64,
+    bytes_recv: u64,
+    ping_time: Option<std::time::Duration>,
+    in_flight: Vec<usize>,
+    stall: Option<crate::net_processing::TrackedStall>,
     synced_headers: Option<usize>,
     synced_blocks: Option<usize>,
 }
@@ -348,6 +380,7 @@ impl PeerInfo {
         version: &crate::protocol::Version,
         conntime: u64,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+        connection_type: ConnectionType,
     ) -> PeerInfo {
         let offset = i128::from(version.timestamp()) - i128::from(conntime);
         let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
@@ -361,6 +394,15 @@ impl PeerInfo {
             conntime,
             time_offset,
             session_id,
+            connection_type,
+            starting_height: version.start_height(),
+            last_send: 0,
+            last_recv: 0,
+            bytes_sent: 0,
+            bytes_recv: 0,
+            ping_time: None,
+            in_flight: Vec::new(),
+            stall: None,
             synced_headers: None,
             synced_blocks: None,
         }
@@ -373,6 +415,25 @@ impl PeerInfo {
     pub fn set_synced_blocks(&mut self, height: usize) {
         assert!(self.synced_headers.is_some());
         self.synced_blocks = Some(height);
+    }
+
+    pub fn update_stats(&mut self, stats: crate::net::PeerStats) {
+        self.update_stats_at(stats, std::time::Instant::now());
+    }
+
+    fn update_stats_at(&mut self, stats: crate::net::PeerStats, now: std::time::Instant) {
+        assert!(stats.bytes_sent >= self.bytes_sent);
+        assert!(stats.bytes_recv >= self.bytes_recv);
+        assert!(stats.in_flight.len() <= crate::net_processing::BLOCKS_WINDOW_MAX);
+        self.last_send = stats.last_send;
+        self.last_recv = stats.last_recv;
+        self.bytes_sent = stats.bytes_sent;
+        self.bytes_recv = stats.bytes_recv;
+        self.ping_time = stats.ping_time;
+        self.in_flight = stats.in_flight;
+        self.stall = stats
+            .stall
+            .map(|warning| crate::net_processing::TrackedStall::new(warning, now));
     }
 }
 
@@ -414,6 +475,32 @@ impl Server {
         let peers = (self.peers)();
         assert!(peers.len() <= PEERS_COUNT_MAX);
         peers
+    }
+
+    fn warnings(&self, peers: &[PeerInfo]) -> Vec<crate::json::Value> {
+        self.warnings_at(peers, std::time::Instant::now())
+    }
+
+    fn warnings_at(&self, peers: &[PeerInfo], now: std::time::Instant) -> Vec<crate::json::Value> {
+        assert!(peers.len() <= PEERS_COUNT_MAX);
+        let mut warnings = Vec::new();
+        if peers.is_empty() {
+            warnings.push(crate::json::Value::String(String::from(
+                "No peers connected",
+            )));
+            return warnings;
+        }
+        for peer in peers {
+            if let Some(stall) = peer.stall {
+                warnings.push(crate::json::Value::String(format!(
+                    "Peer {} stalled on {} for {}s",
+                    peer.address,
+                    stall.kind().name(),
+                    stall.elapsed_at(now).as_secs()
+                )));
+            }
+        }
+        warnings
     }
 
     pub fn listen(
@@ -871,7 +958,7 @@ impl Server {
             (String::from("pruned"), crate::json::Value::Bool(false)),
             (
                 String::from("warnings"),
-                crate::json::Value::Array(Vec::new()),
+                crate::json::Value::Array(self.warnings(&self.peers())),
             ),
         ])
     }
@@ -905,7 +992,9 @@ impl Server {
     }
 
     fn get_network_info(&self) -> crate::json::Value {
-        let connections = usize_to_u64(self.peers().len());
+        let peers = self.peers();
+        let connections = usize_to_u64(peers.len());
+        let warnings = self.warnings(&peers);
         let local_services = crate::protocol::ServiceFlags::NONE;
         let networks = [
             ("ipv4", false, true),
@@ -986,7 +1075,7 @@ impl Server {
             ),
             (
                 String::from("warnings"),
-                crate::json::Value::Array(Vec::new()),
+                crate::json::Value::Array(warnings),
             ),
         ])
     }
@@ -1008,7 +1097,12 @@ impl Server {
                     Some(session_id) => ("v2", hex_lower(&session_id)),
                     None => ("v1", String::new()),
                 };
-                crate::json::Value::Object(vec![
+                let inflight = peer
+                    .in_flight
+                    .into_iter()
+                    .map(|height| crate::json::Value::unsigned(usize_to_u64(height)))
+                    .collect();
+                let mut fields = vec![
                     (String::from("id"), crate::json::Value::unsigned(peer.id)),
                     (
                         String::from("addr"),
@@ -1030,6 +1124,22 @@ impl Server {
                     ),
                     (String::from("relaytxes"), crate::json::Value::Bool(false)),
                     (
+                        String::from("lastsend"),
+                        crate::json::Value::unsigned(peer.last_send),
+                    ),
+                    (
+                        String::from("lastrecv"),
+                        crate::json::Value::unsigned(peer.last_recv),
+                    ),
+                    (
+                        String::from("bytessent"),
+                        crate::json::Value::unsigned(peer.bytes_sent),
+                    ),
+                    (
+                        String::from("bytesrecv"),
+                        crate::json::Value::unsigned(peer.bytes_recv),
+                    ),
+                    (
                         String::from("conntime"),
                         crate::json::Value::unsigned(peer.conntime),
                     ),
@@ -1046,11 +1156,19 @@ impl Server {
                         crate::json::Value::String(peer.subver),
                     ),
                     (String::from("inbound"), crate::json::Value::Bool(false)),
+                    (
+                        String::from("startingheight"),
+                        crate::json::Value::integer(i64::from(peer.starting_height)),
+                    ),
                     (String::from("synced_headers"), synced_headers),
                     (String::from("synced_blocks"), synced_blocks),
                     (
+                        String::from("inflight"),
+                        crate::json::Value::Array(inflight),
+                    ),
+                    (
                         String::from("connection_type"),
-                        crate::json::Value::String(String::from("block-relay-only")),
+                        crate::json::Value::String(String::from(peer.connection_type.as_str())),
                     ),
                     (
                         String::from("transport_protocol_type"),
@@ -1060,7 +1178,14 @@ impl Server {
                         String::from("session_id"),
                         crate::json::Value::String(session_id),
                     ),
-                ])
+                ];
+                if let Some(ping_time) = peer.ping_time {
+                    fields.push((
+                        String::from("pingtime"),
+                        crate::json::Value::float(ping_time.as_secs_f64()),
+                    ));
+                }
+                crate::json::Value::Object(fields)
             })
             .collect();
         crate::json::Value::Array(items)
@@ -2401,7 +2526,9 @@ mod tests {
         assert_eq!(field(info_obj, "pruned").as_bool(), Some(false));
         assert_eq!(
             field(info_obj, "warnings"),
-            &crate::json::Value::Array(Vec::new())
+            &crate::json::Value::Array(vec![crate::json::Value::String(String::from(
+                "No peers connected"
+            ))])
         );
 
         let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
@@ -3629,7 +3756,9 @@ mod tests {
         );
         assert_eq!(
             field(net_obj, "warnings"),
-            &crate::json::Value::Array(Vec::new())
+            &crate::json::Value::Array(vec![crate::json::Value::String(String::from(
+                "No peers connected"
+            ))])
         );
         let crate::json::Value::Array(networks) = field(net_obj, "networks") else {
             panic!("expected networks array");
@@ -3677,11 +3806,24 @@ mod tests {
             start_height: 10,
             relay: false,
         };
-        let peer_1 = super::PeerInfo::outbound(0, addr_1, &version_1, 1_700_000_000, None);
+        let peer_1 = super::PeerInfo::outbound(
+            0,
+            addr_1,
+            &version_1,
+            1_700_000_000,
+            None,
+            super::ConnectionType::BlockRelayOnly,
+        );
         let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
             std::array::from_fn(|index| u8::try_from(index).unwrap());
-        let mut peer_2 =
-            super::PeerInfo::outbound(1, addr_2, &version_2, 1_700_000_000, Some(session_id));
+        let mut peer_2 = super::PeerInfo::outbound(
+            1,
+            addr_2,
+            &version_2,
+            1_700_000_000,
+            Some(session_id),
+            super::ConnectionType::OutboundFullRelay,
+        );
         peer_2.set_synced_headers(10);
         peer_2.set_synced_blocks(8);
         *peers_cell.borrow_mut() = vec![peer_1, peer_2];
@@ -3851,7 +3993,15 @@ mod tests {
             relay: false,
         };
         assert_eq!(
-            super::PeerInfo::outbound(0, addr, &version, u64::MAX, None).time_offset,
+            super::PeerInfo::outbound(
+                0,
+                addr,
+                &version,
+                u64::MAX,
+                None,
+                super::ConnectionType::BlockRelayOnly,
+            )
+            .time_offset,
             i64::MIN
         );
 
@@ -4040,5 +4190,148 @@ mod tests {
         drop(server);
         drop(chain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_info_exposes_stall_traffic_and_connection_type_and_warnings_reflect_peer_health() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let peers_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::<super::PeerInfo>::new()));
+        let peers_reader = std::rc::Rc::clone(&peers_cell);
+        let cookie = temp_cookie("peer-diagnostics");
+        let server =
+            super::Server::start(chain.view(), cookie, std::time::Instant::now(), move || {
+                peers_reader.borrow().clone()
+            })
+            .unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let mut version = <crate::protocol::Version as crate::serialize::Decode>::decode(
+            &mut crate::fixtures::version_payload().as_slice(),
+        )
+        .unwrap();
+        version.start_height = 42;
+
+        let mut peer = super::PeerInfo::outbound(
+            1,
+            addr,
+            &version,
+            1_700_000_000,
+            None,
+            super::ConnectionType::from_addr_relay(false),
+        );
+        peer.update_stats(crate::net::PeerStats {
+            last_send: 1_700_000_010,
+            last_recv: 1_700_000_012,
+            bytes_sent: 1_234,
+            bytes_recv: 5_678,
+            ping_time: Some(std::time::Duration::from_millis(25)),
+            in_flight: vec![10, 11],
+            stall: None,
+        });
+        peers_cell.borrow_mut().push(peer);
+
+        let peers_resp = call(r#"{"jsonrpc":"2.0","id":1,"method":"getpeerinfo","params":[]}"#);
+        let crate::json::Value::Array(peer_list) = field(&peers_resp, "result") else {
+            panic!("expected peer array");
+        };
+        let peer_obj = &peer_list[0];
+        assert_eq!(
+            field(peer_obj, "connection_type").as_str(),
+            Some("block-relay-only")
+        );
+        assert_eq!(field(peer_obj, "startingheight").as_i64(), Some(42));
+        assert_eq!(field(peer_obj, "lastsend").as_i64(), Some(1_700_000_010));
+        assert_eq!(field(peer_obj, "lastrecv").as_i64(), Some(1_700_000_012));
+        assert_eq!(field(peer_obj, "bytessent").as_i64(), Some(1_234));
+        assert_eq!(field(peer_obj, "bytesrecv").as_i64(), Some(5_678));
+        let pingtime: f64 = field(peer_obj, "pingtime").to_json().parse().unwrap();
+        assert!((pingtime - 0.025).abs() < 1e-6, "{pingtime}");
+        assert_eq!(
+            field(peer_obj, "inflight"),
+            &crate::json::Value::Array(vec![
+                crate::json::Value::integer(10),
+                crate::json::Value::integer(11),
+            ])
+        );
+
+        let bc_healthy =
+            call(r#"{"jsonrpc":"2.0","id":2,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_healthy, "result"), "warnings"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        let net_healthy = call(r#"{"jsonrpc":"2.0","id":3,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_healthy, "result"), "warnings"),
+            &crate::json::Value::Array(Vec::new())
+        );
+
+        let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
+            std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let recorded_at = std::time::Instant::now();
+        let mut full_relay = super::PeerInfo::outbound(
+            2,
+            addr,
+            &version,
+            1_700_000_020,
+            Some(session_id),
+            super::ConnectionType::from_addr_relay(true),
+        );
+        full_relay.update_stats_at(
+            crate::net::PeerStats {
+                last_send: 1_700_000_030,
+                last_recv: 1_700_000_031,
+                bytes_sent: 100,
+                bytes_recv: 200,
+                ping_time: None,
+                in_flight: vec![12],
+                stall: Some(crate::net::StallWarning::new(
+                    crate::net::StallKind::Block,
+                    std::time::Duration::from_secs(75),
+                )),
+            },
+            recorded_at,
+        );
+        assert_eq!(
+            server.warnings_at(
+                std::slice::from_ref(&full_relay),
+                recorded_at + std::time::Duration::from_secs(45),
+            ),
+            vec![crate::json::Value::String(String::from(
+                "Peer 127.0.0.1:18444 stalled on block for 120s"
+            ))]
+        );
+        *peers_cell.borrow_mut() = vec![full_relay];
+
+        let peers_resp = call(r#"{"jsonrpc":"2.0","id":4,"method":"getpeerinfo","params":[]}"#);
+        let crate::json::Value::Array(peer_list) = field(&peers_resp, "result") else {
+            panic!("expected peer array");
+        };
+        let peer_obj = &peer_list[0];
+        assert_eq!(
+            field(peer_obj, "connection_type").as_str(),
+            Some("outbound-full-relay")
+        );
+        assert!(!has_field(peer_obj, "pingtime"));
+
+        let expected_warnings = crate::json::Value::Array(vec![crate::json::Value::String(
+            String::from("Peer 127.0.0.1:18444 stalled on block for 75s"),
+        )]);
+        let bc_stalled =
+            call(r#"{"jsonrpc":"2.0","id":5,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_stalled, "result"), "warnings"),
+            &expected_warnings
+        );
+        let net_stalled = call(r#"{"jsonrpc":"2.0","id":6,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_stalled, "result"), "warnings"),
+            &expected_warnings
+        );
     }
 }

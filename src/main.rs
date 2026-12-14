@@ -1122,6 +1122,12 @@ impl<'a> ActivePeer<'a> {
         let info = guard.as_mut().expect("active peer slot is occupied");
         info.set_synced_blocks(height);
     }
+
+    fn update_stats(&self, stats: elo::net::PeerStats) {
+        let mut guard = self.0.borrow_mut();
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.update_stats(stats);
+    }
 }
 
 impl Drop for ActivePeer<'_> {
@@ -1182,8 +1188,16 @@ async fn dial(
     *next_peer_id = next_peer_id.saturating_add(1);
     let active_peer = ActivePeer::new(
         peer,
-        elo::rpc::PeerInfo::outbound(peer_id, address, &version, clock(), connection.session_id()),
+        elo::rpc::PeerInfo::outbound(
+            peer_id,
+            address,
+            &version,
+            clock(),
+            connection.session_id(),
+            elo::rpc::ConnectionType::from_addr_relay(connection.addr_relay()),
+        ),
     );
+    active_peer.update_stats(connection.stats());
     log(&elo::logging::Event::Version {
         peer: address,
         version: &version,
@@ -1197,25 +1211,38 @@ async fn dial(
                     progress,
                 })
             },
+            |stall| {
+                log(&elo::logging::Event::Stall {
+                    peer: address,
+                    stall,
+                })
+            },
             |received| addresses.record_received(address.ip(), received, clock()),
+            |stats| active_peer.update_stats(stats),
         )
         .await?
     {
         Ok(sync) => sync,
         Err(error) => return Ok(End::Run(error)),
     };
-    active_peer.set_synced_headers(tip.height());
+    let mut tip_height = tip.height();
+    active_peer.set_synced_headers(tip_height);
+    active_peer.update_stats(synced.stats());
     metrics.peer_synced();
     log(&elo::logging::Event::Tip {
         peer: address,
         tip: &tip,
     })?;
+    let mut block_throttle = elo::net::BlockProgressThrottle::default();
     loop {
         let event;
         (synced, event) = match synced
-            .next_with_addresses(|received| {
-                addresses.record_received(address.ip(), received, clock());
-            })
+            .next_with_handlers(
+                |received| {
+                    addresses.record_received(address.ip(), received, clock());
+                },
+                |stats| active_peer.update_stats(stats),
+            )
             .await
         {
             Ok(next) => next,
@@ -1223,17 +1250,27 @@ async fn dial(
         };
         match event {
             elo::net::Event::Tip(tip) => {
-                active_peer.set_synced_headers(tip.height());
+                tip_height = tip.height();
+                active_peer.set_synced_headers(tip_height);
                 log(&elo::logging::Event::Tip {
                     peer: address,
                     tip: &tip,
                 })?;
             }
             elo::net::Event::Block(block) => {
-                active_peer.set_synced_blocks(block.height().get());
-                log(&elo::logging::Event::Block {
+                let height = block.height().get();
+                active_peer.set_synced_blocks(height);
+                if block_throttle.should_emit(height, tip_height, tokio::time::Instant::now()) {
+                    log(&elo::logging::Event::Block {
+                        peer: address,
+                        block: &block,
+                    })?;
+                }
+            }
+            elo::net::Event::Stall(stall) => {
+                log(&elo::logging::Event::Stall {
                     peer: address,
-                    block: &block,
+                    stall,
                 })?;
             }
         }
