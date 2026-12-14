@@ -698,6 +698,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         &self.secret_key
     }
 
+    pub fn group(&self, ip: std::net::IpAddr) -> crate::netgroup::NetGroup {
+        self.mapper.group(ip)
+    }
+
     pub fn len(&self) -> usize {
         self.new_count.saturating_add(self.tried_count)
     }
