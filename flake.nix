@@ -217,7 +217,7 @@
             };
           });
 
-        gates = {
+        portableGates = {
           inherit elo;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
@@ -263,69 +263,69 @@
               actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${files[@]}"
               touch "$out"
             '';
-
-          elo-fuzz = craneLib.mkCargoDerivation (commonArgs
-            // {
-              src = fuzzSrc;
-              pnameSuffix = "-fuzz";
-              cargoArtifacts = null;
-              doInstallCargoArtifacts = false;
-              cargoVendorDir = craneLib.vendorMultipleCargoDeps {
-                cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
-              };
-              nativeBuildInputs = [pkgs.cargo-fuzz];
-              __darwinAllowLocalNetworking = true;
-              buildPhaseCargoCommand = ''
-                cargo fmt --manifest-path fuzz/Cargo.toml --check
-                RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
-                RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
-                  --locked -- --deny warnings
-
-                fail() { echo "elo-fuzz: $1" >&2; exit 1; }
-
-                corpus_size="$(du --summarize --bytes fuzz/corpus | cut --fields=1)"
-                test "$corpus_size" -le 1048576 || fail "the corpus is $corpus_size bytes, above 1 MiB"
-
-                long_seeds="$(find fuzz/corpus -type f -size +4096c)"
-                test -z "$long_seeds" || fail "these seeds are above 4096 bytes: $long_seeds"
-
-                packages() { sed --quiet '/^name = /{N;s/\n/ /;p}' "$1" | sort; }
-                test -n "$(packages Cargo.lock)" || fail "found no packages in Cargo.lock"
-                comm -23 <(packages Cargo.lock) <(packages fuzz/Cargo.lock) | tee only-in-root
-                test ! -s only-in-root || fail "fuzz/Cargo.lock does not have the packages above"
-
-                targets="$(cargo fuzz list)"
-                test -n "$targets" || fail "found no fuzz targets"
-
-                test "$(ls fuzz/corpus | sort)" = "$(sort <<< "$targets")" \
-                  || fail "the corpus directories are not the targets"
-                test "$(ls fuzz/fuzz_targets | sed 's/\.rs$//' | sort)" = "$(sort <<< "$targets")" \
-                  || fail "the files in fuzz_targets are not the targets"
-                manifest="$(packages fuzz/Cargo.toml)"
-                for target in $targets; do
-                  grep --fixed-strings --line-regexp --quiet \
-                    "name = \"$target\" path = \"fuzz_targets/$target.rs\"" <<< "$manifest" \
-                    || fail "target $target does not build fuzz_targets/$target.rs"
-                  grep --fixed-strings --quiet "elo::fuzz::$target(data)" "fuzz/fuzz_targets/$target.rs" \
-                    || fail "fuzz_targets/$target.rs does not call elo::fuzz::$target"
-                done
-
-                for target in $targets; do
-                  test -n "$(ls --almost-all "fuzz/corpus/$target")" || fail "target $target has no corpus"
-                  cargo fuzz run --sanitizer none "$target" -- -runs=0
-                done
-
-                RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib
-              '';
-              installPhaseCommand = ''
-                mkdir --parents "$out/targets"
-                cp --recursive fuzz/corpus "$out/corpus"
-                for target in $(cargo fuzz list); do
-                  cp fuzz/target/*/release/"$target" "$out/targets/"
-                done
-              '';
-            });
         };
+
+        elo-fuzz = craneLib.mkCargoDerivation (commonArgs
+          // {
+            src = fuzzSrc;
+            pnameSuffix = "-fuzz";
+            cargoArtifacts = null;
+            doInstallCargoArtifacts = false;
+            cargoVendorDir = craneLib.vendorMultipleCargoDeps {
+              cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
+            };
+            nativeBuildInputs = [pkgs.cargo-fuzz];
+            __darwinAllowLocalNetworking = true;
+            buildPhaseCargoCommand = ''
+              cargo fmt --manifest-path fuzz/Cargo.toml --check
+              RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
+              RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
+                --locked -- --deny warnings
+
+              fail() { echo "elo-fuzz: $1" >&2; exit 1; }
+
+              corpus_size="$(du --summarize --bytes fuzz/corpus | cut --fields=1)"
+              test "$corpus_size" -le 1048576 || fail "the corpus is $corpus_size bytes, above 1 MiB"
+
+              long_seeds="$(find fuzz/corpus -type f -size +4096c)"
+              test -z "$long_seeds" || fail "these seeds are above 4096 bytes: $long_seeds"
+
+              packages() { sed --quiet '/^name = /{N;s/\n/ /;p}' "$1" | sort; }
+              test -n "$(packages Cargo.lock)" || fail "found no packages in Cargo.lock"
+              comm -23 <(packages Cargo.lock) <(packages fuzz/Cargo.lock) | tee only-in-root
+              test ! -s only-in-root || fail "fuzz/Cargo.lock does not have the packages above"
+
+              targets="$(cargo fuzz list)"
+              test -n "$targets" || fail "found no fuzz targets"
+
+              test "$(ls fuzz/corpus | sort)" = "$(sort <<< "$targets")" \
+                || fail "the corpus directories are not the targets"
+              test "$(ls fuzz/fuzz_targets | sed 's/\.rs$//' | sort)" = "$(sort <<< "$targets")" \
+                || fail "the files in fuzz_targets are not the targets"
+              manifest="$(packages fuzz/Cargo.toml)"
+              for target in $targets; do
+                grep --fixed-strings --line-regexp --quiet \
+                  "name = \"$target\" path = \"fuzz_targets/$target.rs\"" <<< "$manifest" \
+                  || fail "target $target does not build fuzz_targets/$target.rs"
+                grep --fixed-strings --quiet "elo::fuzz::$target(data)" "fuzz/fuzz_targets/$target.rs" \
+                  || fail "fuzz_targets/$target.rs does not call elo::fuzz::$target"
+              done
+
+              for target in $targets; do
+                test -n "$(ls --almost-all "fuzz/corpus/$target")" || fail "target $target has no corpus"
+                cargo fuzz run --sanitizer none "$target" -- -runs=0
+              done
+
+              RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib
+            '';
+            installPhaseCommand = ''
+              mkdir --parents "$out/targets"
+              cp --recursive fuzz/corpus "$out/corpus"
+              for target in $(cargo fuzz list); do
+                cp fuzz/target/*/release/"$target" "$out/targets/"
+              done
+            '';
+          });
 
         fuzzSession = pkgs.writeShellApplication {
           name = "session";
@@ -340,7 +340,7 @@
             nativeBuildInputs = [pkgs.removeReferencesTo];
             allowedReferences = kept;
           } ''
-            cp --recursive --no-preserve=mode ${gates.elo-fuzz} "$out"
+            cp --recursive --no-preserve=mode ${elo-fuzz} "$out"
             chmod +x "$out"/targets/*
             for path in $(grep --binary-files=text --only-matching --no-filename --extended-regexp \
               "$NIX_STORE/[0-9a-z]{32}-[^/[:cntrl:]]*" "$out"/targets/* | sort --unique); do
@@ -388,21 +388,28 @@
             };
           };
         };
+
+        prGates =
+          portableGates
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit elo-image;
+          };
       in {
         _module.args.pkgs = import nixpkgs {
           inherit system;
           overlays = [(import rust-overlay)];
         };
 
-        checks = gates;
+        checks = prGates;
 
         packages =
-          gates
+          prGates
           // {
             default = elo;
+            inherit elo-fuzz;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-fuzz-image elo-image;
+            inherit elo-fuzz-image;
           };
 
         apps.default = {

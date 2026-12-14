@@ -252,6 +252,223 @@ const SEEDS_SIGNET: [&str; 2] = [
     "seed.signet.achownodes.xyz.",
 ];
 
+const fn fixed_v4([a, b, c, d]: [u8; 4], port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::new(a, b, c, d),
+        port,
+    ))
+}
+
+const fn fixed_v6([s0, s1, s2, s3, s4, s5, s6, s7]: [u16; 8], port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+        std::net::Ipv6Addr::new(s0, s1, s2, s3, s4, s5, s6, s7),
+        port,
+        0,
+        0,
+    ))
+}
+
+const FIXED_SEEDS_MAINNET: [std::net::SocketAddr; 24] = [
+    fixed_v4([3, 11, 75, 34], 8333),
+    fixed_v4([4, 2, 51, 251], 8333),
+    fixed_v4([5, 11, 92, 140], 8333),
+    fixed_v4([5, 13, 104, 1], 8333),
+    fixed_v4([5, 39, 221, 184], 8333),
+    fixed_v4([5, 61, 52, 150], 8333),
+    fixed_v4([5, 79, 102, 206], 8333),
+    fixed_v4([5, 183, 173, 201], 8333),
+    fixed_v4([5, 223, 71, 35], 8333),
+    fixed_v4([13, 140, 142, 56], 8333),
+    fixed_v4([18, 210, 75, 232], 8333),
+    fixed_v4([20, 124, 73, 161], 8333),
+    fixed_v4([20, 141, 185, 87], 8333),
+    fixed_v4([23, 88, 155, 58], 8333),
+    fixed_v4([23, 137, 57, 100], 8333),
+    fixed_v4([23, 151, 112, 183], 8333),
+    fixed_v6(
+        [
+            0x2001, 0x1284, 0xf502, 0x9104, 0x419d, 0xb3ea, 0x0216, 0x61eb,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x1308, 0x2625, 0x4d00, 0x24bb, 0xf6ed, 0x5975, 0x1d6c,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x1620, 0x5566, 0x0100, 0x0000, 0x0000, 0x0000, 0x062c,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x1670, 0x001a, 0xac92, 0xb9d2, 0xc836, 0xce2c, 0xde66,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x1970, 0x4a9c, 0x5000, 0x0000, 0x0000, 0x0000, 0x5c5f,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x19f0, 0x6801, 0x06ec, 0x0002, 0x0000, 0x0000, 0x0001,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x1ab0, 0x7e1e, 0xd150, 0xbe24, 0x11ff, 0xfe2c, 0x302f,
+        ],
+        8333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x1bc0, 0x00c1, 0x0000, 0x0000, 0x0000, 0x0000, 0x2000,
+        ],
+        8333,
+    ),
+];
+
+const FIXED_SEEDS_TESTNET4: [std::net::SocketAddr; 24] = [
+    fixed_v4([3, 234, 184, 245], 48333),
+    fixed_v4([5, 182, 4, 106], 48333),
+    fixed_v4([13, 221, 26, 104], 48333),
+    fixed_v4([31, 220, 30, 248], 48333),
+    fixed_v4([34, 41, 225, 87], 48333),
+    fixed_v4([45, 61, 185, 102], 48333),
+    fixed_v4([45, 94, 168, 5], 48333),
+    fixed_v4([51, 158, 61, 33], 48333),
+    fixed_v4([62, 84, 190, 200], 48333),
+    fixed_v4([66, 165, 255, 34], 48333),
+    fixed_v4([67, 81, 240, 18], 48333),
+    fixed_v4([69, 197, 140, 227], 48333),
+    fixed_v4([70, 93, 233, 255], 48333),
+    fixed_v4([71, 13, 92, 62], 48333),
+    fixed_v4([71, 34, 70, 107], 48333),
+    fixed_v4([77, 90, 35, 156], 48333),
+    fixed_v6(
+        [
+            0x2001, 0x05a8, 0x4164, 0x7a00, 0x0000, 0x0000, 0x0000, 0x01f8,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x09e8, 0x06a4, 0xe800, 0x900f, 0xf2ff, 0xfea3, 0xbbcd,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x0b07, 0x646f, 0xc339, 0x44d3, 0x30b7, 0x831b, 0xda29,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x0df6, 0x7280, 0x0000, 0x0000, 0x0000, 0x0092, 0x0202,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2401, 0xb140, 0x0002, 0x0000, 0x0000, 0x0000, 0x0092, 0x0211,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2401, 0xd002, 0x3902, 0x0700, 0xa038, 0xc772, 0x884b, 0x8a70,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2407, 0x4d00, 0x6c00, 0x0aea, 0x0000, 0x0000, 0x0000, 0xb735,
+        ],
+        48333,
+    ),
+    fixed_v6(
+        [
+            0x2600, 0x3c00, 0x0000, 0x0000, 0xf03c, 0x91ff, 0xfe5b, 0x4cf3,
+        ],
+        48333,
+    ),
+];
+
+const FIXED_SEEDS_SIGNET: [std::net::SocketAddr; 24] = [
+    fixed_v4([5, 78, 158, 18], 38333),
+    fixed_v4([5, 199, 164, 175], 38333),
+    fixed_v4([5, 199, 170, 15], 38333),
+    fixed_v4([13, 140, 133, 208], 38333),
+    fixed_v4([18, 179, 16, 6], 38333),
+    fixed_v4([23, 95, 182, 86], 38333),
+    fixed_v4([31, 35, 224, 33], 38333),
+    fixed_v4([31, 222, 227, 123], 38333),
+    fixed_v4([34, 29, 219, 211], 38333),
+    fixed_v4([35, 217, 13, 118], 38333),
+    fixed_v4([43, 207, 157, 71], 38333),
+    fixed_v4([45, 152, 51, 172], 38333),
+    fixed_v4([50, 21, 167, 167], 38333),
+    fixed_v4([50, 39, 245, 228], 38333),
+    fixed_v4([51, 38, 26, 70], 38333),
+    fixed_v4([66, 91, 112, 199], 38333),
+    fixed_v6(
+        [
+            0x2001, 0x05a8, 0x4164, 0x7a00, 0x0000, 0x0000, 0x0000, 0x01f8,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x0d08, 0x2324, 0x707b, 0xcc33, 0xee85, 0xd1cf, 0xfc40,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x2001, 0x0f40, 0x0950, 0xa5c9, 0x10c9, 0x363e, 0x5481, 0xb053,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x2400, 0x1a00, 0x4b4c, 0x7b5e, 0x0000, 0x0000, 0x0000, 0x000a,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x2401, 0x2500, 0x0102, 0x3007, 0x0153, 0x0126, 0x0143, 0x0201,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x2406, 0xf380, 0x0001, 0x10ef, 0xbe24, 0x11ff, 0xfe52, 0x1c64,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x2408, 0x825c, 0x4e20, 0xf98f, 0x6caf, 0x101c, 0xc151, 0x118a,
+        ],
+        38333,
+    ),
+    fixed_v6(
+        [
+            0x240e, 0x038c, 0x8a9a, 0x4b00, 0x1ce8, 0x3dc6, 0xc5d2, 0xca58,
+        ],
+        38333,
+    ),
+];
+
 impl Network {
     pub const fn dir_name(self) -> &'static str {
         match self {
@@ -308,11 +525,20 @@ impl Network {
         }
     }
 
-    pub(crate) const fn seeds(self) -> &'static [&'static str] {
+    pub const fn seeds(self) -> &'static [&'static str] {
         match self {
             Network::Mainnet => &SEEDS_MAINNET,
             Network::Testnet4 => &SEEDS_TESTNET4,
             Network::Signet => &SEEDS_SIGNET,
+            Network::Regtest => &[],
+        }
+    }
+
+    pub const fn fixed_seeds(self) -> &'static [std::net::SocketAddr] {
+        match self {
+            Network::Mainnet => &FIXED_SEEDS_MAINNET,
+            Network::Testnet4 => &FIXED_SEEDS_TESTNET4,
+            Network::Signet => &FIXED_SEEDS_SIGNET,
             Network::Regtest => &[],
         }
     }
@@ -1016,5 +1242,45 @@ mod tests {
         }
         assert_eq!(super::Network::from_magic([0xde, 0xad, 0xbe, 0xef]), None);
         assert_eq!(super::Network::from_magic([0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn fixed_seeds_are_unique_routable_and_use_each_network_default_port() {
+        assert!(super::Network::Regtest.fixed_seeds().is_empty());
+        let mut per_network = Vec::new();
+        for network in [
+            super::Network::Mainnet,
+            super::Network::Testnet4,
+            super::Network::Signet,
+        ] {
+            let seeds = network.fixed_seeds();
+            assert!(!seeds.is_empty(), "{network:?}");
+            let mut seen = std::collections::BTreeSet::new();
+            let mut v4_count = 0_usize;
+            let mut v6_count = 0_usize;
+            for &addr in seeds {
+                assert_eq!(
+                    addr.port(),
+                    network.default_port().get(),
+                    "{network:?} {addr}"
+                );
+                assert!(
+                    crate::addrman::is_acceptable(addr, network),
+                    "{network:?} {addr}"
+                );
+                assert!(crate::net::PeerAddress::new(addr).is_some(), "{addr}");
+                assert!(seen.insert(addr), "duplicate fixed seed {addr}");
+                match addr.ip() {
+                    std::net::IpAddr::V4(_) => v4_count += 1,
+                    std::net::IpAddr::V6(_) => v6_count += 1,
+                }
+            }
+            assert!(v4_count > 0, "{network:?}");
+            assert!(v6_count > 0, "{network:?}");
+            per_network.push(seeds);
+        }
+        assert_ne!(per_network[0], per_network[1]);
+        assert_ne!(per_network[0], per_network[2]);
+        assert_ne!(per_network[1], per_network[2]);
     }
 }

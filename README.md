@@ -81,7 +81,12 @@ the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4 and
 IPv6 addresses. It ignores the addresses from an anchor. It drops a peer that
 sends more than 1000 addresses in one message. It accepts 1 address each 10 s
 from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
-others. elo has no address table yet, so it only counts the addresses. When a
+others. Accepted addresses go into the address manager's New and Tried tables
+keyed by a random per-node secret key. With `--datadir`, elo persists the
+secret key and both tables in a checksummed file at
+`<path>/<network>/addrman.dat` every 15 min when modified and on a clean stop.
+A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo starts
+with an empty table and a new secret key and falls back to seeds. When a
 connection ends, elo logs the reason, waits and dials
 again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
 the next wait, up to 60 s. A connection that completes the handshake sets the
@@ -120,15 +125,13 @@ connect. So a name with many addresses, such as a DNS seed, gives a new peer
 on each dial. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-With no peer, each dial looks up one DNS seed of the network, at random, as
-`x9.<seed>`: a seed answers that name with nodes that serve each block and its
-witness data. Some seeds have no such names, so when that lookup fails or gives
-no address to dial, elo looks up the seed itself. elo takes at most 32 of its
-addresses that the internet routes to, so not this host, a private network, a
-link or a test range. A seed chose those peers, and elo trusts them as much as
-a peer that you name. A lookup that times out ends the dial at once, because
-the resolver does not answer. Regtest has no seeds, so `elo regtest` needs a
-peer.
+With no peer, elo selects peers from its address table. It queries DNS seeds
+only when the table has fewer than 1000 addresses or after 60 s with no
+connection, looking up `x9.<seed>` first (nodes serving blocks and witness
+data) and falling back to `<seed>`, taking at most 32 routable addresses into
+the table. A lookup that times out ends that seed query at once. If all DNS
+seeds fail or yield no dialable peer, elo falls back to the network's fixed
+seed addresses. Regtest has no seeds, so `elo regtest` needs a peer.
 
 With no peer and `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the address of the connected peer to `<path>/<network>/anchors.dat`. On the
@@ -145,13 +148,14 @@ logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
-script pool or index fails, its storage fails or is locked or corrupt, or the
-read or delete of `anchors.dat` at a start or its write at a stop fails. elo also
-exits with 1 when the peer that you name is on a different network (wrong
-magic), has a protocol version that is too old, or does not serve witness
-blocks: a new dial cannot change these. A seed peer with these faults gives a
-new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits
-with 2. `-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
+script pool or index fails, its storage fails or is locked or corrupt, the read
+or write of `addrman.dat` hits an I/O fault, or the read or delete of
+`anchors.dat` at a start or its write at a stop fails. elo also exits with 1
+when the peer that you name is on a different network (wrong magic), has a
+protocol version that is too old, or does not serve witness blocks: a new dial
+cannot change these. A seed peer with these faults gives a new dial. A bug
+panics: elo logs the panic and exits with 101. Bad usage exits with 2.
+`-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
 
 ## Log
 
@@ -266,7 +270,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # every CI gate: build, clippy, tests, rustfmt, no comments, CI lint, fuzz corpus
+nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, no comments, CI lint (not fuzz)
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 

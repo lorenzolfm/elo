@@ -32,6 +32,7 @@ const V2_READ_BUF_LEN: usize = 4096;
 const _: () = assert!(V2_READ_BUF_LEN > 0);
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
+pub use crate::addr_relay::ReceivedAddr;
 pub use crate::net_processing::HandshakeError as PeerHandshakeError;
 pub use crate::net_processing::{StallKind, StallWarning};
 pub use crate::transport::Error as TransportError;
@@ -262,6 +263,16 @@ pub enum Destination {
     },
 }
 
+impl Destination {
+    pub fn seed(seed: &'static str, port: std::num::NonZeroU16) -> Destination {
+        assert!(!seed.is_empty());
+        Destination::Seed {
+            seed: Seed(seed),
+            port,
+        }
+    }
+}
+
 impl std::fmt::Display for Destination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -283,6 +294,10 @@ impl PeerAddress {
             return None;
         }
         Some(PeerAddress(address))
+    }
+
+    pub const fn socket_addr(self) -> std::net::SocketAddr {
+        self.0
     }
 }
 
@@ -763,6 +778,50 @@ pub async fn handshake_with_progress<'a, E>(
     .await)
 }
 
+pub async fn lookup_seed(
+    seed: &'static str,
+    port: std::num::NonZeroU16,
+    discouraged: Option<&crate::misbehavior::Discouraged>,
+) -> Result<Vec<PeerAddress>, LookupError> {
+    assert!(!seed.is_empty());
+    lookup_seed_addresses(&Seed(seed), port, discouraged)
+        .await
+        .map(Addresses::into_vec)
+}
+
+async fn lookup_seed_addresses(
+    seed: &Seed,
+    port: std::num::NonZeroU16,
+    discouraged: Option<&crate::misbehavior::Discouraged>,
+) -> Result<Addresses, LookupError> {
+    lookup_seed_with(seed, port, discouraged, |host, port| async move {
+        Ok(lookup(&host, port).await?.collect::<Vec<_>>())
+    })
+    .await
+}
+
+async fn lookup_seed_with<F, Fut, I>(
+    seed: &Seed,
+    port: std::num::NonZeroU16,
+    discouraged: Option<&crate::misbehavior::Discouraged>,
+    mut resolver: F,
+) -> Result<Addresses, LookupError>
+where
+    F: FnMut(String, std::num::NonZeroU16) -> Fut,
+    Fut: Future<Output = Result<I, LookupError>>,
+    I: IntoIterator<Item = std::net::SocketAddr>,
+{
+    let services_name = seed.services_name();
+    let services = resolver(services_name, port).await;
+    match services.and_then(|answers| seed_order(answers, discouraged)) {
+        Ok(addresses) => Ok(addresses),
+        Err(error @ LookupError::Timeout { .. }) => Err(error),
+        Err(LookupError::Failed(_) | LookupError::Empty) => {
+            seed_order(resolver(seed.0.to_owned(), port).await?, discouraged)
+        }
+    }
+}
+
 async fn addresses(
     destination: &Destination,
     discouraged: Option<&crate::misbehavior::Discouraged>,
@@ -773,17 +832,7 @@ async fn addresses(
             last: *address,
         }),
         Destination::Name { name, port } => name_order(lookup(&name.0, *port).await?),
-        Destination::Seed { seed, port } => {
-            let services_name = seed.services_name();
-            let services = lookup(&services_name, *port).await;
-            match services.and_then(|answers| seed_order(answers, discouraged)) {
-                Ok(addresses) => Ok(addresses),
-                Err(error @ LookupError::Timeout { .. }) => Err(error),
-                Err(LookupError::Failed(_) | LookupError::Empty) => {
-                    seed_order(lookup(seed.0, *port).await?, discouraged)
-                }
-            }
-        }
+        Destination::Seed { seed, port } => lookup_seed_addresses(seed, *port, discouraged).await,
     }
 }
 
@@ -791,6 +840,15 @@ async fn addresses(
 struct Addresses {
     before: Vec<PeerAddress>,
     last: PeerAddress,
+}
+
+impl Addresses {
+    fn into_vec(mut self) -> Vec<PeerAddress> {
+        self.before.push(self.last);
+        assert!(!self.before.is_empty());
+        assert!(self.before.len() <= ADDRESSES_COUNT_MAX);
+        self.before
+    }
 }
 
 async fn lookup(
@@ -1137,6 +1195,14 @@ impl<'a> Connection<'a> {
         self,
         on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
     ) -> Result<Result<(Synced<'a>, crate::chain::Tip), RunError>, E> {
+        self.sync_with_handlers(on_progress, |_| {}).await
+    }
+
+    pub async fn sync_with_handlers<E>(
+        self,
+        on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+        on_addresses: impl FnMut(&[ReceivedAddr]),
+    ) -> Result<Result<(Synced<'a>, crate::chain::Tip), RunError>, E> {
         let Connection {
             socket,
             peer,
@@ -1144,7 +1210,7 @@ impl<'a> Connection<'a> {
             address: _,
             mut misbehavior,
         } = self;
-        match sync_turns(socket, peer, addr_relay, on_progress).await? {
+        match sync_turns(socket, peer, addr_relay, on_progress, on_addresses).await? {
             Ok((socket, peer, addresses, tip)) => Ok(Ok((
                 Synced {
                     socket,
@@ -1172,6 +1238,7 @@ async fn sync_turns<'a, E>(
     mut peer: crate::net_processing::SyncingPeer<'a>,
     addr_relay: bool,
     mut on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+    mut on_addresses: impl FnMut(&[ReceivedAddr]),
 ) -> Result<
     Result<
         (
@@ -1216,7 +1283,7 @@ async fn sync_turns<'a, E>(
                     continue;
                 }
             };
-        match receive_addresses(&socket, &mut addresses, &message) {
+        match receive_addresses(&socket, &mut addresses, &message, &mut on_addresses) {
             Ok(true) => {
                 peer = ticked;
                 continue;
@@ -1288,11 +1355,19 @@ impl<'a> Synced<'a> {
     }
 
     pub async fn next(self) -> Result<(Synced<'a>, Event), RunError> {
-        self.next_with_stats(|_| {}).await
+        self.next_with_handlers(|_| {}, |_| {}).await
     }
 
-    pub async fn next_with_stats(
+    pub async fn next_with_addresses(
         self,
+        on_addresses: impl FnMut(&[ReceivedAddr]),
+    ) -> Result<(Synced<'a>, Event), RunError> {
+        self.next_with_handlers(on_addresses, |_| {}).await
+    }
+
+    pub async fn next_with_handlers(
+        self,
+        mut on_addresses: impl FnMut(&[ReceivedAddr]),
         mut on_stats: impl FnMut(PeerStats),
     ) -> Result<(Synced<'a>, Event), RunError> {
         let Synced {
@@ -1337,13 +1412,14 @@ impl<'a> Synced<'a> {
         loop {
             assert!(connected_blocks.is_empty());
             assert!(pending_stalls.is_empty());
-            let turn = match run_synced_turn(&mut socket, &mut addresses, peer).await {
-                Ok(turn) => turn,
-                Err(error) => {
-                    misbehavior.run(&error);
-                    return Err(error);
-                }
-            };
+            let turn =
+                match run_synced_turn(&mut socket, &mut addresses, peer, &mut on_addresses).await {
+                    Ok(turn) => turn,
+                    Err(error) => {
+                        misbehavior.run(&error);
+                        return Err(error);
+                    }
+                };
             let (next_peer, turn_event) = turn;
             let now = tokio::time::Instant::now().into_std();
             on_stats(synced_stats(&socket, &next_peer, now));
@@ -1441,6 +1517,7 @@ async fn run_synced_turn<'a>(
     socket: &mut Socket<'_>,
     addresses: &mut Option<crate::addr_relay::AddrBucket>,
     peer: crate::net_processing::SyncedPeer<'a>,
+    on_addresses: &mut impl FnMut(&[ReceivedAddr]),
 ) -> Result<
     (
         crate::net_processing::SyncedPeer<'a>,
@@ -1463,7 +1540,7 @@ async fn run_synced_turn<'a>(
     match tokio::time::timeout_at(tokio::time::Instant::from_std(wake), receive).await {
         Ok(message) => {
             let message = message?;
-            if receive_addresses(socket, addresses, &message)? {
+            if receive_addresses(socket, addresses, &message, on_addresses)? {
                 Ok((peer, None))
             } else {
                 run_synced_exchange(socket, peer, &message).await
@@ -1477,6 +1554,7 @@ fn receive_addresses(
     socket: &Socket<'_>,
     addresses: &mut Option<crate::addr_relay::AddrBucket>,
     message: &crate::transport::Message,
+    on_addresses: &mut impl FnMut(&[ReceivedAddr]),
 ) -> Result<bool, RunError> {
     if !crate::addr_relay::is_addr(message.msg_type()) {
         return Ok(false);
@@ -1486,6 +1564,9 @@ fn receive_addresses(
             .receive(message, clock())
             .map_err(RunError::Addr)?;
         socket.metrics.addresses(&received);
+        if !received.accepted().is_empty() {
+            on_addresses(received.accepted());
+        }
     }
     Ok(true)
 }
@@ -2777,6 +2858,8 @@ mod tests {
             rest
         });
 
+        let mut sync_received = Vec::new();
+        let mut after_received = Vec::new();
         let result = block_on(async {
             let (connection, _theirs) = super::handshake(
                 &destination(peer),
@@ -2787,9 +2870,28 @@ mod tests {
             )
             .await
             .unwrap();
-            let (synced, _tip) = connection.sync().await.unwrap();
-            synced.next().await
+            let (synced, _tip) = connection
+                .sync_with_handlers(
+                    |_| Ok::<(), std::convert::Infallible>(()),
+                    |addrs| sync_received.extend_from_slice(addrs),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            synced
+                .next_with_addresses(|addrs| after_received.extend_from_slice(addrs))
+                .await
         });
+        assert_eq!(sync_received.len(), 1_001);
+        assert_eq!(
+            sync_received[1_000],
+            super::ReceivedAddr {
+                addr: std::net::SocketAddr::from(([1, 2, 3, 1], 8333)),
+                services: 1,
+                time: 0,
+            }
+        );
+        assert!(after_received.is_empty());
         let rest = peer_thread.join().unwrap();
         assert!(rest.is_empty(), "{rest:?}");
         assert!(
@@ -4715,5 +4817,111 @@ mod tests {
             101,
             start + super::BLOCK_PROGRESS_INTERVAL + std::time::Duration::from_secs(2)
         ));
+    }
+
+    #[test]
+    fn lookup_seed_helpers_and_post_sync_address_callback_work() {
+        let port = std::num::NonZeroU16::new(8333).unwrap();
+        let seed_dest = super::Destination::seed("seed.bitcoin.sipa.be.", port);
+        assert_eq!(seed_dest.to_string(), "seed.bitcoin.sipa.be.:8333");
+
+        let addr1 = std::net::SocketAddr::from(([1, 1, 1, 1], 8333));
+        let addr2 = std::net::SocketAddr::from(([8, 8, 8, 8], 8333));
+        let p1 = super::PeerAddress::new(addr1).unwrap();
+        let p2 = super::PeerAddress::new(addr2).unwrap();
+        assert_eq!(p1.socket_addr(), addr1);
+        let list = super::Addresses {
+            before: vec![p1],
+            last: p2,
+        }
+        .into_vec();
+        assert_eq!(list, vec![p1, p2]);
+
+        let seed = super::Seed("seed.example.");
+        let mut queried = Vec::new();
+        let ok = block_on(super::lookup_seed_with(&seed, port, None, |host, _| {
+            queried.push(host.clone());
+            async move {
+                if host == "x9.seed.example." {
+                    Ok(vec![addr1])
+                } else {
+                    Ok(vec![addr2])
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(queried, vec!["x9.seed.example."]);
+        assert_eq!(ok.into_vec(), vec![p1]);
+
+        let mut queried_fallback = Vec::new();
+        let fallback = block_on(super::lookup_seed_with(&seed, port, None, |host, _| {
+            queried_fallback.push(host.clone());
+            async move {
+                if host == "x9.seed.example." {
+                    Err(super::LookupError::Empty)
+                } else {
+                    Ok(vec![addr2])
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(queried_fallback, vec!["x9.seed.example.", "seed.example."]);
+        assert_eq!(fallback.into_vec(), vec![p2]);
+
+        let mut queried_timeout = Vec::new();
+        let timed_out = block_on(super::lookup_seed_with(&seed, port, None, |host, _| {
+            queried_timeout.push(host.clone());
+            async move { Err::<Vec<std::net::SocketAddr>, _>(super::LookupError::Timeout { host }) }
+        }));
+        assert_eq!(queried_timeout, vec!["x9.seed.example."]);
+        assert!(matches!(timed_out, Err(super::LookupError::Timeout { .. })));
+
+        let local_seed = block_on(super::lookup_seed("localhost", port, None));
+        assert!(local_seed.is_err(), "{local_seed:?}");
+
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let frame = |msg_type, payload: &[u8]| {
+            crate::transport::encode(crate::chainparams::Network::Regtest, msg_type, payload)
+        };
+        let mut addrv2 = vec![1];
+        addrv2.extend([0x01, 0x02, 0x03, 0x04, 9, 1, 4, 44, 1, 2, 3, 0x20, 0x8d]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let after_sync = frame(crate::protocol::ADDRV2, &addrv2);
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            assert_ping(&read_message(&mut stream));
+            read_first_get_headers(&mut stream);
+            stream.write_all(&empty_headers_frame()).unwrap();
+            read_send_headers(&mut stream);
+            stream.write_all(&after_sync).unwrap();
+        });
+        let mut post_sync = Vec::new();
+        let ended = block_on(async {
+            let (connection, _theirs) = super::handshake(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &mut chain,
+                &metrics,
+            )
+            .await
+            .unwrap();
+            let (synced, _tip) = connection.sync().await.unwrap();
+            synced
+                .next_with_addresses(|addrs| post_sync.extend_from_slice(addrs))
+                .await
+        });
+        peer_thread.join().unwrap();
+        assert!(matches!(ended, Err(super::RunError::Closed)));
+        assert_eq!(
+            post_sync,
+            vec![super::ReceivedAddr {
+                addr: std::net::SocketAddr::from(([44, 1, 2, 3], 8333)),
+                services: 9,
+                time: 0x0403_0201,
+            }]
+        );
     }
 }
