@@ -37,6 +37,7 @@ mod transaction;
 mod transport;
 mod utreexo;
 mod utreexo_bridge;
+mod utreexo_forest;
 mod utxo;
 mod utxo_forest;
 
@@ -61,6 +62,7 @@ pub mod fuzz {
     pub use crate::swiftsync::fuzz::swiftsync;
     pub use crate::transport::fuzz::v2_frame;
     pub use crate::utreexo::fuzz::utreexo;
+    pub use crate::utreexo_forest::fuzz::utreexo_forest;
     pub use crate::utxo::fuzz::utxo;
     pub use crate::utxo_forest::fuzz::utxo_forest;
 }
