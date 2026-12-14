@@ -167,7 +167,7 @@
     }
 
     controller.state = next_state;
-    controller.button.textContent = COPY_LABEL[next_state];
+    controller.label_span.textContent = COPY_LABEL[next_state];
     controller.button.setAttribute("aria-busy", String(next_state === COPY_STATE.COPYING));
 
     if (next_state === COPY_STATE.COPIED || next_state === COPY_STATE.FAILED) {
@@ -200,11 +200,18 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "copy-btn";
-    button.textContent = COPY_LABEL[COPY_STATE.IDLE];
-    button.setAttribute("aria-label", `Copy: ${copy_label}`);
+    const label_span = document.createElement("span");
+    label_span.textContent = COPY_LABEL[COPY_STATE.IDLE];
+
+    const context_span = document.createElement("span");
+    context_span.className = "sr-only";
+    context_span.textContent = ` ${copy_label}`;
+
+    button.append(label_span, context_span);
 
     const controller = {
       button,
+      label_span,
       state: COPY_STATE.IDLE,
       reset_timer_id: null,
     };
