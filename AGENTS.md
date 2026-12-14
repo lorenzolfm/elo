@@ -49,6 +49,54 @@ nix build --no-link --print-build-logs .#elo-fuzz
 nix build --no-link --print-build-logs .#elo
 ```
 
+Build and smoke-test the static site container image locally:
+
+```sh
+docker build --file site/Dockerfile --tag elo-site:local site
+tmp_dir="$(mktemp --directory)"
+cleanup() {
+  rc=$?
+  if test "$rc" -ne 0; then
+    docker logs elo-site || true
+  fi
+  docker rm --force elo-site >/dev/null 2>&1 || true
+  rm -rf "$tmp_dir"
+  exit "$rc"
+}
+trap cleanup EXIT
+docker run --detach --name elo-site --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --publish 127.0.0.1::8080 elo-site:local
+addr="$(docker port elo-site 8080/tcp)"
+addr="${addr%%$'\n'*}"
+test -n "$addr"
+ready() { curl --silent --fail --max-time 5 --output /dev/null "http://$addr/"; }
+for _ in $(seq 30); do
+  ready && break
+  test "$(docker inspect elo-site --format '{{.State.Running}}')" = true || break
+  sleep 1
+done
+ready
+for path in / /styles.css /app.js /favicon.svg; do
+  body="$tmp_dir/body"
+  status="$(curl --silent --show-error --max-time 5 --output "$body" --write-out '%{http_code}' "http://$addr$path")"
+  test "$status" = 200
+  test -s "$body"
+  if test "$path" = /; then
+    cp "$body" "$tmp_dir/index.html"
+  fi
+done
+grep --fixed-strings --quiet '<title>elo — A Bitcoin node daemon written in Rust</title>' "$tmp_dir/index.html"
+grep --fixed-strings --quiet 'href="favicon.svg"' "$tmp_dir/index.html"
+grep --fixed-strings --quiet 'href="styles.css"' "$tmp_dir/index.html"
+grep --fixed-strings --quiet 'src="favicon.svg"' "$tmp_dir/index.html"
+grep --fixed-strings --quiet 'src="app.js"' "$tmp_dir/index.html"
+missing_status="$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' "http://$addr/does-not-exist")"
+test "$missing_status" = 404
+docker stop --timeout 10 elo-site
+test "$(docker inspect elo-site --format '{{.State.ExitCode}}')" = 0
+```
+
 Run mutation testing on changed Rust lines:
 
 ```sh
