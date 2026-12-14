@@ -205,12 +205,14 @@ h3 code {
   justify-content: space-between;
   gap: 1rem;
   min-height: 4rem;
+  padding-block: 0.5rem;
 }
 
 .brand-group {
   display: inline-flex;
   align-items: center;
   gap: 0.65rem;
+  flex-shrink: 0;
 }
 
 .brand {
@@ -237,6 +239,7 @@ h3 code {
   font-family: var(--font-mono);
   font-size: 0.75rem;
   font-weight: 500;
+  white-space: nowrap;
   color: var(--ink-muted);
   padding: 0.15rem 0.5rem;
   border-radius: 999px;
@@ -520,7 +523,6 @@ h3 code {
 .section {
   padding-block: 4.5rem;
   border-bottom: 1px solid var(--border);
-  scroll-margin-top: 5rem;
 }
 
 .section-alt {
@@ -794,6 +796,12 @@ h3 code {
   line-height: 1.65;
 }
 
+.code-wrap pre:focus-visible {
+  outline: 2.5px solid var(--code-accent);
+  outline-offset: -3px;
+  border-radius: calc(var(--radius) - 1px);
+}
+
 .copy-btn {
   position: absolute;
   top: 0.6rem;
@@ -984,10 +992,6 @@ h3 code {
     position: static;
     background: var(--bg);
     backdrop-filter: none;
-  }
-
-  .section {
-    scroll-margin-top: 0;
   }
 }
 
