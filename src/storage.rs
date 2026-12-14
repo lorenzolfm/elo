@@ -813,6 +813,15 @@ pub(crate) enum ReadBlockError {
     Corrupt,
 }
 
+pub(crate) trait SectorReader: std::fmt::Debug + Send + Sync {
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError>;
+}
+
 pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     fn read_sectors(
         &self,
@@ -820,6 +829,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         start_sector: u64,
         out: &mut [Sector],
     ) -> Result<(), StorageError>;
+
+    fn sector_reader(&self) -> Option<std::sync::Arc<dyn SectorReader>> {
+        None
+    }
 
     fn write_sectors(
         &mut self,
@@ -861,6 +874,22 @@ struct CachedReadSegment {
 }
 
 #[derive(Debug)]
+struct PosixUtxoGridReader(std::fs::File);
+
+impl SectorReader for PosixUtxoGridReader {
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!out.is_empty());
+        read_sectors_from_handle(&self.0, file, start_sector, out)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PosixStorage {
     dir: std::path::PathBuf,
     _lock: std::fs::File,
@@ -874,7 +903,7 @@ pub(crate) struct PosixStorage {
     txpos_data: Option<std::fs::File>,
     txid_meta: Option<std::fs::File>,
     txid_grid: Option<std::fs::File>,
-    utxo_grid: std::fs::File,
+    utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
     active_filter: Option<ActiveSegment>,
@@ -955,7 +984,7 @@ impl PosixStorage {
             txpos_data: None,
             txid_meta: None,
             txid_grid: None,
-            utxo_grid,
+            utxo_grid: std::sync::Arc::new(PosixUtxoGridReader(utxo_grid)),
             active_block: None,
             active_undo: None,
             active_filter: None,
@@ -1125,7 +1154,7 @@ impl PosixStorage {
             FileId::Headers => &self.headers,
             FileId::Reorg => &self.reorg,
             FileId::BlockMeta => &self.block_meta,
-            FileId::UtxoGrid => &self.utxo_grid,
+            FileId::UtxoGrid => &self.utxo_grid.0,
             FileId::Directory
             | FileId::Lock
             | FileId::FilterMeta
@@ -1503,6 +1532,10 @@ impl Storage for PosixStorage {
             }
             other => read_sectors_from_handle(self.fixed_file(other), other, start_sector, out),
         }
+    }
+
+    fn sector_reader(&self) -> Option<std::sync::Arc<dyn SectorReader>> {
+        Some(std::sync::Arc::clone(&self.utxo_grid) as std::sync::Arc<dyn SectorReader>)
     }
 
     fn write_sectors(
@@ -10784,7 +10817,22 @@ pub(crate) mod test_support {
         }
     }
 
+    impl super::SectorReader for SharedSimStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            <SharedSimStorage as Storage>::read_sectors(self, file, start_sector, out)
+        }
+    }
+
     impl Storage for SharedSimStorage {
+        fn sector_reader(&self) -> Option<std::sync::Arc<dyn super::SectorReader>> {
+            Some(std::sync::Arc::new(self.clone()))
+        }
+
         fn read_sectors(
             &self,
             file: super::FileId,
