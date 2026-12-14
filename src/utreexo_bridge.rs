@@ -6,7 +6,7 @@ const V2_READ_BUF_LEN: usize = 4096;
 const _: () = assert!(V2_READ_BUF_LEN > 0);
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -46,7 +46,7 @@ impl std::fmt::Display for BridgeError {
 impl std::error::Error for BridgeError {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -706,7 +706,7 @@ where
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -775,7 +775,7 @@ impl std::fmt::Display for AssemblyError {
 impl std::error::Error for AssemblyError {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -790,7 +790,7 @@ pub(crate) struct PartialProofAssembler {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"

@@ -1,5 +1,3 @@
-use crate::addrman::GroupMapper;
-
 pub(crate) const NODES_MAX: usize = 256;
 
 const _: () = assert!(NODES_MAX >= 1);
@@ -292,9 +290,9 @@ impl AddrBatch {
         std::net::Ipv4Addr::new(a, b, c, d)
     }
 
-    pub(crate) fn group(self) -> crate::addrman::NetGroup {
+    pub(crate) fn group(self) -> crate::netgroup::NetGroup {
         let [a, b] = self.prefix;
-        crate::addrman::DefaultGroupMapper
+        crate::netgroup::NetGroupManager::disabled()
             .group(std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, 0, 0)))
     }
 
@@ -426,6 +424,7 @@ pub(crate) enum NodeBehavior {
     Honest,
     Silent,
     AddrFlood,
+    Sybil,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,6 +506,11 @@ pub(crate) enum InvariantViolation {
     TooManyTriedAddresses {
         count: usize,
         limit: usize,
+    },
+    Eclipsed {
+        hostile_groups: usize,
+        limit: usize,
+        eclipsed_for: SimDuration,
     },
 }
 
@@ -602,11 +606,12 @@ pub(crate) struct Simulation<M: PeerManager> {
     messages_delivered: u64,
     trace: TraceHash,
     behind_since: Option<SimTime>,
+    eclipsed_since: Option<SimTime>,
     nodes: Vec<SimNode>,
     addr_to_node: std::collections::BTreeMap<std::net::SocketAddr, usize>,
     connections: std::collections::BTreeMap<PeerId, LiveConnection>,
     address_groups:
-        std::collections::BTreeSet<(crate::addrman::NetGroup, crate::addrman::NetGroup)>,
+        std::collections::BTreeSet<(crate::netgroup::NetGroup, crate::netgroup::NetGroup)>,
     queue: std::collections::BinaryHeap<std::cmp::Reverse<ScheduledEvent>>,
     manager: M,
 }
@@ -644,6 +649,7 @@ impl<M: PeerManager> Simulation<M> {
             messages_delivered: 0,
             trace: TraceHash::new(seed),
             behind_since: None,
+            eclipsed_since: None,
             nodes,
             addr_to_node,
             connections: std::collections::BTreeMap::new(),
@@ -722,7 +728,7 @@ impl<M: PeerManager> Simulation<M> {
                     self.messages_delivered = self.messages_delivered.saturating_add(1);
                     if let SimMessage::Addr(batch) = message {
                         assert!(conn.node_index < self.nodes.len());
-                        let source = crate::addrman::DefaultGroupMapper
+                        let source = crate::netgroup::NetGroupManager::disabled()
                             .group(self.nodes[conn.node_index].addr.ip());
                         self.address_groups.insert((batch.group(), source));
                     }
@@ -935,7 +941,7 @@ impl<M: PeerManager> Simulation<M> {
             return Ok(());
         }
         match node.behavior {
-            NodeBehavior::Honest => {
+            NodeBehavior::Honest | NodeBehavior::Sybil => {
                 let reply = match message {
                     SimMessage::GetHeaders { from_height } => {
                         let delta = node.chain_height.saturating_sub(from_height);
@@ -1167,6 +1173,40 @@ impl<M: PeerManager> Simulation<M> {
             }
         }
 
+        let hostile_groups: std::collections::BTreeSet<NetGroup> = self
+            .nodes
+            .iter()
+            .filter(|node| node.behavior != NodeBehavior::Honest && node.reachable)
+            .map(|node| node.group)
+            .collect();
+        let clean_honest = self.nodes.iter().any(|node| {
+            node.behavior == NodeBehavior::Honest
+                && node.reachable
+                && !hostile_groups.contains(&node.group)
+        });
+        let honest_outbound = snapshot.peers.iter().any(|peer| {
+            peer.role.is_automatic_outbound()
+                && self.connections.get(&peer.peer).is_some_and(|conn| {
+                    assert!(conn.node_index < self.nodes.len());
+                    self.nodes[conn.node_index].behavior == NodeBehavior::Honest
+                })
+        });
+        let limit = self.config.bounds.max_automatic_outbound;
+        if clean_honest && hostile_groups.len() < limit && !honest_outbound {
+            let since = *self.eclipsed_since.get_or_insert(self.now);
+            assert!(since <= self.now);
+            let eclipsed_for = self.now.saturating_sub(since);
+            if eclipsed_for > self.config.liveness_bound {
+                return Err(SimError::Invariant(InvariantViolation::Eclipsed {
+                    hostile_groups: hostile_groups.len(),
+                    limit,
+                    eclipsed_for,
+                }));
+            }
+        } else {
+            self.eclipsed_since = None;
+        }
+
         Ok(())
     }
 }
@@ -1283,7 +1323,7 @@ pub(crate) struct SkeletonPeerManager {
     peer_timeout: SimDuration,
     poll_interval: SimDuration,
     peers: std::collections::BTreeMap<PeerId, ActivePeer>,
-    addresses: crate::addrman::AddrMan<crate::addrman::DefaultGroupMapper>,
+    addresses: crate::addrman::AddrMan<crate::netgroup::NetGroupManager>,
     best_tip_height: u64,
     next_ping_nonce: u64,
 }
@@ -1301,7 +1341,7 @@ impl SkeletonPeerManager {
             addresses: crate::addrman::AddrMan::new(
                 [0; 32],
                 ADDR_NETWORK,
-                crate::addrman::DefaultGroupMapper,
+                crate::netgroup::NetGroupManager::disabled(),
             ),
             best_tip_height: 0,
             next_ping_nonce: 1,
@@ -1310,8 +1350,11 @@ impl SkeletonPeerManager {
 
     pub(crate) fn with_address_key(mut self, key: [u8; 32]) -> Self {
         assert_eq!(self.addresses.len(), 0);
-        self.addresses =
-            crate::addrman::AddrMan::new(key, ADDR_NETWORK, crate::addrman::DefaultGroupMapper);
+        self.addresses = crate::addrman::AddrMan::new(
+            key,
+            ADDR_NETWORK,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
         self
     }
 
@@ -1438,9 +1481,9 @@ impl SkeletonPeerManager {
                             .checked_add(accepted)
                             .expect("accepted addresses overflow");
                         let source = active.addr.ip();
-                        for &address in received.accepted() {
+                        for &entry in received.accepted() {
                             self.addresses.add(
-                                address,
+                                entry.addr,
                                 0,
                                 now.as_secs(),
                                 source,
@@ -1621,6 +1664,10 @@ pub(crate) mod fuzz {
 
     const FUZZ_NODES_MAX: usize = 32;
     const FUZZ_STEPS_MAX: u64 = 256;
+    const FUZZ_SYBIL_ASNS_MAX: u8 = 4;
+    const FUZZ_SYBIL_ASN_FIRST: u32 = 64_512;
+
+    const _: () = assert!(FUZZ_SYBIL_ASN_FIRST > u8::MAX as u32);
 
     pub fn simulator(data: &[u8]) {
         if data.len() < 12 {
@@ -1635,7 +1682,6 @@ pub(crate) mod fuzz {
         let latency_max_ms = latency_min_ms.saturating_add(u64::from(data[11]));
 
         let mut nodes = Vec::with_capacity(node_count);
-        let mut candidates = Vec::with_capacity(node_count);
         let mut cursor = 12_usize;
 
         for index in 0..node_count {
@@ -1669,7 +1715,6 @@ pub(crate) mod fuzz {
                 reachable,
                 initial_height,
             });
-            candidates.push(super::CandidatePeer { addr, group });
         }
 
         let drop_bps = u16::from(data.get(cursor).copied().unwrap_or(0)) * 40;
@@ -1681,12 +1726,32 @@ pub(crate) mod fuzz {
         let drop_peer_id = u64::from(data.get(cursor).copied().unwrap_or(1));
         cursor = cursor.saturating_add(1);
         let flood_mask = data.get(cursor).copied().unwrap_or(0);
+        cursor = cursor.saturating_add(1);
+        let sybil_count = usize::from(data.get(cursor).copied().unwrap_or(0)) % (nodes.len() + 1);
+        cursor = cursor.saturating_add(1);
+        let sybil_asns = data.get(cursor).copied().unwrap_or(0) % FUZZ_SYBIL_ASNS_MAX + 1;
 
         for (index, node) in nodes.iter_mut().enumerate().take(u8::BITS as usize) {
             if flood_mask & (1 << index) != 0 {
                 node.behavior = super::NodeBehavior::AddrFlood;
             }
         }
+        assert!(sybil_count <= nodes.len());
+        let first_sybil = nodes.len() - sybil_count;
+        let sybil_groups = (FUZZ_SYBIL_ASN_FIRST..FUZZ_SYBIL_ASN_FIRST + u32::from(sybil_asns))
+            .map(super::NetGroup::Asn)
+            .cycle();
+        for (node, group) in nodes.iter_mut().skip(first_sybil).zip(sybil_groups) {
+            node.behavior = super::NodeBehavior::Sybil;
+            node.group = group;
+        }
+        let candidates: Vec<_> = nodes
+            .iter()
+            .map(|node| super::CandidatePeer {
+                addr: node.addr,
+                group: node.group,
+            })
+            .collect();
 
         let toggle_addr = nodes[toggle_index].addr;
         let toggle_target = !nodes[toggle_index].reachable;
@@ -1747,9 +1812,10 @@ pub(crate) mod fuzz {
                 assert!(outcome.messages_delivered <= outcome.steps);
             }
             Err(super::SimError::EventQueueFull) => {}
-            Err(super::SimError::Invariant(super::InvariantViolation::HonestTipStale {
-                ..
-            })) => {}
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::HonestTipStale { .. }
+                | super::InvariantViolation::Eclipsed { .. },
+            )) => {}
             Err(super::SimError::Invariant(violation)) => {
                 panic!("safety invariant violated: {violation:?}");
             }
@@ -1778,6 +1844,10 @@ pub(crate) mod fuzz {
             (
                 "addr-flood",
                 include_bytes!("../fuzz/corpus/simulator/addr-flood").as_slice(),
+            ),
+            (
+                "sybil-few-ases",
+                include_bytes!("../fuzz/corpus/simulator/sybil-few-ases").as_slice(),
             ),
         ];
 
@@ -3746,8 +3816,12 @@ mod tests {
             let mut bucket = crate::addr_relay::AddrBucket::getaddr_sent(0);
             let received = bucket.receive(&message, 0).unwrap();
             assert_eq!(
-                received.accepted(),
-                &[v4(23, 1, 255, 255), v4(23, 1, 0, 0), v4(23, 1, 0, 1)]
+                received
+                    .accepted()
+                    .iter()
+                    .map(|entry| entry.addr)
+                    .collect::<Vec<_>>(),
+                [v4(23, 1, 255, 255), v4(23, 1, 0, 0), v4(23, 1, 0, 1)]
             );
             assert_eq!(received.rate_limited(), 0);
 
@@ -3771,7 +3845,7 @@ mod tests {
             );
             assert_eq!(
                 batch.group(),
-                crate::addrman::NetGroup::Ipv4Prefix16([23, 1])
+                crate::netgroup::NetGroup::Ipv4Prefix16([23, 1])
             );
         }
     }
@@ -4173,5 +4247,263 @@ mod tests {
                 super::InvariantViolation::TooManyNewAddresses { count: 1, limit: 0 }
             ))
         );
+    }
+
+    const SYBIL_ASNS: [u32; 3] = [64_500, 64_501, 64_502];
+
+    fn sybil_fleet(count: u8) -> Vec<super::SimNodeConfig> {
+        (0..count)
+            .zip(SYBIL_ASNS.iter().cycle())
+            .map(|(index, &asn)| super::SimNodeConfig {
+                addr: v4(44, index, 0, 1),
+                group: super::NetGroup::Asn(asn),
+                behavior: super::NodeBehavior::Sybil,
+                reachable: true,
+                initial_height: 5,
+            })
+            .collect()
+    }
+
+    fn honest_node(octet: u8, asn: u32, height: u64) -> super::SimNodeConfig {
+        super::SimNodeConfig {
+            addr: addr(octet),
+            group: super::NetGroup::Asn(asn),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: height,
+        }
+    }
+
+    fn candidates_of(nodes: &[super::SimNodeConfig]) -> Vec<super::CandidatePeer> {
+        nodes
+            .iter()
+            .map(|node| super::CandidatePeer {
+                addr: node.addr,
+                group: node.group,
+            })
+            .collect()
+    }
+
+    fn automatic_by_behavior(
+        sim: &super::Simulation<super::SkeletonPeerManager>,
+        behavior: super::NodeBehavior,
+    ) -> usize {
+        sim.manager()
+            .snapshot()
+            .peers
+            .iter()
+            .filter(|peer| {
+                peer.role.is_automatic_outbound()
+                    && sim.nodes[sim.connections[&peer.peer].node_index].behavior == behavior
+            })
+            .count()
+    }
+
+    #[test]
+    fn sybils_in_few_ases_take_one_slot_per_as_and_leave_honest_peers() {
+        let mut nodes = sybil_fleet(240);
+        for (octet, asn) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+            nodes.push(honest_node(octet, asn, 5));
+        }
+        let candidates = candidates_of(&nodes);
+        let config = base_config(nodes);
+        let mgr = super::SkeletonPeerManager::new(candidates, super::OUTBOUND_AUTOMATIC_MAX);
+        let mut sim = super::Simulation::new(181, config, mgr).unwrap();
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(6)),
+                1_000_000,
+            )
+            .unwrap();
+
+        assert!(outcome.best_tip_height >= 40);
+        assert_eq!(
+            automatic_by_behavior(&sim, super::NodeBehavior::Sybil),
+            SYBIL_ASNS.len()
+        );
+        assert_eq!(automatic_by_behavior(&sim, super::NodeBehavior::Honest), 4);
+    }
+
+    #[test]
+    fn sybils_answer_pings_and_headers_but_never_mine() {
+        let nodes = sybil_fleet(1);
+        let candidates = candidates_of(&nodes);
+        let mut config = base_config(nodes);
+        config.block_interval = Some(super::SimDuration::from_secs(30));
+        let mgr = super::SkeletonPeerManager::new(candidates, 1);
+        let mut sim = super::Simulation::new(7, config, mgr).unwrap();
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(10)),
+                1_000_000,
+            )
+            .unwrap();
+
+        let peers: Vec<_> = sim
+            .manager()
+            .snapshot()
+            .peers
+            .iter()
+            .map(|peer| peer.peer.get())
+            .collect();
+        assert_eq!(peers, vec![1]);
+        assert_eq!(outcome.best_tip_height, 5);
+        assert_eq!(sim.nodes[0].chain_height, 5);
+    }
+
+    fn eclipse_run(
+        nodes: Vec<super::SimNodeConfig>,
+        candidates: Vec<super::CandidatePeer>,
+        manual: Vec<std::net::SocketAddr>,
+        slots: usize,
+        until: super::SimDuration,
+    ) -> Result<super::SimOutcome, super::SimError> {
+        let mut config = base_config(nodes);
+        config.block_interval = None;
+        config.bounds.max_automatic_outbound = slots;
+        let mgr = super::SkeletonPeerManager::new(candidates, slots).with_manual_peers(manual);
+        let mut sim = super::Simulation::new(5, config, mgr).unwrap();
+        sim.run_until(super::SimTime::ZERO.saturating_add(until), 1_000_000)
+    }
+
+    #[test]
+    fn eclipse_invariant_fires_when_only_sybils_hold_the_automatic_slots() {
+        let sybils = sybil_fleet(30);
+        let mut nodes = sybils.clone();
+        nodes.push(honest_node(1, 1, 5));
+        let honest = addr(1);
+
+        match violation(eclipse_run(
+            nodes.clone(),
+            candidates_of(&sybils),
+            vec![honest],
+            super::OUTBOUND_AUTOMATIC_MAX,
+            super::SimDuration::from_mins(10),
+        )) {
+            super::InvariantViolation::Eclipsed {
+                hostile_groups,
+                limit,
+                eclipsed_for,
+            } => {
+                assert_eq!(hostile_groups, SYBIL_ASNS.len());
+                assert_eq!(limit, super::OUTBOUND_AUTOMATIC_MAX);
+                assert!(eclipsed_for > super::SimDuration::from_mins(5));
+                assert!(eclipsed_for <= super::SimDuration::from_secs(301));
+            }
+            other => panic!("expected Eclipsed, got {other:?}"),
+        }
+        assert!(
+            eclipse_run(
+                nodes.clone(),
+                candidates_of(&sybils),
+                Vec::new(),
+                super::OUTBOUND_AUTOMATIC_MAX,
+                super::SimDuration::from_secs(301),
+            )
+            .is_ok()
+        );
+        assert!(
+            eclipse_run(
+                nodes.clone(),
+                candidates_of(&nodes),
+                Vec::new(),
+                super::OUTBOUND_AUTOMATIC_MAX,
+                super::SimDuration::from_mins(10),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            violation(eclipse_run(
+                nodes.clone(),
+                candidates_of(&sybils),
+                Vec::new(),
+                SYBIL_ASNS.len() + 1,
+                super::SimDuration::from_mins(10),
+            )),
+            super::InvariantViolation::Eclipsed { limit: 4, .. }
+        ));
+        assert!(
+            eclipse_run(
+                nodes,
+                candidates_of(&sybils),
+                Vec::new(),
+                SYBIL_ASNS.len(),
+                super::SimDuration::from_mins(10),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn eclipse_invariant_skips_an_honest_node_inside_a_hostile_group_or_offline() {
+        let sybils = sybil_fleet(30);
+        let mut shared = sybils.clone();
+        shared.push(honest_node(1, SYBIL_ASNS[0], 5));
+        assert!(
+            eclipse_run(
+                shared,
+                candidates_of(&sybils),
+                Vec::new(),
+                super::OUTBOUND_AUTOMATIC_MAX,
+                super::SimDuration::from_mins(10),
+            )
+            .is_ok()
+        );
+
+        let mut offline = sybils.clone();
+        offline.push(super::SimNodeConfig {
+            reachable: false,
+            ..honest_node(1, 1, 5)
+        });
+        assert!(
+            eclipse_run(
+                offline,
+                candidates_of(&sybils),
+                Vec::new(),
+                super::OUTBOUND_AUTOMATIC_MAX,
+                super::SimDuration::from_mins(10),
+            )
+            .is_ok()
+        );
+
+        let mut sybil_offline = sybil_fleet(1);
+        sybil_offline[0].reachable = false;
+        sybil_offline.push(super::SimNodeConfig {
+            group: super::NetGroup::Asn(SYBIL_ASNS[0]),
+            ..honest_node(1, 1, 0)
+        });
+        assert!(matches!(
+            violation(eclipse_run(
+                sybil_offline,
+                Vec::new(),
+                Vec::new(),
+                1,
+                super::SimDuration::from_mins(10),
+            )),
+            super::InvariantViolation::Eclipsed {
+                hostile_groups: 0,
+                limit: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn eclipse_timer_restarts_when_the_honest_node_goes_offline() {
+        let sybils = sybil_fleet(30);
+        let mut nodes = sybils.clone();
+        nodes.push(honest_node(1, 1, 5));
+        let mut config = base_config(nodes);
+        config.block_interval = None;
+        let mgr = super::SkeletonPeerManager::new(candidates_of(&sybils), 10);
+        let mut sim = super::Simulation::new(5, config, mgr).unwrap();
+        let at = |mins| super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(mins));
+        sim.schedule_reachability(at(4), addr(1), false).unwrap();
+        sim.schedule_reachability(at(6), addr(1), true).unwrap();
+        assert!(sim.run_until(at(10), 1_000_000).is_ok());
+        assert!(matches!(
+            violation(sim.run_until(at(12), 1_000_000)),
+            super::InvariantViolation::Eclipsed { .. }
+        ));
     }
 }
