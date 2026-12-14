@@ -38,6 +38,12 @@ impl std::fmt::Display for OpenChainError {
 
 impl std::error::Error for OpenChainError {}
 
+#[derive(Debug)]
+pub enum OpenChainProgressError<E> {
+    Open(OpenChainError),
+    Progress(E),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainCallError {
     Closed,
@@ -257,22 +263,51 @@ impl ChainOwner {
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainError> {
+        match ChainOwner::open_with_nursery_bytes_and_progress(
+            network,
+            dir,
+            clock,
+            assume_valid,
+            nursery_bytes_budget,
+            script_pool,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .await
+        {
+            Ok(opened) => Ok(opened),
+            Err(OpenChainProgressError::Open(error)) => Err(error),
+            Err(OpenChainProgressError::Progress(never)) => match never {},
+        }
+    }
+
+    pub async fn open_with_nursery_bytes_and_progress<E: Send + 'static>(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        script_pool: crate::script_pool::ScriptPool,
+        mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
+    ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
-                let opened = crate::storage::PosixStorage::open(&dir).and_then(|storage| {
-                    crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
-                        network,
-                        Box::new(storage),
-                        clock,
-                        crate::pow::chain_work_min(network),
-                        assume_valid,
-                        nursery_bytes_budget,
-                        script_pool,
-                    )
-                });
+                let opened = crate::storage::PosixStorage::open(&dir)
+                    .map_err(crate::chain::OpenProgressError::Open)
+                    .and_then(|storage| {
+                        crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
+                            network,
+                            Box::new(storage),
+                            clock,
+                            crate::pow::chain_work_min(network),
+                            assume_valid,
+                            nursery_bytes_budget,
+                            script_pool,
+                            &mut on_migration,
+                        )
+                    });
                 match opened {
                     Ok(mut inner) => {
                         let initial = inner.snapshot();
@@ -288,17 +323,21 @@ impl ChainOwner {
                     }
                 }
             })
-            .map_err(OpenChainError::Spawn)?;
+            .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let snapshot_rx = match open_rx.await {
             Ok(Ok(snapshot_rx)) => snapshot_rx,
-            Ok(Err(error)) => {
+            Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
                 let _ = join.join();
-                return Err(OpenChainError::Open(error));
+                return Err(OpenChainProgressError::Open(OpenChainError::Open(error)));
+            }
+            Ok(Err(crate::chain::OpenProgressError::Progress(error))) => {
+                let _ = join.join();
+                return Err(OpenChainProgressError::Progress(error));
             }
             Err(_) => {
                 let _ = join.join();
-                return Err(OpenChainError::ChannelClosed);
+                return Err(OpenChainProgressError::Open(OpenChainError::ChannelClosed));
             }
         };
         let handle = ChainHandle {
