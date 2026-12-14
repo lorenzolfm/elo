@@ -1047,7 +1047,7 @@ async fn step_consumer_async_inner(
         let mut slice_blocks = 0usize;
         let mut slice_bytes = 0usize;
 
-        while remaining > 0 {
+        loop {
             let start_height = pending_tip.height + 1;
             let end_height =
                 committed_height.min(start_height.saturating_sub(1).saturating_add(remaining));
@@ -1073,7 +1073,7 @@ async fn step_consumer_async_inner(
                     yield_now().await;
                     slice_blocks = 0;
                     slice_bytes = 0;
-                    while chain.is_commit_in_flight() {
+                    loop {
                         let generation = chain.change_generation();
                         if !chain.is_commit_in_flight() {
                             break;
@@ -3440,6 +3440,217 @@ mod tests {
         assert_eq!(
             chain.read_block_filter(25).unwrap().unwrap().block_hash,
             fork_blocks.last().unwrap().header.hash()
+        );
+    }
+
+    #[test]
+    fn step_consumer_async_honors_batch_max_from_genesis_and_exact_slice_polls() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=10 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51, height as u8],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+
+        let (polls_first, outcome_first) = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 5));
+            let mut polls = 0usize;
+            loop {
+                polls += 1;
+                if let std::task::Poll::Ready(res) = fut.as_mut().poll(&mut ctx) {
+                    break (polls, res);
+                }
+            }
+        };
+        assert_eq!(
+            outcome_first,
+            Ok(super::StepOutcome::Advanced { height: 4 })
+        );
+        assert_eq!(polls_first, 1);
+
+        let (polls_second, outcome_second) = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 6));
+            let mut polls = 0usize;
+            loop {
+                polls += 1;
+                if let std::task::Poll::Ready(res) = fut.as_mut().poll(&mut ctx) {
+                    break (polls, res);
+                }
+            }
+        };
+        assert_eq!(
+            outcome_second,
+            Ok(super::StepOutcome::Advanced { height: 10 })
+        );
+        assert_eq!(polls_second, 2);
+    }
+
+    #[test]
+    fn step_consumer_async_yields_on_slice_bytes_max_and_resets_counter() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=4 {
+            let script_pubkey = if height <= 2 {
+                let mut script = vec![0x6a];
+                script.resize(600_000, height as u8);
+                script
+            } else {
+                vec![0x51, height as u8]
+            };
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey,
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        let genesis_outcome = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 1));
+            match fut.as_mut().poll(&mut ctx) {
+                std::task::Poll::Ready(res) => res,
+                std::task::Poll::Pending => panic!("genesis-only step must not yield"),
+            }
+        };
+        assert_eq!(
+            genesis_outcome,
+            Ok(super::StepOutcome::Advanced { height: 0 })
+        );
+
+        let (polls, outcome) = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 8));
+            let mut polls = 0usize;
+            loop {
+                polls += 1;
+                if let std::task::Poll::Ready(res) = fut.as_mut().poll(&mut ctx) {
+                    break (polls, res);
+                }
+            }
+        };
+        assert_eq!(outcome, Ok(super::StepOutcome::Advanced { height: 4 }));
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn step_consumer_async_reloads_metas_on_mid_batch_change_and_caps_remaining() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=8 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51, height as u8],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        let genesis_outcome = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 1));
+            match fut.as_mut().poll(&mut ctx) {
+                std::task::Poll::Ready(res) => res,
+                std::task::Poll::Pending => panic!("genesis-only step must not yield"),
+            }
+        };
+        assert_eq!(
+            genesis_outcome,
+            Ok(super::StepOutcome::Advanced { height: 0 })
+        );
+
+        let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 8));
+        assert!(fut.as_mut().poll(&mut ctx).is_pending());
+
+        let mut fork_prev = blocks[3].header;
+        let mut fork_blocks = Vec::new();
+        for height in 5..=12 {
+            let cb = make_coinbase(
+                height,
+                700 + height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x52, height as u8, 0xaa],
+                }],
+            );
+            let block = mine_block(fork_prev, cb, Vec::new());
+            fork_prev = block.header;
+            fork_blocks.push(block);
+        }
+        let fork_headers: Vec<_> = fork_blocks.iter().map(|block| block.header).collect();
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let checked_fork: Vec<_> = fork_blocks
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| checked_block(&chain, 5 + offset, block))
+            .collect();
+        let (first, rest) = checked_fork.split_first().unwrap();
+        let rest_refs: Vec<_> = rest.iter().collect();
+        chain.connect_blocks(first, &rest_refs).unwrap();
+        chain.flush().unwrap();
+
+        let outcome = loop {
+            if let std::task::Poll::Ready(res) = fut.as_mut().poll(&mut ctx) {
+                break res;
+            }
+        };
+        assert_eq!(outcome, Ok(super::StepOutcome::Advanced { height: 8 }));
+        assert_eq!(
+            chain.read_block_filter(8).unwrap().unwrap().block_hash,
+            fork_blocks[3].header.hash()
         );
     }
 }

@@ -7231,19 +7231,13 @@ impl HeaderStore {
 
         let tail_start = start_idx.max(full_count).min(committed);
         let tail_end = end_excl.max(full_count).min(committed);
-        if tail_start < tail_end {
-            out.extend_from_slice(
-                &self.block_meta_tail[tail_start - full_count..tail_end - full_count],
-            );
-        }
+        out.extend_from_slice(
+            &self.block_meta_tail[tail_start - full_count..tail_end - full_count],
+        );
 
         let staged_start = start_idx.max(committed);
         let staged_end = end_excl.max(committed);
-        if staged_start < staged_end {
-            out.extend_from_slice(
-                &self.staged.metas[staged_start - committed..staged_end - committed],
-            );
-        }
+        out.extend_from_slice(&self.staged.metas[staged_start - committed..staged_end - committed]);
 
         assert_eq!(out.len(), total);
         Ok(out)
@@ -18314,6 +18308,18 @@ mod tests {
 
         shared
             .disk()
+            .set_fail_at(0, std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            store.block_metas_in_range(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                std::num::NonZeroUsize::new(total).unwrap(),
+            ),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        shared.disk().clear_fail();
+
+        shared
+            .disk()
             .corrupt_bit(super::FileId::BlockMeta, super::SECTOR_SIZE + 10, 0);
         assert_eq!(
             store.block_metas_in_range(
@@ -20136,16 +20142,64 @@ mod tests {
         let mut s2 = super::Sector::ZERO;
         s2.as_bytes_mut().fill(0x44);
 
+        let mut u0 = super::Sector::ZERO;
+        u0.as_bytes_mut().fill(0x55);
+        let mut u1 = super::Sector::ZERO;
+        u1.as_bytes_mut().fill(0x66);
+        let mut f0 = super::Sector::ZERO;
+        f0.as_bytes_mut().fill(0x77);
+        let mut f1 = super::Sector::ZERO;
+        f1.as_bytes_mut().fill(0x88);
+
         super::Storage::write_sectors(&mut posix, super::FileId::BlockSegment(0), 0, &[s0])
             .unwrap();
         super::Storage::write_sectors(&mut posix, super::FileId::BlockSegment(1), 0, &[s1a, s1b])
             .unwrap();
         super::Storage::write_sectors(&mut posix, super::FileId::BlockSegment(2), 0, &[s2])
             .unwrap();
+        super::Storage::write_sectors(&mut posix, super::FileId::UndoSegment(0), 0, &[u0]).unwrap();
+        super::Storage::write_sectors(&mut posix, super::FileId::UndoSegment(1), 0, &[u1]).unwrap();
+        super::Storage::write_sectors(&mut posix, super::FileId::FilterSegment(0), 0, &[f0])
+            .unwrap();
+        super::Storage::write_sectors(&mut posix, super::FileId::FilterSegment(1), 0, &[f1])
+            .unwrap();
 
         let mut buf = [super::Sector::ZERO; 1];
         super::Storage::read_sectors(&posix, super::FileId::BlockSegment(0), 0, &mut buf).unwrap();
         assert_eq!(buf[0], s0);
+        super::Storage::read_sectors(&posix, super::FileId::UndoSegment(0), 0, &mut buf).unwrap();
+        assert_eq!(buf[0], u0);
+        super::Storage::read_sectors(&posix, super::FileId::FilterSegment(0), 0, &mut buf).unwrap();
+        assert_eq!(buf[0], f0);
+        {
+            let cache = posix.lock_cached_read_segments();
+            assert_eq!(
+                cache[super::SegmentKind::Block.index()]
+                    .as_ref()
+                    .map(|entry| entry.segment),
+                Some(0)
+            );
+            assert_eq!(
+                cache[super::SegmentKind::Undo.index()]
+                    .as_ref()
+                    .map(|entry| entry.segment),
+                Some(0)
+            );
+            assert_eq!(
+                cache[super::SegmentKind::Filter.index()]
+                    .as_ref()
+                    .map(|entry| entry.segment),
+                Some(0)
+            );
+        }
+
+        std::fs::remove_file(posix.segment_path(super::SegmentKind::Block, 0)).unwrap();
+        buf[0] = super::Sector::ZERO;
+        super::Storage::read_sectors(&posix, super::FileId::BlockSegment(0), 0, &mut buf).unwrap();
+        assert_eq!(buf[0], s0);
+
+        super::Storage::write_sectors(&mut posix, super::FileId::BlockSegment(2), 0, &[s2])
+            .unwrap();
         {
             let cache = posix.lock_cached_read_segments();
             assert_eq!(
@@ -20155,12 +20209,20 @@ mod tests {
                 Some(0)
             );
         }
-        buf[0] = super::Sector::ZERO;
-        super::Storage::read_sectors(&posix, super::FileId::BlockSegment(0), 0, &mut buf).unwrap();
-        assert_eq!(buf[0], s0);
 
         super::Storage::read_sectors(&posix, super::FileId::BlockSegment(1), 1, &mut buf).unwrap();
         assert_eq!(buf[0], s1b);
+        {
+            let cache = posix.lock_cached_read_segments();
+            assert_eq!(
+                cache[super::SegmentKind::Block.index()]
+                    .as_ref()
+                    .map(|entry| entry.segment),
+                Some(1)
+            );
+        }
+
+        super::Storage::remove_segments_above(&mut posix, super::SegmentKind::Block, 2).unwrap();
         {
             let cache = posix.lock_cached_read_segments();
             assert_eq!(
