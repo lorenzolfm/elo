@@ -1,4 +1,4 @@
-use crate::serialize::{Decode, Encode};
+use crate::serialize::{Decode, Encode, read_compact_u64, write_compact_u64};
 use bitcoin_hashes::HashEngine;
 
 const _: () = assert!(usize::BITS >= u32::BITS);
@@ -295,75 +295,19 @@ impl std::fmt::Display for SnapshotError {
 
 impl std::error::Error for SnapshotError {}
 
-fn write_compact_size_u64(out: &mut Vec<u8>, value: u64) {
-    let start = out.len();
-    match value {
-        0..0xfd => {
-            out.push(u8::try_from(value).expect("value fits in u8"));
-            assert_eq!(out.len() - start, 1);
-        }
-        0xfd..=0xffff => {
-            out.push(0xfd);
-            u16::try_from(value).expect("value fits in u16").encode(out);
-            assert_eq!(out.len() - start, 3);
-        }
-        0x1_0000..=0xffff_ffff => {
-            out.push(0xfe);
-            u32::try_from(value).expect("value fits in u32").encode(out);
-            assert_eq!(out.len() - start, 5);
-        }
-        _ => {
-            out.push(0xff);
-            value.encode(out);
-            assert_eq!(out.len() - start, 9);
-        }
-    }
-}
-
-enum CompactSizeReadError {
-    UnexpectedEnd,
-    NonCanonical,
-}
-
-fn read_compact_size_u64(input: &mut &[u8]) -> Result<u64, CompactSizeReadError> {
-    let start_len = input.len();
-    let prefix = u8::decode(input).map_err(|_| CompactSizeReadError::UnexpectedEnd)?;
-    let (value, value_min) = match prefix {
-        0xfd => (
-            u64::from(u16::decode(input).map_err(|_| CompactSizeReadError::UnexpectedEnd)?),
-            0xfd,
-        ),
-        0xfe => (
-            u64::from(u32::decode(input).map_err(|_| CompactSizeReadError::UnexpectedEnd)?),
-            0x1_0000,
-        ),
-        0xff => (
-            u64::decode(input).map_err(|_| CompactSizeReadError::UnexpectedEnd)?,
-            0x1_0000_0000,
-        ),
-        byte => (u64::from(byte), 0),
-    };
-    let consumed = start_len - input.len();
-    assert!(matches!(consumed, 1 | 3 | 5 | 9));
-    if value < value_min {
-        Err(CompactSizeReadError::NonCanonical)
-    } else {
-        assert!(value >= value_min);
-        Ok(value)
-    }
-}
-
-fn map_compact_size_elias_fano(error: CompactSizeReadError) -> EliasFanoError {
+fn map_compact_size_elias_fano(error: crate::serialize::Error) -> EliasFanoError {
     match error {
-        CompactSizeReadError::UnexpectedEnd => EliasFanoError::UnexpectedEnd,
-        CompactSizeReadError::NonCanonical => EliasFanoError::NonCanonicalCompactSize,
+        crate::serialize::Error::UnexpectedEnd => EliasFanoError::UnexpectedEnd,
+        crate::serialize::Error::NonCanonicalCompactSize => EliasFanoError::NonCanonicalCompactSize,
+        _ => unreachable!("read_compact_u64 only returns UnexpectedEnd or NonCanonicalCompactSize"),
     }
 }
 
-fn map_compact_size_snapshot(error: CompactSizeReadError) -> SnapshotError {
+fn map_compact_size_snapshot(error: crate::serialize::Error) -> SnapshotError {
     match error {
-        CompactSizeReadError::UnexpectedEnd => SnapshotError::UnexpectedEnd,
-        CompactSizeReadError::NonCanonical => SnapshotError::NonCanonicalCompactSize,
+        crate::serialize::Error::UnexpectedEnd => SnapshotError::UnexpectedEnd,
+        crate::serialize::Error::NonCanonicalCompactSize => SnapshotError::NonCanonicalCompactSize,
+        _ => unreachable!("read_compact_u64 only returns UnexpectedEnd or NonCanonicalCompactSize"),
     }
 }
 
@@ -565,17 +509,17 @@ impl EliasFano {
             return;
         };
         assert!(!inner.high_bits.is_empty());
-        write_compact_size_u64(
+        write_compact_u64(
             out,
             u64::try_from(inner.count.get()).expect("usize fits in u64"),
         );
-        write_compact_size_u64(out, inner.max_value);
+        write_compact_u64(out, inner.max_value);
         out.extend_from_slice(&inner.low_bits);
         out.extend_from_slice(&inner.high_bits);
     }
 
     pub fn decode(input: &mut &[u8]) -> Result<EliasFano, EliasFanoError> {
-        let count_u64 = read_compact_size_u64(input).map_err(map_compact_size_elias_fano)?;
+        let count_u64 = read_compact_u64(input).map_err(map_compact_size_elias_fano)?;
         if count_u64 == 0 {
             return Ok(EliasFano::empty());
         }
@@ -584,7 +528,7 @@ impl EliasFano {
         }
         let count = usize::try_from(count_u64).expect("bounded count fits in usize");
         let count_nz = std::num::NonZeroUsize::new(count).expect("count is nonzero");
-        let max_value = read_compact_size_u64(input).map_err(map_compact_size_elias_fano)?;
+        let max_value = read_compact_u64(input).map_err(map_compact_size_elias_fano)?;
         let layout = elias_fano_bit_layouts(count, max_value);
         let low_byte_len = layout.low_bit_count.div_ceil(8);
         let high_byte_len = layout.high_bit_count.div_ceil(8);
@@ -1840,11 +1784,11 @@ pub(crate) fn encode_snapshot(
         assert!(!group.is_empty());
         let txid = group[0].txid;
         txid.encode(out);
-        write_compact_size_u64(out, u64::try_from(group.len()).expect("usize fits in u64"));
+        write_compact_u64(out, u64::try_from(group.len()).expect("usize fits in u64"));
         for coin in group {
             assert_eq!(coin.txid, txid);
             assert!(coin.height.get() <= COIN_HEIGHT_MAX);
-            write_compact_size_u64(out, u64::from(coin.vout));
+            write_compact_u64(out, u64::from(coin.vout));
             let code = (coin.height.get() << 1) + u32::from(coin.is_coinbase);
             encode_varint(out, u64::from(code));
             let compressed_amount = compress_amount(coin.amount)
@@ -1989,7 +1933,7 @@ impl<'a> SnapshotReader<'a> {
             return Err(SnapshotError::UnsortedOrDuplicateTxid);
         }
         let group_count_raw =
-            read_compact_size_u64(&mut self.input).map_err(map_compact_size_snapshot)?;
+            read_compact_u64(&mut self.input).map_err(map_compact_size_snapshot)?;
         let group_remaining =
             std::num::NonZeroU64::new(group_count_raw).ok_or(SnapshotError::EmptyTxidGroup)?;
         if group_remaining > coins_remaining {
@@ -2006,7 +1950,7 @@ impl<'a> SnapshotReader<'a> {
         coins_remaining: std::num::NonZeroU64,
     ) -> Result<(SnapshotCoin, SnapshotReaderState), SnapshotError> {
         assert!(group_remaining <= coins_remaining);
-        let vout_u64 = read_compact_size_u64(&mut self.input).map_err(map_compact_size_snapshot)?;
+        let vout_u64 = read_compact_u64(&mut self.input).map_err(map_compact_size_snapshot)?;
         let vout = u32::try_from(vout_u64).map_err(|_| SnapshotError::VoutOutOfRange(vout_u64))?;
         if let Some(prev_vout) = last_vout
             && vout_varint_order(vout, prev_vout) != std::cmp::Ordering::Greater
@@ -2079,18 +2023,18 @@ pub(crate) mod fuzz {
 
     fn check_compact_size(data: &[u8]) {
         let mut input = data;
-        if let Ok(value) = super::read_compact_size_u64(&mut input) {
+        if let Ok(value) = crate::serialize::read_compact_u64(&mut input) {
             let consumed = data.len() - input.len();
             assert!(matches!(consumed, 1 | 3 | 5 | 9));
             let mut encoded = Vec::new();
-            super::write_compact_size_u64(&mut encoded, value);
+            crate::serialize::write_compact_u64(&mut encoded, value);
             assert_eq!(encoded, &data[..consumed]);
         }
         let sample = first_u64(data);
         let mut encoded = Vec::new();
-        super::write_compact_size_u64(&mut encoded, sample);
+        crate::serialize::write_compact_u64(&mut encoded, sample);
         let mut cursor = encoded.as_slice();
-        let Ok(decoded) = super::read_compact_size_u64(&mut cursor) else {
+        let Ok(decoded) = crate::serialize::read_compact_u64(&mut cursor) else {
             panic!("written compact size must decode");
         };
         assert_eq!(decoded, sample);
@@ -2586,7 +2530,10 @@ mod tests {
         );
 
         let mut too_many = Vec::new();
-        super::write_compact_size_u64(&mut too_many, (super::ELIAS_FANO_COUNT_MAX as u64) + 1);
+        crate::serialize::write_compact_u64(
+            &mut too_many,
+            (super::ELIAS_FANO_COUNT_MAX as u64) + 1,
+        );
         assert_eq!(
             super::EliasFano::decode(&mut too_many.as_slice()),
             Err(super::EliasFanoError::CountTooLarge(
@@ -2594,7 +2541,10 @@ mod tests {
             ))
         );
         let mut too_many_two = Vec::new();
-        super::write_compact_size_u64(&mut too_many_two, (super::ELIAS_FANO_COUNT_MAX as u64) + 2);
+        crate::serialize::write_compact_u64(
+            &mut too_many_two,
+            (super::ELIAS_FANO_COUNT_MAX as u64) + 2,
+        );
         assert_eq!(
             super::EliasFano::decode(&mut too_many_two.as_slice()),
             Err(super::EliasFanoError::CountTooLarge(
@@ -3893,7 +3843,7 @@ mod tests {
             [0x05u8; 32].encode(&mut bad_vout_order);
             bad_vout_order.push(0x02);
             for vout in [first_vout, second_vout] {
-                super::write_compact_size_u64(&mut bad_vout_order, u64::from(vout));
+                crate::serialize::write_compact_u64(&mut bad_vout_order, u64::from(vout));
                 super::encode_varint(&mut bad_vout_order, 2);
                 super::encode_varint(&mut bad_vout_order, 1);
                 super::encode_varint(&mut bad_vout_order, 7);
@@ -3933,7 +3883,7 @@ mod tests {
         h1.encode(&mut vout_overflow);
         [0x05u8; 32].encode(&mut vout_overflow);
         vout_overflow.push(0x01);
-        super::write_compact_size_u64(&mut vout_overflow, u64::from(u32::MAX) + 1);
+        crate::serialize::write_compact_u64(&mut vout_overflow, u64::from(u32::MAX) + 1);
         assert_eq!(
             super::SnapshotReader::open(&vout_overflow)
                 .unwrap()
@@ -3977,7 +3927,7 @@ mod tests {
         h1.encode(&mut null_outpoint);
         [0x00u8; 32].encode(&mut null_outpoint);
         null_outpoint.push(0x01);
-        super::write_compact_size_u64(&mut null_outpoint, u64::from(u32::MAX));
+        crate::serialize::write_compact_u64(&mut null_outpoint, u64::from(u32::MAX));
         super::encode_varint(&mut null_outpoint, 2);
         super::encode_varint(&mut null_outpoint, 1);
         super::encode_varint(&mut null_outpoint, 7);
@@ -3999,6 +3949,17 @@ mod tests {
         );
         assert_eq!(truncated_reader.coins_remaining(), 1);
         assert!(truncated_reader.next().is_none());
+
+        let mut truncated_group_count = Vec::new();
+        h1.encode(&mut truncated_group_count);
+        [0x01u8; 32].encode(&mut truncated_group_count);
+        truncated_group_count.push(0xfd);
+        assert_eq!(
+            super::SnapshotReader::open(&truncated_group_count)
+                .unwrap()
+                .next_coin(),
+            Err(super::SnapshotError::UnexpectedEnd)
+        );
     }
 
     #[test]
