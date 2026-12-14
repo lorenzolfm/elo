@@ -81,7 +81,12 @@ the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4 and
 IPv6 addresses. It ignores the addresses from an anchor. It drops a peer that
 sends more than 1000 addresses in one message. It accepts 1 address each 10 s
 from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
-others. elo has no address table yet, so it only counts the addresses. When a
+others. Accepted addresses go into the address manager's New and Tried tables
+keyed by a random per-node secret key. With `--datadir`, elo persists the
+secret key and both tables in a checksummed file at
+`<path>/<network>/addrman.dat` every 15 min when modified and on a clean stop.
+A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo starts
+with an empty table and a new secret key and falls back to seeds. When a
 connection ends, elo logs the reason, waits and dials
 again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
 the next wait, up to 60 s. A connection that completes the handshake sets the
@@ -120,15 +125,13 @@ connect. So a name with many addresses, such as a DNS seed, gives a new peer
 on each dial. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-With no peer, each dial looks up one DNS seed of the network, at random, as
-`x9.<seed>`: a seed answers that name with nodes that serve each block and its
-witness data. Some seeds have no such names, so when that lookup fails or gives
-no address to dial, elo looks up the seed itself. elo takes at most 32 of its
-addresses that the internet routes to, so not this host, a private network, a
-link or a test range. A seed chose those peers, and elo trusts them as much as
-a peer that you name. A lookup that times out ends the dial at once, because
-the resolver does not answer. Regtest has no seeds, so `elo regtest` needs a
-peer.
+With no peer, elo selects peers from its address table. It queries DNS seeds
+only when the table has fewer than 1000 addresses or after 60 s with no
+connection, looking up `x9.<seed>` first (nodes serving blocks and witness
+data) and falling back to `<seed>`, taking at most 32 routable addresses into
+the table. A lookup that times out ends that seed query at once. If all DNS
+seeds fail or yield no dialable peer, elo falls back to the network's fixed
+seed addresses. Regtest has no seeds, so `elo regtest` needs a peer.
 
 With no peer and `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the address of the connected peer to `<path>/<network>/anchors.dat`. On the
@@ -145,13 +148,14 @@ logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
-script pool or index fails, its storage fails or is locked or corrupt, or the
-read or delete of `anchors.dat` at a start or its write at a stop fails. elo also
-exits with 1 when the peer that you name is on a different network (wrong
-magic), has a protocol version that is too old, or does not serve witness
-blocks: a new dial cannot change these. A seed peer with these faults gives a
-new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits
-with 2. `-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
+script pool or index fails, its storage fails or is locked or corrupt, the read
+or write of `addrman.dat` hits an I/O fault, or the read or delete of
+`anchors.dat` at a start or its write at a stop fails. elo also exits with 1
+when the peer that you name is on a different network (wrong magic), has a
+protocol version that is too old, or does not serve witness blocks: a new dial
+cannot change these. A seed peer with these faults gives a new dial. A bug
+panics: elo logs the panic and exits with 101. Bad usage exits with 2.
+`-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
 
 ## Log
 
@@ -178,6 +182,7 @@ level=info event=stop signal=SIGTERM
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
+| `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
@@ -264,7 +269,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # every CI gate: build, clippy, tests, rustfmt, no comments, CI lint, fuzz corpus
+nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, no comments, CI lint (not fuzz)
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
@@ -315,6 +320,13 @@ docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.
 elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has a handler for
 SIGTERM. So a stop ends elo at once, and the container exits with 0.
 
+CI attaches a GitHub build provenance attestation to each pushed digest. To verify a published
+image (using `:main`, `:sha-<commit>`, or `@sha256:<digest>`):
+
+```sh
+gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo
+```
+
 ## Fuzz
 
 Each target in `fuzz/fuzz_targets/` calls a function that only a build with
@@ -333,9 +345,15 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 random run, because they have no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Each commit on `main` also pushes the targets of the gate to GHCR, as
-`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`. The image runs one session of
-`fuzz/session.sh`, on at most two cores, for the seconds that you give it, up to one day. It
-needs no network and writes only to `/data`:
+`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation
+and the commit SHA in the `org.opencontainers.image.revision` label. To verify a published image:
+
+```sh
+gh attestation verify oci://ghcr.io/lorenzolfm/elo-fuzz:main --repo lorenzolfm/elo
+```
+
+The image runs one session of `fuzz/session.sh`, on at most two cores, for the seconds that you
+give it, up to one day. It needs no network and writes only to `/data`:
 
 ```sh
 nix build .#elo-fuzz-image && docker load --input result

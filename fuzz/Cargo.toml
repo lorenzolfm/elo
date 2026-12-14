@@ -103,6 +103,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "utreexo_forest"
+path = "fuzz_targets/utreexo_forest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rpc"
 path = "fuzz_targets/rpc.rs"
 test = false
