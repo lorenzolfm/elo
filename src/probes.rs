@@ -6,10 +6,6 @@ const _: () = assert!(FEELER_INTERVAL_SECS.is_multiple_of(2));
 const _: () = assert!(EXTRA_BLOCK_RELAY_INTERVAL_SECS > 0);
 const _: () = assert!(EXTRA_BLOCK_RELAY_INTERVAL_SECS.is_multiple_of(2));
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #193-#194")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeKind {
     Feeler,
@@ -36,10 +32,6 @@ struct Slot {
     peer_id: Option<u64>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to peer manager in #193-#194")
-)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProbeScheduler {
     feeler: Slot,
@@ -47,10 +39,6 @@ pub(crate) struct ProbeScheduler {
 }
 
 impl ProbeScheduler {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #193-#194")
-    )]
     pub(crate) const fn new(now_secs: u64, feeler_draw: u64, extra_block_relay_draw: u64) -> Self {
         Self {
             feeler: Slot {
@@ -66,10 +54,6 @@ impl ProbeScheduler {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #193-#194")
-    )]
     pub(crate) fn start_due(
         &mut self,
         kind: ProbeKind,
@@ -91,10 +75,6 @@ impl ProbeScheduler {
         true
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #193-#194")
-    )]
     pub(crate) fn kind_of(&self, peer_id: u64) -> Option<ProbeKind> {
         let feeler = self.feeler.peer_id == Some(peer_id);
         let extra_block_relay = self.extra_block_relay.peer_id == Some(peer_id);
@@ -108,10 +88,6 @@ impl ProbeScheduler {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired to peer manager in #193-#194")
-    )]
     pub(crate) fn on_disconnected(&mut self, peer_id: u64) {
         if let Some(kind) = self.kind_of(peer_id) {
             self.slot_mut(kind).peer_id = None;

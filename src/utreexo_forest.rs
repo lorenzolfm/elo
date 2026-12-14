@@ -1,11 +1,3 @@
-#![cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
-
 use crate::serialize::{Decode, Encode};
 
 pub(crate) const EMPTY_NODE: crate::utreexo::Hash = [0u8; 32];

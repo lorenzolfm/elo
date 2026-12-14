@@ -276,13 +276,6 @@ fn sha512_compress(state: &mut [u64; 8], block: &[u8; SHA512_BLOCK_SIZE]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 pub(crate) fn sha512_256(data: &[u8]) -> Hash {
     let mut state = SHA512_256_IV;
     let (blocks, remainder) = data.as_chunks::<SHA512_BLOCK_SIZE>();
@@ -314,13 +307,6 @@ pub(crate) fn sha512_256(data: &[u8]) -> Hash {
     digest
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 pub(crate) fn parent_hash(left: Hash, right: Hash) -> Hash {
     let mut buffer = [0u8; 64];
     buffer[..32].copy_from_slice(&left);
@@ -587,13 +573,6 @@ pub(crate) struct Proof {
     hashes: Vec<Hash>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 impl Proof {
     pub(crate) fn new(targets: Vec<u64>, hashes: Vec<Hash>) -> Result<Self, Error> {
         if targets.len() > PROOF_TARGETS_MAX {
@@ -1676,13 +1655,6 @@ pub(crate) struct BlockTtlRecord {
     ttls: Vec<LeafTtl>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 impl BlockTtlRecord {
     pub(crate) fn new(height: u32, ttls: Vec<LeafTtl>) -> Result<Self, Error> {
         if ttls.len() > BLOCK_TTLS_MAX {
