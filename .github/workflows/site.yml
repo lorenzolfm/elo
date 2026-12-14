@@ -8,16 +8,49 @@ on:
       - ".github/workflows/site.yml"
   pull_request:
     branches: [main]
-    paths:
-      - "site/**"
-      - ".github/workflows/site.yml"
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_site: ${{ steps.detect.outputs.run_site }}
+    steps:
+      - name: Checkout elo
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect site changes
+        id: detect
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME != pull_request ]]; then
+            echo "run_site=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -d '' changed < <(git -c core.quotePath=false diff --name-only -z HEAD^1 HEAD)
+          wait "$!"
+          run_site=false
+          for path in "${changed[@]}"; do
+            case "$path" in
+              site/*|.github/workflows/site.yml) run_site=true; break ;;
+            esac
+          done
+          echo "run_site=$run_site" >> "$GITHUB_OUTPUT"
+
   check:
     name: check site
+    needs: changes
+    if: ${{ needs.changes.outputs.run_site == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -54,6 +87,26 @@ jobs:
           file: site/Dockerfile
           platforms: linux/arm64
           push: false
+
+  site-required:
+    name: site
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [changes, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_SITE: ${{ needs.changes.outputs.run_site }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          case "$RUN_SITE" in
+            true) test "$CHECK_RESULT" = success ;;
+            false) test "$CHECK_RESULT" = skipped ;;
+            *) exit 1 ;;
+          esac
 
   deploy:
     name: build and deploy site
