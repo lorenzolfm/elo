@@ -155,13 +155,6 @@ pub(crate) fn write_compact_size(out: &mut Vec<u8>, value: usize) {
     assert_eq!(out.len() - start, compact_size_length(value));
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 pub(crate) const fn compact_u64_length(value: u64) -> usize {
     let length = match value {
         0..0xfd => 1,
@@ -173,13 +166,6 @@ pub(crate) const fn compact_u64_length(value: u64) -> usize {
     length
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 pub(crate) fn write_compact_u64(out: &mut Vec<u8>, value: u64) {
     let start = out.len();
     match value {

@@ -62,6 +62,13 @@ pub enum Event<'a> {
         name: &'static str,
         height: usize,
     },
+    Migrate(crate::storage::MigrationEvent),
+    ProofFailed {
+        peer: std::net::SocketAddr,
+        height: u32,
+        hash: bitcoin_hashes::sha256d::Hash,
+        reason: &'a dyn std::fmt::Display,
+    },
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -98,6 +105,8 @@ impl Event<'_> {
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
             Event::Index { .. } => "index",
+            Event::Migrate(_) => "migrate",
+            Event::ProofFailed { .. } => "proof_failed",
             Event::End { .. } => "end",
         }
     }
@@ -112,8 +121,9 @@ impl Event<'_> {
             | Event::Block { .. }
             | Event::Metrics { .. }
             | Event::Rpc { .. }
-            | Event::Index { .. } => Level::Info,
-            Event::End { .. } => Level::Warn,
+            | Event::Index { .. }
+            | Event::Migrate(_) => Level::Info,
+            Event::ProofFailed { .. } | Event::End { .. } => Level::Warn,
         }
     }
 
@@ -179,6 +189,67 @@ impl Event<'_> {
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
+            }
+            Event::Migrate(event) => match event {
+                crate::storage::MigrationEvent::Start {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "start");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Replay {
+                    from,
+                    to,
+                    height,
+                    blocks,
+                } => {
+                    line.field("phase", "replay");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("height", height);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Done {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "done");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Recover {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "recover");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+            },
+            Event::ProofFailed {
+                peer,
+                height,
+                hash,
+                reason,
+            } => {
+                line.field("peer", peer);
+                line.field("height", height);
+                line.field("hash", crate::chain::hash_display(hash));
+                line.field("reason", reason);
             }
             Event::End {
                 destination,
@@ -813,5 +884,72 @@ mod tests {
         assert!(sync_line.starts_with(
             "level=info event=sync peer=[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535 phase=redownload height="
         ));
+    }
+
+    #[test]
+    fn migrate_events_format_all_phases() {
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Start {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=start from=3 to=4 headers=105 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Replay {
+                    from: 3,
+                    to: 4,
+                    height: 50,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=replay from=3 to=4 height=50 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Done {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=done from=3 to=4 headers=105 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Recover {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=recover from=3 to=4 headers=105 blocks=105\n"
+        );
+    }
+
+    #[test]
+    fn proof_failed_event_logs_peer_height_hash_and_reason() {
+        let peer = std::net::SocketAddr::from(([198, 51, 100, 12], 8333));
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        let written = line(super::Event::ProofFailed {
+            peer,
+            height: 978_274,
+            hash,
+            reason: &"disconnected",
+        });
+        assert_eq!(
+            written,
+            format!(
+                "level=warn event=proof_failed peer=198.51.100.12:8333 height=978274 hash={} reason=disconnected\n",
+                crate::fixtures::BLOCK_1_HASH
+            )
+        );
     }
 }
