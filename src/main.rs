@@ -195,14 +195,19 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let chain = match signals
-                .unless(elo::chain::Chain::open_async_with_nursery_bytes(
-                    options.network,
-                    network_dir.clone(),
-                    clock(),
-                    options.assume_valid,
-                    storage.nursery_bytes,
-                    script_pool,
-                ))
+                .unless(
+                    elo::chain::Chain::open_async_with_nursery_bytes_and_progress(
+                        options.network,
+                        network_dir.clone(),
+                        clock(),
+                        options.assume_valid,
+                        storage.nursery_bytes,
+                        script_pool,
+                        |event| {
+                            let _ = log(&elo::logging::Event::Migrate(event));
+                        },
+                    ),
+                )
                 .await
             {
                 Ok(Ok(chain)) => chain,

@@ -58,7 +58,9 @@
           src = ./.;
           filter = path: type:
             asmapFilter path type
-            || baseNameOf path == "README.md";
+            || baseNameOf path == "README.md"
+            || pkgs.lib.hasSuffix "/tests/fixtures" path
+            || pkgs.lib.hasInfix "/tests/fixtures/" path;
         };
 
         commonArgs = {
@@ -88,7 +90,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasInfix "/" glob
