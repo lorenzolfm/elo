@@ -238,7 +238,7 @@ impl MessageHeader {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Message {
+pub struct Message {
     msg_type: crate::protocol::MessageType,
     payload: Vec<u8>,
     wire_length: usize,

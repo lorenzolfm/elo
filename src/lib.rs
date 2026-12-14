@@ -22,6 +22,7 @@ pub mod net;
 mod net_processing;
 pub mod netgroup;
 mod p2p_bounds;
+pub mod peer_manager;
 mod pow;
 mod probes;
 mod protocol;
