@@ -18,15 +18,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  fuzz-image:
-    name: fuzz image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+  platforms:
+    name: platforms (${{ matrix.name }})
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
-      packages: write
-      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: aarch64-linux
+            runs-on: ubuntu-24.04-arm
+          - name: aarch64-darwin
+            runs-on: macos-15
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -43,6 +49,7 @@ jobs:
             ${{ env.TRUSTED_RUN == 'true' && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
 
       - &tailscale
+        id: tailscale
         if: ${{ env.TRUSTED_RUN == 'true' }}
         continue-on-error: true
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
@@ -51,6 +58,67 @@ jobs:
           audience: api.tailscale.com/T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
           tags: tag:ci
           ping: attic.tail174781.ts.net
+
+      - name: elo-clippy
+        run: nix build --no-link --print-build-logs .#elo-clippy
+
+      - name: elo
+        run: nix build --no-link --print-build-logs .#elo
+
+      - name: elo-test
+        run: nix build --no-link --print-build-logs .#elo-test
+
+      - name: elo-image
+        if: ${{ runner.os == 'Linux' }}
+        run: nix build --no-link --print-build-logs .#elo-image
+
+      - id: attic
+        name: attic push
+        if: ${{ !cancelled() && env.TRUSTED_RUN == 'true' && steps.tailscale.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: |
+          set -o pipefail
+          if [[ -z $ATTIC_TOKEN ]]; then
+            echo "No ATTIC_TOKEN secret, so nothing is pushed."
+            exit 0
+          fi
+          nix path-info --all | grep -v '\.drv$' > "$RUNNER_TEMP/attic-paths"
+          if [[ ! -s $RUNNER_TEMP/attic-paths ]]; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          attic="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#attic-client)/bin/attic"
+          "$attic" login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
+          for pause in 0 5 5; do
+            sleep "$pause"
+            if timeout 180 "$attic" push homelab:main --stdin < "$RUNNER_TEMP/attic-paths"; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "An Attic push attempt failed."
+          done
+          exit 1
+
+      - if: ${{ !cancelled() && env.TRUSTED_RUN == 'true' && steps.attic.outputs.pushed != 'true' }}
+        run: echo "::warning title=Attic cache not filled::The cache did not take the store paths of this job."
+
+  fuzz-image:
+    name: fuzz image
+    needs: platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    steps:
+      - *checkout
+      - *install-nix
+      - *tailscale
 
       - run: nix build --print-build-logs .#elo-fuzz-image
 
@@ -115,6 +183,7 @@ jobs:
 
   mutants-image:
     name: mutants image
+    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -184,6 +253,7 @@ jobs:
 
   image:
     name: image
+    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
