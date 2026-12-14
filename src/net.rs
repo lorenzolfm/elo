@@ -2342,9 +2342,12 @@ mod tests {
             let mut serve = std::pin::pin!(metrics.serve(listener));
             let mut client = std::pin::pin!(async {
                 let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-                tokio::io::AsyncWriteExt::write_all(&mut client, b"GET /metrics HTTP/1.1\r\n\r\n")
-                    .await
-                    .unwrap();
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut client,
+                    b"GET /metrics HTTP/1.1\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
                 let mut received = String::new();
                 tokio::io::AsyncReadExt::read_to_string(&mut client, &mut received)
                     .await

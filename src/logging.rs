@@ -58,6 +58,9 @@ pub enum Event<'a> {
         address: std::net::SocketAddr,
         cookie: &'a std::path::Path,
     },
+    RpcFailure {
+        kind: crate::rpc::Failure,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -104,6 +107,7 @@ impl Event<'_> {
             Event::Block { .. } => "block",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
+            Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
             Event::ProofFailed { .. } => "proof_failed",
@@ -123,7 +127,7 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Index { .. }
             | Event::Migrate(_) => Level::Info,
-            Event::ProofFailed { .. } | Event::End { .. } => Level::Warn,
+            Event::RpcFailure { .. } | Event::ProofFailed { .. } | Event::End { .. } => Level::Warn,
         }
     }
 
@@ -186,6 +190,7 @@ impl Event<'_> {
                 line.field("address", address);
                 line.field("cookie", cookie.display());
             }
+            Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
@@ -680,6 +685,30 @@ mod tests {
                     cookie: std::path::Path::new("/var/lib/my elo/.cookie"),
                 },
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Accept,
+                },
+                "level=warn event=rpc_failure kind=accept",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Io,
+                },
+                "level=warn event=rpc_failure kind=io",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Timeout,
+                },
+                "level=warn event=rpc_failure kind=timeout",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Evicted,
+                },
+                "level=warn event=rpc_failure kind=evicted",
             ),
             (
                 super::Event::Index {

@@ -180,6 +180,7 @@ level=info event=stop signal=SIGTERM
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
+| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
