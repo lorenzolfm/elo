@@ -9828,11 +9828,17 @@ pub(crate) mod test_support {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum FailSchedule {
+        From(usize, std::io::ErrorKind),
+        Once(usize, std::io::ErrorKind),
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct SimDisk {
         files: std::collections::BTreeMap<FileKey, SimFile>,
         ops: Vec<RecordedOp>,
-        fail_at: Option<(usize, std::io::ErrorKind)>,
+        fail_at: Option<FailSchedule>,
         op_count: usize,
     }
 
@@ -9901,9 +9907,12 @@ pub(crate) mod test_support {
         ) -> Result<(), super::StorageError> {
             let current = self.op_count;
             self.op_count += 1;
-            if let Some((target, kind)) = self.fail_at
-                && current >= target
-            {
+            let failed_kind = match self.fail_at {
+                Some(FailSchedule::From(target, kind)) if current >= target => Some(kind),
+                Some(FailSchedule::Once(target, kind)) if current == target => Some(kind),
+                _ => None,
+            };
+            if let Some(kind) = failed_kind {
                 let io = std::io::Error::new(kind, "injected fault");
                 return Err(super::StorageError::from_io(file, operation, &io));
             }
@@ -9940,7 +9949,12 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn set_fail_at(&mut self, op_index: usize, kind: std::io::ErrorKind) {
-            self.fail_at = Some((op_index, kind));
+            self.fail_at = Some(FailSchedule::From(op_index, kind));
+            self.op_count = 0;
+        }
+
+        pub(crate) fn set_fail_once_at(&mut self, op_index: usize, kind: std::io::ErrorKind) {
+            self.fail_at = Some(FailSchedule::Once(op_index, kind));
             self.op_count = 0;
         }
 
@@ -11409,9 +11423,15 @@ mod tests {
         assert_eq!(fell_back.headers.len(), 1);
 
         let mut io_fail_on_sb = clean.clone();
-        io_fail_on_sb.set_fail_at(0, std::io::ErrorKind::PermissionDenied);
+        io_fail_on_sb.set_fail_once_at(0, std::io::ErrorKind::PermissionDenied);
         let io_err = open_sim(io_fail_on_sb, network).unwrap_err();
-        assert!(matches!(io_err, super::OpenError::Io(_)));
+        assert!(matches!(
+            io_err,
+            super::OpenError::Io(ref err)
+                if err.file == super::FileId::Superblock
+                    && err.operation == super::Operation::Read
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+        ));
         assert!(io_err.to_string().contains("superblock read:"), "{io_err}");
 
         let mut misdirected_hdr = clean.clone();
@@ -12626,10 +12646,13 @@ mod tests {
         );
 
         let mut io_err_prior = pending_disk.clone();
-        io_err_prior.set_fail_at(5, std::io::ErrorKind::PermissionDenied);
+        io_err_prior.set_fail_at(9, std::io::ErrorKind::PermissionDenied);
         assert!(matches!(
             open_sim(io_err_prior, network),
-            Err(super::OpenError::Io(_))
+            Err(super::OpenError::Io(err))
+                if err.file == super::FileId::Headers
+                    && err.operation == super::Operation::Read
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
         ));
 
         let (replayed_store, replayed, after_replay) = open_sim(pending_disk, network).unwrap();
@@ -17192,6 +17215,28 @@ mod tests {
                 sb_bytes[off..off + super::SECTOR_SIZE].copy_from_slice(sector.as_bytes());
             }
         }
+        let replayed_shared = super::test_support::SharedSimStorage::new(disk.clone());
+        match super::HeaderStore::open_or_migrate(Box::new(replayed_shared.clone()), network)
+            .unwrap()
+        {
+            super::OpenedStore::LegacyV3 { loaded, .. } => {
+                assert_eq!(loaded.headers, alt_headers);
+            }
+            super::OpenedStore::Ready { .. } => panic!("must stay v3 before migration"),
+        }
+        let post_reorg_v3 = replayed_shared.disk().reboot();
+        match super::HeaderStore::open_or_migrate(
+            Box::new(super::test_support::SharedSimStorage::new(post_reorg_v3)),
+            network,
+        )
+        .unwrap()
+        {
+            super::OpenedStore::LegacyV3 { loaded, .. } => {
+                assert_eq!(loaded.headers, alt_headers);
+            }
+            super::OpenedStore::Ready { .. } => panic!("must remain readable v3 after replay"),
+        }
+
         let shared = super::test_support::SharedSimStorage::new(disk);
         let (store, loaded) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
         assert_eq!(loaded.headers, alt_headers);
@@ -19222,13 +19267,14 @@ mod tests {
             super::DecodedSuperblock::Valid(_)
         ));
 
+        let max_txpos_data_sectors = 1u64 << 32;
         let max_txpos_tx_chunks = crate::txindex::TX_NUM_COUNT_MAX / 64;
         let max_txpos_tx_sb = super::Superblock {
             txpos: super::TxposCursor::Populated(super::NonEmptyTxposCursor {
                 height_count: std::num::NonZeroU64::new(1).unwrap(),
                 tx_count: std::num::NonZeroU64::new(crate::txindex::TX_NUM_COUNT_MAX).unwrap(),
                 flushed_chunk_count: max_txpos_tx_chunks,
-                data_full_sectors: super::TXPOS_DATA_SECTORS_MAX,
+                data_full_sectors: max_txpos_data_sectors,
                 dir_full_sectors: max_txpos_tx_chunks / (super::TXPOS_DIR_PER_SECTOR as u64),
                 meta_full_sectors: 0,
                 data_last_digest: [0x21; super::DIGEST_SIZE],
@@ -19265,8 +19311,7 @@ mod tests {
             super::DecodedSuperblock::Corrupt
         ));
         let over_txpos_data_sectors = reseal_sb(encoded_max_txpos_tx, &|s| {
-            s[0].0[p + 24..p + 32]
-                .copy_from_slice(&(super::TXPOS_DATA_SECTORS_MAX + 2).to_le_bytes());
+            s[0].0[p + 24..p + 32].copy_from_slice(&(max_txpos_data_sectors + 1).to_le_bytes());
         });
         assert!(matches!(
             super::decode_superblock(network, 0, &over_txpos_data_sectors),
