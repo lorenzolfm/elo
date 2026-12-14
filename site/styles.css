@@ -16,6 +16,7 @@
   --code-bg: #161513;
   --code-surface: #201f1c;
   --code-border: #302e29;
+  --code-btn-border: #7c786e;
   --code-ink: #f2f0ea;
   --code-muted: #a8a49a;
   --code-accent: #f09a29;
@@ -54,6 +55,7 @@
     --code-bg: #0a0a08;
     --code-surface: #141411;
     --code-border: #2a2924;
+    --code-btn-border: #78746a;
     --code-ink: #f2f0ea;
     --code-muted: #9c988e;
     --code-accent: #f09a29;
@@ -87,6 +89,7 @@ html {
   }
 
   .btn,
+  .copy-btn,
   .link-card {
     transition: none;
   }
@@ -739,6 +742,28 @@ h3 code {
   color: var(--ink-muted);
 }
 
+.code-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  margin-top: auto;
+  min-width: 0;
+}
+
+.code-group {
+  min-width: 0;
+}
+
+.code-label {
+  margin: 0 0 0.35rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted);
+}
+
 .code-wrap {
   position: relative;
   margin-top: auto;
@@ -746,6 +771,10 @@ h3 code {
   color: var(--code-ink);
   border: 1px solid var(--code-border);
   border-radius: var(--radius);
+}
+
+.code-stack .code-wrap {
+  margin-top: 0;
 }
 
 .code-wrap pre {
@@ -760,17 +789,24 @@ h3 code {
 
 .copy-btn {
   position: absolute;
-  top: 0.55rem;
-  right: 0.55rem;
-  padding: 0.25rem 0.55rem;
-  border-radius: 5px;
-  border: 1px solid var(--code-border);
+  top: 0.6rem;
+  right: 0.6rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 4.85rem;
+  min-height: 2rem;
+  padding: 0.35rem 0.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--code-btn-border);
   background: var(--code-surface);
   color: var(--code-ink);
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: 0.8125rem;
   font-weight: 600;
+  line-height: 1;
   cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
 }
 
 .copy-btn:hover {
@@ -778,8 +814,29 @@ h3 code {
   color: var(--code-accent);
 }
 
+.copy-btn:focus-visible {
+  outline-color: var(--code-accent);
+}
+
+.code-wrap.has-copy {
+  padding-right: 5.75rem;
+}
+
 .code-wrap.has-copy pre {
-  padding-right: 4.5rem;
+  padding-right: 0.75rem;
+}
+
+.copy-fallback {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  font-size: 16px;
 }
 
 .usage-box {
@@ -795,17 +852,11 @@ h3 code {
   font-size: 1rem;
 }
 
-.usage-box pre {
+.usage-box .code-wrap {
   margin: 0 0 0.75rem;
-  padding: 0.9rem 1rem;
-  background: var(--code-bg);
-  color: var(--code-ink);
-  border: 1px solid var(--code-border);
-  border-radius: var(--radius);
-  overflow-x: auto;
-  scrollbar-color: var(--code-border) transparent;
-  scrollbar-width: thin;
-  font-size: 0.82rem;
+}
+
+.usage-box .code-wrap pre {
   line-height: 1.55;
 }
 
