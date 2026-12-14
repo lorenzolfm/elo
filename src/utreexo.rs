@@ -356,8 +356,7 @@ fn forest_rows(num_leaves: u64) -> u8 {
     if num_leaves <= 1 {
         0
     } else {
-        let rows = u8::try_from(u64::BITS - (num_leaves - 1).leading_zeros())
-            .expect("forest rows fit in u8");
+        let rows = u8::try_from((num_leaves - 1).bit_width()).expect("forest rows fit in u8");
         assert!(rows <= FOREST_ROWS_MAX);
         rows
     }
@@ -1258,12 +1257,8 @@ impl Forest {
             }
         }
 
-        let prev_row_count = if undo.prev_num_leaves == 0 {
-            0
-        } else {
-            usize::try_from(u64::BITS - undo.prev_num_leaves.leading_zeros())
-                .expect("row count fits in usize")
-        };
+        let prev_row_count =
+            usize::try_from(undo.prev_num_leaves.bit_width()).expect("row count fits in usize");
         self.rows.truncate(prev_row_count);
         for (row_usize, row_vec) in self.rows.iter_mut().enumerate() {
             let expected_len = usize::try_from(undo.prev_num_leaves >> row_usize)
@@ -1358,8 +1353,8 @@ impl Forest {
             assert!(self.rows.is_empty());
             assert_eq!(self.live_leaves_count, 0);
         } else {
-            let expected_rows = usize::try_from(u64::BITS - self.num_leaves.leading_zeros())
-                .expect("row count fits in usize");
+            let expected_rows =
+                usize::try_from(self.num_leaves.bit_width()).expect("row count fits in usize");
             assert_eq!(self.rows.len(), expected_rows);
             for (row_usize, row_vec) in self.rows.iter().enumerate() {
                 assert_eq!(
@@ -1597,11 +1592,7 @@ fn u32_to_usize(value: u32) -> usize {
 
 fn row_count_for_leaves(num_leaves: u64) -> u8 {
     assert!(num_leaves <= LEAVES_MAX);
-    if num_leaves == 0 {
-        0
-    } else {
-        u8::try_from(u64::BITS - num_leaves.leading_zeros()).unwrap_or(0)
-    }
+    u8::try_from(num_leaves.bit_width()).unwrap_or(0)
 }
 
 fn coord_to_stable_pos(row: u8, col: u64) -> u64 {
