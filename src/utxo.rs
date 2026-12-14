@@ -7536,9 +7536,178 @@ mod tests {
         let pre_bip34_keys = super::collect_prefetch_outpoints(&b2_regtest, &forest, true);
         assert_eq!(pre_bip34_keys, vec![cb2_outpoint]);
 
+        let reg_tx_on_disk = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: cb1.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 1_000_000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::transaction::TxOut {
+                    value: 2_000_000,
+                    script_pubkey: vec![0x51],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let reg_out_disk =
+            crate::transaction::NonNullOutPoint::from_txid_vout(reg_tx_on_disk.txid(), 0);
+        let reg_out_absent =
+            crate::transaction::NonNullOutPoint::from_txid_vout(reg_tx_on_disk.txid(), 1);
+        let mut forest_with_reg = forest.clone();
+        let mut storage_with_reg = storage.clone();
+        let _ = forest_with_reg
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: vec![(
+                    reg_out_disk,
+                    crate::utxo_forest::ForestCoin::new(
+                        crate::transaction::Amount::from_satoshis(1_000_000).unwrap(),
+                        crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                        std::num::NonZeroU32::new(1).unwrap(),
+                        false,
+                        crate::utxo_forest::OutNum::new(2).unwrap(),
+                    ),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let prep_reg = forest_with_reg
+            .prepare_flush_all(&mut storage_with_reg, true)
+            .unwrap()
+            .unwrap();
+        forest_with_reg.finish_flush(prep_reg);
+        assert!(forest_with_reg.might_exist_on_disk(reg_out_disk));
+        assert!(!forest_with_reg.might_exist_on_disk(reg_out_absent));
+
+        let b2_with_reg = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            cb2.clone(),
+            vec![reg_tx_on_disk.clone()],
+        );
+        let post_reg_keys =
+            super::collect_prefetch_outpoints(&b2_with_reg, &forest_with_reg, false);
+        assert_eq!(post_reg_keys, vec![cb1_outpoint]);
+        let pre_reg_keys = super::collect_prefetch_outpoints(&b2_with_reg, &forest_with_reg, true);
+        assert_eq!(pre_reg_keys, vec![cb2_outpoint, reg_out_disk, cb1_outpoint]);
+
+        let mut forest_in_nursery = forest_with_reg.clone();
+        let _ = forest_in_nursery
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: vec![
+                    (
+                        cb2_outpoint,
+                        crate::utxo_forest::ForestCoin::new(
+                            crate::transaction::Amount::from_satoshis(5_000_000_000).unwrap(),
+                            crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                            std::num::NonZeroU32::new(2).unwrap(),
+                            true,
+                            crate::utxo_forest::OutNum::new(3).unwrap(),
+                        ),
+                    ),
+                    (
+                        reg_out_disk,
+                        crate::utxo_forest::ForestCoin::new(
+                            crate::transaction::Amount::from_satoshis(1_000_000).unwrap(),
+                            crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                            std::num::NonZeroU32::new(2).unwrap(),
+                            false,
+                            crate::utxo_forest::OutNum::new(4).unwrap(),
+                        ),
+                    ),
+                ],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let nursery_shadowed_keys =
+            super::collect_prefetch_outpoints(&b2_with_reg, &forest_in_nursery, true);
+        assert_eq!(nursery_shadowed_keys, vec![cb1_outpoint]);
+
+        let bip34_h = mainnet.bip34_height().get();
+        let cb_at_bip34 = coinbase_tx(
+            mainnet,
+            bip34_h,
+            bip34_h as u32,
+            vec![crate::transaction::TxOut {
+                value: 1_250_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let cb_at_bip34_out =
+            crate::transaction::NonNullOutPoint::from_txid_vout(cb_at_bip34.txid(), 0);
+        let mut storage_at_bip34 = crate::grid::sim::SimStorage::new();
+        let mut forest_at_bip34 = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            256,
+            cfg,
+        )
+        .unwrap();
+        let _ = forest_at_bip34
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: vec![(
+                    cb_at_bip34_out,
+                    crate::utxo_forest::ForestCoin::new(
+                        crate::transaction::Amount::from_satoshis(1_250_000_000).unwrap(),
+                        crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                        std::num::NonZeroU32::new(1).unwrap(),
+                        true,
+                        crate::utxo_forest::OutNum::new(0).unwrap(),
+                    ),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let prep_bip34 = forest_at_bip34
+            .prepare_flush_all(&mut storage_at_bip34, true)
+            .unwrap()
+            .unwrap();
+        forest_at_bip34.finish_flush(prep_bip34);
+        let b_at_bip34 = build_checked_block(
+            mainnet,
+            bip34_h,
+            mainnet.genesis().hash(),
+            mainnet.genesis().time,
+            cb_at_bip34,
+            Vec::new(),
+        );
+        assert_eq!(b_at_bip34.height(), mainnet.bip34_height());
+        let mut utxo_at_bip34 = super::UtxoSet::from_forest(
+            mainnet,
+            bip34_h - 1,
+            mainnet.genesis().hash(),
+            1,
+            1,
+            None,
+            forest_at_bip34,
+        );
+        let mut script_pool = crate::script_pool::ScriptPool::single_thread();
+        utxo_at_bip34
+            .connect_block_with_storage(
+                Some(&storage_at_bip34),
+                &b_at_bip34,
+                super::ScriptCheck::Skip,
+                |_| mainnet.genesis().time,
+                &mut script_pool,
+            )
+            .unwrap();
+
         let mut utxo_post_bip34 =
             super::UtxoSet::from_forest(regtest, 1, genesis.hash(), 2, 2, None, forest.clone());
-        let mut script_pool = crate::script_pool::ScriptPool::single_thread();
         utxo_post_bip34
             .connect_block_with_storage(
                 Some(&storage),

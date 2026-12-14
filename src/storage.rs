@@ -16897,12 +16897,24 @@ mod tests {
         super::Storage::read_sectors(&posix, super::FileId::UtxoGrid, 0, &mut read_back).unwrap();
         assert_eq!(read_back, sectors);
 
+        let grid_reader = super::Storage::sector_reader(&posix).unwrap();
+        let mut grid_read_back = vec![super::Sector::ZERO; 17];
+        grid_reader
+            .read_sectors(super::FileId::UtxoGrid, 0, &mut grid_read_back)
+            .unwrap();
+        assert_eq!(grid_read_back, sectors);
+
         super::Storage::truncate_sectors(&mut posix, super::FileId::UtxoGrid, 1).unwrap();
         let mut short_buf = vec![super::Sector::ZERO; 16];
         let short_err =
             super::Storage::read_sectors(&posix, super::FileId::UtxoGrid, 0, &mut short_buf)
                 .unwrap_err();
         assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut grid_short_buf = vec![super::Sector::ZERO; 16];
+        let grid_short_err = grid_reader
+            .read_sectors(super::FileId::UtxoGrid, 0, &mut grid_short_buf)
+            .unwrap_err();
+        assert_eq!(grid_short_err.kind(), std::io::ErrorKind::UnexpectedEof);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

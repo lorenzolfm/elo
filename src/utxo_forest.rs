@@ -361,8 +361,7 @@ impl ForestCoin {
     fn skip_coin(input: &mut &[u8]) -> Result<(), TableError> {
         let start_len = input.len();
         let Some((fixed, mut rest)) = input.split_first_chunk::<COIN_FIXED_ENCODED_SIZE>() else {
-            let _ = ForestCoin::decode_coin(input)?;
-            return Ok(());
+            return ForestCoin::decode_coin(input).map(|_| ());
         };
         let raw_value = i64::from_le_bytes([
             fixed[0], fixed[1], fixed[2], fixed[3], fixed[4], fixed[5], fixed[6], fixed[7],
@@ -4746,7 +4745,7 @@ fn prefetch_worker_loop(shared: std::sync::Arc<SharedPrefetchPool>, mut last_gen
                     guard.armed = false;
                     return;
                 }
-                if state.generation > last_generation {
+                if state.generation != last_generation {
                     let next_job = if state.claimed_workers < state.worker_limit {
                         state.active_job.clone()
                     } else {
@@ -11876,7 +11875,13 @@ mod tests {
         let mut ops: Vec<_> = (1..=6u64).map(|tag| make_outpoint(tag, 0)).collect();
         ops.sort();
         let coin_a = make_coin(123_456, vec![0x51, 0x52, 0x53], 10, true, 1);
-        let coin_b = make_coin(789_012, vec![0x76, 0xa9, 0x14, 0x01], 25, false, 2);
+        let coin_b = make_coin(
+            789_012,
+            vec![0x51; crate::script::SCRIPT_SIZE_MAX],
+            25,
+            false,
+            2,
+        );
         let entries = vec![
             super::TableEntry::new(ops[0], super::TableValue::Coin(coin_a.clone())),
             super::TableEntry::new(ops[2], super::TableValue::Tombstone),
@@ -11986,13 +11991,46 @@ mod tests {
             crate::script::SCRIPT_SIZE_MAX + 1,
         );
 
+        let mut duplicate_key = Vec::new();
+        super::TABLE_DATA_MAGIC.encode(&mut duplicate_key);
+        super::GRID_FORMAT_VERSION.encode(&mut duplicate_key);
+        2u32.encode(&mut duplicate_key);
+        super::encode_table_entry(
+            &super::TableEntry::new(ops[0], super::TableValue::Tombstone),
+            &mut duplicate_key,
+        );
+        super::encode_table_entry(
+            &super::TableEntry::new(ops[0], super::TableValue::Tombstone),
+            &mut duplicate_key,
+        );
+
+        let mut max_entries_ops: Vec<_> = (1..=super::TABLE_DATA_ENTRIES_MAX as u64)
+            .map(|tag| make_outpoint(90_000 + tag, 0))
+            .collect();
+        max_entries_ops.sort();
+        let max_entries: Vec<_> = max_entries_ops
+            .iter()
+            .map(|&op| super::TableEntry::new(op, super::TableValue::Tombstone))
+            .collect();
+        let max_entries_block = super::encode_table_data_block(&max_entries).unwrap();
+        assert_eq!(
+            super::lookup_in_table_data_block(&max_entries_block, max_entries_ops[0]),
+            reference_lookup(&max_entries_block, max_entries_ops[0])
+        );
+
+        let mut over_max_count = max_entries_block;
+        let over_max = u32::try_from(super::TABLE_DATA_ENTRIES_MAX + 1).unwrap();
+        over_max_count[8..12].copy_from_slice(&over_max.to_le_bytes());
+
         let mut corrupt_cases: Vec<Vec<u8>> = vec![
             vec![0u8; 4],
             bad_magic,
             bad_version,
             huge_count,
+            over_max_count,
             trailing,
             unsorted,
+            duplicate_key,
             bad_tag,
             bad_amount,
             zero_height,
@@ -12066,6 +12104,11 @@ mod tests {
         let first_threads = storage.reader_threads();
         assert!(first_threads.len() >= 2);
         assert!(first_threads.len() <= 4);
+        assert_eq!(
+            super::lock_prefetch_workers(&reopened.prefetch_pool.workers).len(),
+            4
+        );
+        assert!(format!("{:?}", reopened.prefetch_pool).contains("PrefetchPool"));
 
         storage.reset_stats();
         let second = reopened.prefetch(&storage, &keys, 4).unwrap();
@@ -12075,13 +12118,59 @@ mod tests {
         assert!(second_threads.is_subset(&first_threads));
 
         storage.reset_stats();
-        let third = reopened.prefetch(&storage, &keys, 4).unwrap();
-        assert_eq!(third, first);
-        let third_threads = storage.reader_threads();
-        assert!(!third_threads.is_empty());
-        assert!(third_threads.is_subset(&first_threads));
+        let bounded = reopened.prefetch(&storage, &keys, 2).unwrap();
+        assert_eq!(bounded, first);
+        let bounded_threads = storage.reader_threads();
+        assert!(!bounded_threads.is_empty());
+        assert!(bounded_threads.len() <= 2);
+        assert!(bounded_threads.is_subset(&first_threads));
+
+        storage.reset_stats();
+        let single_key = reopened.prefetch(&storage, &keys[..1], 4).unwrap();
+        assert_eq!(single_key.get(keys[0]), Some(Some(&created[0].1)));
+        let single_thread = reopened.prefetch(&storage, &keys, 1).unwrap();
+        assert_eq!(single_thread, first);
         storage.set_delay_us(0);
 
+        let weak_pool = std::sync::Arc::downgrade(&reopened.prefetch_pool.shared);
+        assert_eq!(weak_pool.strong_count(), 5);
         drop(reopened);
+        assert_eq!(weak_pool.strong_count(), 0);
+
+        let guard_pool = super::PrefetchPool::new();
+        {
+            let _unarmed = super::PrefetchPanicGuard {
+                shared: &guard_pool.shared,
+                armed: false,
+            };
+        }
+        assert!(!super::lock_prefetch_state(&guard_pool.shared.state).panicked);
+        {
+            let _armed = super::PrefetchPanicGuard {
+                shared: &guard_pool.shared,
+                armed: true,
+            };
+        }
+        let guard_state = super::lock_prefetch_state(&guard_pool.shared.state);
+        assert!(guard_state.panicked);
+        assert!(guard_state.active_job.is_none());
+        drop(guard_state);
+
+        let failed_job = super::ActivePrefetchJob {
+            grid: forest
+                .grid
+                .block_reader(crate::storage::Storage::sector_reader(&storage).unwrap()),
+            manifest: std::sync::Arc::clone(&forest.manifest),
+            candidates: keys.clone(),
+            next_index: std::sync::atomic::AtomicUsize::new(0),
+            failed: std::sync::atomic::AtomicBool::new(true),
+        };
+        assert_eq!(super::run_prefetch_job_worker(&failed_job).unwrap(), vec![]);
+        assert_eq!(
+            failed_job
+                .next_index
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }
