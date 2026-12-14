@@ -280,8 +280,10 @@ set, when `core.hooksPath` is already set, or when the repository hooks director
 executable hook, so it never turns off hooks you already have. In that case, run the
 `git config` command yourself to use the tracked hooks.
 On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
-fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change), and
-`alejandra --check` on staged `.nix` files.
+fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change),
+`alejandra --check` on staged `.nix` files, `actionlint` (with `shellcheck`) on staged files
+under `.github/workflows/`, and `shellcheck --norc --shell=bash` on staged files under
+`.githooks/`.
 
 Run the pre-commit hook or individual checks manually inside `nix develop`:
 
