@@ -1769,21 +1769,6 @@ async fn sync_turns_handle<'a, E>(
     let mut need_sync_tick = true;
 
     loop {
-        if in_flight.is_none()
-            && let Some(message) = stashed.take()
-        {
-            let msg_type = message.msg_type();
-            match chain.try_send_syncing_receive(message, clock()) {
-                Ok(rx) => in_flight = Some((msg_type, rx)),
-                Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
-                    stashed = Some(message);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    return Ok(Err(RunError::ChainClosed));
-                }
-            }
-        }
-
         let now = tokio::time::Instant::now().into_std();
         if in_flight.is_none() && (need_sync_tick || now >= sync_wake) {
             let ticked = match chain.peer_syncing_tick(now).await {
@@ -1802,6 +1787,21 @@ async fn sync_turns_handle<'a, E>(
             }
         }
 
+        if in_flight.is_none()
+            && let Some(message) = stashed.take()
+        {
+            let msg_type = message.msg_type();
+            match chain.try_send_syncing_receive(message, clock()) {
+                Ok(rx) => in_flight = Some((msg_type, rx)),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                    stashed = Some(message);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return Ok(Err(RunError::ChainClosed));
+                }
+            }
+        }
+
         let (next_ping, ping_outbound, ping_wake) =
             match ping.tick(now, nonce()).map_err(RunError::from) {
                 Ok(ticked) => ticked,
@@ -1815,7 +1815,11 @@ async fn sync_turns_handle<'a, E>(
             }
         }
 
-        let wake = ping_wake.min(sync_wake);
+        let wake = if in_flight.is_none() {
+            ping_wake.min(sync_wake)
+        } else {
+            ping_wake
+        };
         let allow_receive = stashed.is_none();
         let selected = poll_reactor_or_reply(
             &mut socket,
@@ -1946,24 +1950,9 @@ impl<'a> HandleSynced<'a> {
 
         let outcome: Result<Event, RunError> = loop {
             assert!(connected_blocks.is_empty());
-            if in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX
-                && let Some(message) = stashed.take()
-            {
-                let msg_type = message.msg_type();
-                match chain.try_send_synced_receive(message, clock()) {
-                    Ok(rx) => in_flight.push_back((msg_type, rx)),
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
-                        stashed = Some(message);
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        break Err(RunError::ChainClosed);
-                    }
-                }
-            }
-
             let now = tokio::time::Instant::now().into_std();
             let chain_due = next_chain_wake.is_some_and(|wake| now >= wake);
-            if need_chain_tick || chain_due {
+            if in_flight.is_empty() && (need_chain_tick || chain_due) {
                 let ticked = match chain.peer_synced_tick(now).await {
                     Ok(Ok(ticked)) => ticked,
                     Ok(Err(error)) => break Err(RunError::from(error)),
@@ -1984,6 +1973,25 @@ impl<'a> HandleSynced<'a> {
                 }
             }
 
+            let has_non_block_in_flight = in_flight
+                .iter()
+                .any(|(msg_type, _)| *msg_type != crate::protocol::BLOCK);
+            if !has_non_block_in_flight
+                && in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX
+                && let Some(message) = stashed.take()
+            {
+                let msg_type = message.msg_type();
+                match chain.try_send_synced_receive(message, clock()) {
+                    Ok(rx) => in_flight.push_back((msg_type, rx)),
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                        stashed = Some(message);
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        break Err(RunError::ChainClosed);
+                    }
+                }
+            }
+
             let (next_ping, ping_outbound, ping_wake) =
                 match ping.tick(now, nonce()).map_err(RunError::from) {
                     Ok(ticked) => ticked,
@@ -1997,10 +2005,17 @@ impl<'a> HandleSynced<'a> {
                 }
             }
 
-            let wake = match next_chain_wake {
-                Some(chain_wake) => ping_wake.min(chain_wake),
-                None => ping_wake,
+            let wake = if in_flight.is_empty() {
+                match next_chain_wake {
+                    Some(chain_wake) => ping_wake.min(chain_wake),
+                    None => ping_wake,
+                }
+            } else {
+                ping_wake
             };
+            let has_non_block_in_flight = in_flight
+                .iter()
+                .any(|(msg_type, _)| *msg_type != crate::protocol::BLOCK);
             let allow_receive =
                 stashed.is_none() && in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX;
             let selected = poll_reactor_or_reply(
@@ -2076,14 +2091,18 @@ impl<'a> HandleSynced<'a> {
                         };
                         continue;
                     }
-                    let msg_type = message.msg_type();
-                    match chain.try_send_synced_receive(message, clock()) {
-                        Ok(rx) => in_flight.push_back((msg_type, rx)),
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
-                            stashed = Some(message);
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            break Err(RunError::ChainClosed);
+                    if has_non_block_in_flight {
+                        stashed = Some(message);
+                    } else {
+                        let msg_type = message.msg_type();
+                        match chain.try_send_synced_receive(message, clock()) {
+                            Ok(rx) => in_flight.push_back((msg_type, rx)),
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                                stashed = Some(message);
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                break Err(RunError::ChainClosed);
+                            }
                         }
                     }
                 }
