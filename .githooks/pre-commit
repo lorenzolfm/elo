@@ -1,11 +1,13 @@
-if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
-  if [ -n "${ELO_PRE_COMMIT_REEXEC:-}" ]; then
-    echo "pre-commit: needs bash 4 or later; enter the dev shell with 'nix develop'" >&2
-    exit 1
-  fi
-  export ELO_PRE_COMMIT_REEXEC=1
-  exec bash "$0" "$@"
-fi
+case "${BASH_VERSION:-}" in
+  ""|[0-3].*)
+    if [ -n "${ELO_PRE_COMMIT_REEXEC:-}" ]; then
+      echo "pre-commit: needs bash 4 or later; enter the dev shell with 'nix develop'" >&2
+      exit 1
+    fi
+    export ELO_PRE_COMMIT_REEXEC=1
+    exec bash "$0" "$@"
+    ;;
+esac
 set -euo pipefail
 
 require_cmd() {
@@ -37,4 +39,19 @@ wait $!
 if (( ${#staged_nix[@]} > 0 )); then
   require_cmd alejandra
   alejandra --check "${staged_nix[@]}"
+fi
+
+mapfile -d "" staged_workflows < <(git diff --cached --name-only --diff-filter=ACMR -z -- .github/workflows/)
+wait $!
+if (( ${#staged_workflows[@]} > 0 )); then
+  require_cmd actionlint
+  require_cmd shellcheck
+  actionlint -shellcheck "$(command -v shellcheck)" -- "${staged_workflows[@]}"
+fi
+
+mapfile -d "" staged_hooks < <(git diff --cached --name-only --diff-filter=ACMR -z -- .githooks/)
+wait $!
+if (( ${#staged_hooks[@]} > 0 )); then
+  require_cmd shellcheck
+  shellcheck --shell=bash -- "${staged_hooks[@]}"
 fi
