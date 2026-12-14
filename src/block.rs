@@ -238,33 +238,43 @@ impl MatchedHeader {
         self.position
     }
 
-    pub(crate) fn decode_body(
+    pub(crate) fn decode_body<'a>(
         self,
-        input: &mut &[u8],
-    ) -> Result<DownloadedBlock, crate::serialize::Error> {
+        input: &mut &'a [u8],
+    ) -> Result<DownloadedBlock<'a>, crate::serialize::Error> {
+        let start = *input;
+        let block = Block::decode_body(self.header, input)?;
+        let consumed = start.len() - input.len();
         Ok(DownloadedBlock {
             position: self.position,
-            block: Block::decode_body(self.header, input)?,
+            block,
+            body: &start[..consumed],
         })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DownloadedBlock {
+pub(crate) struct DownloadedBlock<'a> {
     position: crate::chain::BlockPosition,
     block: Block,
+    body: &'a [u8],
 }
 
-impl DownloadedBlock {
+impl DownloadedBlock<'_> {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
-        let (checked, raw) = Unmutated::check_mutation(self.block, self.position.position())
+        let checked = Unmutated::check_mutation(self.block, self.position.position())
             .map_err(CheckError::Mutated)?
             .check_consensus()
             .map_err(CheckError::Invalid)?;
         assert_eq!(checked.header().hash(), self.position.hash());
         assert!(checked.header().time > self.position.prev_median_time_past());
-        assert!(raw.len() > BLOCK_HEADER_SIZE);
-        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+        let raw_len = BLOCK_HEADER_SIZE + self.body.len();
+        assert!(raw_len > BLOCK_HEADER_SIZE);
+        assert!(raw_len <= crate::transaction::BLOCK_WEIGHT_MAX);
+        let mut raw = Vec::with_capacity(raw_len);
+        checked.header().encode(&mut raw);
+        raw.extend_from_slice(self.body);
+        assert_eq!(raw.len(), raw_len);
         Ok(CheckedBlock {
             position: self.position,
             checked,
@@ -388,7 +398,7 @@ impl PositionedBlock {
     }
 
     pub(crate) fn check(self) -> Result<Checked, CheckError> {
-        let (checked, _) = Unmutated::check_mutation(self.block, self.position)
+        let checked = Unmutated::check_mutation(self.block, self.position)
             .map_err(CheckError::Mutated)?
             .check_consensus()
             .map_err(CheckError::Invalid)?;
@@ -572,12 +582,7 @@ impl Unmutated {
                 .witness
                 .reserved_value()
                 .ok_or(MutationError::WitnessReservedValue)?;
-            let witness_root = witness_merkle_root(
-                transactions
-                    .rest
-                    .iter()
-                    .map(crate::transaction::HashedTransaction::transaction),
-            );
+            let witness_root = witness_merkle_root(&transactions.rest);
             let committed =
                 bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
             return if committed.as_byte_array() == commitment {
@@ -604,7 +609,7 @@ impl Unmutated {
         })
     }
 
-    fn check_consensus(self) -> Result<(Checked, Vec<u8>), BlockError> {
+    fn check_consensus(self) -> Result<Checked, BlockError> {
         assert_eq!(self.header.hash(), self.position.hash());
         let Some(transactions) = self.transactions else {
             return Err(BlockError::Empty);
@@ -625,15 +630,6 @@ impl Unmutated {
         {
             return Err(BlockError::MultipleCoinbases);
         }
-
-        let raw_len = base_size + witness_bytes;
-        let mut raw = Vec::with_capacity(raw_len);
-        self.header.encode(&mut raw);
-        crate::serialize::write_compact_size(&mut raw, transactions.len());
-        for transaction in transactions.iter() {
-            transaction.encode(&mut raw);
-        }
-        assert_eq!(raw.len(), raw_len);
 
         let network = self.position.network();
         let (height, lock_time_cutoff, bip34_height) = match self.position {
@@ -685,15 +681,11 @@ impl Unmutated {
         if weight_from_base(base_size, witness_bytes) > crate::transaction::BLOCK_WEIGHT_MAX {
             return Err(BlockError::WeightTooLarge);
         }
-        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
-        Ok((
-            Checked {
-                header: self.header,
-                coinbase,
-                rest: std::sync::Arc::from(rest),
-            },
-            raw,
-        ))
+        Ok(Checked {
+            header: self.header,
+            coinbase,
+            rest: std::sync::Arc::from(rest),
+        })
     }
 }
 
@@ -757,7 +749,7 @@ pub(crate) fn encode_bip34_height(height: std::num::NonZeroUsize) -> Bip34Height
 }
 
 fn witness_merkle_root<'a>(
-    after_coinbase: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
+    after_coinbase: impl IntoIterator<Item = &'a crate::transaction::HashedTransaction>,
 ) -> [u8; 32] {
     let coinbase_wtxid = [0; 32];
     let wtxids = after_coinbase
@@ -1082,7 +1074,13 @@ mod tests {
     fn with_commitment(mut block: super::Block) -> super::Block {
         let reserved_value = [0_u8; 32];
         let transactions = block.transactions.as_mut().unwrap();
-        let witness_root = super::witness_merkle_root(&transactions.rest);
+        let hashed: Vec<_> = transactions
+            .rest
+            .iter()
+            .cloned()
+            .map(crate::transaction::HashedTransaction::new)
+            .collect();
+        let witness_root = super::witness_merkle_root(&hashed);
         let committed =
             bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
         let mut script_pubkey = super::WITNESS_COMMITMENT_HEADER.to_vec();
@@ -1972,5 +1970,47 @@ mod tests {
         let mut with_trailing = raw;
         with_trailing.push(0x00);
         assert_eq!(super::Block::decode_exact(&with_trailing), None);
+    }
+
+    #[test]
+    fn checked_block_raw_matches_block_encode_and_excludes_trailing_bytes() {
+        let bytes = crate::fixtures::hex(crate::fixtures::REGTEST_BLOCK_103);
+        let block = super::Block::decode_exact(&bytes).unwrap();
+        let mut encoded = Vec::new();
+        block.encode(&mut encoded);
+        assert_eq!(encoded, bytes);
+
+        let height = std::num::NonZeroUsize::new(103).unwrap();
+        let block_position = crate::chain::BlockPosition::new(
+            REGTEST,
+            height,
+            block.header.hash(),
+            block.header.time - 1,
+        );
+
+        let mut exact_input = bytes.as_slice();
+        let header = super::BlockHeader::decode(&mut exact_input).unwrap();
+        let matched = super::MatchedHeader::new(block_position, header).unwrap();
+        let checked_exact = matched
+            .decode_body(&mut exact_input)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(exact_input.is_empty());
+        assert_eq!(checked_exact.raw(), encoded.as_slice());
+
+        let trailing = [0xde_u8, 0xad, 0xbe, 0xef];
+        let mut with_trailing = bytes;
+        with_trailing.extend_from_slice(&trailing);
+        let mut trailing_input = with_trailing.as_slice();
+        let header = super::BlockHeader::decode(&mut trailing_input).unwrap();
+        let matched = super::MatchedHeader::new(block_position, header).unwrap();
+        let checked_trailing = matched
+            .decode_body(&mut trailing_input)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(trailing_input, &trailing);
+        assert_eq!(checked_trailing.raw(), encoded.as_slice());
     }
 }

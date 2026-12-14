@@ -443,6 +443,20 @@ impl CheckedWitness {
     }
 }
 
+impl Witness {
+    fn hash_into(&self, engine: &mut bitcoin_hashes::sha256d::HashEngine) {
+        match &self.0 {
+            WitnessStack::Empty => {
+                engine.input(crate::serialize::encode_compact_size(0).as_slice());
+            }
+            WitnessStack::NonEmpty { count, bytes } => {
+                engine.input(crate::serialize::encode_compact_size(count.get()).as_slice());
+                engine.input(bytes);
+            }
+        }
+    }
+}
+
 impl Encode for Witness {
     fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
@@ -1238,21 +1252,48 @@ impl Transaction {
     }
 
     pub(crate) fn txid(&self) -> bitcoin_hashes::sha256d::Hash {
-        let expected = self.size_without_witness();
-        let mut bytes = Vec::with_capacity(expected);
-        self.encode_without_witness(&mut bytes);
-        assert_eq!(bytes.len(), expected);
-        assert!(bytes.len() >= Transaction::SIZE_MIN);
-        bitcoin_hashes::sha256d::Hash::hash(&bytes)
+        let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+        self.hash_without_witness(&mut engine);
+        bitcoin_hashes::sha256d::Hash::from_engine(engine)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
-        let expected = self.size_with_witness();
-        let mut bytes = Vec::with_capacity(expected);
-        self.encode(&mut bytes);
-        assert_eq!(bytes.len(), expected);
-        assert!(bytes.len() >= Transaction::SIZE_MIN);
-        bitcoin_hashes::sha256d::Hash::hash(&bytes)
+        self.wtxid_if_witness().unwrap_or_else(|| self.txid())
+    }
+
+    fn hash_without_witness(&self, engine: &mut bitcoin_hashes::sha256d::HashEngine) {
+        engine.input(&self.version.to_le_bytes());
+        match &self.transfers {
+            Transfers::Empty => {
+                engine.input(crate::serialize::encode_compact_size(0).as_slice());
+                engine.input(crate::serialize::encode_compact_size(0).as_slice());
+            }
+            Transfers::NonEmpty { inputs, outputs } => {
+                stream_inputs(engine, inputs.as_slice());
+                stream_outputs(engine, outputs);
+            }
+        }
+        engine.input(&self.lock_time.to_le_bytes());
+    }
+
+    fn wtxid_if_witness(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        match &self.transfers {
+            Transfers::NonEmpty { inputs, outputs } if self.has_witness() => {
+                let inputs = inputs.as_slice();
+                let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+                engine.input(&self.version.to_le_bytes());
+                engine.input(&[WITNESS_MARKER, WITNESS_FLAG]);
+                stream_inputs(&mut engine, inputs);
+                stream_outputs(&mut engine, outputs);
+                for input in inputs {
+                    input.witness.hash_into(&mut engine);
+                }
+                engine.input(&self.lock_time.to_le_bytes());
+                Some(bitcoin_hashes::sha256d::Hash::from_engine(engine))
+            }
+            Transfers::Empty | Transfers::NonEmpty { .. } => None,
+        }
     }
 
     pub(crate) fn size_without_witness(&self) -> usize {
@@ -1287,6 +1328,7 @@ impl Transaction {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn size_with_witness(&self) -> usize {
         let base = self.size_without_witness();
         let witness = self.witness_bytes();
@@ -1456,6 +1498,26 @@ impl Transaction {
     }
 }
 
+fn stream_inputs(engine: &mut bitcoin_hashes::sha256d::HashEngine, inputs: &[TxIn]) {
+    engine.input(crate::serialize::encode_compact_size(inputs.len()).as_slice());
+    for input in inputs {
+        engine.input(input.previous_output.txid.as_byte_array());
+        engine.input(&input.previous_output.vout.to_le_bytes());
+        engine.input(crate::serialize::encode_compact_size(input.script_sig.len()).as_slice());
+        engine.input(&input.script_sig);
+        engine.input(&input.sequence.to_le_bytes());
+    }
+}
+
+fn stream_outputs(engine: &mut bitcoin_hashes::sha256d::HashEngine, outputs: &[TxOut]) {
+    engine.input(crate::serialize::encode_compact_size(outputs.len()).as_slice());
+    for output in outputs {
+        engine.input(&output.value.to_le_bytes());
+        engine.input(crate::serialize::encode_compact_size(output.script_pubkey.len()).as_slice());
+        engine.input(&output.script_pubkey);
+    }
+}
+
 fn check_outputs_and_sigops(
     size_without_witness: usize,
     inputs: &[TxIn],
@@ -1506,6 +1568,10 @@ impl HashedTransaction {
 
     pub(crate) fn txid(&self) -> bitcoin_hashes::sha256d::Hash {
         self.txid
+    }
+
+    pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.transaction.wtxid_if_witness().unwrap_or(self.txid)
     }
 
     pub(crate) fn transaction(&self) -> &Transaction {
@@ -3156,5 +3222,97 @@ mod tests {
         let two: super::Witness = crate::serialize::Decode::decode(&mut input).unwrap();
         assert!(input.is_empty());
         assert_eq!(two.single_item(), None);
+    }
+
+    #[test]
+    fn streaming_txid_and_wtxid_match_serialized_digests() {
+        let empty = super::Transaction::new(1, Vec::new(), Vec::new(), 42).unwrap();
+        let legacy = super::Transaction::new(
+            2,
+            vec![
+                super::TxIn {
+                    previous_output: super::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::hash(&[1]),
+                        vout: 7,
+                    },
+                    script_sig: vec![0x51, 0x52, 0x53],
+                    sequence: 0xffff_fffe,
+                    witness: super::Witness::default(),
+                },
+                super::TxIn {
+                    previous_output: super::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::hash(&[2]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0x1234_5678,
+                    witness: super::Witness::default(),
+                },
+            ],
+            vec![
+                super::TxOut {
+                    value: 50_000,
+                    script_pubkey: vec![0x00, 0x14, 0xaa, 0xbb],
+                },
+                super::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0xcc],
+                },
+            ],
+            500_000,
+        )
+        .unwrap();
+
+        let witness_raw = [0x02_u8, 0x03, 0xde, 0xad, 0xbe, 0x01, 0xef];
+        let mut witness_input = witness_raw.as_slice();
+        let non_empty_witness: super::Witness = Decode::decode(&mut witness_input).unwrap();
+        assert!(witness_input.is_empty());
+        let segwit = super::Transaction::new(
+            2,
+            vec![
+                super::TxIn {
+                    previous_output: super::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::hash(&[3]),
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffd,
+                    witness: super::Witness::default(),
+                },
+                super::TxIn {
+                    previous_output: super::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::hash(&[4]),
+                        vout: 2,
+                    },
+                    script_sig: vec![0x01, 0xaa],
+                    sequence: 0x0000_0001,
+                    witness: non_empty_witness,
+                },
+            ],
+            vec![super::TxOut {
+                value: 100_000,
+                script_pubkey: vec![0x51, 0x20, 0x11],
+            }],
+            123_456,
+        )
+        .unwrap();
+
+        for (transaction, expect_witness) in [(empty, false), (legacy, false), (segwit, true)] {
+            assert_eq!(transaction.has_witness(), expect_witness);
+            let mut without_witness = Vec::new();
+            transaction.encode_without_witness(&mut without_witness);
+            let mut with_witness = Vec::new();
+            transaction.encode(&mut with_witness);
+
+            let expected_txid = bitcoin_hashes::sha256d::Hash::hash(&without_witness);
+            let expected_wtxid = bitcoin_hashes::sha256d::Hash::hash(&with_witness);
+            assert_eq!(transaction.txid(), expected_txid);
+            assert_eq!(transaction.wtxid(), expected_wtxid);
+            assert_eq!(transaction.txid() != transaction.wtxid(), expect_witness);
+
+            let hashed = super::HashedTransaction::new(transaction.clone());
+            assert_eq!(hashed.txid(), expected_txid);
+            assert_eq!(hashed.wtxid(), expected_wtxid);
+        }
     }
 }
