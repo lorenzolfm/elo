@@ -257,14 +257,14 @@
               nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
             } ''
               cd ${sources}
-              mapfile -d "" workflow_files < <(find .github/workflows -type f -print0)
+              mapfile -d "" workflow_files < <(find .github/workflows ! -type d -print0)
               wait $!
               (( ''${#workflow_files[@]} > 0 ))
               actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
-              mapfile -d "" hook_files < <(find .githooks -type f -print0)
+              mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
               wait $!
               (( ''${#hook_files[@]} > 0 ))
-              shellcheck --shell=bash -- "''${hook_files[@]}"
+              shellcheck --norc --shell=bash -- "''${hook_files[@]}"
               touch "$out"
             '';
 
