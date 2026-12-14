@@ -25,11 +25,13 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="elo home">
-        <img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">
-        <span class="brand-name">elo</span>
+      <div class="brand-group">
+        <a class="brand" href="#top">
+          <img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">
+          <span class="brand-name">elo</span>
+        </a>
         <span class="brand-tag">bitcoin daemon</span>
-      </a>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="#what">What it does</a>
         <a href="#why">Design</a>
@@ -333,7 +335,7 @@
             </div>
             <p class="step-desc">Clone the repository, build <code>./result/bin/elo</code>, or run clippy, tests, formatting, comment lint, and fuzz corpus replay.</p>
             <div class="code-wrap">
-              <pre><code>git clone https://github.com/lorenzolfm/elo.git
+              <pre tabindex="0" role="region" aria-label="Build and run all CI gates commands"><code>git clone https://github.com/lorenzolfm/elo.git
 cd elo
 nix build
 nix flake check</code></pre>
@@ -347,7 +349,7 @@ nix flake check</code></pre>
             </div>
             <p class="step-desc">Sync from a network&rsquo;s DNS seeds with persistent storage and Prometheus metrics, or point at a local regtest peer with JSON-RPC enabled.</p>
             <div class="code-wrap">
-              <pre><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet
+              <pre tabindex="0" role="region" aria-label="Run the daemon commands"><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet
 ./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 regtest 127.0.0.1:18444</code></pre>
             </div>
           </article>
@@ -359,7 +361,7 @@ nix flake check</code></pre>
             </div>
             <p class="step-desc">Build and load the rootless OCI image (UID <code>65534</code>) or pull <code>ghcr.io/lorenzolfm/elo:main</code>.</p>
             <div class="code-wrap">
-              <pre><code>nix build .#elo-image &amp;&amp; docker load --input result
+              <pre tabindex="0" role="region" aria-label="Run the hardened container image commands"><code>nix build .#elo-image &amp;&amp; docker load --input result
 docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.0.0.1</code></pre>
             </div>
           </article>
@@ -371,7 +373,7 @@ docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.
             </div>
             <p class="step-desc">Rebuild the package and its compiled dependencies and fail if the output bytes differ.</p>
             <div class="code-wrap">
-              <pre><code>nix build .#elo .#elo.cargoArtifacts
+              <pre tabindex="0" role="region" aria-label="Verify reproducibility commands"><code>nix build .#elo .#elo.cargoArtifacts
 nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
             </div>
           </article>
@@ -379,7 +381,7 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
 
         <div class="usage-box">
           <h3>CLI synopsis</h3>
-          <pre><code>elo [--datadir &lt;path&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid=&lt;hash|0&gt;] &lt;mainnet|testnet4|signet|regtest&gt; [&lt;ip|name&gt;[:port]]</code></pre>
+          <pre tabindex="0" role="region" aria-label="CLI synopsis"><code>elo [--datadir &lt;path&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid=&lt;hash|0&gt;] &lt;mainnet|testnet4|signet|regtest&gt; [&lt;ip|name&gt;[:port]]</code></pre>
           <p class="usage-note">
             IPv6 peers use brackets such as <code>[::1]:8333</code>. <code>regtest</code> has no DNS seeds so it requires a peer; <code>--rpc</code> requires <code>--datadir</code> or <code>--rpc-cookie</code>.
           </p>
