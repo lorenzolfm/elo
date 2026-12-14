@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod addr_relay;
+pub mod addr_relay;
 pub mod addrman;
 pub mod anchors;
 pub mod asmap;
@@ -23,6 +23,7 @@ pub mod net;
 mod net_processing;
 pub mod netgroup;
 mod p2p_bounds;
+pub mod peer_manager;
 mod pow;
 mod probes;
 mod protocol;

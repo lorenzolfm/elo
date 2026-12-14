@@ -95,6 +95,7 @@ const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
+const _: () = assert!((TRIED_CAPACITY + NEW_CAPACITY).checked_mul(100).is_some());
 const _: () = assert!(SAVE_INTERVAL.as_secs() == 900);
 const _: () = assert!(ADDR_TIME_FALLBACK_AGE_SECS == 432_000);
 const _: () = assert!(FLAG_LAST_TRY == 1 << 0);
@@ -698,6 +699,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         &self.secret_key
     }
 
+    pub fn group(&self, ip: std::net::IpAddr) -> crate::netgroup::NetGroup {
+        self.mapper.group(ip)
+    }
+
     pub fn len(&self) -> usize {
         self.new_count.saturating_add(self.tried_count)
     }
@@ -1061,6 +1066,47 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 }
             }
         }
+    }
+
+    pub fn get_addr(
+        &self,
+        max_addresses: usize,
+        max_pct: u8,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Vec<crate::addr_relay::WireAddr> {
+        assert!(max_pct <= 100);
+        assert!(self.entries.len() <= TRIED_CAPACITY + NEW_CAPACITY);
+        let mut eligible: Vec<crate::addr_relay::WireAddr> = self
+            .entries
+            .values()
+            .filter(|entry| !entry.is_terrible(now))
+            .map(|entry| crate::addr_relay::WireAddr {
+                addr: entry.addr,
+                services: entry.services,
+                time: u32::try_from(entry.last_seen).unwrap_or(u32::MAX),
+            })
+            .collect();
+        let target = (eligible
+            .len()
+            .checked_mul(usize::from(max_pct))
+            .expect("eligible count times percentage fits in usize")
+            / 100)
+            .min(max_addresses);
+        assert!(target <= eligible.len());
+        for index in 0..target {
+            let remaining = eligible.len() - index;
+            assert!(remaining >= 1);
+            let swap_index = index + pick_index(rng.next_u64(), remaining);
+            assert!(swap_index >= index);
+            assert!(swap_index < eligible.len());
+            eligible.swap(index, swap_index);
+        }
+        eligible.truncate(target);
+        assert_eq!(eligible.len(), target);
+        assert!(eligible.len() <= max_addresses);
+        assert!(eligible.len() <= self.entries.len());
+        eligible
     }
 
     fn find_in_bucket(
@@ -3202,5 +3248,78 @@ mod tests {
             fallback
         );
         assert_eq!(super::sanitize_addr_time(0, 100), 0);
+    }
+
+    #[test]
+    fn get_addr_samples_non_terrible_entries_with_pct_and_cap_bounds() {
+        let mut am = super::AddrMan::new(
+            [7; 32],
+            crate::chainparams::Network::Mainnet,
+            TestPrefixMapper,
+        );
+        let mut rng = TestRng::new(1);
+        let now = 1_700_000_000_u64;
+        assert!(am.get_addr(1_000, 23, now, &mut rng).is_empty());
+
+        for i in 1..=20_u8 {
+            let addr = v4_addr(45, i, 0, 1, 8333);
+            let source = v4_ip(46, i, 0, 1);
+            assert!(am.add(
+                addr,
+                u64::from(i) | 9,
+                now - u64::from(i),
+                source,
+                0,
+                now,
+                &mut rng
+            ));
+        }
+        assert_eq!(am.len(), 20);
+
+        assert!(am.get_addr(0, 23, now, &mut rng).is_empty());
+        assert!(am.get_addr(1_000, 0, now, &mut rng).is_empty());
+
+        let pct_23 = am.get_addr(1_000, 23, now, &mut rng);
+        assert_eq!(pct_23.len(), 4);
+        let unique: std::collections::BTreeSet<std::net::SocketAddr> =
+            pct_23.iter().map(|entry| entry.addr).collect();
+        assert_eq!(unique.len(), 4);
+        for entry in &pct_23 {
+            let stored = am.get(entry.addr).unwrap();
+            assert_eq!(entry.services, stored.services);
+            assert_eq!(u64::from(entry.time), stored.last_seen);
+        }
+
+        let capped = am.get_addr(2, 100, now, &mut rng);
+        assert_eq!(capped.len(), 2);
+
+        let all = am.get_addr(1_000, 100, now, &mut rng);
+        assert_eq!(all.len(), 20);
+
+        let mut rng_a = TestRng::new(101);
+        let mut rng_b = TestRng::new(202);
+        let sample_a = am.get_addr(1_000, 100, now, &mut rng_a);
+        let sample_b = am.get_addr(1_000, 100, now, &mut rng_b);
+        assert_ne!(sample_a, sample_b);
+
+        let future = now + super::HORIZON_SECS + 10;
+        let fresh_addr = v4_addr(50, 50, 0, 1, 8333);
+        let clamped_time = u64::from(u32::MAX) + 500;
+        assert!(am.add(
+            fresh_addr,
+            1 << 40,
+            clamped_time,
+            v4_ip(51, 51, 0, 1),
+            0,
+            clamped_time,
+            &mut rng,
+        ));
+        let fresh_only = am.get_addr(1_000, 100, clamped_time, &mut rng);
+        assert_eq!(fresh_only.len(), 1);
+        assert_eq!(fresh_only[0].addr, fresh_addr);
+        assert_eq!(fresh_only[0].services, 1 << 40);
+        assert_eq!(fresh_only[0].time, u32::MAX);
+
+        assert!(am.get_addr(1_000, 100, future, &mut rng).is_empty());
     }
 }

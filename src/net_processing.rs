@@ -191,7 +191,10 @@ fn our_version(peer: std::net::SocketAddr, timestamp: i64, nonce: u64) -> crate:
 #[derive(Debug)]
 enum State {
     AwaitingVersion,
-    AwaitingVerack(crate::protocol::Version),
+    AwaitingVerack {
+        theirs: crate::protocol::Version,
+        addr_format: crate::addr_relay::AddrFormat,
+    },
 }
 
 #[derive(Debug)]
@@ -519,7 +522,11 @@ impl<'a> PendingHandshake<'a> {
 pub(crate) enum Step<'a> {
     Wait(Handshake<'a>),
     Reply(Handshake<'a>, HandshakeOutbound),
-    Done(Box<SyncingPeer<'a>>, crate::protocol::Version),
+    Done(
+        Box<SyncingPeer<'a>>,
+        crate::protocol::Version,
+        crate::addr_relay::AddrFormat,
+    ),
 }
 
 impl<'a> Handshake<'a> {
@@ -603,7 +610,10 @@ impl<'a> Handshake<'a> {
             State::AwaitingVersion => {
                 if message.msg_type() == crate::protocol::VERSION {
                     let theirs = receive_version(message, self.nonce)?;
-                    let state = State::AwaitingVerack(theirs);
+                    let state = State::AwaitingVerack {
+                        theirs,
+                        addr_format: crate::addr_relay::AddrFormat::V1,
+                    };
                     let handshake = next(
                         state,
                         self.chain,
@@ -631,7 +641,10 @@ impl<'a> Handshake<'a> {
                     Ok(Step::Wait(handshake))
                 }
             }
-            State::AwaitingVerack(theirs) => {
+            State::AwaitingVerack {
+                theirs,
+                addr_format,
+            } => {
                 assert!(theirs.version >= PROTOCOL_VERSION_MIN);
                 assert_ne!(theirs.nonce, self.nonce);
                 assert!(
@@ -666,9 +679,17 @@ impl<'a> Handshake<'a> {
                         branch_tip: None,
                         best: None,
                     };
-                    Ok(Step::Done(Box::new(peer), theirs))
+                    Ok(Step::Done(Box::new(peer), theirs, addr_format))
                 } else {
-                    let state = State::AwaitingVerack(theirs);
+                    let addr_format = if message.msg_type() == crate::protocol::SENDADDRV2 {
+                        crate::addr_relay::AddrFormat::V2
+                    } else {
+                        addr_format
+                    };
+                    let state = State::AwaitingVerack {
+                        theirs,
+                        addr_format,
+                    };
                     let handshake = next(
                         state,
                         self.chain,
@@ -2848,7 +2869,7 @@ pub(crate) struct OwnerSynced {
 
 #[derive(Debug)]
 pub(crate) enum OwnerPeer {
-    Handshake(OwnerHandshake),
+    Handshake(Box<OwnerHandshake>),
     Syncing(Box<OwnerSyncing>),
     Synced(Box<OwnerSynced>),
 }
@@ -2857,7 +2878,13 @@ pub(crate) enum OwnerPeer {
 pub(crate) enum OwnerHandshakeReply {
     Wait,
     Reply(HandshakeOutbound),
-    Done(Box<(crate::protocol::Version, Progress)>),
+    Done(
+        Box<(
+            crate::protocol::Version,
+            crate::addr_relay::AddrFormat,
+            Progress,
+        )>,
+    ),
 }
 
 #[derive(Debug)]
@@ -2899,14 +2926,14 @@ impl OwnerPeer {
         }
         let progress = Progress::from_chain_access(chain, None);
         Ok((
-            OwnerPeer::Handshake(OwnerHandshake {
+            OwnerPeer::Handshake(Box::new(OwnerHandshake {
                 state: State::AwaitingVersion,
                 work_min,
                 salt,
                 nonce,
                 timestamp,
                 message_count: 0,
-            }),
+            })),
             outbound,
             progress,
         ))
@@ -2929,7 +2956,10 @@ impl OwnerPeer {
                     if handshake.message_count >= MESSAGE_COUNT_MAX {
                         return Err(HandshakeError::TooManyMessages);
                     }
-                    handshake.state = State::AwaitingVerack(theirs);
+                    handshake.state = State::AwaitingVerack {
+                        theirs,
+                        addr_format: crate::addr_relay::AddrFormat::V1,
+                    };
                     Ok((
                         OwnerPeer::Handshake(handshake),
                         OwnerHandshakeReply::Reply(HandshakeOutbound::SendAddrV2AndVerack),
@@ -2941,7 +2971,10 @@ impl OwnerPeer {
                     Ok((OwnerPeer::Handshake(handshake), OwnerHandshakeReply::Wait))
                 }
             }
-            State::AwaitingVerack(theirs) => {
+            State::AwaitingVerack {
+                theirs,
+                addr_format,
+            } => {
                 if message.msg_type() == crate::protocol::VERACK {
                     let (download, salt) =
                         if crate::chain::ChainAccess::tip(chain).work() < handshake.work_min {
@@ -2971,13 +3004,21 @@ impl OwnerPeer {
                     };
                     Ok((
                         OwnerPeer::Syncing(Box::new(syncing)),
-                        OwnerHandshakeReply::Done(Box::new((theirs, progress))),
+                        OwnerHandshakeReply::Done(Box::new((theirs, addr_format, progress))),
                     ))
                 } else {
                     if handshake.message_count >= MESSAGE_COUNT_MAX {
                         return Err(HandshakeError::TooManyMessages);
                     }
-                    handshake.state = State::AwaitingVerack(theirs);
+                    let addr_format = if message.msg_type() == crate::protocol::SENDADDRV2 {
+                        crate::addr_relay::AddrFormat::V2
+                    } else {
+                        addr_format
+                    };
+                    handshake.state = State::AwaitingVerack {
+                        theirs,
+                        addr_format,
+                    };
                     Ok((OwnerPeer::Handshake(handshake), OwnerHandshakeReply::Wait))
                 }
             }
@@ -3944,6 +3985,7 @@ pub(crate) mod fuzz {
         let mut model = HandshakeModel {
             nonce,
             theirs: None,
+            addr_format: crate::addr_relay::AddrFormat::V1,
             message_count: 0,
         };
         while !script.unread.is_empty() {
@@ -3959,8 +4001,12 @@ pub(crate) mod fuzz {
                     Ok(super::Step::Reply(next, super::HandshakeOutbound::SendAddrV2AndVerack)),
                     Ok(HandshakeExpected::Reply),
                 ) => handshake = next,
-                (Ok(super::Step::Done(peer, theirs)), Ok(HandshakeExpected::Done(expected))) => {
+                (
+                    Ok(super::Step::Done(peer, theirs, addr_format)),
+                    Ok(HandshakeExpected::Done(expected, expected_format)),
+                ) => {
                     assert_eq!(theirs, expected);
+                    assert_eq!(addr_format, expected_format);
                     return Ok(*peer);
                 }
                 (Err(error), Err(expected)) => {
@@ -4258,6 +4304,7 @@ pub(crate) mod fuzz {
                     crate::protocol::HEADERS,
                     self.headers_payload(base.last, false, false),
                 ),
+                2 if kind / 8 == 30 => (crate::protocol::SENDADDRV2, Vec::new()),
                 2 => (crate::protocol::VERACK, Vec::new()),
                 3 => (crate::protocol::PING, self.nonce().to_le_bytes().to_vec()),
                 4 => (crate::protocol::PONG, self.pong_payload(base.ping_nonce)),
@@ -4482,6 +4529,7 @@ pub(crate) mod fuzz {
     struct HandshakeModel {
         nonce: u64,
         theirs: Option<crate::protocol::Version>,
+        addr_format: crate::addr_relay::AddrFormat,
         message_count: u32,
     }
 
@@ -4489,7 +4537,7 @@ pub(crate) mod fuzz {
     enum HandshakeExpected {
         Wait,
         Reply,
-        Done(crate::protocol::Version),
+        Done(crate::protocol::Version, crate::addr_relay::AddrFormat),
     }
 
     impl HandshakeModel {
@@ -4525,7 +4573,11 @@ pub(crate) mod fuzz {
                     HandshakeExpected::Reply
                 }
                 Some(theirs) if msg_type == crate::protocol::VERACK => {
-                    return Ok(HandshakeExpected::Done(theirs.clone()));
+                    return Ok(HandshakeExpected::Done(theirs.clone(), self.addr_format));
+                }
+                Some(_) if msg_type == crate::protocol::SENDADDRV2 => {
+                    self.addr_format = crate::addr_relay::AddrFormat::V2;
+                    HandshakeExpected::Wait
                 }
                 _ => HandshakeExpected::Wait,
             };
@@ -5660,7 +5712,7 @@ mod tests {
         let (handshake, _) =
             reply(handshake.receive(&core_message(crate::fixtures::VERSION_FRAME)));
         match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
-            Ok(super::Step::Done(peer, _)) => *peer,
+            Ok(super::Step::Done(peer, _, _)) => *peer,
             other => panic!("{other:?}"),
         }
     }
@@ -5828,7 +5880,25 @@ mod tests {
         let theirs =
             crate::protocol::Version::decode(&mut crate::fixtures::version_payload().as_slice());
         match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
-            Ok(super::Step::Done(_, version)) => assert_eq!(Ok(version), theirs),
+            Ok(super::Step::Done(_, version, addr_format)) => {
+                assert_eq!(Ok(version), theirs);
+                assert_eq!(addr_format, crate::addr_relay::AddrFormat::V2);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn handshake_negotiates_v1_without_sendaddrv2_or_when_sent_before_version() {
+        let mut chain = regtest();
+        let handshake =
+            wait(start(&mut chain).receive(&core_message(crate::fixtures::SENDADDRV2_FRAME)));
+        let (handshake, _) =
+            reply(handshake.receive(&core_message(crate::fixtures::VERSION_FRAME)));
+        match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
+            Ok(super::Step::Done(_, _, addr_format)) => {
+                assert_eq!(addr_format, crate::addr_relay::AddrFormat::V1);
+            }
             other => panic!("{other:?}"),
         }
     }

@@ -65,6 +65,9 @@ jobs:
       - name: elo-fmt
         run: nix build --no-link --print-build-logs .#elo-fmt
 
+      - name: elo-nix-fmt
+        run: nix build --no-link --print-build-logs .#elo-nix-fmt
+
       - name: elo-clippy
         run: nix build --no-link --print-build-logs .#elo-clippy
 

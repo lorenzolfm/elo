@@ -402,6 +402,13 @@ impl RpcChain {
         }
     }
 
+    fn tip_bits(&self) -> u32 {
+        match self {
+            RpcChain::View(view) => view.tip_bits(),
+            RpcChain::Handle(handle) => handle.snapshot().tip_bits(),
+        }
+    }
+
     fn chain_tips(&self) -> crate::chain::ChainTips {
         match self {
             RpcChain::View(view) => view.chain_tips(),
@@ -1015,8 +1022,7 @@ impl Server {
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info(crate::net::clock());
-        crate::json::Value::float(crate::pow::difficulty(info.bits))
+        crate::json::Value::float(crate::pow::difficulty(self.chain.tip_bits()))
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -3505,9 +3511,18 @@ mod tests {
         assert_eq!(field(&tips[1], "branchlen").as_i64(), Some(0));
         assert_eq!(field(&tips[1], "status").as_str(), Some("active"));
 
+        let diff_ahead_reply =
+            call(r#"{"jsonrpc":"2.0","id":4,"method":"getdifficulty","params":[]}"#);
+        let diff_ahead: f64 = match field(&diff_ahead_reply, "result") {
+            crate::json::Value::Number(number) => number.as_str().parse().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!((diff_ahead - crate::pow::difficulty(block_1.header.bits)).abs() < 1e-24);
+        assert_eq!(chain.view().tip_bits(), block_1.header.bits);
+
         for method in ["getchaintips", "getdifficulty"] {
             let err = call(&format!(
-                r#"{{"jsonrpc":"2.0","id":4,"method":"{method}","params":[1]}}"#
+                r#"{{"jsonrpc":"2.0","id":5,"method":"{method}","params":[1]}}"#
             ));
             assert_eq!(field(field(&err, "error"), "code").as_i64(), Some(-1));
         }
