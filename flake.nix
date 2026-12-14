@@ -238,6 +238,23 @@
 
           elo-fmt = craneLib.cargoFmt {inherit src;};
 
+          elo-nix-fmt = let
+            nixFiles = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
+            };
+          in
+            pkgs.runCommand "elo-nix-fmt" {
+              nativeBuildInputs = [pkgs.alejandra];
+            } ''
+              cd ${nixFiles}
+              mapfile -d "" files < <(find . -type f -name '*.nix' -print0)
+              wait $!
+              (( ''${#files[@]} > 0 ))
+              alejandra --check "''${files[@]}"
+              touch "$out"
+            '';
+
           elo-comments =
             pkgs.runCommand "elo-comments" {
               nativeBuildInputs = [checkComments];

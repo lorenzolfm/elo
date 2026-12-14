@@ -102,29 +102,15 @@ const _: () = assert!(
 );
 const _: () = assert!(PEER_MEMORY_BYTES_MAX.checked_mul(PEERS_COUNT_MAX).is_some());
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct PeerId(u64);
+pub struct PeerId(u64);
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 impl PeerId {
-    pub(crate) const fn new(id: u64) -> Self {
+    pub const fn new(id: u64) -> Self {
         Self(id)
     }
 
-    pub(crate) const fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
