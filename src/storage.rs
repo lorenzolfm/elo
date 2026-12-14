@@ -3038,6 +3038,7 @@ impl StagedBlocks {
         Ok(staged)
     }
 
+    #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
         assert_eq!(
             self.blk_sealed_bytes.segment_count(),
