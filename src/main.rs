@@ -34,7 +34,8 @@ Options:
   --rpc-cookie <path>
       Path for RPC cookie authentication file. Requires --rpc.
       Missing parent directories are created with owner-only access.
-      Default: <datadir>/[<network>/].cookie.
+      Default: <datadir>/.cookie on mainnet; <datadir>/<network>/.cookie on
+      testnet4, signet, and regtest.
   --assumevalid <hash|0>
       Skip script checks up to the given block hash, or 0 to verify all scripts.
       Default: network-specific checkpoint.
@@ -2546,6 +2547,8 @@ mod tests {
             "--metrics",
             "--rpc",
             "--rpc-cookie",
+            "<datadir>/.cookie on mainnet",
+            "<datadir>/<network>/.cookie",
             "--assumevalid",
             "--v1",
             "--script-threads",

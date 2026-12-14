@@ -3271,7 +3271,10 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert!(elo_cli(&["help", "getblock"]).starts_with("getblock \"blockhash\" ( verbosity )\n\n"));
     assert_eq!(
         elo_cli(&["help", "unknown_rpc"]),
-        bitcoind.cli(&["help", "unknown_rpc"])
+        format!(
+            "{}Run 'help' to list all commands.\n",
+            bitcoind.cli(&["help", "unknown_rpc"])
+        )
     );
 
     bitcoind.cli(&["-named", "disconnectnode", "nodeid=0"]);

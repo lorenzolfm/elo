@@ -148,7 +148,8 @@ block so a peer can resend it. Without `--datadir`, state stays only in memory.
 For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
 JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
-`--rpc-cookie` requires `--rpc` and defaults to `<datadir>/[<network>/].cookie`.
+`--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
+and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`.
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
@@ -334,6 +335,57 @@ the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go 
 does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay with the chain.
 With `--datadir`, elo replays stored blocks on start, so `elo_block_height`, `elo_utxo_coins` and
 `elo_blocks_connected_total` start at the replayed state.
+
+## RPC
+
+With `--rpc`, elo serves JSON-RPC at `POST /`. The flag takes a port on `127.0.0.1`, or an address
+and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bound address and
+cookie path in an `rpc` line before it dials. Another path gets `404`, and another method gets
+`405` with `Allow: POST`.
+
+Every request requires HTTP Basic authentication using credentials from the cookie file in
+`__cookie__:<hex>` format (32 random bytes from `/dev/urandom` encoded as 64 lowercase hex digits).
+Missing or invalid credentials return `401` with `WWW-Authenticate: Basic realm="jsonrpc"`. By
+default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
+`<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`, or to the path passed to
+`--rpc-cookie <path>`. elo creates the cookie file atomically with mode `0600` and deletes it on a
+clean stop.
+
+```sh
+curl --user "$(cat /path/to/datadir/.cookie)" \
+  --header 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
+  http://127.0.0.1:8332/
+```
+
+elo accepts JSON-RPC 1.0 (when `jsonrpc` is omitted, `null`, or `"1.0"`) and JSON-RPC 2.0
+(`"jsonrpc": "2.0"`), with either positional array or named object `params`. JSON-RPC 2.0
+notifications (requests without `id`) return `204 No Content`. Batch requests (JSON arrays of
+request objects) return a JSON array of replies, `[]` for an empty batch, or `204 No Content` when
+every item in the batch is a JSON-RPC 2.0 notification. JSON-RPC 2.0 errors return HTTP `200` with
+an `error` object; JSON-RPC 1.0 errors use legacy HTTP status codes (`400` for invalid requests,
+`404` for unknown methods, and `500` for other RPC errors).
+
+Server limits: request bodies are capped at 64 KiB, batches are capped at 64 requests, and each
+request/response exchange times out after 30 s. Call `help "<command>"` for argument types,
+defaults, parameter aliases, and return schemas.
+
+| Category | Synopsis | Summary |
+| --- | --- | --- |
+| `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
+| `Blockchain` | `getblock "blockhash" ( verbosity )` | If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'. |
+| `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
+| `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
+| `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
+| `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
+| `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
+| `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
+| `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
+| `Control` | `stop` | Request a graceful shutdown of elo. |
+| `Control` | `uptime` | Returns the total uptime of the server in seconds. |
+| `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
+| `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
+| `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 
 ## Build
 

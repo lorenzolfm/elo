@@ -56,6 +56,18 @@ fn check_cli_parity(readme: &str, main_rs: &str, help: &str) -> Result<(), Strin
     if !intro.contains("`--rpc`") || !intro.contains("`--rpc-cookie`") {
         return Err("README.md intro does not document --rpc and --rpc-cookie rules".to_owned());
     }
+    for (source, text) in [("README.md intro", intro), ("elo --help", help)] {
+        if !text.contains("<datadir>/.cookie") || !text.contains("<datadir>/<network>/.cookie") {
+            return Err(format!(
+                "{source} does not document per-network default cookie paths"
+            ));
+        }
+        for network in ["mainnet", "testnet4", "signet", "regtest"] {
+            if !text.contains(network) {
+                return Err(format!("{source} does not mention {network}"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -408,6 +420,229 @@ fn check_metrics_parity(readme: &str, live: &[(String, String)]) -> Result<(), S
     Ok(())
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[((triple >> 6) & 0x3f) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[(triple & 0x3f) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn parse_json_result_string(payload: &str) -> String {
+    let marker = "\"result\":\"";
+    let start = payload
+        .find(marker)
+        .map(|index| index + marker.len())
+        .unwrap_or_else(|| panic!("missing JSON string result in RPC response: {payload}"));
+    let mut chars = payload[start..].chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return out,
+            '\\' => match chars.next().expect("incomplete JSON escape") {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => panic!("unexpected JSON escape \\{other} in RPC help"),
+            },
+            other => out.push(other),
+        }
+    }
+    panic!("unterminated JSON string result in RPC response: {payload}");
+}
+
+fn scrape_live_rpc_methods() -> Vec<(String, String, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    static COOKIE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+    let cookie_path = std::env::temp_dir().join(format!(
+        "elo-readme-rpc-{}-{}.cookie",
+        std::process::id(),
+        COOKIE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let body = runtime.block_on(async {
+        let chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
+        let server = elo::rpc::Server::start(
+            chain.view(),
+            cookie_path.clone(),
+            std::time::Instant::now(),
+            Vec::new,
+        )
+        .expect("start rpc server");
+        let credentials = std::fs::read_to_string(&cookie_path).expect("read rpc cookie");
+        let auth = encode_base64(credentials.as_bytes());
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let listener = elo::rpc::Server::listen(addr).expect("bind rpc listener");
+        let bound = listener.local_addr().expect("local_addr");
+
+        let rpc_body = r#"{"jsonrpc":"2.0","id":1,"method":"help","params":[]}"#;
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+            rpc_body.len()
+        );
+
+        let client = async {
+            let mut stream = tokio::net::TcpStream::connect(bound)
+                .await
+                .expect("connect rpc");
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("write rpc request");
+            let mut response = Vec::new();
+            stream
+                .read_to_end(&mut response)
+                .await
+                .expect("read rpc response");
+            String::from_utf8(response).expect("UTF-8 rpc response")
+        };
+
+        let serve = server.serve(listener);
+        let mut serve = std::pin::pin!(serve);
+        let mut client = std::pin::pin!(client);
+        std::future::poll_fn(|context| {
+            if let std::task::Poll::Ready(output) = client.as_mut().poll(context) {
+                return std::task::Poll::Ready(output);
+            }
+            match serve.as_mut().poll(context) {
+                std::task::Poll::Ready(()) => panic!("rpc server stopped before answering help"),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    });
+
+    let (head, payload) = body
+        .split_once("\r\n\r\n")
+        .expect("HTTP response separator in rpc help scrape");
+    assert!(
+        head.starts_with("HTTP/1.1 200 "),
+        "unexpected rpc help status: {head}"
+    );
+    let help_text = parse_json_result_string(payload);
+    let mut category: Option<String> = None;
+    let mut methods = Vec::new();
+    for line in help_text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(title) = line.strip_prefix("== ").and_then(|s| s.strip_suffix(" ==")) {
+            category = Some(title.to_owned());
+            continue;
+        }
+        let current_category = category
+            .clone()
+            .expect("RPC help synopsis appeared before any category heading");
+        let name = line
+            .split_whitespace()
+            .next()
+            .expect("RPC method name in synopsis")
+            .to_owned();
+        methods.push((current_category, name, line.to_owned()));
+    }
+    assert!(!methods.is_empty(), "scraped zero RPC methods");
+    methods
+}
+
+fn parse_readme_rpc_table(readme: &str) -> Result<Vec<(String, String, String)>, String> {
+    let section = readme_section(readme, "RPC");
+    let rows = parse_table_rows(section);
+    if rows.is_empty() {
+        return Err("missing RPC table in README.md".to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut methods = Vec::new();
+    for row in rows {
+        if row.len() != 3 {
+            return Err(format!("expected 3 columns in RPC table row: {row:?}"));
+        }
+        let category = backtick_tokens(&row[0])
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing category in RPC row: {row:?}"))?
+            .to_owned();
+        let synopsis = backtick_tokens(&row[1])
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing synopsis in RPC row: {row:?}"))?
+            .to_owned();
+        let name = synopsis
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| format!("empty synopsis in RPC row: {row:?}"))?
+            .to_owned();
+        if row[2].is_empty() {
+            return Err(format!("missing summary in RPC row: {row:?}"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "duplicate RPC method '{name}' in README.md RPC table"
+            ));
+        }
+        methods.push((category, name, synopsis));
+    }
+    Ok(methods)
+}
+
+fn check_rpc_parity(readme: &str, live: &[(String, String, String)]) -> Result<(), String> {
+    let section = readme_section(readme, "RPC");
+    for required in [
+        "POST /",
+        "__cookie__:<hex>",
+        "0600",
+        "64 KiB",
+        "64 requests",
+        "30 s",
+        "curl ",
+        "<datadir>/.cookie",
+        "<datadir>/<network>/.cookie",
+    ] {
+        if !section.contains(required) {
+            return Err(format!("README.md RPC section missing '{required}'"));
+        }
+    }
+    let documented = parse_readme_rpc_table(readme)?;
+    if documented != live {
+        return Err(format!(
+            "README.md RPC table drifted from elo::rpc::Server:\nexpected: {live:#?}\nactual: {documented:#?}"
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn readme_cli_matches_main() {
     let readme = manifest_file("README.md");
@@ -431,16 +666,28 @@ fn readme_metrics_table_matches_metrics() {
 }
 
 #[test]
+fn readme_rpc_table_matches_rpc() {
+    let readme = manifest_file("README.md");
+    let live = scrape_live_rpc_methods();
+    check_rpc_parity(&readme, &live).unwrap();
+}
+
+#[test]
 fn drift_checks_detect_removed_interfaces() {
     let readme = manifest_file("README.md");
     let main_rs = manifest_file("src/main.rs");
     let logging_rs = manifest_file("src/logging.rs");
     let help = run_help();
     let live = scrape_live_metrics_families();
+    let live_rpc = scrape_live_rpc_methods();
 
     let missing_flag = readme.replacen("[--v1] ", "", 1);
     assert_ne!(missing_flag, readme);
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
+
+    let missing_cookie_rule = readme.replacen("`<datadir>/.cookie`", "`<datadir>/cookie`", 1);
+    assert_ne!(missing_cookie_rule, readme);
+    assert!(check_cli_parity(&missing_cookie_rule, &main_rs, &help).is_err());
 
     let missing_event = readme.replacen(
         "| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |\n",
@@ -461,4 +708,12 @@ fn drift_checks_detect_removed_interfaces() {
     );
     assert_ne!(missing_metric, readme);
     assert!(check_metrics_parity(&missing_metric, &live).is_err());
+
+    let missing_rpc = readme.replacen(
+        "| `Blockchain` | `getblock \"blockhash\" ( verbosity )` | If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'. |\n",
+        "",
+        1,
+    );
+    assert_ne!(missing_rpc, readme);
+    assert!(check_rpc_parity(&missing_rpc, &live_rpc).is_err());
 }

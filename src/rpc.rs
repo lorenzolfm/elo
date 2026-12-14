@@ -85,11 +85,23 @@ impl HelpCategory {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HelpArg {
+    name: &'static str,
+    arg_type: &'static str,
+    required: bool,
+    default: Option<&'static str>,
+    aliases: &'static [&'static str],
+    description: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HelpEntry {
     category: HelpCategory,
     name: &'static str,
     synopsis: &'static str,
     description: &'static str,
+    args: &'static [HelpArg],
+    result: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,84 +159,304 @@ impl RpcMethod {
                 name: "getbestblockhash",
                 synopsis: "getbestblockhash",
                 description: "Returns the hash of the best (tip) block in the most-work fully-validated chain.",
+                args: &[],
+                result: "\"hex\"    (string) The block hash, hex-encoded.",
             },
             RpcMethod::GetBlock => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblock",
                 synopsis: "getblock \"blockhash\" ( verbosity )",
                 description: "If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'.",
+                args: &[
+                    HelpArg {
+                        name: "blockhash",
+                        arg_type: "string",
+                        required: true,
+                        default: None,
+                        aliases: &[],
+                        description: "The block hash",
+                    },
+                    HelpArg {
+                        name: "verbosity",
+                        arg_type: "numeric or boolean",
+                        required: false,
+                        default: Some("1"),
+                        aliases: &["verbose"],
+                        description: "0 or false for hex-encoded data, 1 or true for a JSON object",
+                    },
+                ],
+                result: "\
+For verbosity = 0:
+\"hex\"    (string) Serialized, hex-encoded data for block 'hash'.
+
+For verbosity = 1:
+{
+  \"hash\": \"hex\",                 (string) The block hash
+  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain
+  \"height\": n,                   (numeric) The block height
+  \"version\": n,                  (numeric) The block version
+  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
+  \"merkleroot\": \"hex\",           (string) The merkle root
+  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
+  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
+  \"nonce\": n,                    (numeric) The nonce
+  \"bits\": \"hex\",                 (string) The bits
+  \"target\": \"hex\",               (string) The difficulty target
+  \"difficulty\": n,               (numeric) The difficulty
+  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
+  \"nTx\": n,                      (numeric) The number of transactions in the block
+  \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
+  \"nextblockhash\": \"hex\",        (string, optional) The hash of the next block
+  \"strippedsize\": n,             (numeric) The block size excluding witness data
+  \"size\": n,                     (numeric) The block size
+  \"weight\": n,                   (numeric) The block weight as defined in BIP 141
+  \"coinbase_tx\": {               (json object) Coinbase transaction summary
+    \"version\": n,                (numeric) Coinbase transaction version
+    \"locktime\": n,               (numeric) Coinbase transaction locktime
+    \"sequence\": n,               (numeric) Coinbase input sequence number
+    \"coinbase\": \"hex\",           (string) Coinbase scriptSig in hex
+    \"witness\": \"hex\"             (string, optional) Single coinbase witness item in hex
+  },
+  \"tx\": [                        (json array) Transaction IDs in the block
+    \"hex\",                       (string) The transaction id
+    ...
+  ]
+}",
             },
             RpcMethod::GetBlockchainInfo => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblockchaininfo",
                 synopsis: "getblockchaininfo",
                 description: "Returns an object containing various state info regarding blockchain processing.",
+                args: &[],
+                result: "\
+{
+  \"chain\": \"str\",                (string) Current network name (main, testnet4, signet, regtest)
+  \"blocks\": n,                   (numeric) The height of the most-work fully-validated chain
+  \"headers\": n,                  (numeric) The current number of headers validated
+  \"bestblockhash\": \"hex\",        (string) The hash of the currently best block
+  \"bits\": \"hex\",                 (string) nBits: compact representation of the block difficulty target
+  \"target\": \"hex\",               (string) The difficulty target
+  \"difficulty\": n,               (numeric) The current difficulty
+  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
+  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
+  \"verificationprogress\": n,     (numeric) Estimate of verification progress [0..1]
+  \"initialblockdownload\": bool,  (boolean) Estimate of whether this node is in Initial Block Download mode
+  \"chainwork\": \"hex\",            (string) Total amount of work in active chain, in hexadecimal
+  \"size_on_disk\": n,             (numeric) Estimated size of the block and undo files on disk in bytes
+  \"pruned\": bool,                (boolean) Whether blocks are subject to pruning (always false)
+  \"warnings\": [                  (json array) Any network and blockchain warnings
+    \"str\",
+    ...
+  ]
+}",
             },
             RpcMethod::GetBlockCount => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblockcount",
                 synopsis: "getblockcount",
                 description: "Returns the height of the most-work fully-validated chain.",
+                args: &[],
+                result: "n    (numeric) The current block count.",
             },
             RpcMethod::GetBlockHash => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblockhash",
                 synopsis: "getblockhash height",
                 description: "Returns hash of block in best-block-chain at height provided.",
+                args: &[HelpArg {
+                    name: "height",
+                    arg_type: "numeric",
+                    required: true,
+                    default: None,
+                    aliases: &[],
+                    description: "The height index",
+                }],
+                result: "\"hex\"    (string) The block hash, hex-encoded.",
             },
             RpcMethod::GetBlockHeader => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblockheader",
                 synopsis: "getblockheader \"blockhash\" ( verbose )",
                 description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
+                args: &[
+                    HelpArg {
+                        name: "blockhash",
+                        arg_type: "string",
+                        required: true,
+                        default: None,
+                        aliases: &[],
+                        description: "The block hash",
+                    },
+                    HelpArg {
+                        name: "verbose",
+                        arg_type: "boolean",
+                        required: false,
+                        default: Some("true"),
+                        aliases: &[],
+                        description: "true for a JSON object, false for the hex-encoded data",
+                    },
+                ],
+                result: "\
+For verbose = false:
+\"hex\"    (string) Serialized, hex-encoded data for blockheader 'hash'.
+
+For verbose = true:
+{
+  \"hash\": \"hex\",                 (string) The block hash
+  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain
+  \"height\": n,                   (numeric) The block height
+  \"version\": n,                  (numeric) The block version
+  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
+  \"merkleroot\": \"hex\",           (string) The merkle root
+  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
+  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
+  \"nonce\": n,                    (numeric) The nonce
+  \"bits\": \"hex\",                 (string) The bits
+  \"target\": \"hex\",               (string) The difficulty target
+  \"difficulty\": n,               (numeric) The difficulty
+  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
+  \"nTx\": n,                      (numeric) The number of transactions in the block
+  \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
+  \"nextblockhash\": \"hex\"         (string, optional) The hash of the next block
+}",
             },
             RpcMethod::GetChainTips => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getchaintips",
                 synopsis: "getchaintips",
                 description: "Return information about all known tips in the block tree.",
+                args: &[],
+                result: "\
+[
+  {
+    \"height\": n,                 (numeric) Height of the chain tip
+    \"hash\": \"hex\",               (string) Block hash of the tip
+    \"branchlen\": n,              (numeric) Zero for main chain, otherwise length of branch connecting the tip to the main chain
+    \"status\": \"str\"              (string) Status of the chain tip (active or headers-only)
+  },
+  ...
+]",
             },
             RpcMethod::GetDifficulty => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getdifficulty",
                 synopsis: "getdifficulty",
                 description: "Returns the proof-of-work difficulty as a multiple of the minimum difficulty.",
+                args: &[],
+                result: "n    (numeric) The proof-of-work difficulty as a multiple of the minimum difficulty.",
             },
             RpcMethod::Help => HelpEntry {
                 category: HelpCategory::Control,
                 name: "help",
                 synopsis: "help ( \"command\" )",
                 description: "List all commands, or get help for a specified command.",
+                args: &[HelpArg {
+                    name: "command",
+                    arg_type: "string",
+                    required: false,
+                    default: Some("all commands"),
+                    aliases: &[],
+                    description: "The command to get help on",
+                }],
+                result: "\"str\"    (string) The help text.",
             },
             RpcMethod::Stop => HelpEntry {
                 category: HelpCategory::Control,
                 name: "stop",
                 synopsis: "stop",
                 description: "Request a graceful shutdown of elo.",
+                args: &[],
+                result: "\"str\"    (string) A string with the content 'elo stopping'.",
             },
             RpcMethod::Uptime => HelpEntry {
                 category: HelpCategory::Control,
                 name: "uptime",
                 synopsis: "uptime",
                 description: "Returns the total uptime of the server in seconds.",
+                args: &[],
+                result: "n    (numeric) The number of seconds that the server has been running.",
             },
             RpcMethod::GetConnectionCount => HelpEntry {
                 category: HelpCategory::Network,
                 name: "getconnectioncount",
                 synopsis: "getconnectioncount",
                 description: "Returns the number of connections to other nodes.",
+                args: &[],
+                result: "n    (numeric) The connection count.",
             },
             RpcMethod::GetNetworkInfo => HelpEntry {
                 category: HelpCategory::Network,
                 name: "getnetworkinfo",
                 synopsis: "getnetworkinfo",
                 description: "Returns an object containing various state info regarding P2P networking.",
+                args: &[],
+                result: "\
+{
+  \"version\": n,                  (numeric) The server version
+  \"subversion\": \"str\",           (string) The server subversion string
+  \"protocolversion\": n,          (numeric) The protocol version
+  \"localservices\": \"hex\",        (string) The services offered to the network
+  \"localservicesnames\": [        (json array) The services offered to the network, in human-readable form
+    \"str\",
+    ...
+  ],
+  \"localrelay\": bool,            (boolean) True if transaction relay is enabled
+  \"timeoffset\": n,               (numeric) The time offset
+  \"networkactive\": bool,         (boolean) Whether P2P networking is enabled
+  \"connections\": n,              (numeric) The total number of connections
+  \"connections_in\": n,           (numeric) The number of inbound connections
+  \"connections_out\": n,          (numeric) The number of outbound connections
+  \"networks\": [                  (json array) Information per network
+    {
+      \"name\": \"str\",             (string) Network name (ipv4, ipv6, onion, i2p, cjdns)
+      \"limited\": bool,           (boolean) Whether the network is limited
+      \"reachable\": bool,         (boolean) Whether the network is reachable
+      \"proxy\": \"str\",            (string) The proxy used for this network
+      \"proxy_randomize_credentials\": bool (boolean) Whether randomized credentials are used
+    },
+    ...
+  ],
+  \"localaddresses\": [            (json array) List of local addresses
+    ...
+  ],
+  \"warnings\": [                  (json array) Any network and blockchain warnings
+    \"str\",
+    ...
+  ]
+}",
             },
             RpcMethod::GetPeerInfo => HelpEntry {
                 category: HelpCategory::Network,
                 name: "getpeerinfo",
                 synopsis: "getpeerinfo",
                 description: "Returns data about each connected network peer as a JSON array of objects.",
+                args: &[],
+                result: "\
+[
+  {
+    \"id\": n,                     (numeric) Peer index
+    \"addr\": \"str\",               (string) The IP address and port of the peer
+    \"network\": \"str\",            (string) Network (ipv4, ipv6, or not_publicly_routable)
+    \"services\": \"hex\",           (string) The services offered
+    \"servicesnames\": [           (json array) The services offered, in human-readable form
+      \"str\",
+      ...
+    ],
+    \"relaytxes\": bool,           (boolean) Whether peer relays transactions
+    \"conntime\": n,               (numeric) The UNIX epoch time of the connection
+    \"timeoffset\": n,             (numeric) The time offset in seconds
+    \"version\": n,                (numeric) The peer version
+    \"subver\": \"str\",             (string) The string version
+    \"inbound\": bool,             (boolean) Inbound (true) or outbound (false)
+    \"synced_headers\": n,         (numeric) The last header in common with this peer, or -1
+    \"synced_blocks\": n,          (numeric) The last block in common with this peer, or -1
+    \"connection_type\": \"str\",    (string) Type of connection (block-relay-only)
+    \"transport_protocol_type\": \"str\", (string) Transport protocol type (v1 or v2)
+    \"session_id\": \"hex\"          (string) The BIP324 session ID in hex, or empty for v1
+  },
+  ...
+]",
             },
         }
     }
@@ -246,13 +478,42 @@ const fn str_eq(left: &str, right: &str) -> bool {
     true
 }
 
+const fn validate_help_entry(entry: HelpEntry) {
+    assert!(!entry.name.is_empty());
+    assert!(!entry.synopsis.is_empty());
+    assert!(!entry.description.is_empty());
+    assert!(!entry.result.is_empty());
+    let mut arg_index = 0;
+    while arg_index < entry.args.len() {
+        let arg = entry.args[arg_index];
+        assert!(!arg.name.is_empty());
+        assert!(!arg.arg_type.is_empty());
+        assert!(!arg.description.is_empty());
+        if let Some(default) = arg.default {
+            assert!(!arg.required);
+            assert!(!default.is_empty());
+        }
+        let mut other_arg = 0;
+        while other_arg < arg_index {
+            assert!(!str_eq(entry.args[other_arg].name, arg.name));
+            other_arg += 1;
+        }
+        let mut alias_index = 0;
+        while alias_index < arg.aliases.len() {
+            let alias = arg.aliases[alias_index];
+            assert!(!alias.is_empty());
+            assert!(!str_eq(alias, arg.name));
+            alias_index += 1;
+        }
+        arg_index += 1;
+    }
+}
+
 const fn validate_methods(methods: &[RpcMethod]) {
     let mut index = 0;
     while index < methods.len() {
         let entry = methods[index].help();
-        assert!(!entry.name.is_empty());
-        assert!(!entry.synopsis.is_empty());
-        assert!(!entry.description.is_empty());
+        validate_help_entry(entry);
         let mut other = 0;
         while other < index {
             assert!(!str_eq(methods[other].help().name, entry.name));
@@ -1293,16 +1554,48 @@ impl Server {
             return Ok(crate::json::Value::String(out));
         }
         if let Some(method) = RpcMethod::parse(command) {
-            let entry = method.help();
-            return Ok(crate::json::Value::String(format!(
-                "{}\n\n{}",
-                entry.synopsis, entry.description
+            return Ok(crate::json::Value::String(format_command_help(
+                method.help(),
             )));
         }
         Ok(crate::json::Value::String(format!(
-            "help: unknown command: {command}"
+            "help: unknown command: {command}\nRun 'help' to list all commands."
         )))
     }
+}
+
+fn format_command_help(entry: HelpEntry) -> String {
+    let mut out = String::new();
+    let written = write!(out, "{}\n\n{}", entry.synopsis, entry.description);
+    assert!(written.is_ok());
+    if !entry.args.is_empty() {
+        out.push_str("\n\nArguments:");
+        for (index, arg) in entry.args.iter().enumerate() {
+            let requirement = if arg.required { "required" } else { "optional" };
+            let written = write!(
+                out,
+                "\n{}. {} ({}, {}",
+                index + 1,
+                arg.name,
+                arg.arg_type,
+                requirement
+            );
+            assert!(written.is_ok());
+            if let Some(default) = arg.default {
+                let written = write!(out, ", default={default}");
+                assert!(written.is_ok());
+            }
+            if !arg.aliases.is_empty() {
+                let written = write!(out, ", alias={}", arg.aliases.join(", "));
+                assert!(written.is_ok());
+            }
+            let written = write!(out, ") {}", arg.description);
+            assert!(written.is_ok());
+        }
+    }
+    let written = write!(out, "\n\nResult:\n{}", entry.result);
+    assert!(written.is_ok());
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4003,9 +4296,22 @@ mod tests {
                 entry.name
             ));
             let single_text = field(&single, "result").as_str().unwrap();
+            assert_eq!(single_text, super::format_command_help(entry));
+            assert!(
+                single_text.starts_with(&format!("{}\n\n{}", entry.synopsis, entry.description)),
+                "{}",
+                entry.name
+            );
+            assert!(
+                single_text.contains("\n\nResult:\n"),
+                "missing Result section for {}",
+                entry.name
+            );
             assert_eq!(
-                single_text,
-                format!("{}\n\n{}", entry.synopsis, entry.description)
+                single_text.contains("\n\nArguments:\n"),
+                !entry.args.is_empty(),
+                "{}",
+                entry.name
             );
             if method != super::RpcMethod::Stop {
                 let probe = call(&format!(
@@ -4023,6 +4329,34 @@ mod tests {
             }
         }
 
+        let getblock_help =
+            call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblock"]}"#);
+        let getblock_text = field(&getblock_help, "result").as_str().unwrap();
+        assert!(getblock_text.contains(
+            "\n\nArguments:\n1. blockhash (string, required) The block hash\n2. verbosity (numeric or boolean, optional, default=1, alias=verbose) 0 or false for hex-encoded data, 1 or true for a JSON object\n\nResult:\nFor verbosity = 0:\n"
+        ));
+        assert!(getblock_text.contains("\nFor verbosity = 1:\n"));
+        assert!(getblock_text.contains("\"coinbase_tx\""));
+
+        let getblockhash_help =
+            call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblockhash"]}"#);
+        let getblockhash_text = field(&getblockhash_help, "result").as_str().unwrap();
+        assert!(getblockhash_text.contains("1. height (numeric, required) The height index"));
+
+        let getblockheader_help =
+            call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblockheader"]}"#);
+        let getblockheader_text = field(&getblockheader_help, "result").as_str().unwrap();
+        assert!(getblockheader_text.contains(
+            "1. blockhash (string, required) The block hash\n2. verbose (boolean, optional, default=true) true for a JSON object, false for the hex-encoded data"
+        ));
+        assert!(!getblockheader_text.contains("alias="));
+
+        let help_cmd_help = call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["help"]}"#);
+        let help_cmd_text = field(&help_cmd_help, "result").as_str().unwrap();
+        assert!(help_cmd_text.contains(
+            "1. command (string, optional, default=all commands) The command to get help on"
+        ));
+
         let help_null = call(r#"{"jsonrpc":"2.0","id":11,"method":"help","params":[null]}"#);
         assert_eq!(field(&help_null, "result").as_str(), Some(help_text));
         let help_empty = call(r#"{"jsonrpc":"2.0","id":12,"method":"help","params":[""]}"#);
@@ -4032,7 +4366,7 @@ mod tests {
             call(r#"{"jsonrpc":"2.0","id":13,"method":"help","params":{"command":"nope"}}"#);
         assert_eq!(
             field(&help_unknown, "result").as_str(),
-            Some("help: unknown command: nope")
+            Some("help: unknown command: nope\nRun 'help' to list all commands.")
         );
 
         let help_bad_type = call(r#"{"jsonrpc":"2.0","id":14,"method":"help","params":[123]}"#);
@@ -4182,6 +4516,106 @@ mod tests {
         for &methods in invalid {
             let result = std::panic::catch_unwind(|| super::validate_methods(methods));
             assert!(result.is_err(), "{methods:?}");
+        }
+
+        const VALID_ARG: super::HelpArg = super::HelpArg {
+            name: "alpha",
+            arg_type: "string",
+            required: false,
+            default: Some("1"),
+            aliases: &["a", "b"],
+            description: "desc",
+        };
+        const VALID_ENTRY: super::HelpEntry = super::HelpEntry {
+            category: super::HelpCategory::Control,
+            name: "sample",
+            synopsis: "sample ( alpha )",
+            description: "Sample command.",
+            args: &[VALID_ARG],
+            result: "\"ok\"",
+        };
+        super::validate_help_entry(VALID_ENTRY);
+        assert_eq!(
+            super::format_command_help(VALID_ENTRY),
+            "sample ( alpha )\n\nSample command.\n\nArguments:\n1. alpha (string, optional, default=1, alias=a, b) desc\n\nResult:\n\"ok\""
+        );
+
+        const INVALID_ENTRIES: &[super::HelpEntry] = &[
+            super::HelpEntry {
+                name: "",
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                synopsis: "",
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                description: "",
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                result: "",
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    name: "",
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    arg_type: "",
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    description: "",
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    required: true,
+                    default: Some("1"),
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    required: false,
+                    default: Some(""),
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    aliases: &[""],
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[super::HelpArg {
+                    aliases: &["alpha"],
+                    ..VALID_ARG
+                }],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[VALID_ARG, VALID_ARG],
+                ..VALID_ENTRY
+            },
+        ];
+        for &entry in INVALID_ENTRIES {
+            let result = std::panic::catch_unwind(|| super::validate_help_entry(entry));
+            assert!(result.is_err(), "{entry:?}");
         }
     }
 
