@@ -917,14 +917,18 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         rng: &mut impl crate::addrman::AddrRng,
         actions: &mut Vec<PeerAction>,
     ) {
-        assert!(crate::addr_relay::is_addr(message.msg_type()));
+        let format = crate::addr_relay::AddrFormat::from_msg_type(message.msg_type())
+            .expect("on_addr_message expects addr or addrv2");
         let Some(active) = self.peers.get_mut(&peer) else {
             return;
         };
         let Some(relay) = active.addr_relay.as_mut() else {
             return;
         };
-        let received = match relay.bucket.receive(message, now_secs) {
+        let received = match relay
+            .bucket
+            .receive_payload(format, message.payload(), now_secs)
+        {
             Ok(received) => received,
             Err(error) => {
                 let removed = self.peers.remove(&peer);
