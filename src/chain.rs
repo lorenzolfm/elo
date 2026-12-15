@@ -230,31 +230,34 @@ impl std::error::Error for ProduceHintsError {}
 
 const CHANGE_WAKERS_MAX: usize = 16;
 
+pub(crate) type SharedHeaderStore = std::sync::Arc<std::sync::Mutex<crate::storage::HeaderStore>>;
+
+pub(crate) fn lock_header_store(
+    store: &std::sync::Mutex<crate::storage::HeaderStore>,
+) -> std::sync::MutexGuard<'_, crate::storage::HeaderStore> {
+    match store.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => panic!("header store lock poisoned: {poisoned}"),
+    }
+}
+
 #[derive(Debug)]
 enum StoreState {
     Memory,
-    Persistent(Box<crate::storage::HeaderStore>),
+    Persistent(SharedHeaderStore),
     CommitInFlight,
 }
 
 impl StoreState {
-    fn as_ref(&self) -> Option<&crate::storage::HeaderStore> {
+    fn lock_if_persistent(&self) -> Option<std::sync::MutexGuard<'_, crate::storage::HeaderStore>> {
         match self {
-            StoreState::Persistent(store) => Some(store),
+            StoreState::Persistent(store) => Some(lock_header_store(store)),
             StoreState::Memory => None,
             StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
         }
     }
 
-    fn as_mut(&mut self) -> Option<&mut crate::storage::HeaderStore> {
-        match self {
-            StoreState::Persistent(store) => Some(store),
-            StoreState::Memory => None,
-            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
-        }
-    }
-
-    fn take_for_commit(&mut self) -> Box<crate::storage::HeaderStore> {
+    fn take_for_commit(&mut self) -> SharedHeaderStore {
         match std::mem::replace(self, StoreState::CommitInFlight) {
             StoreState::Persistent(store) => store,
             StoreState::Memory => unreachable!("commit requires a persistent store"),
@@ -444,7 +447,7 @@ enum CommitKind {
 struct StoreCommitInner {
     chain_id: ChainId,
     kind: CommitKind,
-    store: Box<crate::storage::HeaderStore>,
+    store: SharedHeaderStore,
     plan: crate::storage::HeaderCommitPlan,
 }
 
@@ -455,7 +458,7 @@ pub(crate) struct StoreCommit(Box<StoreCommitInner>);
 pub(crate) struct CompletedStoreCommit {
     chain_id: ChainId,
     kind: CommitKind,
-    store: Box<crate::storage::HeaderStore>,
+    store: SharedHeaderStore,
     result: Result<(), crate::storage::StorageError>,
 }
 
@@ -463,7 +466,7 @@ impl StoreCommit {
     fn new(
         chain_id: ChainId,
         kind: CommitKind,
-        store: Box<crate::storage::HeaderStore>,
+        store: SharedHeaderStore,
         plan: crate::storage::HeaderCommitPlan,
     ) -> Self {
         StoreCommit(Box::new(StoreCommitInner {
@@ -475,8 +478,11 @@ impl StoreCommit {
     }
 
     pub(crate) fn run(self) -> CompletedStoreCommit {
-        let mut inner = *self.0;
-        let result = inner.store.execute_commit(inner.plan);
+        let inner = *self.0;
+        let result = {
+            let mut store = lock_header_store(&inner.store);
+            store.execute_commit(inner.plan)
+        };
         CompletedStoreCommit {
             chain_id: inner.chain_id,
             kind: inner.kind,
@@ -843,7 +849,8 @@ impl Chain {
 
     #[cfg(test)]
     pub(crate) fn replace_store_for_test(&mut self, store: crate::storage::HeaderStore) {
-        self.inner.borrow_mut().store = StoreState::Persistent(Box::new(store));
+        self.inner.borrow_mut().store =
+            StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
     }
 
     pub fn filter_height(&self) -> Option<usize> {
@@ -1191,6 +1198,10 @@ impl Chain {
 }
 
 impl ChainView {
+    pub fn tip(&self) -> Tip {
+        self.inner.borrow().tip()
+    }
+
     pub(crate) fn block_count(&self) -> usize {
         self.inner.borrow().connected_height()
     }
@@ -1245,10 +1256,8 @@ impl ChainView {
     }
 
     pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
-        match &self.inner.borrow().store {
-            StoreState::Persistent(store) => Some(store.staged_blocks_height()),
-            StoreState::Memory | StoreState::CommitInFlight => None,
-        }
+        let store = self.shared_store()?;
+        Some(lock_header_store(&store).staged_blocks_height())
     }
 
     pub(crate) fn committed_block_hash(
@@ -1259,7 +1268,15 @@ impl ChainView {
         let StoreState::Persistent(store) = &inner.store else {
             return None;
         };
-        (height <= store.staged_blocks_height()).then(|| inner.header_at(height).hash())
+        let staged_height = lock_header_store(store).staged_blocks_height();
+        (height <= staged_height).then(|| inner.header_at(height).hash())
+    }
+
+    pub(crate) fn shared_store(&self) -> Option<SharedHeaderStore> {
+        match &self.inner.borrow().store {
+            StoreState::Persistent(store) => Some(std::sync::Arc::clone(store)),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        }
     }
 
     pub(crate) fn is_commit_in_flight(&self) -> bool {
@@ -1294,22 +1311,19 @@ impl ChainView {
         &self,
         f: impl FnOnce(&crate::storage::HeaderStore) -> R,
     ) -> Option<R> {
-        let inner = self.inner.borrow();
-        match &inner.store {
-            StoreState::Persistent(store) => Some(f(store)),
-            StoreState::Memory | StoreState::CommitInFlight => None,
-        }
+        let store = self.shared_store()?;
+        let guard = lock_header_store(&store);
+        Some(f(&guard))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_store_mut<R>(
         &self,
         f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
     ) -> Option<R> {
-        let mut inner = self.inner.borrow_mut();
-        match &mut inner.store {
-            StoreState::Persistent(store) => Some(f(store)),
-            StoreState::Memory | StoreState::CommitInFlight => None,
-        }
+        let store = self.shared_store()?;
+        let mut guard = lock_header_store(&store);
+        Some(f(&mut guard))
     }
 }
 
@@ -1725,7 +1739,7 @@ impl ChainInner {
             chain.utxo.coins_count(),
             store.utxo_checkpoint().coins_count
         );
-        chain.store = StoreState::Persistent(Box::new(store));
+        chain.store = StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
         Ok(chain)
     }
 
@@ -1774,7 +1788,7 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return None;
         };
-        let tip = store.filter_tip()?;
+        let tip = lock_header_store(store).filter_tip()?;
         (tip.height <= self.connected_height()
             && self.header_at(tip.height).hash() == tip.block_hash)
             .then_some(tip.height)
@@ -1787,6 +1801,7 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(None);
         };
+        let store = lock_header_store(store);
         if height > self.connected_height() || height >= store.filter_count() {
             return Ok(None);
         }
@@ -1832,7 +1847,7 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return None;
         };
-        let tip = store.txpos_tip()?;
+        let tip = lock_header_store(store).txpos_tip()?;
         (tip.height <= self.connected_height()
             && self.header_at(tip.height).hash() == tip.block_hash)
             .then_some(tip.height)
@@ -1842,7 +1857,7 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return None;
         };
-        let tip = store.txid_tip()?;
+        let tip = lock_header_store(store).txid_tip()?;
         (tip.height <= self.connected_height()
             && self.header_at(tip.height).hash() == tip.block_hash)
             .then_some(tip.height)
@@ -1855,6 +1870,7 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(None);
         };
+        let store = lock_header_store(store);
         let Some(txpos_tip) = store.txpos_tip() else {
             return Ok(None);
         };
@@ -1992,14 +2008,19 @@ impl ChainInner {
             if !self.below_tip.is_empty()
                 && let StoreState::Persistent(header_store) = &self.store
             {
-                let plan = header_store.prepare_commit(
-                    0,
-                    &self.below_tip,
-                    &self.tip,
-                    &[],
-                    genesis_hash,
-                    genesis_work,
-                )?;
+                let plan = {
+                    let mut guard = lock_header_store(header_store);
+                    let plan = guard.prepare_commit(
+                        0,
+                        &self.below_tip,
+                        &self.tip,
+                        &[],
+                        genesis_hash,
+                        genesis_work,
+                    )?;
+                    guard.set_commit_in_flight(true);
+                    plan
+                };
                 let header_store = self.store.take_for_commit();
                 return Ok(Some(StoreCommit::new(
                     self.id,
@@ -2027,12 +2048,17 @@ impl ChainInner {
         assert!(matches!(self.store, StoreState::CommitInFlight));
         assert_eq!(completed.chain_id, self.id);
         assert_eq!(completed.kind, CommitKind::Restart);
+        let blocks_height = {
+            let mut guard = lock_header_store(&completed.store);
+            guard.set_commit_in_flight(false);
+            guard.blocks_height()
+        };
         match completed.result {
             Ok(()) => {
                 assert_eq!(self.utxo.height(), 0);
                 assert_eq!(self.blocks_connected, 0);
                 assert_eq!(self.blocks_scripts_skipped, 0);
-                assert_eq!(completed.store.blocks_height(), 0);
+                assert_eq!(blocks_height, 0);
                 let network = self.network();
                 let assume_valid = self.assume_valid.reset();
                 let genesis = network.genesis();
@@ -2311,8 +2337,8 @@ impl ChainInner {
         let expected_len = fork_height + count;
         if let Some(committed_height) = self
             .store
-            .as_ref()
-            .map(crate::storage::HeaderStore::blocks_height)
+            .lock_if_persistent()
+            .map(|store| store.blocks_height())
         {
             let current_height = self.utxo.height();
             let (action, new_utxo) = if fork_height >= current_height {
@@ -2336,10 +2362,14 @@ impl ChainInner {
                         let StoreState::Persistent(store) = &self.store else {
                             unreachable!("committed_height implies persistent store");
                         };
+                        let (committed_coins, committed_next_out) = {
+                            let guard = lock_header_store(store);
+                            (guard.utxo_checkpoint().coins_count, guard.next_out_num())
+                        };
                         (
                             ReorgAction::ToCommitted {
-                                committed_coins: store.utxo_checkpoint().coins_count,
-                                committed_next_out: store.next_out_num(),
+                                committed_coins,
+                                committed_next_out,
                                 bitset_reorg,
                             },
                             None,
@@ -2353,19 +2383,19 @@ impl ChainInner {
                     }
                     std::cmp::Ordering::Less => {
                         if fork_height == 0 {
-                            let prepared_reset = match (self.store.as_mut(), self.utxo.forest_mut())
-                            {
-                                (Some(store), Some(forest)) => {
-                                    forest.prepare_reset_empty(store.storage_mut()).map_err(
-                                        |error| ExtendError::Storage(error.to_storage_error()),
-                                    )?
-                                }
-                                _ => {
-                                    assert!(self.store.as_ref().is_some());
-                                    assert!(self.utxo.forest().is_some());
-                                    None
-                                }
-                            };
+                            let prepared_reset =
+                                match (self.store.lock_if_persistent(), self.utxo.forest_mut()) {
+                                    (Some(mut store), Some(forest)) => {
+                                        forest.prepare_reset_empty(store.storage_mut()).map_err(
+                                            |error| ExtendError::Storage(error.to_storage_error()),
+                                        )?
+                                    }
+                                    _ => {
+                                        assert!(matches!(self.store, StoreState::Persistent(_)));
+                                        assert!(self.utxo.forest().is_some());
+                                        None
+                                    }
+                                };
                             let new_utxo = crate::storage::UtxoCheckpoint {
                                 coins_count: 0,
                                 grid: prepared_reset
@@ -2428,23 +2458,23 @@ impl ChainInner {
                                     &step.decoded.overwritten,
                                 );
                             }
-                            let prepared_flush = match (self.store.as_mut(), self.utxo.forest_mut())
-                            {
-                                (Some(store), Some(forest)) => forest
-                                    .prepare_flush_with_nursery(
-                                        store.storage_mut(),
-                                        &temp_nursery,
-                                        true,
-                                    )
-                                    .map_err(|error| {
-                                        ExtendError::Storage(error.to_storage_error())
-                                    })?,
-                                _ => {
-                                    assert!(self.store.as_ref().is_some());
-                                    assert!(self.utxo.forest().is_some());
-                                    None
-                                }
-                            };
+                            let prepared_flush =
+                                match (self.store.lock_if_persistent(), self.utxo.forest_mut()) {
+                                    (Some(mut store), Some(forest)) => forest
+                                        .prepare_flush_with_nursery(
+                                            store.storage_mut(),
+                                            &temp_nursery,
+                                            true,
+                                        )
+                                        .map_err(|error| {
+                                            ExtendError::Storage(error.to_storage_error())
+                                        })?,
+                                    _ => {
+                                        assert!(matches!(self.store, StoreState::Persistent(_)));
+                                        assert!(self.utxo.forest().is_some());
+                                        None
+                                    }
+                                };
                             let new_utxo = crate::storage::UtxoCheckpoint {
                                 coins_count: new_coins_count,
                                 grid: prepared_flush
@@ -2452,7 +2482,7 @@ impl ChainInner {
                                     .map(|flush| flush.grid_checkpoint().clone())
                                     .or_else(|| {
                                         self.store
-                                            .as_ref()
+                                            .lock_if_persistent()
                                             .and_then(|store| store.utxo_checkpoint().grid.clone())
                                     }),
                             };
@@ -2484,26 +2514,33 @@ impl ChainInner {
             let StoreState::Persistent(store) = &self.store else {
                 unreachable!("committed_height implies persistent store");
             };
-            let plan = match store.prepare_commit_with_utxo(
-                fork_height,
-                &self.below_tip,
-                &self.tip,
-                &validated.headers,
-                last_hash,
-                new_work,
-                new_utxo,
-            ) {
-                Ok(plan) => plan,
-                Err(error) => {
-                    if matches!(
-                        validated.action,
-                        ReorgAction::ResetToGenesis { .. }
-                            | ReorgAction::FlushBelowCommitted { .. }
-                    ) && let Some(forest) = self.utxo.forest_mut()
-                    {
-                        forest.mark_needs_recovery();
+            let plan = {
+                let mut guard = lock_header_store(store);
+                match guard.prepare_commit_with_utxo(
+                    fork_height,
+                    &self.below_tip,
+                    &self.tip,
+                    &validated.headers,
+                    last_hash,
+                    new_work,
+                    new_utxo,
+                ) {
+                    Ok(plan) => {
+                        guard.set_commit_in_flight(true);
+                        plan
                     }
-                    return Err(ExtendError::Storage(error));
+                    Err(error) => {
+                        drop(guard);
+                        if matches!(
+                            validated.action,
+                            ReorgAction::ResetToGenesis { .. }
+                                | ReorgAction::FlushBelowCommitted { .. }
+                        ) && let Some(forest) = self.utxo.forest_mut()
+                        {
+                            forest.mark_needs_recovery();
+                        }
+                        return Err(ExtendError::Storage(error));
+                    }
                 }
             };
             let store = self.store.take_for_commit();
@@ -2553,16 +2590,21 @@ impl ChainInner {
         };
         match &self.store {
             StoreState::Persistent(store) => {
-                let plan = store
-                    .prepare_commit(
-                        tip_height,
-                        &self.below_tip,
-                        &self.tip,
-                        &validated.headers,
-                        last_hash,
-                        new_work,
-                    )
-                    .map_err(ExtendError::Storage)?;
+                let plan = {
+                    let mut guard = lock_header_store(store);
+                    let plan = guard
+                        .prepare_commit(
+                            tip_height,
+                            &self.below_tip,
+                            &self.tip,
+                            &validated.headers,
+                            last_hash,
+                            new_work,
+                        )
+                        .map_err(ExtendError::Storage)?;
+                    guard.set_commit_in_flight(true);
+                    plan
+                };
                 let store = self.store.take_for_commit();
                 Ok(ChainStep::Pending(
                     PendingCommitToken {
@@ -2592,6 +2634,7 @@ impl ChainInner {
         assert_eq!(token.chain_id, self.id);
         assert_eq!(completed.chain_id, self.id);
         assert_eq!(completed.kind, CommitKind::Headers);
+        lock_header_store(&completed.store).set_commit_in_flight(false);
         self.store = StoreState::Persistent(completed.store);
         if let Err(error) = completed.result {
             if matches!(
@@ -2650,7 +2693,10 @@ impl ChainInner {
                         bitset_reorg,
                     } => {
                         if let StoreState::Persistent(store) = &self.store {
-                            assert_eq!(store.staged_blocks_height(), validated.fork_height);
+                            assert_eq!(
+                                lock_header_store(store).staged_blocks_height(),
+                                validated.fork_height
+                            );
                         }
                         self.utxo.clear_forest_nursery();
                         let fork_hash = self.header_at(validated.fork_height).hash();
@@ -2666,7 +2712,10 @@ impl ChainInner {
                     }
                     ReorgAction::Staged { steps } => {
                         if let StoreState::Persistent(store) = &self.store {
-                            assert_eq!(store.staged_blocks_height(), validated.fork_height);
+                            assert_eq!(
+                                lock_header_store(store).staged_blocks_height(),
+                                validated.fork_height
+                            );
                         }
                         self.apply_staged_disconnects(&steps);
                     }
@@ -2720,7 +2769,10 @@ impl ChainInner {
                 }
                 match &self.store {
                     StoreState::Persistent(store) => {
-                        assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
+                        assert_eq!(
+                            self.utxo.next_out_num(),
+                            lock_header_store(store).staged_next_out_num()
+                        );
                     }
                     StoreState::Memory => {}
                     StoreState::CommitInFlight => {
@@ -3084,10 +3136,8 @@ impl ChainInner {
     }
 
     fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
-        let storage = self
-            .store
-            .as_ref()
-            .map(crate::storage::HeaderStore::storage);
+        let guard = self.store.lock_if_persistent();
+        let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
         self.utxo.stats(storage)
     }
 
@@ -3114,6 +3164,7 @@ impl ChainInner {
                     .map_err(ProduceHintsError::Hintsfile)
             }
             StoreState::Persistent(store) => {
+                let store = lock_header_store(store);
                 assert_eq!(store.staged_blocks_height(), connected);
                 assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
                 let ranges = store
@@ -3152,11 +3203,15 @@ impl ChainInner {
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<crate::utxo_forest::OutNum> {
-        let storage = self
-            .store
-            .as_ref()
-            .map(crate::storage::HeaderStore::storage);
-        self.utxo.coin_out_num_with_storage(storage, outpoint)
+        match &self.store {
+            StoreState::Persistent(store) => {
+                let guard = lock_header_store(store);
+                self.utxo
+                    .coin_out_num_with_storage(Some(guard.storage()), outpoint)
+            }
+            StoreState::Memory => self.utxo.coin_out_num_with_storage(None, outpoint),
+            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
+        }
     }
 
     pub(crate) fn blocks_connected(&self) -> u64 {
@@ -3211,7 +3266,7 @@ impl ChainInner {
     }
 
     fn needs_recovery(&self) -> bool {
-        matches!(&self.store, StoreState::Persistent(store) if store.needs_recovery())
+        matches!(&self.store, StoreState::Persistent(store) if lock_header_store(store).needs_recovery())
             || self
                 .utxo
                 .forest()
@@ -3230,9 +3285,10 @@ impl ChainInner {
             )
             .to_storage_error());
         }
-        let StoreState::Persistent(store) = &mut self.store else {
+        let StoreState::Persistent(store) = &self.store else {
             return Ok(());
         };
+        let mut store = lock_header_store(store);
         assert_eq!(store.staged_blocks_height(), self.utxo.height());
         assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
         if store.staged_blocks_height() == store.blocks_height() {
@@ -3272,14 +3328,16 @@ impl ChainInner {
         }
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
+        drop(store);
         self.notify_change();
         Ok(())
     }
 
     fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
-        let StoreState::Persistent(store) = &mut self.store else {
+        let StoreState::Persistent(store) = &self.store else {
             return Ok(());
         };
+        let mut store = lock_header_store(store);
         assert_eq!(store.staged_blocks_height(), store.blocks_height());
         assert_eq!(self.utxo.height(), store.blocks_height());
         assert_eq!(self.utxo.coins_count(), store.utxo_checkpoint().coins_count);
@@ -3356,13 +3414,16 @@ impl ChainInner {
                     self.rollback_batch(rollbacks);
                     assert_eq!(self.utxo.height(), connected_before);
                     if let StoreState::Persistent(store) = &self.store {
-                        assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
+                        assert_eq!(
+                            self.utxo.next_out_num(),
+                            lock_header_store(store).staged_next_out_num()
+                        );
                     }
                     return Err(error);
                 }
             }
         }
-        if let StoreState::Persistent(store) = &mut self.store {
+        if let StoreState::Persistent(store) = &self.store {
             assert_eq!(undos.len(), 1 + rest.len());
             let mut records = Vec::with_capacity(undos.len());
             for (block, undo) in std::iter::once(first)
@@ -3370,7 +3431,7 @@ impl ChainInner {
                 .zip(&undos)
             {
                 let tx_count = u32::try_from(block.transactions_count().get())
-                    .expect("checked block transaction count fits in u32");
+                    .unwrap_or_else(|_| panic!("checked block transaction count fits in u32"));
                 records.push(crate::storage::BlockRecord {
                     raw_block: block.raw(),
                     raw_undo: undo,
@@ -3378,14 +3439,22 @@ impl ChainInner {
                     out_count: block.outputs_count(),
                 });
             }
-            if let Err(error) = store.stage_blocks(&records) {
-                let expected_next_out_num = store.staged_next_out_num();
+            let stage_result = {
+                let mut guard = lock_header_store(store);
+                match guard.stage_blocks(&records) {
+                    Ok(()) => {
+                        assert_eq!(self.utxo.next_out_num(), guard.staged_next_out_num());
+                        Ok(())
+                    }
+                    Err(error) => Err((error, guard.staged_next_out_num())),
+                }
+            };
+            if let Err((error, expected_next_out_num)) = stage_result {
                 self.rollback_batch(rollbacks);
                 assert_eq!(self.utxo.height(), connected_before);
                 assert_eq!(self.utxo.next_out_num(), expected_next_out_num);
                 return Err(crate::utxo::ConnectError::Storage(error));
             }
-            assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
         }
         const { assert!(usize::BITS <= u64::BITS) };
         let count = (1 + rest_connected.len()) as u64;
@@ -3405,8 +3474,8 @@ impl ChainInner {
                     assert!(self.blocks_scripts_skipped <= self.blocks_connected);
                     assert!(self.blocks_connected >= self.utxo.height() as u64);
                 } else {
-                    if let StoreState::Persistent(store) = &mut self.store {
-                        store.discard_staged_blocks_to(connected_before);
+                    if let StoreState::Persistent(store) = &self.store {
+                        lock_header_store(store).discard_staged_blocks_to(connected_before);
                     }
                     self.rollback_batch(rollbacks);
                     assert_eq!(self.utxo.height(), connected_before);
@@ -3452,10 +3521,8 @@ impl ChainInner {
         let script_check = self.script_check(height, block_chain_work);
         let below_tip = &self.below_tip;
         let tip = &self.tip;
-        let storage = self
-            .store
-            .as_ref()
-            .map(crate::storage::HeaderStore::storage);
+        let guard = self.store.lock_if_persistent();
+        let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
         let outcome = self.utxo.connect_block_with_storage(
             storage,
             block,
@@ -3463,6 +3530,7 @@ impl ChainInner {
             |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
             &mut self.script_pool,
         )?;
+        drop(guard);
         assert_eq!(self.utxo.height(), height.get());
         assert_eq!(self.utxo.best_block(), position.hash());
         self.connected_work = block_chain_work;
@@ -3522,18 +3590,19 @@ impl ChainInner {
             panic!("read_disconnect_step requires persistent store");
         };
         let height = height_nz.get();
-        let (meta, raw_block, raw_undo) = match store.read_block_and_undo(height_nz) {
-            Ok(data) => data,
-            Err(crate::storage::ReadBlockError::Io(error)) => return Err(error),
-            Err(crate::storage::ReadBlockError::Corrupt) => {
-                let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
-                return Err(crate::storage::StorageError::from_io(
-                    crate::storage::FileId::BlockMeta,
-                    crate::storage::Operation::Read,
-                    &io,
-                ));
-            }
-        };
+        let (meta, raw_block, raw_undo) =
+            match lock_header_store(store).read_block_and_undo(height_nz) {
+                Ok(data) => data,
+                Err(crate::storage::ReadBlockError::Io(error)) => return Err(error),
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
+                    return Err(crate::storage::StorageError::from_io(
+                        crate::storage::FileId::BlockMeta,
+                        crate::storage::Operation::Read,
+                        &io,
+                    ));
+                }
+            };
         let Some(position) = self.block_position(height_nz) else {
             let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
             return Err(crate::storage::StorageError::from_io(
@@ -3721,7 +3790,7 @@ impl ChainInner {
             clock,
         );
         let size_on_disk = match &self.store {
-            StoreState::Persistent(store) => store.size_on_disk(),
+            StoreState::Persistent(store) => lock_header_store(store).size_on_disk(),
             StoreState::Memory | StoreState::CommitInFlight => 0,
         };
         BlockchainInfo {
@@ -3787,9 +3856,10 @@ impl ChainInner {
             }
             StoreState::Persistent(store) => {
                 let connected_height = self.connected_height();
+                let guard = lock_header_store(store);
                 if height.get() <= connected_height {
-                    assert_eq!(store.staged_blocks_height(), connected_height);
-                    store
+                    assert_eq!(guard.staged_blocks_height(), connected_height);
+                    guard
                 } else {
                     return Err(ReadStoredBlockError::NotStored);
                 }

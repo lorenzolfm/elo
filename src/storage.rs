@@ -4722,6 +4722,8 @@ pub(crate) struct HeaderStore {
     staged: StagedBlocks,
     segment_sectors_max: u32,
     needs_recovery: bool,
+    commit_in_flight: bool,
+    reorg_epoch: u64,
 }
 
 pub(crate) enum V3MigrationOutcome {
@@ -5043,6 +5045,8 @@ impl LegacyV3Store {
             staged,
             segment_sectors_max: self.segment_sectors_max,
             needs_recovery: false,
+            commit_in_flight: false,
+            reorg_epoch: 0,
         })
     }
 }
@@ -5667,6 +5671,8 @@ impl HeaderStore {
                 staged,
                 segment_sectors_max,
                 needs_recovery: false,
+                commit_in_flight: false,
+                reorg_epoch: 0,
             };
             return Ok(OpenedStore::Ready {
                 store: Box::new(store),
@@ -5812,6 +5818,8 @@ impl HeaderStore {
             staged,
             segment_sectors_max,
             needs_recovery: false,
+            commit_in_flight: false,
+            reorg_epoch: 0,
         };
         Ok(OpenedStore::Ready {
             store: Box::new(store),
@@ -6221,6 +6229,7 @@ impl HeaderStore {
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
             self.staged.reset_to_cursor_truncating(new_blocks);
+            self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
         } else {
             self.discard_staged_blocks_to(fork_height.min(self.staged_blocks_height()));
         }
@@ -6417,10 +6426,26 @@ impl HeaderStore {
         Ok(())
     }
 
+    pub(crate) fn is_commit_in_flight(&self) -> bool {
+        self.commit_in_flight
+    }
+
+    pub(crate) fn set_commit_in_flight(&mut self, in_flight: bool) {
+        assert_ne!(self.commit_in_flight, in_flight);
+        self.commit_in_flight = in_flight;
+    }
+
+    pub(crate) fn reorg_epoch(&self) -> u64 {
+        self.reorg_epoch
+    }
+
     pub(crate) fn discard_staged_blocks_to(&mut self, target_height: usize) {
         let committed = self.blocks_height();
         assert!(target_height >= committed);
         assert!(target_height <= self.staged_blocks_height());
+        if target_height < self.staged_blocks_height() {
+            self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
+        }
         let keep = target_height - committed;
         self.staged.metas.truncate(keep);
         if let Some(last) = self.staged.metas.last() {

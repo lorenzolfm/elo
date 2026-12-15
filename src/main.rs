@@ -303,11 +303,29 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
+    let index_chain = chain.view();
     let index_serve = async {
         match &mut index_runner {
             Some(runner) => {
+                let mut throttle = elo::index::IndexProgressThrottle::default();
                 runner
-                    .run(|name, height| log(&elo::logging::Event::Index { name, height }))
+                    .run(|progress| {
+                        let tip_height = index_chain.tip().height();
+                        if throttle.should_emit(
+                            progress.name,
+                            progress.height,
+                            tip_height,
+                            progress.rewound,
+                            tokio::time::Instant::now(),
+                        ) {
+                            log(&elo::logging::Event::Index {
+                                name: progress.name,
+                                height: progress.height,
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .await
             }
             None => std::future::pending().await,
@@ -331,6 +349,9 @@ async fn run(options: Options) -> std::process::ExitCode {
         ),
     )
     .await;
+    if let Some(runner) = &mut index_runner {
+        runner.drain().await;
+    }
     match done {
         Either::First(Err(elo::index::RunError::Index(error))) => {
             node.drain_background().await;
