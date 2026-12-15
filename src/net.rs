@@ -1985,7 +1985,7 @@ pub(crate) const OWNER_INBOX_CAPACITY: usize = 256;
 
 pub(crate) const PEER_OUTBOX_CAPACITY: usize = 64;
 
-const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::TOTAL_PEERS_MAX * 4);
+const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * 4);
 const _: () = assert!(PEER_OUTBOX_CAPACITY >= 16);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

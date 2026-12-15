@@ -475,12 +475,26 @@ struct ActivePeer {
     addr_relay: Option<AddrRelay>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TipStaleness {
+    last_tip_update_secs: u64,
+    next_check_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ExtraOutboundState {
+    #[default]
+    Idle,
+    Trying,
+    PendingEviction {
+        check_at_secs: u64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct StaleTipState {
-    last_tip_update_secs: Option<u64>,
-    next_stale_check_secs: Option<u64>,
-    try_extra_outbound: bool,
-    next_extra_peer_check_secs: Option<u64>,
+    staleness: Option<TipStaleness>,
+    extra: ExtraOutboundState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -695,7 +709,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     }
 
     pub fn is_trying_extra_outbound(&self) -> bool {
-        self.stale_tip.try_extra_outbound
+        self.stale_tip.extra == ExtraOutboundState::Trying
     }
 
     pub fn needs_automatic_peer(&self) -> bool {
@@ -844,12 +858,15 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     fn effective_full_slots_limit(&self) -> usize {
         let target = self.full_slots_limit();
-        if self.stale_tip.try_extra_outbound {
-            assert!(target > 0);
-            target + EXTRA_OUTBOUND_FULL_MAX
-        } else {
-            target
-        }
+        let limit = match self.stale_tip.extra {
+            ExtraOutboundState::Trying => {
+                assert!(target > 0);
+                target + EXTRA_OUTBOUND_FULL_MAX
+            }
+            ExtraOutboundState::Idle | ExtraOutboundState::PendingEviction { .. } => target,
+        };
+        assert!(limit <= OUTBOUND_FULL_WITH_EXTRA_MAX);
+        limit
     }
 
     fn block_relay_slots_limit(&self) -> usize {
@@ -961,9 +978,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     fn remove_peer(&mut self, peer: PeerId) -> Option<ActivePeer> {
         let removed = self.peers.remove(&peer)?;
-        if self.slot_counts().full_outbound <= self.full_slots_limit() {
-            self.stale_tip.next_extra_peer_check_secs = None;
+        if removed.role == ActiveRole::Automatic(AutomaticRole::OutboundFull) {
+            self.stale_tip.extra = ExtraOutboundState::Idle;
         }
+        assert!(!self.peers.contains_key(&peer));
         Some(removed)
     }
 
@@ -1159,9 +1177,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             if auto_role == AutomaticRole::OutboundFull
                 && self.slot_counts().full_outbound > self.full_slots_limit()
             {
-                self.stale_tip.try_extra_outbound = false;
-                self.stale_tip.next_extra_peer_check_secs =
-                    Some(now_secs.saturating_add(EXTRA_PEER_CHECK_INTERVAL_SECS));
+                assert_eq!(self.stale_tip.extra, ExtraOutboundState::Trying);
+                self.stale_tip.extra = ExtraOutboundState::PendingEviction {
+                    check_at_secs: now_secs.saturating_add(EXTRA_PEER_CHECK_INTERVAL_SECS),
+                };
             }
             self.trim_pending_role(auto_role);
             self.addrman.good(canonical, true, now_secs);
@@ -1301,23 +1320,27 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     fn on_new_block(&mut self, peer: PeerId, now_secs: u64) {
         if let Some(active) = self.peers.get_mut(&peer) {
-            active.last_block_at_secs = Some(
-                active
-                    .last_block_at_secs
-                    .map_or(now_secs, |prev| prev.max(now_secs)),
-            );
+            let peer_updated = active
+                .last_block_at_secs
+                .map_or(now_secs, |prev| prev.max(now_secs));
+            assert!(peer_updated >= now_secs);
+            active.last_block_at_secs = Some(peer_updated);
         }
-        self.stale_tip.last_tip_update_secs = Some(
-            self.stale_tip
-                .last_tip_update_secs
-                .map_or(now_secs, |prev| prev.max(now_secs)),
-        );
-        self.stale_tip.next_stale_check_secs =
-            Some(now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS));
-        if self.stale_tip.try_extra_outbound {
-            self.stale_tip.try_extra_outbound = false;
+        let tip_updated = self
+            .stale_tip
+            .staleness
+            .map_or(now_secs, |prev| prev.last_tip_update_secs.max(now_secs));
+        let next_check_secs = tip_updated.saturating_add(STALE_CHECK_INTERVAL_SECS);
+        assert!(next_check_secs >= tip_updated);
+        self.stale_tip.staleness = Some(TipStaleness {
+            last_tip_update_secs: tip_updated,
+            next_check_secs,
+        });
+        if self.stale_tip.extra == ExtraOutboundState::Trying {
+            self.stale_tip.extra = ExtraOutboundState::Idle;
             self.trim_pending_role(AutomaticRole::OutboundFull);
         }
+        assert!(!self.is_trying_extra_outbound());
     }
 
     fn on_check_stale_tip(
@@ -1331,40 +1354,47 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         if self.is_connect_only() || self.full_slots_limit() == 0 {
             return;
         }
+        assert!(!self.is_connect_only());
+        assert!(self.full_slots_limit() > 0);
         self.evict_extra_outbound_if_due(now_secs, actions);
-        let Some(last_tip_update) = self.stale_tip.last_tip_update_secs else {
-            self.stale_tip.last_tip_update_secs = Some(now_secs);
-            self.stale_tip.next_stale_check_secs =
-                Some(now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS));
+        let Some(staleness) = self.stale_tip.staleness else {
+            self.stale_tip.staleness = Some(TipStaleness {
+                last_tip_update_secs: now_secs,
+                next_check_secs: now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS),
+            });
             return;
         };
-        let next_check = self
-            .stale_tip
-            .next_stale_check_secs
-            .expect("next stale check is set whenever last tip update is set");
-        if now_secs < next_check {
+        let max_next_check = now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS);
+        if now_secs < staleness.next_check_secs {
+            self.stale_tip.staleness = Some(TipStaleness {
+                last_tip_update_secs: staleness.last_tip_update_secs.min(now_secs),
+                next_check_secs: staleness.next_check_secs.min(max_next_check),
+            });
             return;
         }
-        self.stale_tip.next_stale_check_secs =
-            Some(now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS));
-        let silent_secs = now_secs.saturating_sub(last_tip_update);
+        self.stale_tip.staleness = Some(TipStaleness {
+            last_tip_update_secs: staleness.last_tip_update_secs,
+            next_check_secs: max_next_check,
+        });
+        let silent_secs = now_secs.saturating_sub(staleness.last_tip_update_secs);
         let tip_age_secs = now_secs.saturating_sub(tip_time_secs);
-        let stale = blocks_in_flight == 0
-            && ((silent_secs >= STALE_CHECK_INTERVAL_SECS && tip_age_secs >= STALE_TIP_AGE_SECS)
-                || silent_secs >= STALE_TIP_AGE_SECS);
+        let tip_is_old =
+            silent_secs >= STALE_CHECK_INTERVAL_SECS && tip_age_secs >= STALE_TIP_AGE_SECS;
+        let tip_is_silent = silent_secs >= STALE_TIP_AGE_SECS;
+        let stale = blocks_in_flight == 0 && (tip_is_old || tip_is_silent);
         if stale {
             if self.slot_counts().full_outbound == self.full_slots_limit() {
-                self.stale_tip.try_extra_outbound = true;
+                self.stale_tip.extra = ExtraOutboundState::Trying;
                 self.fill_automatic_slots(AutomaticRole::OutboundFull, now_secs, rng, actions);
             }
-        } else if self.stale_tip.try_extra_outbound {
-            self.stale_tip.try_extra_outbound = false;
+        } else if self.stale_tip.extra == ExtraOutboundState::Trying {
+            self.stale_tip.extra = ExtraOutboundState::Idle;
             self.trim_pending_role(AutomaticRole::OutboundFull);
         }
     }
 
     fn evict_extra_outbound_if_due(&mut self, now_secs: u64, actions: &mut Vec<PeerAction>) {
-        let Some(check_at) = self.stale_tip.next_extra_peer_check_secs else {
+        let ExtraOutboundState::PendingEviction { check_at_secs } = self.stale_tip.extra else {
             assert!(self.slot_counts().full_outbound <= self.full_slots_limit());
             return;
         };
@@ -1372,7 +1402,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             self.slot_counts().full_outbound,
             self.full_slots_limit() + EXTRA_OUTBOUND_FULL_MAX
         );
-        if now_secs < check_at {
+        if now_secs < check_at_secs {
+            let clamped =
+                check_at_secs.min(now_secs.saturating_add(EXTRA_PEER_CHECK_INTERVAL_SECS));
+            self.stale_tip.extra = ExtraOutboundState::PendingEviction {
+                check_at_secs: clamped,
+            };
             return;
         }
         let victim = self
@@ -1392,7 +1427,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .remove_peer(victim)
             .expect("selected victim peer is connected");
         assert_eq!(self.slot_counts().full_outbound, self.full_slots_limit());
-        assert!(self.stale_tip.next_extra_peer_check_secs.is_none());
+        assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
         self.addrman.connected(active.addr, now_secs);
         actions.push(PeerAction::Disconnect {
             peer: victim,
@@ -1617,24 +1652,26 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         assert!(connected.automatic() <= OUTBOUND_AUTOMATIC_WITH_EXTRA_MAX);
         assert!(connected.total() <= TOTAL_PEERS_WITH_EXTRA_MAX);
 
-        assert_eq!(
-            self.stale_tip.last_tip_update_secs.is_some(),
-            self.stale_tip.next_stale_check_secs.is_some()
-        );
-        assert_eq!(
-            self.stale_tip.next_extra_peer_check_secs.is_some(),
-            connected.full_outbound > full_target
-        );
-        if self.stale_tip.try_extra_outbound {
-            assert!(!self.is_connect_only());
-            assert!(full_target > 0);
-            assert!(connected.full_outbound <= full_target);
-            assert!(connected.full_outbound + pending.full_outbound <= full_with_extra);
-        } else if connected.full_outbound > full_target {
-            assert_eq!(connected.full_outbound, full_with_extra);
-            assert_eq!(pending.full_outbound, 0);
-        } else {
-            assert!(connected.full_outbound + pending.full_outbound <= full_target);
+        if let Some(staleness) = self.stale_tip.staleness {
+            assert!(staleness.next_check_secs >= staleness.last_tip_update_secs);
+        }
+        match self.stale_tip.extra {
+            ExtraOutboundState::Idle => {
+                assert!(connected.full_outbound <= full_target);
+                assert!(connected.full_outbound + pending.full_outbound <= full_target);
+            }
+            ExtraOutboundState::Trying => {
+                assert!(!self.is_connect_only());
+                assert!(full_target > 0);
+                assert_eq!(connected.full_outbound, full_target);
+                assert!(pending.full_outbound <= EXTRA_OUTBOUND_FULL_MAX);
+            }
+            ExtraOutboundState::PendingEviction { .. } => {
+                assert!(!self.is_connect_only());
+                assert!(full_target > 0);
+                assert_eq!(connected.full_outbound, full_with_extra);
+                assert_eq!(pending.full_outbound, 0);
+            }
         }
         assert!(
             connected.block_relay_only + pending.block_relay_only <= self.block_relay_slots_limit()
@@ -1644,8 +1681,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         if self.is_connect_only() {
             assert_eq!(connected.automatic(), 0);
             assert_eq!(pending.automatic(), 0);
-            assert!(!self.stale_tip.try_extra_outbound);
-            assert!(self.stale_tip.next_extra_peer_check_secs.is_none());
+            assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
         }
 
         let mut seen_addrs = std::collections::BTreeSet::new();
@@ -4199,6 +4235,28 @@ mod tests {
 
         mgr.handle(
             super::PeerEvent::Disconnected {
+                peer: super::PeerId::new(91),
+                now_secs: t_extra_2 + 5,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.slot_counts().full_outbound, 3);
+        assert_eq!(mgr.slot_counts().block_relay_only, 0);
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(92),
+                addr: addrs[5],
+                role: super::PeerRole::BlockRelayOnly,
+                now_secs: t_extra_2 + 6,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.slot_counts().block_relay_only, 1);
+
+        mgr.handle(
+            super::PeerEvent::Disconnected {
                 peer: super::PeerId::new(2),
                 now_secs: t_extra_2 + 10,
             },
@@ -4399,5 +4457,237 @@ mod tests {
         assert!(mgr.peer(super::PeerId::new(10)).is_some());
         assert!(mgr.peer(super::PeerId::new(20)).is_none());
         assert!(mgr.peer(super::PeerId::new(30)).is_some());
+    }
+
+    #[test]
+    fn stale_tip_disconnect_while_trying_resets_extra_state_without_extra_dial() {
+        let mut rng = TestRng::new(1984);
+        let mut addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        let addrs: Vec<std::net::SocketAddr> = (1_u8..=6).map(|i| v4(88, i, 0, 1, 8333)).collect();
+        seed_addrs(&mut addrman, &addrs, 40_000, &mut rng);
+        let cfg = super::PeerManagerConfig::new(
+            super::PeerPolicy::Automatic {
+                full_slots: 2,
+                block_relay_slots: 1,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut mgr = super::PeerManager::new(cfg, addrman);
+        let mut actions = Vec::new();
+
+        for (i, &addr) in addrs.iter().enumerate().take(2) {
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new((i + 1) as u64),
+                    addr,
+                    role: super::PeerRole::OutboundFull,
+                    now_secs: 40_000,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(10),
+                addr: addrs[2],
+                role: super::PeerRole::BlockRelayOnly,
+                now_secs: 40_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: 10_000,
+                blocks_in_flight: 0,
+                now_secs: 40_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: 10_000,
+                blocks_in_flight: 0,
+                now_secs: 40_000 + super::STALE_CHECK_INTERVAL_SECS,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.is_trying_extra_outbound());
+        assert_eq!(mgr.pending_automatic_dial_count(), 1);
+        assert_eq!(actions.len(), 1);
+
+        mgr.handle(
+            super::PeerEvent::Disconnected {
+                peer: super::PeerId::new(10),
+                now_secs: 40_000 + super::STALE_CHECK_INTERVAL_SECS + 1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.is_trying_extra_outbound());
+        assert_eq!(mgr.slot_counts().full_outbound, 2);
+        assert_eq!(mgr.pending_automatic_dial_count(), 1);
+
+        mgr.handle(
+            super::PeerEvent::Disconnected {
+                peer: super::PeerId::new(1),
+                now_secs: 40_000 + super::STALE_CHECK_INTERVAL_SECS + 2,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!mgr.is_trying_extra_outbound());
+        assert_eq!(mgr.slot_counts().full_outbound, 1);
+        assert_eq!(mgr.pending_automatic_dial_count(), 1);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now_secs: 40_000 + super::STALE_CHECK_INTERVAL_SECS + 3,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            super::PeerAction::Dial {
+                role: super::PeerRole::BlockRelayOnly,
+                ..
+            }
+        ));
+        assert_eq!(mgr.pending_automatic_dial_count(), 2);
+    }
+
+    #[test]
+    fn stale_tip_backward_clock_jump_clamps_check_and_eviction_deadlines() {
+        let mut rng = TestRng::new(1985);
+        let mut addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        let addrs: Vec<std::net::SocketAddr> = (1_u8..=6).map(|i| v4(89, i, 0, 1, 8333)).collect();
+        seed_addrs(&mut addrman, &addrs, 50_000, &mut rng);
+        let cfg = super::PeerManagerConfig::new(
+            super::PeerPolicy::Automatic {
+                full_slots: 2,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut mgr = super::PeerManager::new(cfg, addrman);
+        let mut actions = Vec::new();
+
+        for (i, &addr) in addrs.iter().enumerate().take(2) {
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new((i + 1) as u64),
+                    addr,
+                    role: super::PeerRole::OutboundFull,
+                    now_secs: 50_000,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+
+        mgr.handle(
+            super::PeerEvent::NewBlock {
+                peer: super::PeerId::new(1),
+                now_secs: 50_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::NewBlock {
+                peer: super::PeerId::new(1),
+                now_secs: 49_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: 10_000,
+                blocks_in_flight: 0,
+                now_secs: 20_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert!(!mgr.is_trying_extra_outbound());
+
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: 10_000,
+                blocks_in_flight: 0,
+                now_secs: 20_000 + super::STALE_CHECK_INTERVAL_SECS,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.is_trying_extra_outbound());
+        let extra_addr = match actions[0] {
+            super::PeerAction::Dial {
+                addr,
+                role: super::PeerRole::OutboundFull,
+            } => addr,
+            other => panic!("expected extra dial, got {other:?}"),
+        };
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: super::PeerId::new(3),
+                addr: extra_addr,
+                role: super::PeerRole::OutboundFull,
+                now_secs: 60_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.slot_counts().full_outbound, 3);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: 30_000 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.slot_counts().full_outbound, 3);
+
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now_secs: 30_000 + super::EXTRA_PEER_CHECK_INTERVAL_SECS,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(3),
+                reason: super::DisconnectReason::ExtraOutboundEvicted,
+            }]
+        );
+        assert_eq!(mgr.slot_counts().full_outbound, 2);
     }
 }

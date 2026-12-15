@@ -328,6 +328,13 @@ enum PeerTickOutcome {
     Dropped,
 }
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriveDialsOutcome {
+    NoDrop,
+    PeerDropped,
+}
+
 struct PendingDialTask {
     destination: crate::net::Destination,
     manual_index: Option<usize>,
@@ -468,11 +475,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     }
 
     fn now_secs(&self, now_instant: tokio::time::Instant) -> u64 {
-        self.start_unix_secs.saturating_add(
+        let mono_secs = self.start_unix_secs.saturating_add(
             now_instant
                 .saturating_duration_since(self.start_instant)
                 .as_secs(),
-        )
+        );
+        let now_secs = crate::net::clock().max(mono_secs);
+        assert!(now_secs >= self.start_unix_secs);
+        assert!(now_secs >= mono_secs);
+        now_secs
     }
 
     pub fn chain(&self) -> &crate::chain::Chain {
@@ -561,8 +572,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> RunStop {
-        if let Err(stop) = self.drive_dials(&mut on_log) {
-            return stop;
+        assert!(self.connected.is_empty());
+        match self.drive_dials(&mut on_log) {
+            Ok(outcome) => assert_eq!(outcome, DriveDialsOutcome::NoDrop),
+            Err(stop) => return stop,
         }
         self.refresh_metrics(tokio::time::Instant::now().into_std());
 
@@ -743,7 +756,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     fn drive_dials(
         &mut self,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
-    ) -> Result<(), RunStop> {
+    ) -> Result<DriveDialsOutcome, RunStop> {
+        let connected_before = self.connected.len();
         let now_instant = tokio::time::Instant::now();
         let now_secs = self.now_secs(now_instant);
 
@@ -796,7 +810,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.drive_seeds(now_instant, now_secs, on_log)?;
 
         self.next_manager_tick = now_instant + self.manager_tick_interval();
-        Ok(())
+        assert!(self.connected.len() <= connected_before);
+        if self.connected.len() < connected_before {
+            Ok(DriveDialsOutcome::PeerDropped)
+        } else {
+            Ok(DriveDialsOutcome::NoDrop)
+        }
     }
 
     fn manager_tick_interval(&self) -> std::time::Duration {
@@ -1368,7 +1387,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     return Ok(());
                 }
                 let now_secs = self.now_secs(tokio::time::Instant::now());
-                match result {
+                let outcome = match result {
                     Ok(resolved) => {
                         let counts = self.record_seed_addresses(
                             &resolved,
@@ -1381,7 +1400,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 coord.fallback.on_connected();
                             }
                         }
-                        self.drive_dials(on_log)?;
+                        self.drive_dials(on_log)?
                     }
                     Err(error) => {
                         let seed_dest = crate::net::Destination::seed(seed, port);
@@ -1398,8 +1417,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 coord.fallback.on_connected();
                             }
                         }
-                        self.drive_dials(on_log)?;
+                        self.drive_dials(on_log)?
                     }
+                };
+                if outcome == DriveDialsOutcome::PeerDropped {
+                    self.recover_after_peer_drop(on_log).await?;
                 }
                 self.refresh_metrics(tokio::time::Instant::now().into_std());
             }
@@ -1461,7 +1483,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let address = meta.address;
         let now_tokio = tokio::time::Instant::now();
         let now = now_tokio.into_std();
-        let clock_secs = self.now_secs(now_tokio);
+        let clock_secs = crate::net::clock();
+        let peer_manager_secs = self.now_secs(now_tokio);
         let msg_type = message.msg_type();
         let accept_blocks = self.block_peer == Some(peer_id);
         let tip_before = self.chain.tip();
@@ -1592,16 +1615,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let chain_tip_changed = self.chain.tip() != tip_before;
                 let connected_blocks = matches!(outcome, PeerMessageOutcome::Blocks(_));
                 if chain_tip_changed || connected_blocks {
-                    let mut pm_actions = Vec::new();
+                    let mut actions = Vec::new();
                     self.peer_manager.handle(
                         crate::peer_manager::PeerEvent::NewBlock {
                             peer: peer_id,
-                            now_secs: clock_secs,
+                            now_secs: peer_manager_secs,
                         },
                         &mut self.rng,
-                        &mut pm_actions,
+                        &mut actions,
                     );
-                    assert!(pm_actions.is_empty());
+                    assert!(actions.is_empty());
                 }
                 let mut tip_advanced = chain_tip_changed;
                 let mut check_block_peer = tip_advanced;
@@ -1698,6 +1721,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         .copied()
                         .filter(|&id| id != peer_id)
                         .collect();
+                    assert!(other_ids.len() < crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX);
                     for other_id in other_ids {
                         if self.tick_peer_once(other_id, on_log)? == PeerTickOutcome::Dropped {
                             any_dropped = true;
@@ -1871,12 +1895,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 dropped_in_pass = true;
             }
             if !dropped_in_pass {
+                if self.drive_dials(on_log)? == DriveDialsOutcome::PeerDropped {
+                    continue;
+                }
                 recovered = true;
                 break;
             }
         }
         assert!(recovered);
-        self.drive_dials(on_log)?;
         self.refresh_metrics(tokio::time::Instant::now().into_std());
         self.assert_sync_invariants();
         Ok(())
@@ -2110,9 +2136,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .and_then(SeedCoordinator::retry_at)
             .is_some_and(|retry| now >= retry);
         if now >= self.next_manager_tick || any_manual_ready || seed_retry_ready {
-            let connected_before = self.connected.len();
-            self.drive_dials(on_log)?;
-            if self.connected.len() != connected_before {
+            if self.drive_dials(on_log)? == DriveDialsOutcome::PeerDropped {
                 self.recover_after_peer_drop(on_log).await?;
             }
             self.refresh_metrics(tokio::time::Instant::now().into_std());
@@ -2829,7 +2853,10 @@ mod tests {
 
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             loop {
                 let counts = node.peer_manager().slot_counts();
                 let all_getaddr = full_peers
@@ -2987,7 +3014,10 @@ mod tests {
 
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             loop {
                 let counts = node.peer_manager().slot_counts();
                 if counts.manual == 2 {
@@ -3090,7 +3120,10 @@ mod tests {
             );
 
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
 
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut fork_triggered = false;
@@ -3209,7 +3242,10 @@ mod tests {
                 None,
             );
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
-            node2.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node2.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut saw_wrong_magic_retry = false;
             loop {
@@ -3297,7 +3333,10 @@ mod tests {
                 }
                 Ok(())
             };
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 if saw_addr_disconnect.get() && node.connected_count() == 1 {
@@ -3821,7 +3860,10 @@ mod tests {
             assert!(node.manual_targets[1].retry_at().unwrap() > before_rej);
             assert!(!node.manual_targets[1].is_active());
 
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             assert!(!node.manual_targets[1].is_active());
 
             let make_waiting = || {
@@ -5675,7 +5717,10 @@ mod tests {
                 Ok(())
             };
 
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             assert!(node.pending_dials.is_empty());
             assert!(!node.peer_manager.is_trying_extra_outbound());
 
@@ -5683,11 +5728,17 @@ mod tests {
                 crate::peer_manager::STALE_CHECK_INTERVAL_SECS - 1,
             ))
             .await;
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             assert!(node.pending_dials.is_empty());
 
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             assert!(node.peer_manager.is_trying_extra_outbound());
             assert_eq!(node.pending_dials.len(), 1);
             let (&extra_id, extra_pending) = node.pending_dials.iter().next().unwrap();
@@ -5758,7 +5809,10 @@ mod tests {
                 crate::peer_manager::EXTRA_PEER_CHECK_INTERVAL_SECS - 1,
             ))
             .await;
-            node.drive_dials(&mut on_log).unwrap();
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
             assert_eq!(node.peer_manager.slot_counts().full_outbound, 9);
             assert!(node.connected.contains_key(&victim_id));
 
@@ -5989,26 +6043,22 @@ mod tests {
                 Ok(())
             };
 
-            let answer_pings =
-                |node: &mut super::Node<'_, LoopbackOctetGroup, DetRng>,
-                 id: crate::peer_manager::PeerId,
-                 rx: &mut tokio::sync::mpsc::Receiver<crate::net::OwnerToConn>| {
-                    let mut pongs = Vec::new();
-                    let mut getheaders = Vec::new();
-                    while let Ok(msg) = rx.try_recv() {
-                        match msg {
-                            crate::net::OwnerToConn::Send(
-                                crate::net_processing::PeerOutbound::Ping(nonce),
-                            ) => pongs.push(nonce),
-                            crate::net::OwnerToConn::Send(
-                                crate::net_processing::PeerOutbound::GetHeaders(gh),
-                            ) => getheaders.push(gh),
-                            _ => {}
-                        }
+            let drain_outbound = |rx: &mut tokio::sync::mpsc::Receiver<crate::net::OwnerToConn>| {
+                let mut pongs = Vec::new();
+                let mut getheaders = Vec::new();
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        crate::net::OwnerToConn::Send(
+                            crate::net_processing::PeerOutbound::Ping(nonce),
+                        ) => pongs.push(nonce),
+                        crate::net::OwnerToConn::Send(
+                            crate::net_processing::PeerOutbound::GetHeaders(gh),
+                        ) => getheaders.push(gh),
+                        _ => {}
                     }
-                    let _ = (node, id);
-                    (pongs, getheaders)
-                };
+                }
+                (pongs, getheaders)
+            };
 
             for id in [id_fast, id_lagging, id_recovering] {
                 node.tick_peer(id, &mut on_log).await.unwrap();
@@ -6018,7 +6068,7 @@ mod tests {
                 (id_lagging, &mut rx_lagging),
                 (id_recovering, &mut rx_recovering),
             ] {
-                let (pongs, _) = answer_pings(&mut node, id, rx);
+                let (pongs, _) = drain_outbound(rx);
                 for nonce in pongs {
                     let msg = test_message(crate::protocol::PONG, &nonce.to_le_bytes());
                     node.handle_peer_message(id, msg, &mut on_log)
@@ -6064,7 +6114,7 @@ mod tests {
                     if !node.connected.contains_key(&id) {
                         continue;
                     }
-                    let (pongs, getheaders) = answer_pings(&mut node, id, rx);
+                    let (pongs, getheaders) = drain_outbound(rx);
                     for nonce in pongs {
                         let msg = test_message(crate::protocol::PONG, &nonce.to_le_bytes());
                         node.handle_peer_message(id, msg, &mut on_log)
@@ -6134,6 +6184,188 @@ mod tests {
                         )
                 }),
                 "evicting lagging peer must dial a replacement outbound peer"
+            );
+
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn node_recover_after_peer_drop_re_recovers_if_drive_dials_evicts_selected_block_peer() {
+        runtime().block_on(async {
+            tokio::time::pause();
+            let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let mined = mine_regtest_chain(genesis, 1, 2, 299);
+            let initial_headers = encode_headers_payload(&[mined[0].header, mined[1].header]);
+            let initial_clock = u64::from(mined[1].header.time);
+            chain
+                .extend(
+                    crate::protocol::Headers::decode(&mut initial_headers.as_slice()).unwrap(),
+                    initial_clock,
+                )
+                .unwrap();
+
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let policy = crate::peer_manager::PeerManagerConfig::new(
+                crate::peer_manager::PeerPolicy::Automatic {
+                    full_slots: 2,
+                    block_relay_slots: 1,
+                    manual_peers: Vec::new(),
+                    anchors: Vec::new(),
+                },
+                crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap();
+            let mut addrman = crate::addrman::AddrMan::new(
+                [203u8; 32],
+                crate::chainparams::Network::Regtest,
+                LoopbackOctetGroup::distinct(),
+            );
+            let mut seed_rng = DetRng(203);
+            let addrs: Vec<std::net::SocketAddr> = (40_u8..=45)
+                .map(|octet| format!("127.0.0.{octet}:18444").parse().unwrap())
+                .collect();
+            let init_secs = crate::net::clock();
+            for &addr in &addrs {
+                addrman.add(addr, 9, init_secs, addr.ip(), 0, init_secs, &mut seed_rng);
+            }
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(policy, addrman),
+                DetRng(2030),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                None,
+            );
+
+            let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+            let start = tokio::time::Instant::now().into_std();
+            let make_synced = |chain: &mut crate::chain::Chain| {
+                let s = crate::net_processing::SyncingState::new(
+                    chain,
+                    work_min,
+                    crate::headerssync::Salt::new([7, 8], 0),
+                    0,
+                );
+                let (s, _, _) = s.tick(chain, start, 1).unwrap();
+                let empty = test_message(crate::protocol::HEADERS, &[0]);
+                let crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(synced, _),
+                ) = s
+                    .receive_step(chain, None, &empty, initial_clock, start)
+                    .unwrap()
+                else {
+                    panic!("expected synced");
+                };
+                *synced
+            };
+
+            let id_victim = crate::peer_manager::PeerId::new(1);
+            let id_fresh = crate::peer_manager::PeerId::new(2);
+            let id_block_relay = crate::peer_manager::PeerId::new(10);
+            let state_victim = make_synced(&mut node.chain);
+            let _rx_victim = insert_synthetic_peer(
+                &mut node,
+                id_victim,
+                addrs[0],
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(state_victim),
+            );
+            let state_fresh = make_synced(&mut node.chain);
+            let _rx_fresh = insert_synthetic_peer(
+                &mut node,
+                id_fresh,
+                addrs[1],
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(state_fresh),
+            );
+            let state_br = make_synced(&mut node.chain);
+            let _rx_br = insert_synthetic_peer(
+                &mut node,
+                id_block_relay,
+                addrs[2],
+                crate::peer_manager::PeerRole::BlockRelayOnly,
+                None,
+                super::PeerSync::Synced(state_br),
+            );
+            node.next_peer_id = 20;
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
+
+            tokio::time::advance(std::time::Duration::from_secs(
+                crate::peer_manager::STALE_CHECK_INTERVAL_SECS,
+            ))
+            .await;
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
+            assert!(node.peer_manager.is_trying_extra_outbound());
+            let (&extra_id, extra_pending) = node.pending_dials.iter().next().unwrap();
+            let extra_addr = match extra_pending.destination {
+                crate::net::Destination::Address(peer_addr) => peer_addr.socket_addr(),
+                ref other => panic!("expected address destination, got {other:?}"),
+            };
+            let pending_task = node.pending_dials.remove(&extra_id).unwrap();
+            pending_task.handle.abort();
+            let state_extra = make_synced(&mut node.chain);
+            let _rx_extra = insert_synthetic_peer(
+                &mut node,
+                extra_id,
+                extra_addr,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(state_extra),
+            );
+            assert_eq!(node.peer_manager.slot_counts().full_outbound, 3);
+
+            let now_secs = node.now_secs(tokio::time::Instant::now());
+            for id in [id_fresh, extra_id] {
+                let mut tmp = Vec::new();
+                node.peer_manager.handle(
+                    crate::peer_manager::PeerEvent::NewBlock { peer: id, now_secs },
+                    &mut node.rng,
+                    &mut tmp,
+                );
+                assert!(tmp.is_empty());
+            }
+            node.block_peer = Some(id_block_relay);
+            node.blocks.clear();
+
+            tokio::time::advance(std::time::Duration::from_secs(
+                crate::peer_manager::EXTRA_PEER_CHECK_INTERVAL_SECS,
+            ))
+            .await;
+
+            node.drop_connected_peer(
+                id_block_relay,
+                &super::PeerEnd::Run(crate::net::RunError::Closed),
+                &mut on_log,
+            )
+            .unwrap();
+            assert_eq!(node.block_peer, None);
+            node.recover_after_peer_drop(&mut on_log).await.unwrap();
+
+            assert!(!node.connected.contains_key(&id_victim));
+            assert_eq!(node.peer_manager.slot_counts().full_outbound, 2);
+            assert!(
+                node.block_peer.is_some()
+                    && node.block_peer != Some(id_victim)
+                    && node.block_peer != Some(id_block_relay),
+                "recover_after_peer_drop must re-select block_peer if drive_dials evicts it"
             );
 
             node.drain_background().await;
