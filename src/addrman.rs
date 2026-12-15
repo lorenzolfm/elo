@@ -359,6 +359,27 @@ impl Snapshot {
 pub struct SavedGeneration(u64);
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TriedSlot {
+    pub(crate) bucket: usize,
+    pub(crate) pos: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn tried_slot_for_group(
+    secret_key: &[u8; 32],
+    addr: std::net::SocketAddr,
+    group: crate::netgroup::NetGroup,
+) -> TriedSlot {
+    let canonical = canonical_socket(addr);
+    let bucket = tried_bucket(secret_key, canonical, group);
+    let pos = bucket_position(secret_key, false, bucket, canonical);
+    assert!(bucket < TRIED_BUCKET_COUNT);
+    assert!(pos < BUCKET_SIZE);
+    TriedSlot { bucket, pos }
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TableShare {
     pub(crate) new_entries: usize,
@@ -754,11 +775,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
         assert_eq!(self.tried_buckets.len(), TRIED_BUCKET_COUNT);
         let mut share = TableShare::default();
+        let mut expected_new_slots = 0_usize;
         for entry in self.entries.values() {
             let matched = matches(entry);
             match entry.table {
-                Table::New { .. } => {
+                Table::New { refs } => {
                     share.new_entries += 1;
+                    expected_new_slots += usize::from(refs.get());
                     if matched {
                         share.new_matching += 1;
                     }
@@ -771,12 +794,15 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 }
             }
         }
+        let mut new_slots = 0_usize;
         for bucket in &self.new_buckets {
             let mut used = false;
             let mut matched = false;
             for id in bucket.iter().flatten() {
                 used = true;
+                new_slots += 1;
                 let entry = self.entries.get(id).expect("new bucket id exists");
+                assert!(matches!(entry.table, Table::New { .. }));
                 if matches(entry) {
                     matched = true;
                 }
@@ -788,12 +814,15 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 share.new_buckets_matching += 1;
             }
         }
+        let mut tried_slots = 0_usize;
         for bucket in &self.tried_buckets {
             let mut used = false;
             let mut matched = false;
             for id in bucket.iter().flatten() {
                 used = true;
+                tried_slots += 1;
                 let entry = self.entries.get(id).expect("tried bucket id exists");
+                assert_eq!(entry.table, Table::Tried);
                 if matches(entry) {
                     matched = true;
                 }
@@ -807,6 +836,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
         assert_eq!(share.new_entries, self.new_count);
         assert_eq!(share.tried_entries, self.tried_count);
+        assert_eq!(new_slots, expected_new_slots);
+        assert_eq!(tried_slots, share.tried_entries);
         assert!(share.new_matching <= share.new_entries);
         assert!(share.tried_matching <= share.tried_entries);
         assert!(share.new_buckets_matching <= share.new_buckets_used);
@@ -817,14 +848,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     #[cfg(test)]
-    pub(crate) fn tried_slot(&self, addr: std::net::SocketAddr) -> (usize, usize) {
+    pub(crate) fn tried_slot(&self, addr: std::net::SocketAddr) -> TriedSlot {
+        assert!(is_acceptable(addr, self.network));
         let canonical = canonical_socket(addr);
         let group = self.mapper.group(canonical.ip());
-        let bucket = tried_bucket(&self.secret_key, canonical, group);
-        let pos = bucket_position(&self.secret_key, false, bucket, canonical);
-        assert!(bucket < TRIED_BUCKET_COUNT);
-        assert!(pos < BUCKET_SIZE);
-        (bucket, pos)
+        tried_slot_for_group(&self.secret_key, canonical, group)
     }
 
     #[allow(clippy::too_many_arguments)]
