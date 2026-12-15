@@ -37,6 +37,7 @@ mod storage;
 pub mod swiftsync;
 mod transaction;
 mod transport;
+mod txindex;
 mod utreexo;
 mod utreexo_bridge;
 mod utreexo_client;

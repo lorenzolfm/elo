@@ -44,6 +44,10 @@
             extensions = toolchainFile.toolchain.components ++ ["rust-src"];
           });
 
+        craneLibMutants =
+          (crane.mkLib pkgs).overrideToolchain (p:
+            p.rust-bin.stable.${toolchainFile.toolchain.channel}.minimal);
+
         asmapFilter = path: type:
           craneLib.filterCargoSources path type
           || baseNameOf path == "ip_asn.dat"
@@ -464,6 +468,15 @@
               git config --local core.hooksPath .githooks
             fi
           '';
+        };
+
+        devShells.mutants = craneLibMutants.devShell {
+          packages = [
+            pkgs.cargo-mutants
+            pkgs.cargo-nextest
+          ];
+          BITCOIND = bitcoind;
+          BITCOIN_CLI = bitcoinCli;
         };
 
         formatter = pkgs.alejandra;

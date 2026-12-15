@@ -21,6 +21,8 @@ Options:
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
+  --txindex
+      Enable txpos and txid transaction indexes. Requires --datadir.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -136,6 +138,7 @@ fn main() -> std::process::ExitCode {
 struct StorageOptions {
     datadir: std::path::PathBuf,
     blockfilterindex: bool,
+    txindex: bool,
     nursery_bytes: std::num::NonZeroUsize,
 }
 
@@ -217,8 +220,14 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
                 Err(signal) => return stop(signal),
             };
-            let runner = if storage.blockfilterindex {
-                match elo::index::IndexRunner::with_block_filter(chain.view()) {
+            let runner = if storage.blockfilterindex || storage.txindex {
+                match elo::index::IndexRunner::open(
+                    chain.view(),
+                    elo::index::IndexConfig {
+                        blockfilterindex: storage.blockfilterindex,
+                        txindex: storage.txindex,
+                    },
+                ) {
                     Ok(runner) => Some(runner),
                     Err(error) => return exit(&format_args!("index: {error}")),
                 }
@@ -1435,6 +1444,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let mut datadir = None;
     let mut blockfilterindex = false;
+    let mut txindex = false;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
@@ -1498,6 +1508,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--blockfilterindex"));
                         }
                         blockfilterindex = true;
+                    }
+                    b"--txindex" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--txindex"));
+                        }
+                        if txindex {
+                            return Err(ParseError::DuplicateFlag("--txindex"));
+                        }
+                        txindex = true;
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -1614,15 +1633,19 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
     };
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
-    let storage = match (datadir, blockfilterindex, nursery_bytes) {
-        (Some(datadir), blockfilterindex, budget) => Some(StorageOptions {
+    let storage = match (datadir, blockfilterindex, txindex, nursery_bytes) {
+        (Some(datadir), blockfilterindex, txindex, budget) => Some(StorageOptions {
             datadir,
             blockfilterindex,
+            txindex,
             nursery_bytes: budget.unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
         }),
-        (None, true, _) => return Err(ParseError::RequiresDatadir("--blockfilterindex")),
-        (None, false, Some(_)) => return Err(ParseError::RequiresDatadir("--nursery-bytes")),
-        (None, false, None) => None,
+        (None, true, _, _) => return Err(ParseError::RequiresDatadir("--blockfilterindex")),
+        (None, false, true, _) => return Err(ParseError::RequiresDatadir("--txindex")),
+        (None, false, false, Some(_)) => {
+            return Err(ParseError::RequiresDatadir("--nursery-bytes"));
+        }
+        (None, false, false, None) => None,
     };
     let rpc = match (rpc_address, rpc_cookie) {
         (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
@@ -2072,6 +2095,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/var/lib/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2114,6 +2138,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2386,6 +2411,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2448,6 +2474,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2525,6 +2552,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2664,6 +2692,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2691,6 +2720,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2750,6 +2780,75 @@ mod tests {
     }
 
     #[test]
+    fn txindex_flag_requires_datadir_and_rejects_duplicates_or_values() {
+        let first =
+            parse_options(&["--datadir", "/tmp/elo", "--txindex", "regtest", "127.0.0.1"]).unwrap();
+        let second =
+            parse_options(&["--txindex", "--datadir", "/tmp/elo", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            first.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: false,
+                txindex: true,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        let both = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--blockfilterindex",
+            "--txindex",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            both.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: true,
+                txindex: true,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        assert_eq!(
+            parse_options(&["--txindex", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&["--txindex", "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "--txindex=true",
+                "regtest",
+                "127.0.0.1",
+            ]),
+            Err(super::ParseError::UnexpectedValue("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "--txindex",
+                "--txindex",
+                "regtest",
+                "127.0.0.1",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&["--txindex"]),
+            Err(super::ParseError::MissingNetwork)
+        );
+    }
+
+    #[test]
     fn nursery_bytes_flag_sets_budget_and_rejects_invalid_values() {
         let default_opts =
             parse_options(&["--datadir", "/tmp/elo", "regtest", "127.0.0.1"]).unwrap();
@@ -2758,6 +2857,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2776,6 +2876,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2887,6 +2988,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2924,6 +3026,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -3158,6 +3261,7 @@ mod tests {
             "<peer>",
             "--datadir",
             "--blockfilterindex",
+            "--txindex",
             "--nursery-bytes",
             "--metrics",
             "--rpc",

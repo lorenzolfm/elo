@@ -857,6 +857,21 @@ impl Chain {
         self.inner.borrow().read_block_filter(height)
     }
 
+    pub fn txpos_height(&self) -> Option<usize> {
+        self.inner.borrow().txpos_height()
+    }
+
+    pub fn txid_height(&self) -> Option<usize> {
+        self.inner.borrow().txid_height()
+    }
+
+    pub fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
+        self.inner.borrow().read_transaction_by_txid(txid)
+    }
+
     #[cfg(test)]
     pub(crate) fn open_with_storage_work_min(
         network: crate::chainparams::Network,
@@ -1515,7 +1530,7 @@ impl ChainInner {
                         forest,
                     );
                 }
-                store
+                *store
             }
             crate::storage::OpenedStore::LegacyV3 {
                 store: mut legacy,
@@ -1811,6 +1826,152 @@ impl ChainInner {
             filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(meta.filter_header),
             bytes,
         }))
+    }
+
+    fn txpos_height(&self) -> Option<usize> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let tip = store.txpos_tip()?;
+        (tip.height <= self.connected_height()
+            && self.header_at(tip.height).hash() == tip.block_hash)
+            .then_some(tip.height)
+    }
+
+    fn txid_height(&self) -> Option<usize> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let tip = store.txid_tip()?;
+        (tip.height <= self.connected_height()
+            && self.header_at(tip.height).hash() == tip.block_hash)
+            .then_some(tip.height)
+    }
+
+    fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(None);
+        };
+        let Some(txpos_tip) = store.txpos_tip() else {
+            return Ok(None);
+        };
+        if store.txid_tip().is_none() {
+            return Ok(None);
+        }
+        let target_txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
+        let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
+        prefix.copy_from_slice(&txid[..crate::txindex::TXID_PREFIX_BYTES]);
+        let candidates = match store.find_txid_candidates(prefix) {
+            Ok(candidates) => candidates,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxid,
+                ));
+            }
+        };
+        for candidate in candidates {
+            let tx_num = candidate.get();
+            if tx_num >= txpos_tip.tx_count {
+                continue;
+            }
+            let pos = match store.read_tx_pos(tx_num) {
+                Ok(pos) => pos,
+                Err(crate::storage::ReadBlockError::Io(error)) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::Storage(error),
+                    ));
+                }
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                    ));
+                }
+            };
+            let height = usize::try_from(pos.block_height).expect("block height fits in usize");
+            assert!(height < store.txpos_count());
+            if height > self.connected_height() {
+                continue;
+            }
+            let txpos_meta = match store.txpos_meta(height) {
+                Ok(meta) => meta,
+                Err(crate::storage::ReadBlockError::Io(error)) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::Storage(error),
+                    ));
+                }
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::CorruptTxposMeta { height },
+                    ));
+                }
+            };
+            if tx_num >= txpos_meta.end_tx_num {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                ));
+            }
+            let expected_hash = self.header_at(height).hash();
+            if txpos_meta.block_hash != *expected_hash.as_byte_array() {
+                continue;
+            }
+            let raw_tx = match std::num::NonZeroUsize::new(height) {
+                None => {
+                    let genesis = self.network().genesis_block_bytes();
+                    let start = usize::try_from(pos.offset).expect("offset fits in usize");
+                    let end =
+                        start.checked_add(usize::try_from(pos.len).expect("len fits in usize"));
+                    let Some(slice) = end.and_then(|end| genesis.get(start..end)) else {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                        ));
+                    };
+                    slice.to_vec()
+                }
+                Some(height_nz) => match store.read_block_part(height_nz, pos.offset, pos.len) {
+                    Ok(bytes) => bytes,
+                    Err(crate::storage::ReadBlockError::Io(error)) => {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::Storage(error),
+                        ));
+                    }
+                    Err(crate::storage::ReadBlockError::Corrupt) => {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::CorruptBlock { height },
+                        ));
+                    }
+                },
+            };
+            let mut slice = raw_tx.as_slice();
+            let Ok(tx) =
+                <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut slice)
+            else {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptBlock { height },
+                ));
+            };
+            if !slice.is_empty() {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptBlock { height },
+                ));
+            }
+            if tx.txid() == target_txid {
+                return Ok(Some(crate::index::StoredTransaction {
+                    txid: target_txid,
+                    block_hash: expected_hash,
+                    block_height: height,
+                    bytes: raw_tx,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn prepare_restart_if_below(
@@ -10145,8 +10306,8 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             crate::storage::MigrationEvent::Replay {
-                from: 3,
-                to: 4,
+                from: crate::storage::LEGACY_FORMAT_VERSION,
+                to: crate::storage::FORMAT_VERSION,
                 blocks: 105,
                 ..
             }
@@ -10467,14 +10628,14 @@ mod tests {
             work_min_events,
             vec![
                 crate::storage::MigrationEvent::Start {
-                    from: 3,
-                    to: 4,
+                    from: crate::storage::LEGACY_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
                     headers: 105,
                     blocks: 105,
                 },
                 crate::storage::MigrationEvent::Done {
-                    from: 3,
-                    to: 4,
+                    from: crate::storage::LEGACY_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
                     headers: 105,
                     blocks: 0,
                 },
