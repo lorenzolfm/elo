@@ -95,6 +95,7 @@ const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
+const _: () = assert!((TRIED_CAPACITY + NEW_CAPACITY).checked_mul(100).is_some());
 const _: () = assert!(SAVE_INTERVAL.as_secs() == 900);
 const _: () = assert!(ADDR_TIME_FALLBACK_AGE_SECS == 432_000);
 const _: () = assert!(FLAG_LAST_TRY == 1 << 0);
@@ -147,6 +148,10 @@ pub fn sanitize_addr_time(raw_time: u32, now: u64) -> u64 {
     } else {
         time
     }
+}
+
+pub fn is_acceptable_services(services: u64) -> bool {
+    services != crate::protocol::ServiceFlags::ALL_BITS.bits()
 }
 
 pub fn is_acceptable(addr: std::net::SocketAddr, network: crate::chainparams::Network) -> bool {
@@ -317,6 +322,7 @@ pub enum DecodeError {
     TooManyNew(u32),
     InvalidKind(u8),
     InvalidAddress,
+    InvalidServices,
     DuplicateAddress,
     InvalidRefs(u8),
     InvalidBucket(u16),
@@ -351,6 +357,40 @@ impl Snapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedGeneration(u64);
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TriedSlot {
+    pub(crate) bucket: usize,
+    pub(crate) pos: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn tried_slot_for_group(
+    secret_key: &[u8; 32],
+    addr: std::net::SocketAddr,
+    group: crate::netgroup::NetGroup,
+) -> TriedSlot {
+    let canonical = canonical_socket(addr);
+    let bucket = tried_bucket(secret_key, canonical, group);
+    let pos = bucket_position(secret_key, false, bucket, canonical);
+    assert!(bucket < TRIED_BUCKET_COUNT);
+    assert!(pos < BUCKET_SIZE);
+    TriedSlot { bucket, pos }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableShare {
+    pub(crate) new_entries: usize,
+    pub(crate) new_matching: usize,
+    pub(crate) new_buckets_used: usize,
+    pub(crate) new_buckets_matching: usize,
+    pub(crate) tried_entries: usize,
+    pub(crate) tried_matching: usize,
+    pub(crate) tried_buckets_used: usize,
+    pub(crate) tried_buckets_matching: usize,
+}
 
 pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     secret_key: [u8; 32],
@@ -496,10 +536,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
 
         for entry in tried_entries {
             assert!(is_acceptable(entry.addr, self.network));
+            assert!(is_acceptable_services(entry.services));
             encode_entry_common(&mut out, entry);
         }
         for (entry, buckets) in new_entries {
             assert!(is_acceptable(entry.addr, self.network));
+            assert!(is_acceptable_services(entry.services));
             assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
             encode_entry_common(&mut out, entry);
             let refs = u8::try_from(buckets.len()).expect("refs fits in u8");
@@ -698,6 +740,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         &self.secret_key
     }
 
+    pub fn group(&self, ip: std::net::IpAddr) -> crate::netgroup::NetGroup {
+        self.mapper.group(ip)
+    }
+
     pub fn len(&self) -> usize {
         self.new_count.saturating_add(self.tried_count)
     }
@@ -724,6 +770,91 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.entries.get(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn table_share(&self, matches: impl Fn(&AddrEntry) -> bool) -> TableShare {
+        assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
+        assert_eq!(self.tried_buckets.len(), TRIED_BUCKET_COUNT);
+        let mut share = TableShare::default();
+        let mut expected_new_slots = 0_usize;
+        for entry in self.entries.values() {
+            let matched = matches(entry);
+            match entry.table {
+                Table::New { refs } => {
+                    share.new_entries += 1;
+                    expected_new_slots += usize::from(refs.get());
+                    if matched {
+                        share.new_matching += 1;
+                    }
+                }
+                Table::Tried => {
+                    share.tried_entries += 1;
+                    if matched {
+                        share.tried_matching += 1;
+                    }
+                }
+            }
+        }
+        let mut new_slots = 0_usize;
+        for bucket in &self.new_buckets {
+            let mut used = false;
+            let mut matched = false;
+            for id in bucket.iter().flatten() {
+                used = true;
+                new_slots += 1;
+                let entry = self.entries.get(id).expect("new bucket id exists");
+                assert!(matches!(entry.table, Table::New { .. }));
+                if matches(entry) {
+                    matched = true;
+                }
+            }
+            if used {
+                share.new_buckets_used += 1;
+            }
+            if matched {
+                share.new_buckets_matching += 1;
+            }
+        }
+        let mut tried_slots = 0_usize;
+        for bucket in &self.tried_buckets {
+            let mut used = false;
+            let mut matched = false;
+            for id in bucket.iter().flatten() {
+                used = true;
+                tried_slots += 1;
+                let entry = self.entries.get(id).expect("tried bucket id exists");
+                assert_eq!(entry.table, Table::Tried);
+                if matches(entry) {
+                    matched = true;
+                }
+            }
+            if used {
+                share.tried_buckets_used += 1;
+            }
+            if matched {
+                share.tried_buckets_matching += 1;
+            }
+        }
+        assert_eq!(share.new_entries, self.new_count);
+        assert_eq!(share.tried_entries, self.tried_count);
+        assert_eq!(new_slots, expected_new_slots);
+        assert_eq!(tried_slots, share.tried_entries);
+        assert!(share.new_matching <= share.new_entries);
+        assert!(share.tried_matching <= share.tried_entries);
+        assert!(share.new_buckets_matching <= share.new_buckets_used);
+        assert!(share.new_buckets_used <= NEW_BUCKET_COUNT);
+        assert!(share.tried_buckets_matching <= share.tried_buckets_used);
+        assert!(share.tried_buckets_used <= TRIED_BUCKET_COUNT);
+        share
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tried_slot(&self, addr: std::net::SocketAddr) -> TriedSlot {
+        assert!(is_acceptable(addr, self.network));
+        let canonical = canonical_socket(addr);
+        let group = self.mapper.group(canonical.ip());
+        tried_slot_for_group(&self.secret_key, canonical, group)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn add(
         &mut self,
@@ -735,7 +866,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         now: u64,
         rng: &mut impl AddrRng,
     ) -> bool {
-        if !is_acceptable(addr, self.network) {
+        if !is_acceptable(addr, self.network) || !is_acceptable_services(services) {
             return false;
         }
         let canonical_addr = canonical_socket(addr);
@@ -770,7 +901,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                         mutated = true;
                     }
                     let new_services = entry.services | services;
-                    if new_services != entry.services {
+                    if is_acceptable_services(new_services) && new_services != entry.services {
                         entry.services = new_services;
                         mutated = true;
                     }
@@ -921,6 +1052,9 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     pub fn set_services(&mut self, addr: std::net::SocketAddr, services: u64) {
+        if !is_acceptable_services(services) {
+            return;
+        }
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
@@ -936,34 +1070,82 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     pub fn select(&self, new_only: bool, now: u64, rng: &mut impl AddrRng) -> Option<SelectedAddr> {
+        self.select_filtered(0, new_only, now, rng)
+    }
+
+    pub fn select_with_services(
+        &self,
+        required_services: u64,
+        new_only: bool,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Option<SelectedAddr> {
+        assert!(required_services != 0);
+        assert!(is_acceptable_services(required_services));
+        self.select_filtered(required_services, new_only, now, rng)
+    }
+
+    fn select_filtered(
+        &self,
+        required_services: u64,
+        new_only: bool,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Option<SelectedAddr> {
         if self.is_empty() {
             return None;
         }
         if new_only && self.new_count == 0 {
             return None;
         }
-        let search_tried = if new_only || self.tried_count == 0 {
-            false
+        let tables: &[bool] = if new_only || self.tried_count == 0 {
+            &[false]
         } else if self.new_count == 0 {
-            true
+            &[true]
+        } else if (rng.next_u64() & 1) == 0 {
+            &[true, false]
         } else {
-            (rng.next_u64() & 1) == 0
+            &[false, true]
         };
 
-        let bucket_count = if search_tried {
-            TRIED_BUCKET_COUNT
-        } else {
-            NEW_BUCKET_COUNT
+        let matches = |entry: &AddrEntry| -> bool {
+            is_acceptable_services(entry.services)
+                && (entry.services & required_services) == required_services
         };
-        let mut chance_factor_pct = 100_u64;
-        for _ in 0..SELECT_ITERS_MAX {
-            let bucket = pick_index(rng.next_u64(), bucket_count);
-            let start_pos = pick_index(rng.next_u64(), BUCKET_SIZE);
-            if let Some(id) = self.find_in_bucket(search_tried, bucket, start_pos)
-                && let Some(entry) = self.entries.get(&id)
-            {
-                let threshold = entry.chance_scaled(now).saturating_mul(chance_factor_pct) / 100;
-                if (rng.next_u64() % CHANCE_SCALE) < threshold {
+
+        for &search_tried in tables {
+            let bucket_count = if search_tried {
+                TRIED_BUCKET_COUNT
+            } else {
+                NEW_BUCKET_COUNT
+            };
+            let mut chance_factor_pct = 100_u64;
+            for _ in 0..SELECT_ITERS_MAX {
+                let bucket = pick_index(rng.next_u64(), bucket_count);
+                let start_pos = pick_index(rng.next_u64(), BUCKET_SIZE);
+                if let Some(id) = self.find_in_bucket(search_tried, bucket, start_pos, matches)
+                    && let Some(entry) = self.entries.get(&id)
+                {
+                    let threshold =
+                        entry.chance_scaled(now).saturating_mul(chance_factor_pct) / 100;
+                    if (rng.next_u64() % CHANCE_SCALE) < threshold {
+                        return Some(SelectedAddr {
+                            addr: entry.addr,
+                            services: entry.services,
+                            last_try: entry.last_try,
+                            from_tried: search_tried,
+                        });
+                    }
+                    chance_factor_pct = chance_factor_pct.saturating_mul(120) / 100;
+                }
+            }
+
+            let start_bucket = pick_index(rng.next_u64(), bucket_count);
+            for offset in 0..bucket_count {
+                let bucket = (start_bucket + offset) % bucket_count;
+                if let Some(id) = self.find_in_bucket(search_tried, bucket, 0, matches)
+                    && let Some(entry) = self.entries.get(&id)
+                {
                     return Some(SelectedAddr {
                         addr: entry.addr,
                         services: entry.services,
@@ -971,22 +1153,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                         from_tried: search_tried,
                     });
                 }
-                chance_factor_pct = chance_factor_pct.saturating_mul(120) / 100;
-            }
-        }
-
-        let start_bucket = pick_index(rng.next_u64(), bucket_count);
-        for offset in 0..bucket_count {
-            let bucket = (start_bucket + offset) % bucket_count;
-            if let Some(id) = self.find_in_bucket(search_tried, bucket, 0)
-                && let Some(entry) = self.entries.get(&id)
-            {
-                return Some(SelectedAddr {
-                    addr: entry.addr,
-                    services: entry.services,
-                    last_try: entry.last_try,
-                    from_tried: search_tried,
-                });
             }
         }
         None
@@ -1063,11 +1229,53 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
+    pub fn get_addr(
+        &self,
+        max_addresses: usize,
+        max_pct: u8,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Vec<crate::addr_relay::WireAddr> {
+        assert!(max_pct <= 100);
+        assert!(self.entries.len() <= TRIED_CAPACITY + NEW_CAPACITY);
+        let mut eligible: Vec<crate::addr_relay::WireAddr> = self
+            .entries
+            .values()
+            .filter(|entry| !entry.is_terrible(now))
+            .map(|entry| crate::addr_relay::WireAddr {
+                addr: entry.addr,
+                services: entry.services,
+                time: u32::try_from(entry.last_seen).unwrap_or(u32::MAX),
+            })
+            .collect();
+        let target = (eligible
+            .len()
+            .checked_mul(usize::from(max_pct))
+            .expect("eligible count times percentage fits in usize")
+            / 100)
+            .min(max_addresses);
+        assert!(target <= eligible.len());
+        for index in 0..target {
+            let remaining = eligible.len() - index;
+            assert!(remaining >= 1);
+            let swap_index = index + pick_index(rng.next_u64(), remaining);
+            assert!(swap_index >= index);
+            assert!(swap_index < eligible.len());
+            eligible.swap(index, swap_index);
+        }
+        eligible.truncate(target);
+        assert_eq!(eligible.len(), target);
+        assert!(eligible.len() <= max_addresses);
+        assert!(eligible.len() <= self.entries.len());
+        eligible
+    }
+
     fn find_in_bucket(
         &self,
         search_tried: bool,
         bucket: usize,
         start_pos: usize,
+        matches: impl Fn(&AddrEntry) -> bool,
     ) -> Option<AddrId> {
         let slots = if search_tried {
             &self.tried_buckets[bucket]
@@ -1076,7 +1284,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         };
         for offset in 0..BUCKET_SIZE {
             let pos = (start_pos + offset) % BUCKET_SIZE;
-            if let Some(id) = slots[pos] {
+            if let Some(id) = slots[pos]
+                && let Some(entry) = self.entries.get(&id)
+                && matches(entry)
+            {
                 return Some(id);
             }
         }
@@ -1289,6 +1500,9 @@ fn decode_entry_common(
         return Err(DecodeError::InvalidAddress);
     }
     let services = take_u64_le(cursor)?;
+    if !is_acceptable_services(services) {
+        return Err(DecodeError::InvalidServices);
+    }
     let source = decode_ip(cursor)?;
     let last_seen = take_u64_le(cursor)?;
     let flags = take_u8(cursor)?;
@@ -3202,5 +3416,186 @@ mod tests {
             fallback
         );
         assert_eq!(super::sanitize_addr_time(0, 100), 0);
+    }
+
+    #[test]
+    fn get_addr_samples_non_terrible_entries_with_pct_and_cap_bounds() {
+        let mut am = super::AddrMan::new(
+            [7; 32],
+            crate::chainparams::Network::Mainnet,
+            TestPrefixMapper,
+        );
+        let mut rng = TestRng::new(1);
+        let now = 1_700_000_000_u64;
+        assert!(am.get_addr(1_000, 23, now, &mut rng).is_empty());
+
+        for i in 1..=20_u8 {
+            let addr = v4_addr(45, i, 0, 1, 8333);
+            let source = v4_ip(46, i, 0, 1);
+            assert!(am.add(
+                addr,
+                u64::from(i) | 9,
+                now - u64::from(i),
+                source,
+                0,
+                now,
+                &mut rng
+            ));
+        }
+        assert_eq!(am.len(), 20);
+
+        assert!(am.get_addr(0, 23, now, &mut rng).is_empty());
+        assert!(am.get_addr(1_000, 0, now, &mut rng).is_empty());
+
+        let pct_23 = am.get_addr(1_000, 23, now, &mut rng);
+        assert_eq!(pct_23.len(), 4);
+        let unique: std::collections::BTreeSet<std::net::SocketAddr> =
+            pct_23.iter().map(|entry| entry.addr).collect();
+        assert_eq!(unique.len(), 4);
+        for entry in &pct_23 {
+            let stored = am.get(entry.addr).unwrap();
+            assert_eq!(entry.services, stored.services);
+            assert_eq!(u64::from(entry.time), stored.last_seen);
+        }
+
+        let capped = am.get_addr(2, 100, now, &mut rng);
+        assert_eq!(capped.len(), 2);
+
+        let all = am.get_addr(1_000, 100, now, &mut rng);
+        assert_eq!(all.len(), 20);
+
+        let mut rng_a = TestRng::new(101);
+        let mut rng_b = TestRng::new(202);
+        let sample_a = am.get_addr(1_000, 100, now, &mut rng_a);
+        let sample_b = am.get_addr(1_000, 100, now, &mut rng_b);
+        assert_ne!(sample_a, sample_b);
+
+        let future = now + super::HORIZON_SECS + 10;
+        let fresh_addr = v4_addr(50, 50, 0, 1, 8333);
+        let clamped_time = u64::from(u32::MAX) + 500;
+        assert!(am.add(
+            fresh_addr,
+            1 << 40,
+            clamped_time,
+            v4_ip(51, 51, 0, 1),
+            0,
+            clamped_time,
+            &mut rng,
+        ));
+        let fresh_only = am.get_addr(1_000, 100, clamped_time, &mut rng);
+        assert_eq!(fresh_only.len(), 1);
+        assert_eq!(fresh_only[0].addr, fresh_addr);
+        assert_eq!(fresh_only[0].services, 1 << 40);
+        assert_eq!(fresh_only[0].time, u32::MAX);
+
+        assert!(am.get_addr(1_000, 100, future, &mut rng).is_empty());
+    }
+
+    #[test]
+    fn rejects_all_service_bits_spam_in_add_set_services_decode_and_select() {
+        let mut am = super::AddrMan::new(
+            [0x42; 32],
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let mut rng = super::SystemAddrRng::from_seed(77);
+        let now = 1_700_000_000_u64;
+        let source = std::net::IpAddr::V4(std::net::Ipv4Addr::new(45, 1, 1, 1));
+        let spam_addr = std::net::SocketAddr::from(([45, 1, 1, 10], 8333));
+        let plain_addr = std::net::SocketAddr::from(([45, 1, 1, 11], 8333));
+        let utreexo_addr = std::net::SocketAddr::from(([45, 1, 1, 12], 8333));
+        let utreexo_tried = std::net::SocketAddr::from(([45, 1, 1, 13], 8333));
+
+        assert!(!super::is_acceptable_services(u64::MAX));
+        assert!(super::is_acceptable_services(
+            crate::protocol::ServiceFlags::UTREEXO.bits()
+        ));
+
+        assert!(!am.add(spam_addr, u64::MAX, now, source, 0, now, &mut rng));
+        assert!(am.get(spam_addr).is_none());
+        assert_eq!(am.len(), 0);
+
+        let low_bits = 0x0000_0000_ffff_ffff_u64;
+        let high_bits = 0xffff_ffff_0000_0000_u64;
+        assert!(am.add(plain_addr, low_bits, now, source, 0, now, &mut rng));
+        assert!(!am.add(plain_addr, high_bits, now, source, 0, now, &mut rng));
+        assert_eq!(am.get(plain_addr).unwrap().services, low_bits);
+        am.set_services(plain_addr, u64::MAX);
+        assert_eq!(am.get(plain_addr).unwrap().services, low_bits);
+        am.set_services(
+            plain_addr,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS.bits(),
+        );
+        assert_eq!(
+            am.get(plain_addr).unwrap().services,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS.bits()
+        );
+
+        let utreexo_bits = crate::protocol::ServiceFlags::NETWORK_WITNESS.bits()
+            | crate::protocol::ServiceFlags::UTREEXO.bits();
+        assert!(am.add(utreexo_addr, utreexo_bits, now, source, 0, now, &mut rng));
+        assert!(am.add(utreexo_tried, utreexo_bits, now, source, 0, now, &mut rng));
+        assert!(am.good(utreexo_tried, false, now));
+
+        for _ in 0..32 {
+            let selected = am
+                .select_with_services(
+                    crate::protocol::ServiceFlags::UTREEXO.bits(),
+                    false,
+                    now,
+                    &mut rng,
+                )
+                .expect("utreexo peer exists");
+            assert!(
+                selected.addr == utreexo_addr || selected.addr == utreexo_tried,
+                "unexpected peer {:?}",
+                selected.addr
+            );
+            assert_ne!(selected.services, u64::MAX);
+            assert_ne!(selected.addr, plain_addr);
+        }
+
+        for _ in 0..16 {
+            let new_only = am
+                .select_with_services(
+                    crate::protocol::ServiceFlags::UTREEXO.bits(),
+                    true,
+                    now,
+                    &mut rng,
+                )
+                .expect("new utreexo peer exists");
+            assert_eq!(new_only.addr, utreexo_addr);
+            assert!(!new_only.from_tried);
+        }
+
+        assert!(
+            am.select_with_services(
+                crate::protocol::ServiceFlags::UTREEXO_ARCHIVE.bits(),
+                false,
+                now,
+                &mut rng,
+            )
+            .is_none()
+        );
+
+        let mut encoded = am.encode();
+        let needle = utreexo_bits.to_le_bytes();
+        let pos = encoded
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("encoded services found");
+        encoded[pos..pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let body_len = encoded.len() - super::CHECKSUM_LEN;
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&encoded[..body_len]);
+        encoded[body_len..].copy_from_slice(checksum.as_byte_array());
+        assert_eq!(
+            super::AddrMan::decode(
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::new(None),
+                &encoded,
+            )
+            .err(),
+            Some(super::DecodeError::InvalidServices)
+        );
     }
 }

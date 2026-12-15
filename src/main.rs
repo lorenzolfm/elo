@@ -24,6 +24,8 @@ Options:
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
+  --txindex
+      Enable txpos and txid transaction indexes. Requires --datadir.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -58,9 +60,10 @@ before, between, or after positional arguments. Use -- to end option parsing.
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, nursery-bytes, metrics, rpc, rpc-cookie,
-assumevalid, v1, script-threads, asmap, no-asmap). Precedence from highest to
-lowest: CLI flags, active network section, global section, built-in defaults.
+flags (datadir, blockfilterindex, txindex, nursery-bytes, metrics, rpc,
+rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap). Precedence from
+highest to lowest: CLI flags, active network section, global section, built-in
+defaults.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -148,6 +151,7 @@ fn main() -> std::process::ExitCode {
 struct StorageOptions {
     datadir: std::path::PathBuf,
     blockfilterindex: bool,
+    txindex: bool,
     nursery_bytes: std::num::NonZeroUsize,
 }
 
@@ -207,24 +211,36 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let chain = match signals
-                .unless(elo::chain::Chain::open_async_with_nursery_bytes(
-                    options.network,
-                    network_dir.clone(),
-                    clock(),
-                    options.assume_valid,
-                    storage.nursery_bytes,
-                    script_pool,
-                ))
+                .unless(
+                    elo::chain::Chain::open_async_with_nursery_bytes_and_progress(
+                        options.network,
+                        network_dir.clone(),
+                        clock(),
+                        options.assume_valid,
+                        storage.nursery_bytes,
+                        script_pool,
+                        |event| log(&elo::logging::Event::Migrate(event)),
+                    ),
+                )
                 .await
             {
                 Ok(Ok(chain)) => chain,
-                Ok(Err(error)) => {
+                Ok(Err(elo::chain::OpenProgressError::Open(error))) => {
                     return exit(&format_args!("storage: {}: {error}", network_dir.display()));
+                }
+                Ok(Err(elo::chain::OpenProgressError::Progress(error))) => {
+                    return exit_stdout(error);
                 }
                 Err(signal) => return stop(signal),
             };
-            let runner = if storage.blockfilterindex {
-                match elo::index::IndexRunner::with_block_filter(chain.view()) {
+            let runner = if storage.blockfilterindex || storage.txindex {
+                match elo::index::IndexRunner::open(
+                    chain.view(),
+                    elo::index::IndexConfig {
+                        blockfilterindex: storage.blockfilterindex,
+                        txindex: storage.txindex,
+                    },
+                ) {
                     Ok(runner) => Some(runner),
                     Err(error) => return exit(&format_args!("index: {error}")),
                 }
@@ -323,7 +339,13 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let rpc_serve = async {
         match rpc {
-            Some((server, listener)) => server.serve(listener).await,
+            Some((server, listener)) => {
+                server
+                    .serve(listener, |kind| {
+                        log(&elo::logging::Event::RpcFailure { kind })
+                    })
+                    .await
+            }
             None => std::future::pending().await,
         }
     };
@@ -381,7 +403,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             exit_stdout(error)
         }
         Either::Second(Either::First(Ok(never))) => match never {},
-        Either::Second(Either::Second(Either::First(()))) => {
+        Either::Second(Either::Second(Either::First(Ok(())))) => {
             if let Err(error) = chain.flush() {
                 drain_in_flight_addrman_save(&in_flight_addrman_save).await;
                 return exit(&format_args!("storage: {error}"));
@@ -401,6 +423,10 @@ async fn run(options: Options) -> std::process::ExitCode {
             }
             last(&elo::logging::Last::StopRpc);
             std::process::ExitCode::SUCCESS
+        }
+        Either::Second(Either::Second(Either::First(Err(error)))) => {
+            drain_in_flight_addrman_save(&in_flight_addrman_save).await;
+            exit_stdout(error)
         }
         Either::Second(Either::Second(Either::Second(NodeEnd::Stop(signal)))) => {
             if let Err(error) = chain.flush() {
@@ -1118,6 +1144,12 @@ impl<'a> ActivePeer<'a> {
         let info = guard.as_mut().expect("active peer slot is occupied");
         info.set_synced_blocks(height);
     }
+
+    fn update_stats(&self, stats: elo::net::PeerStats) {
+        let mut guard = self.0.borrow_mut();
+        let info = guard.as_mut().expect("active peer slot is occupied");
+        info.update_stats(stats);
+    }
 }
 
 impl Drop for ActivePeer<'_> {
@@ -1178,8 +1210,16 @@ async fn dial(
     *next_peer_id = next_peer_id.saturating_add(1);
     let active_peer = ActivePeer::new(
         peer,
-        elo::rpc::PeerInfo::outbound(peer_id, address, &version, clock(), connection.session_id()),
+        elo::rpc::PeerInfo::outbound(
+            peer_id,
+            address,
+            &version,
+            clock(),
+            connection.session_id(),
+            elo::rpc::ConnectionType::from_addr_relay(connection.addr_relay()),
+        ),
     );
+    active_peer.update_stats(connection.stats());
     log(&elo::logging::Event::Version {
         peer: address,
         version: &version,
@@ -1193,25 +1233,38 @@ async fn dial(
                     progress,
                 })
             },
+            |stall| {
+                log(&elo::logging::Event::Stall {
+                    peer: address,
+                    stall,
+                })
+            },
             |received| addresses.record_received(address.ip(), received, clock()),
+            |stats| active_peer.update_stats(stats),
         )
         .await?
     {
         Ok(sync) => sync,
         Err(error) => return Ok(End::Run(error)),
     };
-    active_peer.set_synced_headers(tip.height());
+    let mut tip_height = tip.height();
+    active_peer.set_synced_headers(tip_height);
+    active_peer.update_stats(synced.stats());
     metrics.peer_synced();
     log(&elo::logging::Event::Tip {
         peer: address,
         tip: &tip,
     })?;
+    let mut block_throttle = elo::net::BlockProgressThrottle::default();
     loop {
         let event;
         (synced, event) = match synced
-            .next_with_addresses(|received| {
-                addresses.record_received(address.ip(), received, clock());
-            })
+            .next_with_handlers(
+                |received| {
+                    addresses.record_received(address.ip(), received, clock());
+                },
+                |stats| active_peer.update_stats(stats),
+            )
             .await
         {
             Ok(next) => next,
@@ -1219,17 +1272,27 @@ async fn dial(
         };
         match event {
             elo::net::Event::Tip(tip) => {
-                active_peer.set_synced_headers(tip.height());
+                tip_height = tip.height();
+                active_peer.set_synced_headers(tip_height);
                 log(&elo::logging::Event::Tip {
                     peer: address,
                     tip: &tip,
                 })?;
             }
             elo::net::Event::Block(block) => {
-                active_peer.set_synced_blocks(block.height().get());
-                log(&elo::logging::Event::Block {
+                let height = block.height().get();
+                active_peer.set_synced_blocks(height);
+                if block_throttle.should_emit(height, tip_height, tokio::time::Instant::now()) {
+                    log(&elo::logging::Event::Block {
+                        peer: address,
+                        block: &block,
+                    })?;
+                }
+            }
+            elo::net::Event::Stall(stall) => {
+                log(&elo::logging::Event::Stall {
                     peer: address,
-                    block: &block,
+                    stall,
                 })?;
             }
         }
@@ -1407,6 +1470,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut conf = None;
     let mut datadir = None;
     let mut blockfilterindex = false;
+    let mut txindex = false;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
@@ -1477,6 +1541,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--blockfilterindex"));
                         }
                         blockfilterindex = true;
+                    }
+                    b"--txindex" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--txindex"));
+                        }
+                        if txindex {
+                            return Err(ParseError::DuplicateFlag("--txindex"));
+                        }
+                        txindex = true;
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -1620,6 +1693,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         (None, None) => None,
     };
     let blockfilterindex = blockfilterindex || config_section.blockfilterindex.unwrap_or(false);
+    let txindex = txindex || config_section.txindex.unwrap_or(false);
     let nursery_bytes = match (nursery_bytes, config_section.nursery_bytes) {
         (Some(bytes), _) => Some(bytes),
         (None, Some(value)) => Some(parse_nursery_bytes(std::ffi::OsStr::new(&value))?),
@@ -1665,15 +1739,19 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         (None, None) => None,
     };
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
-    let storage = match (datadir, blockfilterindex, nursery_bytes) {
-        (Some(datadir), blockfilterindex, budget) => Some(StorageOptions {
+    let storage = match (datadir, blockfilterindex, txindex, nursery_bytes) {
+        (Some(datadir), blockfilterindex, txindex, budget) => Some(StorageOptions {
             datadir,
             blockfilterindex,
+            txindex,
             nursery_bytes: budget.unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
         }),
-        (None, true, _) => return Err(ParseError::RequiresDatadir("--blockfilterindex")),
-        (None, false, Some(_)) => return Err(ParseError::RequiresDatadir("--nursery-bytes")),
-        (None, false, None) => None,
+        (None, true, _, _) => return Err(ParseError::RequiresDatadir("--blockfilterindex")),
+        (None, false, true, _) => return Err(ParseError::RequiresDatadir("--txindex")),
+        (None, false, false, Some(_)) => {
+            return Err(ParseError::RequiresDatadir("--nursery-bytes"));
+        }
+        (None, false, false, None) => None,
     };
     let rpc = match (rpc_address, rpc_cookie) {
         (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
@@ -2123,6 +2201,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/var/lib/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2165,6 +2244,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2437,6 +2517,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2499,6 +2580,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2576,6 +2658,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2715,6 +2798,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2742,6 +2826,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2801,6 +2886,75 @@ mod tests {
     }
 
     #[test]
+    fn txindex_flag_requires_datadir_and_rejects_duplicates_or_values() {
+        let first =
+            parse_options(&["--datadir", "/tmp/elo", "--txindex", "regtest", "127.0.0.1"]).unwrap();
+        let second =
+            parse_options(&["--txindex", "--datadir", "/tmp/elo", "regtest", "127.0.0.1"]).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            first.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: false,
+                txindex: true,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        let both = parse_options(&[
+            "--datadir",
+            "/tmp/elo",
+            "--blockfilterindex",
+            "--txindex",
+            "regtest",
+            "127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(
+            both.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/tmp/elo"),
+                blockfilterindex: true,
+                txindex: true,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        assert_eq!(
+            parse_options(&["--txindex", "regtest", "127.0.0.1"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&["--txindex", "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "--txindex=true",
+                "regtest",
+                "127.0.0.1",
+            ]),
+            Err(super::ParseError::UnexpectedValue("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--datadir",
+                "/tmp/elo",
+                "--txindex",
+                "--txindex",
+                "regtest",
+                "127.0.0.1",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&["--txindex"]),
+            Err(super::ParseError::MissingNetwork)
+        );
+    }
+
+    #[test]
     fn nursery_bytes_flag_sets_budget_and_rejects_invalid_values() {
         let default_opts =
             parse_options(&["--datadir", "/tmp/elo", "regtest", "127.0.0.1"]).unwrap();
@@ -2809,6 +2963,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2827,6 +2982,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
+                txindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -2938,6 +3094,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -2975,6 +3132,7 @@ mod tests {
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
+                txindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -3209,6 +3367,7 @@ mod tests {
             "<peer>",
             "--datadir",
             "--blockfilterindex",
+            "--txindex",
             "--nursery-bytes",
             "--metrics",
             "--rpc",
@@ -3486,6 +3645,7 @@ mod tests {
                 "\
 datadir = \"/var/lib/elo\"
 blockfilterindex = true
+txindex = true
 nursery-bytes = 1_048_576
 metrics = 9090
 rpc = \"127.0.0.1:8332\"
@@ -3498,6 +3658,7 @@ asmap = \"/etc/elo/asmap.dat\"
 [testnet4]
 datadir = \"/var/lib/elo-t4\"
 blockfilterindex = false
+txindex = false
 v1 = false
 no-asmap = true
 assumevalid = 0
@@ -3519,6 +3680,7 @@ no-asmap = false
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/var/lib/elo"),
                 blockfilterindex: true,
+                txindex: true,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -3553,6 +3715,7 @@ no-asmap = false
             std::path::PathBuf::from("/var/lib/elo-t4")
         );
         assert!(!t4_opts.storage.as_ref().unwrap().blockfilterindex);
+        assert!(!t4_opts.storage.as_ref().unwrap().txindex);
         assert_eq!(
             t4_opts.assume_valid,
             elo::chainparams::AssumeValid::parse("0").unwrap()
@@ -3578,6 +3741,7 @@ no-asmap = false
             "\
 datadir = \"/from/conf\"
 blockfilterindex = false
+txindex = false
 nursery-bytes = 2048
 metrics = 9090
 rpc = 8332
@@ -3600,6 +3764,7 @@ no-asmap = true
             "--datadir",
             "/from/cli",
             "--blockfilterindex",
+            "--txindex",
             "--nursery-bytes",
             "4096",
             "--metrics",
@@ -3621,6 +3786,7 @@ no-asmap = true
             Some(super::StorageOptions {
                 datadir: std::path::PathBuf::from("/from/cli"),
                 blockfilterindex: true,
+                txindex: true,
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
             })
         );
@@ -3727,6 +3893,12 @@ no-asmap = true
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
             Err(super::ParseError::RequiresDatadir("--blockfilterindex"))
+        );
+
+        std::fs::write(&conf_path, "txindex = true\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
         );
 
         std::fs::write(&conf_path, "rpc = 8332\n").unwrap();

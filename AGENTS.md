@@ -5,9 +5,9 @@ Instructions for contributors and coding agents working in `lorenzolfm/elo`.
 ## Guardrails & Conventions
 
 - **No comments**: No comments are allowed in tracked source or config files (including `.rs`, `.nix`, `.yaml`, `.yml`, `.sh`, `.toml`, `.html`, `.svg`, `.css`, `.js`, and `Dockerfile`), nor `# shellcheck disable=...` directives or Rust doc attributes. `elo-comments` enforces this via `ast-grep` rules in `.config/ast-grep/comments/rules/`. Every tracked file must match `commentGlobs` or `commentFree` in `flake.nix`, or `elo-comments` fails. `commentGlobs` entries match file names only (ast-grep `languageGlobs` ignore directories), so an entry with a `/` fails evaluation. Standalone bash scripts (including `.githooks/pre-commit`) must not have a `#!` shebang because `no-bash-comments.yml` forbids `#!` outside Nix indented strings.
-- **CI workflow linting**: Workflow changes under `.github/workflows/` are checked by `elo-ci-lint` using `actionlint` with `shellcheck`.
+- **CI workflow and git hook linting**: Workflow changes under `.github/workflows/` are checked by `elo-ci-lint` using `actionlint` with `shellcheck`, and hook scripts under `.githooks/` are checked with `shellcheck --norc --shell=bash`.
 - **Zero new flake inputs**: Keep `flake.nix` inputs limited to `nixpkgs`, `flake-parts`, `rust-overlay`, and `crane`.
-- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-clippy`, `elo-test`, `elo-fuzz`) unchanged in strictness.
+- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-clippy`, `elo-test`, `elo-fuzz`) unchanged in strictness.
 
 ## Git Hooks
 
@@ -20,6 +20,8 @@ On `git commit`, `.githooks/pre-commit` runs:
 3. `cargo clippy --all-targets -- --deny warnings`
 4. `RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings` and `RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings` when `src/`, `fuzz/`, `tests/`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `.cargo/`, or `rust-toolchain.toml` changes
 5. `alejandra --check` on staged `.nix` files
+6. `actionlint` with `shellcheck` (with `SHELLCHECK_OPTS` unset) on staged files under `.github/workflows/`
+7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/`
 
 ## Verification
 
@@ -34,15 +36,18 @@ cargo clippy --all-targets -- --deny warnings
 RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
 RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings
 alejandra --check flake.nix
+actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
+shellcheck --norc --shell=bash -- .githooks/*
 ```
 
-Run the PR flake checks (`elo`, `elo-image` on Linux, `elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-clippy`, `elo-test`) or individual flake CI gates locally (`elo-fuzz` and `elo-fuzz-image` stay outside `nix flake check`):
+Run the PR flake checks (`elo`, `elo-image` on Linux, `elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-clippy`, `elo-test`) or individual flake CI gates locally (`elo-fuzz` and `elo-fuzz-image` stay outside `nix flake check`):
 
 ```sh
 nix flake check
 nix build --no-link --print-build-logs .#elo-comments
 nix build --no-link --print-build-logs .#elo-ci-lint
 nix build --no-link --print-build-logs .#elo-fmt
+nix build --no-link --print-build-logs .#elo-nix-fmt
 nix build --no-link --print-build-logs .#elo-clippy
 nix build --no-link --print-build-logs .#elo-test
 nix build --no-link --print-build-logs .#elo-fuzz

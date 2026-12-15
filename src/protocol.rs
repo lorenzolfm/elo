@@ -161,6 +161,7 @@ impl ServiceFlags {
         )
     )]
     pub(crate) const UTREEXO_ARCHIVE: Self = Self(1 << 13);
+    pub(crate) const ALL_BITS: Self = Self(u64::MAX);
 
     pub(crate) const fn bits(self) -> u64 {
         self.0
@@ -169,6 +170,28 @@ impl ServiceFlags {
     pub(crate) const fn has(self, required: Self) -> bool {
         assert!(required.0 != 0);
         self.0 & required.0 == required.0
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to utreexo client in follow-up slices of #123"
+        )
+    )]
+    pub(crate) const fn is_all_bits(self) -> bool {
+        self.0 == Self::ALL_BITS.0
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to utreexo client in follow-up slices of #123"
+        )
+    )]
+    pub(crate) const fn is_plausible_utreexo(self) -> bool {
+        !self.is_all_bits() && self.has(Self::UTREEXO)
     }
 
     #[cfg(any(test, fuzzing))]

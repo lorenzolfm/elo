@@ -13,23 +13,26 @@ pub(crate) struct BlockHeader {
 }
 
 impl BlockHeader {
+    pub(crate) fn to_bytes(self) -> [u8; BLOCK_HEADER_SIZE] {
+        const { assert!(BLOCK_HEADER_SIZE == 4 + 32 + 32 + 4 + 4 + 4) };
+        let mut bytes = [0u8; BLOCK_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&self.version.to_le_bytes());
+        bytes[4..36].copy_from_slice(self.prev.as_byte_array());
+        bytes[36..68].copy_from_slice(&self.merkle_root);
+        bytes[68..72].copy_from_slice(&self.time.to_le_bytes());
+        bytes[72..76].copy_from_slice(&self.bits.to_le_bytes());
+        bytes[76..80].copy_from_slice(&self.nonce.to_le_bytes());
+        bytes
+    }
+
     pub(crate) fn hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        let mut bytes = Vec::with_capacity(BLOCK_HEADER_SIZE);
-        self.encode(&mut bytes);
-        bitcoin_hashes::sha256d::Hash::hash(&bytes)
+        bitcoin_hashes::sha256d::Hash::hash(&self.to_bytes())
     }
 }
 
 impl Encode for BlockHeader {
     fn encode(&self, out: &mut Vec<u8>) {
-        let length_before = out.len();
-        self.version.encode(out);
-        self.prev.encode(out);
-        self.merkle_root.encode(out);
-        self.time.encode(out);
-        self.bits.encode(out);
-        self.nonce.encode(out);
-        assert_eq!(out.len() - length_before, BLOCK_HEADER_SIZE);
+        out.extend_from_slice(&self.to_bytes());
     }
 }
 
@@ -979,6 +982,26 @@ mod tests {
                 "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"
             )
         );
+    }
+
+    #[test]
+    fn header_to_bytes_matches_encode_and_hashes_on_stack() {
+        let header = super::BlockHeader {
+            version: -0x1234_5678,
+            prev: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+            merkle_root: [0x22; 32],
+            time: 0x3344_5566,
+            bits: 0x7788_99aa,
+            nonce: 0xbbcc_ddee,
+        };
+        let bytes = header.to_bytes();
+        let mut encoded = Vec::new();
+        header.encode(&mut encoded);
+        assert_eq!(bytes.as_slice(), encoded.as_slice());
+        let mut input = bytes.as_slice();
+        assert_eq!(super::BlockHeader::decode(&mut input), Ok(header));
+        assert!(input.is_empty());
+        assert_eq!(header.hash(), bitcoin_hashes::sha256d::Hash::hash(&bytes));
     }
 
     fn block_103() -> super::Block {

@@ -96,15 +96,15 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
+elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
 ```
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
-Supported TOML keys match the 11 runtime flags (`datadir`, `blockfilterindex`,
-`nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`, `v1`,
-`script-threads`, `asmap`, and `no-asmap`), placed at top level for global
+Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
+`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
 defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
 sections. Precedence from highest to lowest is: CLI arguments, active network
 section, global section, and built-in defaults.
@@ -122,7 +122,7 @@ With `--rpc [<ip>:]<port>`, elo serves JSON-RPC (port alone binds
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
-`--blockfilterindex` and `--nursery-bytes <bytes>` require `--datadir`.
+`--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--script-threads <count>` sets the script verification thread count, and
 `--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap. Value
 options accept both `--flag value` and `--flag=value`; `elo --help` lists all
@@ -187,10 +187,14 @@ level=info event=stop signal=SIGTERM
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
-| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
+| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
+| `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
-| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
+| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
+| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`) |
+| `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
+| `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
@@ -223,12 +227,15 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
 | `elo_blocks_connected_total` | counter | The blocks that passed all checks and connected to the UTXO set |
 | `elo_blocks_scripts_skipped_total` | counter | The blocks that connected with script checks skipped under `--assumevalid` |
+| `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
 | `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
 | `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
+| `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
+| `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
 | `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
@@ -277,7 +284,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, no comments, CI lint (not fuzz)
+nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, Nix formatting, no comments, CI lint (not fuzz)
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
@@ -287,8 +294,10 @@ set, when `core.hooksPath` is already set, or when the repository hooks director
 executable hook, so it never turns off hooks you already have. In that case, run the
 `git config` command yourself to use the tracked hooks.
 On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
-fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change), and
-`alejandra --check` on staged `.nix` files.
+fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change),
+`alejandra --check` on staged `.nix` files, `actionlint` (with `shellcheck`) on staged files
+under `.github/workflows/`, and `shellcheck --norc --shell=bash` on staged files under
+`.githooks/`.
 
 Run the pre-commit hook or individual checks manually inside `nix develop`:
 
@@ -298,6 +307,7 @@ elo-check-comments                   # ast-grep comment scan and unread-file che
 nix fmt                              # format Nix files with alejandra
 nix build --no-link .#elo-comments   # comment gate
 nix build --no-link .#elo-fmt        # rustfmt gate
+nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate
 nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate

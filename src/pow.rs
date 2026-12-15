@@ -4,7 +4,7 @@ const PERIOD_TIMESPAN_SECONDS: u32 = 14 * 24 * 60 * 60;
 
 pub(crate) const TARGET_SPACING_SECONDS: u64 = 10 * 60;
 
-const TARGET_SPACING_BITS: u32 = u64::BITS - TARGET_SPACING_SECONDS.leading_zeros();
+const TARGET_SPACING_BITS: u32 = TARGET_SPACING_SECONDS.bit_width();
 
 const TWO_WEEKS_SECONDS: u64 = 14 * 24 * 60 * 60;
 

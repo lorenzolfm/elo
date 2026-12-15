@@ -114,6 +114,18 @@ pub(crate) struct BlockchainInfo {
     pub(crate) size_on_disk: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenProgressError<E> {
+    Open(crate::storage::OpenError),
+    Progress(E),
+}
+
+impl<E> From<crate::storage::OpenError> for OpenProgressError<E> {
+    fn from(error: crate::storage::OpenError) -> OpenProgressError<E> {
+        OpenProgressError::Open(error)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AssumeValidState {
     Disabled,
@@ -144,10 +156,10 @@ impl AssumeValidState {
     fn observe_header(
         &mut self,
         height: std::num::NonZeroUsize,
-        header: &crate::block::BlockHeader,
+        header_hash: bitcoin_hashes::sha256d::Hash,
     ) {
         if let AssumeValidState::Pending(hash) = *self
-            && header.hash() == hash
+            && header_hash == hash
         {
             *self = AssumeValidState::Matched { hash, height };
         }
@@ -290,6 +302,7 @@ struct ChainInner {
     id: ChainId,
     below_tip: Vec<crate::block::BlockHeader>,
     tip: crate::block::BlockHeader,
+    header_heights: std::collections::HashMap<bitcoin_hashes::sha256d::Hash, usize>,
     work: crate::pow::Work,
     utxo: crate::utxo::UtxoSet,
     script_pool: crate::script_pool::ScriptPool,
@@ -711,6 +724,32 @@ impl Chain {
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
+        match Chain::open_async_with_nursery_bytes_and_progress(
+            network,
+            dir,
+            clock,
+            assume_valid,
+            nursery_bytes_budget,
+            script_pool,
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .await
+        {
+            Ok(chain) => Ok(chain),
+            Err(OpenProgressError::Open(error)) => Err(error),
+            Err(OpenProgressError::Progress(never)) => match never {},
+        }
+    }
+
+    pub async fn open_async_with_nursery_bytes_and_progress<E: Send + 'static>(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        script_pool: crate::script_pool::ScriptPool,
+        mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
+    ) -> Result<Chain, OpenProgressError<E>> {
         let inner = tokio::task::spawn_blocking(move || {
             let storage = crate::storage::PosixStorage::open(&dir)?;
             ChainInner::open_with_storage_work_min_and_nursery(
@@ -721,6 +760,7 @@ impl Chain {
                 assume_valid,
                 nursery_bytes_budget,
                 script_pool,
+                &mut on_migration,
             )
         })
         .await
@@ -817,6 +857,21 @@ impl Chain {
         self.inner.borrow().read_block_filter(height)
     }
 
+    pub fn txpos_height(&self) -> Option<usize> {
+        self.inner.borrow().txpos_height()
+    }
+
+    pub fn txid_height(&self) -> Option<usize> {
+        self.inner.borrow().txid_height()
+    }
+
+    pub fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
+        self.inner.borrow().read_transaction_by_txid(txid)
+    }
+
     #[cfg(test)]
     pub(crate) fn open_with_storage_work_min(
         network: crate::chainparams::Network,
@@ -846,6 +901,34 @@ impl Chain {
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
+        match ChainInner::open_with_storage_work_min_and_nursery(
+            network,
+            storage,
+            clock,
+            work_min,
+            assume_valid,
+            nursery_bytes_budget,
+            script_pool,
+            &mut |_| Ok::<(), std::convert::Infallible>(()),
+        ) {
+            Ok(inner) => Ok(Chain::wrap(inner)),
+            Err(OpenProgressError::Open(error)) => Err(error),
+            Err(OpenProgressError::Progress(never)) => match never {},
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_storage_work_min_nursery_and_progress<E>(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+        work_min: crate::pow::Work,
+        assume_valid: crate::chainparams::AssumeValid,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        script_pool: crate::script_pool::ScriptPool,
+        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
+    ) -> Result<Chain, OpenProgressError<E>> {
         ChainInner::open_with_storage_work_min_and_nursery(
             network,
             storage,
@@ -854,6 +937,7 @@ impl Chain {
             assume_valid,
             nursery_bytes_budget,
             script_pool,
+            on_migration,
         )
         .map(Chain::wrap)
     }
@@ -1119,6 +1203,13 @@ impl ChainView {
         self.inner.borrow().block_hash(height)
     }
 
+    pub(crate) fn header(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<crate::block::BlockHeader> {
+        self.inner.borrow().header(hash)
+    }
+
     pub(crate) fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
         self.inner.borrow().header_info(hash)
     }
@@ -1127,8 +1218,19 @@ impl ChainView {
         self.inner.borrow().blockchain_info(clock)
     }
 
+    pub(crate) fn tip_bits(&self) -> u32 {
+        self.inner.borrow().tip_bits()
+    }
+
     pub(crate) fn chain_tips(&self) -> ChainTips {
         self.inner.borrow().chain_tips()
+    }
+
+    pub(crate) fn read_raw_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Vec<u8>, ReadStoredBlockError> {
+        self.inner.borrow().read_raw_block(hash)
     }
 
     pub(crate) fn read_block(
@@ -1211,8 +1313,54 @@ impl ChainView {
     }
 }
 
+fn flush_and_compact_migration_forest(
+    utxo: &mut crate::utxo::UtxoSet,
+    storage: &mut dyn crate::storage::Storage,
+    last_grid_checkpoint: &mut Option<crate::grid::GridCheckpoint>,
+    forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
+) -> Result<(), crate::storage::OpenError> {
+    let flush_result = {
+        let forest = utxo
+            .forest_mut()
+            .expect("migration utxo set is backed by external coin forest");
+        let prepared = forest
+            .prepare_flush_all(storage, true)
+            .map_err(&forest_open_error)?;
+        prepared.map(|flush| {
+            *last_grid_checkpoint = Some(flush.grid_checkpoint().clone());
+            forest.finish_flush(flush)
+        })
+    };
+    if let Some((flushes, flush_bytes)) = flush_result {
+        utxo.record_flush(flushes, flush_bytes);
+    }
+    for _ in 0..COMPACTION_STEPS_PER_CHECKPOINT_MAX {
+        let output_bytes = {
+            let forest = utxo
+                .forest_mut()
+                .expect("migration utxo set is backed by external coin forest");
+            if forest.needs_compaction().is_none() {
+                break;
+            }
+            let Some(prepared) = forest
+                .prepare_compact_step(storage)
+                .map_err(&forest_open_error)?
+            else {
+                break;
+            };
+            *last_grid_checkpoint = Some(prepared.grid_checkpoint().clone());
+            forest.finish_compact_step(prepared).output_bytes
+        };
+        utxo.record_compaction(output_bytes);
+    }
+    assert!(utxo.nursery().is_empty());
+    assert!(last_grid_checkpoint.is_some());
+    Ok(())
+}
+
 impl ChainInner {
-    fn open_with_storage_work_min_and_nursery(
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_storage_work_min_and_nursery<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
@@ -1220,8 +1368,13 @@ impl ChainInner {
         assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-    ) -> Result<ChainInner, crate::storage::OpenError> {
-        let (mut store, loaded) = crate::storage::HeaderStore::open(storage, network)?;
+        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
+    ) -> Result<ChainInner, OpenProgressError<E>> {
+        let opened = crate::storage::HeaderStore::open_or_migrate(storage, network)?;
+        let loaded = match &opened {
+            crate::storage::OpenedStore::Ready { loaded, .. }
+            | crate::storage::OpenedStore::LegacyV3 { loaded, .. } => loaded,
+        };
         let mut chain = ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
@@ -1231,39 +1384,41 @@ impl ChainInner {
             script_pool,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
-            return Err(crate::storage::OpenError::Corrupt(
+            return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::Superblock,
-            ));
+            )));
         };
         if first != network.genesis() {
-            return Err(crate::storage::OpenError::Corrupt(
+            return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::GenesisMismatch,
-            ));
+            )));
         }
         let mut work_cache = crate::pow::WorkCache::new(network);
         if !rest.is_empty() {
             let limit = time_max(clock);
-            let (last_hash, work_batch) = chain
-                .check(0, rest, 0, limit, &mut work_cache)
-                .map_err(crate::storage::OpenError::InvalidHeader)?;
+            let (last_hash, work_batch) =
+                chain
+                    .check(0, rest, 0, limit, &mut work_cache)
+                    .map_err(|error| {
+                        OpenProgressError::Open(crate::storage::OpenError::InvalidHeader(error))
+                    })?;
             let total_work = chain.work.saturating_add(work_batch);
             if last_hash != loaded.tip_hash || total_work != loaded.tip_work {
-                return Err(crate::storage::OpenError::Corrupt(
+                return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                     crate::storage::CorruptReason::TipMismatch,
-                ));
+                )));
             }
             chain.extend_store(rest.to_vec(), limit, total_work, &mut work_cache);
         } else if chain.tip.hash() != loaded.tip_hash || chain.work != loaded.tip_work {
-            return Err(crate::storage::OpenError::Corrupt(
+            return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::TipMismatch,
-            ));
+            )));
         }
         assert_eq!(chain.below_tip.len() + 1, loaded.headers.len());
+        assert_eq!(chain.header_heights.len(), chain.below_tip.len() + 1);
         assert_eq!(chain.tip.hash(), loaded.tip_hash);
         assert_eq!(chain.work, loaded.tip_work);
 
-        let stored_blocks = store.blocks_height();
-        assert!(stored_blocks <= chain.below_tip.len());
         let forest_open_error = |error: crate::utxo_forest::ForestError| match error {
             crate::utxo_forest::ForestError::Grid(crate::grid::GridError::Io(io))
             | crate::utxo_forest::ForestError::GridWrite(crate::grid::GridWriteError::Io(io))
@@ -1273,87 +1428,303 @@ impl ChainInner {
             _ => crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::UtxoGrid),
         };
         let forest_config = crate::utxo_forest::ForestConfig::for_chain(nursery_bytes_budget);
-        let mut forest = match store.utxo_checkpoint().grid.clone() {
-            Some(grid_checkpoint) => crate::utxo_forest::ExternalCoinForest::open(
-                store.storage(),
-                crate::storage::FileId::UtxoGrid,
-                &grid_checkpoint,
-                forest_config,
-            )
-            .map_err(forest_open_error)?,
-            None => {
-                assert_eq!(store.utxo_checkpoint().coins_count, 0);
-                if stored_blocks != 0 {
-                    return Err(crate::storage::OpenError::Corrupt(
-                        crate::storage::CorruptReason::UtxoGrid,
-                    ));
+
+        let store = match opened {
+            crate::storage::OpenedStore::Ready {
+                mut store,
+                loaded,
+                recovered_migration,
+            } => {
+                if recovered_migration {
+                    on_migration(crate::storage::MigrationEvent::Recover {
+                        from: crate::storage::LEGACY_FORMAT_VERSION,
+                        to: crate::storage::FORMAT_VERSION,
+                        headers: chain.below_tip.len(),
+                        blocks: store.blocks_height(),
+                    })
+                    .map_err(OpenProgressError::Progress)?;
                 }
-                crate::utxo_forest::ExternalCoinForest::new_empty(
+                let stored_blocks = store.blocks_height();
+                assert!(stored_blocks <= chain.below_tip.len());
+                let mut forest = match store.utxo_checkpoint().grid.clone() {
+                    Some(grid_checkpoint) => crate::utxo_forest::ExternalCoinForest::open(
+                        store.storage(),
+                        crate::storage::FileId::UtxoGrid,
+                        &grid_checkpoint,
+                        forest_config,
+                    )
+                    .map_err(forest_open_error)?,
+                    None => {
+                        assert_eq!(store.utxo_checkpoint().coins_count, 0);
+                        if stored_blocks != 0 {
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::UtxoGrid,
+                                ),
+                            ));
+                        }
+                        crate::utxo_forest::ExternalCoinForest::new_empty(
+                            crate::storage::FileId::UtxoGrid,
+                            UTXO_GRID_BLOCKS_MAX,
+                            forest_config,
+                        )
+                        .map_err(forest_open_error)?
+                    }
+                };
+
+                if chain.work < work_min {
+                    if stored_blocks > 0 {
+                        let prepared = forest
+                            .prepare_reset_empty(store.storage_mut())
+                            .map_err(forest_open_error)?;
+                        let reset_utxo = crate::storage::UtxoCheckpoint {
+                            coins_count: 0,
+                            grid: prepared
+                                .as_ref()
+                                .map(|reset| reset.grid_checkpoint().clone()),
+                        };
+                        if let Err(error) = store.reset_blocks_and_utxo(reset_utxo) {
+                            forest.mark_needs_recovery();
+                            return Err(OpenProgressError::Open(crate::storage::OpenError::Io(
+                                error,
+                            )));
+                        }
+                        if let Some(reset) = prepared {
+                            forest.finish_reset_empty(reset);
+                        }
+                    }
+                    chain.utxo = crate::utxo::UtxoSet::from_forest(
+                        network,
+                        0,
+                        network.genesis().hash(),
+                        0,
+                        0,
+                        Some(crate::swiftsync::SpentBitset::new()),
+                        forest,
+                    );
+                } else {
+                    let mut connected_work = chain.connected_work;
+                    for height in 1..=stored_blocks {
+                        let block_work =
+                            stored_work_cached(&mut work_cache, chain.header_at(height));
+                        connected_work = connected_work.saturating_add(block_work);
+                    }
+                    assert!(connected_work <= chain.work);
+                    assert_eq!(loaded.block_tx_counts.len(), stored_blocks);
+                    chain.connected_work = connected_work;
+                    for &tx_count in &loaded.block_tx_counts {
+                        chain.push_connected_tx_count(tx_count);
+                    }
+                    const { assert!(usize::BITS <= u64::BITS) };
+                    chain.blocks_connected = stored_blocks as u64;
+                    let best_block = chain.header_at(stored_blocks).hash();
+                    let spent_bitset =
+                        (stored_blocks == 0).then(crate::swiftsync::SpentBitset::new);
+                    chain.utxo = crate::utxo::UtxoSet::from_forest(
+                        network,
+                        stored_blocks,
+                        best_block,
+                        store.utxo_checkpoint().coins_count,
+                        store.next_out_num(),
+                        spent_bitset,
+                        forest,
+                    );
+                }
+                *store
+            }
+            crate::storage::OpenedStore::LegacyV3 {
+                store: mut legacy,
+                loaded,
+            } => {
+                let header_height = chain.below_tip.len();
+                let stored_blocks = legacy.blocks_height();
+                assert!(stored_blocks <= header_height);
+                on_migration(crate::storage::MigrationEvent::Start {
+                    from: crate::storage::LEGACY_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: header_height,
+                    blocks: stored_blocks,
+                })
+                .map_err(OpenProgressError::Progress)?;
+                let forest = crate::utxo_forest::ExternalCoinForest::new_empty(
                     crate::storage::FileId::UtxoGrid,
                     UTXO_GRID_BLOCKS_MAX,
                     forest_config,
                 )
-                .map_err(forest_open_error)?
+                .map_err(forest_open_error)?;
+
+                if chain.work < work_min || stored_blocks == 0 {
+                    let migrated =
+                        legacy.finish_migration(crate::storage::V3MigrationOutcome::ResetBlocks)?;
+                    chain.utxo = crate::utxo::UtxoSet::from_forest(
+                        network,
+                        0,
+                        network.genesis().hash(),
+                        0,
+                        0,
+                        Some(crate::swiftsync::SpentBitset::new()),
+                        forest,
+                    );
+                    on_migration(crate::storage::MigrationEvent::Done {
+                        from: crate::storage::LEGACY_FORMAT_VERSION,
+                        to: crate::storage::FORMAT_VERSION,
+                        headers: header_height,
+                        blocks: 0,
+                    })
+                    .map_err(OpenProgressError::Progress)?;
+                    migrated
+                } else {
+                    chain.utxo = crate::utxo::UtxoSet::from_forest(
+                        network,
+                        0,
+                        network.genesis().hash(),
+                        0,
+                        0,
+                        Some(crate::swiftsync::SpentBitset::new()),
+                        forest,
+                    );
+                    let mut last_grid_checkpoint: Option<crate::grid::GridCheckpoint> = None;
+                    for height in 1..=stored_blocks {
+                        let height_nz =
+                            std::num::NonZeroUsize::new(height).expect("height is nonzero");
+                        let (meta, raw_block, stored_undo) =
+                            match legacy.read_block_and_undo(height_nz) {
+                                Ok(data) => data,
+                                Err(crate::storage::ReadBlockError::Io(io)) => {
+                                    return Err(OpenProgressError::Open(
+                                        crate::storage::OpenError::Io(io),
+                                    ));
+                                }
+                                Err(crate::storage::ReadBlockError::Corrupt) => {
+                                    return Err(OpenProgressError::Open(
+                                        crate::storage::OpenError::Corrupt(
+                                            crate::storage::CorruptReason::BlockData,
+                                        ),
+                                    ));
+                                }
+                            };
+                        let position = chain
+                            .block_position(height_nz)
+                            .expect("stored block height within loaded headers");
+                        let Some(checked) =
+                            crate::block::CheckedBlock::decode_raw(position, &raw_block)
+                        else {
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::BlockData,
+                                ),
+                            ));
+                        };
+                        assert_eq!(meta.first_out_num, chain.utxo.next_out_num());
+                        if usize::try_from(meta.tx_count).ok()
+                            != Some(checked.transactions_count().get())
+                            || meta.out_count != checked.outputs_count()
+                        {
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::BlockData,
+                                ),
+                            ));
+                        }
+                        let block_work =
+                            stored_work_cached(&mut work_cache, chain.header_at(height));
+                        let block_chain_work = chain.connected_work.saturating_add(block_work);
+                        assert!(block_chain_work <= chain.work);
+                        let script_check = chain.script_check(height_nz, block_chain_work);
+                        let below_tip = &chain.below_tip;
+                        let tip = &chain.tip;
+                        let outcome = match chain.utxo.connect_block_with_storage(
+                            Some(legacy.storage()),
+                            &checked,
+                            script_check,
+                            |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
+                            &mut chain.script_pool,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(crate::utxo::ConnectError::Storage(io)) => {
+                                return Err(OpenProgressError::Open(
+                                    crate::storage::OpenError::Io(io),
+                                ));
+                            }
+                            Err(_) => {
+                                return Err(OpenProgressError::Open(
+                                    crate::storage::OpenError::Corrupt(
+                                        crate::storage::CorruptReason::BlockData,
+                                    ),
+                                ));
+                            }
+                        };
+                        if outcome.raw_undo != stored_undo {
+                            return Err(OpenProgressError::Open(
+                                crate::storage::OpenError::Corrupt(
+                                    crate::storage::CorruptReason::BlockData,
+                                ),
+                            ));
+                        }
+                        assert_eq!(
+                            chain.utxo.next_out_num(),
+                            meta.first_out_num + u64::from(meta.out_count)
+                        );
+                        chain.connected_work = block_chain_work;
+                        let tx_count = loaded.block_tx_counts[height - 1];
+                        assert_eq!(tx_count.get(), meta.tx_count);
+                        chain.push_connected_tx_count(tx_count);
+                        chain.blocks_connected += 1;
+                        match outcome.connected.script_check() {
+                            crate::utxo::ScriptCheck::Verify => {}
+                            crate::utxo::ScriptCheck::Skip => {
+                                chain.blocks_scripts_skipped += 1;
+                            }
+                        }
+                        if chain.utxo.needs_flush() {
+                            flush_and_compact_migration_forest(
+                                &mut chain.utxo,
+                                legacy.storage_mut(),
+                                &mut last_grid_checkpoint,
+                                forest_open_error,
+                            )?;
+                            on_migration(crate::storage::MigrationEvent::Replay {
+                                from: crate::storage::LEGACY_FORMAT_VERSION,
+                                to: crate::storage::FORMAT_VERSION,
+                                height,
+                                blocks: stored_blocks,
+                            })
+                            .map_err(OpenProgressError::Progress)?;
+                        }
+                    }
+                    flush_and_compact_migration_forest(
+                        &mut chain.utxo,
+                        legacy.storage_mut(),
+                        &mut last_grid_checkpoint,
+                        forest_open_error,
+                    )?;
+                    let grid = last_grid_checkpoint
+                        .expect("final migration flush produces grid checkpoint");
+                    assert!(chain.utxo.nursery().is_empty());
+                    let migrated = legacy.finish_migration(
+                        crate::storage::V3MigrationOutcome::KeepBlocks {
+                            coins_count: chain.utxo.coins_count(),
+                            grid,
+                        },
+                    )?;
+                    on_migration(crate::storage::MigrationEvent::Done {
+                        from: crate::storage::LEGACY_FORMAT_VERSION,
+                        to: crate::storage::FORMAT_VERSION,
+                        headers: header_height,
+                        blocks: stored_blocks,
+                    })
+                    .map_err(OpenProgressError::Progress)?;
+                    migrated
+                }
             }
         };
-
-        if chain.work < work_min {
-            if stored_blocks > 0 {
-                let prepared = forest
-                    .prepare_reset_empty(store.storage_mut())
-                    .map_err(forest_open_error)?;
-                let reset_utxo = crate::storage::UtxoCheckpoint {
-                    coins_count: 0,
-                    grid: prepared
-                        .as_ref()
-                        .map(|reset| reset.grid_checkpoint().clone()),
-                };
-                if let Err(error) = store.reset_blocks_and_utxo(reset_utxo) {
-                    forest.mark_needs_recovery();
-                    return Err(crate::storage::OpenError::Io(error));
-                }
-                if let Some(reset) = prepared {
-                    forest.finish_reset_empty(reset);
-                }
-            }
-            chain.utxo = crate::utxo::UtxoSet::from_forest(
-                network,
-                0,
-                network.genesis().hash(),
-                0,
-                0,
-                Some(crate::swiftsync::SpentBitset::new()),
-                forest,
-            );
-        } else {
-            let mut connected_work = chain.connected_work;
-            for height in 1..=stored_blocks {
-                let block_work = stored_work_cached(&mut work_cache, chain.header_at(height));
-                connected_work = connected_work.saturating_add(block_work);
-            }
-            assert!(connected_work <= chain.work);
-            assert_eq!(loaded.block_tx_counts.len(), stored_blocks);
-            chain.connected_work = connected_work;
-            for &tx_count in &loaded.block_tx_counts {
-                chain.push_connected_tx_count(tx_count);
-            }
-            const { assert!(usize::BITS <= u64::BITS) };
-            chain.blocks_connected = stored_blocks as u64;
-            let best_block = chain.header_at(stored_blocks).hash();
-            let spent_bitset = (stored_blocks == 0).then(crate::swiftsync::SpentBitset::new);
-            chain.utxo = crate::utxo::UtxoSet::from_forest(
-                network,
-                stored_blocks,
-                best_block,
-                store.utxo_checkpoint().coins_count,
-                store.next_out_num(),
-                spent_bitset,
-                forest,
-            );
-        }
         assert!(chain.blocks_scripts_skipped <= chain.blocks_connected);
         assert_eq!(chain.utxo.height(), store.blocks_height());
         assert_eq!(chain.utxo.next_out_num(), store.next_out_num());
+        assert_eq!(
+            chain.utxo.coins_count(),
+            store.utxo_checkpoint().coins_count
+        );
         chain.store = StoreState::Persistent(Box::new(store));
         Ok(chain)
     }
@@ -1368,13 +1739,14 @@ impl ChainInner {
     ) -> ChainInner {
         assert!(!matches!(assume_valid, AssumeValidState::Matched { .. }));
         let genesis = network.genesis();
-        let Some((_, work)) = crate::pow::proven(&genesis, network) else {
+        let Some((genesis_hash, work)) = crate::pow::proven(&genesis, network) else {
             panic!("the genesis of {network:?} has no proof of work");
         };
         ChainInner {
             id,
             below_tip: Vec::new(),
             tip: genesis,
+            header_heights: std::collections::HashMap::from([(genesis_hash, 0)]),
             work,
             utxo: crate::utxo::UtxoSet::new_with_nursery_bytes(network, nursery_bytes_budget),
             script_pool,
@@ -1456,6 +1828,152 @@ impl ChainInner {
         }))
     }
 
+    fn txpos_height(&self) -> Option<usize> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let tip = store.txpos_tip()?;
+        (tip.height <= self.connected_height()
+            && self.header_at(tip.height).hash() == tip.block_hash)
+            .then_some(tip.height)
+    }
+
+    fn txid_height(&self) -> Option<usize> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let tip = store.txid_tip()?;
+        (tip.height <= self.connected_height()
+            && self.header_at(tip.height).hash() == tip.block_hash)
+            .then_some(tip.height)
+    }
+
+    fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(None);
+        };
+        let Some(txpos_tip) = store.txpos_tip() else {
+            return Ok(None);
+        };
+        if store.txid_tip().is_none() {
+            return Ok(None);
+        }
+        let target_txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
+        let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
+        prefix.copy_from_slice(&txid[..crate::txindex::TXID_PREFIX_BYTES]);
+        let candidates = match store.find_txid_candidates(prefix) {
+            Ok(candidates) => candidates,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxid,
+                ));
+            }
+        };
+        for candidate in candidates {
+            let tx_num = candidate.get();
+            if tx_num >= txpos_tip.tx_count {
+                continue;
+            }
+            let pos = match store.read_tx_pos(tx_num) {
+                Ok(pos) => pos,
+                Err(crate::storage::ReadBlockError::Io(error)) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::Storage(error),
+                    ));
+                }
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                    ));
+                }
+            };
+            let height = usize::try_from(pos.block_height).expect("block height fits in usize");
+            assert!(height < store.txpos_count());
+            if height > self.connected_height() {
+                continue;
+            }
+            let txpos_meta = match store.txpos_meta(height) {
+                Ok(meta) => meta,
+                Err(crate::storage::ReadBlockError::Io(error)) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::Storage(error),
+                    ));
+                }
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::CorruptTxposMeta { height },
+                    ));
+                }
+            };
+            if tx_num >= txpos_meta.end_tx_num {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                ));
+            }
+            let expected_hash = self.header_at(height).hash();
+            if txpos_meta.block_hash != *expected_hash.as_byte_array() {
+                continue;
+            }
+            let raw_tx = match std::num::NonZeroUsize::new(height) {
+                None => {
+                    let genesis = self.network().genesis_block_bytes();
+                    let start = usize::try_from(pos.offset).expect("offset fits in usize");
+                    let end =
+                        start.checked_add(usize::try_from(pos.len).expect("len fits in usize"));
+                    let Some(slice) = end.and_then(|end| genesis.get(start..end)) else {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                        ));
+                    };
+                    slice.to_vec()
+                }
+                Some(height_nz) => match store.read_block_part(height_nz, pos.offset, pos.len) {
+                    Ok(bytes) => bytes,
+                    Err(crate::storage::ReadBlockError::Io(error)) => {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::Storage(error),
+                        ));
+                    }
+                    Err(crate::storage::ReadBlockError::Corrupt) => {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::CorruptBlock { height },
+                        ));
+                    }
+                },
+            };
+            let mut slice = raw_tx.as_slice();
+            let Ok(tx) =
+                <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut slice)
+            else {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptBlock { height },
+                ));
+            };
+            if !slice.is_empty() {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptBlock { height },
+                ));
+            }
+            if tx.txid() == target_txid {
+                return Ok(Some(crate::index::StoredTransaction {
+                    txid: target_txid,
+                    block_hash: expected_hash,
+                    block_height: height,
+                    bytes: raw_tx,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn prepare_restart_if_below(
         &mut self,
         work_min: crate::pow::Work,
@@ -1490,8 +2008,7 @@ impl ChainInner {
                     plan,
                 )));
             }
-            self.below_tip.clear();
-            self.tip = genesis;
+            self.reset_headers_to_genesis(genesis, genesis_hash);
             self.work = genesis_work;
             self.connected_work = genesis_work;
             self.truncate_connected_tx_counts(1);
@@ -1519,11 +2036,11 @@ impl ChainInner {
                 let network = self.network();
                 let assume_valid = self.assume_valid.reset();
                 let genesis = network.genesis();
-                let Some((_, genesis_work)) = crate::pow::proven(&genesis, network) else {
+                let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network)
+                else {
                     panic!("the genesis of {network:?} has no proof of work");
                 };
-                self.below_tip.clear();
-                self.tip = genesis;
+                self.reset_headers_to_genesis(genesis, genesis_hash);
                 self.work = genesis_work;
                 self.connected_work = genesis_work;
                 self.truncate_connected_tx_counts(1);
@@ -2214,8 +2731,7 @@ impl ChainInner {
                     self.utxo.best_block(),
                     self.header_at(self.utxo.height()).hash()
                 );
-                self.tip = self.below_tip[validated.fork_height];
-                self.below_tip.truncate(validated.fork_height);
+                self.truncate_headers_to(validated.fork_height);
                 self.assume_valid.truncate(validated.fork_height);
                 self.work = validated.work_at_fork;
                 self.extend_store(
@@ -2226,6 +2742,7 @@ impl ChainInner {
                 );
                 assert_eq!(self.tip.hash(), validated.last_hash);
                 assert_eq!(self.below_tip.len(), validated.expected_len);
+                assert_eq!(self.header_heights.len(), self.below_tip.len() + 1);
                 assert_eq!(
                     self.utxo.best_block(),
                     self.header_at(self.utxo.height()).hash()
@@ -2412,6 +2929,49 @@ impl ChainInner {
         header_at(&self.below_tip, &self.tip, height)
     }
 
+    fn header_height(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<usize> {
+        let &height = self.header_heights.get(&hash)?;
+        assert!(height <= self.below_tip.len());
+        assert_eq!(self.header_at(height).hash(), hash);
+        Some(height)
+    }
+
+    fn reset_headers_to_genesis(
+        &mut self,
+        genesis: crate::block::BlockHeader,
+        genesis_hash: bitcoin_hashes::sha256d::Hash,
+    ) {
+        assert_eq!(genesis.hash(), genesis_hash);
+        self.below_tip.clear();
+        self.tip = genesis;
+        self.header_heights.clear();
+        assert_eq!(self.header_heights.insert(genesis_hash, 0), None);
+        assert!(self.below_tip.is_empty());
+        assert_eq!(self.header_heights.len(), 1);
+    }
+
+    fn truncate_headers_to(&mut self, fork_height: usize) {
+        assert!(fork_height < self.below_tip.len());
+        assert_eq!(self.header_heights.len(), self.below_tip.len() + 1);
+        assert_eq!(
+            self.header_heights.remove(&self.tip.hash()),
+            Some(self.below_tip.len())
+        );
+        for (offset, header) in self.below_tip[fork_height + 1..].iter().enumerate() {
+            assert_eq!(
+                self.header_heights.remove(&header.hash()),
+                Some(fork_height + 1 + offset)
+            );
+        }
+        self.tip = self.below_tip[fork_height];
+        self.below_tip.truncate(fork_height);
+        assert_eq!(self.header_heights.len(), self.below_tip.len() + 1);
+        assert_eq!(
+            self.header_heights.get(&self.tip.hash()),
+            Some(&fork_height)
+        );
+    }
+
     fn stored_work(&self, header: &crate::block::BlockHeader) -> crate::pow::Work {
         match crate::pow::work(header.bits, self.network()) {
             Some(work) => work,
@@ -2427,8 +2987,12 @@ impl ChainInner {
         work_cache: &mut crate::pow::WorkCache,
     ) {
         let network = self.network();
-        assert!(!headers.is_empty());
+        let headers_count = headers.len();
+        assert!(headers_count > 0);
         assert!(work > self.work);
+        let index_len_before = self.header_heights.len();
+        self.below_tip.reserve(headers_count);
+        self.header_heights.reserve(headers_count);
         let mut stored_work = Some(self.work);
         self.work = work;
         let genesis_time = network.genesis().time;
@@ -2437,7 +3001,9 @@ impl ChainInner {
                 .push(std::mem::replace(&mut self.tip, header));
             let tip_height = std::num::NonZeroUsize::new(self.below_tip.len())
                 .expect("pushed header makes height nonzero");
-            self.assume_valid.observe_header(tip_height, &self.tip);
+            let tip_hash = self.tip.hash();
+            assert_eq!(self.header_heights.insert(tip_hash, tip_height.get()), None);
+            self.assume_valid.observe_header(tip_height, tip_hash);
             stored_work = stored_work
                 .zip(work_cache.work(self.tip.bits))
                 .map(|(sum, header_work)| sum.saturating_add(header_work));
@@ -2448,6 +3014,7 @@ impl ChainInner {
                 self.tip.time >= crate::pow::timewarp_time_min(network, self.ancestors_of_tip())
             );
         }
+        assert_eq!(self.header_heights.len(), index_len_before + headers_count);
         if let AssumeValidState::Matched { hash, height } = self.assume_valid {
             assert!(height.get() <= self.below_tip.len());
             assert_eq!(self.header_at(height.get()).hash(), hash);
@@ -3070,17 +3637,26 @@ impl ChainInner {
         self.header_at(self.connected_height()).hash()
     }
 
+    fn tip_bits(&self) -> u32 {
+        let blocks = self.connected_height();
+        assert!(blocks <= self.below_tip.len());
+        let bits = self.header_at(blocks).bits;
+        assert!(crate::pow::target_bytes(bits, self.network()).is_some());
+        bits
+    }
+
     fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
         (height <= self.connected_height()).then(|| self.header_at(height).hash())
     }
 
+    fn header(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<crate::block::BlockHeader> {
+        let height = self.header_height(hash)?;
+        Some(*self.header_at(height))
+    }
+
     fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
-        let tip_height = self.below_tip.len();
-        let height = (0..=tip_height)
-            .rev()
-            .find(|&height| self.header_at(height).hash() == hash)?;
+        let height = self.header_height(hash)?;
         let header = *self.header_at(height);
-        assert_eq!(header.hash(), hash);
         let connected_height = self.connected_height();
         assert_eq!(self.connected_tx_counts.len(), connected_height + 1);
         let status = if height <= connected_height {
@@ -3190,31 +3766,35 @@ impl ChainInner {
         }
     }
 
-    fn read_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
-        let info = self
-            .header_info(hash)
-            .ok_or(ReadStoredBlockError::NotFound)?;
-        assert_eq!(info.hash, hash);
-        let Some(height) = std::num::NonZeroUsize::new(info.height) else {
-            assert!(matches!(info.status, HeaderStatus::Connected { .. }));
-            return Ok((info, self.network().genesis_block_bytes()));
+    fn read_raw_block_at(&self, height: usize) -> Result<Vec<u8>, ReadStoredBlockError> {
+        let header = self.header_at(height);
+        let Some(height) = std::num::NonZeroUsize::new(height) else {
+            assert_eq!(*header, self.network().genesis());
+            let raw = self.network().genesis_block_bytes();
+            assert_eq!(
+                raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>(),
+                Some(&header.to_bytes())
+            );
+            return Ok(raw);
         };
-        if matches!(self.store, StoreState::Memory) {
-            return Err(ReadStoredBlockError::NoDatadir);
-        }
-        if height.get() > self.connected_height() {
-            return Err(ReadStoredBlockError::NotStored);
-        }
         let store = match &self.store {
-            StoreState::Persistent(store) => store,
-            StoreState::CommitInFlight => return Err(ReadStoredBlockError::ReadFailed),
-            StoreState::Memory => unreachable!("checked above"),
+            StoreState::Memory => return Err(ReadStoredBlockError::NoDatadir),
+            StoreState::CommitInFlight => {
+                if height.get() <= self.connected_height() {
+                    return Err(ReadStoredBlockError::ReadFailed);
+                }
+                return Err(ReadStoredBlockError::NotStored);
+            }
+            StoreState::Persistent(store) => {
+                let connected_height = self.connected_height();
+                if height.get() <= connected_height {
+                    assert_eq!(store.staged_blocks_height(), connected_height);
+                    store
+                } else {
+                    return Err(ReadStoredBlockError::NotStored);
+                }
+            }
         };
-        assert_eq!(store.staged_blocks_height(), self.connected_height());
-        assert!(matches!(info.status, HeaderStatus::Connected { .. }));
         let raw = match store.read_block(height) {
             Ok(raw) => raw,
             Err(
@@ -3224,11 +3804,32 @@ impl ChainInner {
         let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>() else {
             return Err(ReadStoredBlockError::ReadFailed);
         };
-        let mut header_input = raw_header.as_slice();
-        if crate::serialize::Decode::decode(&mut header_input) != Ok(info.header) {
+        if *raw_header != header.to_bytes() {
             return Err(ReadStoredBlockError::ReadFailed);
         }
-        assert!(header_input.is_empty());
+        Ok(raw)
+    }
+
+    fn read_raw_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Vec<u8>, ReadStoredBlockError> {
+        let height = self
+            .header_height(hash)
+            .ok_or(ReadStoredBlockError::NotFound)?;
+        self.read_raw_block_at(height)
+    }
+
+    fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        let info = self
+            .header_info(hash)
+            .ok_or(ReadStoredBlockError::NotFound)?;
+        assert_eq!(info.hash, hash);
+        let raw = self.read_raw_block_at(info.height)?;
+        assert!(matches!(info.status, HeaderStatus::Connected { .. }));
         Ok((info, raw))
     }
 }
@@ -3910,11 +4511,16 @@ mod tests {
         for (height, header) in &real[..real.len() - 1] {
             below_tip[*height] = *header;
         }
+        let mut header_heights = std::collections::HashMap::from([(network.genesis().hash(), 0)]);
+        for &(height, header) in real {
+            header_heights.insert(header.hash(), height);
+        }
         let work = super::Chain::new(network).tip().work();
         super::Chain::wrap(super::ChainInner {
             id: super::ChainId::next(),
             below_tip,
             tip,
+            header_heights,
             work,
             utxo: crate::utxo::UtxoSet::new(network),
             script_pool: crate::script_pool::ScriptPool::single_thread(),
@@ -5346,6 +5952,20 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.tip(), tip_before_reorg);
         assert_eq!(reloaded.connected_height(), 0);
+        let reloaded_view = reloaded.view();
+        assert_eq!(
+            reloaded_view.header(network.genesis().hash()),
+            Some(network.genesis())
+        );
+        assert_eq!(reloaded_view.header(headers[0].hash()), Some(headers[0]));
+        assert_eq!(reloaded_view.header(headers[64].hash()), Some(headers[64]));
+        assert_eq!(
+            reloaded_view
+                .header_info(headers[64].hash())
+                .unwrap()
+                .height,
+            65
+        );
 
         let branch = crate::fixtures::branch_on(&headers[23], 46);
         let reorged = chain
@@ -5364,6 +5984,18 @@ mod tests {
         );
         let tip_after_reorg = chain.tip();
         assert_eq!(tip_after_reorg.height(), 70);
+        let chain_view = chain.view();
+        for disconnected in &headers[24..] {
+            assert_eq!(chain_view.header(disconnected.hash()), None);
+            assert_eq!(chain_view.header_info(disconnected.hash()), None);
+        }
+        assert_eq!(chain_view.header(headers[23].hash()), Some(headers[23]));
+        assert_eq!(chain_view.header(branch[0].hash()), Some(branch[0]));
+        assert_eq!(chain_view.header(branch[45].hash()), Some(branch[45]));
+        assert_eq!(
+            chain_view.header_info(branch[45].hash()).unwrap().height,
+            70
+        );
 
         let reloaded_after_reorg = super::Chain::open_with_storage(
             network,
@@ -5374,6 +6006,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reloaded_after_reorg.tip(), tip_after_reorg);
+        assert_eq!(reloaded_after_reorg.view().header(headers[24].hash()), None);
+        assert_eq!(
+            reloaded_after_reorg.view().header(branch[45].hash()),
+            Some(branch[45])
+        );
 
         chain
             .restart_if_below(crate::pow::chain_work_min(
@@ -5381,6 +6018,21 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(chain.tip().height(), 0);
+        assert_eq!(
+            chain_view.header(network.genesis().hash()),
+            Some(network.genesis())
+        );
+        assert_eq!(
+            chain_view
+                .header_info(network.genesis().hash())
+                .unwrap()
+                .height,
+            0
+        );
+        assert_eq!(chain_view.header(headers[0].hash()), None);
+        assert_eq!(chain_view.header_info(headers[0].hash()), None);
+        assert_eq!(chain_view.header(branch[0].hash()), None);
+        assert_eq!(chain_view.header(branch[45].hash()), None);
 
         let reloaded_after_reset = super::Chain::open_with_storage(
             network,
@@ -5391,6 +6043,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reloaded_after_reset.tip().height(), 0);
+        assert_eq!(
+            reloaded_after_reset.view().header(network.genesis().hash()),
+            Some(network.genesis())
+        );
+        assert_eq!(reloaded_after_reset.view().header(branch[0].hash()), None);
     }
 
     #[test]
@@ -6238,7 +6895,7 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(106).unwrap())
         );
 
-        for found in [1u32, 2u32, 3u32] {
+        for found in [1u32, 2u32, crate::storage::FORMAT_VERSION + 1] {
             let mut old_disk = post_reorg_disk.clone();
             let sb_bytes = old_disk.durable_bytes_mut(crate::storage::FileId::Superblock);
             let body_end = crate::storage::SECTOR_SIZE - 32;
@@ -6395,6 +7052,22 @@ mod tests {
 
         let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0xab; 32]);
         assert_eq!(view.header_info(unknown), None);
+        assert_eq!(view.header(genesis.hash()), Some(genesis));
+        assert_eq!(view.header(block_1.header.hash()), Some(block_1.header));
+        assert_eq!(view.header(block_2.header.hash()), Some(block_2.header));
+        assert_eq!(view.header(unknown), None);
+        assert_eq!(
+            view.read_raw_block(genesis.hash()),
+            Ok(regtest.genesis_block_bytes())
+        );
+        assert_eq!(
+            view.read_raw_block(block_1.header.hash()),
+            Err(super::ReadStoredBlockError::NoDatadir)
+        );
+        assert_eq!(
+            view.read_raw_block(unknown),
+            Err(super::ReadStoredBlockError::NotFound)
+        );
 
         let info_after = view.blockchain_info(u64::from(block_1.header.time));
         assert_eq!(info_after.blocks, 1);
@@ -6454,6 +7127,36 @@ mod tests {
             1.0 / (1.0 + 1_800.0 * 0.001)
         );
         assert_eq!(info_reorg.size_on_disk, 0);
+        assert_eq!(view.header(block_1.header.hash()), None);
+        assert_eq!(view.header_info(block_1.header.hash()), None);
+        assert_eq!(
+            view.read_raw_block(block_1.header.hash()),
+            Err(super::ReadStoredBlockError::NotFound)
+        );
+        assert_eq!(view.header(block_2.header.hash()), None);
+        assert_eq!(view.header_info(block_2.header.hash()), None);
+        assert_eq!(view.header(genesis.hash()), Some(genesis));
+        assert_eq!(view.header(alt_1.hash()), Some(alt_1));
+        assert_eq!(view.header(alt_2.hash()), Some(alt_2));
+        assert_eq!(view.header(alt_3.hash()), Some(alt_3));
+        assert_eq!(view.header_info(alt_1.hash()).unwrap().height, 1);
+        assert_eq!(view.header_info(alt_2.hash()).unwrap().height, 2);
+        assert_eq!(view.header_info(alt_3.hash()).unwrap().height, 3);
+
+        let mut restart_chain = regtest_with(&[alt_1, alt_2, alt_3]);
+        let restart_view = restart_chain.view();
+        assert_eq!(restart_view.header(alt_3.hash()), Some(alt_3));
+        restart_chain
+            .restart_if_below(crate::pow::chain_work_min(
+                crate::chainparams::Network::Mainnet,
+            ))
+            .unwrap();
+        assert_eq!(restart_view.header(genesis.hash()), Some(genesis));
+        assert_eq!(restart_view.header_info(genesis.hash()).unwrap().height, 0);
+        assert_eq!(restart_view.header(alt_1.hash()), None);
+        assert_eq!(restart_view.header_info(alt_1.hash()), None);
+        assert_eq!(restart_view.header(alt_2.hash()), None);
+        assert_eq!(restart_view.header(alt_3.hash()), None);
     }
 
     #[test]
@@ -7377,18 +8080,35 @@ mod tests {
         assert_eq!(genesis_info.height, 0);
         assert_eq!(genesis_raw, regtest.genesis_block_bytes());
         assert_eq!(
+            view.read_raw_block(genesis.hash()),
+            Ok(regtest.genesis_block_bytes())
+        );
+        assert_eq!(
             view.read_block(block_1.header.hash()),
+            Err(super::ReadStoredBlockError::ReadFailed)
+        );
+        assert_eq!(
+            view.read_raw_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::ReadFailed)
         );
         assert_eq!(
             view.read_block(header_2.hash()),
             Err(super::ReadStoredBlockError::NotStored)
         );
+        assert_eq!(
+            view.read_raw_block(header_2.hash()),
+            Err(super::ReadStoredBlockError::NotStored)
+        );
 
         let completed = commit.run();
         chain.finish_header_commit(token, completed).unwrap();
-        let (info, _raw) = view.read_block(block_1.header.hash()).unwrap();
+        let (info, raw) = view.read_block(block_1.header.hash()).unwrap();
         assert_eq!(info.height, 1);
+        assert_eq!(view.read_raw_block(block_1.header.hash()), Ok(raw));
+        assert_eq!(
+            view.read_raw_block(header_2.hash()),
+            Err(super::ReadStoredBlockError::NotStored)
+        );
     }
 
     #[test]
@@ -9370,5 +10090,675 @@ mod tests {
             errors.iter().map(ToString::to_string).collect();
         assert_eq!(strings.len(), errors.len());
         assert!(strings.iter().all(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn migrate_v3_chain_replays_utxos_survives_every_crash_and_continues_syncing() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let op_true = |value: i64| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        };
+        let op_return = || crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: vec![0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+        };
+        let make_block =
+            |height: usize,
+             prev: crate::block::BlockHeader,
+             nonce_tag: u32,
+             coinbase_outputs: Vec<crate::transaction::TxOut>,
+             extra_txs: Vec<crate::transaction::Transaction>| {
+                let mut script_sig =
+                    crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                        .as_slice()
+                        .to_vec();
+                script_sig.extend_from_slice(&nonce_tag.to_le_bytes());
+                let coinbase = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                            vout: u32::MAX,
+                        },
+                        script_sig,
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    coinbase_outputs,
+                    0,
+                )
+                .unwrap();
+                let mut txids = Vec::with_capacity(1 + extra_txs.len());
+                txids.push(coinbase.txid().to_byte_array());
+                for tx in &extra_txs {
+                    txids.push(tx.txid().to_byte_array());
+                }
+                let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root: crate::merkle::root(txids).hash,
+                    time: prev.time + 1,
+                    bits: genesis.bits,
+                    nonce: 0,
+                });
+                crate::block::Block {
+                    header,
+                    transactions: Some(crate::block::Transactions {
+                        first: coinbase,
+                        rest: extra_txs,
+                    }),
+                }
+            };
+        let spend_tx = |inputs: Vec<(bitcoin_hashes::sha256d::Hash, u32)>,
+                        outputs: Vec<crate::transaction::TxOut>| {
+            crate::transaction::Transaction::new(
+                1,
+                inputs
+                    .into_iter()
+                    .map(|(txid, vout)| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint { txid, vout },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                outputs,
+                0,
+            )
+            .unwrap()
+        };
+        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let pos = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap()
+        };
+        let key = |txid: bitcoin_hashes::sha256d::Hash, vout: u32| {
+            crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint { txid, vout })
+                .unwrap()
+        };
+
+        let mut blocks = Vec::new();
+        let mut prev = genesis;
+        for height in 1..=101usize {
+            let block = make_block(
+                height,
+                prev,
+                height as u32,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            prev = block.header;
+            blocks.push(block);
+        }
+        let cb1_txid = blocks[0].transactions.as_ref().unwrap().first.txid();
+        let cb2_txid = blocks[1].transactions.as_ref().unwrap().first.txid();
+        let cb3_txid = blocks[2].transactions.as_ref().unwrap().first.txid();
+        let spend_102 = spend_tx(
+            vec![(cb1_txid, 0)],
+            vec![op_true(2_000_000_000), op_true(2_999_000_000)],
+        );
+        let spend_102_txid = spend_102.txid();
+        let b102 = make_block(
+            102,
+            prev,
+            102,
+            vec![op_true(5_000_000_000)],
+            vec![spend_102],
+        );
+        prev = b102.header;
+        blocks.push(b102);
+
+        let b103 = make_block(103, prev, 103, vec![op_return()], Vec::new());
+        prev = b103.header;
+        blocks.push(b103);
+
+        let spend_104 = spend_tx(
+            vec![(cb2_txid, 0), (spend_102_txid, 0)],
+            vec![op_true(6_998_000_000)],
+        );
+        let spend_104_txid = spend_104.txid();
+        let b104 = make_block(
+            104,
+            prev,
+            104,
+            vec![op_true(5_000_000_000)],
+            vec![spend_104],
+        );
+        prev = b104.header;
+        blocks.push(b104);
+
+        let b105 = make_block(105, prev, 105, vec![op_true(5_000_000_000)], Vec::new());
+        prev = b105.header;
+        blocks.push(b105);
+
+        let seed_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut seed_chain = super::Chain::open_with_storage(
+            network,
+            Box::new(seed_shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let headers: Vec<crate::block::BlockHeader> = blocks.iter().map(|b| b.header).collect();
+        seed_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let mut reference_chain = super::Chain::new(network);
+        reference_chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        for (idx, block) in blocks.iter().enumerate() {
+            let h = idx + 1;
+            let checked = decode_checked(&seed_chain, h, block);
+            seed_chain.connect_blocks(&checked, &[]).unwrap();
+            let ref_checked = decode_checked(&reference_chain, h, block);
+            reference_chain.connect_blocks(&ref_checked, &[]).unwrap();
+        }
+        seed_chain.flush().unwrap();
+        let expected_tip = seed_chain.tip().hash();
+        let expected_next_out_num = seed_chain.next_out_num();
+        let expected_utxo_stats = reference_chain.utxo_stats().unwrap();
+        assert_eq!(seed_chain.utxo_stats().unwrap(), expected_utxo_stats);
+        drop(seed_chain);
+
+        let mut v3_disk = seed_shared.disk().reboot();
+        crate::storage::test_support::downgrade_sim_disk_to_v3(&mut v3_disk, network);
+
+        let small_budget = std::num::NonZeroUsize::new(2048).unwrap();
+        let migrate_shared = crate::storage::test_support::SharedSimStorage::new(v3_disk.clone());
+        migrate_shared.disk().clear_trace();
+        let mut events = Vec::new();
+        let mut migrated = super::Chain::open_with_storage_work_min_nursery_and_progress(
+            network,
+            Box::new(migrate_shared.clone()),
+            crate::fixtures::CLOCK,
+            crate::pow::chain_work_min(network),
+            network.default_assume_valid(),
+            small_budget,
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |event| {
+                events.push(event);
+                Ok::<(), std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.first(),
+            Some(&crate::storage::MigrationEvent::Start {
+                from: crate::storage::LEGACY_FORMAT_VERSION,
+                to: crate::storage::FORMAT_VERSION,
+                headers: 105,
+                blocks: 105,
+            })
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::storage::MigrationEvent::Replay {
+                from: crate::storage::LEGACY_FORMAT_VERSION,
+                to: crate::storage::FORMAT_VERSION,
+                blocks: 105,
+                ..
+            }
+        )));
+        assert_eq!(
+            events.last(),
+            Some(&crate::storage::MigrationEvent::Done {
+                from: crate::storage::LEGACY_FORMAT_VERSION,
+                to: crate::storage::FORMAT_VERSION,
+                headers: 105,
+                blocks: 105,
+            })
+        );
+        assert_eq!(migrated.connected_height(), 105);
+        assert_eq!(migrated.tip().hash(), expected_tip);
+        assert_eq!(migrated.next_out_num(), expected_next_out_num);
+        assert_eq!(migrated.utxo_stats().unwrap(), expected_utxo_stats);
+        assert_eq!(migrated.coin_out_num(key(cb1_txid, 0)), None);
+        assert_eq!(migrated.coin_out_num(key(cb2_txid, 0)), None);
+        assert_eq!(migrated.coin_out_num(key(spend_102_txid, 0)), None);
+        assert!(migrated.coin_out_num(key(spend_102_txid, 1)).is_some());
+        assert!(migrated.coin_out_num(key(spend_104_txid, 0)).is_some());
+        assert!(migrated.coin_out_num(key(cb3_txid, 0)).is_some());
+
+        let migrate_ops = migrate_shared.disk().ops().to_vec();
+        assert!(!migrate_ops.is_empty());
+
+        let spend_106 = spend_tx(
+            vec![(cb3_txid, 0), (spend_104_txid, 0)],
+            vec![op_true(11_997_000_000)],
+        );
+        let spend_106_txid = spend_106.txid();
+        let b106 = make_block(
+            106,
+            prev,
+            106,
+            vec![op_true(5_000_000_000)],
+            vec![spend_106],
+        );
+        migrated
+            .extend(
+                crate::fixtures::headers_batch(&[b106.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let checked_106 = decode_checked(&migrated, 106, &b106);
+        migrated.connect_blocks(&checked_106, &[]).unwrap();
+        migrated.flush().unwrap();
+        assert_eq!(migrated.connected_height(), 106);
+        assert_eq!(migrated.coin_out_num(key(cb3_txid, 0)), None);
+        assert!(migrated.coin_out_num(key(spend_106_txid, 0)).is_some());
+
+        let alt_104 = make_block(
+            104,
+            blocks[102].header,
+            204,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let alt_105 = make_block(
+            105,
+            alt_104.header,
+            205,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let alt_106 = make_block(
+            106,
+            alt_105.header,
+            206,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let alt_107 = make_block(
+            107,
+            alt_106.header,
+            207,
+            vec![op_true(5_000_000_000)],
+            Vec::new(),
+        );
+        let reorged = migrated
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&[
+                    alt_104.header,
+                    alt_105.header,
+                    alt_106.header,
+                    alt_107.header,
+                ]),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            reorged,
+            Some(super::Extended::Reorged {
+                full: false,
+                fork_height: 103,
+            })
+        );
+        assert_eq!(migrated.connected_height(), 103);
+        assert!(migrated.coin_out_num(key(cb2_txid, 0)).is_some());
+        assert!(migrated.coin_out_num(key(spend_102_txid, 0)).is_some());
+        assert_eq!(migrated.coin_out_num(key(spend_104_txid, 0)), None);
+        drop(migrated);
+
+        let reopened_post_migrate = migrate_shared.disk().reboot();
+        let mut reopen_events = Vec::new();
+        let reopened = super::Chain::open_with_storage_work_min_nursery_and_progress(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                reopened_post_migrate,
+            )),
+            crate::fixtures::CLOCK,
+            crate::pow::chain_work_min(network),
+            network.default_assume_valid(),
+            small_budget,
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |event| {
+                reopen_events.push(event);
+                Ok::<(), std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+        assert!(reopen_events.is_empty());
+        assert_eq!(reopened.connected_height(), 103);
+
+        let mut saw_recover = false;
+        let mut recover_prefix: Option<usize> = None;
+        let stride = (migrate_ops.len() / 25).max(1);
+        let mut crash_indices: Vec<usize> = (0..=migrate_ops.len()).step_by(stride).collect();
+        let tail_start = migrate_ops.len().saturating_sub(24);
+        for idx in tail_start..=migrate_ops.len() {
+            if !crash_indices.contains(&idx) {
+                crash_indices.push(idx);
+            }
+        }
+        for prefix_len in crash_indices {
+            let crashed = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                &v3_disk,
+                &migrate_ops,
+                prefix_len,
+                None,
+            );
+            let mut crash_events = Vec::new();
+            let recovered_shared = crate::storage::test_support::SharedSimStorage::new(crashed);
+            let recovered = super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(recovered_shared.clone()),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| {
+                    crash_events.push(event);
+                    Ok::<(), std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+            if crash_events
+                .iter()
+                .any(|e| matches!(e, crate::storage::MigrationEvent::Recover { .. }))
+            {
+                saw_recover = true;
+                recover_prefix.get_or_insert(prefix_len);
+            }
+            assert_eq!(recovered.connected_height(), 105);
+            assert_eq!(recovered.tip().hash(), expected_tip);
+            assert_eq!(recovered.next_out_num(), expected_next_out_num);
+            assert_eq!(recovered.utxo_stats().unwrap(), expected_utxo_stats);
+            assert!(recovered.coin_out_num(key(spend_104_txid, 0)).is_some());
+            drop(recovered);
+
+            let mut again_events = Vec::new();
+            let again = super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    recovered_shared.disk().reboot(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| {
+                    again_events.push(event);
+                    Ok::<(), std::convert::Infallible>(())
+                },
+            )
+            .unwrap();
+            assert!(again_events.is_empty());
+            assert_eq!(again.connected_height(), 105);
+        }
+        assert!(saw_recover);
+
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Start { .. } => Err(1u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(1u8)
+        );
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Replay { .. } => Err(2u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(2u8)
+        );
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Done { .. } => Err(3u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(3u8)
+        );
+        let recover_err_disk = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+            &v3_disk,
+            &migrate_ops,
+            recover_prefix.expect("recorded pending migration prefix"),
+            None,
+        );
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    recover_err_disk,
+                )),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Recover { .. } => Err(4u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(4u8)
+        );
+
+        let mut work_min_events = Vec::new();
+        let high_work_min = crate::pow::Work::from_be_bytes([0xff; 32]);
+        assert_eq!(
+            super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    v3_disk.clone(),
+                )),
+                crate::fixtures::CLOCK,
+                high_work_min,
+                network.default_assume_valid(),
+                small_budget,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| match event {
+                    crate::storage::MigrationEvent::Done { .. } => Err(5u8),
+                    _ => Ok(()),
+                },
+            )
+            .unwrap_err(),
+            super::OpenProgressError::Progress(5u8)
+        );
+        let reset_shared = crate::storage::test_support::SharedSimStorage::new(v3_disk.clone());
+        let reset_chain = super::Chain::open_with_storage_work_min_nursery_and_progress(
+            network,
+            Box::new(reset_shared.clone()),
+            crate::fixtures::CLOCK,
+            high_work_min,
+            network.default_assume_valid(),
+            small_budget,
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |event| {
+                work_min_events.push(event);
+                Ok::<(), std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reset_chain.connected_height(), 0);
+        assert_eq!(reset_chain.tip().hash(), expected_tip);
+        assert_eq!(
+            work_min_events,
+            vec![
+                crate::storage::MigrationEvent::Start {
+                    from: crate::storage::LEGACY_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: 105,
+                    blocks: 105,
+                },
+                crate::storage::MigrationEvent::Done {
+                    from: crate::storage::LEGACY_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: 105,
+                    blocks: 0,
+                },
+            ]
+        );
+        drop(reset_chain);
+        let reset_reopen = super::Chain::open_with_storage_work_min_and_nursery(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                reset_shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            high_work_min,
+            network.default_assume_valid(),
+            small_budget,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reset_reopen.connected_height(), 0);
+
+        let mut corrupt_block_v3 = v3_disk.clone();
+        corrupt_block_v3.corrupt_bit(crate::storage::FileId::BlockSegment(0), 20, 0);
+        let corrupt_err = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                corrupt_block_v3.clone(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap_err();
+        assert_eq!(
+            corrupt_err,
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::BlockData)
+        );
+        let mut corrupt_undo_v3 = v3_disk.clone();
+        corrupt_undo_v3.corrupt_bit(crate::storage::FileId::UndoSegment(0), 10, 0);
+        assert_eq!(
+            super::Chain::open_with_storage(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    corrupt_undo_v3,
+                )),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap_err(),
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::BlockData)
+        );
+
+        let op_return_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut op_return_chain = super::Chain::open_with_storage(
+            network,
+            Box::new(op_return_shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let op_ret_b1 = make_block(1, genesis, 1, vec![op_return()], Vec::new());
+        let mut op_ret_headers = vec![op_ret_b1.header];
+        for _ in 0..2_017 {
+            let prev = *op_ret_headers.last().unwrap();
+            op_ret_headers.push(crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: [0x21; 32],
+                time: prev.time + 1,
+                ..genesis
+            }));
+        }
+        extend_all(&mut op_return_chain, &op_ret_headers);
+        let op_ret_work = op_return_chain.tip().work();
+        let checked_op_ret = decode_checked(&op_return_chain, 1, &op_ret_b1);
+        op_return_chain
+            .connect_blocks(&checked_op_ret, &[])
+            .unwrap();
+        op_return_chain.flush().unwrap();
+        drop(op_return_chain);
+        let mut op_ret_v3 = op_return_shared.disk().reboot();
+        crate::storage::test_support::downgrade_sim_disk_to_v3(&mut op_ret_v3, network);
+        for (tx_count_delta, out_count_delta) in [(1u32, 0u32), (0u32, 1u32)] {
+            let mut bad_meta_v3 = op_ret_v3.clone();
+            crate::storage::test_support::tamper_v3_block_meta_tail_counts(
+                &mut bad_meta_v3,
+                network,
+                tx_count_delta,
+                out_count_delta,
+            );
+            assert_eq!(
+                super::Chain::open_with_storage(
+                    network,
+                    Box::new(crate::storage::test_support::SharedSimStorage::new(
+                        bad_meta_v3,
+                    )),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap_err(),
+                crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::BlockData)
+            );
+        }
+        let op_ret_migrated_shared = crate::storage::test_support::SharedSimStorage::new(op_ret_v3);
+        let op_ret_migrated = super::Chain::open_with_storage_work_min_and_nursery(
+            network,
+            Box::new(op_ret_migrated_shared.clone()),
+            crate::fixtures::CLOCK,
+            op_ret_work,
+            crate::chainparams::AssumeValid::block(op_ret_b1.header.hash()),
+            small_budget,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(op_ret_migrated.connected_height(), 1);
+        assert_eq!(op_ret_migrated.blocks_scripts_skipped(), 1);
+        assert_eq!(op_ret_migrated.utxo_stats().unwrap().txouts(), 0);
+        drop(op_ret_migrated);
+        let op_ret_reopened = super::Chain::open_with_storage(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                op_ret_migrated_shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(op_ret_reopened.connected_height(), 1);
+        assert_eq!(op_ret_reopened.utxo_stats().unwrap().txouts(), 0);
     }
 }

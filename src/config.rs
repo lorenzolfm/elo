@@ -18,6 +18,7 @@ pub enum AsmapConfig {
 pub struct Section {
     pub datadir: Option<String>,
     pub blockfilterindex: Option<bool>,
+    pub txindex: Option<bool>,
     pub nursery_bytes: Option<String>,
     pub metrics: Option<String>,
     pub rpc: Option<String>,
@@ -244,6 +245,7 @@ impl Config {
                 .clone()
                 .or_else(|| self.global.datadir.clone()),
             blockfilterindex: specific.blockfilterindex.or(self.global.blockfilterindex),
+            txindex: specific.txindex.or(self.global.txindex),
             nursery_bytes: specific
                 .nursery_bytes
                 .clone()
@@ -446,6 +448,10 @@ fn apply_key(section: &mut Section, key: &str, value: TomlValue) -> Result<(), C
             let flag = expect_bool("blockfilterindex", value)?;
             set_once(&mut section.blockfilterindex, "blockfilterindex", flag)
         }
+        "txindex" => {
+            let flag = expect_bool("txindex", value)?;
+            set_once(&mut section.txindex, "txindex", flag)
+        }
         "nursery-bytes" => {
             let digits = expect_integer("nursery-bytes", value)?;
             set_once(&mut section.nursery_bytes, "nursery-bytes", digits)
@@ -538,6 +544,7 @@ mod tests {
 \t
 datadir = \"/var/lib/elo\" # trailing comment
 blockfilterindex = true
+txindex = true
 nursery-bytes = 67_108_864
 metrics = \"127.0.0.1:9090\"
 rpc = 8332
@@ -554,6 +561,7 @@ v1 = false
 [ testnet4 ]
 datadir = '/var/lib/elo-t4'
 blockfilterindex = false
+txindex = false
 no-asmap = true
 
 [signet]
@@ -571,6 +579,7 @@ script-threads = 2
         let main = config.for_network(Network::Mainnet);
         assert_eq!(main.datadir.as_deref(), Some("/var/lib/elo"));
         assert_eq!(main.blockfilterindex, Some(true));
+        assert_eq!(main.txindex, Some(true));
         assert_eq!(main.nursery_bytes.as_deref(), Some("67108864"));
         assert_eq!(main.metrics.as_deref(), Some("9091"));
         assert_eq!(main.rpc.as_deref(), Some("8332"));
@@ -586,6 +595,7 @@ script-threads = 2
         let t4 = config.for_network(Network::Testnet4);
         assert_eq!(t4.datadir.as_deref(), Some("/var/lib/elo-t4"));
         assert_eq!(t4.blockfilterindex, Some(false));
+        assert_eq!(t4.txindex, Some(false));
         assert_eq!(t4.v1, Some(true));
         assert_eq!(t4.asmap, Some(AsmapConfig::Disabled));
 

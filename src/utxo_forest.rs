@@ -2462,39 +2462,13 @@ fn read_indexed_table_entries_from_grid<G: GridReader>(
     let mut addresses = Vec::with_capacity(index.chunks.len() + 1);
     addresses.push(index_address);
 
-    let mut previous_last: Option<crate::transaction::NonNullOutPoint> = None;
-    for (chunk_idx, chunk) in index.chunks.iter().enumerate() {
+    for (chunk_index, chunk) in index.chunks.iter().enumerate() {
         if chunk.pointer.address == index_address {
             return Err(ForestError::Corrupt(
                 ForestCorruptReason::TableIndexDuplicateAddress,
             ));
         }
-        let chunk_payload =
-            grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
-        let chunk_entries =
-            decode_table_data_block(&chunk_payload).map_err(ForestError::Corrupt)?;
-        let (Some(first), Some(last)) = (chunk_entries.first(), chunk_entries.last()) else {
-            return Err(ForestError::Corrupt(
-                ForestCorruptReason::TableDataBoundsMismatch,
-            ));
-        };
-        if chunk_idx == 0 {
-            if first.outpoint() != index.min_key {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            }
-        } else if let Some(prev) = previous_last
-            && first.outpoint() <= prev
-        {
-            return Err(ForestError::Corrupt(ForestCorruptReason::TableDataUnsorted));
-        }
-        if last.outpoint() != chunk.last_key {
-            return Err(ForestError::Corrupt(
-                ForestCorruptReason::TableDataBoundsMismatch,
-            ));
-        }
-        previous_last = Some(last.outpoint());
+        let chunk_entries = read_verified_indexed_chunk(grid, &index, chunk_index)?;
         addresses.push(chunk.pointer.address);
         entries.extend(chunk_entries);
     }
@@ -3332,32 +3306,76 @@ enum OwnedTableLookup {
     Miss,
 }
 
+fn read_verified_single_block<G: GridReader>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    meta: &TableMeta,
+) -> Result<Vec<TableEntry>, ForestError> {
+    assert_eq!(meta.storage, TableStorage::SingleBlock { root });
+    assert!(u32_to_usize(meta.entry_count.get()) <= TABLE_DATA_ENTRIES_MAX);
+    let payload = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
+    let entries = decode_table_data_block(&payload).map_err(ForestError::Corrupt)?;
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    };
+    if entries.len() != u32_to_usize(meta.entry_count.get()) {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataCountMismatch,
+        ));
+    }
+    if first.outpoint() != meta.min_key || last.outpoint() != meta.max_key {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    }
+    Ok(entries)
+}
+
+fn read_verified_indexed_chunk<G: GridReader>(
+    grid: &G,
+    index: &TableIndex,
+    chunk_index: usize,
+) -> Result<Vec<TableEntry>, ForestError> {
+    assert!(index.chunks.len() >= 2);
+    assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+    assert!(chunk_index < index.chunks.len());
+    let chunk = &index.chunks[chunk_index];
+    let chunk_payload = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
+    let entries = decode_table_data_block(&chunk_payload).map_err(ForestError::Corrupt)?;
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    };
+    if chunk_index == 0 {
+        if first.outpoint() != index.min_key {
+            return Err(ForestError::Corrupt(
+                ForestCorruptReason::TableDataBoundsMismatch,
+            ));
+        }
+    } else {
+        let previous_chunk = &index.chunks[chunk_index - 1];
+        if first.outpoint() <= previous_chunk.last_key {
+            return Err(ForestError::Corrupt(ForestCorruptReason::TableDataUnsorted));
+        }
+    }
+    if last.outpoint() != chunk.last_key {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    }
+    Ok(entries)
+}
+
 fn lookup_table_on_grid<G: GridReader>(
     grid: &G,
     meta: &TableMeta,
     outpoint: crate::transaction::NonNullOutPoint,
 ) -> Result<OwnedTableLookup, ForestError> {
     let entries = match meta.storage {
-        TableStorage::SingleBlock { root } => {
-            let payload = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
-            let entries = decode_table_data_block(&payload).map_err(ForestError::Corrupt)?;
-            let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            };
-            if entries.len() != u32_to_usize(meta.entry_count.get()) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataCountMismatch,
-                ));
-            }
-            if first.outpoint() != meta.min_key || last.outpoint() != meta.max_key {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            }
-            entries
-        }
+        TableStorage::SingleBlock { root } => read_verified_single_block(grid, root, meta)?,
         TableStorage::Indexed {
             index_root,
             data_block_count,
@@ -3370,37 +3388,14 @@ fn lookup_table_on_grid<G: GridReader>(
                 meta.min_key,
                 meta.max_key,
             )?;
-            let chunk_idx = index
+            let chunk_index = index
                 .chunks
                 .partition_point(|chunk| chunk.last_key < outpoint);
-            let Some(chunk) = index.chunks.get(chunk_idx) else {
+            if chunk_index < index.chunks.len() {
+                read_verified_indexed_chunk(grid, &index, chunk_index)?
+            } else {
                 return Ok(OwnedTableLookup::Miss);
-            };
-            let chunk_payload =
-                grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
-            let entries = decode_table_data_block(&chunk_payload).map_err(ForestError::Corrupt)?;
-            let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            };
-            if chunk_idx == 0 {
-                if first.outpoint() != index.min_key {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataBoundsMismatch,
-                    ));
-                }
-            } else if let Some(prev_chunk) = index.chunks.get(chunk_idx - 1)
-                && first.outpoint() <= prev_chunk.last_key
-            {
-                return Err(ForestError::Corrupt(ForestCorruptReason::TableDataUnsorted));
             }
-            if last.outpoint() != chunk.last_key {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            }
-            entries
         }
     };
 
@@ -3419,23 +3414,7 @@ fn read_table_entries_with_blocks<G: GridReader>(
 ) -> Result<(Vec<TableEntry>, Vec<crate::grid::BlockAddress>), ForestError> {
     match meta.storage {
         TableStorage::SingleBlock { root } => {
-            let payload = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
-            let entries = decode_table_data_block(&payload).map_err(ForestError::Corrupt)?;
-            let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            };
-            if entries.len() != u32_to_usize(meta.entry_count.get()) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataCountMismatch,
-                ));
-            }
-            if first.outpoint() != meta.min_key || last.outpoint() != meta.max_key {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            }
+            let entries = read_verified_single_block(grid, root, meta)?;
             Ok((entries, vec![root.address]))
         }
         TableStorage::Indexed {
@@ -9722,6 +9701,16 @@ mod tests {
         let chunk0_last = decoded_idx.chunks[0].last_key;
         let lookup_last = super::lookup_table_on_grid(&grid, &multi_meta, chunk0_last).unwrap();
         assert!(matches!(lookup_last, super::OwnedTableLookup::Coin(_)));
+        let past_max = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xff; 32]),
+            vout: u32::MAX,
+        })
+        .unwrap();
+        assert!(past_max > multi_meta.max_key());
+        assert!(matches!(
+            super::lookup_table_on_grid(&grid, &multi_meta, past_max).unwrap(),
+            super::OwnedTableLookup::Miss
+        ));
 
         let mut wrong_max_meta = multi_meta.clone();
         wrong_max_meta.max_key = ops[0];

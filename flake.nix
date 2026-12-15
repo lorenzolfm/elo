@@ -44,6 +44,10 @@
             extensions = toolchainFile.toolchain.components ++ ["rust-src"];
           });
 
+        craneLibMutants =
+          (crane.mkLib pkgs).overrideToolchain (p:
+            p.rust-bin.stable.${toolchainFile.toolchain.channel}.minimal);
+
         asmapFilter = path: type:
           craneLib.filterCargoSources path type
           || baseNameOf path == "ip_asn.dat"
@@ -58,7 +62,9 @@
           src = ./.;
           filter = path: type:
             asmapFilter path type
-            || baseNameOf path == "README.md";
+            || baseNameOf path == "README.md"
+            || pkgs.lib.hasSuffix "/tests/fixtures" path
+            || pkgs.lib.hasInfix "/tests/fixtures/" path;
         };
 
         commonArgs = {
@@ -88,7 +94,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasInfix "/" glob
@@ -236,6 +242,23 @@
 
           elo-fmt = craneLib.cargoFmt {inherit src;};
 
+          elo-nix-fmt = let
+            nixFiles = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
+            };
+          in
+            pkgs.runCommand "elo-nix-fmt" {
+              nativeBuildInputs = [pkgs.alejandra];
+            } ''
+              cd ${nixFiles}
+              mapfile -d "" files < <(find . -type f -name '*.nix' -print0)
+              wait $!
+              (( ''${#files[@]} > 0 ))
+              alejandra --check "''${files[@]}"
+              touch "$out"
+            '';
+
           elo-comments =
             pkgs.runCommand "elo-comments" {
               nativeBuildInputs = [checkComments];
@@ -248,19 +271,23 @@
             '';
 
           elo-ci-lint = let
-            workflows = pkgs.lib.fileset.toSource {
+            sources = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = ./.github/workflows;
+              fileset = pkgs.lib.fileset.union ./.github/workflows ./.githooks;
             };
           in
             pkgs.runCommand "elo-ci-lint" {
               nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
             } ''
-              cd ${workflows}
-              mapfile -d "" files < <(find .github/workflows -type f -print0)
+              cd ${sources}
+              mapfile -d "" workflow_files < <(find .github/workflows ! -type d -print0)
               wait $!
-              (( ''${#files[@]} > 0 ))
-              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${files[@]}"
+              (( ''${#workflow_files[@]} > 0 ))
+              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
+              mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
+              wait $!
+              (( ''${#hook_files[@]} > 0 ))
+              shellcheck --norc --shell=bash -- "''${hook_files[@]}"
               touch "$out"
             '';
         };
@@ -420,12 +447,14 @@
 
         devShells.default = craneLibDev.devShell {
           packages = [
+            pkgs.actionlint
             pkgs.alejandra
             pkgs.ast-grep
             pkgs.cargo-audit
             pkgs.cargo-fuzz
             pkgs.cargo-mutants
             pkgs.cargo-nextest
+            pkgs.shellcheck
             checkComments
           ];
           BITCOIND = bitcoind;
@@ -439,6 +468,15 @@
               git config --local core.hooksPath .githooks
             fi
           '';
+        };
+
+        devShells.mutants = craneLibMutants.devShell {
+          packages = [
+            pkgs.cargo-mutants
+            pkgs.cargo-nextest
+          ];
+          BITCOIND = bitcoind;
+          BITCOIN_CLI = bitcoinCli;
         };
 
         formatter = pkgs.alejandra;
