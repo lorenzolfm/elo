@@ -297,13 +297,40 @@ impl DisconnectStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct HeaderHashBuildHasher;
+
+struct HeaderHashHasher(u64);
+
+impl std::hash::BuildHasher for HeaderHashBuildHasher {
+    type Hasher = HeaderHashHasher;
+
+    fn build_hasher(&self) -> HeaderHashHasher {
+        HeaderHashHasher(0)
+    }
+}
+
+impl std::hash::Hasher for HeaderHashHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let first = bytes
+            .first_chunk::<8>()
+            .expect("header hash key has at least 8 bytes");
+        self.0 = u64::from_le_bytes(*first);
+    }
+}
+
 #[derive(Debug)]
 struct ChainInner {
     id: ChainId,
     below_tip: Vec<crate::block::BlockHeader>,
     below_tip_work: Vec<crate::pow::Work>,
     tip: crate::block::BlockHeader,
-    header_heights: std::collections::HashMap<bitcoin_hashes::sha256d::Hash, usize>,
+    header_heights:
+        std::collections::HashMap<bitcoin_hashes::sha256d::Hash, usize, HeaderHashBuildHasher>,
     work: crate::pow::Work,
     utxo: crate::utxo::UtxoSet,
     script_pool: crate::script_pool::ScriptPool,
@@ -1528,7 +1555,7 @@ impl ChainInner {
                     crate::storage::CorruptReason::TipMismatch,
                 )));
             }
-            chain.extend_store(rest.to_vec(), limit, total_work, &mut work_cache);
+            chain.extend_store(rest, last_hash, limit, total_work, &mut work_cache);
         } else if chain.tip.hash() != loaded.tip_hash || chain.work != loaded.tip_work {
             return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
                 crate::storage::CorruptReason::TipMismatch,
@@ -1864,12 +1891,14 @@ impl ChainInner {
         let Some((genesis_hash, work)) = crate::pow::proven(&genesis, network) else {
             panic!("the genesis of {network:?} has no proof of work");
         };
+        let mut header_heights = std::collections::HashMap::with_hasher(HeaderHashBuildHasher);
+        assert_eq!(header_heights.insert(genesis_hash, 0), None);
         ChainInner {
             id,
             below_tip: Vec::new(),
             below_tip_work: Vec::new(),
             tip: genesis,
-            header_heights: std::collections::HashMap::from([(genesis_hash, 0)]),
+            header_heights,
             work,
             utxo: crate::utxo::UtxoSet::new_with_nursery_bytes(network, nursery_bytes_budget),
             script_pool,
@@ -2749,7 +2778,8 @@ impl ChainInner {
         match update {
             ValidatedUpdate::Tip(validated) => {
                 self.extend_store(
-                    validated.headers,
+                    &validated.headers,
+                    validated.last_hash,
                     validated.time_max,
                     validated.new_work,
                     work_cache,
@@ -2856,7 +2886,8 @@ impl ChainInner {
                 self.assume_valid.truncate(validated.fork_height);
                 assert_eq!(self.work, validated.work_at_fork);
                 self.extend_store(
-                    validated.headers,
+                    &validated.headers,
+                    validated.last_hash,
                     validated.time_max,
                     validated.new_work,
                     work_cache,
@@ -3121,7 +3152,8 @@ impl ChainInner {
 
     fn extend_store(
         &mut self,
-        headers: Vec<crate::block::BlockHeader>,
+        headers: &[crate::block::BlockHeader],
+        last_hash: bitcoin_hashes::sha256d::Hash,
         time_max: u64,
         work: crate::pow::Work,
         work_cache: &mut crate::pow::WorkCache,
@@ -3137,13 +3169,13 @@ impl ChainInner {
         self.header_heights.reserve(headers_count);
         let mut stored_work = self.work;
         let genesis_time = network.genesis().time;
-        for header in headers {
+        for (index, &header) in headers.iter().enumerate() {
             self.below_tip
                 .push(std::mem::replace(&mut self.tip, header));
             self.below_tip_work.push(stored_work);
             let tip_height = std::num::NonZeroUsize::new(self.below_tip.len())
                 .expect("pushed header makes height nonzero");
-            let tip_hash = self.tip.hash();
+            let tip_hash = headers.get(index + 1).map_or(last_hash, |next| next.prev);
             assert_eq!(self.header_heights.insert(tip_hash, tip_height.get()), None);
             self.assume_valid.observe_header(tip_height, tip_hash);
             stored_work = stored_work.saturating_add(stored_work_cached(work_cache, &self.tip));
@@ -4675,7 +4707,9 @@ mod tests {
         for (height, header) in &real[..real.len() - 1] {
             below_tip[*height] = *header;
         }
-        let mut header_heights = std::collections::HashMap::from([(network.genesis().hash(), 0)]);
+        let mut header_heights =
+            std::collections::HashMap::with_hasher(super::HeaderHashBuildHasher);
+        header_heights.insert(network.genesis().hash(), 0);
         for &(height, header) in real {
             header_heights.insert(header.hash(), height);
         }
@@ -11623,6 +11657,210 @@ mod tests {
                 .unwrap()
                 .chain_work,
             genesis_work
+        );
+    }
+
+    #[test]
+    fn header_hash_hasher_reads_first_eight_bytes_little_endian() {
+        use std::hash::{BuildHasher, Hasher};
+
+        let builder = super::HeaderHashBuildHasher;
+        assert_eq!(builder.build_hasher().finish(), 0);
+
+        let mut bytes_a = [0u8; 32];
+        bytes_a[..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let hash_a = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes_a);
+        let expected_a = u64::from_le_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(builder.hash_one(hash_a), expected_a);
+
+        let mut bytes_b = [0u8; 32];
+        bytes_b[..8].copy_from_slice(&[0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01]);
+        let hash_b = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes_b);
+        let expected_b = u64::from_le_bytes([0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01]);
+        assert_eq!(builder.hash_one(hash_b), expected_b);
+        assert_ne!(expected_a, expected_b);
+
+        let mut map = std::collections::HashMap::with_hasher(builder);
+        assert_eq!(map.insert(hash_a, 10), None);
+        assert_eq!(map.insert(hash_b, 20), None);
+        assert_eq!(map.get(&hash_a), Some(&10));
+        assert_eq!(map.get(&hash_b), Some(&20));
+        let absent = bitcoin_hashes::sha256d::Hash::from_byte_array([0x5a; 32]);
+        assert_eq!(map.get(&absent), None);
+    }
+
+    #[test]
+    fn extend_store_reuses_hashes_across_tip_reorg_reload_and_assume_valid() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let genesis_hash = genesis.hash();
+        let headers = crate::fixtures::headers_on_genesis(6);
+        let interior_tip_hash = headers[2].hash();
+
+        let mut chain = super::Chain::with_assume_valid_work_min(
+            regtest,
+            crate::chainparams::AssumeValid::block(interior_tip_hash),
+            crate::pow::Work::ZERO,
+        );
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[..1]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        assert_eq!(chain.inner.borrow().header_height(genesis_hash), Some(0));
+        assert_eq!(
+            chain.inner.borrow().header_height(headers[0].hash()),
+            Some(1)
+        );
+        assert_eq!(
+            chain.inner.borrow().assume_valid,
+            super::AssumeValidState::Pending(interior_tip_hash)
+        );
+
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[1..]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        for (index, header) in headers.iter().enumerate() {
+            assert_eq!(
+                chain.inner.borrow().header_height(header.hash()),
+                Some(index + 1)
+            );
+        }
+        assert_eq!(
+            chain.inner.borrow().assume_valid,
+            super::AssumeValidState::Matched {
+                hash: interior_tip_hash,
+                height: std::num::NonZeroUsize::new(3).unwrap(),
+            }
+        );
+
+        let main_headers = crate::fixtures::headers_on_genesis(2_005);
+        let branch = crate::fixtures::branch_on(&main_headers[1], 2_006);
+        let mut alt_chain = Vec::with_capacity(2 + branch.len());
+        alt_chain.extend_from_slice(&main_headers[..2]);
+        alt_chain.extend_from_slice(&branch);
+        let branch_interior_hash = branch[2_001].hash();
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut stored = super::Chain::open_with_storage_work_min(
+            regtest,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            crate::chainparams::AssumeValid::block(branch_interior_hash),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        extend_all(&mut stored, &main_headers);
+        assert_eq!(
+            stored.inner.borrow().assume_valid,
+            super::AssumeValidState::Pending(branch_interior_hash)
+        );
+
+        let first_branch_step = stored
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&alt_chain[..2_000]),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let Some(super::Extended::Branch(pending_branch)) = first_branch_step else {
+            panic!("expected branch state, got {first_branch_step:?}");
+        };
+        let reorg_step = stored
+            .extend_branch(
+                pending_branch,
+                crate::fixtures::headers_batch(&alt_chain[2_000..]),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert!(matches!(
+            reorg_step,
+            super::Extended::Reorged { fork_height: 2, .. }
+        ));
+        assert_eq!(stored.tip().height(), 2_008);
+        assert_eq!(stored.tip().hash(), branch.last().unwrap().hash());
+        assert_eq!(stored.inner.borrow().header_height(genesis_hash), Some(0));
+        assert_eq!(
+            stored.inner.borrow().header_height(main_headers[0].hash()),
+            Some(1)
+        );
+        assert_eq!(
+            stored.inner.borrow().header_height(main_headers[1].hash()),
+            Some(2)
+        );
+        assert_eq!(
+            stored.inner.borrow().header_height(main_headers[2].hash()),
+            None
+        );
+        assert_eq!(
+            stored
+                .inner
+                .borrow()
+                .header_height(main_headers.last().unwrap().hash()),
+            None
+        );
+        for check_index in [0, 1, 1_999, 2_000, 2_001, 2_005] {
+            assert_eq!(
+                stored
+                    .inner
+                    .borrow()
+                    .header_height(branch[check_index].hash()),
+                Some(check_index + 3)
+            );
+        }
+        assert_eq!(
+            stored.inner.borrow().assume_valid,
+            super::AssumeValidState::Matched {
+                hash: branch_interior_hash,
+                height: std::num::NonZeroUsize::new(2_004).unwrap(),
+            }
+        );
+        stored.flush().unwrap();
+        drop(stored);
+
+        let reopened = super::Chain::open_with_storage_work_min(
+            regtest,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            crate::chainparams::AssumeValid::block(branch_interior_hash),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reopened.tip().height(), 2_008);
+        assert_eq!(reopened.tip().hash(), branch.last().unwrap().hash());
+        assert_eq!(reopened.inner.borrow().header_height(genesis_hash), Some(0));
+        assert_eq!(
+            reopened
+                .inner
+                .borrow()
+                .header_height(main_headers[1].hash()),
+            Some(2)
+        );
+        for check_index in [0, 1, 1_999, 2_000, 2_001, 2_005] {
+            assert_eq!(
+                reopened
+                    .inner
+                    .borrow()
+                    .header_height(branch[check_index].hash()),
+                Some(check_index + 3)
+            );
+        }
+        assert_eq!(
+            reopened.inner.borrow().assume_valid,
+            super::AssumeValidState::Matched {
+                hash: branch_interior_hash,
+                height: std::num::NonZeroUsize::new(2_004).unwrap(),
+            }
         );
     }
 }
