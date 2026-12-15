@@ -2702,7 +2702,7 @@ mod tests {
             };
             let valid_addr_payload = crate::addr_relay::encode_v1(&[addr_entry]).unwrap();
 
-            for octet in 4_u8..=12 {
+            for octet in 4_u8..=11 {
                 let mut behavior = MockPeerBehavior::idle();
                 if octet == 4 {
                     behavior.post_connect_addr = Some(valid_addr_payload.clone());
@@ -2724,22 +2724,32 @@ mod tests {
 
             let mut rng = DetRng(42);
             let now_secs = crate::net::clock();
-            let mut addrman = crate::addrman::AddrMan::new(
-                [7u8; 32],
-                crate::chainparams::Network::Regtest,
-                LoopbackOctetGroup::with_override(std::net::Ipv4Addr::new(127, 0, 0, 13), 4),
-            );
-            for peer in &full_peers {
-                assert!(addrman.add(
-                    peer.addr,
-                    crate::protocol::ServiceFlags::NETWORK_WITNESS.bits(),
-                    now_secs,
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
-                    0,
-                    now_secs,
-                    &mut rng,
-                ));
-            }
+            let addrman = (0_u8..=u8::MAX)
+                .find_map(|key| {
+                    let mut candidate = crate::addrman::AddrMan::new(
+                        [key; 32],
+                        crate::chainparams::Network::Regtest,
+                        LoopbackOctetGroup::with_override(
+                            std::net::Ipv4Addr::new(127, 0, 0, 13),
+                            4,
+                        ),
+                    );
+                    full_peers
+                        .iter()
+                        .all(|peer| {
+                            candidate.add(
+                                peer.addr,
+                                crate::protocol::ServiceFlags::NETWORK_WITNESS.bits(),
+                                now_secs,
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+                                0,
+                                now_secs,
+                                &mut rng,
+                            )
+                        })
+                        .then_some(candidate)
+                })
+                .expect("some key gives every ephemeral port its own new-table slot");
             let anchor_addrs: Vec<_> = anchors
                 .iter()
                 .map(|p| crate::net::PeerAddress::new(p.addr).unwrap())
@@ -2796,7 +2806,21 @@ mod tests {
                 }
                 assert!(
                     tokio::time::Instant::now() < deadline,
-                    "timed out filling 8+2+1 slots: counts={counts:?}"
+                    "timed out filling 8+2+1 slots: counts={counts:?} got_addr_entry={got_addr_entry} \
+                     manual_getaddr={} silent_full_peers={:?}",
+                    manual_peer
+                        .metrics
+                        .saw_getaddr
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    full_peers
+                        .iter()
+                        .filter(|p| {
+                            !p.metrics
+                                .saw_getaddr
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                        .map(|p| p.addr)
+                        .collect::<Vec<_>>()
                 );
                 let wake = node.next_wake().min(deadline);
                 let event = super::next_owner_event(
