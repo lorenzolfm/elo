@@ -1568,85 +1568,135 @@ impl BlockTtlRecord {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 const GRID_MANIFEST_MAGIC: [u8; 4] = *b"ELOU";
+#[cfg(any(test, fuzzing))]
 const GRID_FOREST_FORMAT_VERSION: u32 = 1;
+#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_MAGIC: [u8; 4] = *b"ELFC";
+#[cfg(any(test, fuzzing))]
 const FOREST_PTR_NODE_MAGIC: [u8; 4] = *b"ELFP";
+#[cfg(any(test, fuzzing))]
 const UNDO_INLINE_MAGIC: [u8; 4] = *b"ELUI";
+#[cfg(any(test, fuzzing))]
 const UNDO_INDIRECT_ROOT_MAGIC: [u8; 4] = *b"ELUR";
+#[cfg(test)]
 const UNDO_INDIRECT_CHUNK_MAGIC: [u8; 4] = *b"ELUC";
+#[cfg(any(test, fuzzing))]
 const LSM_DATA_MAGIC: [u8; 4] = *b"ELLD";
+#[cfg(any(test, fuzzing))]
 const LSM_INDEX_MAGIC: [u8; 4] = *b"ELLI";
 
+#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 pub(crate) const FOREST_SLOTS_PER_CHUNK_MAX: usize = 2032;
+#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_BITMAP_MAX: usize = 254;
 
+#[cfg(any(test, fuzzing))]
 const PTR_NODE_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const GRID_BLOCK_POINTER_SIZE: usize = 40;
+#[cfg(any(test, fuzzing))]
 pub(crate) const PTR_NODE_FANOUT_MAX: usize = 1024;
+#[cfg(test)]
 const PTR_TREE_HEIGHT_MAX: u8 = 64;
 
+#[cfg(any(test, fuzzing))]
 const UNDO_NODE_HEADER_SIZE: usize = 56;
+#[cfg(any(test, fuzzing))]
 const UNDO_CHUNK_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_INLINE_MAX: usize = 65_416;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_CHUNK_MAX: usize = 65_456;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_INDIRECT_CHUNKS_MAX: usize = 1635;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_BYTES_MAX: usize = 107_020_560;
+#[cfg(any(test, fuzzing))]
 const UNDO_SLOT_CHANGES_MAX: usize = 1_048_576;
 
+#[cfg(any(test, fuzzing))]
 const LSM_LEVELS_MAX: usize = 8;
+#[cfg(test)]
 const LSM_LEVEL_RATIO: usize = 4;
+#[cfg(any(test, fuzzing))]
 const LSM_DATA_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const LSM_DATA_ENTRY_SIZE: usize = 41;
+#[cfg(any(test, fuzzing))]
 pub(crate) const LSM_DATA_ENTRIES_MAX: usize = 1596;
+#[cfg(any(test, fuzzing))]
 const LSM_INDEX_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const LSM_INDEX_ENTRY_SIZE: usize = 72;
+#[cfg(any(test, fuzzing))]
 pub(crate) const LSM_INDEX_FANOUT_MAX: usize = 909;
+#[cfg(test)]
 pub(crate) const LSM_L0_ENTRIES_DEFAULT: usize = 1024;
+#[cfg(any(test, fuzzing))]
 const LSM_L0_ENTRIES_MAX_LIMIT: usize = 1_048_576;
+#[cfg(any(test, fuzzing))]
 const LSM_TREE_HEIGHT_MAX: u8 = 8;
 
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(u32::BITS <= usize::BITS);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(FOREST_SLOTS_PER_CHUNK_MAX.is_multiple_of(8));
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(FOREST_CHUNK_BITMAP_MAX * 8 == FOREST_SLOTS_PER_CHUNK_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     FOREST_CHUNK_HEADER_SIZE + FOREST_CHUNK_BITMAP_MAX + FOREST_SLOTS_PER_CHUNK_MAX * 32
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     PTR_NODE_HEADER_SIZE + PTR_NODE_FANOUT_MAX * GRID_BLOCK_POINTER_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () =
     assert!(UNDO_NODE_HEADER_SIZE + UNDO_BLOB_INLINE_MAX == crate::grid::BLOCK_PAYLOAD_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () =
     assert!(UNDO_CHUNK_HEADER_SIZE + UNDO_BLOB_CHUNK_MAX == crate::grid::BLOCK_PAYLOAD_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     UNDO_NODE_HEADER_SIZE + UNDO_BLOB_INDIRECT_CHUNKS_MAX * GRID_BLOCK_POINTER_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(UNDO_BLOB_INDIRECT_CHUNKS_MAX * UNDO_BLOB_CHUNK_MAX == UNDO_BLOB_BYTES_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(UNDO_BLOB_BYTES_MAX <= u32::MAX as usize);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     LSM_DATA_HEADER_SIZE + LSM_DATA_ENTRIES_MAX * LSM_DATA_ENTRY_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(LSM_INDEX_ENTRY_SIZE == 32 + GRID_BLOCK_POINTER_SIZE);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     LSM_INDEX_HEADER_SIZE + LSM_INDEX_FANOUT_MAX * LSM_INDEX_ENTRY_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     104 + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE + LSM_LEVELS_MAX * 114
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
 
+#[cfg(test)]
 fn usize_to_u64(value: usize) -> u64 {
     const { assert!(usize::BITS <= u64::BITS) };
     value as u64
 }
 
+#[cfg(any(test, fuzzing))]
 fn u32_to_usize(value: u32) -> usize {
     const { assert!(u32::BITS <= usize::BITS) };
     value as usize
@@ -1659,10 +1709,12 @@ fn row_count_for_leaves(num_leaves: u64) -> u8 {
     row_count
 }
 
+#[cfg(test)]
 fn coord_to_stable_pos(row: u8, col: u64) -> u64 {
     row_col_to_pos(row, col, FOREST_ROWS_MAX)
 }
 
+#[cfg(any(test, fuzzing))]
 fn stable_pos_to_coord(stable_pos: u64) -> Option<(u8, u64)> {
     if stable_pos >= max_position_count(FOREST_ROWS_MAX) {
         return None;
@@ -1672,6 +1724,7 @@ fn stable_pos_to_coord(stable_pos: u64) -> Option<(u8, u64)> {
     Some((row, col))
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridForestCorruptReason {
     Manifest,
@@ -1681,36 +1734,61 @@ pub(crate) enum GridForestCorruptReason {
     UndoRecord,
     LsmDataBlock,
     LsmIndexBlock,
+    #[cfg(test)]
     InvariantViolation,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridForestError {
+    #[cfg(test)]
     Utreexo(Error),
+    #[cfg(test)]
     Grid(crate::grid::GridError),
+    #[cfg(test)]
     Write(crate::grid::GridWriteError),
+    #[cfg(test)]
     Checkpoint(crate::grid::GridCheckpointError),
     Corrupt(GridForestCorruptReason),
-    HeightMismatch { expected: u32, got: u32 },
+    #[cfg(test)]
+    HeightMismatch {
+        expected: u32,
+        got: u32,
+    },
+    #[cfg(test)]
     HeightOverflow,
+    #[cfg(test)]
     DuplicateLeafHash,
+    #[cfg(test)]
     NoBlockToRollback,
-    UndoTooLarge { size: usize, max: usize },
+    UndoTooLarge {
+        size: usize,
+        max: usize,
+    },
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for GridForestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(test)]
             GridForestError::Utreexo(error) => write!(f, "{error}"),
+            #[cfg(test)]
             GridForestError::Grid(error) => write!(f, "{error}"),
+            #[cfg(test)]
             GridForestError::Write(error) => write!(f, "{error}"),
+            #[cfg(test)]
             GridForestError::Checkpoint(error) => write!(f, "{error}"),
             GridForestError::Corrupt(reason) => write!(f, "corrupt utreexo grid: {reason:?}"),
+            #[cfg(test)]
             GridForestError::HeightMismatch { expected, got } => {
                 write!(f, "expected block height {expected}, got {got}")
             }
+            #[cfg(test)]
             GridForestError::HeightOverflow => write!(f, "block height exceeds u32::MAX"),
+            #[cfg(test)]
             GridForestError::DuplicateLeafHash => write!(f, "leaf hash is already live in forest"),
+            #[cfg(test)]
             GridForestError::NoBlockToRollback => write!(f, "no block available to roll back"),
             GridForestError::UndoTooLarge { size, max } => {
                 write!(f, "encoded forest undo size {size} exceeds {max}")
@@ -1719,32 +1797,38 @@ impl std::fmt::Display for GridForestError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for GridForestError {}
 
+#[cfg(test)]
 impl From<Error> for GridForestError {
     fn from(error: Error) -> GridForestError {
         GridForestError::Utreexo(error)
     }
 }
 
+#[cfg(test)]
 impl From<crate::grid::GridError> for GridForestError {
     fn from(error: crate::grid::GridError) -> GridForestError {
         GridForestError::Grid(error)
     }
 }
 
+#[cfg(test)]
 impl From<crate::grid::GridWriteError> for GridForestError {
     fn from(error: crate::grid::GridWriteError) -> GridForestError {
         GridForestError::Write(error)
     }
 }
 
+#[cfg(test)]
 impl From<crate::grid::GridCheckpointError> for GridForestError {
     fn from(error: crate::grid::GridCheckpointError) -> GridForestError {
         GridForestError::Checkpoint(error)
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GridForestConfig {
     pub(crate) slots_per_chunk: usize,
@@ -1754,14 +1838,9 @@ pub(crate) struct GridForestConfig {
     pub(crate) lsm_l0_entries_max: usize,
 }
 
+#[cfg(any(test, fuzzing))]
 impl GridForestConfig {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge consumer in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) const DEFAULT: GridForestConfig = GridForestConfig {
         slots_per_chunk: FOREST_SLOTS_PER_CHUNK_MAX,
         ptr_fanout: PTR_NODE_FANOUT_MAX,
@@ -1783,6 +1862,7 @@ impl GridForestConfig {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn take_bytes<'a, const N: usize>(
     input: &mut &'a [u8],
     reason: GridForestCorruptReason,
@@ -1794,6 +1874,7 @@ fn take_bytes<'a, const N: usize>(
     Ok(head)
 }
 
+#[cfg(any(test, fuzzing))]
 fn take_slice<'a>(
     input: &mut &'a [u8],
     len: usize,
@@ -1806,11 +1887,13 @@ fn take_slice<'a>(
     Ok(head)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_block_pointer(out: &mut Vec<u8>, pointer: crate::grid::BlockPointer) {
     out.extend_from_slice(&pointer.address.get().to_le_bytes());
     out.extend_from_slice(&pointer.checksum);
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_block_pointer(
     input: &mut &[u8],
     reason: GridForestCorruptReason,
@@ -1823,6 +1906,7 @@ fn decode_block_pointer(
     Ok(crate::grid::BlockPointer { address, checksum })
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_opt_block_pointer(out: &mut Vec<u8>, pointer: Option<crate::grid::BlockPointer>) {
     match pointer {
         Some(ptr) => encode_block_pointer(out, ptr),
@@ -1830,6 +1914,7 @@ fn encode_opt_block_pointer(out: &mut Vec<u8>, pointer: Option<crate::grid::Bloc
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_opt_block_pointer(
     input: &mut &[u8],
     reason: GridForestCorruptReason,
@@ -1848,6 +1933,7 @@ fn decode_opt_block_pointer(
     Ok(Some(crate::grid::BlockPointer { address, checksum }))
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
     let Ok(roots_len) = u8::try_from(undo.post_roots.len()) else {
         return Err(GridForestError::Corrupt(
@@ -1890,6 +1976,7 @@ fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     let reason = GridForestCorruptReason::UndoRecord;
     let mut input = bytes;
@@ -1959,6 +2046,7 @@ fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     })
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_hash_chunk(
     row: u8,
     chunk_index: u64,
@@ -1995,6 +2083,7 @@ fn encode_hash_chunk(
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_hash_chunk(
     bytes: &[u8],
     expected_row: u8,
@@ -2047,6 +2136,7 @@ fn decode_hash_chunk(
     Ok(slots)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_pointer_node(
     magic: [u8; 4],
     height: u8,
@@ -2078,6 +2168,7 @@ fn encode_pointer_node(
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_pointer_node(
     bytes: &[u8],
     expected_magic: [u8; 4],
@@ -2112,6 +2203,7 @@ fn decode_pointer_node(
     Ok(children)
 }
 
+#[cfg(test)]
 fn tree_height_for_leaves(leaf_count: u64, fanout: usize) -> u8 {
     assert!(leaf_count >= 1);
     assert!(fanout >= 2);
@@ -2127,6 +2219,7 @@ fn tree_height_for_leaves(leaf_count: u64, fanout: usize) -> u8 {
     height
 }
 
+#[cfg(test)]
 fn fanout_pow(fanout: usize, exp: u8) -> u128 {
     let mut result: u128 = 1;
     let base = u128::from(usize_to_u64(fanout));
@@ -2136,6 +2229,7 @@ fn fanout_pow(fanout: usize, exp: u8) -> u128 {
     result
 }
 
+#[cfg(test)]
 fn child_count_for_node(height: u8, node_index: u64, total_leaves: u64, fanout: usize) -> usize {
     assert!(height >= 1);
     let fanout_u128 = u128::from(usize_to_u64(fanout));
@@ -2151,6 +2245,7 @@ fn child_count_for_node(height: u8, node_index: u64, total_leaves: u64, fanout: 
     usize::try_from(capped).unwrap_or(fanout)
 }
 
+#[cfg(test)]
 fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) -> usize {
     let spc_u64 = usize_to_u64(slots_per_chunk);
     let start = chunk_index.saturating_mul(spc_u64);
@@ -2160,6 +2255,7 @@ fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) ->
     usize::try_from(count).unwrap_or(slots_per_chunk)
 }
 
+#[cfg(test)]
 fn read_forest_chunk<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     row_root: crate::grid::BlockPointer,
@@ -2212,6 +2308,7 @@ fn read_forest_chunk<S: crate::storage::Storage>(
     decode_hash_chunk(&chunk_payload, row, chunk_index, expected_slots)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ForestTreeSpec {
     row: u8,
@@ -2219,6 +2316,7 @@ struct ForestTreeSpec {
     config: GridForestConfig,
 }
 
+#[cfg(test)]
 fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2254,6 +2352,7 @@ fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2270,6 +2369,7 @@ fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 struct ForestRowUpdateCtx<'a> {
     row: u8,
     old_len: u64,
@@ -2281,6 +2381,7 @@ struct ForestRowUpdateCtx<'a> {
     touched_chunks: &'a std::collections::BTreeSet<u64>,
 }
 
+#[cfg(test)]
 fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, end: u128) -> bool {
     let Ok(start_u64) = u64::try_from(start) else {
         return false;
@@ -2295,6 +2396,7 @@ fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, 
         .is_some()
 }
 
+#[cfg(test)]
 fn update_forest_subtree<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_ptr: Option<crate::grid::BlockPointer>,
@@ -2427,6 +2529,7 @@ fn update_forest_subtree<S: crate::storage::Storage>(
     Ok(new_ptr)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ForestRowResize {
     row: u8,
@@ -2435,6 +2538,7 @@ struct ForestRowResize {
     config: GridForestConfig,
 }
 
+#[cfg(test)]
 fn update_forest_row<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_root: Option<crate::grid::BlockPointer>,
@@ -2564,6 +2668,7 @@ fn update_forest_row<S: crate::storage::Storage>(
     Ok(Some(updated_root))
 }
 
+#[cfg(any(test, fuzzing))]
 enum UndoNodeBody<'a> {
     Inline(&'a [u8]),
     Indirect {
@@ -2572,11 +2677,13 @@ enum UndoNodeBody<'a> {
     },
 }
 
+#[cfg(any(test, fuzzing))]
 struct DecodedUndoNode<'a> {
     prev_undo: Option<crate::grid::BlockPointer>,
     body: UndoNodeBody<'a>,
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_undo_node<'a>(
     payload: &'a [u8],
     expected_height: u32,
@@ -2630,6 +2737,7 @@ fn decode_undo_node<'a>(
     Err(GridForestError::Corrupt(reason))
 }
 
+#[cfg(test)]
 fn write_undo_node<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
@@ -2640,6 +2748,7 @@ fn write_undo_node<S: crate::storage::Storage>(
     write_undo_node_raw(grid, height, prev_undo, &raw, UNDO_BLOB_BYTES_MAX)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_undo_node(
     height: u32,
     prev_undo: Option<crate::grid::BlockPointer>,
@@ -2691,6 +2800,7 @@ fn encode_undo_node(
     }
 }
 
+#[cfg(test)]
 fn write_undo_node_raw<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
@@ -2742,6 +2852,7 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
     Ok(root_ptr)
 }
 
+#[cfg(test)]
 fn read_undo_node<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2786,6 +2897,7 @@ fn read_undo_node<S: crate::storage::Storage>(
     Ok((decoded.prev_undo, undo))
 }
 
+#[cfg(test)]
 fn collect_undo_node_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2801,6 +2913,7 @@ fn collect_undo_node_pointers<S: crate::storage::Storage>(
     Ok(decoded.prev_undo)
 }
 
+#[cfg(test)]
 fn update_undo_stack<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_head: Option<crate::grid::BlockPointer>,
@@ -2839,6 +2952,7 @@ fn update_undo_stack<S: crate::storage::Storage>(
     Ok((cur_head, cur_count))
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LsmLevelMeta {
     root: crate::grid::BlockPointer,
@@ -2848,6 +2962,7 @@ struct LsmLevelMeta {
     max_key: Hash,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LsmLookup {
     NotFound,
@@ -2855,6 +2970,7 @@ enum LsmLookup {
     Live(u64),
 }
 
+#[cfg(test)]
 fn lsm_level_capacity(l0_entries_max: usize, level_idx: usize) -> usize {
     let mut cap = l0_entries_max;
     for _ in 0..level_idx {
@@ -2863,6 +2979,7 @@ fn lsm_level_capacity(l0_entries_max: usize, level_idx: usize) -> usize {
     cap
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_lsm_data_block(entries: &[(Hash, Option<u64>)]) -> Result<Vec<u8>, GridForestError> {
     if entries.is_empty() || entries.len() > LSM_DATA_ENTRIES_MAX {
         return Err(GridForestError::Corrupt(
@@ -2896,6 +3013,7 @@ fn encode_lsm_data_block(entries: &[(Hash, Option<u64>)]) -> Result<Vec<u8>, Gri
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_lsm_data_block(
     bytes: &[u8],
     max_entries: usize,
@@ -2945,6 +3063,7 @@ fn decode_lsm_data_block(
     Ok(entries)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_lsm_index_block(
     height: u8,
     children: &[(Hash, crate::grid::BlockPointer)],
@@ -2978,6 +3097,7 @@ fn encode_lsm_index_block(
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_lsm_index_block(
     bytes: &[u8],
     expected_height: u8,
@@ -3019,6 +3139,7 @@ fn decode_lsm_index_block(
     Ok(children)
 }
 
+#[cfg(test)]
 fn write_lsm_table<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     entries: &[(Hash, Option<u64>)],
@@ -3071,6 +3192,7 @@ fn write_lsm_table<S: crate::storage::Storage>(
     })
 }
 
+#[cfg(test)]
 fn lookup_lsm_table<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
@@ -3101,6 +3223,7 @@ fn lookup_lsm_table<S: crate::storage::Storage>(
     }
 }
 
+#[cfg(test)]
 fn lookup_lsm_levels<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     levels: &[Option<LsmLevelMeta>; LSM_LEVELS_MAX],
@@ -3117,6 +3240,7 @@ fn lookup_lsm_levels<S: crate::storage::Storage>(
     Ok(None)
 }
 
+#[cfg(test)]
 fn read_lsm_subtree_entries<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3138,6 +3262,7 @@ fn read_lsm_subtree_entries<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 fn read_lsm_table_entries<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
@@ -3154,6 +3279,7 @@ fn read_lsm_table_entries<S: crate::storage::Storage>(
     Ok(entries)
 }
 
+#[cfg(test)]
 fn collect_lsm_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3173,6 +3299,7 @@ fn collect_lsm_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 fn merge_lsm_entries(
     newer: Vec<(Hash, Option<u64>)>,
     older: Vec<(Hash, Option<u64>)>,
@@ -3205,6 +3332,7 @@ fn merge_lsm_entries(
     merged
 }
 
+#[cfg(test)]
 fn flush_lsm_updates<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     committed_levels: &[Option<LsmLevelMeta>; LSM_LEVELS_MAX],
@@ -3249,6 +3377,7 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
     Ok(levels)
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForestManifest {
     config: GridForestConfig,
@@ -3261,6 +3390,7 @@ struct ForestManifest {
     lsm_levels: [Option<LsmLevelMeta>; LSM_LEVELS_MAX],
 }
 
+#[cfg(test)]
 impl ForestManifest {
     fn empty(config: GridForestConfig) -> ForestManifest {
         ForestManifest {
@@ -3276,6 +3406,7 @@ impl ForestManifest {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError> {
     manifest.config.validate()?;
     let Ok(slots_per_chunk) = u32::try_from(manifest.config.slots_per_chunk) else {
@@ -3338,6 +3469,7 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     let reason = GridForestCorruptReason::Manifest;
     let mut input = bytes;
@@ -3437,6 +3569,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     })
 }
 
+#[cfg(test)]
 struct StagedApply<'a, S: crate::storage::Storage> {
     forest: &'a GridForest<S>,
     num_leaves: u64,
@@ -3449,6 +3582,7 @@ struct StagedApply<'a, S: crate::storage::Storage> {
     prev_num_leaves: u64,
 }
 
+#[cfg(test)]
 impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
     fn new(forest: &'a GridForest<S>) -> StagedApply<'a, S> {
         let row_count = usize::from(row_count_for_leaves(forest.working_num_leaves));
@@ -3579,6 +3713,7 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct GridForest<S: crate::storage::Storage> {
     grid: crate::grid::Grid<S>,
@@ -3595,13 +3730,7 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     dirty: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 impl<S: crate::storage::Storage> GridForest<S> {
     pub(crate) fn open(grid: crate::grid::Grid<S>) -> Result<GridForest<S>, GridForestError> {
         Self::open_with_config(grid, GridForestConfig::DEFAULT)
