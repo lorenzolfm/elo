@@ -358,6 +358,40 @@ impl Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedGeneration(u64);
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TriedSlot {
+    pub(crate) bucket: usize,
+    pub(crate) pos: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn tried_slot_for_group(
+    secret_key: &[u8; 32],
+    addr: std::net::SocketAddr,
+    group: crate::netgroup::NetGroup,
+) -> TriedSlot {
+    let canonical = canonical_socket(addr);
+    let bucket = tried_bucket(secret_key, canonical, group);
+    let pos = bucket_position(secret_key, false, bucket, canonical);
+    assert!(bucket < TRIED_BUCKET_COUNT);
+    assert!(pos < BUCKET_SIZE);
+    TriedSlot { bucket, pos }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableShare {
+    pub(crate) new_entries: usize,
+    pub(crate) new_matching: usize,
+    pub(crate) new_buckets_used: usize,
+    pub(crate) new_buckets_matching: usize,
+    pub(crate) tried_entries: usize,
+    pub(crate) tried_matching: usize,
+    pub(crate) tried_buckets_used: usize,
+    pub(crate) tried_buckets_matching: usize,
+}
+
 pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     secret_key: [u8; 32],
     network: crate::chainparams::Network,
@@ -734,6 +768,91 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let canonical = canonical_socket(addr);
         let id = self.addr_to_id.get(&canonical)?;
         self.entries.get(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_share(&self, matches: impl Fn(&AddrEntry) -> bool) -> TableShare {
+        assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
+        assert_eq!(self.tried_buckets.len(), TRIED_BUCKET_COUNT);
+        let mut share = TableShare::default();
+        let mut expected_new_slots = 0_usize;
+        for entry in self.entries.values() {
+            let matched = matches(entry);
+            match entry.table {
+                Table::New { refs } => {
+                    share.new_entries += 1;
+                    expected_new_slots += usize::from(refs.get());
+                    if matched {
+                        share.new_matching += 1;
+                    }
+                }
+                Table::Tried => {
+                    share.tried_entries += 1;
+                    if matched {
+                        share.tried_matching += 1;
+                    }
+                }
+            }
+        }
+        let mut new_slots = 0_usize;
+        for bucket in &self.new_buckets {
+            let mut used = false;
+            let mut matched = false;
+            for id in bucket.iter().flatten() {
+                used = true;
+                new_slots += 1;
+                let entry = self.entries.get(id).expect("new bucket id exists");
+                assert!(matches!(entry.table, Table::New { .. }));
+                if matches(entry) {
+                    matched = true;
+                }
+            }
+            if used {
+                share.new_buckets_used += 1;
+            }
+            if matched {
+                share.new_buckets_matching += 1;
+            }
+        }
+        let mut tried_slots = 0_usize;
+        for bucket in &self.tried_buckets {
+            let mut used = false;
+            let mut matched = false;
+            for id in bucket.iter().flatten() {
+                used = true;
+                tried_slots += 1;
+                let entry = self.entries.get(id).expect("tried bucket id exists");
+                assert_eq!(entry.table, Table::Tried);
+                if matches(entry) {
+                    matched = true;
+                }
+            }
+            if used {
+                share.tried_buckets_used += 1;
+            }
+            if matched {
+                share.tried_buckets_matching += 1;
+            }
+        }
+        assert_eq!(share.new_entries, self.new_count);
+        assert_eq!(share.tried_entries, self.tried_count);
+        assert_eq!(new_slots, expected_new_slots);
+        assert_eq!(tried_slots, share.tried_entries);
+        assert!(share.new_matching <= share.new_entries);
+        assert!(share.tried_matching <= share.tried_entries);
+        assert!(share.new_buckets_matching <= share.new_buckets_used);
+        assert!(share.new_buckets_used <= NEW_BUCKET_COUNT);
+        assert!(share.tried_buckets_matching <= share.tried_buckets_used);
+        assert!(share.tried_buckets_used <= TRIED_BUCKET_COUNT);
+        share
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tried_slot(&self, addr: std::net::SocketAddr) -> TriedSlot {
+        assert!(is_acceptable(addr, self.network));
+        let canonical = canonical_socket(addr);
+        let group = self.mapper.group(canonical.ip());
+        tried_slot_for_group(&self.secret_key, canonical, group)
     }
 
     #[allow(clippy::too_many_arguments)]
