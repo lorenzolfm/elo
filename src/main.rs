@@ -148,18 +148,6 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(asmap) => asmap,
         Err(error) => return exit(&format_args!("asmap: {error}")),
     };
-    let listener = match options.metrics {
-        None => None,
-        Some(address) => match listen(address) {
-            Ok((listener, address)) => {
-                if let Err(error) = log(&elo::logging::Event::Metrics { address }) {
-                    return exit_stdout(error);
-                }
-                Some(listener)
-            }
-            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
-        },
-    };
     let script_pool = match elo::script_pool::ScriptPool::new(options.script_threads) {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
@@ -251,6 +239,13 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
 
+    let metrics_listener = match options.metrics {
+        None => None,
+        Some(address) => match listen(address) {
+            Ok(bound) => Some(bound),
+            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
+        },
+    };
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     let rpc = match options.rpc {
@@ -275,9 +270,24 @@ async fn run(options: Options) -> std::process::ExitCode {
                     ));
                 }
             };
+            Some((server, rpc_listener, address, rpc_options.cookie))
+        }
+    };
+    let listener = match metrics_listener {
+        None => None,
+        Some((listener, address)) => {
+            if let Err(error) = log(&elo::logging::Event::Metrics { address }) {
+                return exit_stdout(error);
+            }
+            Some(listener)
+        }
+    };
+    let rpc = match rpc {
+        None => None,
+        Some((server, rpc_listener, address, cookie)) => {
             if let Err(error) = log(&elo::logging::Event::Rpc {
                 address,
-                cookie: &rpc_options.cookie,
+                cookie: &cookie,
             }) {
                 return exit_stdout(error);
             }

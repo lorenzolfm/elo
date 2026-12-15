@@ -5063,6 +5063,122 @@ fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
 }
 
 #[test]
+fn metrics_binds_after_migration_and_serves_immediately() {
+    const FIXTURE_HEIGHT: u32 = 105;
+
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("format3")
+        .join("regtest");
+    assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-metrics-after-migrate-{}", std::process::id())),
+    );
+    let regtest_dir = datadir.0.join("regtest");
+    copy_dir_recursive(&fixture_dir, &regtest_dir);
+
+    let datadir_arg = datadir.0.to_str().unwrap();
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        datadir_arg,
+        "--nursery-bytes",
+        "4096",
+        "--metrics",
+        "0",
+        "--rpc",
+        "0",
+        "--connect",
+        "127.0.0.1:1",
+        "regtest",
+    ]);
+
+    let mut saw_start = false;
+    let mut saw_done = false;
+    let mut metrics_addr: Option<std::net::SocketAddr> = None;
+    let mut rpc_addr: Option<std::net::SocketAddr> = None;
+    let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    while rpc_addr.is_none() {
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .expect("timed out waiting for migration, metrics, and rpc startup");
+        let line = elo
+            .stdout
+            .recv_timeout(remaining)
+            .expect("elo exited before rpc startup");
+        if line
+            == format!(
+                "level=info event=migrate phase=start from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+            )
+        {
+            assert!(
+                metrics_addr.is_none(),
+                "metrics logged before migrate start"
+            );
+            saw_start = true;
+        } else if line
+            == format!(
+                "level=info event=migrate phase=done from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+            )
+        {
+            assert!(saw_start, "migrate done before migrate start");
+            assert!(metrics_addr.is_none(), "metrics logged before migrate done");
+            assert!(rpc_addr.is_none(), "rpc logged before migrate done");
+            saw_done = true;
+        } else if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
+            assert!(saw_done, "metrics logged before migrate done: {line}");
+            assert!(rpc_addr.is_none(), "metrics logged after rpc: {line}");
+            metrics_addr = Some(rest.parse().unwrap());
+        } else if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+            assert!(saw_done, "rpc logged before migrate done: {line}");
+            assert!(metrics_addr.is_some(), "rpc logged before metrics: {line}");
+            rpc_addr = Some(rest.split_once(" cookie=").unwrap().0.parse().unwrap());
+        }
+    }
+
+    let metrics = scrape(metrics_addr.unwrap());
+    assert!(metrics.contains("elo_block_height 105\n"), "{metrics}");
+    elo.process.signal("TERM");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}
+
+#[test]
+fn metrics_not_logged_when_rpc_bind_fails() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rpc_address = taken.local_addr().unwrap().to_string();
+    let cookie_dir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-metrics-rpc-fail-{}", std::process::id())),
+    );
+    std::fs::create_dir(&cookie_dir.0).unwrap();
+    let cookie_path = cookie_dir.0.join("elo.cookie");
+    let cookie_arg = cookie_path.to_str().unwrap();
+
+    let mut elo = Elo::start_with(&[
+        "--metrics",
+        "0",
+        "--rpc",
+        &rpc_address,
+        "--rpc-cookie",
+        cookie_arg,
+        "--connect",
+        "127.0.0.1:1",
+        "regtest",
+    ]);
+    let exit = elo.event("exit", END_TIMEOUT);
+    assert!(
+        exit.starts_with(&format!(
+            "level=error event=exit reason=\"rpc: {rpc_address}: "
+        )),
+        "{exit}"
+    );
+    assert_eq!(elo.process.exit_code(), Some(1));
+    assert!(elo.events("metrics").is_empty());
+}
+
+#[test]
 fn connect_multiple_bitcoind_peers_syncs_and_fails_over_on_disconnect() {
     let node_a = Bitcoind::start();
     let node_b = Bitcoind::start();
