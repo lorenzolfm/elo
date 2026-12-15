@@ -5204,3 +5204,309 @@ fn connect_multiple_bitcoind_peers_syncs_and_fails_over_on_disconnect() {
     assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
     assert_eq!(elo.process.exit_code(), Some(0));
 }
+
+#[test]
+fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
+    const FIXTURE_HEIGHT: u32 = 105;
+    const FIXTURE_TIP_HASH: &str =
+        "474c3f310d19aee7cb0a90aac3a679aeb7c5e8e8b4d518460bb3eb230f8233b7";
+    const FIXTURE_TX2_TXID: &str =
+        "337fad123db10024b300a75d81955f3312a9a8b5d33c436205e8b95d62a1efcf";
+
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("format4")
+        .join("regtest");
+    assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
+
+    let bitcoind = Bitcoind::start_with(&["-blockfilterindex=1"]);
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-migrate-v4-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let regtest_dir = datadir.0.join("regtest");
+    copy_dir_recursive(&fixture_dir, &regtest_dir);
+
+    assert!(
+        std::fs::metadata(regtest_dir.join("utxo_grid"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    let sb_before = std::fs::read(regtest_dir.join("superblock")).unwrap();
+    assert_eq!(u32::from_le_bytes(sb_before[4..8].try_into().unwrap()), 4);
+
+    let datadir_arg = datadir.0.to_str().unwrap();
+    let peer = bitcoind.peer.to_string();
+
+    let elo_cli = |rpc_port: u16, args: &[&str]| -> String {
+        let output = cli_command(
+            &[
+                "-regtest",
+                &format!("-datadir={}", datadir.0.display()),
+                &format!("-rpcport={rpc_port}"),
+            ],
+            args,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let final_hash: String;
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--blockfilterindex",
+            "--nursery-bytes",
+            "4096",
+            "--metrics",
+            "0",
+            "--rpc",
+            "0",
+            "--peer",
+            &peer,
+            "regtest",
+        ]);
+
+        let mut saw_start = false;
+        let mut saw_done = false;
+        let mut metrics_addr: Option<std::net::SocketAddr> = None;
+        let mut rpc_addr: Option<std::net::SocketAddr> = None;
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        while rpc_addr.is_none() {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for migration and rpc startup");
+            let line = elo
+                .stdout
+                .recv_timeout(remaining)
+                .expect("elo exited before rpc startup");
+            if line
+                == format!(
+                    "level=info event=migrate phase=start from=4 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                )
+            {
+                saw_start = true;
+            } else if line.contains("event=migrate phase=replay") {
+                panic!("format 4 migration must not replay blocks, got: {line}");
+            } else if line
+                == format!(
+                    "level=info event=migrate phase=done from=4 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                )
+            {
+                saw_done = true;
+            } else if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
+                metrics_addr = Some(rest.parse().unwrap());
+            } else if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+                rpc_addr = Some(rest.split_once(" cookie=").unwrap().0.parse().unwrap());
+            }
+        }
+        assert!(saw_start, "expected migrate start log");
+        assert!(saw_done, "expected migrate done log");
+        let metrics_addr = metrics_addr.unwrap();
+        let rpc_port = rpc_addr.unwrap().port();
+
+        for name in [
+            "txpos_meta",
+            "txpos_dir",
+            "txpos_data",
+            "txid_meta",
+            "txid_grid",
+        ] {
+            assert!(
+                !regtest_dir.join(name).exists(),
+                "unexpected {name} file when --txindex is disabled"
+            );
+        }
+
+        let _ = elo.tip_at(bitcoind.peer, FIXTURE_HEIGHT, FIXTURE_TIP_HASH);
+        assert_eq!(elo_cli(rpc_port, &["getblockcount"]).trim(), "105");
+        assert_eq!(
+            elo_cli(rpc_port, &["getbestblockhash"]).trim(),
+            FIXTURE_TIP_HASH
+        );
+        let metrics = scrape(metrics_addr);
+        assert!(metrics.contains("elo_block_height 105\n"), "{metrics}");
+        assert!(
+            metrics.contains("elo_peer_received_messages_total{command=\"block\"} 0\n"),
+            "{metrics}"
+        );
+
+        for height in 1..=FIXTURE_HEIGHT {
+            let hash = elo_cli(rpc_port, &["getblockhash", &height.to_string()]);
+            let raw_hex = elo_cli(rpc_port, &["getblock", hash.trim(), "0"]);
+            bitcoind.cli(&["submitblock", raw_hex.trim()]);
+        }
+        assert_eq!(bitcoind.cli(&["getbestblockhash"]).trim(), FIXTURE_TIP_HASH);
+
+        bitcoind.cli(&["generatetodescriptor", "5", "raw(51)"]);
+        final_hash = bitcoind.cli(&["getbestblockhash"]).trim().to_string();
+
+        let expected_height = FIXTURE_HEIGHT + 5;
+        let sync_deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        let mut synced_block = false;
+        let mut indexed_filter = false;
+        while !synced_block || !indexed_filter {
+            let remaining = sync_deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for post-migration sync and filter index");
+            let line = elo
+                .stdout
+                .recv_timeout(remaining)
+                .expect("elo exited before syncing new blocks");
+            if line.starts_with("level=info event=block ")
+                && block_event_height(&line) == Some(expected_height)
+            {
+                synced_block = true;
+            }
+            if line == format!("level=info event=index name=blockfilter height={expected_height}") {
+                indexed_filter = true;
+            }
+        }
+        assert_eq!(
+            elo_cli(rpc_port, &["getblockcount"]).trim(),
+            expected_height.to_string()
+        );
+        assert_eq!(elo_cli(rpc_port, &["getbestblockhash"]).trim(), final_hash);
+
+        let _ = elo_cli(rpc_port, &["stop"]);
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    {
+        let mut restarted = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--blockfilterindex",
+            "--txindex",
+            "--metrics",
+            "0",
+            "--rpc",
+            "0",
+            "--peer",
+            &peer,
+            "regtest",
+        ]);
+        let mut metrics_addr: Option<std::net::SocketAddr> = None;
+        let mut rpc_addr: Option<std::net::SocketAddr> = None;
+        let mut saw_tip = false;
+        let mut indexed_txpos = false;
+        let mut indexed_txid = false;
+        let expected_height = FIXTURE_HEIGHT + 5;
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        while !saw_tip
+            || metrics_addr.is_none()
+            || rpc_addr.is_none()
+            || !indexed_txpos
+            || !indexed_txid
+        {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("timed out waiting for restarted elo");
+            let line = restarted
+                .stdout
+                .recv_timeout(remaining)
+                .expect("restarted elo exited early");
+            assert!(
+                !line.contains("event=migrate"),
+                "migration must be idempotent, got: {line}"
+            );
+            if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
+                metrics_addr = Some(rest.parse().unwrap());
+            } else if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+                rpc_addr = Some(rest.split_once(" cookie=").unwrap().0.parse().unwrap());
+            } else if line.starts_with("level=info event=tip ")
+                && tip_height(&line) == expected_height
+            {
+                saw_tip = true;
+            } else if line == format!("level=info event=index name=txpos height={expected_height}")
+            {
+                indexed_txpos = true;
+            } else if line == format!("level=info event=index name=txid height={expected_height}") {
+                indexed_txid = true;
+            }
+        }
+        let rpc_port = rpc_addr.unwrap().port();
+        assert_eq!(elo_cli(rpc_port, &["getblockcount"]).trim(), "110");
+        assert_eq!(elo_cli(rpc_port, &["getbestblockhash"]).trim(), final_hash);
+        let metrics = scrape(metrics_addr.unwrap());
+        assert!(metrics.contains("elo_block_height 110\n"), "{metrics}");
+        assert!(
+            metrics.contains("elo_peer_received_messages_total{command=\"block\"} 0\n"),
+            "{metrics}"
+        );
+        restarted.process.signal("TERM");
+        assert_eq!(restarted.process.exit_code(), Some(0));
+    }
+
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let chain = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &regtest_dir,
+        clock,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .expect("open migrated regtest store");
+    assert_eq!(chain.txpos_height(), Some((FIXTURE_HEIGHT + 5) as usize));
+    assert_eq!(chain.txid_height(), Some((FIXTURE_HEIGHT + 5) as usize));
+    let stored_tx = chain
+        .read_transaction_by_txid(display_hex_to_bytes(FIXTURE_TX2_TXID))
+        .unwrap()
+        .expect("tx2 present in txindex after format 4 migration");
+    assert_eq!(stored_tx.block_height(), 104);
+}
+
+#[test]
+fn stdout_error_during_format_4_migration_exits_with_1_and_preserves_v4() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("format4")
+        .join("regtest");
+    assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-migrate-v4-stdout-err-{}", std::process::id())),
+    );
+    let regtest_dir = datadir.0.join("regtest");
+    copy_dir_recursive(&fixture_dir, &regtest_dir);
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut elo = Process(
+        std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--datadir")
+            .arg(datadir.0.to_str().unwrap())
+            .arg("--peer")
+            .arg("127.0.0.1:1")
+            .arg("regtest")
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = lines(elo.0.stderr.take().unwrap());
+    let end = stderr
+        .recv_timeout(END_TIMEOUT)
+        .expect("elo wrote no exit line");
+    assert!(
+        end.starts_with("level=error event=exit reason=\"stdout: "),
+        "{end}"
+    );
+    assert_eq!(elo.exit_code(), Some(1));
+
+    let sb_after = std::fs::read(regtest_dir.join("superblock")).unwrap();
+    assert_eq!(u32::from_le_bytes(sb_after[4..8].try_into().unwrap()), 4);
+}
