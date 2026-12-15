@@ -94,7 +94,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*" "./tests/fixtures/format4/*"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasInfix "/" glob

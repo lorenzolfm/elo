@@ -162,20 +162,69 @@ const TXID_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
 
 const SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOS";
 
-pub(crate) const LEGACY_FORMAT_VERSION: u32 = 3;
+pub(crate) const LEGACY_V3_FORMAT_VERSION: u32 = 3;
+
+pub(crate) const LEGACY_V4_FORMAT_VERSION: u32 = 4;
 
 pub(crate) const FORMAT_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyFormatVersion {
+    V3,
+    V4,
+}
+
+impl LegacyFormatVersion {
+    pub(crate) const fn as_u32(self) -> u32 {
+        match self {
+            LegacyFormatVersion::V3 => LEGACY_V3_FORMAT_VERSION,
+            LegacyFormatVersion::V4 => LEGACY_V4_FORMAT_VERSION,
+        }
+    }
+
+    const fn from_u32(raw: u32) -> Option<LegacyFormatVersion> {
+        match raw {
+            LEGACY_V3_FORMAT_VERSION => Some(LegacyFormatVersion::V3),
+            LEGACY_V4_FORMAT_VERSION => Some(LegacyFormatVersion::V4),
+            _ => None,
+        }
+    }
+
+    const fn as_format_version(self) -> FormatVersion {
+        match self {
+            LegacyFormatVersion::V3 => FormatVersion::V3,
+            LegacyFormatVersion::V4 => FormatVersion::V4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MigrationTarget {
+    V4,
+    V5,
+}
+
+impl MigrationTarget {
+    const fn as_format_version(self) -> FormatVersion {
+        match self {
+            MigrationTarget::V4 => FormatVersion::V4,
+            MigrationTarget::V5 => FormatVersion::V5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FormatVersion {
     V3,
+    V4,
     V5,
 }
 
 impl FormatVersion {
     const fn from_u32(raw: u32) -> Option<FormatVersion> {
         match raw {
-            LEGACY_FORMAT_VERSION => Some(FormatVersion::V3),
+            LEGACY_V3_FORMAT_VERSION => Some(FormatVersion::V3),
+            LEGACY_V4_FORMAT_VERSION => Some(FormatVersion::V4),
             FORMAT_VERSION => Some(FormatVersion::V5),
             _ => None,
         }
@@ -183,14 +232,23 @@ impl FormatVersion {
 
     const fn as_u32(self) -> u32 {
         match self {
-            FormatVersion::V3 => LEGACY_FORMAT_VERSION,
+            FormatVersion::V3 => LEGACY_V3_FORMAT_VERSION,
+            FormatVersion::V4 => LEGACY_V4_FORMAT_VERSION,
             FormatVersion::V5 => FORMAT_VERSION,
+        }
+    }
+
+    const fn as_legacy(self) -> Option<LegacyFormatVersion> {
+        match self {
+            FormatVersion::V3 => Some(LegacyFormatVersion::V3),
+            FormatVersion::V4 => Some(LegacyFormatVersion::V4),
+            FormatVersion::V5 => None,
         }
     }
 
     const fn copy_sectors(self) -> u64 {
         match self {
-            FormatVersion::V3 => LEGACY_SUPERBLOCK_COPY_SECTORS,
+            FormatVersion::V3 | FormatVersion::V4 => LEGACY_SUPERBLOCK_COPY_SECTORS,
             FormatVersion::V5 => SUPERBLOCK_COPY_SECTORS,
         }
     }
@@ -224,6 +282,8 @@ const SUPERBLOCK_FREE_SET_OFFSET: usize = SUPERBLOCK_UTXO_OFFSET + 72;
 
 const SUPERBLOCK_TXPOS_OFFSET: usize = SUPERBLOCK_FREE_SET_OFFSET
     + crate::grid::FREE_SET_POINTERS_MAX * crate::grid::BLOCK_POINTER_SIZE;
+
+const V4_SUPERBLOCK_USED_SIZE: usize = SUPERBLOCK_TXPOS_OFFSET;
 
 const SUPERBLOCK_TXID_OFFSET: usize = SUPERBLOCK_TXPOS_OFFSET + 280;
 
@@ -2218,9 +2278,14 @@ struct PendingReorg {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SuperblockState {
-    Clean { sequence: SuperblockSequence },
+    Clean {
+        sequence: SuperblockSequence,
+    },
     Pending(PendingReorg),
-    PendingMigration { sequence: PendingSuperblockSequence },
+    PendingMigration {
+        sequence: PendingSuperblockSequence,
+        from: LegacyFormatVersion,
+    },
 }
 
 impl SuperblockState {
@@ -2228,7 +2293,7 @@ impl SuperblockState {
         match self {
             SuperblockState::Clean { sequence } => sequence,
             SuperblockState::Pending(pending) => pending.sequence.as_sequence(),
-            SuperblockState::PendingMigration { sequence } => sequence.as_sequence(),
+            SuperblockState::PendingMigration { sequence, .. } => sequence.as_sequence(),
         }
     }
 }
@@ -2276,6 +2341,7 @@ impl Superblock {
 
 enum DecodedSuperblock {
     Valid(Box<Superblock>),
+    LegacyV4(Box<Superblock>),
     LegacyV3(Box<Superblock>),
     UnsupportedVersion(u32),
     WrongNetwork([u8; crate::chainparams::MAGIC_SIZE]),
@@ -2530,12 +2596,7 @@ fn encode_superblock_common(
 ) -> (Sector, Sector, Sector, Sector) {
     let sequence = superblock.sequence();
     assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
-    if format_version == FormatVersion::V3 {
-        assert_eq!(superblock.utxo, UtxoCheckpoint::EMPTY);
-        assert!(!matches!(
-            superblock.state,
-            SuperblockState::PendingMigration { .. }
-        ));
+    if matches!(format_version, FormatVersion::V3 | FormatVersion::V4) {
         assert_eq!(superblock.txpos, TxposCursor::Empty);
         assert!(superblock.txpos_meta_tail.is_empty());
         assert!(superblock.txpos_dir_tail.is_empty());
@@ -2543,6 +2604,13 @@ fn encode_superblock_common(
         assert!(superblock.txpos_data_tail.partial_txs.is_empty());
         assert_eq!(superblock.txid, TxidCursor::Empty);
         assert!(superblock.txid_meta_tail.is_empty());
+    }
+    if format_version == FormatVersion::V3 {
+        assert_eq!(superblock.utxo, UtxoCheckpoint::EMPTY);
+        assert!(!matches!(
+            superblock.state,
+            SuperblockState::PendingMigration { .. }
+        ));
     }
     assert!(superblock.header_count >= 1);
     assert!(superblock.header_count <= HEADER_COUNT_MAX);
@@ -2666,15 +2734,27 @@ fn encode_superblock_common(
                 pending.staging_digest,
             )
         }
-        SuperblockState::PendingMigration { sequence } => {
-            assert_eq!(format_version, FormatVersion::V5);
+        SuperblockState::PendingMigration { sequence, from } => {
             assert!(sequence.get() < u64::MAX);
             assert!(
                 superblock.full_sectors > 0
                     || superblock.blocks.meta_full_sectors > 0
                     || superblock.filters.meta_full_sectors() > 0
             );
-            (SUPERBLOCK_FLAG_PENDING_MIGRATION, 0, 0, [0; DIGEST_SIZE])
+            let encoded_from = match format_version {
+                FormatVersion::V3 => unreachable!("v3 cannot encode PendingMigration"),
+                FormatVersion::V4 => {
+                    assert_eq!(from, LegacyFormatVersion::V3);
+                    0
+                }
+                FormatVersion::V5 => u64::from(from.as_u32()),
+            };
+            (
+                SUPERBLOCK_FLAG_PENDING_MIGRATION,
+                encoded_from,
+                0,
+                [0; DIGEST_SIZE],
+            )
         }
     };
     meta.0[44..48].copy_from_slice(&flags.to_le_bytes());
@@ -2717,6 +2797,54 @@ fn encode_superblock_common(
     (meta, tail_sector, meta_tail_sector, filter_meta_tail_sector)
 }
 
+fn encode_superblock_utxo(meta: &mut Sector, utxo: &UtxoCheckpoint) {
+    assert!(
+        meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_TXPOS_OFFSET]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_UTXO_OFFSET + 8]
+        .copy_from_slice(&utxo.coins_count.to_le_bytes());
+    let Some(grid) = &utxo.grid else {
+        assert_eq!(utxo.coins_count, 0);
+        return;
+    };
+    assert!(grid.free_set_pointers.len() <= crate::grid::FREE_SET_POINTERS_MAX);
+    meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_UTXO_OFFSET + 16]
+        .copy_from_slice(&grid.block_count_max.to_le_bytes());
+    meta.0[SUPERBLOCK_UTXO_OFFSET + 16..SUPERBLOCK_UTXO_OFFSET + 24]
+        .copy_from_slice(&grid.allocated_count.to_le_bytes());
+    if let Some(root) = grid.user_root {
+        assert!(root.address.get() <= grid.block_count_max);
+        assert!(
+            !grid
+                .free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == root.address)
+        );
+        meta.0[SUPERBLOCK_UTXO_OFFSET + 24..SUPERBLOCK_UTXO_OFFSET + 32]
+            .copy_from_slice(&root.address.get().to_le_bytes());
+        meta.0[SUPERBLOCK_UTXO_OFFSET + 32..SUPERBLOCK_UTXO_OFFSET + 64]
+            .copy_from_slice(&root.checksum);
+    }
+    let free_set_count =
+        u32::try_from(grid.free_set_pointers.len()).expect("free set pointers fit in u32");
+    meta.0[SUPERBLOCK_UTXO_OFFSET + 64..SUPERBLOCK_UTXO_OFFSET + 68]
+        .copy_from_slice(&free_set_count.to_le_bytes());
+    for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
+        assert!(pointer.address.get() <= grid.block_count_max);
+        assert!(
+            !grid.free_set_pointers[..index]
+                .iter()
+                .any(|existing| existing.address == pointer.address)
+        );
+        let offset = SUPERBLOCK_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
+        meta.0[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
+        meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
+            .copy_from_slice(&pointer.checksum);
+    }
+}
+
 fn encode_legacy_v3_superblock(
     network: crate::chainparams::Network,
     copy_index: u32,
@@ -2724,6 +2852,25 @@ fn encode_legacy_v3_superblock(
 ) -> [Sector; 4] {
     let (mut meta, tail_sector, meta_tail_sector, filter_meta_tail_sector) =
         encode_superblock_common(FormatVersion::V3, network, copy_index, superblock);
+    let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
+    meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
+    [meta, tail_sector, meta_tail_sector, filter_meta_tail_sector]
+}
+
+fn encode_legacy_v4_superblock(
+    network: crate::chainparams::Network,
+    copy_index: u32,
+    superblock: &Superblock,
+) -> [Sector; 4] {
+    let (mut meta, tail_sector, meta_tail_sector, filter_meta_tail_sector) =
+        encode_superblock_common(FormatVersion::V4, network, copy_index, superblock);
+    encode_superblock_utxo(&mut meta, &superblock.utxo);
+    assert_eq!(&meta.0[4..8], &LEGACY_V4_FORMAT_VERSION.to_le_bytes());
+    assert!(
+        meta.0[V4_SUPERBLOCK_USED_SIZE..SUPERBLOCK_BODY_SIZE]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
     let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
     meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
     [meta, tail_sector, meta_tail_sector, filter_meta_tail_sector]
@@ -2838,43 +2985,7 @@ fn encode_superblock(
         }
     });
 
-    meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_UTXO_OFFSET + 8]
-        .copy_from_slice(&superblock.utxo.coins_count.to_le_bytes());
-    if let Some(grid) = &superblock.utxo.grid {
-        meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_UTXO_OFFSET + 16]
-            .copy_from_slice(&grid.block_count_max.to_le_bytes());
-        meta.0[SUPERBLOCK_UTXO_OFFSET + 16..SUPERBLOCK_UTXO_OFFSET + 24]
-            .copy_from_slice(&grid.allocated_count.to_le_bytes());
-        if let Some(root) = grid.user_root {
-            assert!(root.address.get() <= grid.block_count_max);
-            assert!(
-                !grid
-                    .free_set_pointers
-                    .iter()
-                    .any(|pointer| pointer.address == root.address)
-            );
-            meta.0[SUPERBLOCK_UTXO_OFFSET + 24..SUPERBLOCK_UTXO_OFFSET + 32]
-                .copy_from_slice(&root.address.get().to_le_bytes());
-            meta.0[SUPERBLOCK_UTXO_OFFSET + 32..SUPERBLOCK_UTXO_OFFSET + 64]
-                .copy_from_slice(&root.checksum);
-        }
-        const { assert!(crate::grid::FREE_SET_POINTERS_MAX <= u32::MAX as usize) };
-        let free_set_count = grid.free_set_pointers.len() as u32;
-        meta.0[SUPERBLOCK_UTXO_OFFSET + 64..SUPERBLOCK_UTXO_OFFSET + 68]
-            .copy_from_slice(&free_set_count.to_le_bytes());
-        for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
-            assert!(pointer.address.get() <= grid.block_count_max);
-            assert!(
-                !grid.free_set_pointers[..index]
-                    .iter()
-                    .any(|existing| existing.address == pointer.address)
-            );
-            let offset = SUPERBLOCK_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
-            meta.0[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
-            meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
-                .copy_from_slice(&pointer.checksum);
-        }
-    }
+    encode_superblock_utxo(&mut meta, &superblock.utxo);
 
     let txpos = superblock.txpos;
     let txpos_meta_tail_count =
@@ -3000,7 +3111,7 @@ fn decode_superblock(
     )
 }
 
-fn decode_legacy_v3_superblock(
+fn decode_legacy_superblock(
     network: crate::chainparams::Network,
     expected_copy_index: u32,
     sectors: &[Sector; 4],
@@ -3056,6 +3167,15 @@ fn decode_superblock_inner(
             if !meta.0[LEGACY_SUPERBLOCK_USED_SIZE..SUPERBLOCK_BODY_SIZE]
                 .iter()
                 .all(|&byte| byte == 0)
+            {
+                return DecodedSuperblock::Corrupt;
+            }
+        }
+        FormatVersion::V4 => {
+            if meta.0[SUPERBLOCK_UTXO_OFFSET + 68..SUPERBLOCK_FREE_SET_OFFSET] != [0; 4]
+                || !meta.0[V4_SUPERBLOCK_USED_SIZE..SUPERBLOCK_BODY_SIZE]
+                    .iter()
+                    .all(|&byte| byte == 0)
             {
                 return DecodedSuperblock::Corrupt;
             }
@@ -3329,16 +3449,28 @@ fn decode_superblock_inner(
             })
         }
         SUPERBLOCK_FLAG_PENDING_MIGRATION => {
-            if version != FormatVersion::V5 {
-                return DecodedSuperblock::Corrupt;
-            }
+            let from = match version {
+                FormatVersion::V3 => return DecodedSuperblock::Corrupt,
+                FormatVersion::V4 => {
+                    if reorg_start_sector != 0 {
+                        return DecodedSuperblock::Corrupt;
+                    }
+                    LegacyFormatVersion::V3
+                }
+                FormatVersion::V5 => {
+                    let Ok(raw_from) = u32::try_from(reorg_start_sector) else {
+                        return DecodedSuperblock::Corrupt;
+                    };
+                    let Some(from) = LegacyFormatVersion::from_u32(raw_from) else {
+                        return DecodedSuperblock::Corrupt;
+                    };
+                    from
+                }
+            };
             let Some(pending_sequence) = PendingSuperblockSequence::new(sequence.get()) else {
                 return DecodedSuperblock::Corrupt;
             };
-            if reorg_start_sector != 0
-                || reorg_sector_count != 0
-                || reorg_staging_digest != [0; DIGEST_SIZE]
-            {
+            if reorg_sector_count != 0 || reorg_staging_digest != [0; DIGEST_SIZE] {
                 return DecodedSuperblock::Corrupt;
             }
             if full_sectors == 0 && meta_full_sectors == 0 && filter_meta_full_sectors == 0 {
@@ -3346,6 +3478,7 @@ fn decode_superblock_inner(
             }
             SuperblockState::PendingMigration {
                 sequence: pending_sequence,
+                from,
             }
         }
         _ => return DecodedSuperblock::Corrupt,
@@ -3385,8 +3518,8 @@ fn decode_superblock_inner(
     {
         return DecodedSuperblock::Corrupt;
     }
-    if version == FormatVersion::V3 {
-        return DecodedSuperblock::LegacyV3(Box::new(Superblock {
+    if let Some(legacy_version) = version.as_legacy() {
+        let decoded = Box::new(Superblock {
             state,
             header_count,
             full_sectors,
@@ -3418,7 +3551,11 @@ fn decode_superblock_inner(
             txpos_data_tail: TxposDataTail::empty(),
             txid: TxidCursor::Empty,
             txid_meta_tail: Vec::new(),
-        }));
+        });
+        return match legacy_version {
+            LegacyFormatVersion::V3 => DecodedSuperblock::LegacyV3(decoded),
+            LegacyFormatVersion::V4 => DecodedSuperblock::LegacyV4(decoded),
+        };
     }
 
     let [
@@ -3867,6 +4004,7 @@ fn decode_chained_sector_versioned(
     ))
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_header_sector(
     network: crate::chainparams::Network,
     expected_sector_index: u64,
@@ -3958,6 +4096,7 @@ fn encode_block_meta_sector(
     )
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_block_meta_sector(
     network: crate::chainparams::Network,
     expected_sector_index: u64,
@@ -4304,10 +4443,16 @@ fn write_superblock_copy_versioned(
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
     let start = copy_start_sector_versioned(format_version, copy_index);
-    match format_version {
-        FormatVersion::V3 => {
-            let [meta, tail, meta_tail, filter_meta_tail] =
-                encode_legacy_v3_superblock(network, copy_index, superblock);
+    match format_version.as_legacy() {
+        Some(legacy_version) => {
+            let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
+                LegacyFormatVersion::V3 => {
+                    encode_legacy_v3_superblock(network, copy_index, superblock)
+                }
+                LegacyFormatVersion::V4 => {
+                    encode_legacy_v4_superblock(network, copy_index, superblock)
+                }
+            };
             storage.write_sectors(
                 FileId::Superblock,
                 start + 1,
@@ -4315,7 +4460,7 @@ fn write_superblock_copy_versioned(
             )?;
             storage.write_sectors(FileId::Superblock, start, &[meta])?;
         }
-        FormatVersion::V5 => {
+        None => {
             let [
                 meta,
                 tail,
@@ -4422,15 +4567,20 @@ fn read_superblock_copy(
     }
 }
 
-fn read_legacy_v3_superblock_copy(
+fn read_legacy_superblock_copy(
     storage: &dyn Storage,
     network: crate::chainparams::Network,
     copy_index: u32,
 ) -> Result<DecodedSuperblock, StorageError> {
+    const {
+        assert!(FormatVersion::V3.copy_sectors() == LEGACY_SUPERBLOCK_COPY_SECTORS);
+        assert!(FormatVersion::V4.copy_sectors() == LEGACY_SUPERBLOCK_COPY_SECTORS);
+    };
+    assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
     let mut sectors = [Sector::ZERO; 4];
-    let start = copy_start_sector_versioned(FormatVersion::V3, copy_index);
+    let start = u64::from(copy_index) * LEGACY_SUPERBLOCK_COPY_SECTORS;
     match storage.read_sectors(FileId::Superblock, start, &mut sectors) {
-        Ok(()) => Ok(decode_legacy_v3_superblock(network, copy_index, &sectors)),
+        Ok(()) => Ok(decode_legacy_superblock(network, copy_index, &sectors)),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
             Ok(DecodedSuperblock::Corrupt)
         }
@@ -4847,58 +4997,127 @@ impl LegacyV3Store {
         outcome: V3MigrationOutcome,
     ) -> Result<HeaderStore, OpenError> {
         assert!(matches!(self.active.state, SuperblockState::Clean { .. }));
-        let (mut new_blocks, new_block_meta_tail, new_utxo, reset_blocks) = match outcome {
+        let blocks_plan = match outcome {
             V3MigrationOutcome::KeepBlocks { coins_count, grid } => {
                 assert!(self.active.blocks.height > 0);
                 assert!(coins_count <= self.active.blocks.next_out_num);
-                (
-                    self.active.blocks,
-                    self.active.block_meta_tail.clone(),
-                    UtxoCheckpoint {
-                        coins_count,
-                        grid: Some(grid),
-                    },
-                    false,
-                )
+                MigrationBlocks::KeepWithUtxo(UtxoCheckpoint {
+                    coins_count,
+                    grid: Some(grid),
+                })
             }
             V3MigrationOutcome::ResetBlocks => {
                 if self.storage.file_bytes(FileId::UtxoGrid)? != 0 {
                     self.storage.truncate_sectors(FileId::UtxoGrid, 0)?;
                     self.storage.sync(FileId::UtxoGrid)?;
                 }
-                (BlockCursor::EMPTY, Vec::new(), UtxoCheckpoint::EMPTY, true)
+                MigrationBlocks::Reset
             }
         };
+        finish_migration_to_v5(
+            LegacyFormatVersion::V3,
+            self.storage,
+            self.network,
+            self.active,
+            blocks_plan,
+            self.segment_sectors_max,
+        )
+    }
+}
 
-        let headers_sectors = self.active.full_sectors;
-        let block_meta_sectors = new_blocks.meta_full_sectors;
-        let filter_meta_sectors = self.active.filters.meta_full_sectors();
-        let total_staged_sectors = headers_sectors
-            .checked_add(block_meta_sectors)
-            .and_then(|count| count.checked_add(filter_meta_sectors))
-            .ok_or(OpenError::Corrupt(CorruptReason::ReorgStaging))?;
+#[derive(Debug)]
+pub(crate) struct LegacyV4Store {
+    storage: Box<dyn Storage>,
+    network: crate::chainparams::Network,
+    active: Superblock,
+    segment_sectors_max: u32,
+}
 
-        let (
-            final_superblock,
-            sector_digests,
-            block_meta_sector_digests,
-            filter_meta_sector_digests,
-        ) = if total_staged_sectors == 0 {
-            let next_sequence = self.active.sequence().next()?;
+impl LegacyV4Store {
+    pub(crate) fn blocks_height(&self) -> usize {
+        assert!(self.active.blocks.height < self.active.header_count);
+        usize::try_from(self.active.blocks.height).expect("blocks height fits in usize")
+    }
+
+    pub(crate) fn storage(&self) -> &dyn Storage {
+        self.storage.as_ref()
+    }
+
+    pub(crate) fn utxo_checkpoint(&self) -> &UtxoCheckpoint {
+        &self.active.utxo
+    }
+
+    pub(crate) fn finish_migration(self) -> Result<HeaderStore, OpenError> {
+        assert!(matches!(self.active.state, SuperblockState::Clean { .. }));
+        finish_migration_to_v5(
+            LegacyFormatVersion::V4,
+            self.storage,
+            self.network,
+            self.active,
+            MigrationBlocks::Preserve,
+            self.segment_sectors_max,
+        )
+    }
+}
+
+enum MigrationBlocks {
+    Preserve,
+    KeepWithUtxo(UtxoCheckpoint),
+    Reset,
+}
+
+fn finish_migration_to_v5(
+    source_version: LegacyFormatVersion,
+    mut storage: Box<dyn Storage>,
+    network: crate::chainparams::Network,
+    active: Superblock,
+    blocks_plan: MigrationBlocks,
+    segment_sectors_max: u32,
+) -> Result<HeaderStore, OpenError> {
+    assert!(matches!(active.state, SuperblockState::Clean { .. }));
+    assert!(segment_sectors_max >= 1);
+    assert_eq!(active.txpos, TxposCursor::Empty);
+    assert_eq!(active.txid, TxidCursor::Empty);
+    let active_sequence = active.sequence();
+    let (mut new_blocks, new_block_meta_tail, new_utxo, reset_blocks) = match blocks_plan {
+        MigrationBlocks::Preserve => {
+            assert_eq!(source_version, LegacyFormatVersion::V4);
+            (active.blocks, active.block_meta_tail, active.utxo, false)
+        }
+        MigrationBlocks::KeepWithUtxo(utxo) => {
+            assert_eq!(source_version, LegacyFormatVersion::V3);
+            (active.blocks, active.block_meta_tail, utxo, false)
+        }
+        MigrationBlocks::Reset => {
+            assert_eq!(source_version, LegacyFormatVersion::V3);
+            (BlockCursor::EMPTY, Vec::new(), UtxoCheckpoint::EMPTY, true)
+        }
+    };
+    let headers_sectors = active.full_sectors;
+    let block_meta_sectors = new_blocks.meta_full_sectors;
+    let filter_meta_sectors = active.filters.meta_full_sectors();
+    let total_staged_sectors = headers_sectors
+        .checked_add(block_meta_sectors)
+        .and_then(|count| count.checked_add(filter_meta_sectors))
+        .ok_or(OpenError::Corrupt(CorruptReason::ReorgStaging))?;
+
+    let (final_superblock, sector_digests, block_meta_sector_digests, filter_meta_sector_digests) =
+        if total_staged_sectors == 0 {
+            let next_sequence = active_sequence.next()?;
             let v5 = Superblock {
                 state: SuperblockState::Clean {
                     sequence: next_sequence,
                 },
-                header_count: self.active.header_count,
+                header_count: active.header_count,
                 full_sectors: 0,
                 last_sector_digest: [0; DIGEST_SIZE],
-                tip_hash: self.active.tip_hash,
-                tip_work: self.active.tip_work,
-                tail: self.active.tail.clone(),
+                tip_hash: active.tip_hash,
+                tip_work: active.tip_work,
+                tail: active.tail,
                 blocks: new_blocks,
                 block_meta_tail: new_block_meta_tail,
-                filters: self.active.filters,
-                filter_meta_tail: self.active.filter_meta_tail.clone(),
+                filters: active.filters,
+                filter_meta_tail: active.filter_meta_tail,
                 utxo: new_utxo,
                 txpos: TxposCursor::Empty,
                 txpos_meta_tail: Vec::new(),
@@ -4907,49 +5126,54 @@ impl LegacyV3Store {
                 txid: TxidCursor::Empty,
                 txid_meta_tail: Vec::new(),
             };
-            write_superblock_slot(self.storage.as_mut(), self.network, &v5)?;
+            write_superblock_slot(storage.as_mut(), network, &v5)?;
             (v5, Vec::new(), Vec::new(), Vec::new())
         } else {
-            let pending_sequence = self.active.sequence().next_pending()?;
+            let pending_sequence = active_sequence.next_pending()?;
             let mut reorg_offset = 0u64;
-            let (header_digests, new_header_last_digest) = stage_v4_header_sectors(
-                self.storage.as_mut(),
-                self.network,
+            let (header_digests, new_header_last_digest) = stage_migrated_header_sectors(
+                source_version,
+                storage.as_mut(),
+                network,
                 headers_sectors,
-                self.active.last_sector_digest,
+                active.last_sector_digest,
                 reorg_offset,
             )?;
             reorg_offset = reorg_offset
                 .checked_add(headers_sectors)
                 .expect("migration reorg offset fits in u64");
 
-            let (block_meta_digests, new_block_meta_last_digest) = stage_v4_block_meta_sectors(
-                self.storage.as_mut(),
-                self.network,
-                block_meta_sectors,
-                new_blocks.meta_last_digest,
-                reorg_offset,
-            )?;
+            let (block_meta_digests, new_block_meta_last_digest) =
+                stage_migrated_block_meta_sectors(
+                    source_version,
+                    storage.as_mut(),
+                    network,
+                    block_meta_sectors,
+                    new_blocks.meta_last_digest,
+                    reorg_offset,
+                )?;
             reorg_offset = reorg_offset
                 .checked_add(block_meta_sectors)
                 .expect("migration reorg offset fits in u64");
             new_blocks.meta_last_digest = new_block_meta_last_digest;
 
-            let (filter_meta_digests, new_filter_meta_last_digest) = stage_v4_filter_meta_sectors(
-                self.storage.as_mut(),
-                self.network,
-                filter_meta_sectors,
-                self.active.filters.meta_last_digest(),
-                reorg_offset,
-            )?;
+            let (filter_meta_digests, new_filter_meta_last_digest) =
+                stage_migrated_filter_meta_sectors(
+                    source_version,
+                    storage.as_mut(),
+                    network,
+                    filter_meta_sectors,
+                    active.filters.meta_last_digest(),
+                    reorg_offset,
+                )?;
             reorg_offset = reorg_offset
                 .checked_add(filter_meta_sectors)
                 .expect("migration reorg offset fits in u64");
             assert_eq!(reorg_offset, total_staged_sectors);
 
-            self.storage.sync(FileId::Reorg)?;
+            storage.sync(FileId::Reorg)?;
 
-            let new_filters = match self.active.filters {
+            let new_filters = match active.filters {
                 FilterCursor::Empty => {
                     assert_eq!(new_filter_meta_last_digest, [0; DIGEST_SIZE]);
                     FilterCursor::Empty
@@ -4963,17 +5187,18 @@ impl LegacyV3Store {
             let mut migrated = Superblock {
                 state: SuperblockState::PendingMigration {
                     sequence: pending_sequence,
+                    from: source_version,
                 },
-                header_count: self.active.header_count,
+                header_count: active.header_count,
                 full_sectors: headers_sectors,
                 last_sector_digest: new_header_last_digest,
-                tip_hash: self.active.tip_hash,
-                tip_work: self.active.tip_work,
-                tail: self.active.tail.clone(),
+                tip_hash: active.tip_hash,
+                tip_work: active.tip_work,
+                tail: active.tail,
                 blocks: new_blocks,
                 block_meta_tail: new_block_meta_tail,
                 filters: new_filters,
-                filter_meta_tail: self.active.filter_meta_tail.clone(),
+                filter_meta_tail: active.filter_meta_tail,
                 utxo: new_utxo,
                 txpos: TxposCursor::Empty,
                 txpos_meta_tail: Vec::new(),
@@ -4982,12 +5207,14 @@ impl LegacyV3Store {
                 txid: TxidCursor::Empty,
                 txid_meta_tail: Vec::new(),
             };
-            write_superblock_slot(self.storage.as_mut(), self.network, &migrated)?;
-            replay_pending_migration(
-                self.storage.as_mut(),
-                self.network,
+            write_superblock_slot(storage.as_mut(), network, &migrated)?;
+            replay_pending_migration_versioned(
+                MigrationTarget::V5,
+                storage.as_mut(),
+                network,
                 &mut migrated,
                 pending_sequence,
+                source_version,
             )?;
             (
                 migrated,
@@ -4997,54 +5224,56 @@ impl LegacyV3Store {
             )
         };
 
-        if reset_blocks {
-            if self.storage.file_bytes(FileId::BlockMeta)? != 0 {
-                self.storage.truncate_sectors(FileId::BlockMeta, 0)?;
-                self.storage.sync(FileId::BlockMeta)?;
-            }
-            truncate_segment_tail_if_ahead(self.storage.as_mut(), SegmentKind::Block, 0, 0)?;
-            truncate_segment_tail_if_ahead(self.storage.as_mut(), SegmentKind::Undo, 0, 0)?;
-            self.storage.remove_segments_above(SegmentKind::Block, 0)?;
-            self.storage.remove_segments_above(SegmentKind::Undo, 0)?;
+    if reset_blocks {
+        if storage.file_bytes(FileId::BlockMeta)? != 0 {
+            storage.truncate_sectors(FileId::BlockMeta, 0)?;
+            storage.sync(FileId::BlockMeta)?;
         }
-
-        assert!(matches!(
-            final_superblock.state,
-            SuperblockState::Clean { .. }
-        ));
-        let staged = StagedBlocks::from_storage(self.storage.as_ref(), final_superblock.blocks)?;
-        Ok(HeaderStore {
-            storage: self.storage,
-            network: self.network,
-            sequence: final_superblock.sequence(),
-            header_count: final_superblock.header_count,
-            tip_hash: final_superblock.tip_hash,
-            tip_work: final_superblock.tip_work,
-            sector_digests,
-            header_tail: final_superblock.tail,
-            blocks: final_superblock.blocks,
-            block_meta_sector_digests,
-            block_meta_tail: final_superblock.block_meta_tail,
-            filters: final_superblock.filters,
-            filter_meta_sector_digests,
-            filter_meta_tail: final_superblock.filter_meta_tail,
-            utxo: final_superblock.utxo,
-            txpos: final_superblock.txpos,
-            txpos_meta_sector_digests: Vec::new(),
-            txpos_meta_tail: final_superblock.txpos_meta_tail,
-            txpos_dir_sector_digests: Vec::new(),
-            txpos_dir_tail: final_superblock.txpos_dir_tail,
-            txpos_data_sector_digests: Vec::new(),
-            txpos_data_tail: final_superblock.txpos_data_tail,
-            txid: final_superblock.txid,
-            txid_meta_sector_digests: Vec::new(),
-            txid_meta_tail: final_superblock.txid_meta_tail,
-            txid_lsm: None,
-            staged,
-            segment_sectors_max: self.segment_sectors_max,
-            needs_recovery: false,
-        })
+        truncate_segment_tail_if_ahead(storage.as_mut(), SegmentKind::Block, 0, 0)?;
+        truncate_segment_tail_if_ahead(storage.as_mut(), SegmentKind::Undo, 0, 0)?;
+        storage.remove_segments_above(SegmentKind::Block, 0)?;
+        storage.remove_segments_above(SegmentKind::Undo, 0)?;
     }
+
+    let tx_indexes =
+        HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &final_superblock)?;
+
+    assert!(matches!(
+        final_superblock.state,
+        SuperblockState::Clean { .. }
+    ));
+    let staged = StagedBlocks::from_storage(storage.as_ref(), final_superblock.blocks)?;
+    Ok(HeaderStore {
+        storage,
+        network,
+        sequence: final_superblock.sequence(),
+        header_count: final_superblock.header_count,
+        tip_hash: final_superblock.tip_hash,
+        tip_work: final_superblock.tip_work,
+        sector_digests,
+        header_tail: final_superblock.tail,
+        blocks: final_superblock.blocks,
+        block_meta_sector_digests,
+        block_meta_tail: final_superblock.block_meta_tail,
+        filters: final_superblock.filters,
+        filter_meta_sector_digests,
+        filter_meta_tail: final_superblock.filter_meta_tail,
+        utxo: final_superblock.utxo,
+        txpos: final_superblock.txpos,
+        txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
+        txpos_meta_tail: final_superblock.txpos_meta_tail,
+        txpos_dir_sector_digests: tx_indexes.txpos_dir_sector_digests,
+        txpos_dir_tail: final_superblock.txpos_dir_tail,
+        txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
+        txpos_data_tail: final_superblock.txpos_data_tail,
+        txid: final_superblock.txid,
+        txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
+        txid_meta_tail: final_superblock.txid_meta_tail,
+        txid_lsm: tx_indexes.txid_lsm,
+        staged,
+        segment_sectors_max,
+        needs_recovery: false,
+    })
 }
 
 #[derive(Debug)]
@@ -5052,10 +5281,14 @@ pub(crate) enum OpenedStore {
     Ready {
         store: Box<HeaderStore>,
         loaded: LoadedHeaders,
-        recovered_migration: bool,
+        recovered_migration: Option<LegacyFormatVersion>,
     },
     LegacyV3 {
         store: Box<LegacyV3Store>,
+        loaded: LoadedHeaders,
+    },
+    LegacyV4 {
+        store: Box<LegacyV4Store>,
         loaded: LoadedHeaders,
     },
 }
@@ -5379,10 +5612,14 @@ impl HeaderStore {
                 if store.blocks_height() != 0 {
                     return Err(OpenError::UnsupportedFormatVersion {
                         expected: FORMAT_VERSION,
-                        found: LEGACY_FORMAT_VERSION,
+                        found: LEGACY_V3_FORMAT_VERSION,
                     });
                 }
                 let migrated = store.finish_migration(V3MigrationOutcome::ResetBlocks)?;
+                Ok((migrated, loaded))
+            }
+            OpenedStore::LegacyV4 { store, loaded } => {
+                let migrated = store.finish_migration()?;
                 Ok((migrated, loaded))
             }
         }
@@ -5571,13 +5808,16 @@ impl HeaderStore {
     ) -> Result<OpenedStore, OpenError> {
         assert!(segment_sectors_max >= 1);
         let mut v5_copies: [Option<Superblock>; SUPERBLOCK_COPIES_COUNT] = [None, None, None, None];
+        let mut v4_copies: [Option<Superblock>; SUPERBLOCK_COPIES_COUNT] = [None, None, None, None];
         let mut v3_copies: [Option<Superblock>; SUPERBLOCK_COPIES_COUNT] = [None, None, None, None];
         let mut unsupported_version = None;
         let mut wrong_network = None;
         for copy_index in 0..SUPERBLOCK_COPIES_COUNT {
             match read_superblock_copy(storage.as_ref(), network, copy_index as u32)? {
                 DecodedSuperblock::Valid(superblock) => v5_copies[copy_index] = Some(*superblock),
-                DecodedSuperblock::LegacyV3(_) | DecodedSuperblock::Corrupt => {}
+                DecodedSuperblock::LegacyV4(_)
+                | DecodedSuperblock::LegacyV3(_)
+                | DecodedSuperblock::Corrupt => {}
                 DecodedSuperblock::UnsupportedVersion(found) => {
                     unsupported_version.get_or_insert(found);
                 }
@@ -5587,7 +5827,10 @@ impl HeaderStore {
                     }
                 }
             }
-            match read_legacy_v3_superblock_copy(storage.as_ref(), network, copy_index as u32)? {
+            match read_legacy_superblock_copy(storage.as_ref(), network, copy_index as u32)? {
+                DecodedSuperblock::LegacyV4(superblock) => {
+                    v4_copies[copy_index] = Some(*superblock)
+                }
                 DecodedSuperblock::LegacyV3(superblock) => {
                     v3_copies[copy_index] = Some(*superblock)
                 }
@@ -5604,10 +5847,22 @@ impl HeaderStore {
         }
 
         if let Some(best_v5_sequence) = v5_copies.iter().flatten().map(Superblock::sequence).max()
+            && (v4_copies
+                .iter()
+                .flatten()
+                .any(|v4| v4.sequence() >= best_v5_sequence)
+                || v3_copies
+                    .iter()
+                    .flatten()
+                    .any(|v3| v3.sequence() >= best_v5_sequence))
+        {
+            return Err(OpenError::Corrupt(CorruptReason::Superblock));
+        }
+        if let Some(best_v4_sequence) = v4_copies.iter().flatten().map(Superblock::sequence).max()
             && v3_copies
                 .iter()
                 .flatten()
-                .any(|v3| v3.sequence() >= best_v5_sequence)
+                .any(|v3| v3.sequence() >= best_v4_sequence)
         {
             return Err(OpenError::Corrupt(CorruptReason::Superblock));
         }
@@ -5616,7 +5871,7 @@ impl HeaderStore {
             select_active_superblock(FormatVersion::V5, storage.as_mut(), network, &v5_copies)?
         {
             let recovered_migration = match active.state {
-                SuperblockState::Clean { .. } => false,
+                SuperblockState::Clean { .. } => None,
                 SuperblockState::Pending(pending) => {
                     replay_pending_reorg_versioned(
                         FormatVersion::V5,
@@ -5625,11 +5880,18 @@ impl HeaderStore {
                         &mut active,
                         pending,
                     )?;
-                    false
+                    None
                 }
-                SuperblockState::PendingMigration { sequence } => {
-                    replay_pending_migration(storage.as_mut(), network, &mut active, sequence)?;
-                    true
+                SuperblockState::PendingMigration { sequence, from } => {
+                    replay_pending_migration_versioned(
+                        MigrationTarget::V5,
+                        storage.as_mut(),
+                        network,
+                        &mut active,
+                        sequence,
+                        from,
+                    )?;
+                    Some(from)
                 }
             };
             let verified =
@@ -5675,17 +5937,65 @@ impl HeaderStore {
             });
         }
 
+        if let Some(mut active_v4) =
+            select_active_superblock(FormatVersion::V4, storage.as_mut(), network, &v4_copies)?
+        {
+            match active_v4.state {
+                SuperblockState::Clean { .. } => {}
+                SuperblockState::Pending(pending) => {
+                    replay_pending_reorg_versioned(
+                        FormatVersion::V4,
+                        storage.as_mut(),
+                        network,
+                        &mut active_v4,
+                        pending,
+                    )?;
+                }
+                SuperblockState::PendingMigration { sequence, from } => {
+                    replay_pending_migration_versioned(
+                        MigrationTarget::V4,
+                        storage.as_mut(),
+                        network,
+                        &mut active_v4,
+                        sequence,
+                        from,
+                    )?;
+                }
+            }
+            let verified = load_verified_store_files(
+                FormatVersion::V4,
+                storage.as_mut(),
+                network,
+                &active_v4,
+            )?;
+            return Ok(OpenedStore::LegacyV4 {
+                store: Box::new(LegacyV4Store {
+                    storage,
+                    network,
+                    active: active_v4,
+                    segment_sectors_max,
+                }),
+                loaded: verified.loaded,
+            });
+        }
+
         if let Some(mut active_v3) =
             select_active_superblock(FormatVersion::V3, storage.as_mut(), network, &v3_copies)?
         {
-            if let SuperblockState::Pending(pending) = active_v3.state {
-                replay_pending_reorg_versioned(
-                    FormatVersion::V3,
-                    storage.as_mut(),
-                    network,
-                    &mut active_v3,
-                    pending,
-                )?;
+            match active_v3.state {
+                SuperblockState::Clean { .. } => {}
+                SuperblockState::Pending(pending) => {
+                    replay_pending_reorg_versioned(
+                        FormatVersion::V3,
+                        storage.as_mut(),
+                        network,
+                        &mut active_v3,
+                        pending,
+                    )?;
+                }
+                SuperblockState::PendingMigration { .. } => {
+                    unreachable!("v3 superblock cannot decode PendingMigration")
+                }
             }
             let verified = load_verified_store_files(
                 FormatVersion::V3,
@@ -5707,7 +6017,8 @@ impl HeaderStore {
 
         if let Some(found) = unsupported_version {
             assert_ne!(found, FORMAT_VERSION);
-            assert_ne!(found, LEGACY_FORMAT_VERSION);
+            assert_ne!(found, LEGACY_V4_FORMAT_VERSION);
+            assert_ne!(found, LEGACY_V3_FORMAT_VERSION);
             return Err(OpenError::UnsupportedFormatVersion {
                 expected: FORMAT_VERSION,
                 found,
@@ -5816,7 +6127,7 @@ impl HeaderStore {
         Ok(OpenedStore::Ready {
             store: Box::new(store),
             loaded: verified.loaded,
-            recovered_migration: false,
+            recovered_migration: None,
         })
     }
 
@@ -9379,11 +9690,11 @@ fn replay_pending_reorg_versioned(
     Ok(())
 }
 
-fn stage_v4_chained_sectors(
+fn stage_migrated_chained_sectors(
     storage: &mut dyn Storage,
     source: FileId,
     sector_count: u64,
-    expected_v3_last_digest: [u8; DIGEST_SIZE],
+    expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
     corrupt_reason: CorruptReason,
     mut reencode_sector: impl FnMut(
@@ -9396,7 +9707,7 @@ fn stage_v4_chained_sectors(
     assert_ne!(source, FileId::Reorg);
     assert!(reorg_start_sector.checked_add(sector_count).is_some());
     if sector_count == 0 {
-        assert_eq!(expected_v3_last_digest, [0; DIGEST_SIZE]);
+        assert_eq!(expected_source_last_digest, [0; DIGEST_SIZE]);
         return Ok((Vec::new(), [0; DIGEST_SIZE]));
     }
     let count_usize =
@@ -9405,8 +9716,8 @@ fn stage_v4_chained_sectors(
     let buffer_sectors = reorg_replay_chunk_sectors(sector_count);
     let mut read_buf = vec![Sector::ZERO; buffer_sectors];
     let mut write_buf = vec![Sector::ZERO; buffer_sectors];
-    let mut v3_prev_digest = [0; DIGEST_SIZE];
-    let mut v4_prev_digest = [0; DIGEST_SIZE];
+    let mut source_prev_digest = [0; DIGEST_SIZE];
+    let mut v5_prev_digest = [0; DIGEST_SIZE];
     for sector_offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
         let chunk_sectors = reorg_replay_chunk_sectors(sector_count - sector_offset);
         let read_slice = &mut read_buf[..chunk_sectors];
@@ -9415,15 +9726,15 @@ fn stage_v4_chained_sectors(
         for (index, (src, dst)) in read_slice.iter().zip(write_slice.iter_mut()).enumerate() {
             let index_u64 = u64::try_from(index).expect("chunk index fits in u64");
             let sector_index = sector_offset + index_u64;
-            let Some((v3_digest, encoded, v4_digest)) =
-                reencode_sector(sector_index, v3_prev_digest, v4_prev_digest, src)
+            let Some((source_digest, encoded, v5_digest)) =
+                reencode_sector(sector_index, source_prev_digest, v5_prev_digest, src)
             else {
                 return Err(OpenError::Corrupt(corrupt_reason));
             };
             *dst = encoded;
-            new_digests.push(v4_digest);
-            v3_prev_digest = v3_digest;
-            v4_prev_digest = v4_digest;
+            new_digests.push(v5_digest);
+            source_prev_digest = source_digest;
+            v5_prev_digest = v5_digest;
         }
         storage.write_sectors(
             FileId::Reorg,
@@ -9431,105 +9742,108 @@ fn stage_v4_chained_sectors(
             write_slice,
         )?;
     }
-    if v3_prev_digest != expected_v3_last_digest {
+    if source_prev_digest != expected_source_last_digest {
         return Err(OpenError::Corrupt(corrupt_reason));
     }
     assert_eq!(new_digests.len(), count_usize);
-    Ok((new_digests, v4_prev_digest))
+    Ok((new_digests, v5_prev_digest))
 }
 
-fn stage_v4_header_sectors(
+fn stage_migrated_header_sectors(
+    source_version: LegacyFormatVersion,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
     sector_count: u64,
-    expected_v3_last_digest: [u8; DIGEST_SIZE],
+    expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
     let mut scratch = Vec::with_capacity(HEADERS_PER_SECTOR);
-    stage_v4_chained_sectors(
+    stage_migrated_chained_sectors(
         storage,
         FileId::Headers,
         sector_count,
-        expected_v3_last_digest,
+        expected_source_last_digest,
         reorg_start_sector,
         CorruptReason::HeaderSector,
-        |sector_index, v3_prev, v4_prev, sector| {
+        |sector_index, source_prev, v5_prev, sector| {
             scratch.clear();
-            let v3_digest = decode_header_sector_versioned(
-                FormatVersion::V3,
+            let source_digest = decode_header_sector_versioned(
+                source_version.as_format_version(),
                 network,
                 sector_index,
-                v3_prev,
+                source_prev,
                 sector,
                 &mut scratch,
             )?;
-            let (encoded, v4_digest) =
-                encode_header_sector(network, sector_index, v4_prev, &scratch);
-            Some((v3_digest, encoded, v4_digest))
+            let (encoded, v5_digest) =
+                encode_header_sector(network, sector_index, v5_prev, &scratch);
+            Some((source_digest, encoded, v5_digest))
         },
     )
 }
 
-fn stage_v4_block_meta_sectors(
+fn stage_migrated_block_meta_sectors(
+    source_version: LegacyFormatVersion,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
     sector_count: u64,
-    expected_v3_last_digest: [u8; DIGEST_SIZE],
+    expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
     let mut scratch = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
-    stage_v4_chained_sectors(
+    stage_migrated_chained_sectors(
         storage,
         FileId::BlockMeta,
         sector_count,
-        expected_v3_last_digest,
+        expected_source_last_digest,
         reorg_start_sector,
         CorruptReason::BlockMetaSector,
-        |sector_index, v3_prev, v4_prev, sector| {
+        |sector_index, source_prev, v5_prev, sector| {
             scratch.clear();
-            let v3_digest = decode_block_meta_sector_versioned(
-                FormatVersion::V3,
+            let source_digest = decode_block_meta_sector_versioned(
+                source_version.as_format_version(),
                 network,
                 sector_index,
-                v3_prev,
+                source_prev,
                 sector,
                 &mut scratch,
             )?;
-            let (encoded, v4_digest) =
-                encode_block_meta_sector(network, sector_index, v4_prev, &scratch);
-            Some((v3_digest, encoded, v4_digest))
+            let (encoded, v5_digest) =
+                encode_block_meta_sector(network, sector_index, v5_prev, &scratch);
+            Some((source_digest, encoded, v5_digest))
         },
     )
 }
 
-fn stage_v4_filter_meta_sectors(
+fn stage_migrated_filter_meta_sectors(
+    source_version: LegacyFormatVersion,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
     sector_count: u64,
-    expected_v3_last_digest: [u8; DIGEST_SIZE],
+    expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
     let mut scratch = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
-    stage_v4_chained_sectors(
+    stage_migrated_chained_sectors(
         storage,
         FileId::FilterMeta,
         sector_count,
-        expected_v3_last_digest,
+        expected_source_last_digest,
         reorg_start_sector,
         CorruptReason::FilterMetaSector,
-        |sector_index, v3_prev, v4_prev, sector| {
+        |sector_index, source_prev, v5_prev, sector| {
             scratch.clear();
-            let v3_digest = decode_filter_meta_sector_versioned(
-                FormatVersion::V3,
+            let source_digest = decode_filter_meta_sector_versioned(
+                source_version.as_format_version(),
                 network,
                 sector_index,
-                v3_prev,
+                source_prev,
                 sector,
                 &mut scratch,
             )?;
-            let (encoded, v4_digest) =
-                encode_filter_meta_sector(network, sector_index, v4_prev, &scratch);
-            Some((v3_digest, encoded, v4_digest))
+            let (encoded, v5_digest) =
+                encode_filter_meta_sector(network, sector_index, v5_prev, &scratch);
+            Some((source_digest, encoded, v5_digest))
         },
     )
 }
@@ -9607,16 +9921,21 @@ fn copy_migration_stream(
     Ok(())
 }
 
-fn replay_pending_migration(
+fn replay_pending_migration_versioned(
+    target: MigrationTarget,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
     active: &mut Superblock,
     pending_sequence: PendingSuperblockSequence,
+    from: LegacyFormatVersion,
 ) -> Result<(), OpenError> {
+    let target_version = target.as_format_version();
+    assert!(from.as_u32() < target_version.as_u32());
     assert_eq!(
         active.state,
         SuperblockState::PendingMigration {
-            sequence: pending_sequence
+            sequence: pending_sequence,
+            from,
         }
     );
     let headers_sectors = active.full_sectors;
@@ -9652,7 +9971,8 @@ fn replay_pending_migration(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_headers.clear();
-            decode_header_sector(
+            decode_header_sector_versioned(
+                target_version,
                 network,
                 sector_index,
                 prev_digest,
@@ -9669,7 +9989,8 @@ fn replay_pending_migration(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_block_metas.clear();
-            decode_block_meta_sector(
+            decode_block_meta_sector_versioned(
+                target_version,
                 network,
                 sector_index,
                 prev_digest,
@@ -9686,7 +10007,8 @@ fn replay_pending_migration(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_filter_metas.clear();
-            decode_filter_meta_sector(
+            decode_filter_meta_sector_versioned(
+                target_version,
                 network,
                 sector_index,
                 prev_digest,
@@ -9705,7 +10027,8 @@ fn replay_pending_migration(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_headers.clear();
-            decode_header_sector(
+            decode_header_sector_versioned(
+                target_version,
                 network,
                 sector_index,
                 prev_digest,
@@ -9723,7 +10046,8 @@ fn replay_pending_migration(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_block_metas.clear();
-            decode_block_meta_sector(
+            decode_block_meta_sector_versioned(
+                target_version,
                 network,
                 sector_index,
                 prev_digest,
@@ -9741,7 +10065,8 @@ fn replay_pending_migration(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_filter_metas.clear();
-            decode_filter_meta_sector(
+            decode_filter_meta_sector_versioned(
+                target_version,
                 network,
                 sector_index,
                 prev_digest,
@@ -9754,7 +10079,7 @@ fn replay_pending_migration(
     active.state = SuperblockState::Clean {
         sequence: pending_sequence.next_clean(),
     };
-    write_superblock_slot(storage, network, active)?;
+    write_superblock_slot_versioned(target_version, storage, network, active)?;
     storage.truncate_sectors(FileId::Reorg, 0)?;
     storage.sync(FileId::Reorg)?;
     assert!(matches!(active.state, SuperblockState::Clean { .. }));
@@ -9962,7 +10287,7 @@ pub(crate) mod test_support {
             self.fail_at = None;
         }
 
-        pub(super) fn durable_bytes(&self, file: super::FileId) -> &[u8] {
+        pub(crate) fn durable_bytes(&self, file: super::FileId) -> &[u8] {
             self.file_opt(file)
                 .map_or(&[], |sim| sim.durable.as_slice())
         }
@@ -10324,7 +10649,8 @@ pub(crate) mod test_support {
         }
     }
 
-    fn rewrite_chained_file_v5_to_v3(
+    fn rewrite_chained_file_v5_to_legacy(
+        target: super::LegacyFormatVersion,
         disk: &mut SimDisk,
         file: super::FileId,
         layout: super::ChainedSectorLayout,
@@ -10335,7 +10661,7 @@ pub(crate) mod test_support {
         let sector_count = bytes.len() / super::SECTOR_SIZE;
         let mut digests = Vec::with_capacity(sector_count);
         let mut prev_v5 = [0u8; super::DIGEST_SIZE];
-        let mut prev_v3 = [0u8; super::DIGEST_SIZE];
+        let mut prev_legacy = [0u8; super::DIGEST_SIZE];
         for sector_index in 0..sector_count {
             let start = sector_index * super::SECTOR_SIZE;
             let mut sector = super::Sector::ZERO;
@@ -10352,45 +10678,51 @@ pub(crate) mod test_support {
             )
             .expect("valid v5 chained sector");
             let payload_copy = payload.to_vec();
-            let (v3_sector, v3_digest) = super::encode_chained_sector_versioned(
-                super::FormatVersion::V3,
+            let (legacy_sector, legacy_digest) = super::encode_chained_sector_versioned(
+                target.as_format_version(),
                 layout,
                 network,
                 sector_index as u64,
-                prev_v3,
+                prev_legacy,
                 |out| out.copy_from_slice(&payload_copy),
             );
-            bytes[start..start + super::SECTOR_SIZE].copy_from_slice(v3_sector.as_bytes());
-            digests.push(v3_digest);
+            bytes[start..start + super::SECTOR_SIZE].copy_from_slice(legacy_sector.as_bytes());
+            digests.push(legacy_digest);
             prev_v5 = v5_digest;
-            prev_v3 = v3_digest;
+            prev_legacy = legacy_digest;
         }
         digests
     }
 
-    pub(crate) fn downgrade_sim_disk_to_v3(
+    fn downgrade_sim_disk_to_legacy(
+        target: super::LegacyFormatVersion,
         disk: &mut SimDisk,
         network: crate::chainparams::Network,
     ) {
-        disk.durable_bytes_mut(super::FileId::UtxoGrid).clear();
+        if target == super::LegacyFormatVersion::V3 {
+            disk.durable_bytes_mut(super::FileId::UtxoGrid).clear();
+        }
         disk.durable_bytes_mut(super::FileId::TxposMeta).clear();
         disk.durable_bytes_mut(super::FileId::TxposDir).clear();
         disk.durable_bytes_mut(super::FileId::TxposData).clear();
         disk.durable_bytes_mut(super::FileId::TxidMeta).clear();
         disk.durable_bytes_mut(super::FileId::TxidGrid).clear();
-        let header_digests = rewrite_chained_file_v5_to_v3(
+        let header_digests = rewrite_chained_file_v5_to_legacy(
+            target,
             disk,
             super::FileId::Headers,
             super::HEADER_SECTOR_LAYOUT,
             network,
         );
-        let block_meta_digests = rewrite_chained_file_v5_to_v3(
+        let block_meta_digests = rewrite_chained_file_v5_to_legacy(
+            target,
             disk,
             super::FileId::BlockMeta,
             super::BLOCK_META_SECTOR_LAYOUT,
             network,
         );
-        let filter_meta_digests = rewrite_chained_file_v5_to_v3(
+        let filter_meta_digests = rewrite_chained_file_v5_to_legacy(
+            target,
             disk,
             super::FileId::FilterMeta,
             super::FILTER_META_SECTOR_LAYOUT,
@@ -10398,8 +10730,9 @@ pub(crate) mod test_support {
         );
         let sb_bytes = disk.durable_bytes_mut(super::FileId::Superblock);
         let v5_copy_bytes = (super::SUPERBLOCK_COPY_SECTORS as usize) * super::SECTOR_SIZE;
-        let v3_copy_bytes = (super::LEGACY_SUPERBLOCK_COPY_SECTORS as usize) * super::SECTOR_SIZE;
-        let mut v3_sb_bytes = vec![0u8; super::SUPERBLOCK_COPIES_COUNT * v3_copy_bytes];
+        let legacy_copy_bytes =
+            (super::LEGACY_SUPERBLOCK_COPY_SECTORS as usize) * super::SECTOR_SIZE;
+        let mut legacy_sb_bytes = vec![0u8; super::SUPERBLOCK_COPIES_COUNT * legacy_copy_bytes];
         let mut downgraded_copies = 0usize;
         for copy_index in 0..super::SUPERBLOCK_COPIES_COUNT {
             let start = copy_index * v5_copy_bytes;
@@ -10419,7 +10752,9 @@ pub(crate) mod test_support {
                 continue;
             };
             assert!(matches!(sb.state, super::SuperblockState::Clean { .. }));
-            sb.utxo = super::UtxoCheckpoint::EMPTY;
+            if target == super::LegacyFormatVersion::V3 {
+                sb.utxo = super::UtxoCheckpoint::EMPTY;
+            }
             sb.txpos = super::TxposCursor::Empty;
             sb.txpos_meta_tail.clear();
             sb.txpos_dir_tail.clear();
@@ -10447,16 +10782,37 @@ pub(crate) mod test_support {
                     super::FilterCursor::Populated(cursor)
                 }
             };
-            let encoded = super::encode_legacy_v3_superblock(network, copy_index as u32, &sb);
-            let v3_start = copy_index * v3_copy_bytes;
+            let encoded = match target {
+                super::LegacyFormatVersion::V3 => {
+                    super::encode_legacy_v3_superblock(network, copy_index as u32, &sb)
+                }
+                super::LegacyFormatVersion::V4 => {
+                    super::encode_legacy_v4_superblock(network, copy_index as u32, &sb)
+                }
+            };
+            let legacy_start = copy_index * legacy_copy_bytes;
             for (slot, sector) in encoded.iter().enumerate() {
-                let off = v3_start + slot * super::SECTOR_SIZE;
-                v3_sb_bytes[off..off + super::SECTOR_SIZE].copy_from_slice(sector.as_bytes());
+                let off = legacy_start + slot * super::SECTOR_SIZE;
+                legacy_sb_bytes[off..off + super::SECTOR_SIZE].copy_from_slice(sector.as_bytes());
             }
             downgraded_copies += 1;
         }
         assert!(downgraded_copies >= 1);
-        *sb_bytes = v3_sb_bytes;
+        *sb_bytes = legacy_sb_bytes;
+    }
+
+    pub(crate) fn downgrade_sim_disk_to_v3(
+        disk: &mut SimDisk,
+        network: crate::chainparams::Network,
+    ) {
+        downgrade_sim_disk_to_legacy(super::LegacyFormatVersion::V3, disk, network);
+    }
+
+    pub(crate) fn downgrade_sim_disk_to_v4(
+        disk: &mut SimDisk,
+        network: crate::chainparams::Network,
+    ) {
+        downgrade_sim_disk_to_legacy(super::LegacyFormatVersion::V4, disk, network);
     }
 
     pub(crate) fn tamper_v3_block_meta_tail_counts(
@@ -10481,7 +10837,7 @@ pub(crate) mod test_support {
                     .copy_from_slice(&sb_bytes[off..off + super::SECTOR_SIZE]);
             }
             let super::DecodedSuperblock::LegacyV3(mut sb) =
-                super::decode_legacy_v3_superblock(network, copy_index as u32, &quad)
+                super::decode_legacy_superblock(network, copy_index as u32, &quad)
             else {
                 continue;
             };
@@ -10791,6 +11147,7 @@ pub(crate) mod fuzz {
     ) -> bool {
         let (format_version, sb) = match super::decode_superblock(network, copy_index, sectors) {
             super::DecodedSuperblock::Valid(sb) => (super::FormatVersion::V5, sb),
+            super::DecodedSuperblock::LegacyV4(sb) => (super::FormatVersion::V4, sb),
             super::DecodedSuperblock::LegacyV3(sb) => (super::FormatVersion::V3, sb),
             super::DecodedSuperblock::UnsupportedVersion(_)
             | super::DecodedSuperblock::WrongNetwork(_)
@@ -10851,6 +11208,10 @@ pub(crate) mod fuzz {
         match format_version {
             super::FormatVersion::V3 => {
                 let reencoded = super::encode_legacy_v3_superblock(network, copy_index, &sb);
+                assert_eq!(reencoded, sectors[..4]);
+            }
+            super::FormatVersion::V4 => {
+                let reencoded = super::encode_legacy_v4_superblock(network, copy_index, &sb);
                 assert_eq!(reencoded, sectors[..4]);
             }
             super::FormatVersion::V5 => {
@@ -16779,19 +17140,19 @@ mod tests {
         let encoded_v3 = super::encode_legacy_v3_superblock(network, 2, &base);
         assert_eq!(
             u32::from_le_bytes(encoded_v3[0].0[4..8].try_into().unwrap()),
-            super::LEGACY_FORMAT_VERSION
+            super::LEGACY_V3_FORMAT_VERSION
         );
         assert!(
             encoded_v3[0].0[super::LEGACY_SUPERBLOCK_USED_SIZE..super::SUPERBLOCK_BODY_SIZE]
                 .iter()
                 .all(|&b| b == 0)
         );
-        match super::decode_legacy_v3_superblock(network, 2, &encoded_v3) {
+        match super::decode_legacy_superblock(network, 2, &encoded_v3) {
             super::DecodedSuperblock::LegacyV3(decoded) => assert_eq!(*decoded, base),
             _ => panic!("expected LegacyV3"),
         }
         assert!(matches!(
-            super::decode_legacy_v3_superblock(crate::chainparams::Network::Signet, 2, &encoded_v3),
+            super::decode_legacy_superblock(crate::chainparams::Network::Signet, 2, &encoded_v3),
             super::DecodedSuperblock::WrongNetwork(found) if found == network.magic()
         ));
 
@@ -16799,7 +17160,7 @@ mod tests {
         dirty_utxo_v3[0].0[super::LEGACY_SUPERBLOCK_USED_SIZE] = 1;
         resign_superblock_meta(&mut dirty_utxo_v3[0].0);
         assert!(matches!(
-            super::decode_legacy_v3_superblock(network, 2, &dirty_utxo_v3),
+            super::decode_legacy_superblock(network, 2, &dirty_utxo_v3),
             super::DecodedSuperblock::Corrupt
         ));
 
@@ -16808,7 +17169,7 @@ mod tests {
             .copy_from_slice(&super::SUPERBLOCK_FLAG_PENDING_MIGRATION.to_le_bytes());
         resign_superblock_meta(&mut bad_flag_v3[0].0);
         assert!(matches!(
-            super::decode_legacy_v3_superblock(network, 2, &bad_flag_v3),
+            super::decode_legacy_superblock(network, 2, &bad_flag_v3),
             super::DecodedSuperblock::Corrupt
         ));
 
@@ -16832,6 +17193,7 @@ mod tests {
         let pending_mig_sb = super::Superblock {
             state: super::SuperblockState::PendingMigration {
                 sequence: super::PendingSuperblockSequence::new(9).unwrap(),
+                from: super::LegacyFormatVersion::V3,
             },
             header_count: headers.len() as u64,
             full_sectors: 1,
@@ -16903,7 +17265,9 @@ mod tests {
                     super::HeaderStore::open_or_migrate(Box::new(shared.clone()), network).unwrap();
                 let (legacy, loaded) = match opened {
                     super::OpenedStore::LegacyV3 { store, loaded } => (store, loaded),
-                    super::OpenedStore::Ready { .. } => panic!("expected LegacyV3"),
+                    super::OpenedStore::Ready { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                        panic!("expected LegacyV3")
+                    }
                 };
                 assert_eq!(loaded.headers, expected_headers);
                 let migrated = legacy.finish_migration(outcome_fn()).unwrap();
@@ -16929,7 +17293,7 @@ mod tests {
                         loaded: reloaded,
                         recovered_migration,
                     } => {
-                        assert!(!recovered_migration);
+                        assert!(recovered_migration.is_none());
                         assert_eq!(reloaded.headers, expected_headers);
                         assert_eq!(store.blocks_height(), expected_blocks);
                         assert_eq!(store.filter_count(), expected_filters);
@@ -16940,7 +17304,9 @@ mod tests {
                                 | super::test_support::RecordedOp::Sync { .. }
                         )));
                     }
-                    super::OpenedStore::LegacyV3 { .. } => panic!("already migrated to v4"),
+                    super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                        panic!("already migrated to v5")
+                    }
                 }
 
                 let torn_offsets = [0usize, 4, 16, 44, 4064];
@@ -16987,6 +17353,9 @@ mod tests {
                                 assert_eq!(reloaded.headers, expected_headers);
                                 legacy_again.finish_migration(outcome_fn()).unwrap()
                             }
+                            super::OpenedStore::LegacyV4 { .. } => {
+                                panic!("unexpected LegacyV4 during v3 migration")
+                            }
                         };
                         assert_eq!(recovered_store.blocks_height(), expected_blocks);
                         assert_eq!(recovered_store.filter_count(), expected_filters);
@@ -17004,13 +17373,14 @@ mod tests {
                                 loaded: reloaded,
                                 recovered_migration,
                             } => {
-                                assert!(!recovered_migration);
+                                assert!(recovered_migration.is_none());
                                 assert_eq!(reloaded.headers, expected_headers);
                                 assert_eq!(store.blocks_height(), expected_blocks);
                                 assert_eq!(store.filter_count(), expected_filters);
                             }
-                            super::OpenedStore::LegacyV3 { .. } => {
-                                panic!("must be v4 after recovery at prefix {prefix_len}")
+                            super::OpenedStore::LegacyV3 { .. }
+                            | super::OpenedStore::LegacyV4 { .. } => {
+                                panic!("must be v5 after recovery at prefix {prefix_len}")
                             }
                         }
                     }
@@ -17222,7 +17592,9 @@ mod tests {
             super::OpenedStore::LegacyV3 { loaded, .. } => {
                 assert_eq!(loaded.headers, alt_headers);
             }
-            super::OpenedStore::Ready { .. } => panic!("must stay v3 before migration"),
+            super::OpenedStore::Ready { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("must stay v3 before migration")
+            }
         }
         let post_reorg_v3 = replayed_shared.disk().reboot();
         match super::HeaderStore::open_or_migrate(
@@ -17234,7 +17606,9 @@ mod tests {
             super::OpenedStore::LegacyV3 { loaded, .. } => {
                 assert_eq!(loaded.headers, alt_headers);
             }
-            super::OpenedStore::Ready { .. } => panic!("must remain readable v3 after replay"),
+            super::OpenedStore::Ready { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("must remain readable v3 after replay")
+            }
         }
 
         let shared = super::test_support::SharedSimStorage::new(disk);
@@ -17253,10 +17627,12 @@ mod tests {
                 recovered_migration,
                 ..
             } => {
-                assert!(!recovered_migration);
+                assert!(recovered_migration.is_none());
                 assert_eq!(reloaded.headers, alt_headers);
             }
-            super::OpenedStore::LegacyV3 { .. } => panic!("must be v4"),
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("must be v5")
+            }
         }
 
         let (v4_sector0, v4_digest0) = super::encode_header_sector(
@@ -17268,6 +17644,7 @@ mod tests {
         let pm_sb = super::Superblock {
             state: super::SuperblockState::PendingMigration {
                 sequence: super::PendingSuperblockSequence::new(4).unwrap(),
+                from: super::LegacyFormatVersion::V3,
             },
             header_count: alt_headers.len() as u64,
             full_sectors: 1,
@@ -17340,10 +17717,12 @@ mod tests {
                 recovered_migration,
                 ..
             } => {
-                assert!(recovered_migration);
+                assert_eq!(recovered_migration, Some(super::LegacyFormatVersion::V3));
                 assert_eq!(reloaded.headers, alt_headers);
             }
-            super::OpenedStore::LegacyV3 { .. } => panic!("expected Ready"),
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("expected Ready")
+            }
         }
 
         let mut overflow_disk = super::test_support::SimDisk::new();
@@ -17487,11 +17866,13 @@ mod tests {
                 loaded: reloaded,
                 recovered_migration,
             } => {
-                assert!(!recovered_migration);
+                assert!(recovered_migration.is_none());
                 assert_eq!(reloaded.headers, headers);
                 assert_eq!(store.blocks_height(), 0);
             }
-            super::OpenedStore::LegacyV3 { .. } => panic!("must be v4"),
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("must be v5")
+            }
         }
 
         let tail_only_headers = regtest_chain_headers(super::BLOCK_METAS_PER_SECTOR + 5);
@@ -17705,6 +18086,13 @@ mod tests {
                         sb_bytes[off..off + super::SECTOR_SIZE].copy_from_slice(sector.as_bytes());
                     }
                 }
+                super::FormatVersion::V4 => {
+                    let encoded = super::encode_legacy_v4_superblock(network, copy, sb);
+                    for (slot, sector) in encoded.iter().enumerate() {
+                        let off = base + slot * super::SECTOR_SIZE;
+                        sb_bytes[off..off + super::SECTOR_SIZE].copy_from_slice(sector.as_bytes());
+                    }
+                }
                 super::FormatVersion::V5 => {
                     let encoded = super::encode_superblock(network, copy, sb);
                     for (slot, sector) in encoded.iter().enumerate() {
@@ -17779,6 +18167,977 @@ mod tests {
                 .durable_bytes(super::FileId::Superblock),
             higher_v3_before.as_slice()
         );
+    }
+
+    #[test]
+    fn previous_format_version_has_migration_path() {
+        const { assert!(super::FORMAT_VERSION > super::LEGACY_V3_FORMAT_VERSION) };
+        for raw in super::LEGACY_V3_FORMAT_VERSION..super::FORMAT_VERSION {
+            let legacy = super::LegacyFormatVersion::from_u32(raw).unwrap_or_else(|| {
+                panic!(
+                    "FORMAT_VERSION ({}) has no legacy migration support for format version {raw}",
+                    super::FORMAT_VERSION
+                )
+            });
+            assert_eq!(
+                super::FormatVersion::from_u32(raw),
+                Some(legacy.as_format_version())
+            );
+        }
+
+        let prev_version = super::FORMAT_VERSION - 1;
+        let prev_legacy = super::LegacyFormatVersion::from_u32(prev_version).unwrap_or_else(|| {
+            panic!(
+                "FORMAT_VERSION ({}) has no migration for previous format version {prev_version}",
+                super::FORMAT_VERSION
+            )
+        });
+        assert!(super::FormatVersion::from_u32(super::FORMAT_VERSION + 1).is_none());
+
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let headers = regtest_chain_headers(super::HEADERS_PER_SECTOR + 3);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        drop(store);
+        let mut disk = shared.disk().reboot();
+        match prev_legacy {
+            super::LegacyFormatVersion::V3 => {
+                super::test_support::downgrade_sim_disk_to_v3(&mut disk, network);
+            }
+            super::LegacyFormatVersion::V4 => {
+                super::test_support::downgrade_sim_disk_to_v4(&mut disk, network);
+            }
+        }
+
+        let migrate_shared = super::test_support::SharedSimStorage::new(disk);
+        let migrated =
+            match super::HeaderStore::open_or_migrate(Box::new(migrate_shared.clone()), network)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "format version {prev_version} failed to open for migration to {}: {err}",
+                        super::FORMAT_VERSION
+                    )
+                }) {
+                super::OpenedStore::Ready { .. } => {
+                    panic!("format version {prev_version} must migrate instead of opening as Ready")
+                }
+                super::OpenedStore::LegacyV3 { store, loaded } => {
+                    assert_eq!(prev_legacy, super::LegacyFormatVersion::V3);
+                    assert_eq!(loaded.headers, headers);
+                    store
+                        .finish_migration(super::V3MigrationOutcome::ResetBlocks)
+                        .unwrap()
+                }
+                super::OpenedStore::LegacyV4 { store, loaded } => {
+                    assert_eq!(prev_legacy, super::LegacyFormatVersion::V4);
+                    assert_eq!(loaded.headers, headers);
+                    store.finish_migration().unwrap()
+                }
+            };
+        assert_eq!(migrated.header_count, headers.len() as u64);
+        assert_eq!(migrated.txpos_count(), 0);
+        assert_eq!(migrated.txid_count(), 0);
+        drop(migrated);
+
+        match super::HeaderStore::open_or_migrate(
+            Box::new(super::test_support::SharedSimStorage::new(
+                migrate_shared.disk().reboot(),
+            )),
+            network,
+        )
+        .unwrap()
+        {
+            super::OpenedStore::Ready {
+                loaded,
+                recovered_migration,
+                ..
+            } => {
+                assert!(recovered_migration.is_none());
+                assert_eq!(loaded.headers, headers);
+            }
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!(
+                    "store must be at FORMAT_VERSION ({}) after migration",
+                    super::FORMAT_VERSION
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_v4_superblock_codec_and_pending_migration_validation() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(super::HEADERS_PER_SECTOR);
+        let (_, sector0_digest) = super::encode_chained_sector_versioned(
+            super::FormatVersion::V4,
+            super::HEADER_SECTOR_LAYOUT,
+            network,
+            0,
+            [0; super::DIGEST_SIZE],
+            |payload| {
+                let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
+                for (index, header) in headers[..super::HEADERS_PER_SECTOR].iter().enumerate() {
+                    encoded.clear();
+                    crate::serialize::Encode::encode(header, &mut encoded);
+                    let start = index * crate::block::BLOCK_HEADER_SIZE;
+                    payload[start..start + crate::block::BLOCK_HEADER_SIZE]
+                        .copy_from_slice(&encoded);
+                }
+            },
+        );
+        let tip = headers.last().unwrap();
+        let grid = crate::grid::GridCheckpoint {
+            block_count_max: crate::grid::GRID_BLOCKS_MIN,
+            allocated_count: 2,
+            user_root: Some(crate::grid::BlockPointer {
+                address: crate::grid::BlockAddress::new(2).unwrap(),
+                checksum: [0x55; 32],
+            }),
+            free_set_pointers: vec![crate::grid::BlockPointer {
+                address: crate::grid::BlockAddress::new(1).unwrap(),
+                checksum: [0x33; 32],
+            }],
+        };
+        let block_meta = super::BlockMeta {
+            blk_segment: 0,
+            blk_sector: 0,
+            blk_len: super::BLOCK_RAW_SIZE_MIN,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: super::UNDO_RAW_SIZE_MIN,
+            tx_count: 1,
+            out_count: 1,
+            first_tx_num: 0,
+            first_out_num: 0,
+            blk_digest: [0x11; 32],
+            undo_digest: [0x22; 32],
+        };
+        let base_v4 = super::Superblock {
+            state: super::SuperblockState::Clean {
+                sequence: super::SuperblockSequence::new(6).unwrap(),
+            },
+            header_count: headers.len() as u64,
+            full_sectors: 1,
+            last_sector_digest: sector0_digest,
+            tip_hash: *tip.hash().as_byte_array(),
+            tip_work: work_of_chain(network, &headers),
+            tail: vec![*tip],
+            blocks: super::BlockCursor {
+                height: 1,
+                blk_active_segment: 0,
+                blk_active_sectors: 1,
+                undo_active_segment: 0,
+                undo_active_sectors: 1,
+                meta_full_sectors: 0,
+                meta_last_digest: [0; super::DIGEST_SIZE],
+                next_tx_num: 1,
+                next_out_num: 1,
+            },
+            block_meta_tail: vec![block_meta],
+            filters: super::FilterCursor::Empty,
+            filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint {
+                coins_count: 1,
+                grid: Some(grid),
+            },
+            txpos: super::TxposCursor::Empty,
+            txpos_meta_tail: Vec::new(),
+            txpos_dir_tail: Vec::new(),
+            txpos_data_tail: super::TxposDataTail::empty(),
+            txid: super::TxidCursor::Empty,
+            txid_meta_tail: Vec::new(),
+        };
+        let encoded_v4 = super::encode_legacy_v4_superblock(network, 1, &base_v4);
+        assert_eq!(
+            u32::from_le_bytes(encoded_v4[0].0[4..8].try_into().unwrap()),
+            super::LEGACY_V4_FORMAT_VERSION
+        );
+        assert!(
+            encoded_v4[0].0[super::V4_SUPERBLOCK_USED_SIZE..super::SUPERBLOCK_BODY_SIZE]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        match super::decode_legacy_superblock(network, 1, &encoded_v4) {
+            super::DecodedSuperblock::LegacyV4(decoded) => assert_eq!(*decoded, base_v4),
+            _ => panic!("expected LegacyV4"),
+        }
+        assert!(matches!(
+            super::decode_legacy_superblock(crate::chainparams::Network::Signet, 1, &encoded_v4),
+            super::DecodedSuperblock::WrongNetwork(found) if found == network.magic()
+        ));
+
+        let mut dirty_utxo_pad = encoded_v4;
+        dirty_utxo_pad[0].0[super::SUPERBLOCK_UTXO_OFFSET + 68] = 1;
+        resign_superblock_meta(&mut dirty_utxo_pad[0].0);
+        assert!(matches!(
+            super::decode_legacy_superblock(network, 1, &dirty_utxo_pad),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut dirty_tail_pad = encoded_v4;
+        dirty_tail_pad[0].0[super::V4_SUPERBLOCK_USED_SIZE] = 1;
+        resign_superblock_meta(&mut dirty_tail_pad[0].0);
+        assert!(matches!(
+            super::decode_legacy_superblock(network, 1, &dirty_tail_pad),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut pending_mig_v4 = base_v4.clone();
+        pending_mig_v4.state = super::SuperblockState::PendingMigration {
+            sequence: super::PendingSuperblockSequence::new(8).unwrap(),
+            from: super::LegacyFormatVersion::V3,
+        };
+        let encoded_pm_v4 = super::encode_legacy_v4_superblock(network, 0, &pending_mig_v4);
+        assert_eq!(&encoded_pm_v4[0].0[176..184], &0u64.to_le_bytes());
+        match super::decode_legacy_superblock(network, 0, &encoded_pm_v4) {
+            super::DecodedSuperblock::LegacyV4(decoded) => assert_eq!(*decoded, pending_mig_v4),
+            _ => panic!("expected LegacyV4 PendingMigration"),
+        }
+
+        let mut bad_pm_v4_from = encoded_pm_v4;
+        bad_pm_v4_from[0].0[176..184].copy_from_slice(&3u64.to_le_bytes());
+        resign_superblock_meta(&mut bad_pm_v4_from[0].0);
+        assert!(matches!(
+            super::decode_legacy_superblock(network, 0, &bad_pm_v4_from),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut pending_mig_v5 = base_v4;
+        pending_mig_v5.state = super::SuperblockState::PendingMigration {
+            sequence: super::PendingSuperblockSequence::new(10).unwrap(),
+            from: super::LegacyFormatVersion::V4,
+        };
+        let encoded_pm_v5 = super::encode_superblock(network, 0, &pending_mig_v5);
+        assert_eq!(
+            &encoded_pm_v5[0].0[176..184],
+            &u64::from(super::LEGACY_V4_FORMAT_VERSION).to_le_bytes()
+        );
+        match super::decode_superblock(network, 0, &encoded_pm_v5) {
+            super::DecodedSuperblock::Valid(decoded) => assert_eq!(*decoded, pending_mig_v5),
+            _ => panic!("expected Valid PendingMigration from V4"),
+        }
+
+        for bad_from in [0u64, 2, u64::from(super::FORMAT_VERSION), u64::MAX] {
+            let mut bad_pm_v5 = encoded_pm_v5;
+            bad_pm_v5[0].0[176..184].copy_from_slice(&bad_from.to_le_bytes());
+            resign_superblock_meta(&mut bad_pm_v5[0].0);
+            assert!(matches!(
+                super::decode_superblock(network, 0, &bad_pm_v5),
+                super::DecodedSuperblock::Corrupt
+            ));
+        }
+    }
+
+    #[test]
+    fn migrate_v4_tail_only_and_multi_sector_survives_every_crash_and_torn_write() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let make_grid_checkpoint = || crate::grid::GridCheckpoint {
+            block_count_max: crate::grid::GRID_BLOCKS_MIN,
+            allocated_count: 2,
+            user_root: Some(crate::grid::BlockPointer {
+                address: crate::grid::BlockAddress::new(2).unwrap(),
+                checksum: [0x42; 32],
+            }),
+            free_set_pointers: vec![crate::grid::BlockPointer {
+                address: crate::grid::BlockAddress::new(1).unwrap(),
+                checksum: [0x24; 32],
+            }],
+        };
+
+        let run_crash_matrix = |v4_base: super::test_support::SimDisk,
+                                expected_headers: &[crate::block::BlockHeader],
+                                expected_blocks: usize,
+                                expected_filters: usize,
+                                expected_utxo: &super::UtxoCheckpoint,
+                                expect_pending_recovery: bool| {
+            let shared = super::test_support::SharedSimStorage::new(v4_base.clone());
+            shared.disk().clear_trace();
+            let opened =
+                super::HeaderStore::open_or_migrate(Box::new(shared.clone()), network).unwrap();
+            let (legacy, loaded) = match opened {
+                super::OpenedStore::LegacyV4 { store, loaded } => (store, loaded),
+                super::OpenedStore::Ready { .. } | super::OpenedStore::LegacyV3 { .. } => {
+                    panic!("expected LegacyV4")
+                }
+            };
+            assert_eq!(loaded.headers, expected_headers);
+            assert_eq!(legacy.blocks_height(), expected_blocks);
+            assert_eq!(legacy.utxo_checkpoint(), expected_utxo);
+            let migrated = legacy.finish_migration().unwrap();
+            assert_eq!(migrated.blocks_height(), expected_blocks);
+            assert_eq!(migrated.filter_count(), expected_filters);
+            assert_eq!(migrated.utxo_checkpoint(), expected_utxo);
+            assert_eq!(migrated.txpos_count(), 0);
+            assert_eq!(migrated.txid_count(), 0);
+            assert_eq!(migrated.txpos_tip(), None);
+            assert_eq!(migrated.txid_tip(), None);
+            drop(migrated);
+
+            let ops = shared.disk().ops().to_vec();
+            assert!(!ops.is_empty());
+
+            let final_disk = shared.disk().reboot();
+            let idempotent_shared = super::test_support::SharedSimStorage::new(final_disk.clone());
+            idempotent_shared.disk().clear_trace();
+            match super::HeaderStore::open_or_migrate(Box::new(idempotent_shared.clone()), network)
+                .unwrap()
+            {
+                super::OpenedStore::Ready {
+                    store,
+                    loaded: reloaded,
+                    recovered_migration,
+                } => {
+                    assert!(recovered_migration.is_none());
+                    assert_eq!(reloaded.headers, expected_headers);
+                    assert_eq!(store.blocks_height(), expected_blocks);
+                    assert_eq!(store.filter_count(), expected_filters);
+                    assert_eq!(store.utxo_checkpoint(), expected_utxo);
+                    assert_eq!(store.txpos_count(), 0);
+                    assert_eq!(store.txid_count(), 0);
+                    assert!(!idempotent_shared.disk().ops().iter().any(|op| matches!(
+                        op,
+                        super::test_support::RecordedOp::Write { .. }
+                            | super::test_support::RecordedOp::Truncate { .. }
+                            | super::test_support::RecordedOp::Sync { .. }
+                    )));
+                }
+                super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                    panic!("already migrated to v5")
+                }
+            }
+
+            let torn_offsets = [0usize, 4, 16, 44, 4064];
+            let mut saw_recover_v4 = false;
+            for prefix_len in 0..=ops.len() {
+                let crashed = super::test_support::SimDisk::apply_recorded_prefix(
+                    &v4_base, &ops, prefix_len, None,
+                );
+                let mut candidates = vec![crashed];
+                if prefix_len > 0
+                    && matches!(
+                        ops[prefix_len - 1],
+                        super::test_support::RecordedOp::Write { .. }
+                    )
+                {
+                    for &offset in &torn_offsets {
+                        candidates.push(super::test_support::SimDisk::apply_recorded_prefix(
+                            &v4_base,
+                            &ops,
+                            prefix_len,
+                            Some(offset),
+                        ));
+                    }
+                }
+                for disk in candidates {
+                    let recovery_shared = super::test_support::SharedSimStorage::new(disk);
+                    let recovered_store = match super::HeaderStore::open_or_migrate(
+                        Box::new(recovery_shared.clone()),
+                        network,
+                    )
+                    .unwrap()
+                    {
+                        super::OpenedStore::Ready {
+                            store,
+                            loaded: reloaded,
+                            recovered_migration,
+                        } => {
+                            if recovered_migration == Some(super::LegacyFormatVersion::V4) {
+                                saw_recover_v4 = true;
+                            }
+                            assert_ne!(recovered_migration, Some(super::LegacyFormatVersion::V3));
+                            assert_eq!(reloaded.headers, expected_headers);
+                            *store
+                        }
+                        super::OpenedStore::LegacyV4 {
+                            store: legacy_again,
+                            loaded: reloaded,
+                        } => {
+                            assert_eq!(reloaded.headers, expected_headers);
+                            legacy_again.finish_migration().unwrap()
+                        }
+                        super::OpenedStore::LegacyV3 { .. } => {
+                            panic!("unexpected LegacyV3 during v4 migration")
+                        }
+                    };
+                    assert_eq!(recovered_store.blocks_height(), expected_blocks);
+                    assert_eq!(recovered_store.filter_count(), expected_filters);
+                    assert_eq!(recovered_store.utxo_checkpoint(), expected_utxo);
+                    assert_eq!(recovered_store.txpos_count(), 0);
+                    assert_eq!(recovered_store.txid_count(), 0);
+                    drop(recovered_store);
+
+                    let post = recovery_shared.disk().reboot();
+                    match super::HeaderStore::open_or_migrate(
+                        Box::new(super::test_support::SharedSimStorage::new(post)),
+                        network,
+                    )
+                    .unwrap()
+                    {
+                        super::OpenedStore::Ready {
+                            store,
+                            loaded: reloaded,
+                            recovered_migration,
+                        } => {
+                            assert!(recovered_migration.is_none());
+                            assert_eq!(reloaded.headers, expected_headers);
+                            assert_eq!(store.blocks_height(), expected_blocks);
+                            assert_eq!(store.filter_count(), expected_filters);
+                            assert_eq!(store.utxo_checkpoint(), expected_utxo);
+                        }
+                        super::OpenedStore::LegacyV3 { .. }
+                        | super::OpenedStore::LegacyV4 { .. } => {
+                            panic!("must be v5 after recovery at prefix {prefix_len}")
+                        }
+                    }
+                }
+            }
+            assert_eq!(saw_recover_v4, expect_pending_recovery);
+        };
+
+        let tail_headers = regtest_chain_headers(12);
+        for extra_commit in [false, true] {
+            let shared =
+                super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+            let (mut store, _) =
+                super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+            if extra_commit {
+                store
+                    .commit(
+                        0,
+                        &[],
+                        &genesis,
+                        &tail_headers[1..6],
+                        tail_headers[5].hash(),
+                        work_of_chain(network, &tail_headers[..6]),
+                    )
+                    .unwrap();
+                store
+                    .commit(
+                        5,
+                        &tail_headers[..5],
+                        &tail_headers[5],
+                        &tail_headers[6..],
+                        tail_headers.last().unwrap().hash(),
+                        work_of_chain(network, &tail_headers),
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .commit(
+                        0,
+                        &[],
+                        &genesis,
+                        &tail_headers[1..],
+                        tail_headers.last().unwrap().hash(),
+                        work_of_chain(network, &tail_headers),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.sequence.get() % 2 == 1, extra_commit);
+            drop(store);
+            let mut disk = shared.disk().reboot();
+            super::test_support::downgrade_sim_disk_to_v4(&mut disk, network);
+            run_crash_matrix(
+                disk,
+                &tail_headers,
+                0,
+                0,
+                &super::UtxoCheckpoint::EMPTY,
+                false,
+            );
+        }
+
+        let full_count = 2 * super::HEADERS_PER_SECTOR + 5;
+        let full_headers = regtest_chain_headers(full_count);
+        let blocks_count = 2 * super::BLOCK_METAS_PER_SECTOR + 4;
+        let filters_count = 2 * super::FILTER_METAS_PER_SECTOR + 3;
+        let expected_utxo = super::UtxoCheckpoint {
+            coins_count: 10,
+            grid: Some(make_grid_checkpoint()),
+        };
+        for extra_commit in [false, true] {
+            let shared =
+                super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+            let (mut store, _) =
+                super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+            if extra_commit {
+                store
+                    .commit(
+                        0,
+                        &[],
+                        &genesis,
+                        &full_headers[1..10],
+                        full_headers[9].hash(),
+                        work_of_chain(network, &full_headers[..10]),
+                    )
+                    .unwrap();
+                store
+                    .commit(
+                        9,
+                        &full_headers[..9],
+                        &full_headers[9],
+                        &full_headers[10..],
+                        full_headers.last().unwrap().hash(),
+                        work_of_chain(network, &full_headers),
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .commit(
+                        0,
+                        &[],
+                        &genesis,
+                        &full_headers[1..],
+                        full_headers.last().unwrap().hash(),
+                        work_of_chain(network, &full_headers),
+                    )
+                    .unwrap();
+            }
+            let raw_block = vec![0xaa_u8; 128];
+            let raw_undo = vec![0xbb_u8; 64];
+            let records: Vec<super::BlockRecord<'_>> = (0..blocks_count)
+                .map(|_| super::BlockRecord {
+                    raw_block: &raw_block,
+                    raw_undo: &raw_undo,
+                    tx_count: 1,
+                    out_count: 2,
+                })
+                .collect();
+            store.stage_blocks(&records).unwrap();
+            let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+            store
+                .commit_prepared_blocks_and_utxo(prepared, expected_utxo.clone())
+                .unwrap();
+            let mut prev_filter_header = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+            let mut filter_payloads = Vec::with_capacity(filters_count);
+            let mut filter_hashes = Vec::with_capacity(filters_count);
+            let mut filter_headers = Vec::with_capacity(filters_count);
+            for height in 0..filters_count {
+                let payload = vec![(height as u8).wrapping_add(1); 16];
+                let filter_hash = bitcoin_hashes::sha256d::Hash::hash(&payload);
+                let filter_header =
+                    crate::blockfilter::filter_header(filter_hash, prev_filter_header);
+                prev_filter_header = filter_header;
+                filter_payloads.push(payload);
+                filter_hashes.push(*filter_hash.as_byte_array());
+                filter_headers.push(*filter_header.as_byte_array());
+            }
+            let filter_records: Vec<super::FilterRecord<'_>> = (0..filters_count)
+                .map(|height| super::FilterRecord {
+                    block_hash: *full_headers[height].hash().as_byte_array(),
+                    filter_hash: filter_hashes[height],
+                    filter_header: filter_headers[height],
+                    raw_filter: &filter_payloads[height],
+                })
+                .collect();
+            store.append_filters(&filter_records).unwrap();
+            assert_eq!(store.sequence.get() % 2 == 1, extra_commit);
+            drop(store);
+            let mut disk = shared.disk().reboot();
+            super::test_support::downgrade_sim_disk_to_v4(&mut disk, network);
+            run_crash_matrix(
+                disk,
+                &full_headers,
+                blocks_count,
+                filters_count,
+                &expected_utxo,
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_v4_pending_reorg_pending_migration_and_mixed_superblock_conflicts() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let (genesis_hash, genesis_work) = crate::pow::proven(&genesis, network).unwrap();
+        let old_headers = regtest_chain_headers(super::HEADERS_PER_SECTOR + 5);
+        let mut alt_headers = vec![genesis];
+        let mut alt_prev = genesis;
+        for step in 1..=(super::HEADERS_PER_SECTOR + 7) {
+            let next = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: alt_prev.hash(),
+                merkle_root: [step as u8; 32],
+                time: alt_prev.time + 2,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            alt_headers.push(next);
+            alt_prev = next;
+        }
+        let encode_header_sector_v =
+            |version: super::FormatVersion, headers: &[crate::block::BlockHeader]| {
+                super::encode_chained_sector_versioned(
+                    version,
+                    super::HEADER_SECTOR_LAYOUT,
+                    network,
+                    0,
+                    [0; super::DIGEST_SIZE],
+                    |payload| {
+                        let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
+                        for (index, header) in
+                            headers[..super::HEADERS_PER_SECTOR].iter().enumerate()
+                        {
+                            encoded.clear();
+                            crate::serialize::Encode::encode(header, &mut encoded);
+                            let start = index * crate::block::BLOCK_HEADER_SIZE;
+                            payload[start..start + crate::block::BLOCK_HEADER_SIZE]
+                                .copy_from_slice(&encoded);
+                        }
+                    },
+                )
+            };
+        let old_sector_v4 = encode_header_sector_v(super::FormatVersion::V4, &old_headers);
+        let new_sector_v4 = encode_header_sector_v(super::FormatVersion::V4, &alt_headers);
+
+        let mut pending_reorg_disk = super::test_support::SimDisk::new();
+        pending_reorg_disk
+            .durable_bytes_mut(super::FileId::Headers)
+            .extend_from_slice(old_sector_v4.0.as_bytes());
+        pending_reorg_disk
+            .durable_bytes_mut(super::FileId::Reorg)
+            .extend_from_slice(new_sector_v4.0.as_bytes());
+        let pending_reorg_v4 = super::Superblock {
+            state: super::SuperblockState::Pending(super::PendingReorg {
+                sequence: super::PendingSuperblockSequence::new(2).unwrap(),
+                start_sector: 0,
+                sector_count: 1,
+                staging_digest: new_sector_v4.1,
+            }),
+            header_count: alt_headers.len() as u64,
+            full_sectors: 1,
+            last_sector_digest: new_sector_v4.1,
+            tip_hash: *alt_headers.last().unwrap().hash().as_byte_array(),
+            tip_work: work_of_chain(network, &alt_headers),
+            tail: alt_headers[super::HEADERS_PER_SECTOR..].to_vec(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+            filters: super::FilterCursor::Empty,
+            filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
+            txpos: super::TxposCursor::Empty,
+            txpos_meta_tail: Vec::new(),
+            txpos_dir_tail: Vec::new(),
+            txpos_data_tail: super::TxposDataTail::empty(),
+            txid: super::TxidCursor::Empty,
+            txid_meta_tail: Vec::new(),
+        };
+        let write_legacy_copies = |disk: &mut super::test_support::SimDisk,
+                                   version: super::FormatVersion,
+                                   copies: &[u32],
+                                   sb: &super::Superblock| {
+            let copy_bytes = (version.copy_sectors() as usize) * super::SECTOR_SIZE;
+            let sb_bytes = disk.durable_bytes_mut(super::FileId::Superblock);
+            let min_total = super::SUPERBLOCK_COPIES_COUNT * copy_bytes;
+            if sb_bytes.len() < min_total {
+                sb_bytes.resize(min_total, 0);
+            }
+            for &copy in copies {
+                let base = (copy as usize) * copy_bytes;
+                match version {
+                    super::FormatVersion::V3 => {
+                        let encoded = super::encode_legacy_v3_superblock(network, copy, sb);
+                        for (slot, sector) in encoded.iter().enumerate() {
+                            let off = base + slot * super::SECTOR_SIZE;
+                            sb_bytes[off..off + super::SECTOR_SIZE]
+                                .copy_from_slice(sector.as_bytes());
+                        }
+                    }
+                    super::FormatVersion::V4 => {
+                        let encoded = super::encode_legacy_v4_superblock(network, copy, sb);
+                        for (slot, sector) in encoded.iter().enumerate() {
+                            let off = base + slot * super::SECTOR_SIZE;
+                            sb_bytes[off..off + super::SECTOR_SIZE]
+                                .copy_from_slice(sector.as_bytes());
+                        }
+                    }
+                    super::FormatVersion::V5 => {
+                        let encoded = super::encode_superblock(network, copy, sb);
+                        for (slot, sector) in encoded.iter().enumerate() {
+                            let off = base + slot * super::SECTOR_SIZE;
+                            sb_bytes[off..off + super::SECTOR_SIZE]
+                                .copy_from_slice(sector.as_bytes());
+                        }
+                    }
+                }
+            }
+        };
+        write_legacy_copies(
+            &mut pending_reorg_disk,
+            super::FormatVersion::V4,
+            &[0, 1],
+            &pending_reorg_v4,
+        );
+        let replayed_shared =
+            super::test_support::SharedSimStorage::new(pending_reorg_disk.clone());
+        match super::HeaderStore::open_or_migrate(Box::new(replayed_shared.clone()), network)
+            .unwrap()
+        {
+            super::OpenedStore::LegacyV4 { loaded, .. } => {
+                assert_eq!(loaded.headers, alt_headers);
+            }
+            super::OpenedStore::Ready { .. } | super::OpenedStore::LegacyV3 { .. } => {
+                panic!("must stay v4 before finish_migration")
+            }
+        }
+        let post_reorg_v4 = replayed_shared.disk().reboot();
+        match super::HeaderStore::open_or_migrate(
+            Box::new(super::test_support::SharedSimStorage::new(post_reorg_v4)),
+            network,
+        )
+        .unwrap()
+        {
+            super::OpenedStore::LegacyV4 { loaded, .. } => {
+                assert_eq!(loaded.headers, alt_headers);
+            }
+            super::OpenedStore::Ready { .. } | super::OpenedStore::LegacyV3 { .. } => {
+                panic!("must remain readable v4 after replay")
+            }
+        }
+        let shared = super::test_support::SharedSimStorage::new(pending_reorg_disk);
+        let (store, loaded) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        assert_eq!(loaded.headers, alt_headers);
+        drop(store);
+        match super::HeaderStore::open_or_migrate(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+        )
+        .unwrap()
+        {
+            super::OpenedStore::Ready {
+                loaded: reloaded,
+                recovered_migration,
+                ..
+            } => {
+                assert!(recovered_migration.is_none());
+                assert_eq!(reloaded.headers, alt_headers);
+            }
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("must be v5")
+            }
+        }
+
+        let old_sector_v3 = encode_header_sector_v(super::FormatVersion::V3, &alt_headers);
+        let mut pm_v4_disk = super::test_support::SimDisk::new();
+        pm_v4_disk
+            .durable_bytes_mut(super::FileId::Headers)
+            .extend_from_slice(old_sector_v3.0.as_bytes());
+        pm_v4_disk
+            .durable_bytes_mut(super::FileId::Reorg)
+            .extend_from_slice(new_sector_v4.0.as_bytes());
+        let pm_v4_sb = super::Superblock {
+            state: super::SuperblockState::PendingMigration {
+                sequence: super::PendingSuperblockSequence::new(4).unwrap(),
+                from: super::LegacyFormatVersion::V3,
+            },
+            header_count: alt_headers.len() as u64,
+            full_sectors: 1,
+            last_sector_digest: new_sector_v4.1,
+            tip_hash: *alt_headers.last().unwrap().hash().as_byte_array(),
+            tip_work: work_of_chain(network, &alt_headers),
+            tail: alt_headers[super::HEADERS_PER_SECTOR..].to_vec(),
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+            filters: super::FilterCursor::Empty,
+            filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
+            txpos: super::TxposCursor::Empty,
+            txpos_meta_tail: Vec::new(),
+            txpos_dir_tail: Vec::new(),
+            txpos_data_tail: super::TxposDataTail::empty(),
+            txid: super::TxidCursor::Empty,
+            txid_meta_tail: Vec::new(),
+        };
+        write_legacy_copies(
+            &mut pm_v4_disk,
+            super::FormatVersion::V4,
+            &[0, 1],
+            &pm_v4_sb,
+        );
+
+        let mut bad_pm_v4 = pm_v4_disk.clone();
+        bad_pm_v4.corrupt_bit(super::FileId::Reorg, 100, 0);
+        let bad_pm_v4_shared = super::test_support::SharedSimStorage::new(bad_pm_v4);
+        assert_eq!(
+            super::HeaderStore::open_or_migrate(Box::new(bad_pm_v4_shared.clone()), network)
+                .unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
+        );
+        assert_eq!(
+            bad_pm_v4_shared
+                .disk()
+                .reboot()
+                .durable_bytes(super::FileId::Headers),
+            old_sector_v3.0.as_bytes()
+        );
+
+        let pm_v4_shared = super::test_support::SharedSimStorage::new(pm_v4_disk);
+        let super::OpenedStore::LegacyV4 {
+            store: v4_after_pm,
+            loaded: v4_loaded,
+        } = super::HeaderStore::open_or_migrate(Box::new(pm_v4_shared.clone()), network).unwrap()
+        else {
+            panic!("expected LegacyV4 after replaying v4 PendingMigration");
+        };
+        assert_eq!(v4_loaded.headers, alt_headers);
+        let migrated_from_pm_v4 = v4_after_pm.finish_migration().unwrap();
+        assert_eq!(migrated_from_pm_v4.header_count, alt_headers.len() as u64);
+        drop(migrated_from_pm_v4);
+        assert!(matches!(
+            super::HeaderStore::open_or_migrate(
+                Box::new(super::test_support::SharedSimStorage::new(
+                    pm_v4_shared.disk().reboot()
+                )),
+                network,
+            )
+            .unwrap(),
+            super::OpenedStore::Ready {
+                recovered_migration: None,
+                ..
+            }
+        ));
+
+        let make_clean = |seq: u64| super::Superblock {
+            state: super::SuperblockState::Clean {
+                sequence: super::SuperblockSequence::new(seq).unwrap(),
+            },
+            header_count: 1,
+            full_sectors: 0,
+            last_sector_digest: [0; super::DIGEST_SIZE],
+            tip_hash: *genesis_hash.as_byte_array(),
+            tip_work: genesis_work,
+            tail: vec![genesis],
+            blocks: super::BlockCursor::EMPTY,
+            block_meta_tail: Vec::new(),
+            filters: super::FilterCursor::Empty,
+            filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
+            txpos: super::TxposCursor::Empty,
+            txpos_meta_tail: Vec::new(),
+            txpos_dir_tail: Vec::new(),
+            txpos_data_tail: super::TxposDataTail::empty(),
+            txid: super::TxidCursor::Empty,
+            txid_meta_tail: Vec::new(),
+        };
+
+        let mut overflow_v4 = super::test_support::SimDisk::new();
+        write_legacy_copies(
+            &mut overflow_v4,
+            super::FormatVersion::V4,
+            &[2, 3],
+            &make_clean(u64::MAX),
+        );
+        assert!(matches!(
+            super::HeaderStore::open(
+                Box::new(super::test_support::SharedSimStorage::new(overflow_v4)),
+                network,
+            ),
+            Err(super::OpenError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+
+        let mut v5_v4_conflict = super::test_support::SimDisk::new();
+        write_legacy_copies(
+            &mut v5_v4_conflict,
+            super::FormatVersion::V5,
+            &[0],
+            &make_clean(4),
+        );
+        write_legacy_copies(
+            &mut v5_v4_conflict,
+            super::FormatVersion::V4,
+            &[2],
+            &make_clean(4),
+        );
+        let v5_v4_before = v5_v4_conflict
+            .durable_bytes(super::FileId::Superblock)
+            .to_vec();
+        let v5_v4_shared = super::test_support::SharedSimStorage::new(v5_v4_conflict);
+        assert_eq!(
+            super::HeaderStore::open_or_migrate(Box::new(v5_v4_shared.clone()), network)
+                .unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::Superblock)
+        );
+        assert_eq!(
+            v5_v4_shared
+                .disk()
+                .reboot()
+                .durable_bytes(super::FileId::Superblock),
+            v5_v4_before.as_slice()
+        );
+
+        let mut v4_v3_conflict = super::test_support::SimDisk::new();
+        write_legacy_copies(
+            &mut v4_v3_conflict,
+            super::FormatVersion::V4,
+            &[0, 1],
+            &make_clean(4),
+        );
+        write_legacy_copies(
+            &mut v4_v3_conflict,
+            super::FormatVersion::V3,
+            &[2, 3],
+            &make_clean(5),
+        );
+        let v4_v3_before = v4_v3_conflict
+            .durable_bytes(super::FileId::Superblock)
+            .to_vec();
+        let v4_v3_shared = super::test_support::SharedSimStorage::new(v4_v3_conflict);
+        assert_eq!(
+            super::HeaderStore::open_or_migrate(Box::new(v4_v3_shared.clone()), network)
+                .unwrap_err(),
+            super::OpenError::Corrupt(super::CorruptReason::Superblock)
+        );
+        assert_eq!(
+            v4_v3_shared
+                .disk()
+                .reboot()
+                .durable_bytes(super::FileId::Superblock),
+            v4_v3_before.as_slice()
+        );
+
+        let mut v5_wins_over_older_v4 = super::test_support::SimDisk::new();
+        write_legacy_copies(
+            &mut v5_wins_over_older_v4,
+            super::FormatVersion::V5,
+            &[0],
+            &make_clean(4),
+        );
+        write_legacy_copies(
+            &mut v5_wins_over_older_v4,
+            super::FormatVersion::V4,
+            &[2, 3],
+            &make_clean(3),
+        );
+        let wins_shared = super::test_support::SharedSimStorage::new(v5_wins_over_older_v4);
+        match super::HeaderStore::open_or_migrate(Box::new(wins_shared.clone()), network).unwrap() {
+            super::OpenedStore::Ready {
+                store,
+                recovered_migration,
+                ..
+            } => {
+                assert!(recovered_migration.is_none());
+                assert_eq!(store.sequence.get(), 4);
+            }
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("v5 seq 4 must win over older v4 seq 3")
+            }
+        }
     }
 
     #[test]
