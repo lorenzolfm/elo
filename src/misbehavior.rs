@@ -62,6 +62,7 @@ impl Violation {
             crate::net::RunError::SendTimeout
             | crate::net::RunError::Io(_)
             | crate::net::RunError::Closed
+            | crate::net::RunError::Evicted
             | crate::net::RunError::Addr(_)
             | crate::net::RunError::Storage(_) => None,
         }
@@ -281,6 +282,10 @@ mod tests {
             super::Violation::of_run(&crate::net::RunError::SendTimeout),
             None
         );
+        assert_eq!(
+            super::Violation::of_run(&crate::net::RunError::Evicted),
+            None
+        );
         for error in [
             crate::net_processing::PeerError::Extend(crate::chain::ExtendError::TimeTooNew),
             crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotOnTip),
@@ -290,6 +295,7 @@ mod tests {
             crate::net_processing::PeerError::BlockTimeout,
             crate::net_processing::PeerError::HeadersTimeout,
             crate::net_processing::PeerError::HeadersSyncTimeout,
+            crate::net_processing::PeerError::ChainSyncTimeout,
             crate::net_processing::PeerError::PingTimeout,
         ] {
             assert_eq!(
