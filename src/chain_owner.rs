@@ -83,6 +83,49 @@ impl std::error::Error for ChainShutdownError {}
 type SyncedTickResult =
     Result<crate::net_processing::OwnerSyncedTick, crate::net_processing::PeerError>;
 
+type NodeSyncingReceiveResult = (
+    crate::net_processing::Blocks,
+    Result<
+        (
+            crate::net_processing::SyncingStateReceived,
+            Option<crate::net_processing::Progress>,
+        ),
+        crate::net_processing::PeerError,
+    >,
+);
+
+type NodeSyncedReceiveResult = (
+    crate::net_processing::Blocks,
+    Result<
+        (
+            crate::net_processing::SyncedState,
+            crate::net_processing::SyncedReceived,
+        ),
+        crate::net_processing::PeerError,
+    >,
+);
+
+type NodeSyncingTickResult = Result<
+    (
+        crate::net_processing::SyncingState,
+        crate::net_processing::SyncingOutbound,
+        std::time::Instant,
+    ),
+    crate::net_processing::PeerError,
+>;
+
+type NodeSyncedTickResult = (
+    Option<crate::net_processing::Blocks>,
+    Result<
+        (
+            crate::net_processing::SyncedState,
+            crate::net_processing::SyncedOutbound,
+            std::time::Instant,
+        ),
+        crate::net_processing::PeerError,
+    >,
+);
+
 enum ChainCommand {
     BlockHash {
         height: usize,
@@ -118,14 +161,60 @@ enum ChainCommand {
             Result<Option<crate::index::StoredFilter>, crate::index::IndexError>,
         >,
     },
-    OpenBlockFilterIndex {
+    OpenIndexes {
+        config: crate::index::IndexConfig,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::index::IndexError>>,
     },
-    StepBlockFilterIndex {
+    StepIndexes {
         batch_max: usize,
         reply: tokio::sync::oneshot::Sender<
-            Result<crate::index::StepOutcome, crate::index::IndexError>,
+            Result<Vec<(&'static str, usize)>, crate::index::IndexError>,
         >,
+    },
+    RestartIfBelow {
+        work_min: crate::pow::Work,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
+    },
+    NodeNewSyncing {
+        work_min: crate::pow::Work,
+        salt: crate::headerssync::Salt,
+        timestamp: i64,
+        reply: tokio::sync::oneshot::Sender<crate::net_processing::SyncingState>,
+    },
+    NodeWaitingIntoSyncing {
+        waiting: crate::net_processing::WaitingState,
+        work_min: crate::pow::Work,
+        reply: tokio::sync::oneshot::Sender<crate::net_processing::SyncingState>,
+    },
+    NodeSyncingReceive {
+        state: Box<crate::net_processing::SyncingState>,
+        blocks: crate::net_processing::Blocks,
+        message: crate::transport::Message,
+        clock: u64,
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<NodeSyncingReceiveResult>,
+    },
+    NodeSyncedReceive {
+        state: Box<crate::net_processing::SyncedState>,
+        blocks: crate::net_processing::Blocks,
+        accept_blocks: bool,
+        message: crate::transport::Message,
+        clock: u64,
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<NodeSyncedReceiveResult>,
+    },
+    NodeSyncingTick {
+        state: Box<crate::net_processing::SyncingState>,
+        now: std::time::Instant,
+        nonce: u64,
+        reply: tokio::sync::oneshot::Sender<NodeSyncingTickResult>,
+    },
+    NodeSyncedTick {
+        state: Box<crate::net_processing::SyncedState>,
+        blocks: Option<crate::net_processing::Blocks>,
+        now: std::time::Instant,
+        nonce: u64,
+        reply: tokio::sync::oneshot::Sender<NodeSyncedTickResult>,
     },
     PeerBeginHandshake {
         peer: std::net::SocketAddr,
@@ -459,19 +548,128 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn open_block_filter_index(
+    pub(crate) async fn open_indexes(
         &self,
+        config: crate::index::IndexConfig,
     ) -> Result<Result<(), crate::index::IndexError>, ChainCallError> {
-        self.call(|reply| ChainCommand::OpenBlockFilterIndex { reply })
+        self.call(|reply| ChainCommand::OpenIndexes { config, reply })
             .await
     }
 
-    pub(crate) async fn step_block_filter_index(
+    pub(crate) async fn step_indexes(
         &self,
         batch_max: usize,
-    ) -> Result<Result<crate::index::StepOutcome, crate::index::IndexError>, ChainCallError> {
-        self.call(|reply| ChainCommand::StepBlockFilterIndex { batch_max, reply })
+    ) -> Result<Result<Vec<(&'static str, usize)>, crate::index::IndexError>, ChainCallError> {
+        self.call(|reply| ChainCommand::StepIndexes { batch_max, reply })
             .await
+    }
+
+    pub(crate) async fn restart_if_below(
+        &self,
+        work_min: crate::pow::Work,
+    ) -> Result<Result<(), crate::storage::StorageError>, ChainCallError> {
+        self.call(|reply| ChainCommand::RestartIfBelow { work_min, reply })
+            .await
+    }
+
+    pub(crate) async fn node_new_syncing(
+        &self,
+        work_min: crate::pow::Work,
+        salt: crate::headerssync::Salt,
+        timestamp: i64,
+    ) -> Result<crate::net_processing::SyncingState, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeNewSyncing {
+            work_min,
+            salt,
+            timestamp,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_waiting_into_syncing(
+        &self,
+        waiting: crate::net_processing::WaitingState,
+        work_min: crate::pow::Work,
+    ) -> Result<crate::net_processing::SyncingState, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeWaitingIntoSyncing {
+            waiting,
+            work_min,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_syncing_receive(
+        &self,
+        state: crate::net_processing::SyncingState,
+        blocks: crate::net_processing::Blocks,
+        message: crate::transport::Message,
+        clock: u64,
+        now: std::time::Instant,
+    ) -> Result<NodeSyncingReceiveResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeSyncingReceive {
+            state: Box::new(state),
+            blocks,
+            message,
+            clock,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_synced_receive(
+        &self,
+        state: crate::net_processing::SyncedState,
+        blocks: crate::net_processing::Blocks,
+        accept_blocks: bool,
+        message: crate::transport::Message,
+        clock: u64,
+        now: std::time::Instant,
+    ) -> Result<NodeSyncedReceiveResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeSyncedReceive {
+            state: Box::new(state),
+            blocks,
+            accept_blocks,
+            message,
+            clock,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_syncing_tick(
+        &self,
+        state: crate::net_processing::SyncingState,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Result<NodeSyncingTickResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeSyncingTick {
+            state: Box::new(state),
+            now,
+            nonce,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_synced_tick(
+        &self,
+        state: crate::net_processing::SyncedState,
+        blocks: Option<crate::net_processing::Blocks>,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Result<NodeSyncedTickResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeSyncedTick {
+            state: Box::new(state),
+            blocks,
+            now,
+            nonce,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn peer_begin_handshake(
@@ -665,7 +863,7 @@ fn owner_loop(
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     let mut peer: Option<crate::net_processing::OwnerPeer> = None;
-    let mut block_filter: Option<crate::index::BlockFilterConsumer> = None;
+    let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
 
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
@@ -695,10 +893,20 @@ fn owner_loop(
             ChainCommand::ReadBlockFilter { height, reply } => {
                 let _ = reply.send(inner.read_block_filter(height));
             }
-            ChainCommand::OpenBlockFilterIndex { reply } => {
-                let result = match inner.with_store(crate::index::BlockFilterConsumer::open) {
-                    Some(consumer) => {
-                        block_filter = Some(consumer);
+            ChainCommand::OpenIndexes { config, reply } => {
+                let result = match inner.with_store(|store| {
+                    let mut list: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
+                    if config.blockfilterindex {
+                        list.push(Box::new(crate::index::BlockFilterConsumer::open(store)));
+                    }
+                    if config.txindex {
+                        list.push(Box::new(crate::index::TxposConsumer::open(store)));
+                        list.push(Box::new(crate::index::TxidConsumer::open(store)));
+                    }
+                    list
+                }) {
+                    Some(consumers) => {
+                        index_consumers = consumers;
                         Ok(())
                     }
                     None => Err(crate::index::IndexError::new(
@@ -707,16 +915,149 @@ fn owner_loop(
                 };
                 let _ = reply.send(result);
             }
-            ChainCommand::StepBlockFilterIndex { batch_max, reply } => {
-                let result = match &mut block_filter {
-                    Some(consumer) => {
-                        crate::index::step_consumer_on_inner(&mut inner, consumer, batch_max)
-                    }
-                    None => Err(crate::index::IndexError::new(
+            ChainCommand::StepIndexes { batch_max, reply } => {
+                let result = if index_consumers.is_empty() {
+                    Err(crate::index::IndexError::new(
                         crate::index::IndexErrorKind::NoStore,
-                    )),
+                    ))
+                } else {
+                    let mut commits = Vec::new();
+                    let mut err = None;
+                    for consumer in index_consumers.iter_mut() {
+                        match crate::index::step_consumer_on_inner(
+                            &mut inner,
+                            consumer.as_mut(),
+                            batch_max,
+                        ) {
+                            Ok(crate::index::StepOutcome::Idle) => {}
+                            Ok(
+                                crate::index::StepOutcome::Advanced { height }
+                                | crate::index::StepOutcome::Rewound { height },
+                            ) => {
+                                commits.push((consumer.name(), height));
+                            }
+                            Err(error) => {
+                                err = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(error) => Err(error),
+                        None => Ok(commits),
+                    }
                 };
                 let _ = reply.send(result);
+            }
+            ChainCommand::RestartIfBelow { work_min, reply } => {
+                let result = match inner.prepare_restart_if_below(work_min) {
+                    Ok(None) => Ok(()),
+                    Ok(Some(commit)) => {
+                        let completed = commit.run();
+                        inner.finish_restart(completed)
+                    }
+                    Err(error) => Err(error),
+                };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::NodeNewSyncing {
+                work_min,
+                salt,
+                timestamp,
+                reply,
+            } => {
+                let state =
+                    crate::net_processing::SyncingState::new(&inner, work_min, salt, timestamp);
+                let _ = reply.send(state);
+            }
+            ChainCommand::NodeWaitingIntoSyncing {
+                waiting,
+                work_min,
+                reply,
+            } => {
+                let state = waiting.into_syncing(&inner, work_min);
+                let _ = reply.send(state);
+            }
+            ChainCommand::NodeSyncingReceive {
+                state,
+                mut blocks,
+                message,
+                clock,
+                now,
+                reply,
+            } => {
+                let is_headers = message.msg_type() == crate::protocol::HEADERS;
+                let received =
+                    match state.receive_step(&mut inner, Some(&mut blocks), &message, clock, now) {
+                        Ok(crate::net_processing::SyncingStateStep::Done(received)) => Ok(received),
+                        Ok(crate::net_processing::SyncingStateStep::Commit(pending, commit)) => {
+                            let completed = commit.run();
+                            pending.finish(&mut inner, Some(&mut blocks), completed)
+                        }
+                        Err(error) => Err(error),
+                    };
+                inner.publish_snapshot();
+                let result = received.map(|received| {
+                    let progress = match &received {
+                        crate::net_processing::SyncingStateReceived::NoReply(next)
+                            if is_headers =>
+                        {
+                            Some(next.progress(&inner, now))
+                        }
+                        _ => None,
+                    };
+                    (received, progress)
+                });
+                let _ = reply.send((blocks, result));
+            }
+            ChainCommand::NodeSyncedReceive {
+                state,
+                mut blocks,
+                accept_blocks,
+                message,
+                clock,
+                now,
+                reply,
+            } => {
+                let result = match state.receive_step(
+                    &mut inner,
+                    &mut blocks,
+                    accept_blocks,
+                    &message,
+                    clock,
+                    now,
+                ) {
+                    Ok(crate::net_processing::SyncedStateStep::Done(next, received)) => {
+                        Ok((next, received))
+                    }
+                    Ok(crate::net_processing::SyncedStateStep::Commit(pending, commit)) => {
+                        let completed = commit.run();
+                        pending.finish(&mut inner, &mut blocks, completed)
+                    }
+                    Err(error) => Err(error),
+                };
+                inner.publish_snapshot();
+                let _ = reply.send((blocks, result));
+            }
+            ChainCommand::NodeSyncingTick {
+                state,
+                now,
+                nonce,
+                reply,
+            } => {
+                let result = state.tick(&inner, now, nonce);
+                let _ = reply.send(result);
+            }
+            ChainCommand::NodeSyncedTick {
+                state,
+                mut blocks,
+                now,
+                nonce,
+                reply,
+            } => {
+                let result = state.tick(&inner, blocks.as_mut(), now, nonce);
+                let _ = reply.send((blocks, result));
             }
             ChainCommand::PeerBeginHandshake {
                 peer: addr,

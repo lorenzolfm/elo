@@ -342,6 +342,7 @@ fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
             "1",
             "--no-asmap",
             "regtest",
+            "--connect",
             &peer_addr.to_string(),
         ])
         .stdout(std::process::Stdio::null())
@@ -406,6 +407,7 @@ fn sigint_during_active_sync_flushes_and_reopens_cleanly() {
             "1",
             "--no-asmap",
             "regtest",
+            "--connect",
             &peer_addr.to_string(),
         ])
         .stdout(std::process::Stdio::null())

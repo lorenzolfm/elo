@@ -267,7 +267,7 @@ fn v2_falls_back_to_v1_against_v1_only_bitcoind() {
 #[test]
 fn v1_flag_forces_v1_against_v2_bitcoind() {
     let bitcoind = Bitcoind::start_with(&["-v2transport=1"]);
-    let elo = Elo::start_with(&["--v1", "regtest", &bitcoind.peer.to_string()]);
+    let elo = Elo::start_with(&["--v1", "--peer", &bitcoind.peer.to_string(), "regtest"]);
     elo.event("tip", SYNC_TIMEOUT);
     assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
 
@@ -314,8 +314,9 @@ fn stdout_error_after_the_handshake_exits_with_1() {
     drop(reader);
     let mut elo = Process(
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-            .arg("regtest")
+            .arg("--peer")
             .arg(bitcoind.peer.to_string())
+            .arg("regtest")
             .stdout(writer)
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -339,8 +340,9 @@ fn stdout_error_at_a_signal_writes_the_stop_line_to_stderr_and_exits_with_0() {
     let (reader, writer) = std::io::pipe().unwrap();
     let mut elo = Process(
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-            .arg("regtest")
+            .arg("--peer")
             .arg(bitcoind.peer.to_string())
+            .arg("regtest")
             .stdout(writer)
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -383,8 +385,9 @@ fn ping_from_bitcoind_gets_a_pong() {
     let bitcoind = Bitcoind::start();
     let mut elo = Process(
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-            .arg("regtest")
+            .arg("--peer")
             .arg(bitcoind.peer.to_string())
+            .arg("regtest")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap(),
@@ -815,7 +818,7 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
     let chain_work = bitcoind.cli(&["getblockheader", best.trim_end()]);
     let chain_work = u128::from_str_radix(string_field(&chain_work, "chainwork"), 16).unwrap();
     let peer = bitcoind.peer.to_string();
-    let elo = Elo::start_with(&["--metrics", "127.0.0.1:0", "regtest", &peer]);
+    let elo = Elo::start_with(&["--metrics", "127.0.0.1:0", "--peer", &peer, "regtest"]);
     let listen = elo.event("metrics", SYNC_TIMEOUT);
     let address = listen
         .strip_prefix("level=info event=metrics address=")
@@ -928,7 +931,7 @@ fn getaddr_to_bitcoind_gets_23_percent_of_its_addresses_under_the_rate_limit() {
     let expected = added * 23 / 100;
     assert!(expected >= 3, "{added}");
     let peer = bitcoind.peer.to_string();
-    let elo = Elo::start_with(&["--metrics", "127.0.0.1:0", "regtest", &peer]);
+    let elo = Elo::start_with(&["--metrics", "127.0.0.1:0", "--peer", &peer, "regtest"]);
     let listen = elo.event("metrics", SYNC_TIMEOUT);
     let address: std::net::SocketAddr = listen
         .strip_prefix("level=info event=metrics address=")
@@ -962,7 +965,7 @@ fn getaddr_to_bitcoind_gets_23_percent_of_its_addresses_under_the_rate_limit() {
 fn metrics_address_in_use_exits_with_1() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap().to_string();
-    let mut elo = Elo::start_with(&["--metrics", &address, "regtest", "127.0.0.1"]);
+    let mut elo = Elo::start_with(&["--metrics", &address, "--peer", "127.0.0.1", "regtest"]);
     let exit = elo.event("exit", END_TIMEOUT);
     assert!(
         exit.starts_with(&format!(
@@ -1170,8 +1173,9 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             datadir_arg,
             "--metrics",
             "127.0.0.1:0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let _ = elo.event("metrics", SYNC_TIMEOUT);
         let _ = elo.tip_at(bitcoind.peer, 60, hash_60);
@@ -1206,8 +1210,9 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             datadir_arg,
             "--metrics",
             "127.0.0.1:0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let listen = elo.event("metrics", SYNC_TIMEOUT);
         let address: std::net::SocketAddr = listen
@@ -1236,7 +1241,8 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             "{metrics}"
         );
 
-        let mut contender = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let mut contender =
+            Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
         let exit = contender
             .stdout
             .recv_timeout(END_TIMEOUT)
@@ -1270,8 +1276,9 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             datadir_arg,
             "--metrics",
             "127.0.0.1:0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let listen = elo.event("metrics", SYNC_TIMEOUT);
         let address: std::net::SocketAddr = listen
@@ -1309,7 +1316,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
     }
 
     {
-        let mut corrupt = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let mut corrupt = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
         let exit = corrupt
             .stdout
             .recv_timeout(END_TIMEOUT)
@@ -1351,8 +1358,9 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             "2048",
             "--metrics",
             "127.0.0.1:0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
         loop {
@@ -1407,8 +1415,9 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             "2048",
             "--metrics",
             "127.0.0.1:0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let listen = elo.event("metrics", SYNC_TIMEOUT);
         let address: std::net::SocketAddr = listen
@@ -1504,8 +1513,9 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
         datadir_arg,
         "--rpc",
         "127.0.0.1:0",
-        "regtest",
+        "--peer",
         &peer,
+        "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
     let (rpc_addr, rpc_cookie) = rpc_event
@@ -1751,7 +1761,7 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
     let peer = bitcoind.peer.to_string();
 
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-        .args(["--rpc", "127.0.0.1:0", "regtest", &peer])
+        .args(["--rpc", "127.0.0.1:0", "--peer", &peer, "regtest"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -1774,8 +1784,9 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
         "127.0.0.1:0",
         "--rpc-cookie",
         cookie_arg,
-        "regtest",
+        "--peer",
         &peer,
+        "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
     let (rpc_addr, rpc_cookie) = rpc_event
@@ -1938,8 +1949,14 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
     let peer = bitcoind.peer.to_string();
     let assume_flag = format!("--assumevalid={hash_103}");
     {
-        let mut elo =
-            Elo::start_with(&[&assume_flag, "--metrics", "127.0.0.1:0", "regtest", &peer]);
+        let mut elo = Elo::start_with(&[
+            &assume_flag,
+            "--metrics",
+            "127.0.0.1:0",
+            "--peer",
+            &peer,
+            "regtest",
+        ]);
         let listen = elo.event("metrics", SYNC_TIMEOUT);
         let address: std::net::SocketAddr = listen
             .strip_prefix("level=info event=metrics address=")
@@ -1983,8 +2000,9 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
             "--assumevalid=0",
             "--metrics",
             "127.0.0.1:0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let listen = elo.event("metrics", SYNC_TIMEOUT);
         let address: std::net::SocketAddr = listen
@@ -2114,7 +2132,7 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
     let peer = bitcoind.peer.to_string();
 
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-        .args(["--blockfilterindex", "regtest", &peer])
+        .args(["--blockfilterindex", "--peer", &peer, "regtest"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -2153,7 +2171,7 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
     let datadir_arg = datadir.0.to_str().unwrap();
 
     {
-        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
         let _ = elo.tip_at(bitcoind.peer, 105, hash_105);
         let _ = elo.block_at(bitcoind.peer, 105);
         elo.process.signal("TERM");
@@ -2167,8 +2185,9 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
             "--datadir",
             datadir_arg,
             "--blockfilterindex",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let _ = elo.tip_at(bitcoind.peer, 105, hash_105);
         let _ = elo.index_at("blockfilter", 105);
@@ -2235,6 +2254,211 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
             "filter header mismatch at height {height}"
         );
     }
+}
+
+fn array_strings<'a>(object: &'a str, field: &str) -> Vec<&'a str> {
+    let key = format!("\"{field}\": [");
+    let (_, rest) = object.split_once(&key).unwrap();
+    let (array_body, _) = rest.split_once(']').unwrap();
+    let mut out = Vec::new();
+    let mut cursor = array_body;
+    while let Some((_, after_open)) = cursor.split_once('"') {
+        let (value, after_close) = after_open.split_once('"').unwrap();
+        out.push(value);
+        cursor = after_close;
+    }
+    out
+}
+
+#[test]
+fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() {
+    let bitcoind = Bitcoind::start_with(&["-txindex=1"]);
+    let peer = bitcoind.peer.to_string();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--txindex", "--peer", &peer, "regtest"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", hash_1.trim_end(), "1"]);
+    let cb1_txid = array_string(&block_1, "tx", 0);
+    let cb1_txid_le = reverse_hex(cb1_txid);
+    let hash_2 = bitcoind.cli(&["getblockhash", "2"]);
+    let block_2 = bitcoind.cli(&["getblock", hash_2.trim_end(), "1"]);
+    let cb2_txid = array_string(&block_2, "tx", 0);
+    let cb2_txid_le = reverse_hex(cb2_txid);
+
+    let p2wsh_op_true = "00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+    let legacy_spend = format!(
+        "0200000001{cb1_txid_le}0000000000ffffffff0100e1f5050000000022{p2wsh_op_true}00000000"
+    );
+    let block_103_json =
+        bitcoind.cli(&["generateblock", "raw(53)", &format!("[\"{legacy_spend}\"]")]);
+    let block_103_hash = string_field(&block_103_json, "hash");
+    let block_103 = bitcoind.cli(&["getblock", block_103_hash, "1"]);
+    let legacy_txid = array_string(&block_103, "tx", 1);
+    let legacy_txid_le = reverse_hex(legacy_txid);
+
+    let witness_spend = format!(
+        "02000000000101{legacy_txid_le}0000000000ffffffff01c09ee60500000000015101015100000000"
+    );
+    let block_104_json = bitcoind.cli(&[
+        "generateblock",
+        "raw(54)",
+        &format!("[\"{witness_spend}\"]"),
+    ]);
+    let stale_104_hash = string_field(&block_104_json, "hash").to_owned();
+    let stale_104_block = bitcoind.cli(&["getblock", &stale_104_hash, "1"]);
+    let stale_104_txids: Vec<String> = array_strings(&stale_104_block, "tx")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(stale_104_txids.len(), 2);
+
+    bitcoind.cli(&["generatetodescriptor", "1", "raw(54)"]);
+    let stale_105_hash = bitcoind.cli(&["getblockhash", "105"]);
+    let stale_105_hash = stale_105_hash.trim_end().to_owned();
+    let stale_105_block = bitcoind.cli(&["getblock", &stale_105_hash, "1"]);
+    let stale_105_txids: Vec<String> = array_strings(&stale_105_block, "tx")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-txindex-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    {
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
+        let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
+        let _ = elo.block_at(bitcoind.peer, 105);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+    for name in [
+        "txpos_meta",
+        "txpos_dir",
+        "txpos_data",
+        "txid_meta",
+        "txid_grid",
+    ] {
+        assert!(
+            !datadir.0.join("regtest").join(name).exists(),
+            "unexpected {name} file when --txindex is disabled"
+        );
+    }
+
+    {
+        let mut elo = Elo::start_with(&[
+            "--datadir",
+            datadir_arg,
+            "--txindex",
+            "--peer",
+            &peer,
+            "regtest",
+        ]);
+        let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
+        let _ = elo.index_at("txpos", 105);
+        let _ = elo.index_at("txid", 105);
+        for name in ["txpos_meta", "txid_meta", "txid_grid"] {
+            assert!(
+                datadir.0.join("regtest").join(name).exists(),
+                "missing {name} file when --txindex is enabled"
+            );
+        }
+
+        bitcoind.cli(&["invalidateblock", &stale_104_hash]);
+        let replacement_spend =
+            format!("0200000001{cb2_txid_le}0000000000ffffffff0100e1f50500000000015200000000");
+        bitcoind.cli(&[
+            "generateblock",
+            "raw(55)",
+            &format!("[\"{replacement_spend}\"]"),
+        ]);
+        bitcoind.cli(&["generatetodescriptor", "2", "raw(55)"]);
+        let hash_106 = bitcoind.cli(&["getblockhash", "106"]);
+        let hash_106 = hash_106.trim_end();
+        let _ = elo.tip_at(bitcoind.peer, 106, hash_106);
+        let _ = elo.block_at(bitcoind.peer, 106);
+        let _ = elo.index_at("txpos", 106);
+        let _ = elo.index_at("txid", 106);
+        elo.process.signal("TERM");
+        assert_eq!(elo.process.exit_code(), Some(0));
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let chain = elo::chain::Chain::open(
+        elo::chainparams::Network::Regtest,
+        &datadir.0.join("regtest"),
+        now,
+        elo::chainparams::Network::Regtest.default_assume_valid(),
+        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chain.txpos_height(), Some(106));
+    assert_eq!(chain.txid_height(), Some(106));
+
+    for height in 0..=106 {
+        let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+        let block_hash = block_hash.trim_end();
+        let block_json = bitcoind.cli(&["getblock", block_hash, "1"]);
+        let txids = array_strings(&block_json, "tx");
+        assert!(!txids.is_empty(), "empty tx list at height {height}");
+        for txid_hex in txids {
+            let txid = display_hex_to_bytes(txid_hex);
+            let stored = chain
+                .read_transaction_by_txid(txid)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing tx {txid_hex} at height {height}"));
+            assert_eq!(stored.block_height(), height, "tx {txid_hex}");
+            assert_eq!(
+                stored.block_hash_display().to_string(),
+                block_hash,
+                "height {height} tx {txid_hex}"
+            );
+            if height == 0 {
+                let raw_genesis = bitcoind.cli(&["getblock", block_hash, "0"]);
+                let raw_genesis = raw_genesis.trim_end();
+                assert!(
+                    raw_genesis.ends_with(&hex_bytes(stored.bytes())),
+                    "genesis tx bytes mismatch"
+                );
+            } else {
+                let expected_raw = bitcoind.cli(&["getrawtransaction", txid_hex, "false"]);
+                let expected_raw = expected_raw.trim_end();
+                assert_eq!(
+                    hex_bytes(stored.bytes()),
+                    expected_raw,
+                    "raw tx mismatch at height {height} tx {txid_hex}"
+                );
+            }
+        }
+    }
+
+    for stale_txid in stale_104_txids.iter().chain(stale_105_txids.iter()) {
+        assert_eq!(
+            chain
+                .read_transaction_by_txid(display_hex_to_bytes(stale_txid))
+                .unwrap(),
+            None,
+            "stale tx {stale_txid} should be unwound after reorg"
+        );
+    }
+    assert_eq!(chain.read_transaction_by_txid([0xaa; 32]).unwrap(), None);
 }
 
 fn bytes_to_display_hex(bytes: &[u8; 32]) -> String {
@@ -2738,8 +2962,9 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         datadir_arg,
         "--rpc",
         "127.0.0.1:0",
-        "regtest",
+        "--peer",
         &peer,
+        "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
     let rpc_address: std::net::SocketAddr = rpc_event
@@ -3043,7 +3268,7 @@ fn script_threads_flag_syncs_signed_blocks_on_one_and_four_threads() {
     let peer = bitcoind.peer.to_string();
 
     let status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-        .args(["--script-threads", "0", "regtest", &peer])
+        .args(["--script-threads", "0", "--peer", &peer, "regtest"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -3095,7 +3320,7 @@ fn script_threads_flag_syncs_signed_blocks_on_one_and_four_threads() {
 
     let mut collected = Vec::new();
     for threads in ["1", "4"] {
-        let elo = Elo::start_with(&["--script-threads", threads, "regtest", &peer]);
+        let elo = Elo::start_with(&["--script-threads", threads, "--peer", &peer, "regtest"]);
         let _ = elo.tip_at(bitcoind.peer, total_height, best_hash);
         let tip_block = elo.block_at(bitcoind.peer, u64::from(total_height));
         assert!(
@@ -3274,7 +3499,7 @@ fn asmap_logs_embedded_and_custom_file_and_rejects_bad_files_and_supports_no_asm
     );
     std::fs::create_dir(&dir.0).unwrap();
 
-    let embedded = Elo::start_with(&["regtest", "127.0.0.1:1"]);
+    let embedded = Elo::start_with(&["--peer", "127.0.0.1:1", "regtest"]);
     let line = embedded.event("asmap", END_TIMEOUT);
     assert_eq!(
         line,
@@ -3292,7 +3517,7 @@ fn asmap_logs_embedded_and_custom_file_and_rejects_bad_files_and_supports_no_asm
     ];
     std::fs::write(&custom_path, custom_bytes).unwrap();
     let custom_arg = custom_path.to_str().unwrap();
-    let custom = Elo::start_with(&["--asmap", custom_arg, "regtest", "127.0.0.1:1"]);
+    let custom = Elo::start_with(&["--asmap", custom_arg, "--peer", "127.0.0.1:1", "regtest"]);
     let line = custom.event("asmap", END_TIMEOUT);
     assert_eq!(
         line,
@@ -3305,7 +3530,8 @@ fn asmap_logs_embedded_and_custom_file_and_rejects_bad_files_and_supports_no_asm
 
     let missing_path = dir.0.join("missing.dat");
     let missing_arg = missing_path.to_str().unwrap();
-    let mut missing = Elo::start_with(&["--asmap", missing_arg, "regtest", "127.0.0.1:1"]);
+    let mut missing =
+        Elo::start_with(&["--asmap", missing_arg, "--peer", "127.0.0.1:1", "regtest"]);
     let exit = missing.event("exit", END_TIMEOUT);
     assert!(
         exit.starts_with("level=error event=exit reason=\"asmap: "),
@@ -3316,7 +3542,8 @@ fn asmap_logs_embedded_and_custom_file_and_rejects_bad_files_and_supports_no_asm
     let invalid_path = dir.0.join("invalid.dat");
     std::fs::write(&invalid_path, b"\xff\xff").unwrap();
     let invalid_arg = invalid_path.to_str().unwrap();
-    let mut invalid = Elo::start_with(&["--asmap", invalid_arg, "regtest", "127.0.0.1:1"]);
+    let mut invalid =
+        Elo::start_with(&["--asmap", invalid_arg, "--peer", "127.0.0.1:1", "regtest"]);
     let exit = invalid.event("exit", END_TIMEOUT);
     assert!(
         exit.starts_with("level=error event=exit reason=\"asmap: "),
@@ -3332,8 +3559,9 @@ fn asmap_logs_embedded_and_custom_file_and_rejects_bad_files_and_supports_no_asm
         "0",
         "--rpc-cookie",
         cookie_arg,
-        "regtest",
+        "--peer",
         "127.0.0.1:1",
+        "regtest",
     ]);
     let _ = disabled.event("rpc", END_TIMEOUT);
     assert!(disabled.events("asmap").is_empty());
@@ -3353,7 +3581,7 @@ impl Elo {
     }
 
     fn start_on(peer: &str) -> Self {
-        Self::start_with(&["regtest", peer])
+        Self::start_with(&["--peer", peer, "regtest"])
     }
 
     fn start_with(args: &[&str]) -> Self {
@@ -3722,8 +3950,9 @@ impl GatedElo {
             args.push("--rpc");
             args.push("127.0.0.1:0");
         }
-        args.push("regtest");
+        args.push("--connect");
         args.push(&peer_arg);
+        args.push("regtest");
         let elo = Elo::start_with(&args);
         let metrics_line = elo.event("metrics", SYNC_TIMEOUT);
         let metrics_address: std::net::SocketAddr = metrics_line
@@ -4497,7 +4726,7 @@ fn addrman_persists_secret_key_and_recovers_from_corrupt_file() {
     let addrman_path = datadir.0.join("regtest").join("addrman.dat");
 
     {
-        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
         let _ = elo.event("tip", SYNC_TIMEOUT);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
@@ -4519,7 +4748,7 @@ fn addrman_persists_secret_key_and_recovers_from_corrupt_file() {
     );
 
     {
-        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
         let _ = elo.event("tip", SYNC_TIMEOUT);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
@@ -4539,7 +4768,7 @@ fn addrman_persists_secret_key_and_recovers_from_corrupt_file() {
 
     std::fs::write(&addrman_path, b"corrupt addrman data").unwrap();
     {
-        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
+        let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
         let _ = elo.event("tip", SYNC_TIMEOUT);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
@@ -4629,8 +4858,9 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
             "0",
             "--rpc",
             "0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
 
         let mut saw_start = false;
@@ -4649,17 +4879,17 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
                 .expect("elo exited before rpc startup");
             if line
                 == format!(
-                    "level=info event=migrate phase=start from=3 to=4 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=start from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_start = true;
-            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=4 height=")
+            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=5 height=")
                 && line.ends_with(&format!(" blocks={FIXTURE_HEIGHT}"))
             {
                 saw_replay = true;
             } else if line
                 == format!(
-                    "level=info event=migrate phase=done from=3 to=4 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=done from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_done = true;
@@ -4744,8 +4974,9 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
             "0",
             "--rpc",
             "0",
-            "regtest",
+            "--peer",
             &peer,
+            "regtest",
         ]);
         let mut metrics_addr: Option<std::net::SocketAddr> = None;
         let mut rpc_addr: Option<std::net::SocketAddr> = None;
@@ -4809,8 +5040,9 @@ fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
             .arg("--datadir")
             .arg(datadir.0.to_str().unwrap())
-            .arg("regtest")
+            .arg("--peer")
             .arg("127.0.0.1:1")
+            .arg("regtest")
             .stdout(writer)
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -4828,4 +5060,147 @@ fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
 
     let sb_after = std::fs::read(regtest_dir.join("superblock")).unwrap();
     assert_eq!(u32::from_le_bytes(sb_after[4..8].try_into().unwrap()), 3);
+}
+
+#[test]
+fn connect_multiple_bitcoind_peers_syncs_and_fails_over_on_disconnect() {
+    let node_a = Bitcoind::start();
+    let node_b = Bitcoind::start();
+    let peer_a = node_a.peer.to_string();
+    let peer_b = node_b.peer.to_string();
+
+    let positional_status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["regtest", &peer_a])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(positional_status.code(), Some(2));
+
+    let conflict_status = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--peer", &peer_a, "--connect", &peer_b, "regtest"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(conflict_status.code(), Some(2));
+
+    node_b.cli(&["addnode", &peer_a, "onetry"]);
+    node_a.cli(&["generatetodescriptor", "5", "raw(51)"]);
+    let hash_5 = node_a.cli(&["getbestblockhash"]);
+    let hash_5 = hash_5.trim_end();
+    let sync_deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    while node_b.cli(&["getblockcount"]).trim() != "5" {
+        assert!(
+            std::time::Instant::now() < sync_deadline,
+            "node_b did not sync 5 blocks from node_a"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let cookie_dir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-multi-connect-{}-{}",
+            std::process::id(),
+            node_a.peer.port()
+        )),
+    );
+    std::fs::create_dir(&cookie_dir.0).unwrap();
+    let cookie_path = cookie_dir.0.join("elo.cookie");
+    let cookie_arg = cookie_path.to_str().unwrap();
+
+    let mut elo = Elo::start_with(&[
+        "--connect",
+        &peer_a,
+        "--connect",
+        &peer_b,
+        "--rpc",
+        "127.0.0.1:0",
+        "--rpc-cookie",
+        cookie_arg,
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .split_once(" cookie=")
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+
+    let elo_cli = |args: &[&str]| {
+        let output = cli_command(
+            &[
+                "-regtest",
+                &format!("-rpccookiefile={cookie_arg}"),
+                &format!("-rpcport={}", rpc_address.port()),
+            ],
+            args,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    loop {
+        if elo_cli(&["getconnectioncount"]).trim() == "2"
+            && elo_cli(&["getblockcount"]).trim() == "5"
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "elo did not connect to both peers and sync 5 blocks"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(elo_cli(&["getbestblockhash"]).trim(), hash_5);
+    let peers_json = elo_cli(&["getpeerinfo"]);
+    assert!(peers_json.contains(&peer_a), "{peers_json}");
+    assert!(peers_json.contains(&peer_b), "{peers_json}");
+    assert!(
+        peers_json.contains("\"connection_type\": \"block-relay-only\""),
+        "{peers_json}"
+    );
+    assert!(
+        !peers_json.contains("\"connection_type\": \"outbound-full-relay\""),
+        "{peers_json}"
+    );
+
+    let node_a_peers = node_a.cli(&["getpeerinfo"]);
+    let elo_node_id = node_a_peers
+        .split("\"id\": ")
+        .skip(1)
+        .find_map(|chunk| {
+            chunk.contains("/elo:").then(|| {
+                chunk
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+        })
+        .expect("elo peer on node_a");
+    node_a.cli(&["disconnectnode", "", &elo_node_id]);
+    let end_line = elo.event("end", END_TIMEOUT);
+    assert!(end_line.contains(&peer_a), "{end_line}");
+
+    node_b.cli(&["generatetodescriptor", "2", "raw(51)"]);
+    let hash_7 = node_b.cli(&["getbestblockhash"]);
+    let hash_7 = hash_7.trim_end();
+    let failover_deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    while elo_cli(&["getblockcount"]).trim() != "7" {
+        assert!(
+            std::time::Instant::now() < failover_deadline,
+            "elo did not sync height 7 from remaining peer node_b"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(elo_cli(&["getbestblockhash"]).trim(), hash_7);
+
+    assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
+    assert_eq!(elo.process.exit_code(), Some(0));
 }
