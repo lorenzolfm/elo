@@ -30,6 +30,10 @@ pub(crate) const V2_HANDSHAKE_REPLY_LEN: usize =
 
 const V2_CIPHERTEXT_OVERHEAD: usize = crate::bip324::HEADER_LEN + crate::bip324::TAG_LEN;
 
+pub(crate) const V2_READ_BUF_LEN: usize = 4096;
+
+const READ_POLL_STEPS_MAX: usize = 64;
+
 const V2_SHORT_IDS: [crate::protocol::MessageType; 30] = [
     crate::protocol::MessageType::from_name("addr"),
     crate::protocol::BLOCK,
@@ -75,6 +79,8 @@ const _: () = assert!(MESSAGE_HEADER_SIZE + PAYLOAD_LENGTH_MAX as usize <= WIRE_
 const _: () = assert!(V2_HANDSHAKE_REPLY_LEN == 36);
 const _: () = assert!(V2_CIPHERTEXT_OVERHEAD == 17);
 const _: () = assert!(V2_SHORT_IDS.len() < u8::MAX as usize);
+const _: () = assert!(V2_READ_BUF_LEN > 0);
+const _: () = assert!(READ_POLL_STEPS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum V2PacketLimit {
@@ -441,13 +447,6 @@ impl PartialV2Packet {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     fn at_boundary(&self) -> bool {
         matches!(self, Self::Length { filled: 0, .. })
     }
@@ -729,13 +728,6 @@ impl V2Transport {
         self.limit.payload_limit(msg_type)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn at_packet_boundary(&self) -> bool {
         matches!(self.unread, Unread::Empty) && self.packet.at_boundary()
     }
@@ -848,6 +840,330 @@ fn feed_app(
         }
     }
     Ok(None)
+}
+
+#[derive(Debug)]
+pub(crate) enum PartialV1Frame {
+    Header {
+        bytes: [u8; MESSAGE_HEADER_SIZE],
+        filled: usize,
+    },
+    Payload {
+        header: MessageHeader,
+        payload: Vec<u8>,
+        filled: usize,
+    },
+}
+
+impl PartialV1Frame {
+    pub(crate) fn new() -> Self {
+        Self::Header {
+            bytes: [0; MESSAGE_HEADER_SIZE],
+            filled: 0,
+        }
+    }
+
+    pub(crate) fn at_boundary(&self) -> bool {
+        matches!(self, Self::Header { filled: 0, .. })
+    }
+
+    pub(crate) fn missing(&mut self) -> (&mut [u8], &mut usize) {
+        match self {
+            Self::Header { bytes, filled } => (&mut bytes[*filled..], filled),
+            Self::Payload {
+                payload, filled, ..
+            } => (&mut payload[*filled..], filled),
+        }
+    }
+
+    pub(crate) fn decoded_header(
+        &self,
+        network: crate::chainparams::Network,
+    ) -> Result<Option<MessageHeader>, Error> {
+        if let Self::Header {
+            bytes,
+            filled: MESSAGE_HEADER_SIZE,
+        } = self
+        {
+            return decode_header(network, bytes).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn begin_payload(&mut self, header: MessageHeader) {
+        assert!(matches!(
+            self,
+            Self::Header {
+                filled: MESSAGE_HEADER_SIZE,
+                ..
+            }
+        ));
+        let payload = vec![0; header.payload_length()];
+        *self = Self::Payload {
+            header,
+            payload,
+            filled: 0,
+        };
+    }
+
+    pub(crate) fn finish_payload(&mut self) -> Result<Option<Message>, Error> {
+        if let Self::Payload {
+            header,
+            payload,
+            filled,
+        } = self
+            && *filled == payload.len()
+        {
+            let header = *header;
+            let payload = std::mem::take(payload);
+            *self = Self::new();
+            return check_payload(header, payload).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn cut(
+        &mut self,
+        network: crate::chainparams::Network,
+    ) -> Result<Option<Message>, Error> {
+        if let Some(header) = self.decoded_header(network)? {
+            self.begin_payload(header);
+        }
+        self.finish_payload()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Io(std::io::Error),
+    Closed,
+    Truncated,
+    Transport(Error),
+}
+
+#[derive(Debug)]
+pub(crate) enum PeerFraming {
+    V1 {
+        network: crate::chainparams::Network,
+        frame: PartialV1Frame,
+    },
+    V2(Box<V2Transport>),
+}
+
+impl PeerFraming {
+    pub(crate) fn v1(network: crate::chainparams::Network) -> Self {
+        Self::V1 {
+            network,
+            frame: PartialV1Frame::new(),
+        }
+    }
+
+    pub(crate) fn v2(transport: Box<V2Transport>) -> Self {
+        Self::V2(transport)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to utreexo client in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn wire_version(&self) -> WireVersion {
+        match self {
+            Self::V1 { .. } => WireVersion::V1,
+            Self::V2(_) => WireVersion::V2,
+        }
+    }
+
+    pub(crate) fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
+        match self {
+            Self::V1 { .. } => None,
+            Self::V2(transport) => Some(*transport.session_id()),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to bridge serving in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
+        match self {
+            Self::V1 { .. } => PAYLOAD_LENGTH_MAX as usize,
+            Self::V2(transport) => transport.max_payload_len(msg_type),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposed for framing boundary inspection in transport"
+        )
+    )]
+    pub(crate) fn at_boundary(&self) -> bool {
+        match self {
+            Self::V1 { frame, .. } => frame.at_boundary(),
+            Self::V2(transport) => transport.at_packet_boundary(),
+        }
+    }
+
+    pub(crate) fn encode(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        match self {
+            Self::V1 { network, .. } => encode(*network, msg_type, payload),
+            Self::V2(transport) => transport.encode(msg_type, payload),
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to utreexo client in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn try_encode(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::V1 { network, .. } => try_encode(*network, msg_type, payload),
+            Self::V2(transport) => transport.try_encode(msg_type, payload),
+        }
+    }
+
+    pub(crate) fn poll_read_message<S>(
+        &mut self,
+        stream: &mut S,
+        cx: &mut std::task::Context<'_>,
+        max_steps: usize,
+    ) -> std::task::Poll<Result<Message, ReadError>>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        assert!(max_steps > 0);
+        match self {
+            Self::V1 { network, frame } => {
+                let network = *network;
+                for _ in 0..max_steps {
+                    match frame.cut(network) {
+                        Ok(Some(message)) => {
+                            assert!(frame.at_boundary());
+                            return std::task::Poll::Ready(Ok(message));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return std::task::Poll::Ready(Err(ReadError::Transport(error)));
+                        }
+                    }
+                    let (missing, filled) = frame.missing();
+                    assert!(!missing.is_empty());
+                    let mut read_buf = tokio::io::ReadBuf::new(missing);
+                    match tokio::io::AsyncRead::poll_read(
+                        std::pin::Pin::new(&mut *stream),
+                        cx,
+                        &mut read_buf,
+                    ) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Err(error)) => {
+                            return std::task::Poll::Ready(Err(ReadError::Io(error)));
+                        }
+                        std::task::Poll::Ready(Ok(())) => {
+                            let count = read_buf.filled().len();
+                            if count == 0 {
+                                let error = if frame.at_boundary() {
+                                    ReadError::Closed
+                                } else {
+                                    ReadError::Truncated
+                                };
+                                return std::task::Poll::Ready(Err(error));
+                            }
+                            *filled += count;
+                        }
+                    }
+                }
+                match frame.cut(network) {
+                    Ok(Some(message)) => {
+                        assert!(frame.at_boundary());
+                        std::task::Poll::Ready(Ok(message))
+                    }
+                    Ok(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Err(error) => std::task::Poll::Ready(Err(ReadError::Transport(error))),
+                }
+            }
+            Self::V2(transport) => {
+                let mut buf = [0u8; V2_READ_BUF_LEN];
+                for _ in 0..max_steps {
+                    match transport.next_message() {
+                        Ok(Some(message)) => return std::task::Poll::Ready(Ok(message)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            return std::task::Poll::Ready(Err(ReadError::Transport(error)));
+                        }
+                    }
+                    let want = transport.next_read_len().min(buf.len());
+                    assert!(want > 0);
+                    let mut read_buf = tokio::io::ReadBuf::new(&mut buf[..want]);
+                    match tokio::io::AsyncRead::poll_read(
+                        std::pin::Pin::new(&mut *stream),
+                        cx,
+                        &mut read_buf,
+                    ) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(Err(error)) => {
+                            return std::task::Poll::Ready(Err(ReadError::Io(error)));
+                        }
+                        std::task::Poll::Ready(Ok(())) => {
+                            let count = read_buf.filled().len();
+                            if count == 0 {
+                                let error = if transport.at_packet_boundary() {
+                                    ReadError::Closed
+                                } else {
+                                    ReadError::Truncated
+                                };
+                                return std::task::Poll::Ready(Err(error));
+                            }
+                            let mut slice = &buf[..count];
+                            match transport.feed(&mut slice) {
+                                Ok(Some(message)) => {
+                                    assert!(slice.is_empty());
+                                    return std::task::Poll::Ready(Ok(message));
+                                }
+                                Ok(None) => {
+                                    assert!(slice.is_empty());
+                                }
+                                Err(error) => {
+                                    return std::task::Poll::Ready(Err(ReadError::Transport(
+                                        error,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    pub(crate) async fn read_message<S>(&mut self, stream: &mut S) -> Result<Message, ReadError>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        std::future::poll_fn(|cx| self.poll_read_message(stream, cx, READ_POLL_STEPS_MAX)).await
+    }
 }
 
 #[cfg(fuzzing)]
@@ -2081,6 +2397,135 @@ mod tests {
         ] {
             assert!(!format!("{err}").is_empty());
         }
+    }
+
+    #[test]
+    fn peer_framing_v1_and_v2_cover_boundary_eof_and_bounded_polling() {
+        struct ByteByByte<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+        }
+
+        impl tokio::io::AsyncRead for ByteByByte<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pos < self.bytes.len() && buf.remaining() > 0 {
+                    buf.put_slice(&self.bytes[self.pos..self.pos + 1]);
+                    self.pos += 1;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let network = crate::chainparams::Network::Regtest;
+        let mut v1 = super::PeerFraming::v1(network);
+        assert_eq!(v1.wire_version(), super::WireVersion::V1);
+        assert_eq!(v1.session_id(), None);
+        assert_eq!(
+            v1.max_payload_len(crate::protocol::PING),
+            super::PAYLOAD_LENGTH_MAX as usize
+        );
+        assert!(v1.at_boundary());
+
+        let v1_wire = v1.encode(crate::protocol::PING, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            v1.try_encode(crate::protocol::PING, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            Some(v1_wire.clone())
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut empty: &[u8] = &[];
+            assert!(matches!(
+                v1.read_message(&mut empty).await,
+                Err(super::ReadError::Closed)
+            ));
+            assert!(v1.at_boundary());
+
+            let mut truncated_header = &v1_wire[..3];
+            assert!(matches!(
+                v1.read_message(&mut truncated_header).await,
+                Err(super::ReadError::Truncated)
+            ));
+            assert!(!v1.at_boundary());
+
+            let mut v1 = super::PeerFraming::v1(network);
+            let mut truncated_payload = &v1_wire[..super::MESSAGE_HEADER_SIZE + 2];
+            assert!(matches!(
+                v1.read_message(&mut truncated_payload).await,
+                Err(super::ReadError::Truncated)
+            ));
+            assert!(!v1.at_boundary());
+
+            let mut v1 = super::PeerFraming::v1(network);
+            let mut slow = ByteByByte {
+                bytes: &v1_wire,
+                pos: 0,
+            };
+            let msg = std::future::poll_fn(|cx| v1.poll_read_message(&mut slow, cx, 1))
+                .await
+                .unwrap();
+            assert_eq!(msg.msg_type(), crate::protocol::PING);
+            assert_eq!(msg.payload(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert!(v1.at_boundary());
+
+            let init_kp = test_key_pair(0x71, 0x72);
+            let resp_kp = test_key_pair(0x73, 0x74);
+            let init_pub = init_kp.pubkey();
+            let resp_pub = resp_kp.pubkey();
+            let init_cipher =
+                init_kp.derive_cipher(&resp_pub, network, crate::bip324::Role::Initiator);
+            let expected_sid = *init_cipher.session_id();
+            let resp_cipher =
+                resp_kp.derive_cipher(&init_pub, network, crate::bip324::Role::Responder);
+
+            let mut v2_client =
+                super::PeerFraming::v2(Box::new(super::V2Transport::new(init_cipher)));
+            let mut v2_server =
+                super::PeerFraming::v2(Box::new(super::V2Transport::new(resp_cipher)));
+            assert_eq!(v2_client.wire_version(), super::WireVersion::V2);
+            assert_eq!(v2_client.session_id(), Some(expected_sid));
+            assert_eq!(
+                v2_client.max_payload_len(crate::protocol::PING),
+                super::PAYLOAD_LENGTH_MAX as usize
+            );
+            assert!(v2_server.at_boundary());
+
+            let mut empty: &[u8] = &[];
+            assert!(matches!(
+                v2_server.read_message(&mut empty).await,
+                Err(super::ReadError::Closed)
+            ));
+            assert!(v2_server.at_boundary());
+
+            let v2_wire = v2_client
+                .try_encode(crate::protocol::PING, &[9, 8, 7, 6, 5, 4, 3, 2])
+                .unwrap();
+            let mut slow_v2 = ByteByByte {
+                bytes: &v2_wire,
+                pos: 0,
+            };
+            let msg = std::future::poll_fn(|cx| v2_server.poll_read_message(&mut slow_v2, cx, 1))
+                .await
+                .unwrap();
+            assert_eq!(msg.msg_type(), crate::protocol::PING);
+            assert_eq!(msg.payload(), &[9, 8, 7, 6, 5, 4, 3, 2]);
+            assert!(v2_server.at_boundary());
+
+            let v2_wire_2 = v2_client.encode(crate::protocol::VERACK, &[]);
+            let mut truncated_v2 = &v2_wire_2[..5];
+            assert!(matches!(
+                v2_server.read_message(&mut truncated_v2).await,
+                Err(super::ReadError::Truncated)
+            ));
+            assert!(!v2_server.at_boundary());
+        });
     }
 
     #[cfg(fuzzing)]
