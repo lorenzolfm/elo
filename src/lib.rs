@@ -22,6 +22,7 @@ pub mod misbehavior;
 pub mod net;
 mod net_processing;
 pub mod netgroup;
+pub mod node;
 mod p2p_bounds;
 pub mod peer_manager;
 mod pow;

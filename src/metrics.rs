@@ -161,7 +161,7 @@ pub struct Metrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PeerState {
+pub(crate) enum PeerState {
     Dial,
     Sync,
     Synced,
@@ -292,6 +292,24 @@ impl Metrics {
         self.peer.set(PeerState::Wait);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress(progress);
+    }
+
+    pub(crate) fn set_peer_state(&self, state: PeerState) {
+        self.peer.set(state);
+    }
+
+    pub(crate) fn record_reconnect(&self) {
+        self.reconnects.set(self.reconnects.get().saturating_add(1));
+    }
+
+    pub(crate) fn addresses_counts(&self, accepted: u64, rate_limited: u64) {
+        self.addresses_accepted
+            .set(self.addresses_accepted.get().saturating_add(accepted));
+        self.addresses_rate_limited.set(
+            self.addresses_rate_limited
+                .get()
+                .saturating_add(rate_limited),
+        );
     }
 
     pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {

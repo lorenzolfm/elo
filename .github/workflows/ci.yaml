@@ -509,7 +509,7 @@ jobs:
           nix shell --inputs-from . nixpkgs#bitcoind --command bitcoind -regtest \
             -datadir="$datadir" -daemonwait
           docker run --detach --name elo --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --network host elo:local regtest 127.0.0.1
+            --security-opt no-new-privileges --network host elo:local --connect 127.0.0.1 regtest
           genesis=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206
           tip="level=info event=tip peer=127.0.0.1:18444 height=0"
           tip="$tip hash=$genesis work=$(printf '%064x' 2)"
