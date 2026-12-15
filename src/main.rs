@@ -2658,6 +2658,9 @@ mod tests {
             "--asmap",
             "--no-asmap",
             "--peer",
+            "--proxy",
+            "--onion",
+            "--onlynet",
             "--connect",
             "-h, --help",
             "-V, --version",
@@ -2678,6 +2681,11 @@ mod tests {
                 flag: "--rpc",
                 value: String::from("bad"),
             },
+            super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("bad"),
+            },
+            super::ParseError::InvalidOnlyNet(String::from("i2p")),
             super::ParseError::InvalidAssumeValid(String::from("xyz")),
             super::ParseError::InvalidNurseryBytes(String::from("0")),
             super::ParseError::InvalidScriptThreads(String::from("0")),
@@ -3417,5 +3425,10 @@ no-asmap = true
         assert!(!repeated_onlynet.proxy.onlynet.ipv4);
         assert!(!repeated_onlynet.proxy.onlynet.ipv6);
         assert!(repeated_onlynet.proxy.onlynet.onion);
+
+        let only_ipv4 = parse_options(&["--onlynet", "ipv4", "mainnet"]).unwrap();
+        assert!(only_ipv4.proxy.onlynet.ipv4);
+        assert!(!only_ipv4.proxy.onlynet.ipv6);
+        assert!(!only_ipv4.proxy.onlynet.onion);
     }
 }
