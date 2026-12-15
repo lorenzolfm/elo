@@ -1,6 +1,9 @@
 # elo
 
-A Bitcoin node daemon. Work in progress: the binary dials one peer, tries the
+A Bitcoin node daemon. Work in progress: by default, the binary runs 8 full
+outbound and 2 block-relay-only connections concurrently (one owner task holding
+the chain, UTXO set, and peer manager; one task per connection over bounded
+channels). For each peer, elo tries the
 BIP324 v2 transport first and falls back to v1 (unless `--v1` is set), does the
 `version`/`verack` handshake (requiring `NODE_NETWORK` and `NODE_WITNESS`)
 and logs the peer's `version`. Then it syncs
@@ -96,7 +99,7 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
+elo [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -118,28 +121,36 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
 options accept both `--flag value` and `--flag=value`; `elo --help` lists all
 options.
 
-The peer is an IP address or a name. Before each dial, elo looks up the name
+`--peer <host[:port]>` adds a manual peer (repeatable up to 8, exempt from the
+automatic slot and netgroup limits) alongside the 8 full outbound and 2
+block-relay-only automatic connections. `--connect <host[:port]>` runs in
+exclusive mode (repeatable up to 8, mutually exclusive with `--peer`), dialing
+only those peers with no automatic outbound, DNS seeds, or anchors. Each peer
+target is an IP address or a name. Before each dial, elo looks up a name
 with the resolver of the OS, within 30 s. It takes at most 256 of its
 addresses, in a random order, and dials them in that order until one takes the
-connect. So a name with many addresses, such as a DNS seed, gives a new peer
-on each dial. A failed lookup is an `end`, and elo looks up the name again
+connect. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-With no peer, elo selects peers from its address table. It queries DNS seeds
+Without `--connect`, elo fills its 8 full outbound and 2 block-relay-only slots
+from its address table (enforcing at most one automatic outbound connection per
+netgroup). It queries DNS seeds
 only when the table has fewer than 1000 addresses or after 60 s with no
 connection, looking up `x9.<seed>` first (nodes serving blocks and witness
 data) and falling back to `<seed>`, taking at most 32 routable addresses into
 the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
-seed addresses. Regtest has no seeds, so `elo regtest` needs a peer.
+seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
+`--connect`.
 
-With no peer and `--datadir`, a clean stop (a signal or the `stop` RPC) writes
-the address of the connected peer to `<path>/<network>/anchors.dat`. On the
-next start, elo reads that file, deletes it, and dials those addresses first,
-each one time, before it looks up a seed. A connection to an anchor relays
-blocks only: no addresses. A missing, torn, corrupt or too large
+Without `--connect` and with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
+the addresses of the connected block-relay-only peers (up to 2) to
+`<path>/<network>/anchors.dat`. On the
+next start, elo reads that file, deletes it, and dials those addresses first
+into the block-relay-only slots, before it looks up a seed. A connection to an
+anchor relays blocks only: no addresses. A missing, torn, corrupt or too large
 file gives no anchors and is not an error. A crash leaves no file, so elo does
-not dial the same anchors again after each crash. A peer that you name does not
+not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
 
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
@@ -322,7 +333,7 @@ file with `--rpc`):
 
 ```sh
 nix build .#elo-image && docker load --input result
-docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.0.0.1
+docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 127.0.0.1 regtest
 ```
 
 elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has a handler for
