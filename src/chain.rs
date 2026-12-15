@@ -1313,20 +1313,18 @@ impl ChainView {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_ready_utxo_state<E>(
+fn restore_ready_utxo_state(
     chain: &mut ChainInner,
     store: &mut crate::storage::HeaderStore,
     loaded: &crate::storage::LoadedHeaders,
     mut forest: crate::utxo_forest::ExternalCoinForest,
     network: crate::chainparams::Network,
-    work_min: crate::pow::Work,
     work_cache: &mut crate::pow::WorkCache,
     forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
-) -> Result<(), OpenProgressError<E>> {
+) -> Result<(), crate::storage::OpenError> {
     let stored_blocks = store.blocks_height();
     assert!(stored_blocks <= chain.below_tip.len());
-    if chain.work < work_min {
+    if chain.work < chain.work_min {
         if stored_blocks > 0 {
             let prepared = forest
                 .prepare_reset_empty(store.storage_mut())
@@ -1339,9 +1337,7 @@ fn restore_ready_utxo_state<E>(
             };
             if let Err(error) = store.reset_blocks_and_utxo(reset_utxo) {
                 forest.mark_needs_recovery();
-                return Err(OpenProgressError::Open(crate::storage::OpenError::Io(
-                    error,
-                )));
+                return Err(crate::storage::OpenError::Io(error));
             }
             if let Some(reset) = prepared {
                 forest.finish_reset_empty(reset);
@@ -1382,6 +1378,11 @@ fn restore_ready_utxo_state<E>(
             forest,
         );
     }
+    assert_eq!(chain.utxo.height(), store.blocks_height());
+    assert_eq!(
+        chain.blocks_connected,
+        u64::try_from(store.blocks_height()).expect("stored blocks fit in u64")
+    );
     Ok(())
 }
 
@@ -1507,29 +1508,29 @@ impl ChainInner {
                                            stored_blocks: usize|
          -> Result<
             crate::utxo_forest::ExternalCoinForest,
-            OpenProgressError<E>,
+            crate::storage::OpenError,
         > {
-            match utxo_checkpoint.grid.clone() {
+            match &utxo_checkpoint.grid {
                 Some(grid_checkpoint) => crate::utxo_forest::ExternalCoinForest::open(
                     storage,
                     crate::storage::FileId::UtxoGrid,
-                    &grid_checkpoint,
+                    grid_checkpoint,
                     forest_config,
                 )
-                .map_err(|err| OpenProgressError::Open(forest_open_error(err))),
+                .map_err(forest_open_error),
                 None => {
                     assert_eq!(utxo_checkpoint.coins_count, 0);
                     if stored_blocks != 0 {
-                        return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
+                        return Err(crate::storage::OpenError::Corrupt(
                             crate::storage::CorruptReason::UtxoGrid,
-                        )));
+                        ));
                     }
                     crate::utxo_forest::ExternalCoinForest::new_empty(
                         crate::storage::FileId::UtxoGrid,
                         UTXO_GRID_BLOCKS_MAX,
                         forest_config,
                     )
-                    .map_err(|err| OpenProgressError::Open(forest_open_error(err)))
+                    .map_err(forest_open_error)
                 }
             }
         };
@@ -1563,7 +1564,6 @@ impl ChainInner {
                     &loaded,
                     forest,
                     network,
-                    work_min,
                     &mut work_cache,
                     forest_open_error,
                 )?;
@@ -1602,7 +1602,6 @@ impl ChainInner {
                     &loaded,
                     forest,
                     network,
-                    work_min,
                     &mut work_cache,
                     forest_open_error,
                 )?;
