@@ -305,7 +305,7 @@ pub(crate) fn netgroup_to_sim_group(group: crate::netgroup::NetGroup) -> NetGrou
         crate::netgroup::NetGroup::Asn(asn) => NetGroup::Asn(asn.get()),
         crate::netgroup::NetGroup::Ipv4Prefix16(prefix) => NetGroup::Ipv4Prefix16(prefix),
         crate::netgroup::NetGroup::Ipv6Prefix32(prefix) => NetGroup::Ipv6Prefix32(prefix),
-        crate::netgroup::NetGroup::Local => NetGroup::Asn(0),
+        crate::netgroup::NetGroup::Local | crate::netgroup::NetGroup::TorV3(_) => NetGroup::Asn(0),
     }
 }
 
@@ -3128,7 +3128,9 @@ impl SimPeerManager {
         for &action in pm_actions {
             match action {
                 crate::peer_manager::PeerAction::Dial { addr, role } => {
-                    actions.push(PeerAction::Dial { addr, role });
+                    if let Some(socket) = addr.socket_addr() {
+                        actions.push(PeerAction::Dial { addr: socket, role });
+                    }
                 }
                 crate::peer_manager::PeerAction::SendGetAddr { peer } => {
                     actions.push(PeerAction::Send {
@@ -3182,7 +3184,7 @@ impl PeerManager for SimPeerManager {
                 self.inner.handle(
                     crate::peer_manager::PeerEvent::Connected {
                         peer,
-                        addr,
+                        addr: addr.into(),
                         role,
                         now_secs: now.as_secs(),
                     },
@@ -3214,7 +3216,7 @@ impl PeerManager for SimPeerManager {
             PeerEvent::DialFailed { addr, role, now } => {
                 self.inner.handle(
                     crate::peer_manager::PeerEvent::DialFailed {
-                        addr,
+                        addr: addr.into(),
                         role,
                         now_secs: now.as_secs(),
                     },
@@ -3231,7 +3233,7 @@ impl PeerManager for SimPeerManager {
                 self.inner.record_dial_misbehavior(addr, role, violation);
                 self.inner.handle(
                     crate::peer_manager::PeerEvent::DialFailed {
-                        addr,
+                        addr: addr.into(),
                         role,
                         now_secs: now.as_secs(),
                     },
@@ -3457,9 +3459,10 @@ impl PeerManager for SimPeerManager {
                 if let Some(feeler) = self.feeler.as_mut()
                     && feeler.poll_due(now)
                     && let Some(feeler_addr) = self.inner.select_feeler_addr(now.as_secs(), rng)
+                    && let Some(socket) = feeler_addr.socket_addr()
                 {
                     actions.push(PeerAction::Dial {
-                        addr: feeler_addr,
+                        addr: socket,
                         role: PeerRole::Feeler,
                     });
                 }
@@ -4129,8 +4132,8 @@ pub(crate) mod fuzz {
                 crate::peer_manager::PeerPolicy::Automatic {
                     full_slots,
                     block_relay_slots,
-                    manual_peers,
-                    anchors,
+                    manual_peers: manual_peers.into_iter().map(Into::into).collect(),
+                    anchors: anchors.into_iter().map(Into::into).collect(),
                 },
                 bounds,
             )
@@ -7372,7 +7375,7 @@ mod tests {
             let policy = crate::peer_manager::PeerPolicy::Automatic {
                 full_slots: 0,
                 block_relay_slots: 2,
-                manual_peers: vec![flood.addr],
+                manual_peers: vec![flood.addr.into()],
                 anchors: Vec::new(),
             };
             let pm = crate::peer_manager::PeerManagerConfig::new(policy, 30).unwrap();
@@ -7395,8 +7398,8 @@ mod tests {
             );
             let anchors = sim.manager().inner().block_relay_only_addrs();
             assert_eq!(anchors.len(), 2);
-            assert!(anchors.contains(&honest.addr));
-            assert!(anchors.contains(&staller.addr));
+            assert!(anchors.contains(&honest.addr.into()));
+            assert!(anchors.contains(&staller.addr.into()));
             let table = sim.manager().inner().addrman();
             assert_eq!(table.tried_len(), 2);
             assert!(table.new_len() > 0);
@@ -7518,7 +7521,7 @@ mod tests {
                 full_slots: super::OUTBOUND_FULL_MAX,
                 block_relay_slots: super::BLOCK_RELAY_ONLY_MAX,
                 manual_peers: Vec::new(),
-                anchors: vec![anchor_1, anchor_2],
+                anchors: vec![anchor_1.into(), anchor_2.into()],
             },
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
         )
@@ -7534,8 +7537,8 @@ mod tests {
         .unwrap();
         let initial_br = sim.manager().inner().block_relay_only_addrs();
         assert_eq!(initial_br.len(), super::BLOCK_RELAY_ONLY_MAX);
-        assert!(initial_br.contains(&anchor_1));
-        assert!(initial_br.contains(&anchor_2));
+        assert!(initial_br.contains(&anchor_1.into()));
+        assert!(initial_br.contains(&anchor_2.into()));
 
         sim.schedule_reachability(
             super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(10)),
@@ -7559,7 +7562,7 @@ mod tests {
             !sim.manager()
                 .inner()
                 .block_relay_only_addrs()
-                .contains(&anchor_2)
+                .contains(&anchor_2.into())
         );
         assert!(outcome.best_tip_height >= 9);
         assert!(outcome.connections_closed >= 2);
@@ -7765,7 +7768,8 @@ mod tests {
     }
 
     fn is_eclipse_attacker_entry(entry: &crate::addrman::AddrEntry) -> bool {
-        is_eclipse_attacker_ip(entry.addr.ip()) || is_eclipse_attacker_ip(entry.source)
+        entry.addr.ip().is_some_and(is_eclipse_attacker_ip)
+            || entry.source.as_ip().is_some_and(is_eclipse_attacker_ip)
     }
 
     fn run_eclipse_flood_scenario(seed: u64, attacker_sources: usize) -> EclipseFloodReport {
@@ -7901,8 +7905,12 @@ mod tests {
             .unwrap();
         let final_addrman = sim.manager().inner().addrman();
         let attacker_share = final_addrman.table_share(is_eclipse_attacker_entry);
-        let unreachable_attacker_share =
-            final_addrman.table_share(|entry| is_eclipse_unreachable_attacker_ip(entry.addr.ip()));
+        let unreachable_attacker_share = final_addrman.table_share(|entry| {
+            entry
+                .addr
+                .ip()
+                .is_some_and(is_eclipse_unreachable_attacker_ip)
+        });
         let honest_share = final_addrman.table_share(|entry| !is_eclipse_attacker_entry(entry));
 
         assert_eq!(
@@ -8424,7 +8432,7 @@ mod tests {
 
     fn measure_outbound_slot_share(
         pm: &crate::peer_manager::PeerManager<super::SimGroupMapper>,
-        pre_restart_anchors: &[std::net::SocketAddr],
+        pre_restart_anchors: &[crate::net::NetSocketAddr],
     ) -> OutboundSlotShare {
         assert!(pre_restart_anchors.len() <= super::BLOCK_RELAY_ONLY_MAX);
         let mut share = OutboundSlotShare {
@@ -8435,7 +8443,7 @@ mod tests {
             recovered_anchors: 0,
         };
         for peer in pm.peers() {
-            let attacker = is_eclipse_attacker_ip(peer.addr().ip());
+            let attacker = peer.addr().ip().is_some_and(is_eclipse_attacker_ip);
             match peer.role() {
                 super::PeerRole::OutboundFull => {
                     if attacker {
@@ -8565,7 +8573,7 @@ mod tests {
             assert!(
                 pre_restart_anchors
                     .iter()
-                    .all(|addr| !is_eclipse_attacker_ip(addr.ip()))
+                    .all(|addr| !addr.ip().is_some_and(is_eclipse_attacker_ip))
             );
             let saved_addrman = self.sim.manager().inner().addrman().encode();
             let pre_restart_attacker_share = self
@@ -8589,7 +8597,11 @@ mod tests {
             if attack.anchor_mode == AnchorRestartMode::OfflineAtRestart {
                 for &anchor_addr in &pre_restart_anchors {
                     self.sim
-                        .schedule_reachability(restart_at, anchor_addr, false)
+                        .schedule_reachability(
+                            restart_at,
+                            anchor_addr.socket_addr().expect("sim anchor is ip"),
+                            false,
+                        )
                         .expect("anchor offline event fits in queue");
                 }
             }
@@ -8601,8 +8613,12 @@ mod tests {
             let final_pm = self.sim.manager().inner();
             let final_addrman = final_pm.addrman();
             let post_restart_attacker_share = final_addrman.table_share(is_eclipse_attacker_entry);
-            let post_restart_unreachable_share = final_addrman
-                .table_share(|entry| is_eclipse_unreachable_attacker_ip(entry.addr.ip()));
+            let post_restart_unreachable_share = final_addrman.table_share(|entry| {
+                entry
+                    .addr
+                    .ip()
+                    .is_some_and(is_eclipse_unreachable_attacker_ip)
+            });
             let post_restart_honest_share =
                 final_addrman.table_share(|entry| !is_eclipse_attacker_entry(entry));
             assert_eq!(
@@ -10847,7 +10863,7 @@ mod tests {
             crate::peer_manager::PeerPolicy::Automatic {
                 full_slots: 1,
                 block_relay_slots: 0,
-                manual_peers: manual_addrs.clone(),
+                manual_peers: manual_addrs.iter().copied().map(Into::into).collect(),
                 anchors: Vec::new(),
             },
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
@@ -11622,7 +11638,7 @@ mod tests {
             crate::peer_manager::PeerPolicy::Automatic {
                 full_slots: 2,
                 block_relay_slots: 0,
-                manual_peers: vec![manual_node.addr],
+                manual_peers: vec![manual_node.addr.into()],
                 anchors: Vec::new(),
             },
             crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,

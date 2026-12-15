@@ -232,7 +232,7 @@ pub(crate) struct ProofFailureEvent {
 impl ProofFailureEvent {
     pub(crate) fn as_log_event(&self) -> crate::logging::Event<'_> {
         crate::logging::Event::ProofFailed {
-            peer: self.peer,
+            peer: self.peer.into(),
             height: self.height,
             hash: self.block_hash,
             reason: &self.reason,

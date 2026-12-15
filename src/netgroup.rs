@@ -2,6 +2,7 @@ const GROUP_TAG_ASN: u8 = 1;
 const GROUP_TAG_IPV4: u8 = 2;
 const GROUP_TAG_IPV6: u8 = 3;
 const GROUP_TAG_LOCAL: u8 = 4;
+const GROUP_TAG_TORV3: u8 = 5;
 
 pub const NET_GROUP_BYTES: usize = 5;
 
@@ -9,6 +10,7 @@ const _: () = assert!(NET_GROUP_BYTES == 1 + size_of::<u32>());
 const _: () = assert!(GROUP_TAG_ASN < GROUP_TAG_IPV4);
 const _: () = assert!(GROUP_TAG_IPV4 < GROUP_TAG_IPV6);
 const _: () = assert!(GROUP_TAG_IPV6 < GROUP_TAG_LOCAL);
+const _: () = assert!(GROUP_TAG_LOCAL < GROUP_TAG_TORV3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NetGroup {
@@ -16,6 +18,7 @@ pub enum NetGroup {
     Ipv4Prefix16([u8; 2]),
     Ipv6Prefix32([u8; 4]),
     Local,
+    TorV3(u8),
 }
 
 impl NetGroup {
@@ -28,19 +31,31 @@ impl NetGroup {
             NetGroup::Ipv4Prefix16([a, b]) => [GROUP_TAG_IPV4, a, b, 0, 0],
             NetGroup::Ipv6Prefix32([a, b, c, d]) => [GROUP_TAG_IPV6, a, b, c, d],
             NetGroup::Local => [GROUP_TAG_LOCAL, 0, 0, 0, 0],
+            NetGroup::TorV3(prefix) => [GROUP_TAG_TORV3, prefix, 0, 0, 0],
         }
     }
 
     pub const fn asn(self) -> Option<std::num::NonZeroU32> {
         match self {
             NetGroup::Asn(asn) => Some(asn),
-            NetGroup::Ipv4Prefix16(_) | NetGroup::Ipv6Prefix32(_) | NetGroup::Local => None,
+            NetGroup::Ipv4Prefix16(_)
+            | NetGroup::Ipv6Prefix32(_)
+            | NetGroup::Local
+            | NetGroup::TorV3(_) => None,
         }
     }
 }
 
 pub trait GroupMapper {
     fn group(&self, ip: std::net::IpAddr) -> NetGroup;
+
+    fn group_net(&self, addr: crate::net::NetAddr) -> NetGroup {
+        match addr {
+            crate::net::NetAddr::V4(v4) => self.group(std::net::IpAddr::V4(v4)),
+            crate::net::NetAddr::V6(v6) => self.group(std::net::IpAddr::V6(v6)),
+            crate::net::NetAddr::TorV3(pubkey) => NetGroup::TorV3(pubkey[0] >> 4),
+        }
+    }
 }
 
 const fn prefix_group(routable: crate::net::RoutableIp) -> NetGroup {
@@ -94,6 +109,10 @@ impl NetGroupManager {
             return NetGroup::Asn(asn);
         }
         prefix_group(routable)
+    }
+
+    pub fn group_net(&self, addr: crate::net::NetAddr) -> NetGroup {
+        <Self as GroupMapper>::group_net(self, addr)
     }
 }
 
@@ -355,5 +374,26 @@ mod tests {
                 "{reserved}"
             );
         }
+    }
+
+    #[test]
+    fn tor_v3_netgroup_uses_top_four_bits_and_unique_tag() {
+        let mgr = super::NetGroupManager::disabled();
+        let mut seen = std::collections::BTreeSet::new();
+        for nibble in 0_u8..16 {
+            let mut pubkey = [0x11_u8; crate::net::TORV3_PUBKEY_LEN];
+            pubkey[0] = (nibble << 4) | 0x05;
+            let group = mgr.group_net(crate::net::NetAddr::TorV3(pubkey));
+            assert_eq!(group, super::NetGroup::TorV3(nibble));
+            assert_eq!(group.asn(), None);
+            assert_eq!(group.to_bytes(), [super::GROUP_TAG_TORV3, nibble, 0, 0, 0]);
+            assert_ne!(group.to_bytes(), super::NetGroup::Local.to_bytes());
+            assert_ne!(
+                group.to_bytes(),
+                super::NetGroup::Ipv4Prefix16([nibble, 0]).to_bytes()
+            );
+            assert!(seen.insert(group));
+        }
+        assert_eq!(seen.len(), 16);
     }
 }

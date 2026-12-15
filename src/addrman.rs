@@ -49,13 +49,14 @@ pub const ADDR_TIME_PENALTY_SECS: u64 = 7_200;
 
 const FILENAME: &str = "addrman.dat";
 const FILENAME_TMP: &str = "addrman.dat.tmp";
-const FILE_MAGIC: [u8; 8] = *b"ELOADDR1";
+const FILE_MAGIC: [u8; 8] = *b"ELOADDR2";
 const KIND_IPV4: u8 = 4;
 const KIND_IPV6: u8 = 6;
+const KIND_TORV3: u8 = 8;
 const CHECKSUM_LEN: usize = 32;
 const HEADER_BYTES_MIN: usize = 8 + 4 + 32 + 1 + 4 + 4;
 const HEADER_BYTES_MAX: usize = HEADER_BYTES_MIN + 8;
-const ENTRY_COMMON_BYTES_MAX: usize = 19 + 8 + 17 + 8 + 1 + 24 + 4;
+const ENTRY_COMMON_BYTES_MAX: usize = 35 + 8 + 33 + 8 + 1 + 24 + 4;
 const NEW_ENTRY_FIXED_BYTES_MAX: usize = ENTRY_COMMON_BYTES_MAX + 1;
 const FILE_BYTES_MIN: usize = HEADER_BYTES_MIN + CHECKSUM_LEN;
 const FILE_BYTES_MAX: usize = HEADER_BYTES_MAX
@@ -88,9 +89,9 @@ const _: () = assert!(TRIED_COLLISIONS_MAX == 10);
 const _: () = assert!(SELECT_ITERS_MAX >= NEW_BUCKET_COUNT);
 const _: () = assert!(HEADER_BYTES_MIN == 53);
 const _: () = assert!(HEADER_BYTES_MAX == 61);
-const _: () = assert!(ENTRY_COMMON_BYTES_MAX == 81);
+const _: () = assert!(ENTRY_COMMON_BYTES_MAX == 113);
 const _: () = assert!(FILE_BYTES_MIN == 85);
-const _: () = assert!(FILE_BYTES_MAX == 6_832_221);
+const _: () = assert!(FILE_BYTES_MAX == 9_453_661);
 const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
@@ -154,19 +155,40 @@ pub fn is_acceptable_services(services: u64) -> bool {
     services != crate::protocol::ServiceFlags::ALL_BITS.bits()
 }
 
-pub fn is_acceptable(addr: std::net::SocketAddr, network: crate::chainparams::Network) -> bool {
+pub fn is_acceptable(
+    addr: impl Into<crate::net::NetSocketAddr>,
+    network: crate::chainparams::Network,
+) -> bool {
+    let addr = addr.into();
     if addr.port() == 0 {
         return false;
     }
-    let ip = addr.ip().to_canonical();
-    if ip.is_unspecified() {
-        return false;
-    }
-    match network {
-        crate::chainparams::Network::Regtest => true,
-        crate::chainparams::Network::Mainnet
-        | crate::chainparams::Network::Testnet4
-        | crate::chainparams::Network::Signet => !crate::net::is_reserved(ip),
+    match addr.addr().to_canonical() {
+        crate::net::NetAddr::TorV3(pubkey) => pubkey != [0_u8; crate::net::TORV3_PUBKEY_LEN],
+        crate::net::NetAddr::V4(v4) => {
+            let ip = std::net::IpAddr::V4(v4);
+            if ip.is_unspecified() {
+                return false;
+            }
+            match network {
+                crate::chainparams::Network::Regtest => true,
+                crate::chainparams::Network::Mainnet
+                | crate::chainparams::Network::Testnet4
+                | crate::chainparams::Network::Signet => !crate::net::is_reserved(ip),
+            }
+        }
+        crate::net::NetAddr::V6(v6) => {
+            let ip = std::net::IpAddr::V6(v6);
+            if ip.is_unspecified() {
+                return false;
+            }
+            match network {
+                crate::chainparams::Network::Regtest => true,
+                crate::chainparams::Network::Mainnet
+                | crate::chainparams::Network::Testnet4
+                | crate::chainparams::Network::Signet => !crate::net::is_reserved(ip),
+            }
+        }
     }
 }
 
@@ -175,20 +197,31 @@ fn pick_index(draw: u64, len: usize) -> usize {
     usize::try_from(draw % bound).unwrap_or(0)
 }
 
-fn canonical_socket(addr: std::net::SocketAddr) -> std::net::SocketAddr {
-    std::net::SocketAddr::new(addr.ip().to_canonical(), addr.port())
+fn canonical_socket(addr: impl Into<crate::net::NetSocketAddr>) -> crate::net::NetSocketAddr {
+    addr.into().to_canonical()
 }
 
-fn encode_addr_key(addr: std::net::SocketAddr) -> [u8; 18] {
-    let ip_bytes = match addr.ip().to_canonical() {
-        std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
-        std::net::IpAddr::V6(v6) => v6.octets(),
-    };
+fn encode_addr_key(addr: crate::net::NetSocketAddr) -> ([u8; 35], usize) {
     let port_bytes = addr.port().to_be_bytes();
-    let mut out = [0_u8; 18];
-    out[..16].copy_from_slice(&ip_bytes);
-    out[16..18].copy_from_slice(&port_bytes);
-    out
+    let mut out = [0_u8; 35];
+    match addr.addr().to_canonical() {
+        crate::net::NetAddr::V4(v4) => {
+            out[..16].copy_from_slice(&v4.to_ipv6_mapped().octets());
+            out[16..18].copy_from_slice(&port_bytes);
+            (out, 18)
+        }
+        crate::net::NetAddr::V6(v6) => {
+            out[..16].copy_from_slice(&v6.octets());
+            out[16..18].copy_from_slice(&port_bytes);
+            (out, 18)
+        }
+        crate::net::NetAddr::TorV3(pubkey) => {
+            out[0] = KIND_TORV3;
+            out[1..33].copy_from_slice(&pubkey);
+            out[33..35].copy_from_slice(&port_bytes);
+            (out, 35)
+        }
+    }
 }
 
 fn cheap_hash(parts: &[&[u8]]) -> u64 {
@@ -204,12 +237,12 @@ fn cheap_hash(parts: &[&[u8]]) -> u64 {
 
 fn tried_bucket(
     secret: &[u8; 32],
-    addr: std::net::SocketAddr,
+    addr: crate::net::NetSocketAddr,
     group: crate::netgroup::NetGroup,
 ) -> usize {
-    let addr_key = encode_addr_key(addr);
+    let (addr_key, addr_key_len) = encode_addr_key(addr);
     let group_bytes = group.to_bytes();
-    let hash1 = cheap_hash(&[secret, &addr_key]);
+    let hash1 = cheap_hash(&[secret, &addr_key[..addr_key_len]]);
     let slot = (hash1 % TRIED_BUCKETS_PER_GROUP).to_le_bytes();
     let hash2 = cheap_hash(&[secret, &group_bytes, &slot]);
     let bucket_count = u64::try_from(TRIED_BUCKET_COUNT).unwrap_or(256);
@@ -234,12 +267,12 @@ fn bucket_position(
     secret: &[u8; 32],
     is_new: bool,
     bucket: usize,
-    addr: std::net::SocketAddr,
+    addr: crate::net::NetSocketAddr,
 ) -> usize {
     let tag: [u8; 1] = if is_new { *b"N" } else { *b"K" };
     let bucket_u32 = u32::try_from(bucket).unwrap_or(0).to_le_bytes();
-    let addr_key = encode_addr_key(addr);
-    let hash = cheap_hash(&[secret, &tag, &bucket_u32, &addr_key]);
+    let (addr_key, addr_key_len) = encode_addr_key(addr);
+    let hash = cheap_hash(&[secret, &tag, &bucket_u32, &addr_key[..addr_key_len]]);
     let bucket_size = u64::try_from(BUCKET_SIZE).unwrap_or(64);
     usize::try_from(hash % bucket_size).unwrap_or(0)
 }
@@ -255,9 +288,9 @@ pub enum Table {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddrEntry {
-    pub addr: std::net::SocketAddr,
+    pub addr: crate::net::NetSocketAddr,
     pub services: u64,
-    pub source: std::net::IpAddr,
+    pub source: crate::net::NetAddr,
     pub last_seen: u64,
     pub last_try: Option<u64>,
     pub last_count_attempt: Option<u64>,
@@ -304,7 +337,7 @@ impl AddrEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectedAddr {
-    pub addr: std::net::SocketAddr,
+    pub addr: crate::net::NetSocketAddr,
     pub services: u64,
     pub last_try: Option<u64>,
     pub from_tried: bool,
@@ -368,7 +401,7 @@ pub(crate) struct TriedSlot {
 #[cfg(test)]
 pub(crate) fn tried_slot_for_group(
     secret_key: &[u8; 32],
-    addr: std::net::SocketAddr,
+    addr: impl Into<crate::net::NetSocketAddr>,
     group: crate::netgroup::NetGroup,
 ) -> TriedSlot {
     let canonical = canonical_socket(addr);
@@ -403,7 +436,7 @@ pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     new_buckets: Vec<[Option<AddrId>; BUCKET_SIZE]>,
     tried_buckets: Vec<[Option<AddrId>; BUCKET_SIZE]>,
     entries: std::collections::BTreeMap<AddrId, AddrEntry>,
-    addr_to_id: std::collections::BTreeMap<std::net::SocketAddr, AddrId>,
+    addr_to_id: std::collections::BTreeMap<crate::net::NetSocketAddr, AddrId>,
     tried_collisions: std::collections::BTreeSet<AddrId>,
     generation: u64,
     saved_generation: u64,
@@ -622,7 +655,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             saved_generation: 0,
         };
 
-        let mut seen_addrs: std::collections::BTreeSet<std::net::SocketAddr> =
+        let mut seen_addrs: std::collections::BTreeSet<crate::net::NetSocketAddr> =
             std::collections::BTreeSet::new();
         let mut demoted: Vec<AddrEntry> = Vec::new();
 
@@ -631,7 +664,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             if !seen_addrs.insert(entry.addr) {
                 return Err(DecodeError::DuplicateAddress);
             }
-            let group = am.mapper.group(entry.addr.ip());
+            let group = am.mapper.group_net(entry.addr.addr());
             let bucket = tried_bucket(&am.secret_key, entry.addr, group);
             let pos = bucket_position(&am.secret_key, false, bucket, entry.addr);
             if am.tried_buckets[bucket][pos].is_none() {
@@ -704,8 +737,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             for mut entry in demoted {
                 let bucket = new_bucket(
                     &am.secret_key,
-                    am.mapper.group(entry.addr.ip()),
-                    am.mapper.group(entry.source),
+                    am.mapper.group_net(entry.addr.addr()),
+                    am.mapper.group_net(entry.source),
                 );
                 let pos = bucket_position(&am.secret_key, true, bucket, entry.addr);
                 if am.new_buckets[bucket][pos].is_none() {
@@ -744,6 +777,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.mapper.group(ip)
     }
 
+    pub fn group_net(&self, addr: crate::net::NetAddr) -> crate::netgroup::NetGroup {
+        self.mapper.group_net(addr)
+    }
+
     pub fn len(&self) -> usize {
         self.new_count.saturating_add(self.tried_count)
     }
@@ -764,7 +801,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.tried_collisions.len()
     }
 
-    pub fn get(&self, addr: std::net::SocketAddr) -> Option<&AddrEntry> {
+    pub fn get(&self, addr: impl Into<crate::net::NetSocketAddr>) -> Option<&AddrEntry> {
         let canonical = canonical_socket(addr);
         let id = self.addr_to_id.get(&canonical)?;
         self.entries.get(id)
@@ -848,30 +885,32 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     #[cfg(test)]
-    pub(crate) fn tried_slot(&self, addr: std::net::SocketAddr) -> TriedSlot {
+    pub(crate) fn tried_slot(&self, addr: impl Into<crate::net::NetSocketAddr>) -> TriedSlot {
+        let addr = addr.into();
         assert!(is_acceptable(addr, self.network));
         let canonical = canonical_socket(addr);
-        let group = self.mapper.group(canonical.ip());
+        let group = self.mapper.group_net(canonical.addr());
         tried_slot_for_group(&self.secret_key, canonical, group)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn add(
         &mut self,
-        addr: std::net::SocketAddr,
+        addr: impl Into<crate::net::NetSocketAddr>,
         services: u64,
         last_seen: u64,
-        source: std::net::IpAddr,
+        source: impl Into<crate::net::NetAddr>,
         time_penalty_secs: u64,
         now: u64,
         rng: &mut impl AddrRng,
     ) -> bool {
+        let addr = addr.into();
         if !is_acceptable(addr, self.network) || !is_acceptable_services(services) {
             return false;
         }
         let canonical_addr = canonical_socket(addr);
-        let canonical_source = source.to_canonical();
-        let penalty = if canonical_addr.ip() == canonical_source {
+        let canonical_source = source.into().to_canonical();
+        let penalty = if canonical_addr.addr() == canonical_source {
             0
         } else {
             time_penalty_secs
@@ -926,8 +965,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             }
         };
 
-        let addr_group = self.mapper.group(canonical_addr.ip());
-        let source_group = self.mapper.group(canonical_source);
+        let addr_group = self.mapper.group_net(canonical_addr.addr());
+        let source_group = self.mapper.group_net(canonical_source);
         let bucket = new_bucket(&self.secret_key, addr_group, source_group);
         let pos = bucket_position(&self.secret_key, true, bucket, canonical_addr);
 
@@ -983,7 +1022,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         true
     }
 
-    pub fn good(&mut self, addr: std::net::SocketAddr, test_before_evict: bool, now: u64) -> bool {
+    pub fn good(
+        &mut self,
+        addr: impl Into<crate::net::NetSocketAddr>,
+        test_before_evict: bool,
+        now: u64,
+    ) -> bool {
         self.last_good = Some(now);
         self.mark_dirty();
         let canonical = canonical_socket(addr);
@@ -1003,7 +1047,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             return false;
         }
 
-        let group = self.mapper.group(canonical.ip());
+        let group = self.mapper.group_net(canonical.addr());
         let bucket = tried_bucket(&self.secret_key, canonical, group);
         let pos = bucket_position(&self.secret_key, false, bucket, canonical);
 
@@ -1017,7 +1061,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         true
     }
 
-    pub fn attempt(&mut self, addr: std::net::SocketAddr, count_failure: bool, now: u64) {
+    pub fn attempt(
+        &mut self,
+        addr: impl Into<crate::net::NetSocketAddr>,
+        count_failure: bool,
+        now: u64,
+    ) {
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
@@ -1037,7 +1086,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.mark_dirty();
     }
 
-    pub fn connected(&mut self, addr: std::net::SocketAddr, now: u64) {
+    pub fn connected(&mut self, addr: impl Into<crate::net::NetSocketAddr>, now: u64) {
         let canonical = canonical_socket(addr);
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
@@ -1051,7 +1100,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
-    pub fn set_services(&mut self, addr: std::net::SocketAddr, services: u64) {
+    pub fn set_services(&mut self, addr: impl Into<crate::net::NetSocketAddr>, services: u64) {
         if !is_acceptable_services(services) {
             return;
         }
@@ -1170,7 +1219,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             self.tried_collisions.remove(&new_id);
             return None;
         };
-        let group = self.mapper.group(new_entry.addr.ip());
+        let group = self.mapper.group_net(new_entry.addr.addr());
         let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
         let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
         let old_id = self.tried_buckets[bucket][pos]?;
@@ -1194,7 +1243,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 self.tried_collisions.remove(&new_id);
                 continue;
             }
-            let group = self.mapper.group(new_entry.addr.ip());
+            let group = self.mapper.group_net(new_entry.addr.addr());
             let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
             let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
             match self.tried_buckets[bucket][pos] {
@@ -1332,8 +1381,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         };
         let start_bucket = new_bucket(
             &self.secret_key,
-            self.mapper.group(entry.addr.ip()),
-            self.mapper.group(entry.source),
+            self.mapper.group_net(entry.addr.addr()),
+            self.mapper.group_net(entry.source),
         );
         let mut remaining = refs.get();
         for offset in 0..NEW_BUCKET_COUNT {
@@ -1356,8 +1405,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 assert_eq!(evicted.table, Table::Tried);
                 let demote_bucket = new_bucket(
                     &self.secret_key,
-                    self.mapper.group(evicted.addr.ip()),
-                    self.mapper.group(evicted.source),
+                    self.mapper.group_net(evicted.addr.addr()),
+                    self.mapper.group_net(evicted.source),
                 );
                 let demote_pos =
                     bucket_position(&self.secret_key, true, demote_bucket, evicted.addr);
@@ -1407,21 +1456,25 @@ fn read_file(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(bytes)
 }
 
-fn encode_ip(out: &mut Vec<u8>, ip: std::net::IpAddr) {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => {
+fn encode_ip(out: &mut Vec<u8>, addr: crate::net::NetAddr) {
+    match addr.to_canonical() {
+        crate::net::NetAddr::V4(v4) => {
             out.push(KIND_IPV4);
             out.extend_from_slice(&v4.octets());
         }
-        std::net::IpAddr::V6(v6) => {
+        crate::net::NetAddr::V6(v6) => {
             out.push(KIND_IPV6);
             out.extend_from_slice(&v6.octets());
+        }
+        crate::net::NetAddr::TorV3(pubkey) => {
+            out.push(KIND_TORV3);
+            out.extend_from_slice(&pubkey);
         }
     }
 }
 
 fn encode_entry_common(out: &mut Vec<u8>, entry: &AddrEntry) {
-    encode_ip(out, entry.addr.ip());
+    encode_ip(out, entry.addr.addr());
     out.extend_from_slice(&entry.addr.port().to_be_bytes());
     out.extend_from_slice(&entry.services.to_le_bytes());
     encode_ip(out, entry.source);
@@ -1475,15 +1528,16 @@ fn take_u64_le(cursor: &mut &[u8]) -> Result<u64, DecodeError> {
     Ok(u64::from_le_bytes(take_array::<8>(cursor)?))
 }
 
-fn decode_ip(cursor: &mut &[u8]) -> Result<std::net::IpAddr, DecodeError> {
+fn decode_ip(cursor: &mut &[u8]) -> Result<crate::net::NetAddr, DecodeError> {
     match take_u8(cursor)? {
-        KIND_IPV4 => Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+        KIND_IPV4 => Ok(crate::net::NetAddr::V4(std::net::Ipv4Addr::from(
             take_array::<4>(cursor)?,
         ))),
-        KIND_IPV6 => Ok(
+        KIND_IPV6 => Ok(crate::net::NetAddr::from(
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(take_array::<16>(cursor)?))
                 .to_canonical(),
-        ),
+        )),
+        KIND_TORV3 => Ok(crate::net::NetAddr::TorV3(take_array::<32>(cursor)?)),
         other => Err(DecodeError::InvalidKind(other)),
     }
 }
@@ -1495,7 +1549,7 @@ fn decode_entry_common(
 ) -> Result<AddrEntry, DecodeError> {
     let ip = decode_ip(cursor)?;
     let port = u16::from_be_bytes(take_array::<2>(cursor)?);
-    let addr = std::net::SocketAddr::new(ip, port);
+    let addr = crate::net::NetSocketAddr::new(ip, port);
     if !is_acceptable(addr, network) {
         return Err(DecodeError::InvalidAddress);
     }
@@ -1558,11 +1612,12 @@ mod tests {
         }
     }
 
-    fn v4_addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> std::net::SocketAddr {
+    fn v4_addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> crate::net::NetSocketAddr {
         std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)),
             port,
         )
+        .into()
     }
 
     fn v4_ip(a: u8, b: u8, c: u8, d: u8) -> std::net::IpAddr {
@@ -1616,7 +1671,7 @@ mod tests {
                 if let Some(id) = slot {
                     let entry = am.entries.get(id).unwrap();
                     assert_eq!(entry.table, super::Table::Tried);
-                    let group = am.mapper.group(entry.addr.ip());
+                    let group = am.mapper.group_net(entry.addr.addr());
                     assert_eq!(
                         super::tried_bucket(&am.secret_key, entry.addr, group),
                         bucket_idx
@@ -1831,7 +1886,7 @@ mod tests {
         let base = super::AddrEntry {
             addr: v4_addr(8, 8, 8, 8, 8333),
             services: 1,
-            source: v4_ip(1, 1, 1, 1),
+            source: v4_ip(1, 1, 1, 1).into(),
             last_seen: now,
             last_try: None,
             last_count_attempt: None,
@@ -1925,7 +1980,7 @@ mod tests {
         ));
         assert!(am.add(a1, 1, now, src, 7_200, now, &mut rng));
         assert_eq!(am.get(a1).unwrap().last_seen, now - 7_200);
-        assert!(am.add(a2, 9, now, a2.ip(), 7_200, now, &mut rng));
+        assert!(am.add(a2, 9, now, a2.addr(), 7_200, now, &mut rng));
         assert_eq!(am.get(a2).unwrap().last_seen, now);
 
         let ipv4_mapped_a1 = std::net::SocketAddr::new(
@@ -1994,7 +2049,7 @@ mod tests {
         let secret = [0x99; 32];
         let mapper = TestPrefixMapper;
         let base_addr = v4_addr(80, 1, 0, 1, 8333);
-        let group = crate::netgroup::GroupMapper::group(&mapper, base_addr.ip());
+        let group = crate::netgroup::GroupMapper::group_net(&mapper, base_addr.addr());
         let target_bucket = super::tried_bucket(&secret, base_addr, group);
         let target_pos = super::bucket_position(&secret, false, target_bucket, base_addr);
 
@@ -2165,14 +2220,16 @@ mod tests {
 
         let k1 = super::encode_addr_key(v4_addr(8, 8, 8, 8, 8333));
         let k2 = super::encode_addr_key(v4_addr(8, 8, 8, 8, 8334));
-        let k3 = super::encode_addr_key(std::net::SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped()),
-            8333,
-        ));
-        let k4 = super::encode_addr_key(std::net::SocketAddr::new(
-            "2606:4700:4700::1111".parse().unwrap(),
-            8333,
-        ));
+        let k3 = super::encode_addr_key(
+            std::net::SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped()),
+                8333,
+            )
+            .into(),
+        );
+        let k4 = super::encode_addr_key(
+            std::net::SocketAddr::new("2606:4700:4700::1111".parse().unwrap(), 8333).into(),
+        );
         assert_eq!(k1, k3);
         assert_ne!(k1, k2);
         assert_ne!(k1, k4);
@@ -2270,7 +2327,7 @@ mod tests {
         assert_eq!(am_refs.get(a).unwrap().services, 5);
         assert_invariants(&am_refs);
 
-        let a_group = crate::netgroup::GroupMapper::group(&mapper, a.ip());
+        let a_group = crate::netgroup::GroupMapper::group_net(&mapper, a.addr());
         let src_group = crate::netgroup::GroupMapper::group(&mapper, src0);
         let b_a = super::new_bucket(&secret, a_group, src_group);
         let p_a = super::bucket_position(&secret, true, b_a, a);
@@ -2413,7 +2470,7 @@ mod tests {
 
         let mut am_cap = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         let base_addr = v4_addr(81, 1, 0, 1, 8333);
-        let group = crate::netgroup::GroupMapper::group(&mapper, base_addr.ip());
+        let group = crate::netgroup::GroupMapper::group_net(&mapper, base_addr.addr());
         let target_bucket = super::tried_bucket(&secret, base_addr, group);
         let target_pos = super::bucket_position(&secret, false, target_bucket, base_addr);
         assert!(am_cap.add(base_addr, 1, now, src, 0, now, &mut rng));
@@ -2519,7 +2576,7 @@ mod tests {
         let never_tried = super::AddrEntry {
             addr: v4_addr(8, 8, 8, 8, 8333),
             services: 1,
-            source: v4_ip(1, 1, 1, 1),
+            source: v4_ip(1, 1, 1, 1).into(),
             last_seen: 30,
             last_try: None,
             last_count_attempt: None,
@@ -2541,7 +2598,7 @@ mod tests {
         let mut rng_two = ConstRng(2);
         assert!(am.add(a1, 1, now - 10_000, src1, 0, now, &mut rng_two));
         let mut src2 = None;
-        let g1 = crate::netgroup::GroupMapper::group(&mapper, a1.ip());
+        let g1 = crate::netgroup::GroupMapper::group_net(&mapper, a1.addr());
         let b1 = super::new_bucket(
             &secret,
             g1,
@@ -2586,7 +2643,7 @@ mod tests {
         let mut am_same_bucket =
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         let s_addr1 = v4_addr(66, 1, 1, 1, 8333);
-        let s_group = crate::netgroup::GroupMapper::group(&mapper, s_addr1.ip());
+        let s_group = crate::netgroup::GroupMapper::group_net(&mapper, s_addr1.addr());
         let sb = super::new_bucket(
             &secret,
             s_group,
@@ -2682,7 +2739,7 @@ mod tests {
         let fb1 = v4_addr(67, 1, 1, 1, 8333);
         let fb_b1 = super::new_bucket(
             &secret,
-            crate::netgroup::GroupMapper::group(&mapper, fb1.ip()),
+            crate::netgroup::GroupMapper::group_net(&mapper, fb1.addr()),
             crate::netgroup::GroupMapper::group(&mapper, src1),
         );
         let mut fb2 = None;
@@ -2690,7 +2747,7 @@ mod tests {
             let cand = v4_addr(67, b_oct, 1, 1, 8333);
             let b = super::new_bucket(
                 &secret,
-                crate::netgroup::GroupMapper::group(&mapper, cand.ip()),
+                crate::netgroup::GroupMapper::group_net(&mapper, cand.addr()),
                 crate::netgroup::GroupMapper::group(&mapper, src1),
             );
             if b != fb_b1 {
@@ -2725,7 +2782,7 @@ mod tests {
         );
 
         let base_addr = v4_addr(82, 1, 0, 1, 8333);
-        let group = crate::netgroup::GroupMapper::group(&mapper, base_addr.ip());
+        let group = crate::netgroup::GroupMapper::group_net(&mapper, base_addr.addr());
         let tb = super::tried_bucket(&secret, base_addr, group);
         let tp = super::bucket_position(&secret, false, tb, base_addr);
         let mut collider = None;
@@ -2889,7 +2946,7 @@ mod tests {
         assert_eq!(loaded.len(), 4);
         assert!(!loaded.is_empty());
         assert!(!loaded.is_dirty());
-        for addr in [tried_v4, tried_v6, new_multi, new_v6] {
+        for addr in [tried_v4, tried_v6.into(), new_multi, new_v6.into()] {
             assert_eq!(loaded.get(addr), am.get(addr), "{addr}");
         }
         assert_eq!(loaded.encode(), encoded);
@@ -3027,12 +3084,12 @@ mod tests {
             Some(super::DecodeError::InvalidKind(99))
         );
 
-        let make_entry = |addr: std::net::SocketAddr, flags: u8| {
+        let make_entry = |addr: crate::net::NetSocketAddr, flags: u8| {
             let mut buf = Vec::new();
-            super::encode_ip(&mut buf, addr.ip());
+            super::encode_ip(&mut buf, addr.addr());
             buf.extend_from_slice(&addr.port().to_be_bytes());
             buf.extend_from_slice(&1_u64.to_le_bytes());
-            super::encode_ip(&mut buf, src);
+            super::encode_ip(&mut buf, src.into());
             buf.extend_from_slice(&now.to_le_bytes());
             buf.push(flags);
             buf.extend_from_slice(&0_u32.to_le_bytes());
@@ -3449,7 +3506,7 @@ mod tests {
 
         let pct_23 = am.get_addr(1_000, 23, now, &mut rng);
         assert_eq!(pct_23.len(), 4);
-        let unique: std::collections::BTreeSet<std::net::SocketAddr> =
+        let unique: std::collections::BTreeSet<crate::net::NetSocketAddr> =
             pct_23.iter().map(|entry| entry.addr).collect();
         assert_eq!(unique.len(), 4);
         for entry in &pct_23 {
@@ -3597,5 +3654,81 @@ mod tests {
             .err(),
             Some(super::DecodeError::InvalidServices)
         );
+    }
+
+    #[test]
+    fn tor_v3_entries_roundtrip_through_addrman_and_old_magic_is_nonfatal() {
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = TestPrefixMapper;
+        let secret = [0x7a_u8; 32];
+        let now = 50_000_000_u64;
+        let mut am = super::AddrMan::new(secret, net, mapper);
+        let mut rng = TestRng::new(12345);
+
+        let tor_key_1 = [0x12_u8; crate::net::TORV3_PUBKEY_LEN];
+        let tor_key_2 = [0x94_u8; crate::net::TORV3_PUBKEY_LEN];
+        let tor_addr_1 = crate::net::NetSocketAddr::tor_v3(tor_key_1, 8333);
+        let tor_addr_2 = crate::net::NetSocketAddr::tor_v3(tor_key_2, 8333);
+        let tor_zero =
+            crate::net::NetSocketAddr::tor_v3([0_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+
+        assert!(!am.add(
+            tor_zero,
+            1,
+            now,
+            crate::net::NetAddr::TorV3(tor_key_1),
+            0,
+            now,
+            &mut rng
+        ));
+        assert!(am.add(
+            tor_addr_1,
+            9,
+            now - 1_000,
+            crate::net::NetAddr::TorV3(tor_key_2),
+            0,
+            now,
+            &mut rng
+        ));
+        assert!(am.add(
+            tor_addr_2,
+            1,
+            now - 500,
+            v4_ip(198, 51, 100, 1),
+            0,
+            now,
+            &mut rng
+        ));
+        assert!(am.good(tor_addr_1, true, now));
+        assert_eq!(am.tried_len(), 1);
+        assert_eq!(am.new_len(), 1);
+        assert!(am.select(false, now, &mut rng).is_some());
+        assert_invariants(&am);
+
+        let encoded = am.encode();
+        assert_eq!(&encoded[..8], b"ELOADDR2");
+        let loaded = super::AddrMan::decode(net, mapper, &encoded).unwrap();
+        assert_invariants(&loaded);
+        assert_eq!(loaded.get(tor_addr_1), am.get(tor_addr_1));
+        assert_eq!(loaded.get(tor_addr_2), am.get(tor_addr_2));
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-addrman-torv3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old_file = encoded.clone();
+        old_file[..8].copy_from_slice(b"ELOADDR1");
+        let body_len = old_file.len() - super::CHECKSUM_LEN;
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&old_file[..body_len]);
+        old_file[body_len..].copy_from_slice(checksum.as_byte_array());
+        std::fs::write(dir.join(super::FILENAME), &old_file).unwrap();
+        let (fallback, _) = super::AddrMan::load(&dir, net, mapper, [0x11_u8; 32]).unwrap();
+        assert!(fallback.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
