@@ -149,7 +149,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
           lookup-only: true
 
       - id: warm-sccache
@@ -165,9 +165,10 @@ jobs:
           trap '"$sccache" --stop-server || true' EXIT
           env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
             CARGO_HOME="$RUNNER_TEMP/cargo-home" \
+            CARGO_PROFILE_DEV_DEBUG=0 \
             RUSTC_WRAPPER="$sccache" \
             SCCACHE_DIR="$RUNNER_TEMP/sccache" \
-            nix develop --profile "$RUNNER_TEMP/dev-profile" --command \
+            nix develop .#mutants --profile "$RUNNER_TEMP/dev-profile" --command \
             cargo nextest run --no-run --offline
 
       - name: save mutants sccache
@@ -176,7 +177,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
 
       - *attic-push
       - *attic-warn
@@ -268,7 +269,7 @@ jobs:
     if: ${{ needs.mutants-plan.outputs.shards != '[]' }}
     needs: mutants-plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
       id-token: write
@@ -291,9 +292,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
           restore-keys: |
-            mutants-sccache-${{ runner.os }}-
+            mutants-sccache-debug0-${{ runner.os }}-
 
       - id: mutants
         name: cargo mutants
@@ -355,9 +356,10 @@ jobs:
           fi
           env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
             CARGO_HOME="$RUNNER_TEMP/cargo-home" \
+            CARGO_PROFILE_DEV_DEBUG=0 \
             RUSTC_WRAPPER="$sccache" \
             SCCACHE_DIR="$RUNNER_TEMP/sccache" \
-            nix develop --profile "$RUNNER_TEMP/dev-profile" --command cargo mutants \
+            nix develop .#mutants --profile "$RUNNER_TEMP/dev-profile" --command cargo mutants \
             --cargo-arg=--offline \
             --in-diff "$RUNNER_TEMP/pull-request.diff" \
             --shard "${{ strategy.job-index }}/${{ strategy.job-total }}" --jobs 2 \
@@ -369,7 +371,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
 
       - id: attic
         name: attic push devShell
