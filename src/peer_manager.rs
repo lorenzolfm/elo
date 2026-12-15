@@ -632,6 +632,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.pending_dials.len()
     }
 
+    pub fn pending_automatic_dial_count(&self) -> usize {
+        let count = self.pending_counts().automatic();
+        assert!(count <= OUTBOUND_AUTOMATIC_MAX);
+        count
+    }
+
     pub fn is_connect_only(&self) -> bool {
         matches!(self.policy, RuntimePolicy::ConnectOnly { .. })
     }
@@ -837,6 +843,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return false;
         }
         if self.is_manual_addr(canonical) {
+            return false;
+        }
+        if self.is_addr_connected(canonical) || self.pending_dials.contains_key(&canonical) {
             return false;
         }
         let group = self.addrman.group(canonical.ip());
@@ -1440,6 +1449,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 assert!(!self.is_manual_addr(addr));
                 assert!(seen_auto_groups.insert(pending_dial.group));
             }
+        }
+        assert!(self.paused_manual_dials.len() <= self.manual_peers().len());
+        for &addr in &self.paused_manual_dials {
+            assert_eq!(addr, canonical_socket(addr));
+            assert!(self.is_manual_addr(addr));
         }
     }
 }
@@ -3362,5 +3376,77 @@ mod tests {
         let info = mgr.peer(super::PeerId::new(11)).unwrap();
         assert_eq!(info.addr_accepted(), 1_001);
         assert_eq!(info.addr_rate_limited(), 999);
+    }
+
+    #[test]
+    fn automatic_selection_and_anchors_skip_connected_named_manual_and_count_auto_pending() {
+        let mut rng = TestRng::new(107);
+        let static_addr = v4(23, 50, 0, 1, 8333);
+        let named_addr = v4(23, 51, 0, 2, 8333);
+        let auto_addr = v4(23, 52, 0, 3, 8333);
+
+        let cfg = super::PeerManagerConfig::new_with_named_manual(
+            super::PeerPolicy::Automatic {
+                full_slots: 1,
+                block_relay_slots: 1,
+                manual_peers: vec![static_addr],
+                anchors: vec![named_addr],
+            },
+            1,
+            10,
+        )
+        .unwrap();
+        let mut mgr = super::PeerManager::new(
+            cfg,
+            make_addrman(
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::ConnectedNamedManual {
+                peer: super::PeerId::new(1),
+                addr: named_addr,
+                now_secs: 100,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.record_peer_good(named_addr, 9, 100, &mut rng);
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: 101 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: static_addr,
+                role: super::PeerRole::Manual,
+            }]
+        );
+        assert_eq!(mgr.pending_dial_count(), 1);
+        assert_eq!(mgr.pending_automatic_dial_count(), 0);
+
+        mgr.record_peer_good(auto_addr, 9, 102, &mut rng);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: 102 },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: auto_addr,
+                role: super::PeerRole::OutboundFull,
+            }]
+        );
+        assert_eq!(mgr.pending_dial_count(), 2);
+        assert_eq!(mgr.pending_automatic_dial_count(), 1);
     }
 }
