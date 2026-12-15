@@ -1229,6 +1229,7 @@ pub(crate) enum ConnToOwner {
         role: crate::peer_manager::PeerRole,
         version: crate::protocol::Version,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+        v2_fallback: bool,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
         traffic: ConnTraffic,
@@ -1237,6 +1238,7 @@ pub(crate) enum ConnToOwner {
         peer_id: crate::peer_manager::PeerId,
         destination: Destination,
         role: crate::peer_manager::PeerRole,
+        v2_fallback: bool,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
         error: HandshakeError,
@@ -1534,12 +1536,21 @@ async fn run_connection_handshake(
     stream: tokio::net::TcpStream,
     try_v2: bool,
     network: crate::chainparams::Network,
+    v2_fallback: &mut bool,
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
 ) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        exchange_handshake(address, stream, try_v2, network, sent, received),
+        exchange_handshake(
+            address,
+            stream,
+            try_v2,
+            network,
+            v2_fallback,
+            sent,
+            received,
+        ),
     )
     .await
     .map_err(|_| HandshakeError::HandshakeTimeout)?
@@ -1550,6 +1561,7 @@ async fn exchange_handshake(
     stream: tokio::net::TcpStream,
     try_v2: bool,
     network: crate::chainparams::Network,
+    v2_fallback: &mut bool,
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
 ) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
@@ -1557,6 +1569,7 @@ async fn exchange_handshake(
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
             V2Attempt::FallbackV1 => {
+                *v2_fallback = true;
                 let v1_stream =
                     connect(address)
                         .await
@@ -1648,6 +1661,7 @@ async fn run_connection(
                     peer_id,
                     destination,
                     role,
+                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     error: HandshakeError::Lookup(error),
@@ -1665,6 +1679,7 @@ async fn run_connection(
                         peer_id,
                         destination,
                         role,
+                        v2_fallback: false,
                         handshake_sent: Vec::new(),
                         handshake_received: Vec::new(),
                         error,
@@ -1674,6 +1689,7 @@ async fn run_connection(
             }
         };
     let try_v2 = crate::transport::should_try_v2(transport, None);
+    let mut v2_fallback = false;
     let mut handshake_sent = Vec::new();
     let mut handshake_received = Vec::new();
     let exchanged = run_connection_handshake(
@@ -1681,6 +1697,7 @@ async fn run_connection(
         stream,
         try_v2,
         network,
+        &mut v2_fallback,
         &mut handshake_sent,
         &mut handshake_received,
     )
@@ -1693,6 +1710,7 @@ async fn run_connection(
                     peer_id,
                     destination,
                     role,
+                    v2_fallback,
                     handshake_sent,
                     handshake_received,
                     error,
@@ -1711,6 +1729,7 @@ async fn run_connection(
             role,
             version,
             session_id,
+            v2_fallback,
             handshake_sent,
             handshake_received,
             traffic,
@@ -2054,6 +2073,7 @@ mod tests {
             let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
             tokio::time::pause();
             let start = tokio::time::Instant::now();
+            let mut v2_fallback = false;
             let mut sent = Vec::new();
             let mut received = Vec::new();
             let handshake = super::run_connection_handshake(
@@ -2061,12 +2081,14 @@ mod tests {
                 stream,
                 try_v2,
                 crate::chainparams::Network::Regtest,
+                &mut v2_fallback,
                 &mut sent,
                 &mut received,
             );
             let result = tokio::time::timeout(super::HANDSHAKE_TIMEOUT * 2, handshake)
                 .await
                 .expect("handshake deadline was not enforced");
+            assert!(!v2_fallback);
             assert!(
                 matches!(result, Err(super::HandshakeError::HandshakeTimeout)),
                 "{:?}",
@@ -2804,12 +2826,14 @@ mod tests {
             let super::ConnToOwner::Connected {
                 version,
                 session_id,
+                v2_fallback,
                 ..
             } = rx.recv().await.unwrap()
             else {
                 panic!("expected Connected");
             };
             assert_eq!(version.version(), 70016);
+            assert!(!v2_fallback);
             let sid = session_id.unwrap();
             for outbound in [
                 crate::net_processing::PeerOutbound::GetAddr,
@@ -2857,12 +2881,13 @@ mod tests {
             let _ = second.read_to_end(&mut rest);
         });
 
-        let (session_id, version) = block_on(async {
+        let (session_id, v2_fallback, version) = block_on(async {
             let (cmd_tx, mut rx, handle) =
                 spawn_test_connection(peer, super::Transport::V2FallbackV1);
             let super::ConnToOwner::Connected {
                 version,
                 session_id,
+                v2_fallback,
                 ..
             } = rx.recv().await.unwrap()
             else {
@@ -2870,9 +2895,10 @@ mod tests {
             };
             let _ = cmd_tx.send(super::OwnerToConn::Disconnect).await;
             handle.await.unwrap();
-            (session_id, version)
+            (session_id, v2_fallback, version)
         });
         assert_eq!(session_id, None);
+        assert!(v2_fallback);
         assert_eq!(version.version(), 70016);
         peer_thread.join().unwrap();
     }

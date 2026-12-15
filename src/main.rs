@@ -341,6 +341,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             Some((server, listener)) => {
                 server
                     .serve(listener, |kind| {
+                        metrics.rpc_failed(kind);
                         log(&elo::logging::Event::RpcFailure { kind })
                     })
                     .await

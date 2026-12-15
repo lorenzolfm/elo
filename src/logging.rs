@@ -8,7 +8,7 @@ const CUT_MARK: &str = "...";
 
 const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback address";
 
-const FIELDS_COUNT_MAX: usize = 10;
+const FIELDS_COUNT_MAX: usize = 12;
 
 const KEY_LENGTH_MAX: usize = 16;
 
@@ -19,7 +19,7 @@ const FIELD_LENGTH_MAX: usize =
 
 const LINE_LENGTH_MAX: usize = FIELDS_COUNT_MAX * FIELD_LENGTH_MAX;
 
-const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
+const _: () = assert!(LINE_LENGTH_MAX <= 20 * 1024);
 
 #[derive(Clone, Copy)]
 pub enum AsmapSource<'a> {
@@ -51,6 +51,10 @@ pub enum Event<'a> {
         role: crate::peer_manager::PeerRole,
         asn: Option<std::num::NonZeroU32>,
         version: &'a crate::protocol::Version,
+        session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    },
+    V2Fallback {
+        peer: std::net::SocketAddr,
     },
     Sync {
         peer: std::net::SocketAddr,
@@ -127,6 +131,7 @@ impl Event<'_> {
             Event::Asmap { .. } => "asmap",
             Event::Dial { .. } => "dial",
             Event::Version { .. } => "version",
+            Event::V2Fallback { .. } => "v2_fallback",
             Event::Sync { .. } => "sync",
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
@@ -156,7 +161,8 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Index { .. }
             | Event::Migrate(_) => Level::Info,
-            Event::Stall { .. }
+            Event::V2Fallback { .. }
+            | Event::Stall { .. }
             | Event::StaleTip { .. }
             | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
@@ -204,6 +210,7 @@ impl Event<'_> {
                 role,
                 asn,
                 version,
+                session_id,
             } => {
                 line.field("peer", peer);
                 line.field("version", version.version());
@@ -215,7 +222,15 @@ impl Event<'_> {
                 if let Some(asn) = asn {
                     line.field("asn", asn);
                 }
+                match session_id {
+                    Some(session_id) => {
+                        line.field("transport", "v2");
+                        line.field("session_id", SessionIdDisplay(session_id));
+                    }
+                    None => line.field("transport", "v1"),
+                }
             }
+            Event::V2Fallback { peer } => line.field("peer", peer),
             Event::Sync { peer, progress } => {
                 line.field("peer", peer);
                 line.field("phase", progress.phase.name());
@@ -482,6 +497,17 @@ fn quotes(character: char) -> bool {
     }
 }
 
+struct SessionIdDisplay([u8; crate::bip324::SESSION_ID_LEN]);
+
+impl std::fmt::Display for SessionIdDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Capped {
     text: String,
@@ -705,10 +731,11 @@ mod tests {
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
                     version: &version,
+                    session_id: None,
                 },
                 "level=info event=version peer=127.0.0.1:18444 version=70016 \
                  services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
-                 role=outbound_full asn=13335",
+                 role=outbound_full asn=13335 transport=v1",
             ),
             (
                 super::Event::Version {
@@ -716,10 +743,32 @@ mod tests {
                     role: crate::peer_manager::PeerRole::BlockRelayOnly,
                     asn: None,
                     version: &version,
+                    session_id: None,
                 },
                 "level=info event=version peer=127.0.0.1:18444 version=70016 \
                  services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
-                 role=block_relay_only",
+                 role=block_relay_only transport=v1",
+            ),
+            (
+                super::Event::Version {
+                    peer: PEER,
+                    role: crate::peer_manager::PeerRole::OutboundFull,
+                    asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
+                    version: &version,
+                    session_id: Some([
+                        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40,
+                        0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0xff,
+                        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                    ]),
+                },
+                "level=info event=version peer=127.0.0.1:18444 version=70016 \
+                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
+                 role=outbound_full asn=13335 transport=v2 \
+                 session_id=0123456789abcdef102030405060708090a0b0c0d0e0f0ff0011223344556677",
+            ),
+            (
+                super::Event::V2Fallback { peer: PEER },
+                "level=warn event=v2_fallback peer=127.0.0.1:18444",
             ),
             (
                 super::Event::StaleTip {
