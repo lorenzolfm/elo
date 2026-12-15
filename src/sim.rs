@@ -67,6 +67,25 @@ const ADDR_COUNT_MAX: u16 = 1_000;
 
 const _: () = assert!(ADDR_COUNT_MAX as usize == crate::p2p_bounds::ADDR_COUNT_MAX);
 
+const NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT: usize = 64;
+
+const _: () = assert!(
+    NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT as u64 == crate::addrman::NEW_BUCKETS_PER_SOURCE_GROUP
+);
+
+#[cfg(test)]
+const ECLIPSE_FLOOD_BATCHES: usize = 16;
+
+#[cfg(test)]
+const ECLIPSE_FLOOD_BATCH_COUNT: u16 = 55;
+
+#[cfg(test)]
+const _: () =
+    assert!(ECLIPSE_FLOOD_BATCHES * ECLIPSE_FLOOD_BATCH_COUNT as usize <= ADDR_COUNT_MAX as usize);
+
+#[cfg(test)]
+const _: () = assert!((ECLIPSE_FLOOD_BATCHES + 1) * TOTAL_PEERS_MAX <= EVENTS_QUEUE_MAX / 2);
+
 const ADDR_PORT: u16 = 8333;
 
 const ADDR_NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
@@ -445,12 +464,32 @@ pub(crate) trait PeerManager {
     fn addresses(&self) -> AddressView;
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EclipsePrefixFlood {
+    pub(crate) prefix_first: u8,
+    pub(crate) prefix_count: std::num::NonZeroU8,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EclipseReachableFlood {
+    pub(crate) prefix: [u8; 2],
+    pub(crate) first: u16,
+    pub(crate) count: std::num::NonZeroU16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeBehavior {
     Honest,
     Silent,
     AddrFlood,
     Sybil,
+    #[cfg(test)]
+    EclipseFlood {
+        prefixes: Option<EclipsePrefixFlood>,
+        reachable: EclipseReachableFlood,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,6 +689,8 @@ pub(crate) struct Simulation<M: PeerManager> {
     connections: std::collections::BTreeMap<PeerId, LiveConnection>,
     address_groups:
         std::collections::BTreeSet<(crate::netgroup::NetGroup, crate::netgroup::NetGroup)>,
+    address_groups_per_source: std::collections::BTreeMap<crate::netgroup::NetGroup, usize>,
+    reachable_new_buckets: usize,
     queue: std::collections::BinaryHeap<std::cmp::Reverse<ScheduledEvent>>,
     manager: M,
 }
@@ -692,6 +733,8 @@ impl<M: PeerManager> Simulation<M> {
             addr_to_node,
             connections: std::collections::BTreeMap::new(),
             address_groups: std::collections::BTreeSet::new(),
+            address_groups_per_source: std::collections::BTreeMap::new(),
+            reachable_new_buckets: 0,
             queue: std::collections::BinaryHeap::new(),
             manager,
         };
@@ -744,7 +787,25 @@ impl<M: PeerManager> Simulation<M> {
         addr_group: crate::netgroup::NetGroup,
         source_group: crate::netgroup::NetGroup,
     ) {
-        self.address_groups.insert((addr_group, source_group));
+        self.record_address_group(addr_group, source_group);
+    }
+
+    fn record_address_group(
+        &mut self,
+        addr_group: crate::netgroup::NetGroup,
+        source_group: crate::netgroup::NetGroup,
+    ) {
+        if self.address_groups.insert((addr_group, source_group)) {
+            let count = self
+                .address_groups_per_source
+                .entry(source_group)
+                .or_insert(0);
+            *count = count.saturating_add(1);
+            if *count <= NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT {
+                self.reachable_new_buckets = self.reachable_new_buckets.saturating_add(1);
+            }
+        }
+        assert!(self.reachable_new_buckets <= self.address_groups.len());
     }
 
     pub(crate) fn step(&mut self) -> Result<bool, SimError> {
@@ -775,13 +836,16 @@ impl<M: PeerManager> Simulation<M> {
                     if let SimMessage::Addr(batch) = message {
                         assert!(conn.node_index < self.nodes.len());
                         let source = sim_group_to_netgroup(self.nodes[conn.node_index].group);
-                        self.address_groups.insert((batch.group(), source));
-                        for node in &self.nodes {
+                        self.record_address_group(batch.group(), source);
+                        for node_index in 0..self.nodes.len() {
+                            let node = self.nodes[node_index];
                             if let std::net::IpAddr::V4(v4) = node.addr.ip().to_canonical()
                                 && v4.octets()[..2] == batch.prefix
                             {
-                                self.address_groups
-                                    .insert((sim_group_to_netgroup(node.group), source));
+                                self.record_address_group(
+                                    sim_group_to_netgroup(node.group),
+                                    source,
+                                );
                             }
                         }
                     }
@@ -1030,6 +1094,50 @@ impl<M: PeerManager> Simulation<M> {
                     self.reply_to_manager(peer, SimMessage::Addr(batch))?;
                 }
             }
+            #[cfg(test)]
+            NodeBehavior::EclipseFlood {
+                prefixes,
+                reachable,
+            } => match message {
+                SimMessage::GetHeaders { from_height } => {
+                    let delta = node.chain_height.saturating_sub(from_height);
+                    let count = u16::try_from(delta)
+                        .unwrap_or(HEADERS_PER_MESSAGE_MAX)
+                        .min(HEADERS_PER_MESSAGE_MAX);
+                    assert!(count <= HEADERS_PER_MESSAGE_MAX);
+                    let tip_height = from_height.saturating_add(u64::from(count));
+                    self.reply_to_manager(peer, SimMessage::Headers { tip_height, count })?;
+                }
+                SimMessage::Ping(nonce) => {
+                    self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
+                }
+                SimMessage::GetAddr => {
+                    assert!(reachable.count.get() <= ADDR_COUNT_MAX);
+                    let version = if self.rng.next_u64().is_multiple_of(2) {
+                        AddrVersion::V1
+                    } else {
+                        AddrVersion::V2
+                    };
+                    let batch = AddrBatch {
+                        version,
+                        prefix: reachable.prefix,
+                        first: reachable.first,
+                        count: reachable.count.get(),
+                    };
+                    self.reply_to_manager(peer, SimMessage::Addr(batch))?;
+                    if let Some(flood) = prefixes {
+                        for _ in 0..ECLIPSE_FLOOD_BATCHES {
+                            let batch = self.eclipse_flood_batch(
+                                flood.prefix_first,
+                                flood.prefix_count.get(),
+                                ECLIPSE_FLOOD_BATCH_COUNT,
+                            );
+                            self.reply_to_manager(peer, SimMessage::Addr(batch))?;
+                        }
+                    }
+                }
+                SimMessage::Headers { .. } | SimMessage::Pong(_) | SimMessage::Addr(_) => {}
+            },
         }
         Ok(())
     }
@@ -1065,6 +1173,28 @@ impl<M: PeerManager> Simulation<M> {
         AddrBatch {
             version,
             prefix,
+            first,
+            count,
+        }
+    }
+
+    #[cfg(test)]
+    fn eclipse_flood_batch(&mut self, prefix_first: u8, prefix_count: u8, count: u16) -> AddrBatch {
+        assert!(prefix_count > 0);
+        assert!(count >= 1);
+        assert!(count <= ADDR_COUNT_MAX);
+        let version = if self.rng.next_u64().is_multiple_of(2) {
+            AddrVersion::V1
+        } else {
+            AddrVersion::V2
+        };
+        let second = u8::try_from(self.rng.gen_range(u64::from(prefix_count)))
+            .expect("prefix index fits in u8");
+        let [first_0, first_1, ..] = self.rng.next_u64().to_le_bytes();
+        let first = u16::from_le_bytes([first_0, first_1]);
+        AddrBatch {
+            version,
+            prefix: [prefix_first, second],
             first,
             count,
         }
@@ -1208,8 +1338,7 @@ impl<M: PeerManager> Simulation<M> {
             ));
         }
         let new_limit = self
-            .address_groups
-            .len()
+            .reachable_new_buckets
             .saturating_mul(crate::addrman::BUCKET_SIZE)
             .min(crate::addrman::NEW_CAPACITY);
         if addresses.new > new_limit {
@@ -1406,6 +1535,10 @@ pub(crate) struct SimPeerManager {
     poll_interval: SimDuration,
     best_tip_height: u64,
     next_ping_nonce: u64,
+    #[cfg(test)]
+    feeler_interval: Option<SimDuration>,
+    #[cfg(test)]
+    next_feeler: SimTime,
 }
 
 impl SimPeerManager {
@@ -1438,9 +1571,38 @@ impl SimPeerManager {
                 poll_interval: DEFAULT_POLL_INTERVAL,
                 best_tip_height: 0,
                 next_ping_nonce: 1,
+                #[cfg(test)]
+                feeler_interval: None,
+                #[cfg(test)]
+                next_feeler: SimTime::ZERO,
             },
             seeded_groups,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_addrman(
+        config: crate::peer_manager::PeerManagerConfig,
+        addrman: crate::addrman::AddrMan<SimGroupMapper>,
+    ) -> Self {
+        Self {
+            inner: crate::peer_manager::PeerManager::new(config, addrman),
+            sync: std::collections::BTreeMap::new(),
+            peer_timeout: DEFAULT_PEER_TIMEOUT,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            best_tip_height: 0,
+            next_ping_nonce: 1,
+            feeler_interval: None,
+            next_feeler: SimTime::ZERO,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_feeler_interval(mut self, interval: SimDuration) -> Self {
+        assert!(interval.as_millis() > 0);
+        self.feeler_interval = Some(interval);
+        self.next_feeler = SimTime::ZERO.saturating_add(interval);
+        self
     }
 
     #[cfg(test)]
@@ -1639,6 +1801,19 @@ impl PeerManager for SimPeerManager {
                     &mut pm_actions,
                 );
                 self.translate_actions(&pm_actions, actions);
+
+                #[cfg(test)]
+                if let Some(interval) = self.feeler_interval
+                    && now >= self.next_feeler
+                {
+                    self.next_feeler = now.saturating_add(interval);
+                    if let Some(feeler_addr) = self.inner.select_feeler_addr(now.as_secs(), rng) {
+                        actions.push(PeerAction::Dial {
+                            addr: feeler_addr,
+                            role: PeerRole::Feeler,
+                        });
+                    }
+                }
             }
             PeerEvent::Disconnected { peer, now } => {
                 self.sync.remove(&peer);
@@ -4762,6 +4937,69 @@ mod tests {
                 super::InvariantViolation::TooManyNewAddresses { count: 1, limit: 0 }
             ))
         );
+
+        let per_source_cap =
+            super::NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT * crate::addrman::BUCKET_SIZE;
+        let source_one = crate::netgroup::NetGroup::Asn(std::num::NonZeroU32::new(1).unwrap());
+        let source_two = crate::netgroup::NetGroup::Asn(std::num::NonZeroU32::new(2).unwrap());
+        let seed_source_groups = |sim: &mut super::Simulation<AddrLiar>,
+                                  source: crate::netgroup::NetGroup,
+                                  count: u8| {
+            for second in 0..count {
+                sim.record_seeded_address(
+                    crate::netgroup::NetGroup::Ipv4Prefix16([46, second]),
+                    source,
+                );
+            }
+        };
+
+        let mut at_cap = super::Simulation::new(
+            4,
+            base_config(vec![flood_node(1, 1)]),
+            AddrLiar {
+                new: per_source_cap,
+                addr_seen: true,
+                ..AddrLiar::new(false)
+            },
+        )
+        .unwrap();
+        seed_source_groups(&mut at_cap, source_one, 64);
+        assert!(at_cap.step().is_ok());
+
+        let mut over_cap_single_source = super::Simulation::new(
+            4,
+            base_config(vec![flood_node(1, 1)]),
+            AddrLiar {
+                new: per_source_cap + 1,
+                addr_seen: true,
+                ..AddrLiar::new(false)
+            },
+        )
+        .unwrap();
+        seed_source_groups(&mut over_cap_single_source, source_one, 65);
+        assert_eq!(
+            over_cap_single_source.step(),
+            Err(super::SimError::Invariant(
+                super::InvariantViolation::TooManyNewAddresses {
+                    count: per_source_cap + 1,
+                    limit: per_source_cap,
+                }
+            ))
+        );
+
+        let mut two_sources = super::Simulation::new(
+            4,
+            base_config(vec![flood_node(1, 1)]),
+            AddrLiar {
+                new: per_source_cap + 1,
+                addr_seen: true,
+                ..AddrLiar::new(false)
+            },
+        )
+        .unwrap();
+        seed_source_groups(&mut two_sources, source_one, 65);
+        seed_source_groups(&mut two_sources, source_two, 1);
+        assert!(two_sources.step().is_ok());
     }
 
     const SYBIL_ASNS: [u32; 3] = [64_500, 64_501, 64_502];
@@ -5559,5 +5797,546 @@ mod tests {
             }]
         );
         assert!(mgr.inner().discouraged().contains(node.addr.ip()));
+    }
+
+    const ECLIPSE_HONEST_NODE_COUNT: u8 = 48;
+    const ECLIPSE_HONEST_SEED_SOURCES: u8 = 16;
+    const ECLIPSE_HONEST_SEED_PREFIXES: u8 = 32;
+    const ECLIPSE_HONEST_ADDRS_PER_PAIR: u8 = 16;
+    const ECLIPSE_ATTACKER_ASN_BASE: u32 = 64_600;
+    const ECLIPSE_ATTACKER_REACHABLE_PER_SOURCE: u16 = 24;
+    const ECLIPSE_ATTACKER_FLOOD_PREFIX_FIRST: u8 = 46;
+    const ECLIPSE_ATTACKER_FLOOD_PREFIX_COUNT: u8 = 160;
+    const ECLIPSE_RECONNECT_CYCLES: u64 = 6;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct EclipseFloodReport {
+        outcome: super::SimOutcome,
+        before_honest_new: usize,
+        before_honest_tried: usize,
+        attacker_share: crate::addrman::TableShare,
+        unreachable_attacker_share: crate::addrman::TableShare,
+        honest_share: crate::addrman::TableShare,
+    }
+
+    fn is_eclipse_attacker_ip(ip: std::net::IpAddr) -> bool {
+        matches!(
+            ip.to_canonical(),
+            std::net::IpAddr::V4(v4) if matches!(v4.octets()[0], 45 | ECLIPSE_ATTACKER_FLOOD_PREFIX_FIRST)
+        )
+    }
+
+    fn is_eclipse_unreachable_attacker_ip(ip: std::net::IpAddr) -> bool {
+        matches!(
+            ip.to_canonical(),
+            std::net::IpAddr::V4(v4) if v4.octets()[0] == ECLIPSE_ATTACKER_FLOOD_PREFIX_FIRST
+        )
+    }
+
+    fn is_eclipse_attacker_entry(entry: &crate::addrman::AddrEntry) -> bool {
+        is_eclipse_attacker_ip(entry.addr.ip()) || is_eclipse_attacker_ip(entry.source)
+    }
+
+    fn run_eclipse_flood_scenario(seed: u64, attacker_sources: usize) -> EclipseFloodReport {
+        assert!(attacker_sources >= 1);
+        assert!(attacker_sources <= super::MANUAL_PEERS_MAX);
+
+        let mut nodes = Vec::new();
+        let mut honest_nodes = Vec::with_capacity(usize::from(ECLIPSE_HONEST_NODE_COUNT));
+        for index in 1_u8..=ECLIPSE_HONEST_NODE_COUNT {
+            let node = super::SimNodeConfig {
+                addr: v4(23, index, 0, 1),
+                group: super::NetGroup::Asn(u32::from(index)),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            };
+            honest_nodes.push(node);
+            nodes.push(node);
+        }
+
+        let mut attacker_source_addrs = Vec::with_capacity(attacker_sources);
+        for source_index in 0..attacker_sources {
+            let source_octet =
+                u8::try_from(source_index).expect("attacker source index fits in u8");
+            let attacker_asn = ECLIPSE_ATTACKER_ASN_BASE + u32::from(source_octet);
+            let source_addr = v4(45, source_octet, 0, 1);
+            attacker_source_addrs.push(source_addr);
+            nodes.push(super::SimNodeConfig {
+                addr: source_addr,
+                group: super::NetGroup::Asn(attacker_asn),
+                behavior: super::NodeBehavior::EclipseFlood {
+                    prefixes: Some(super::EclipsePrefixFlood {
+                        prefix_first: ECLIPSE_ATTACKER_FLOOD_PREFIX_FIRST,
+                        prefix_count: std::num::NonZeroU8::new(ECLIPSE_ATTACKER_FLOOD_PREFIX_COUNT)
+                            .unwrap(),
+                    }),
+                    reachable: super::EclipseReachableFlood {
+                        prefix: [45, source_octet],
+                        first: 2,
+                        count: std::num::NonZeroU16::new(ECLIPSE_ATTACKER_REACHABLE_PER_SOURCE)
+                            .unwrap(),
+                    },
+                },
+                reachable: true,
+                initial_height: 5,
+            });
+            for host_offset in 0..ECLIPSE_ATTACKER_REACHABLE_PER_SOURCE {
+                let host = u8::try_from(host_offset + 2).expect("attacker host octet fits in u8");
+                nodes.push(super::SimNodeConfig {
+                    addr: v4(45, source_octet, 0, host),
+                    group: super::NetGroup::Asn(attacker_asn),
+                    behavior: super::NodeBehavior::Sybil,
+                    reachable: true,
+                    initial_height: 5,
+                });
+            }
+        }
+        assert!(nodes.len() <= super::NODES_MAX);
+
+        let mapper = super::SimGroupMapper::from_nodes(&nodes);
+        let mut key = [0_u8; 32];
+        for chunk in key.as_chunks_mut::<8>().0 {
+            *chunk = seed.to_le_bytes();
+        }
+        let mut addrman = crate::addrman::AddrMan::new(key, super::ADDR_NETWORK, mapper.clone());
+        let mut seed_rng = super::SimRng::new(seed ^ 0x1920_1920_55aa_aa55);
+        let mut seeded_groups = Vec::new();
+
+        for node in &honest_nodes {
+            let source = node.addr.ip();
+            assert!(addrman.add(node.addr, 1, 0, source, 0, 0, &mut seed_rng));
+            assert!(addrman.good(node.addr, false, 0));
+            let group = crate::netgroup::GroupMapper::group(&mapper, node.addr.ip());
+            seeded_groups.push((group, group));
+        }
+
+        for source_index in 1_u8..=ECLIPSE_HONEST_SEED_SOURCES {
+            let source_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(24, source_index, 0, 1));
+            let source_group = crate::netgroup::GroupMapper::group(&mapper, source_ip);
+            for prefix_index in 0_u8..ECLIPSE_HONEST_SEED_PREFIXES {
+                let addr_prefix = crate::netgroup::NetGroup::Ipv4Prefix16([25, prefix_index]);
+                seeded_groups.push((addr_prefix, source_group));
+                for host_index in 1_u8..=ECLIPSE_HONEST_ADDRS_PER_PAIR {
+                    let candidate = v4(25, prefix_index, source_index, host_index);
+                    addrman.add(candidate, 1, 0, source_ip, 0, 0, &mut seed_rng);
+                }
+            }
+        }
+
+        let before_honest_new = addrman.new_len();
+        let before_honest_tried = addrman.tried_len();
+        assert_eq!(before_honest_tried, usize::from(ECLIPSE_HONEST_NODE_COUNT));
+        assert!(before_honest_new > 6_000);
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::automatic_with_manual(attacker_source_addrs.clone()),
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
+            .with_feeler_interval(super::SimDuration::from_secs(2));
+
+        let mut sim_config = base_config(nodes);
+        sim_config.tick_interval = super::SimDuration::from_secs(2);
+        sim_config.block_interval = Some(super::SimDuration::from_mins(5));
+        sim_config.liveness_bound = super::SimDuration::from_mins(5);
+
+        let mut sim = super::Simulation::new(seed, sim_config, manager).unwrap();
+        for (addr_group, source_group) in seeded_groups {
+            sim.record_seeded_address(addr_group, source_group);
+        }
+
+        for cycle in 1..=ECLIPSE_RECONNECT_CYCLES {
+            let down_at =
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(cycle * 12));
+            let up_at = down_at.saturating_add(super::SimDuration::from_secs(4));
+            for &source_addr in &attacker_source_addrs {
+                sim.schedule_reachability(down_at, source_addr, false)
+                    .unwrap();
+                sim.schedule_reachability(up_at, source_addr, true).unwrap();
+            }
+        }
+
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(90)),
+                1_000_000,
+            )
+            .unwrap();
+        let final_addrman = sim.manager().inner().addrman();
+        let attacker_share = final_addrman.table_share(is_eclipse_attacker_entry);
+        let unreachable_attacker_share =
+            final_addrman.table_share(|entry| is_eclipse_unreachable_attacker_ip(entry.addr.ip()));
+        let honest_share = final_addrman.table_share(|entry| !is_eclipse_attacker_entry(entry));
+
+        assert_eq!(
+            attacker_share.new_matching + honest_share.new_matching,
+            attacker_share.new_entries
+        );
+        assert_eq!(
+            attacker_share.tried_matching + honest_share.tried_matching,
+            attacker_share.tried_entries
+        );
+
+        EclipseFloodReport {
+            outcome,
+            before_honest_new,
+            before_honest_tried,
+            attacker_share,
+            unreachable_attacker_share,
+            honest_share,
+        }
+    }
+
+    #[test]
+    fn address_manager_eclipse_flood_bounds_new_and_tried_table_share() {
+        let cases: [(usize, usize, usize, usize, usize); 3] = [
+            (1, 3_500, 1_800, 2_500, 1_800),
+            (2, 5_000, 3_000, 3_500, 2_800),
+            (4, 6_500, 4_500, 4_500, 4_000),
+        ];
+
+        let mut reports = Vec::with_capacity(cases.len());
+        for (
+            attacker_sources,
+            max_new_share_bps,
+            max_new_bucket_share_bps,
+            max_tried_share_bps,
+            max_tried_bucket_share_bps,
+        ) in cases
+        {
+            let seed = 192_000 + u64::try_from(attacker_sources).unwrap();
+            let report = run_eclipse_flood_scenario(seed, attacker_sources);
+            if attacker_sources == 1 {
+                let replay = run_eclipse_flood_scenario(seed, attacker_sources);
+                assert_eq!(report, replay);
+            }
+
+            let new_bucket_cap = attacker_sources * super::NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT;
+            let new_entry_cap = new_bucket_cap * crate::addrman::BUCKET_SIZE;
+            let tried_bucket_cap = attacker_sources
+                * usize::try_from(crate::addrman::TRIED_BUCKETS_PER_GROUP).unwrap();
+            let tried_entry_cap = tried_bucket_cap * crate::addrman::BUCKET_SIZE;
+
+            assert!(report.outcome.best_tip_height >= 25);
+
+            assert!(report.attacker_share.new_matching > attacker_sources * 1_500);
+            assert!(report.attacker_share.new_buckets_matching > attacker_sources * 40);
+            assert!(report.attacker_share.tried_matching > 0);
+
+            assert!(report.attacker_share.new_buckets_matching <= new_bucket_cap);
+            assert!(report.attacker_share.new_matching <= new_entry_cap);
+            assert!(
+                report.attacker_share.new_matching * usize::from(super::BPS_SCALE)
+                    <= max_new_share_bps * report.attacker_share.new_entries,
+                "N={attacker_sources} new share: {}/{}",
+                report.attacker_share.new_matching,
+                report.attacker_share.new_entries
+            );
+            assert!(
+                report.attacker_share.new_buckets_matching * usize::from(super::BPS_SCALE)
+                    <= max_new_bucket_share_bps * report.attacker_share.new_buckets_used,
+                "N={attacker_sources} new bucket share: {}/{}",
+                report.attacker_share.new_buckets_matching,
+                report.attacker_share.new_buckets_used
+            );
+
+            assert_eq!(report.unreachable_attacker_share.tried_matching, 0);
+            assert!(report.attacker_share.tried_buckets_matching <= tried_bucket_cap);
+            assert!(report.attacker_share.tried_matching <= tried_entry_cap);
+            assert!(
+                report.attacker_share.tried_matching * usize::from(super::BPS_SCALE)
+                    <= max_tried_share_bps * report.attacker_share.tried_entries,
+                "N={attacker_sources} tried share: {}/{}",
+                report.attacker_share.tried_matching,
+                report.attacker_share.tried_entries
+            );
+            assert!(
+                report.attacker_share.tried_buckets_matching * usize::from(super::BPS_SCALE)
+                    <= max_tried_bucket_share_bps * report.attacker_share.tried_buckets_used,
+                "N={attacker_sources} tried bucket share: {}/{}",
+                report.attacker_share.tried_buckets_matching,
+                report.attacker_share.tried_buckets_used
+            );
+
+            assert!(report.honest_share.tried_matching >= report.before_honest_tried);
+            assert!(report.honest_share.new_matching * 100 >= report.before_honest_new * 95);
+
+            reports.push(report);
+        }
+
+        assert!(
+            reports[0].attacker_share.new_buckets_matching
+                < reports[2].attacker_share.new_buckets_matching
+        );
+        assert!(reports[0].attacker_share.new_matching < reports[2].attacker_share.new_matching);
+    }
+
+    #[test]
+    fn address_manager_eclipse_tried_collision_preserves_live_honest_entry() {
+        let key = [0x92_u8; 32];
+        let attacker_asn = ECLIPSE_ATTACKER_ASN_BASE;
+
+        let mut attacker_buckets = std::collections::BTreeSet::new();
+        let probe_nodes: Vec<super::SimNodeConfig> = (1_u8..=64)
+            .map(|host| super::SimNodeConfig {
+                addr: v4(45, 0, 0, host),
+                group: super::NetGroup::Asn(attacker_asn),
+                behavior: super::NodeBehavior::Sybil,
+                reachable: true,
+                initial_height: 5,
+            })
+            .collect();
+        let probe_am = crate::addrman::AddrMan::new(
+            key,
+            super::ADDR_NETWORK,
+            super::SimGroupMapper::from_nodes(&probe_nodes),
+        );
+        for node in &probe_nodes {
+            attacker_buckets.insert(probe_am.tried_slot(node.addr).0);
+        }
+        assert!(!attacker_buckets.is_empty());
+        assert!(
+            attacker_buckets.len()
+                <= usize::try_from(crate::addrman::TRIED_BUCKETS_PER_GROUP).unwrap()
+        );
+
+        let mut collision_targets = Vec::new();
+        for honest_octet in 20_u8..=250 {
+            let honest_addr = v4(23, honest_octet, 0, 1);
+            let honest_group = super::NetGroup::Asn(u32::from(honest_octet));
+            let single_node = [super::SimNodeConfig {
+                addr: honest_addr,
+                group: honest_group,
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            }];
+            let check_am = crate::addrman::AddrMan::new(
+                key,
+                super::ADDR_NETWORK,
+                super::SimGroupMapper::from_nodes(&single_node),
+            );
+            let target_slot = check_am.tried_slot(honest_addr);
+            if attacker_buckets.contains(&target_slot.0)
+                && collision_targets
+                    .iter()
+                    .all(|&(_, _, slot, _)| slot != target_slot)
+            {
+                let mut found_attacker = None;
+                for offset in 3_u16..=u16::MAX {
+                    let [c, d] = offset.to_be_bytes();
+                    let candidate = v4(45, 0, c, d);
+                    let cand_node = [super::SimNodeConfig {
+                        addr: candidate,
+                        group: super::NetGroup::Asn(attacker_asn),
+                        behavior: super::NodeBehavior::Sybil,
+                        reachable: true,
+                        initial_height: 5,
+                    }];
+                    let cand_am = crate::addrman::AddrMan::new(
+                        key,
+                        super::ADDR_NETWORK,
+                        super::SimGroupMapper::from_nodes(&cand_node),
+                    );
+                    if cand_am.tried_slot(candidate) == target_slot {
+                        found_attacker = Some((candidate, offset));
+                        break;
+                    }
+                }
+                if let Some((attacker_addr, attacker_offset)) = found_attacker {
+                    collision_targets.push((
+                        honest_addr,
+                        honest_group,
+                        target_slot,
+                        (attacker_addr, attacker_offset),
+                    ));
+                    if collision_targets.len() == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(collision_targets.len(), 2);
+
+        let (honest_live, honest_live_group, live_slot, (attacker_live, attacker_live_offset)) =
+            collision_targets[0];
+        let (honest_dead, honest_dead_group, dead_slot, (attacker_dead, attacker_dead_offset)) =
+            collision_targets[1];
+        assert_ne!(live_slot, dead_slot);
+
+        let mut nodes = Vec::new();
+        let mut active_honest = Vec::new();
+        for index in 1_u8..=10 {
+            let node = super::SimNodeConfig {
+                addr: v4(23, index, 0, 1),
+                group: super::NetGroup::Asn(u32::from(index)),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            };
+            active_honest.push(node);
+            nodes.push(node);
+        }
+        nodes.push(super::SimNodeConfig {
+            addr: honest_live,
+            group: honest_live_group,
+            behavior: super::NodeBehavior::Honest,
+            reachable: false,
+            initial_height: 10,
+        });
+        nodes.push(super::SimNodeConfig {
+            addr: honest_dead,
+            group: honest_dead_group,
+            behavior: super::NodeBehavior::Honest,
+            reachable: false,
+            initial_height: 10,
+        });
+
+        let attacker_source_live = v4(45, 0, 0, 1);
+        let attacker_source_dead = v4(45, 0, 0, 2);
+        nodes.push(super::SimNodeConfig {
+            addr: attacker_source_live,
+            group: super::NetGroup::Asn(attacker_asn),
+            behavior: super::NodeBehavior::EclipseFlood {
+                prefixes: None,
+                reachable: super::EclipseReachableFlood {
+                    prefix: [45, 0],
+                    first: attacker_live_offset,
+                    count: std::num::NonZeroU16::MIN,
+                },
+            },
+            reachable: false,
+            initial_height: 5,
+        });
+        nodes.push(super::SimNodeConfig {
+            addr: attacker_source_dead,
+            group: super::NetGroup::Asn(attacker_asn),
+            behavior: super::NodeBehavior::EclipseFlood {
+                prefixes: None,
+                reachable: super::EclipseReachableFlood {
+                    prefix: [45, 0],
+                    first: attacker_dead_offset,
+                    count: std::num::NonZeroU16::MIN,
+                },
+            },
+            reachable: false,
+            initial_height: 5,
+        });
+        nodes.push(super::SimNodeConfig {
+            addr: attacker_live,
+            group: super::NetGroup::Asn(attacker_asn),
+            behavior: super::NodeBehavior::Sybil,
+            reachable: true,
+            initial_height: 5,
+        });
+        nodes.push(super::SimNodeConfig {
+            addr: attacker_dead,
+            group: super::NetGroup::Asn(attacker_asn),
+            behavior: super::NodeBehavior::Sybil,
+            reachable: true,
+            initial_height: 5,
+        });
+
+        let mapper = super::SimGroupMapper::from_nodes(&nodes);
+        let mut addrman = crate::addrman::AddrMan::new(key, super::ADDR_NETWORK, mapper.clone());
+        let mut seed_rng = super::SimRng::new(192_999);
+        let mut seeded_groups = Vec::new();
+        for &target_addr in active_honest
+            .iter()
+            .map(|node| &node.addr)
+            .chain([&honest_live, &honest_dead])
+        {
+            assert!(addrman.add(target_addr, 1, 0, target_addr.ip(), 0, 0, &mut seed_rng));
+            assert!(addrman.good(target_addr, false, 0));
+            let group = crate::netgroup::GroupMapper::group(&mapper, target_addr.ip());
+            seeded_groups.push((group, group));
+        }
+        assert_eq!(
+            addrman.tried_slot(honest_live),
+            addrman.tried_slot(attacker_live)
+        );
+        assert_eq!(
+            addrman.tried_slot(honest_dead),
+            addrman.tried_slot(attacker_dead)
+        );
+        assert_eq!(addrman.new_len(), 0);
+        assert_eq!(addrman.tried_len(), 12);
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::automatic_with_manual(vec![
+                attacker_source_live,
+                attacker_source_dead,
+            ]),
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
+            .with_feeler_interval(super::SimDuration::from_secs(120));
+
+        let mut sim_config = base_config(nodes);
+        sim_config.tick_interval = super::SimDuration::from_secs(10);
+        sim_config.block_interval = Some(super::SimDuration::from_mins(10));
+        sim_config.liveness_bound = super::SimDuration::from_mins(5);
+
+        let mut sim = super::Simulation::new(192_001, sim_config, manager).unwrap();
+        for (addr_group, source_group) in seeded_groups {
+            sim.record_seeded_address(addr_group, source_group);
+        }
+
+        let warmup_at = super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(5));
+        sim.run_until(warmup_at, 100_000).unwrap();
+        assert_eq!(
+            sim.manager().inner().slot_counts().automatic(),
+            super::OUTBOUND_AUTOMATIC_MAX
+        );
+        assert!(
+            !sim.manager()
+                .inner()
+                .peers()
+                .any(|peer| peer.addr() == honest_live)
+        );
+
+        let live_online_at = warmup_at.saturating_add(super::SimDuration::from_secs(10));
+        sim.schedule_reachability(live_online_at, honest_live, true)
+            .unwrap();
+
+        let attack_at = super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(
+            crate::addrman::REPLACEMENT_SECS + 600,
+        ));
+        sim.schedule_reachability(attack_at, attacker_source_live, true)
+            .unwrap();
+        sim.schedule_reachability(attack_at, attacker_source_dead, true)
+            .unwrap();
+
+        let end_at = attack_at.saturating_add(super::SimDuration::from_mins(20));
+        sim.run_until(end_at, 1_000_000).unwrap();
+
+        let final_addrman = sim.manager().inner().addrman();
+        let live_entry = final_addrman.get(honest_live).unwrap();
+        assert_eq!(live_entry.table, crate::addrman::Table::Tried);
+        assert!(
+            live_entry.last_success.unwrap() >= attack_at.as_secs(),
+            "live_entry={live_entry:?}, attacker_live={:?}, attacker_dead={:?}, honest_dead={:?}, collisions={}",
+            final_addrman.get(attacker_live),
+            final_addrman.get(attacker_dead),
+            final_addrman.get(honest_dead),
+            final_addrman.tried_collisions_len(),
+        );
+        assert!(matches!(
+            final_addrman.get(attacker_live).unwrap().table,
+            crate::addrman::Table::New { .. }
+        ));
+
+        assert_eq!(
+            final_addrman.get(attacker_dead).unwrap().table,
+            crate::addrman::Table::Tried
+        );
+        assert!(matches!(
+            final_addrman.get(honest_dead).unwrap().table,
+            crate::addrman::Table::New { .. }
+        ));
+        assert_eq!(final_addrman.tried_collisions_len(), 0);
     }
 }
