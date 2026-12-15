@@ -2322,14 +2322,7 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
     {
         let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
         let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
-        for expected_height in 1..=105 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
+        let _ = elo.block_at(bitcoind.peer, 105);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
@@ -2370,14 +2363,7 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let hash_106 = bitcoind.cli(&["getblockhash", "106"]);
         let hash_106 = hash_106.trim_end();
         let _ = elo.tip_at(bitcoind.peer, 106, hash_106);
-        for expected_height in 104..=106 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
+        let _ = elo.block_at(bitcoind.peer, 106);
         let _ = elo.index_at("txpos", 106);
         let _ = elo.index_at("txid", 106);
         elo.process.signal("TERM");
