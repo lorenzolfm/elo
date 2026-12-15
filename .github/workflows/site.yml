@@ -21,6 +21,8 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout elo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -63,6 +65,23 @@ jobs:
           platforms: linux/arm64
           push: true
           tags: docker.io/lorenzolfm/elo-site:${{ github.sha }}
+
+      - name: Validate image digest
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+
+      - name: Attest image provenance
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: docker.io/lorenzolfm/elo-site
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Checkout homelab
         if: ${{ steps.freshness.outputs.deploy == 'true' }}
