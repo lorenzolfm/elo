@@ -426,12 +426,7 @@ pub fn encode_tor_v3_host(pubkey: &[u8; TORV3_PUBKEY_LEN]) -> String {
 
     let mut host = String::with_capacity(TORV3_HOST_LEN);
     for chunk in raw.as_chunks::<5>().0 {
-        let b0 = u64::from(chunk[0]);
-        let b1 = u64::from(chunk[1]);
-        let b2 = u64::from(chunk[2]);
-        let b3 = u64::from(chunk[3]);
-        let b4 = u64::from(chunk[4]);
-        let bits = (b0 << 32) | (b1 << 24) | (b2 << 16) | (b3 << 8) | b4;
+        let bits = u64::from_be_bytes([0, 0, 0, chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]);
         for shift in (0..8).rev() {
             let idx = usize::try_from((bits >> (shift * 5)) & 0x1f).unwrap_or(0);
             host.push(char::from(BASE32_ALPHABET[idx]));
@@ -465,14 +460,11 @@ pub fn decode_tor_v3_host(host: &str) -> Option<[u8; TORV3_PUBKEY_LEN]> {
         let mut bits = 0u64;
         for &ch in chars {
             let val = u64::from(decode_base32_char(ch)?);
-            bits = (bits << 5) | val;
+            bits = bits * 32 + val;
         }
+        let be = bits.to_be_bytes();
         let base = chunk_idx * 5;
-        raw[base] = ((bits >> 32) & 0xff) as u8;
-        raw[base + 1] = ((bits >> 24) & 0xff) as u8;
-        raw[base + 2] = ((bits >> 16) & 0xff) as u8;
-        raw[base + 3] = ((bits >> 8) & 0xff) as u8;
-        raw[base + 4] = (bits & 0xff) as u8;
+        raw[base..base + 5].copy_from_slice(&be[3..]);
     }
     if raw[TORV3_RAW_LEN - 1] != TORV3_VERSION {
         return None;
