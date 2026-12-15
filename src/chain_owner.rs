@@ -80,22 +80,25 @@ impl std::fmt::Display for ChainShutdownError {
 
 impl std::error::Error for ChainShutdownError {}
 
-type SyncedTickResult = Result<
-    (
-        Vec<crate::net_processing::PeerOutbound>,
-        Option<std::time::Instant>,
-    ),
-    crate::net_processing::PeerError,
->;
+type SyncedTickResult =
+    Result<crate::net_processing::OwnerSyncedTick, crate::net_processing::PeerError>;
 
 enum ChainCommand {
     BlockHash {
         height: usize,
         reply: tokio::sync::oneshot::Sender<Option<bitcoin_hashes::sha256d::Hash>>,
     },
+    Header {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::block::BlockHeader>>,
+    },
     HeaderInfo {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
+    },
+    ReadRawBlock {
+        hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, crate::chain::ReadStoredBlockError>>,
     },
     ReadBlock {
         hash: bitcoin_hashes::sha256d::Hash,
@@ -173,7 +176,7 @@ enum ChainCommand {
         message: crate::transport::Message,
         clock: u64,
         reply: tokio::sync::oneshot::Sender<
-            Result<crate::net_processing::OwnerSyncedEvent, crate::net_processing::PeerError>,
+            Result<crate::net_processing::OwnerSyncedReply, crate::net_processing::PeerError>,
         >,
     },
     PeerEnd,
@@ -403,11 +406,27 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn header(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::block::BlockHeader>, ChainCallError> {
+        self.call(|reply| ChainCommand::Header { hash, reply })
+            .await
+    }
+
     pub(crate) async fn header_info(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
         self.call(|reply| ChainCommand::HeaderInfo { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn read_raw_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<Vec<u8>, crate::chain::ReadStoredBlockError>, ChainCallError> {
+        self.call(|reply| ChainCommand::ReadRawBlock { hash, reply })
             .await
     }
 
@@ -539,13 +558,7 @@ impl ChainHandle {
         &self,
         now: std::time::Instant,
     ) -> Result<
-        Result<
-            (
-                Vec<crate::net_processing::PeerOutbound>,
-                Option<std::time::Instant>,
-            ),
-            crate::net_processing::PeerError,
-        >,
+        Result<crate::net_processing::OwnerSyncedTick, crate::net_processing::PeerError>,
         ChainCallError,
     > {
         self.call(|reply| ChainCommand::PeerSyncedTick { now, reply })
@@ -558,7 +571,7 @@ impl ChainHandle {
         clock: u64,
     ) -> Result<
         tokio::sync::oneshot::Receiver<
-            Result<crate::net_processing::OwnerSyncedEvent, crate::net_processing::PeerError>,
+            Result<crate::net_processing::OwnerSyncedReply, crate::net_processing::PeerError>,
         >,
         tokio::sync::mpsc::error::TrySendError<crate::transport::Message>,
     > {
@@ -659,8 +672,14 @@ fn owner_loop(
             ChainCommand::BlockHash { height, reply } => {
                 let _ = reply.send(inner.block_hash(height));
             }
+            ChainCommand::Header { hash, reply } => {
+                let _ = reply.send(inner.header(hash));
+            }
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
+            }
+            ChainCommand::ReadRawBlock { hash, reply } => {
+                let _ = reply.send(inner.read_raw_block(hash));
             }
             ChainCommand::ReadBlock { hash, reply } => {
                 let _ = reply.send(inner.read_block(hash));

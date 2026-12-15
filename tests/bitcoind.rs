@@ -988,17 +988,22 @@ fn blocks_from_bitcoind_are_downloaded_checked_and_logged() {
     let elo = Elo::start(&bitcoind);
     elo.event("tip", SYNC_TIMEOUT);
 
-    for (index, hash) in hashes.iter().enumerate() {
-        let block = elo.event("block", SYNC_TIMEOUT);
-        assert_eq!(
-            block,
-            format!(
-                "level=info event=block peer={} height={} hash={hash} transactions=1",
-                bitcoind.peer,
-                index + 1
-            )
-        );
-    }
+    let first = elo.event("block", SYNC_TIMEOUT);
+    assert_eq!(
+        first,
+        format!(
+            "level=info event=block peer={} height=1 hash={} transactions=1",
+            bitcoind.peer, hashes[0]
+        )
+    );
+    let third = elo.block_at(bitcoind.peer, 3);
+    assert_eq!(
+        third,
+        format!(
+            "level=info event=block peer={} height=3 hash={} transactions=1",
+            bitcoind.peer, hashes[2]
+        )
+    );
 
     wait_for_send_headers(&bitcoind, &elo);
     bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
@@ -1049,22 +1054,8 @@ fn blocks_across_bip34_heights_and_witness_spends_pass_all_checks() {
     let elo = Elo::start(&bitcoind);
     elo.event("tip", SYNC_TIMEOUT);
 
-    for height in 1..=126 {
-        let block = elo.event("block", SYNC_TIMEOUT);
-        assert!(
-            block.contains(&format!(" height={height} ")) && block.ends_with(" transactions=1"),
-            "{block}"
-        );
-    }
     assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
-        format!(
-            "level=info event=block peer={} height=127 hash={block_127_hash} transactions=2",
-            bitcoind.peer
-        )
-    );
-    assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
+        elo.block_at(bitcoind.peer, 128),
         format!(
             "level=info event=block peer={} height=128 hash={block_128_hash} transactions=2",
             bitcoind.peer
@@ -1124,22 +1115,8 @@ fn halving_fees_bip68_and_live_reorg_connect_and_disconnect_blocks() {
 
     let elo = Elo::start(&bitcoind);
     elo.event("tip", SYNC_TIMEOUT);
-    for height in 1..=150 {
-        let block = elo.event("block", SYNC_TIMEOUT);
-        assert!(
-            block.contains(&format!(" height={height} ")) && block.ends_with(" transactions=1"),
-            "{block}"
-        );
-    }
     assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
-        format!(
-            "level=info event=block peer={} height=151 hash={block_151_hash} transactions=3",
-            bitcoind.peer
-        )
-    );
-    assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
+        elo.block_at(bitcoind.peer, 152),
         format!(
             "level=info event=block peer={} height=152 hash={block_152_hash} transactions=2",
             bitcoind.peer
@@ -1154,29 +1131,12 @@ fn halving_fees_bip68_and_live_reorg_connect_and_disconnect_blocks() {
          00286bee000000000151\
          00000000"
     );
-    let reorg_151_json = bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{reorg_tx}\"]")]);
-    let reorg_151_hash = string_field(&reorg_151_json, "hash");
+    bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{reorg_tx}\"]")]);
     bitcoind.cli(&["generatetodescriptor", "2", "raw(51)"]);
-    let reorg_152_hash = bitcoind.cli(&["getblockhash", "152"]);
     let reorg_153_hash = bitcoind.cli(&["getblockhash", "153"]);
 
     assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
-        format!(
-            "level=info event=block peer={} height=151 hash={reorg_151_hash} transactions=2",
-            bitcoind.peer
-        )
-    );
-    assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
-        format!(
-            "level=info event=block peer={} height=152 hash={} transactions=1",
-            bitcoind.peer,
-            reorg_152_hash.trim_end()
-        )
-    );
-    assert_eq!(
-        elo.event("block", SYNC_TIMEOUT),
+        elo.block_at(bitcoind.peer, 153),
         format!(
             "level=info event=block peer={} height=153 hash={} transactions=1",
             bitcoind.peer,
@@ -1215,14 +1175,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
         ]);
         let _ = elo.event("metrics", SYNC_TIMEOUT);
         let _ = elo.tip_at(bitcoind.peer, 60, hash_60);
-        for expected_height in 1..=60 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
+        let _ = elo.block_at(bitcoind.peer, 60);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
@@ -1303,14 +1256,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
         let hash_61 = bitcoind.cli(&["getblockhash", "61"]);
         let hash_61 = hash_61.trim_end();
         let _ = elo.tip_at(bitcoind.peer, 61, hash_61);
-        for expected_height in 45..=61 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
+        let _ = elo.block_at(bitcoind.peer, 61);
 
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
@@ -1575,14 +1521,7 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
     let best_hash = bitcoind.cli(&["getbestblockhash"]);
     let best_hash = best_hash.trim_end();
     let _ = elo.tip_at(bitcoind.peer, 5, best_hash);
-    for expected_height in 1..=5 {
-        let line = elo.event("block", SYNC_TIMEOUT);
-        let prefix = format!(
-            "level=info event=block peer={} height={expected_height} ",
-            bitcoind.peer
-        );
-        assert!(line.starts_with(&prefix), "{line}");
-    }
+    let _ = elo.block_at(bitcoind.peer, 5);
 
     let elo_rpc = |args: &[&str]| {
         cli_command(
@@ -2012,18 +1951,14 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
             u32::try_from(total_blocks).unwrap(),
             hash_tip,
         );
-        for height in 1..=103 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let expected_txs = if height == 102 { 2 } else { 1 };
-            assert_eq!(
-                line,
-                format!(
-                    "level=info event=block peer={} height={height} hash={} transactions={expected_txs} scripts=skipped",
-                    bitcoind.peer,
-                    hashes_display[height - 1],
-                )
-            );
-        }
+        let line = elo.event("block", SYNC_TIMEOUT);
+        assert_eq!(
+            line,
+            format!(
+                "level=info event=block peer={} height=1 hash={} transactions=1 scripts=skipped",
+                bitcoind.peer, hashes_display[0],
+            )
+        );
         let end = elo.event("end", SYNC_TIMEOUT);
         assert!(
             end.contains("unconnectable block: a transaction input script fails with EvalFalse"),
@@ -2062,17 +1997,14 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
             u32::try_from(total_blocks).unwrap(),
             hash_tip,
         );
-        for height in 1..=101 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            assert_eq!(
-                line,
-                format!(
-                    "level=info event=block peer={} height={height} hash={} transactions=1",
-                    bitcoind.peer,
-                    hashes_display[height - 1],
-                )
-            );
-        }
+        let line = elo.event("block", SYNC_TIMEOUT);
+        assert_eq!(
+            line,
+            format!(
+                "level=info event=block peer={} height=1 hash={} transactions=1",
+                bitcoind.peer, hashes_display[0],
+            )
+        );
         let end = elo.event("end", SYNC_TIMEOUT);
         assert!(
             end.contains("unconnectable block: a transaction input script fails with EvalFalse"),
@@ -2223,14 +2155,7 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
     {
         let mut elo = Elo::start_with(&["--datadir", datadir_arg, "regtest", &peer]);
         let _ = elo.tip_at(bitcoind.peer, 105, hash_105);
-        for expected_height in 1..=105 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
+        let _ = elo.block_at(bitcoind.peer, 105);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
@@ -2263,14 +2188,7 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
         let hash_106 = bitcoind.cli(&["getblockhash", "106"]);
         let hash_106 = hash_106.trim_end();
         let _ = elo.tip_at(bitcoind.peer, 106, hash_106);
-        for expected_height in 104..=106 {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            let prefix = format!(
-                "level=info event=block peer={} height={expected_height} ",
-                bitcoind.peer
-            );
-            assert!(line.starts_with(&prefix), "{line}");
-        }
+        let _ = elo.block_at(bitcoind.peer, 106);
         let _ = elo.index_at("blockfilter", 106);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
@@ -2451,7 +2369,7 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
         std::thread::sleep(delay);
         run.elo.kill_and_assert_sigkill(seed);
         let logged_blocks = run.elo.drain_blocks_after_exit();
-        assert_consecutive_blocks(&logged_blocks, run.start_blocks + 1, total_blocks, seed);
+        assert_increasing_blocks(&logged_blocks, run.start_blocks + 1, total_blocks, seed);
         drop(run);
         wait_for_no_peers(&bitcoind, seed);
     }
@@ -2480,22 +2398,17 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             &tip_hash,
         );
 
-        let rounds_left = block_kills - round;
-        let step_max = (remaining / rounds_left).clamp(2, 45).min(remaining);
-        let step = rng.range(1, step_max);
-        for offset in 1..=step {
-            let line = run.elo.event("block", SYNC_TIMEOUT);
-            assert_eq!(
-                block_height(&line),
-                run.start_blocks + offset,
-                "seed={seed}: unexpected block height during round {round}: {line}"
-            );
-        }
+        let line = run.elo.event("block", SYNC_TIMEOUT);
+        assert_eq!(
+            block_height(&line),
+            run.start_blocks + 1,
+            "seed={seed}: unexpected block height during round {round}: {line}"
+        );
         let jitter = std::time::Duration::from_micros(rng.range(0, 15_000));
         std::thread::sleep(jitter);
         run.elo.kill_and_assert_sigkill(seed);
         let logged_blocks = run.elo.drain_blocks_after_exit();
-        assert_consecutive_blocks(&logged_blocks, run.start_blocks + 1, total_blocks, seed);
+        assert_increasing_blocks(&logged_blocks, run.start_blocks + 1, total_blocks, seed);
         drop(run);
         wait_for_no_peers(&bitcoind, seed);
     }
@@ -2514,13 +2427,8 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             u32::try_from(total_blocks).unwrap(),
             &tip_hash,
         );
-        for expected_height in (run.start_blocks + 1)..=total_blocks {
-            let line = run.elo.event("block", SYNC_TIMEOUT);
-            assert_eq!(
-                block_height(&line),
-                expected_height,
-                "seed={seed}: final catchup block mismatch: {line}"
-            );
+        if run.start_blocks < total_blocks {
+            let _ = run.elo.block_at(run.gate.address, total_blocks);
         }
         settle(&bitcoind, &run.elo, 0);
 
@@ -2654,10 +2562,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             u32::try_from(branch_a_tip).unwrap(),
             &branch_a_hash,
         );
-        for expected_height in 1..=branch_a_tip {
-            let line = run.elo.event("block", SYNC_TIMEOUT);
-            assert_eq!(block_height(&line), expected_height, "seed={seed}: {line}");
-        }
+        let _ = run.elo.block_at(run.gate.address, branch_a_tip);
         settle(&bitcoind, &run.elo, 0);
         let metrics = scrape_or_dump(run.metrics_address, &run.elo, seed);
         assert_eq!(
@@ -2716,7 +2621,7 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
         std::thread::sleep(delay);
         run.elo.kill_and_assert_sigkill(seed);
         let logged_blocks = run.elo.drain_blocks_after_exit();
-        assert_consecutive_blocks(&logged_blocks, fork_height + 1, branch_b_tip, seed);
+        assert_increasing_blocks(&logged_blocks, fork_height + 1, branch_b_tip, seed);
         drop(run);
         wait_for_no_peers(&bitcoind, seed);
     }
@@ -2738,20 +2643,17 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             u32::try_from(branch_b_tip).unwrap(),
             &branch_b_hash,
         );
-        let step = rng.range(1, remaining.clamp(2, 14));
-        for offset in 1..=step {
-            let line = run.elo.event("block", SYNC_TIMEOUT);
-            assert_eq!(
-                block_height(&line),
-                effective_start + offset,
-                "seed={seed}: reorg round {round} block mismatch: {line}"
-            );
-        }
+        let line = run.elo.event("block", SYNC_TIMEOUT);
+        assert_eq!(
+            block_height(&line),
+            effective_start + 1,
+            "seed={seed}: reorg round {round} block mismatch: {line}"
+        );
         let jitter = std::time::Duration::from_micros(rng.range(0, 12_000));
         std::thread::sleep(jitter);
         run.elo.kill_and_assert_sigkill(seed);
         let logged_blocks = run.elo.drain_blocks_after_exit();
-        assert_consecutive_blocks(&logged_blocks, effective_start + 1, branch_b_tip, seed);
+        assert_increasing_blocks(&logged_blocks, effective_start + 1, branch_b_tip, seed);
         drop(run);
         wait_for_no_peers(&bitcoind, seed);
     }
@@ -2766,13 +2668,8 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             u32::try_from(branch_b_tip).unwrap(),
             &branch_b_hash,
         );
-        for expected_height in (effective_start + 1)..=branch_b_tip {
-            let line = run.elo.event("block", SYNC_TIMEOUT);
-            assert_eq!(
-                block_height(&line),
-                expected_height,
-                "seed={seed}: final reorg block mismatch: {line}"
-            );
+        if effective_start < branch_b_tip {
+            let _ = run.elo.block_at(run.gate.address, branch_b_tip);
         }
         settle(&bitcoind, &run.elo, 0);
 
@@ -2855,14 +2752,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         .unwrap();
 
     let _ = elo.tip_at(bitcoind.peer, 5, hash_5);
-    for expected_height in 1..=5 {
-        let line = elo.event("block", SYNC_TIMEOUT);
-        let prefix = format!(
-            "level=info event=block peer={} height={expected_height} ",
-            bitcoind.peer
-        );
-        assert!(line.starts_with(&prefix), "{line}");
-    }
+    let _ = elo.block_at(bitcoind.peer, 5);
 
     let elo_rpc = |args: &[&str]| {
         cli_command(
@@ -3086,7 +2976,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert_eq!(raw_field(&elo_peers, "synced_blocks"), "5");
     assert_eq!(
         string_field(&elo_peers, "connection_type"),
-        "block-relay-only"
+        "outbound-full-relay"
     );
     assert_eq!(
         string_field(&elo_peers, "transport_protocol_type"),
@@ -3098,6 +2988,14 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     );
     let conntime: u64 = raw_field(&elo_peers, "conntime").parse().unwrap();
     assert!(conntime > 0);
+    let bytessent: u64 = raw_field(&elo_peers, "bytessent").parse().unwrap();
+    let bytesrecv: u64 = raw_field(&elo_peers, "bytesrecv").parse().unwrap();
+    let lastsend: u64 = raw_field(&elo_peers, "lastsend").parse().unwrap();
+    let lastrecv: u64 = raw_field(&elo_peers, "lastrecv").parse().unwrap();
+    assert!(bytessent > 0, "{elo_peers}");
+    assert!(bytesrecv > 0, "{elo_peers}");
+    assert!(lastsend > 0, "{elo_peers}");
+    assert!(lastrecv > 0, "{elo_peers}");
     assert!(elo_peers.contains("\"NETWORK\""), "{elo_peers}");
     assert!(elo_peers.contains("\"WITNESS\""), "{elo_peers}");
 
@@ -3199,24 +3097,12 @@ fn script_threads_flag_syncs_signed_blocks_on_one_and_four_threads() {
     for threads in ["1", "4"] {
         let elo = Elo::start_with(&["--script-threads", threads, "regtest", &peer]);
         let _ = elo.tip_at(bitcoind.peer, total_height, best_hash);
-        let mut blocks = Vec::with_capacity(usize::try_from(total_height).unwrap());
-        for height in 1..=total_height {
-            let line = elo.event("block", SYNC_TIMEOUT);
-            assert!(
-                line.starts_with(&format!(
-                    "level=info event=block peer={} height={height} ",
-                    bitcoind.peer
-                )),
-                "threads={threads} {line}"
-            );
-            blocks.push(line);
-        }
+        let tip_block = elo.block_at(bitcoind.peer, u64::from(total_height));
         assert!(
-            blocks[102].ends_with(" transactions=4"),
-            "threads={threads} {}",
-            blocks[102]
+            tip_block.ends_with(" transactions=4"),
+            "threads={threads} {tip_block}"
         );
-        collected.push(blocks);
+        collected.push(tip_block);
     }
     assert_eq!(collected[0], collected[1]);
 }
@@ -3539,6 +3425,37 @@ impl Elo {
                 tip_height(&tip) < height,
                 "elo logged a tip at or past {prefix}: {tip}"
             );
+        }
+    }
+
+    fn block_at(&self, peer: std::net::SocketAddr, height: u64) -> String {
+        let peer_prefix = format!("level=info event=block peer={peer} height=");
+        let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+        let mut previous = None;
+        loop {
+            let Some(line) = self.event_by("block", deadline) else {
+                panic!(
+                    "elo logged no block at height {height} within {} s: {:?}",
+                    SYNC_TIMEOUT.as_secs(),
+                    self.read.borrow()
+                )
+            };
+            assert!(line.starts_with(&peer_prefix), "{line}");
+            let current = block_height(&line);
+            if let Some(prev) = previous {
+                assert!(
+                    current > prev,
+                    "elo logged non-increasing block height {current} after {prev}: {line}"
+                );
+            }
+            assert!(
+                current <= height,
+                "elo logged block past expected height {height}: {line}"
+            );
+            if current == height {
+                return line;
+            }
+            previous = Some(current);
         }
     }
 
@@ -4400,18 +4317,27 @@ fn block_height(line: &str) -> u64 {
     }
 }
 
-fn assert_consecutive_blocks(blocks: &[u64], expected_first: u64, max_height: u64, seed: u64) {
+fn assert_increasing_blocks(blocks: &[u64], expected_first: u64, max_height: u64, seed: u64) {
     assert!(expected_first >= 1);
-    for (index, &height) in blocks.iter().enumerate() {
-        let expected = expected_first + u64::try_from(index).unwrap();
+    if let Some(&first) = blocks.first() {
         assert_eq!(
-            height, expected,
-            "seed={seed}: block sequence mismatch starting at {expected_first}: {blocks:?}"
+            first, expected_first,
+            "seed={seed}: first logged block mismatch: {blocks:?}"
         );
+    }
+    let mut previous = None;
+    for &height in blocks {
+        if let Some(prev) = previous {
+            assert!(
+                height > prev,
+                "seed={seed}: block heights not strictly increasing starting at {expected_first}: {blocks:?}"
+            );
+        }
         assert!(
             height <= max_height,
             "seed={seed}: block {height} exceeds tip {max_height}"
         );
+        previous = Some(height);
     }
 }
 
