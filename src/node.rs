@@ -1054,11 +1054,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let mut candidates: Vec<crate::net::PeerAddress> = fixed_seeds
                     .iter()
                     .copied()
-                    .filter(|addr| {
-                        let net_addr = crate::net::NetAddr::from(addr.ip());
-                        !self.peer_manager.discouraged().contains(net_addr)
-                            && self.proxy.allows_net_addr(net_addr)
-                    })
                     .filter_map(crate::net::PeerAddress::new)
                     .collect();
                 shuffle_candidates(&mut candidates, &mut self.rng);
@@ -9033,6 +9028,54 @@ mod tests {
             );
             assert_eq!(find_field(&no_asmap_json[0], "mapped_as"), None);
             node_no_asmap.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn fixed_seeds_respect_onlynet_proxy_filter_in_drive_seeds() {
+        runtime().block_on(async {
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Mainnet);
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let policy = mode.build_policy(Vec::new()).unwrap();
+            let addrman = crate::addrman::AddrMan::new(
+                [17u8; 32],
+                crate::chainparams::Network::Mainnet,
+                LoopbackOctetGroup::distinct(),
+            );
+            let proxy = crate::net::ProxyConfig {
+                proxy: None,
+                onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
+                onlynet: crate::net::AllowedNetworks {
+                    ipv4: false,
+                    ipv6: false,
+                    onion: true,
+                },
+            };
+            let mut node = super::Node::new_with_proxy(
+                chain,
+                crate::peer_manager::PeerManager::new(policy, addrman),
+                DetRng(17),
+                &mode,
+                crate::net::Transport::V1Only,
+                proxy,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+
+            let now_instant = tokio::time::Instant::now();
+            let now_secs = crate::net::clock();
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            node.drive_seeds(now_instant, now_secs, &mut on_log)
+                .unwrap();
+            assert_eq!(node.peer_manager.addrman().len(), 0);
+            node.drain_background().await;
         });
     }
 }

@@ -302,10 +302,12 @@ const TORV3_RAW_LEN: usize = TORV3_PUBKEY_LEN + TORV3_CHECKSUM_LEN + 1;
 const TORV3_BASE32_LEN: usize = 56;
 const TORV3_CHECKSUM_PREFIX: &[u8] = b".onion checksum";
 const ONION_SUFFIX: &str = ".onion";
+const TORV3_HOST_LEN: usize = TORV3_BASE32_LEN + ONION_SUFFIX.len();
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 const _: () = assert!(TORV3_RAW_LEN == 35);
 const _: () = assert!(TORV3_RAW_LEN * 8 == TORV3_BASE32_LEN * 5);
+const _: () = assert!(TORV3_HOST_LEN == 62);
 
 const KECCAK_ROUNDS: usize = 24;
 const SHA3_256_RATE: usize = 136;
@@ -388,8 +390,12 @@ fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
             }
         }
     }
-    block[offset] ^= 0x06;
-    block[SHA3_256_RATE - 1] ^= 0x80;
+    if offset == SHA3_256_RATE - 1 {
+        block[offset] = 0x86;
+    } else {
+        block[offset] = 0x06;
+        block[SHA3_256_RATE - 1] = 0x80;
+    }
     absorb_block(&mut state, &block);
 
     let mut out = [0u8; 32];
@@ -418,7 +424,7 @@ pub fn encode_tor_v3_host(pubkey: &[u8; TORV3_PUBKEY_LEN]) -> String {
     raw[TORV3_PUBKEY_LEN..TORV3_PUBKEY_LEN + TORV3_CHECKSUM_LEN].copy_from_slice(&checksum);
     raw[TORV3_RAW_LEN - 1] = TORV3_VERSION;
 
-    let mut host = String::with_capacity(TORV3_BASE32_LEN + ONION_SUFFIX.len());
+    let mut host = String::with_capacity(TORV3_HOST_LEN);
     for chunk in raw.as_chunks::<5>().0 {
         let b0 = u64::from(chunk[0]);
         let b1 = u64::from(chunk[1]);
@@ -432,7 +438,7 @@ pub fn encode_tor_v3_host(pubkey: &[u8; TORV3_PUBKEY_LEN]) -> String {
         }
     }
     host.push_str(ONION_SUFFIX);
-    assert_eq!(host.len(), TORV3_BASE32_LEN + ONION_SUFFIX.len());
+    assert_eq!(host.len(), TORV3_HOST_LEN);
     host
 }
 
@@ -1062,9 +1068,12 @@ const SOCKS5_ATYP_IPV6: u8 = 0x04;
 const SOCKS5_DOMAIN_LEN_MAX: usize = 255;
 const SOCKS5_CRED_BYTES: usize = 8;
 const SOCKS5_REPLY_TAIL_MAX: usize = SOCKS5_DOMAIN_LEN_MAX + 2;
+const SOCKS5_CONNECT_REQ_MAX: usize = 4 + 1 + SOCKS5_DOMAIN_LEN_MAX + 2;
 
 const _: () = assert!(SOCKS5_DOMAIN_LEN_MAX == u8::MAX as usize);
 const _: () = assert!(SOCKS5_CRED_BYTES * 2 <= u8::MAX as usize);
+const _: () = assert!(SOCKS5_REPLY_TAIL_MAX == 257);
+const _: () = assert!(SOCKS5_CONNECT_REQ_MAX == 262);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Socks5Error {
@@ -1553,21 +1562,25 @@ async fn connect_direct(
     }
 }
 
+fn encode_hex_cred(raw: &[u8; SOCKS5_CRED_BYTES]) -> [u8; SOCKS5_CRED_BYTES * 2] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; SOCKS5_CRED_BYTES * 2];
+    for (index, &byte) in raw.iter().enumerate() {
+        let base = index * 2;
+        out[base] = HEX[usize::from(byte >> 4)];
+        out[base + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    out
+}
+
 fn socks5_random_credentials()
 -> Result<([u8; SOCKS5_CRED_BYTES * 2], [u8; SOCKS5_CRED_BYTES * 2]), std::io::Error> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut raw = [0u8; SOCKS5_CRED_BYTES * 2];
+    let mut user_raw = [0u8; SOCKS5_CRED_BYTES];
+    let mut pass_raw = [0u8; SOCKS5_CRED_BYTES];
     let mut source = std::fs::File::open(RANDOM_SOURCE)?;
-    source.read_exact(&mut raw)?;
-    let mut user = [0u8; SOCKS5_CRED_BYTES * 2];
-    let mut pass = [0u8; SOCKS5_CRED_BYTES * 2];
-    for i in 0..SOCKS5_CRED_BYTES {
-        user[i * 2] = HEX[usize::from(raw[i] >> 4)];
-        user[i * 2 + 1] = HEX[usize::from(raw[i] & 0x0f)];
-        pass[i * 2] = HEX[usize::from(raw[SOCKS5_CRED_BYTES + i] >> 4)];
-        pass[i * 2 + 1] = HEX[usize::from(raw[SOCKS5_CRED_BYTES + i] & 0x0f)];
-    }
-    Ok((user, pass))
+    source.read_exact(&mut user_raw)?;
+    source.read_exact(&mut pass_raw)?;
+    Ok((encode_hex_cred(&user_raw), encode_hex_cred(&pass_raw)))
 }
 
 pub async fn connect_socks5(
@@ -1655,7 +1668,7 @@ async fn socks5_handshake(
         }
     }
 
-    let mut req = Vec::with_capacity(4 + 1 + SOCKS5_DOMAIN_LEN_MAX + 2);
+    let mut req = Vec::with_capacity(SOCKS5_CONNECT_REQ_MAX);
     req.push(SOCKS5_VERSION);
     req.push(SOCKS5_CMD_CONNECT);
     req.push(0x00);
@@ -4803,6 +4816,31 @@ mod tests {
             .as_slice()
         );
 
+        let data_135: Vec<u8> = (0..135).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        assert_eq!(
+            super::sha3_256(&[&data_135]),
+            crate::fixtures::hex(
+                "4cc550c9d5296a1373a78a98ca618f509b9bf1931950c483e09f0a9f15dba093"
+            )
+            .as_slice()
+        );
+        let data_136: Vec<u8> = (0..136).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        assert_eq!(
+            super::sha3_256(&[&data_136]),
+            crate::fixtures::hex(
+                "75ba71b2e38674f1c3ed12fcebfbdbbc83681f91ebf3cd326cc53f76e319ab92"
+            )
+            .as_slice()
+        );
+        let data_200: Vec<u8> = (0..200).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        assert_eq!(
+            super::sha3_256(&[&data_200[..70], &data_200[70..140], &data_200[140..]]),
+            crate::fixtures::hex(
+                "796eb0da3c38b575f05b87ed6eab21ce26eee0793775ee0df81868410e67ddf1"
+            )
+            .as_slice()
+        );
+
         let pubkey: [u8; super::TORV3_PUBKEY_LEN] =
             std::array::from_fn(|i| u8::try_from((i * 7 + 1) & 0xff).unwrap());
         let host = super::encode_tor_v3_host(&pubkey);
@@ -4813,11 +4851,28 @@ mod tests {
             super::decode_tor_v3_host(&host.to_ascii_uppercase()),
             Some(pubkey)
         );
+        assert_eq!(super::decode_tor_v3_host(&format!("{host}.")), Some(pubkey));
 
         let mut corrupted = host.as_bytes().to_vec();
         corrupted[0] = if corrupted[0] == b'a' { b'b' } else { b'a' };
         assert_eq!(
             super::decode_tor_v3_host(std::str::from_utf8(&corrupted).unwrap()),
+            None
+        );
+        let mut bad_char = host.as_bytes().to_vec();
+        bad_char[0] = b'8';
+        assert_eq!(
+            super::decode_tor_v3_host(std::str::from_utf8(&bad_char).unwrap()),
+            None
+        );
+        let mut wrong_version = host.as_bytes().to_vec();
+        wrong_version[55] = if wrong_version[55] == b'd' {
+            b'c'
+        } else {
+            b'd'
+        };
+        assert_eq!(
+            super::decode_tor_v3_host(std::str::from_utf8(&wrong_version).unwrap()),
             None
         );
         assert_eq!(super::decode_tor_v3_host("short.onion"), None);
@@ -4826,6 +4881,14 @@ mod tests {
             None
         );
 
+        assert!(!super::is_onion_host(""));
+        assert!(!super::is_onion_host(".onion"));
+        assert!(!super::is_onion_host(".onion."));
+        assert!(super::is_onion_host("a.onion"));
+        assert!(super::is_onion_host("A.ONION."));
+        assert!(!super::is_onion_host("a.com"));
+        assert!(!super::is_onion_host("a.onion.com"));
+
         let zero_host = super::encode_tor_v3_host(&[0_u8; super::TORV3_PUBKEY_LEN]);
         assert_eq!(super::decode_tor_v3_host(&zero_host), None);
         assert!(super::PeerAddress::from_tor_v3([0_u8; super::TORV3_PUBKEY_LEN], 8333).is_none());
@@ -4833,6 +4896,102 @@ mod tests {
         let peer_addr = super::PeerAddress::from_tor_v3(pubkey, 8333).unwrap();
         assert_eq!(peer_addr.socket_addr(), None);
         assert_eq!(peer_addr.to_string(), format!("{host}:8333"));
+
+        let v4_ip = std::net::Ipv4Addr::new(198, 51, 100, 9);
+        let v6_ip: std::net::Ipv6Addr = "2001:db8::9".parse().unwrap();
+        let mapped_v6 = v4_ip.to_ipv6_mapped();
+        let net_v4 = super::NetAddr::from(v4_ip);
+        let net_v6 = super::NetAddr::from(v6_ip);
+        let net_mapped = super::NetAddr::from(mapped_v6);
+        let net_tor = super::NetAddr::TorV3(pubkey);
+
+        assert_eq!(net_mapped, net_v4);
+        assert_eq!(super::NetAddr::V6(mapped_v6).to_canonical(), net_v4);
+        assert_eq!(net_v4.as_ip(), Some(std::net::IpAddr::V4(v4_ip)));
+        assert_eq!(net_v6.as_ip(), Some(std::net::IpAddr::V6(v6_ip)));
+        assert_eq!(net_tor.as_ip(), None);
+        assert!(!net_v4.is_onion());
+        assert!(!net_v6.is_onion());
+        assert!(net_tor.is_onion());
+        assert!(super::NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED).is_unspecified());
+        assert!(super::NetAddr::V6(std::net::Ipv6Addr::UNSPECIFIED).is_unspecified());
+        assert!(super::NetAddr::TorV3([0_u8; super::TORV3_PUBKEY_LEN]).is_unspecified());
+        assert!(!net_v4.is_unspecified());
+        assert!(!net_v6.is_unspecified());
+        assert!(!net_tor.is_unspecified());
+
+        let ip_v4 = std::net::IpAddr::V4(v4_ip);
+        let ip_v6 = std::net::IpAddr::V6(v6_ip);
+        let ip_mapped = std::net::IpAddr::V6(mapped_v6);
+        assert_eq!(net_v4, ip_v4);
+        assert_eq!(ip_v4, net_v4);
+        assert_eq!(net_v4, ip_mapped);
+        assert_eq!(ip_mapped, net_v4);
+        assert_eq!(net_v6, ip_v6);
+        assert_eq!(ip_v6, net_v6);
+        assert_ne!(net_v4, ip_v6);
+        assert_ne!(ip_v6, net_v4);
+        assert_ne!(net_tor, ip_v4);
+        assert_ne!(ip_v4, net_tor);
+
+        assert_eq!("198.51.100.9".parse::<super::NetAddr>(), Ok(net_v4));
+        assert_eq!("2001:db8::9".parse::<super::NetAddr>(), Ok(net_v6));
+        assert_eq!(host.parse::<super::NetAddr>(), Ok(net_tor));
+        assert!("not-an-addr".parse::<super::NetAddr>().is_err());
+        assert_eq!(net_v4.to_string(), "198.51.100.9");
+        assert_eq!(net_v6.to_string(), "2001:db8::9");
+        assert_eq!(net_tor.to_string(), host);
+
+        let sock_v4 = std::net::SocketAddr::new(ip_v4, 8333);
+        let sock_v6 = std::net::SocketAddr::new(ip_v6, 18333);
+        let sock_mapped = std::net::SocketAddr::new(ip_mapped, 8333);
+        let net_sock_v4 = super::NetSocketAddr::from(sock_v4);
+        let net_sock_v6 = super::NetSocketAddr::from(sock_v6);
+        let net_sock_tor = super::NetSocketAddr::tor_v3(pubkey, 8333);
+
+        assert_eq!(net_sock_v4, sock_v4);
+        assert_eq!(sock_v4, net_sock_v4);
+        assert_eq!(net_sock_v4, sock_mapped);
+        assert_eq!(sock_mapped, net_sock_v4);
+        assert_eq!(net_sock_v6, sock_v6);
+        assert_eq!(sock_v6, net_sock_v6);
+        assert_ne!(net_sock_v4, sock_v6);
+        assert_ne!(sock_v6, net_sock_v4);
+        assert_ne!(net_sock_tor, sock_v4);
+        assert_ne!(sock_v4, net_sock_tor);
+        assert_eq!(net_sock_v4.ip(), Some(ip_v4));
+        assert_eq!(net_sock_v4.socket_addr(), Some(sock_v4));
+        assert_eq!(net_sock_v6.socket_addr(), Some(sock_v6));
+        assert_eq!(net_sock_tor.ip(), None);
+        assert_eq!(net_sock_tor.socket_addr(), None);
+
+        assert_eq!(
+            "198.51.100.9:8333".parse::<super::NetSocketAddr>(),
+            Ok(net_sock_v4)
+        );
+        assert_eq!(
+            "[2001:db8::9]:18333".parse::<super::NetSocketAddr>(),
+            Ok(net_sock_v6)
+        );
+        assert_eq!(
+            format!("{host}:8333").parse::<super::NetSocketAddr>(),
+            Ok(net_sock_tor)
+        );
+        assert!("no-port".parse::<super::NetSocketAddr>().is_err());
+        assert!(
+            format!("{host}:notaport")
+                .parse::<super::NetSocketAddr>()
+                .is_err()
+        );
+        assert!("bad.onion:8333".parse::<super::NetSocketAddr>().is_err());
+        assert_eq!(net_sock_v4.to_string(), "198.51.100.9:8333");
+        assert_eq!(net_sock_v6.to_string(), "[2001:db8::9]:18333");
+        assert_eq!(net_sock_tor.to_string(), format!("{host}:8333"));
+
+        assert_eq!(
+            super::encode_hex_cred(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]),
+            *b"0123456789abcdef"
+        );
     }
 
     #[test]
@@ -4843,14 +5002,47 @@ mod tests {
         let v6_addr = super::NetAddr::V6("2606:4700:4700::1111".parse().unwrap());
         let tor_addr = super::NetAddr::TorV3([0x33_u8; super::TORV3_PUBKEY_LEN]);
 
+        assert!(super::AllowedNetworks::ALL.allows_clearnet());
+        assert!(!super::AllowedNetworks::NONE.allows_clearnet());
+        assert!(
+            (super::AllowedNetworks {
+                ipv4: true,
+                ipv6: false,
+                onion: false,
+            })
+            .allows_clearnet()
+        );
+        assert!(
+            (super::AllowedNetworks {
+                ipv4: false,
+                ipv6: true,
+                onion: false,
+            })
+            .allows_clearnet()
+        );
+
         let default_cfg = super::ProxyConfig::default();
         assert!(default_cfg.allows_dns_seeds());
         assert!(default_cfg.allows_clearnet_lookup());
+        assert!(default_cfg.allows_net_addr(v4_addr));
+        assert!(default_cfg.allows_net_addr(v6_addr));
+        assert!(!default_cfg.allows_net_addr(tor_addr));
+        assert!(!default_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Ipv4));
+        assert!(!default_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Ipv6));
+        assert!(default_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Onion));
         assert!(default_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv4));
         assert!(default_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv6));
         assert!(!default_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Onion));
         assert_eq!(default_cfg.proxy_for(v4_addr), None);
         assert_eq!(default_cfg.proxy_for(tor_addr), None);
+        assert_eq!(
+            default_cfg.network_proxy(crate::addr_relay::AddrNetwork::Ipv4),
+            None
+        );
+        assert_eq!(
+            default_cfg.network_proxy(crate::addr_relay::AddrNetwork::Onion),
+            None
+        );
 
         let proxy_cfg = super::ProxyConfig {
             proxy: Some(proxy_sock),
@@ -4859,10 +5051,22 @@ mod tests {
         };
         assert!(!proxy_cfg.allows_dns_seeds());
         assert!(!proxy_cfg.allows_clearnet_lookup());
+        assert!(proxy_cfg.allows_net_addr(v4_addr));
+        assert!(proxy_cfg.allows_net_addr(v6_addr));
+        assert!(proxy_cfg.allows_net_addr(tor_addr));
+        assert!(!proxy_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Onion));
         assert!(proxy_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Onion));
         assert_eq!(proxy_cfg.proxy_for(v4_addr), Some(proxy_sock));
         assert_eq!(proxy_cfg.proxy_for(v6_addr), Some(proxy_sock));
         assert_eq!(proxy_cfg.proxy_for(tor_addr), Some(proxy_sock));
+        assert_eq!(
+            proxy_cfg.network_proxy(crate::addr_relay::AddrNetwork::Ipv6),
+            Some(proxy_sock)
+        );
+        assert_eq!(
+            proxy_cfg.network_proxy(crate::addr_relay::AddrNetwork::Onion),
+            Some(proxy_sock)
+        );
 
         let split_cfg = super::ProxyConfig {
             proxy: Some(proxy_sock),
@@ -4871,6 +5075,14 @@ mod tests {
         };
         assert_eq!(split_cfg.proxy_for(v4_addr), Some(proxy_sock));
         assert_eq!(split_cfg.proxy_for(tor_addr), Some(onion_sock));
+        assert_eq!(
+            split_cfg.network_proxy(crate::addr_relay::AddrNetwork::Ipv4),
+            Some(proxy_sock)
+        );
+        assert_eq!(
+            split_cfg.network_proxy(crate::addr_relay::AddrNetwork::Onion),
+            Some(onion_sock)
+        );
 
         let onion_only_cfg = super::ProxyConfig {
             proxy: None,
@@ -4882,12 +5094,31 @@ mod tests {
             },
         };
         assert!(!onion_only_cfg.allows_dns_seeds());
+        assert!(!onion_only_cfg.allows_clearnet_lookup());
+        assert!(!onion_only_cfg.allows_net_addr(v4_addr));
+        assert!(!onion_only_cfg.allows_net_addr(v6_addr));
+        assert!(onion_only_cfg.allows_net_addr(tor_addr));
         assert!(onion_only_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Ipv4));
         assert!(!onion_only_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv4));
         assert!(onion_only_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Ipv6));
         assert!(!onion_only_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv6));
         assert!(!onion_only_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Onion));
         assert!(onion_only_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Onion));
+
+        let ipv4_only_cfg = super::ProxyConfig {
+            proxy: Some(proxy_sock),
+            onion: None,
+            onlynet: super::AllowedNetworks {
+                ipv4: true,
+                ipv6: false,
+                onion: false,
+            },
+        };
+        assert!(ipv4_only_cfg.allows_net_addr(v4_addr));
+        assert!(!ipv4_only_cfg.allows_net_addr(v6_addr));
+        assert!(!ipv4_only_cfg.allows_net_addr(tor_addr));
+        assert!(ipv4_only_cfg.is_network_limited(crate::addr_relay::AddrNetwork::Onion));
+        assert!(!ipv4_only_cfg.is_network_reachable(crate::addr_relay::AddrNetwork::Onion));
 
         let name_dest = super::Destination::Name {
             name: super::Name::new("unresolvable.invalid").unwrap(),
@@ -4911,6 +5142,66 @@ mod tests {
                 error: super::ConnectError::NetworkDisabled,
                 ..
             })
+        ));
+
+        let tor_v3_host = super::encode_tor_v3_host(&[0x33_u8; super::TORV3_PUBKEY_LEN]);
+        let tor_v3_name_dest = super::Destination::Name {
+            name: super::Name::new(&tor_v3_host).unwrap(),
+            port: std::num::NonZeroU16::new(8333).unwrap(),
+        };
+        let tor_v3_plan = block_on(super::resolve_dial_plan(
+            &tor_v3_name_dest,
+            onion_only_cfg,
+            None,
+        ))
+        .unwrap();
+        assert!(matches!(
+            tor_v3_plan,
+            super::DialPlan::Addresses(addrs) if addrs.last.net_addr() == tor_addr
+        ));
+
+        let non_v3_onion_dest = super::Destination::Name {
+            name: super::Name::new("short.onion").unwrap(),
+            port: std::num::NonZeroU16::new(8333).unwrap(),
+        };
+        assert!(matches!(
+            block_on(super::resolve_dial_plan(
+                &non_v3_onion_dest,
+                ipv4_only_cfg,
+                None
+            )),
+            Err(super::HandshakeError::Connect {
+                error: super::ConnectError::NetworkDisabled,
+                ..
+            })
+        ));
+        assert!(matches!(
+            block_on(super::resolve_dial_plan(
+                &non_v3_onion_dest,
+                default_cfg,
+                None
+            )),
+            Err(super::HandshakeError::Connect {
+                error: super::ConnectError::NoProxy,
+                ..
+            })
+        ));
+        assert!(matches!(
+            block_on(super::resolve_dial_plan(
+                &non_v3_onion_dest,
+                onion_only_cfg,
+                None
+            )),
+            Ok(super::DialPlan::Socks5Domain { proxy, .. }) if proxy == onion_sock
+        ));
+
+        let seed_dest = super::Destination::Seed {
+            seed: super::Seed("seed.example.invalid"),
+            port: std::num::NonZeroU16::new(8333).unwrap(),
+        };
+        assert!(matches!(
+            block_on(super::resolve_dial_plan(&seed_dest, proxy_cfg, None)),
+            Err(super::HandshakeError::Lookup(super::LookupError::Empty))
         ));
 
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
@@ -4965,12 +5256,35 @@ mod tests {
 
         type MockSocks5Result = (Option<(Vec<u8>, Vec<u8>)>, Option<(u8, Vec<u8>, u16)>);
 
+        struct MockReply {
+            method_ver: u8,
+            select_method: u8,
+            auth_ver: u8,
+            auth_status: u8,
+            reply_ver: u8,
+            reply_code: u8,
+            reply_atyp: u8,
+            expect_userpass_offered: bool,
+        }
+
+        impl MockReply {
+            fn ok(select_method: u8) -> Self {
+                Self {
+                    method_ver: 0x05,
+                    select_method,
+                    auth_ver: 0x01,
+                    auth_status: 0x00,
+                    reply_ver: 0x05,
+                    reply_code: 0x00,
+                    reply_atyp: 0x01,
+                    expect_userpass_offered: true,
+                }
+            }
+        }
+
         fn mock_socks5_accept(
             listener: &std::net::TcpListener,
-            select_method: u8,
-            auth_status: u8,
-            reply_code: u8,
-            reply_ver: u8,
+            spec: MockReply,
         ) -> MockSocks5Result {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -4980,19 +5294,26 @@ mod tests {
             assert_eq!(hdr[0], 0x05);
             let methods = read_exact_vec(&mut stream, usize::from(hdr[1]));
             assert!(methods.contains(&0x00));
-            assert!(methods.contains(&0x02));
-            stream.write_all(&[0x05, select_method]).unwrap();
-            if select_method == 0xff {
+            assert_eq!(methods.contains(&0x02), spec.expect_userpass_offered);
+            stream
+                .write_all(&[spec.method_ver, spec.select_method])
+                .unwrap();
+            if spec.method_ver != 0x05
+                || spec.select_method == 0xff
+                || (spec.select_method == 0x02 && !spec.expect_userpass_offered)
+            {
                 return (None, None);
             }
-            let creds = if select_method == 0x02 {
+            let creds = if spec.select_method == 0x02 {
                 let auth_hdr = read_exact_vec(&mut stream, 2);
                 assert_eq!(auth_hdr[0], 0x01);
                 let user = read_exact_vec(&mut stream, usize::from(auth_hdr[1]));
                 let plen = read_exact_vec(&mut stream, 1)[0];
                 let pass = read_exact_vec(&mut stream, usize::from(plen));
-                stream.write_all(&[0x01, auth_status]).unwrap();
-                if auth_status != 0x00 {
+                stream
+                    .write_all(&[spec.auth_ver, spec.auth_status])
+                    .unwrap();
+                if spec.auth_ver != 0x01 || spec.auth_status != 0x00 {
                     return (Some((user, pass)), None);
                 }
                 Some((user, pass))
@@ -5017,10 +5338,31 @@ mod tests {
             let port_bytes = read_exact_vec(&mut stream, 2);
             let port = u16::from_be_bytes([port_bytes[0], port_bytes[1]]);
 
-            let mut reply = vec![reply_ver, reply_code, 0x00, 0x01, 127, 0, 0, 1];
-            reply.extend_from_slice(&port.to_be_bytes());
+            let mut reply = vec![spec.reply_ver, spec.reply_code, 0x00, spec.reply_atyp];
+            match spec.reply_atyp {
+                0x01 => {
+                    reply.extend_from_slice(&[127, 0, 0, 1]);
+                    reply.extend_from_slice(&port.to_be_bytes());
+                }
+                0x03 => {
+                    let bind_domain = b"bnd.tor";
+                    reply.push(u8::try_from(bind_domain.len()).unwrap());
+                    reply.extend_from_slice(bind_domain);
+                    reply.extend_from_slice(&port.to_be_bytes());
+                }
+                0x04 => {
+                    reply.extend_from_slice(&[0_u8; 16]);
+                    reply.extend_from_slice(&port.to_be_bytes());
+                }
+                _ => {
+                    reply.extend_from_slice(&[0_u8; 6]);
+                }
+            }
             stream.write_all(&reply).unwrap();
-            if reply_code == 0x00 && reply_ver == 0x05 {
+            if spec.reply_code == 0x00
+                && spec.reply_ver == 0x05
+                && matches!(spec.reply_atyp, 0x01 | 0x03 | 0x04)
+            {
                 let mut ping = [0_u8; 4];
                 stream.read_exact(&mut ping).unwrap();
                 assert_eq!(&ping, b"elo!");
@@ -5034,17 +5376,84 @@ mod tests {
 
         let tor_pubkey = [0x66_u8; super::TORV3_PUBKEY_LEN];
         let expected_onion = super::encode_tor_v3_host(&tor_pubkey);
+        let max_domain = "a".repeat(super::SOCKS5_DOMAIN_LEN_MAX);
         let server_thread = std::thread::spawn(move || {
-            let r1 = mock_socks5_accept(&listener, 0x02, 0x00, 0x00, 0x05);
-            let r2 = mock_socks5_accept(&listener, 0x02, 0x00, 0x00, 0x05);
-            let r3 = mock_socks5_accept(&listener, 0x00, 0x00, 0x00, 0x05);
-            let r4 = mock_socks5_accept(&listener, 0x02, 0x00, 0x00, 0x05);
-            let r5 = mock_socks5_accept(&listener, 0x02, 0x00, 0x00, 0x05);
-            let _e1 = mock_socks5_accept(&listener, 0x00, 0x00, 0x05, 0x05);
-            let _e2 = mock_socks5_accept(&listener, 0x02, 0x01, 0x00, 0x05);
-            let _e3 = mock_socks5_accept(&listener, 0xff, 0x00, 0x00, 0x05);
-            let _e4 = mock_socks5_accept(&listener, 0x00, 0x00, 0x00, 0x04);
-            (r1, r2, r3, r4, r5)
+            let r1 = mock_socks5_accept(&listener, MockReply::ok(0x02));
+            let r2 = mock_socks5_accept(&listener, MockReply::ok(0x02));
+            let r3 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    reply_atyp: 0x04,
+                    ..MockReply::ok(0x00)
+                },
+            );
+            let r4 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    reply_atyp: 0x03,
+                    ..MockReply::ok(0x02)
+                },
+            );
+            let r5 = mock_socks5_accept(&listener, MockReply::ok(0x02));
+            let r6 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    expect_userpass_offered: false,
+                    ..MockReply::ok(0x00)
+                },
+            );
+            let _r7 = mock_socks5_accept(&listener, MockReply::ok(0x00));
+            let _e1 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    reply_code: 0x05,
+                    ..MockReply::ok(0x00)
+                },
+            );
+            let _e2 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    auth_status: 0x01,
+                    ..MockReply::ok(0x02)
+                },
+            );
+            let _e3 = mock_socks5_accept(&listener, MockReply::ok(0xff));
+            let _e4 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    reply_ver: 0x04,
+                    ..MockReply::ok(0x00)
+                },
+            );
+            let _e5 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    method_ver: 0x04,
+                    ..MockReply::ok(0x00)
+                },
+            );
+            let _e6 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    auth_ver: 0x02,
+                    ..MockReply::ok(0x02)
+                },
+            );
+            let _e7 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    reply_atyp: 0x09,
+                    ..MockReply::ok(0x00)
+                },
+            );
+            let _e8 = mock_socks5_accept(
+                &listener,
+                MockReply {
+                    expect_userpass_offered: false,
+                    ..MockReply::ok(0x02)
+                },
+            );
+            (r1, r2, r3, r4, r5, r6)
         });
 
         block_on(async {
@@ -5092,6 +5501,43 @@ mod tests {
             s5.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"pong");
 
+            let mut s6 = super::connect_socks5(proxy_addr, v4_target, false)
+                .await
+                .unwrap();
+            s6.write_all(b"elo!").await.unwrap();
+            s6.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
+
+            let max_domain_target = super::Socks5Target::Domain(&max_domain, 8333);
+            let mut s7 = super::connect_socks5(proxy_addr, max_domain_target, true)
+                .await
+                .unwrap();
+            s7.write_all(b"elo!").await.unwrap();
+            s7.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
+
+            let empty_err =
+                super::connect_socks5(proxy_addr, super::Socks5Target::Domain("", 8333), true)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(
+                empty_err,
+                super::ConnectError::Socks5(super::Socks5Error::DomainTooLong(0))
+            ));
+
+            let oversized_domain = "a".repeat(super::SOCKS5_DOMAIN_LEN_MAX + 1);
+            let oversized_err = super::connect_socks5(
+                proxy_addr,
+                super::Socks5Target::Domain(&oversized_domain, 8333),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                oversized_err,
+                super::ConnectError::Socks5(super::Socks5Error::DomainTooLong(256))
+            ));
+
             let refused = super::connect_socks5(proxy_addr, v4_target, true)
                 .await
                 .unwrap_err();
@@ -5123,10 +5569,46 @@ mod tests {
                 bad_ver,
                 super::ConnectError::Socks5(super::Socks5Error::BadVersion(0x04))
             ));
+
+            let bad_method_ver = super::connect_socks5(proxy_addr, v4_target, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                bad_method_ver,
+                super::ConnectError::Socks5(super::Socks5Error::BadVersion(0x04))
+            ));
+
+            let bad_auth_ver = super::connect_socks5(proxy_addr, v4_target, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                bad_auth_ver,
+                super::ConnectError::Socks5(super::Socks5Error::AuthFailed(0x00))
+            ));
+
+            let bad_atyp = super::connect_socks5(proxy_addr, v4_target, true)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                bad_atyp,
+                super::ConnectError::Socks5(super::Socks5Error::InvalidAddressType(0x09))
+            ));
+
+            let unexpected_userpass = super::connect_socks5(proxy_addr, v4_target, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                unexpected_userpass,
+                super::ConnectError::Socks5(super::Socks5Error::NoAcceptableAuth(0x02))
+            ));
         });
 
-        let ((c1, t1), (c2, t2), (c3, t3), (c4, t4), (c5, t5)) = server_thread.join().unwrap();
-        assert_ne!(c1, c2);
+        let ((c1, t1), (c2, t2), (c3, t3), (c4, t4), (c5, t5), (c6, t6)) =
+            server_thread.join().unwrap();
+        let (u1, p1) = c1.unwrap();
+        let (u2, p2) = c2.unwrap();
+        assert_ne!(u1, u2);
+        assert_ne!(p1, p2);
         assert_eq!(t1, Some((0x01, vec![198, 51, 100, 7], 8333)));
         assert_eq!(t2, Some((0x01, vec![198, 51, 100, 7], 8333)));
         assert_eq!(c3, None);
@@ -5136,5 +5618,40 @@ mod tests {
         assert_eq!(t4, Some((0x03, b"node.example.invalid".to_vec(), 8333)));
         assert!(c5.is_some());
         assert_eq!(t5, Some((0x03, expected_onion.into_bytes(), 8333)));
+        assert_eq!(c6, None);
+        assert_eq!(t6, Some((0x01, vec![198, 51, 100, 7], 8333)));
+
+        for code in 0x01_u8..=0x09 {
+            let formatted =
+                super::ConnectError::Socks5(super::Socks5Error::ReplyFailed(code)).to_string();
+            assert!(formatted.contains("socks5 connect failed:"));
+        }
+        assert!(super::Socks5Error::BadVersion(4).to_string().contains("4"));
+        assert!(
+            super::Socks5Error::NoAcceptableAuth(0xff)
+                .to_string()
+                .contains("0xff")
+        );
+        assert!(
+            super::Socks5Error::AuthFailed(1)
+                .to_string()
+                .contains("0x01")
+        );
+        assert!(
+            super::Socks5Error::InvalidAddressType(9)
+                .to_string()
+                .contains("0x09")
+        );
+        assert!(
+            super::Socks5Error::DomainTooLong(256)
+                .to_string()
+                .contains("256")
+        );
+        assert!(super::ConnectError::NoProxy.to_string().contains("SOCKS5"));
+        assert!(
+            super::ConnectError::NetworkDisabled
+                .to_string()
+                .contains("disabled")
+        );
     }
 }
