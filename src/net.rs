@@ -602,6 +602,7 @@ pub enum RunError {
     SendTimeout,
     Io(std::io::Error),
     Closed,
+    Evicted,
     Transport(crate::transport::Error),
     NetProcessing(crate::net_processing::PeerError),
     Addr(crate::addr_relay::AddrError),
@@ -616,6 +617,7 @@ impl std::fmt::Display for RunError {
             }
             RunError::Io(error) => write!(f, "socket: {error}"),
             RunError::Closed => write!(f, "the peer closed the connection"),
+            RunError::Evicted => write!(f, "evicted extra outbound peer"),
             RunError::Transport(error) => write!(f, "frame: {error}"),
             RunError::NetProcessing(error) => write!(f, "peer: {error}"),
             RunError::Addr(error) => write!(f, "peer: {error}"),
