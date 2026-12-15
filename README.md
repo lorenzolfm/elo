@@ -81,7 +81,12 @@ the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4 and
 IPv6 addresses. It ignores the addresses from an anchor. It drops a peer that
 sends more than 1000 addresses in one message. It accepts 1 address each 10 s
 from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
-others. elo has no address table yet, so it only counts the addresses. When a
+others. Accepted addresses go into the address manager's New and Tried tables
+keyed by a random per-node secret key. With `--datadir`, elo persists the
+secret key and both tables in a checksummed file at
+`<path>/<network>/addrman.dat` every 15 min when modified and on a clean stop.
+A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo starts
+with an empty table and a new secret key and falls back to seeds. When a
 connection ends, elo logs the reason, waits and dials
 again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
 the next wait, up to 60 s. A connection that completes the handshake sets the
@@ -91,7 +96,7 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--datadir <path>] [--blockfilterindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
+elo [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] <mainnet|testnet4|signet|regtest> [<ip|name>[:port]]    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -107,7 +112,7 @@ With `--rpc [<ip>:]<port>`, elo serves JSON-RPC (port alone binds
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
-`--blockfilterindex` and `--nursery-bytes <bytes>` require `--datadir`.
+`--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--script-threads <count>` sets the script verification thread count, and
 `--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap. Value
 options accept both `--flag value` and `--flag=value`; `elo --help` lists all
@@ -120,15 +125,13 @@ connect. So a name with many addresses, such as a DNS seed, gives a new peer
 on each dial. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-With no peer, each dial looks up one DNS seed of the network, at random, as
-`x9.<seed>`: a seed answers that name with nodes that serve each block and its
-witness data. Some seeds have no such names, so when that lookup fails or gives
-no address to dial, elo looks up the seed itself. elo takes at most 32 of its
-addresses that the internet routes to, so not this host, a private network, a
-link or a test range. A seed chose those peers, and elo trusts them as much as
-a peer that you name. A lookup that times out ends the dial at once, because
-the resolver does not answer. Regtest has no seeds, so `elo regtest` needs a
-peer.
+With no peer, elo selects peers from its address table. It queries DNS seeds
+only when the table has fewer than 1000 addresses or after 60 s with no
+connection, looking up `x9.<seed>` first (nodes serving blocks and witness
+data) and falling back to `<seed>`, taking at most 32 routable addresses into
+the table. A lookup that times out ends that seed query at once. If all DNS
+seeds fail or yield no dialable peer, elo falls back to the network's fixed
+seed addresses. Regtest has no seeds, so `elo regtest` needs a peer.
 
 With no peer and `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the address of the connected peer to `<path>/<network>/anchors.dat`. On the
@@ -145,13 +148,14 @@ logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
-script pool or index fails, its storage fails or is locked or corrupt, or the
-read or delete of `anchors.dat` at a start or its write at a stop fails. elo also
-exits with 1 when the peer that you name is on a different network (wrong
-magic), has a protocol version that is too old, or does not serve witness
-blocks: a new dial cannot change these. A seed peer with these faults gives a
-new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits
-with 2. `-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
+script pool or index fails, its storage fails or is locked or corrupt, the read
+or write of `addrman.dat` hits an I/O fault, or the read or delete of
+`anchors.dat` at a start or its write at a stop fails. elo also exits with 1
+when the peer that you name is on a different network (wrong magic), has a
+protocol version that is too old, or does not serve witness blocks: a new dial
+cannot change these. A seed peer with these faults gives a new dial. A bug
+panics: elo logs the panic and exits with 101. Bad usage exits with 2.
+`-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
 
 ## Log
 
@@ -173,10 +177,14 @@ level=info event=stop signal=SIGTERM
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
-| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
+| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
+| `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
-| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`) |
+| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
+| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`) |
+| `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
+| `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
@@ -209,12 +217,15 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
 | `elo_blocks_connected_total` | counter | The blocks that passed all checks and connected to the UTXO set |
 | `elo_blocks_scripts_skipped_total` | counter | The blocks that connected with script checks skipped under `--assumevalid` |
+| `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
 | `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
 | `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
+| `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
+| `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
 | `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
@@ -263,7 +274,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # every CI gate: build, clippy, tests, rustfmt, no comments, CI lint, fuzz corpus
+nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, Nix formatting, no comments, CI lint (not fuzz)
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
@@ -273,8 +284,10 @@ set, when `core.hooksPath` is already set, or when the repository hooks director
 executable hook, so it never turns off hooks you already have. In that case, run the
 `git config` command yourself to use the tracked hooks.
 On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
-fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change), and
-`alejandra --check` on staged `.nix` files.
+fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change),
+`alejandra --check` on staged `.nix` files, `actionlint` (with `shellcheck`) on staged files
+under `.github/workflows/`, and `shellcheck --norc --shell=bash` on staged files under
+`.githooks/`.
 
 Run the pre-commit hook or individual checks manually inside `nix develop`:
 
@@ -284,6 +297,7 @@ elo-check-comments                   # ast-grep comment scan and unread-file che
 nix fmt                              # format Nix files with alejandra
 nix build --no-link .#elo-comments   # comment gate
 nix build --no-link .#elo-fmt        # rustfmt gate
+nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate
 nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate

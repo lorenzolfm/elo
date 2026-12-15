@@ -51,6 +51,10 @@ pub enum Event<'a> {
         peer: std::net::SocketAddr,
         block: &'a crate::utxo::ConnectedBlock,
     },
+    Stall {
+        peer: std::net::SocketAddr,
+        stall: crate::net::StallWarning,
+    },
     Metrics {
         address: std::net::SocketAddr,
     },
@@ -58,9 +62,19 @@ pub enum Event<'a> {
         address: std::net::SocketAddr,
         cookie: &'a std::path::Path,
     },
+    RpcFailure {
+        kind: crate::rpc::Failure,
+    },
     Index {
         name: &'static str,
         height: usize,
+    },
+    Migrate(crate::storage::MigrationEvent),
+    ProofFailed {
+        peer: std::net::SocketAddr,
+        height: u32,
+        hash: bitcoin_hashes::sha256d::Hash,
+        reason: &'a dyn std::fmt::Display,
     },
     End {
         destination: &'a crate::net::Destination,
@@ -95,9 +109,13 @@ impl Event<'_> {
             Event::Sync { .. } => "sync",
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
+            Event::Stall { .. } => "stall",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
+            Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
+            Event::Migrate(_) => "migrate",
+            Event::ProofFailed { .. } => "proof_failed",
             Event::End { .. } => "end",
         }
     }
@@ -112,8 +130,12 @@ impl Event<'_> {
             | Event::Block { .. }
             | Event::Metrics { .. }
             | Event::Rpc { .. }
-            | Event::Index { .. } => Level::Info,
-            Event::End { .. } => Level::Warn,
+            | Event::Index { .. }
+            | Event::Migrate(_) => Level::Info,
+            Event::Stall { .. }
+            | Event::RpcFailure { .. }
+            | Event::ProofFailed { .. }
+            | Event::End { .. } => Level::Warn,
         }
     }
 
@@ -171,14 +193,82 @@ impl Event<'_> {
                     crate::utxo::ScriptCheck::Skip => line.field("scripts", "skipped"),
                 }
             }
+            Event::Stall { peer, stall } => {
+                assert!(stall.elapsed() >= stall.kind().warn_after());
+                line.field("peer", peer);
+                line.field("kind", stall.kind().name());
+                line.field("elapsed_s", stall.elapsed().as_secs());
+            }
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address, cookie } => {
                 line.field("address", address);
                 line.field("cookie", cookie.display());
             }
+            Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
+            }
+            Event::Migrate(event) => match event {
+                crate::storage::MigrationEvent::Start {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "start");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Replay {
+                    from,
+                    to,
+                    height,
+                    blocks,
+                } => {
+                    line.field("phase", "replay");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("height", height);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Done {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "done");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+                crate::storage::MigrationEvent::Recover {
+                    from,
+                    to,
+                    headers,
+                    blocks,
+                } => {
+                    line.field("phase", "recover");
+                    line.field("from", from);
+                    line.field("to", to);
+                    line.field("headers", headers);
+                    line.field("blocks", blocks);
+                }
+            },
+            Event::ProofFailed {
+                peer,
+                height,
+                hash,
+                reason,
+            } => {
+                line.field("peer", peer);
+                line.field("height", height);
+                line.field("hash", crate::chain::hash_display(hash));
+                line.field("reason", reason);
             }
             Event::End {
                 destination,
@@ -611,6 +701,30 @@ mod tests {
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
             ),
             (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Accept,
+                },
+                "level=warn event=rpc_failure kind=accept",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Io,
+                },
+                "level=warn event=rpc_failure kind=io",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Timeout,
+                },
+                "level=warn event=rpc_failure kind=timeout",
+            ),
+            (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Evicted,
+                },
+                "level=warn event=rpc_failure kind=evicted",
+            ),
+            (
                 super::Event::Index {
                     name: "blockfilter",
                     height: 7,
@@ -813,5 +927,102 @@ mod tests {
         assert!(sync_line.starts_with(
             "level=info event=sync peer=[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535 phase=redownload height="
         ));
+    }
+
+    #[test]
+    fn stall_event_formats_at_warn_within_limits() {
+        let ipv6_peer = std::net::SocketAddr::from((
+            std::net::Ipv6Addr::new(
+                0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            ),
+            65535,
+        ));
+        for (kind, name, elapsed_s) in [
+            (crate::net::StallKind::Block, "block", 60),
+            (crate::net::StallKind::Ping, "ping", 125),
+            (crate::net::StallKind::ChainSync, "chain_sync", 300),
+        ] {
+            let formatted = line(super::Event::Stall {
+                peer: ipv6_peer,
+                stall: crate::net::StallWarning::new(
+                    kind,
+                    std::time::Duration::from_secs(elapsed_s),
+                ),
+            });
+            assert!(formatted.len() <= super::LINE_LENGTH_MAX);
+            assert_eq!(
+                formatted,
+                format!(
+                    "level=warn event=stall peer=[2001:db8:ffff:ffff:ffff:ffff:ffff:ffff]:65535 kind={name} elapsed_s={elapsed_s}\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_events_format_all_phases() {
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Start {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=start from=3 to=4 headers=105 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Replay {
+                    from: 3,
+                    to: 4,
+                    height: 50,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=replay from=3 to=4 height=50 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Done {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=done from=3 to=4 headers=105 blocks=105\n"
+        );
+        assert_eq!(
+            line(super::Event::Migrate(
+                crate::storage::MigrationEvent::Recover {
+                    from: 3,
+                    to: 4,
+                    headers: 105,
+                    blocks: 105,
+                }
+            )),
+            "level=info event=migrate phase=recover from=3 to=4 headers=105 blocks=105\n"
+        );
+    }
+
+    #[test]
+    fn proof_failed_event_logs_peer_height_hash_and_reason() {
+        let peer = std::net::SocketAddr::from(([198, 51, 100, 12], 8333));
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        let written = line(super::Event::ProofFailed {
+            peer,
+            height: 978_274,
+            hash,
+            reason: &"disconnected",
+        });
+        assert_eq!(
+            written,
+            format!(
+                "level=warn event=proof_failed peer=198.51.100.12:8333 height=978274 hash={} reason=disconnected\n",
+                crate::fixtures::BLOCK_1_HASH
+            )
+        );
     }
 }

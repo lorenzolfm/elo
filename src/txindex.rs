@@ -1,0 +1,3482 @@
+use crate::grid::{GridReader, GridWriter};
+use crate::serialize::{Decode, Encode};
+use crate::transaction::SizeMin;
+
+pub(crate) const TX_NUM_BYTES: usize = 5;
+
+pub(crate) const TX_NUM_MAX: u64 = (1u64 << 40) - 1;
+
+pub(crate) const TX_NUM_COUNT_MAX: u64 = TX_NUM_MAX + 1;
+
+pub(crate) const TXPOS_CHUNK_TXS: usize = 64;
+
+pub(crate) const TXPOS_CHUNK_BYTES_MAX: usize = 1024;
+
+pub(crate) const TXID_PREFIX_BYTES: usize = 8;
+
+pub(crate) const TXID_KEY_BYTES: usize = TXID_PREFIX_BYTES + TX_NUM_BYTES;
+
+pub(crate) const TXID_GRID_FREE_SET_POINTERS_MAX: usize = 8;
+
+pub(crate) const TXID_GRID_BLOCKS_MAX: u64 = 2 * crate::grid::FREE_SET_CHUNK_BITS_MAX;
+
+const TXID_LSM_LEVELS: usize = 7;
+
+const TXID_LSM_LAST_LEVEL: usize = TXID_LSM_LEVELS - 1;
+
+const TXID_GRID_VERSION: u32 = 1;
+
+const TXID_DATA_MAGIC: [u8; 4] = *b"ELXD";
+
+const TXID_INDEX_MAGIC: [u8; 4] = *b"ELXI";
+
+const TXID_MANIFEST_MAGIC: [u8; 4] = *b"ELXM";
+
+const TXID_MANIFEST_INDEX_MAGIC: [u8; 4] = *b"ELXN";
+
+const TXID_MANIFEST_CHUNK_MAGIC: [u8; 4] = *b"ELXC";
+
+const TXID_DATA_HEADER_SIZE: usize = 12;
+
+const TXID_DATA_PAYLOAD_MAX: usize = crate::grid::BLOCK_PAYLOAD_MAX - TXID_DATA_HEADER_SIZE;
+
+const TXID_DATA_KEYS_MAX: usize = TXID_DATA_PAYLOAD_MAX / TXID_KEY_BYTES;
+
+const TXID_INDEX_HEADER_SIZE: usize = 16 + TXID_KEY_BYTES;
+
+const TXID_INDEX_ENTRY_SIZE: usize = TXID_KEY_BYTES + crate::grid::BLOCK_POINTER_SIZE;
+
+const TXID_INDEX_CHUNKS_MAX: usize =
+    (crate::grid::BLOCK_PAYLOAD_MAX - TXID_INDEX_HEADER_SIZE) / TXID_INDEX_ENTRY_SIZE;
+
+const TXID_MANIFEST_INDEX_HEADER_SIZE: usize = 20;
+
+const TXID_MANIFEST_INDEX_CHUNKS_MAX: usize = (crate::grid::BLOCK_PAYLOAD_MAX
+    - TXID_MANIFEST_INDEX_HEADER_SIZE)
+    / crate::grid::BLOCK_POINTER_SIZE;
+
+const TXID_MANIFEST_CHUNK_HEADER_SIZE: usize = 16;
+
+const TXID_MANIFEST_CHUNK_DATA_MAX: usize =
+    crate::grid::BLOCK_PAYLOAD_MAX - TXID_MANIFEST_CHUNK_HEADER_SIZE;
+
+const TXID_FILTER_HEADER_SIZE: usize = 16;
+
+const TXID_FILTER_ENCODED_SIZE_MAX: usize = TXID_FILTER_HEADER_SIZE + 24_000_000;
+
+const TXID_TABLE_KEYS_TARGET_DEFAULT: usize = 524_288;
+
+const TXID_TABLE_KEYS_MAX: usize = 1_048_576;
+
+const TXID_L0_COMPACTION_TRIGGER_DEFAULT: usize = 4;
+
+const TXID_LEVEL_FANOUT: usize = 10;
+
+const TXID_COMPACTION_STEPS_MAX: usize = 8;
+
+const TXID_PREFIX_CANDIDATES_MAX: usize = 4096;
+
+const TX_OFFSET_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
+
+const TX_LEN_MIN: u32 = crate::transaction::Transaction::SIZE_MIN as u32;
+
+const TX_LEN_MAX: u32 = crate::transaction::BLOCK_WEIGHT_MAX as u32;
+
+const VARINT_U32_BYTES_MAX: usize = 5;
+
+const _: () = {
+    assert!(usize::BITS >= u32::BITS);
+    assert!(TXID_GRID_BLOCKS_MAX == 2 * crate::grid::FREE_SET_CHUNK_BITS_MAX);
+    assert!(TXID_GRID_BLOCKS_MAX > crate::grid::FREE_SET_CHUNK_BITS_MAX + 2);
+    assert!(
+        TXID_MANIFEST_INDEX_CHUNKS_MAX
+            == (crate::grid::BLOCK_PAYLOAD_MAX - TXID_MANIFEST_INDEX_HEADER_SIZE)
+                / crate::grid::BLOCK_POINTER_SIZE
+    );
+    assert!(TXID_MANIFEST_INDEX_CHUNKS_MAX == 1636);
+    assert!(TXID_MANIFEST_CHUNK_DATA_MAX == crate::grid::BLOCK_PAYLOAD_MAX - 16);
+    assert!(TXID_MANIFEST_CHUNK_DATA_MAX == 65_456);
+    assert!(TXID_FILTER_ENCODED_SIZE_MAX == 24_000_016);
+    assert!(TX_OFFSET_MIN == 81);
+    assert!(TXID_LSM_LAST_LEVEL == 6);
+};
+const _: () = assert!(usize::BITS <= u64::BITS);
+const _: () = assert!(TX_NUM_BYTES == 5);
+const _: () = assert!(TX_NUM_MAX == 0x00ff_ffff_ffff);
+const _: () = assert!(TX_NUM_COUNT_MAX == 1u64 << 40);
+const _: () = assert!(TXPOS_CHUNK_TXS == 64);
+const _: () = assert!(
+    1 + 4 + 4 + VARINT_U32_BYTES_MAX + (TXPOS_CHUNK_TXS - 1) * (3 * VARINT_U32_BYTES_MAX)
+        <= TXPOS_CHUNK_BYTES_MAX
+);
+const _: () = assert!(TXID_PREFIX_BYTES == 8);
+const _: () = assert!(TXID_KEY_BYTES == 13);
+const _: () = assert!(TXID_GRID_FREE_SET_POINTERS_MAX <= crate::grid::FREE_SET_POINTERS_MAX);
+const _: () = assert!(TXID_GRID_BLOCKS_MAX >= crate::grid::GRID_BLOCKS_MIN);
+const _: () = assert!(TXID_GRID_BLOCKS_MAX <= crate::grid::GRID_BLOCKS_MAX);
+const _: () = assert!(
+    TXID_GRID_BLOCKS_MAX
+        <= (TXID_GRID_FREE_SET_POINTERS_MAX as u64) * crate::grid::FREE_SET_CHUNK_BITS_MAX
+);
+const _: () = assert!(TXID_DATA_HEADER_SIZE == 12);
+const _: () = assert!(TXID_DATA_KEYS_MAX == 5_035);
+const _: () = assert!(TXID_INDEX_HEADER_SIZE == 29);
+const _: () = assert!(TXID_INDEX_ENTRY_SIZE == 53);
+const _: () = assert!(TXID_INDEX_CHUNKS_MAX == 1_234);
+const _: () = assert!(TXID_TABLE_KEYS_TARGET_DEFAULT <= TXID_TABLE_KEYS_MAX);
+const _: () = assert!(TXID_TABLE_KEYS_MAX <= TXID_DATA_KEYS_MAX * TXID_INDEX_CHUNKS_MAX);
+const _: () = assert!(TXID_LSM_LEVELS >= 2);
+const _: () = assert!(TXID_L0_COMPACTION_TRIGGER_DEFAULT >= 2);
+const _: () = assert!(TXID_COMPACTION_STEPS_MAX >= 1);
+
+fn u32_to_usize(value: u32) -> usize {
+    usize::try_from(value).expect("u32 fits in usize")
+}
+
+fn usize_to_u32(value: usize) -> u32 {
+    u32::try_from(value).expect("usize fits in u32")
+}
+
+fn usize_to_u64(value: usize) -> u64 {
+    u64::try_from(value).expect("usize fits in u64")
+}
+
+fn read_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    assert_eq!(bytes.len(), N);
+    let mut out = [0u8; N];
+    out.copy_from_slice(bytes);
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TxNum(u64);
+
+impl TxNum {
+    pub(crate) const MIN: TxNum = TxNum(0);
+    pub(crate) const MAX: TxNum = TxNum(TX_NUM_MAX);
+
+    pub(crate) const fn new(value: u64) -> Option<TxNum> {
+        if value <= TX_NUM_MAX {
+            Some(TxNum(value))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn get(self) -> u64 {
+        assert!(self.0 <= TX_NUM_MAX);
+        self.0
+    }
+
+    pub(crate) fn to_be_bytes(self) -> [u8; TX_NUM_BYTES] {
+        assert!(self.0 <= TX_NUM_MAX);
+        let bytes = self.0.to_be_bytes();
+        assert_eq!(bytes[0], 0);
+        assert_eq!(bytes[1], 0);
+        assert_eq!(bytes[2], 0);
+        [bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
+    }
+
+    pub(crate) fn from_be_bytes(bytes: [u8; TX_NUM_BYTES]) -> TxNum {
+        let value = u64::from_be_bytes([0, 0, 0, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert!(value <= TX_NUM_MAX);
+        TxNum(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TxPos {
+    pub(crate) block_height: u32,
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
+}
+
+impl TxPos {
+    pub(crate) fn is_valid(self) -> bool {
+        self.offset >= TX_OFFSET_MIN
+            && self.len >= TX_LEN_MIN
+            && self.len <= TX_LEN_MAX
+            && self
+                .offset
+                .checked_add(self.len)
+                .is_some_and(|end| end <= TX_LEN_MAX)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxposCodecError {
+    Empty,
+    InvalidCount(u8),
+    UnexpectedEnd,
+    VarintOverflow,
+    NonCanonicalVarint,
+    InvalidEntry,
+    TrailingBytes,
+}
+
+fn encode_varint_u32(mut value: u32, out: &mut Vec<u8>) {
+    let start = out.len();
+    for _ in 0..VARINT_U32_BYTES_MAX {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            assert!(out.len() - start >= 1);
+            assert!(out.len() - start <= VARINT_U32_BYTES_MAX);
+            return;
+        }
+        out.push(byte + 0x80);
+    }
+    unreachable!("u32 varint encodes in at most 5 bytes");
+}
+
+fn decode_varint_u32(input: &mut &[u8]) -> Result<u32, TxposCodecError> {
+    let mut value = 0u32;
+    for index in 0..VARINT_U32_BYTES_MAX {
+        let Some((&byte, rest)) = input.split_first() else {
+            return Err(TxposCodecError::UnexpectedEnd);
+        };
+        *input = rest;
+        let payload = u32::from(byte & 0x7f);
+        let shift = (index as u32) * 7;
+        if index == VARINT_U32_BYTES_MAX - 1 && byte >= 0x10 {
+            return Err(TxposCodecError::VarintOverflow);
+        }
+        if index > 0 && byte == 0 {
+            return Err(TxposCodecError::NonCanonicalVarint);
+        }
+        value |= payload << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+    }
+    Err(TxposCodecError::VarintOverflow)
+}
+
+pub(crate) fn encode_txpos_chunk(entries: &[TxPos]) -> Vec<u8> {
+    assert!(!entries.is_empty());
+    assert!(entries.len() <= TXPOS_CHUNK_TXS);
+    let count = u8::try_from(entries.len()).expect("chunk len fits u8");
+    let first = entries[0];
+    assert!(first.is_valid());
+    let mut out = Vec::with_capacity(9 + entries.len() * 4);
+    out.push(count);
+    out.extend_from_slice(&first.block_height.to_le_bytes());
+    out.extend_from_slice(&first.offset.to_le_bytes());
+    encode_varint_u32(first.len, &mut out);
+    let mut prev = first;
+    for &entry in &entries[1..] {
+        assert!(entry.is_valid());
+        assert!(entry.block_height >= prev.block_height);
+        let block_delta = entry.block_height - prev.block_height;
+        encode_varint_u32(block_delta, &mut out);
+        if block_delta == 0 {
+            assert_eq!(entry.offset, prev.offset + prev.len);
+        } else {
+            encode_varint_u32(entry.offset, &mut out);
+        }
+        encode_varint_u32(entry.len, &mut out);
+        prev = entry;
+    }
+    assert!(out.len() <= TXPOS_CHUNK_BYTES_MAX);
+    out
+}
+
+pub(crate) fn decode_txpos_chunk(bytes: &[u8]) -> Result<Vec<TxPos>, TxposCodecError> {
+    let Some((&raw_count, mut input)) = bytes.split_first() else {
+        return Err(TxposCodecError::Empty);
+    };
+    let count = usize::from(raw_count);
+    if count == 0 || count > TXPOS_CHUNK_TXS {
+        return Err(TxposCodecError::InvalidCount(raw_count));
+    }
+    let Some((header_bytes, rest)) = input.split_at_checked(8) else {
+        return Err(TxposCodecError::UnexpectedEnd);
+    };
+    input = rest;
+    let base_block = u32::from_le_bytes(read_array(&header_bytes[0..4]));
+    let base_offset = u32::from_le_bytes(read_array(&header_bytes[4..8]));
+    let first_len = decode_varint_u32(&mut input)?;
+    let first = TxPos {
+        block_height: base_block,
+        offset: base_offset,
+        len: first_len,
+    };
+    if !first.is_valid() {
+        return Err(TxposCodecError::InvalidEntry);
+    }
+    let mut entries = Vec::with_capacity(count);
+    entries.push(first);
+    let mut prev = first;
+    for _ in 1..count {
+        let block_delta = decode_varint_u32(&mut input)?;
+        let Some(block_height) = prev.block_height.checked_add(block_delta) else {
+            return Err(TxposCodecError::InvalidEntry);
+        };
+        let offset = if block_delta == 0 {
+            let Some(next_offset) = prev.offset.checked_add(prev.len) else {
+                return Err(TxposCodecError::InvalidEntry);
+            };
+            next_offset
+        } else {
+            decode_varint_u32(&mut input)?
+        };
+        let len = decode_varint_u32(&mut input)?;
+        let entry = TxPos {
+            block_height,
+            offset,
+            len,
+        };
+        if !entry.is_valid() {
+            return Err(TxposCodecError::InvalidEntry);
+        }
+        entries.push(entry);
+        prev = entry;
+    }
+    if !input.is_empty() {
+        return Err(TxposCodecError::TrailingBytes);
+    }
+    assert_eq!(entries.len(), count);
+    Ok(entries)
+}
+
+pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)>> {
+    if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
+        return None;
+    }
+    let mut input = raw_block;
+    let _header = crate::block::BlockHeader::decode(&mut input).ok()?;
+    let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
+    if tx_count == 0 {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(tx_count.min(16));
+    for _ in 0..tx_count {
+        let start = raw_block.len() - input.len();
+        let _tx = crate::transaction::Transaction::decode(&mut input).ok()?;
+        let end = raw_block.len() - input.len();
+        let offset = u32::try_from(start).ok()?;
+        let len = u32::try_from(end.checked_sub(start)?).ok()?;
+        assert!(
+            TxPos {
+                block_height: 0,
+                offset,
+                len,
+            }
+            .is_valid()
+        );
+        spans.push((offset, len));
+    }
+    if !input.is_empty() {
+        return None;
+    }
+    assert_eq!(spans.len(), tx_count);
+    Some(spans)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TxidKey([u8; TXID_KEY_BYTES]);
+
+impl TxidKey {
+    pub(crate) fn new(prefix: [u8; TXID_PREFIX_BYTES], tx_num: TxNum) -> TxidKey {
+        let mut bytes = [0u8; TXID_KEY_BYTES];
+        bytes[..TXID_PREFIX_BYTES].copy_from_slice(&prefix);
+        bytes[TXID_PREFIX_BYTES..].copy_from_slice(&tx_num.to_be_bytes());
+        TxidKey(bytes)
+    }
+
+    pub(crate) fn from_txid(txid: bitcoin_hashes::sha256d::Hash, tx_num: TxNum) -> TxidKey {
+        let prefix = read_array::<TXID_PREFIX_BYTES>(&txid.as_byte_array()[..TXID_PREFIX_BYTES]);
+        TxidKey::new(prefix, tx_num)
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; TXID_KEY_BYTES]) -> TxidKey {
+        TxidKey(bytes)
+    }
+
+    pub(crate) const fn as_bytes(&self) -> &[u8; TXID_KEY_BYTES] {
+        &self.0
+    }
+
+    pub(crate) fn prefix(&self) -> [u8; TXID_PREFIX_BYTES] {
+        read_array::<TXID_PREFIX_BYTES>(&self.0[..TXID_PREFIX_BYTES])
+    }
+
+    pub(crate) fn prefix_u64(&self) -> u64 {
+        u64::from_le_bytes(self.prefix())
+    }
+
+    pub(crate) fn tx_num(&self) -> TxNum {
+        TxNum::from_be_bytes(read_array::<TX_NUM_BYTES>(&self.0[TXID_PREFIX_BYTES..]))
+    }
+
+    pub(crate) fn prefix_min(prefix: [u8; TXID_PREFIX_BYTES]) -> TxidKey {
+        TxidKey::new(prefix, TxNum::MIN)
+    }
+
+    pub(crate) fn prefix_max(prefix: [u8; TXID_PREFIX_BYTES]) -> TxidKey {
+        TxidKey::new(prefix, TxNum::MAX)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TxidLsmConfig {
+    pub(crate) l0_compaction_trigger: usize,
+    pub(crate) target_table_keys: usize,
+}
+
+impl TxidLsmConfig {
+    pub(crate) const DEFAULT: TxidLsmConfig = TxidLsmConfig {
+        l0_compaction_trigger: TXID_L0_COMPACTION_TRIGGER_DEFAULT,
+        target_table_keys: TXID_TABLE_KEYS_TARGET_DEFAULT,
+    };
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.l0_compaction_trigger >= 2
+            && self.target_table_keys >= 1
+            && self.target_table_keys <= TXID_TABLE_KEYS_MAX
+    }
+
+    fn level_keys_limit(self, level: usize) -> usize {
+        assert!(level >= 1);
+        assert!(level < TXID_LSM_LEVELS);
+        let mut limit = self.target_table_keys.saturating_mul(2);
+        for _ in 1..level {
+            limit = limit.saturating_mul(TXID_LEVEL_FANOUT);
+        }
+        limit
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxidCorruptReason {
+    ManifestHeader,
+    ManifestTruncated,
+    ManifestTrailingBytes,
+    ManifestTableMeta,
+    ManifestLevelOrder,
+    #[cfg(test)]
+    ManifestBlockLeak,
+    DataBlockHeader,
+    DataBlockOrder,
+    IndexBlockHeader,
+    IndexBlockOrder,
+    FilterChunkLength,
+    FilterDecode(crate::utxo_forest::FilterError),
+    TooManyCandidates,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxidError {
+    Grid(crate::grid::GridError),
+    GridWrite(crate::grid::GridWriteError),
+    Checkpoint(crate::grid::GridCheckpointError),
+    Filter(crate::utxo_forest::FilterError),
+    Corrupt(TxidCorruptReason),
+    ManifestTooLarge,
+}
+
+impl From<crate::grid::GridError> for TxidError {
+    fn from(error: crate::grid::GridError) -> TxidError {
+        TxidError::Grid(error)
+    }
+}
+
+impl From<crate::grid::GridWriteError> for TxidError {
+    fn from(error: crate::grid::GridWriteError) -> TxidError {
+        TxidError::GridWrite(error)
+    }
+}
+
+impl From<crate::grid::GridCheckpointError> for TxidError {
+    fn from(error: crate::grid::GridCheckpointError) -> TxidError {
+        TxidError::Checkpoint(error)
+    }
+}
+
+impl From<crate::utxo_forest::FilterError> for TxidError {
+    fn from(error: crate::utxo_forest::FilterError) -> TxidError {
+        TxidError::Filter(error)
+    }
+}
+
+impl From<TxidCorruptReason> for TxidError {
+    fn from(reason: TxidCorruptReason) -> TxidError {
+        TxidError::Corrupt(reason)
+    }
+}
+
+fn encode_block_pointer(pointer: crate::grid::BlockPointer, out: &mut Vec<u8>) {
+    pointer.address.get().encode(out);
+    out.extend_from_slice(&pointer.checksum);
+}
+
+fn decode_block_pointer(
+    input: &mut &[u8],
+    truncated: TxidCorruptReason,
+    invalid: TxidCorruptReason,
+) -> Result<crate::grid::BlockPointer, TxidCorruptReason> {
+    let Some((raw, rest)) = input.split_at_checked(crate::grid::BLOCK_POINTER_SIZE) else {
+        return Err(truncated);
+    };
+    *input = rest;
+    let raw_addr = u64::from_le_bytes(read_array(&raw[0..8]));
+    let Some(address) = crate::grid::BlockAddress::new(raw_addr) else {
+        return Err(invalid);
+    };
+    let checksum = read_array::<32>(&raw[8..crate::grid::BLOCK_POINTER_SIZE]);
+    Ok(crate::grid::BlockPointer { address, checksum })
+}
+
+fn decode_u8(input: &mut &[u8], truncated: TxidCorruptReason) -> Result<u8, TxidCorruptReason> {
+    let Some((&byte, rest)) = input.split_first() else {
+        return Err(truncated);
+    };
+    *input = rest;
+    Ok(byte)
+}
+
+fn decode_u32(input: &mut &[u8], truncated: TxidCorruptReason) -> Result<u32, TxidCorruptReason> {
+    let Some((raw, rest)) = input.split_at_checked(4) else {
+        return Err(truncated);
+    };
+    *input = rest;
+    Ok(u32::from_le_bytes(read_array(raw)))
+}
+
+fn decode_u64(input: &mut &[u8], truncated: TxidCorruptReason) -> Result<u64, TxidCorruptReason> {
+    let Some((raw, rest)) = input.split_at_checked(8) else {
+        return Err(truncated);
+    };
+    *input = rest;
+    Ok(u64::from_le_bytes(read_array(raw)))
+}
+
+fn decode_txid_key(
+    input: &mut &[u8],
+    truncated: TxidCorruptReason,
+) -> Result<TxidKey, TxidCorruptReason> {
+    let Some((raw, rest)) = input.split_at_checked(TXID_KEY_BYTES) else {
+        return Err(truncated);
+    };
+    *input = rest;
+    Ok(TxidKey::from_bytes(read_array(raw)))
+}
+
+fn encode_data_block(keys: &[TxidKey]) -> Vec<u8> {
+    assert!(!keys.is_empty());
+    assert!(keys.len() <= TXID_DATA_KEYS_MAX);
+    let mut out = Vec::with_capacity(TXID_DATA_HEADER_SIZE + keys.len() * TXID_KEY_BYTES);
+    out.extend_from_slice(&TXID_DATA_MAGIC);
+    TXID_GRID_VERSION.encode(&mut out);
+    usize_to_u32(keys.len()).encode(&mut out);
+    let mut prev: Option<TxidKey> = None;
+    for &key in keys {
+        if let Some(previous) = prev {
+            assert!(previous < key);
+        }
+        out.extend_from_slice(key.as_bytes());
+        prev = Some(key);
+    }
+    assert!(out.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
+    out
+}
+
+fn decode_data_block(bytes: &[u8]) -> Result<Vec<TxidKey>, TxidCorruptReason> {
+    let Some((header, body)) = bytes.split_at_checked(TXID_DATA_HEADER_SIZE) else {
+        return Err(TxidCorruptReason::DataBlockHeader);
+    };
+    if header[0..4] != TXID_DATA_MAGIC {
+        return Err(TxidCorruptReason::DataBlockHeader);
+    }
+    let version = u32::from_le_bytes(read_array(&header[4..8]));
+    if version != TXID_GRID_VERSION {
+        return Err(TxidCorruptReason::DataBlockHeader);
+    }
+    let count = u32_to_usize(u32::from_le_bytes(read_array(&header[8..12])));
+    if count == 0 || count > TXID_DATA_KEYS_MAX || body.len() != count * TXID_KEY_BYTES {
+        return Err(TxidCorruptReason::DataBlockHeader);
+    }
+    let mut keys = Vec::with_capacity(count);
+    let mut prev: Option<TxidKey> = None;
+    let (chunks, remainder) = body.as_chunks::<TXID_KEY_BYTES>();
+    assert!(remainder.is_empty());
+    assert_eq!(chunks.len(), count);
+    for &raw in chunks {
+        let key = TxidKey::from_bytes(raw);
+        if let Some(previous) = prev
+            && previous >= key
+        {
+            return Err(TxidCorruptReason::DataBlockOrder);
+        }
+        keys.push(key);
+        prev = Some(key);
+    }
+    assert_eq!(keys.len(), count);
+    Ok(keys)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TxidIndexEntry {
+    first_key: TxidKey,
+    pointer: crate::grid::BlockPointer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TxidIndexBlock {
+    entry_count: u32,
+    max_key: TxidKey,
+    chunks: Vec<TxidIndexEntry>,
+}
+
+fn encode_index_block(index: &TxidIndexBlock) -> Vec<u8> {
+    assert!(index.chunks.len() >= 2);
+    assert!(index.chunks.len() <= TXID_INDEX_CHUNKS_MAX);
+    let mut out =
+        Vec::with_capacity(TXID_INDEX_HEADER_SIZE + index.chunks.len() * TXID_INDEX_ENTRY_SIZE);
+    out.extend_from_slice(&TXID_INDEX_MAGIC);
+    TXID_GRID_VERSION.encode(&mut out);
+    usize_to_u32(index.chunks.len()).encode(&mut out);
+    index.entry_count.encode(&mut out);
+    out.extend_from_slice(index.max_key.as_bytes());
+    let mut prev: Option<TxidKey> = None;
+    for entry in &index.chunks {
+        if let Some(previous) = prev {
+            assert!(previous < entry.first_key);
+        }
+        assert!(entry.first_key <= index.max_key);
+        out.extend_from_slice(entry.first_key.as_bytes());
+        encode_block_pointer(entry.pointer, &mut out);
+        prev = Some(entry.first_key);
+    }
+    assert!(out.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
+    out
+}
+
+fn decode_index_block(bytes: &[u8]) -> Result<TxidIndexBlock, TxidCorruptReason> {
+    let mut input = bytes;
+    let Some((magic, rest)) = input.split_at_checked(4) else {
+        return Err(TxidCorruptReason::IndexBlockHeader);
+    };
+    input = rest;
+    if magic != TXID_INDEX_MAGIC {
+        return Err(TxidCorruptReason::IndexBlockHeader);
+    }
+    let version = decode_u32(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+    if version != TXID_GRID_VERSION {
+        return Err(TxidCorruptReason::IndexBlockHeader);
+    }
+    let chunk_count_u32 = decode_u32(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+    let chunk_count = u32_to_usize(chunk_count_u32);
+    let entry_count = decode_u32(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+    let max_key = decode_txid_key(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+    let max_entries = u64::from(chunk_count_u32) * usize_to_u64(TXID_DATA_KEYS_MAX);
+    if !(2..=TXID_INDEX_CHUNKS_MAX).contains(&chunk_count)
+        || u32_to_usize(entry_count) < chunk_count
+        || u32_to_usize(entry_count) > TXID_TABLE_KEYS_MAX
+        || u64::from(entry_count) > max_entries
+        || input.len() != chunk_count * TXID_INDEX_ENTRY_SIZE
+    {
+        return Err(TxidCorruptReason::IndexBlockHeader);
+    }
+    let mut chunks = Vec::with_capacity(chunk_count);
+    let mut prev: Option<TxidKey> = None;
+    for _ in 0..chunk_count {
+        let first_key = decode_txid_key(&mut input, TxidCorruptReason::IndexBlockHeader)?;
+        let pointer = decode_block_pointer(
+            &mut input,
+            TxidCorruptReason::IndexBlockHeader,
+            TxidCorruptReason::IndexBlockHeader,
+        )?;
+        if let Some(previous) = prev
+            && previous >= first_key
+        {
+            return Err(TxidCorruptReason::IndexBlockOrder);
+        }
+        if first_key > max_key {
+            return Err(TxidCorruptReason::IndexBlockOrder);
+        }
+        chunks.push(TxidIndexEntry { first_key, pointer });
+        prev = Some(first_key);
+    }
+    assert!(input.is_empty());
+    Ok(TxidIndexBlock {
+        entry_count,
+        max_key,
+        chunks,
+    })
+}
+
+fn write_filter_to_grid<G: GridWriter>(
+    grid: &mut G,
+    filter: &crate::utxo_forest::BinaryFuse8,
+) -> Result<(u32, Vec<crate::grid::BlockPointer>), TxidError> {
+    let mut bytes = Vec::with_capacity(TXID_FILTER_HEADER_SIZE + filter.fingerprints_len());
+    filter.encode(&mut bytes);
+    assert!(bytes.len() >= TXID_FILTER_HEADER_SIZE);
+    assert!(bytes.len() <= TXID_FILTER_ENCODED_SIZE_MAX);
+    let filter_len = u32::try_from(bytes.len()).map_err(|_| TxidError::ManifestTooLarge)?;
+    let mut pointers = Vec::with_capacity(bytes.len().div_ceil(crate::grid::BLOCK_PAYLOAD_MAX));
+    for chunk in bytes.chunks(crate::grid::BLOCK_PAYLOAD_MAX) {
+        let pointer = grid.write_block(crate::grid::UserBlockKind::Filter, chunk)?;
+        pointers.push(pointer);
+    }
+    assert!(!pointers.is_empty());
+    Ok((filter_len, pointers))
+}
+
+fn read_filter_from_grid<G: GridReader>(
+    grid: &G,
+    filter_len: u32,
+    pointers: &[crate::grid::BlockPointer],
+) -> Result<crate::utxo_forest::BinaryFuse8, TxidError> {
+    let expected_len = u32_to_usize(filter_len);
+    if !(TXID_FILTER_HEADER_SIZE..=TXID_FILTER_ENCODED_SIZE_MAX).contains(&expected_len) {
+        return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
+    }
+    let expected_chunks = expected_len.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX);
+    if pointers.len() != expected_chunks {
+        return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
+    }
+    let mut bytes = Vec::with_capacity(expected_len.min(crate::grid::BLOCK_PAYLOAD_MAX * 4));
+    for (index, &pointer) in pointers.iter().enumerate() {
+        let chunk = grid.read_block(pointer, crate::grid::UserBlockKind::Filter)?;
+        let is_last = index + 1 == pointers.len();
+        if !is_last && chunk.len() != crate::grid::BLOCK_PAYLOAD_MAX {
+            return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
+        }
+        if is_last && chunk.is_empty() {
+            return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != expected_len {
+        return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
+    }
+    crate::utxo_forest::BinaryFuse8::decode(&bytes)
+        .map_err(|error| TxidError::Corrupt(TxidCorruptReason::FilterDecode(error)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxidTableStorage {
+    SingleBlock {
+        root: crate::grid::BlockPointer,
+    },
+    Indexed {
+        index_root: crate::grid::BlockPointer,
+        data_block_count: u32,
+    },
+}
+
+impl TxidTableStorage {
+    fn root(self) -> crate::grid::BlockPointer {
+        match self {
+            TxidTableStorage::SingleBlock { root } => root,
+            TxidTableStorage::Indexed { index_root, .. } => index_root,
+        }
+    }
+
+    fn is_indexed(self) -> bool {
+        matches!(self, TxidTableStorage::Indexed { .. })
+    }
+
+    fn data_block_count(self) -> u32 {
+        match self {
+            TxidTableStorage::SingleBlock { .. } => 1,
+            TxidTableStorage::Indexed {
+                data_block_count, ..
+            } => data_block_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TxidTableMeta {
+    id: u64,
+    storage: TxidTableStorage,
+    entry_count: std::num::NonZeroU32,
+    min_key: TxidKey,
+    max_key: TxidKey,
+    min_tx_num: u64,
+    max_tx_num: u64,
+    filter_len: u32,
+    filter_blocks: Vec<crate::grid::BlockPointer>,
+    filter: crate::utxo_forest::BinaryFuse8,
+}
+
+impl TxidTableMeta {
+    fn encode_record(&self, out: &mut Vec<u8>) -> Result<(), TxidError> {
+        assert!(!self.filter_blocks.is_empty());
+        assert!(self.min_key <= self.max_key);
+        assert!(self.min_tx_num <= self.max_tx_num);
+        assert!(self.max_tx_num <= TX_NUM_MAX);
+        self.id.encode(out);
+        encode_block_pointer(self.storage.root(), out);
+        u8::from(self.storage.is_indexed()).encode(out);
+        self.storage.data_block_count().encode(out);
+        self.entry_count.get().encode(out);
+        out.extend_from_slice(self.min_key.as_bytes());
+        out.extend_from_slice(self.max_key.as_bytes());
+        self.min_tx_num.encode(out);
+        self.max_tx_num.encode(out);
+        self.filter_len.encode(out);
+        let filter_block_count =
+            u32::try_from(self.filter_blocks.len()).map_err(|_| TxidError::ManifestTooLarge)?;
+        filter_block_count.encode(out);
+        for &pointer in &self.filter_blocks {
+            encode_block_pointer(pointer, out);
+        }
+        Ok(())
+    }
+
+    fn overlaps_prefix(&self, prefix: [u8; TXID_PREFIX_BYTES]) -> bool {
+        let low = TxidKey::prefix_min(prefix);
+        let high = TxidKey::prefix_max(prefix);
+        self.min_key <= high && self.max_key >= low
+    }
+}
+
+struct RawTxidTableMeta {
+    id: u64,
+    storage: TxidTableStorage,
+    entry_count: std::num::NonZeroU32,
+    min_key: TxidKey,
+    max_key: TxidKey,
+    min_tx_num: u64,
+    max_tx_num: u64,
+    filter_len: u32,
+    filter_blocks: Vec<crate::grid::BlockPointer>,
+}
+
+fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorruptReason> {
+    let id = decode_u64(input, TxidCorruptReason::ManifestTruncated)?;
+    let root = decode_block_pointer(
+        input,
+        TxidCorruptReason::ManifestTruncated,
+        TxidCorruptReason::ManifestTableMeta,
+    )?;
+    let raw_indexed = decode_u8(input, TxidCorruptReason::ManifestTruncated)?;
+    let is_indexed = match raw_indexed {
+        0 => false,
+        1 => true,
+        _ => return Err(TxidCorruptReason::ManifestTableMeta),
+    };
+    let data_block_count = decode_u32(input, TxidCorruptReason::ManifestTruncated)?;
+    let entry_count_u32 = decode_u32(input, TxidCorruptReason::ManifestTruncated)?;
+    let min_key = decode_txid_key(input, TxidCorruptReason::ManifestTruncated)?;
+    let max_key = decode_txid_key(input, TxidCorruptReason::ManifestTruncated)?;
+    let min_tx_num = decode_u64(input, TxidCorruptReason::ManifestTruncated)?;
+    let max_tx_num = decode_u64(input, TxidCorruptReason::ManifestTruncated)?;
+    let filter_len = decode_u32(input, TxidCorruptReason::ManifestTruncated)?;
+    let filter_block_count_u32 = decode_u32(input, TxidCorruptReason::ManifestTruncated)?;
+
+    let storage = if is_indexed {
+        let count = u32_to_usize(data_block_count);
+        if !(2..=TXID_INDEX_CHUNKS_MAX).contains(&count) || entry_count_u32 < data_block_count {
+            return Err(TxidCorruptReason::ManifestTableMeta);
+        }
+        TxidTableStorage::Indexed {
+            index_root: root,
+            data_block_count,
+        }
+    } else {
+        if data_block_count != 1 {
+            return Err(TxidCorruptReason::ManifestTableMeta);
+        }
+        TxidTableStorage::SingleBlock { root }
+    };
+    let Some(entry_count) = std::num::NonZeroU32::new(entry_count_u32) else {
+        return Err(TxidCorruptReason::ManifestTableMeta);
+    };
+    let max_entries = u64::from(data_block_count) * usize_to_u64(TXID_DATA_KEYS_MAX);
+    let valid_entries = u32_to_usize(entry_count_u32) <= TXID_TABLE_KEYS_MAX
+        && u64::from(entry_count_u32) <= max_entries;
+    let valid_keys = if entry_count_u32 == 1 {
+        min_key == max_key && min_tx_num == max_tx_num && min_tx_num == min_key.tx_num().get()
+    } else {
+        min_key < max_key
+            && max_tx_num
+                .checked_sub(min_tx_num)
+                .is_some_and(|span| span >= u64::from(entry_count_u32 - 1))
+    };
+    let valid_tx_nums = max_tx_num <= TX_NUM_MAX
+        && min_key.tx_num().get() >= min_tx_num
+        && min_key.tx_num().get() <= max_tx_num
+        && max_key.tx_num().get() >= min_tx_num
+        && max_key.tx_num().get() <= max_tx_num;
+    let filter_len_usize = u32_to_usize(filter_len);
+    let filter_block_count = u32_to_usize(filter_block_count_u32);
+    let valid_filter = (TXID_FILTER_HEADER_SIZE..=TXID_FILTER_ENCODED_SIZE_MAX)
+        .contains(&filter_len_usize)
+        && filter_block_count >= 1
+        && filter_block_count == filter_len_usize.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX);
+    if !valid_entries || !valid_keys || !valid_tx_nums || !valid_filter {
+        return Err(TxidCorruptReason::ManifestTableMeta);
+    }
+    let mut filter_blocks = Vec::with_capacity(filter_block_count);
+    for _ in 0..filter_block_count {
+        let pointer = decode_block_pointer(
+            input,
+            TxidCorruptReason::ManifestTruncated,
+            TxidCorruptReason::ManifestTableMeta,
+        )?;
+        filter_blocks.push(pointer);
+    }
+    Ok(RawTxidTableMeta {
+        id,
+        storage,
+        entry_count,
+        min_key,
+        max_key,
+        min_tx_num,
+        max_tx_num,
+        filter_len,
+        filter_blocks,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TxidManifest {
+    next_table_id: u64,
+    levels: [Vec<TxidTableMeta>; TXID_LSM_LEVELS],
+}
+
+impl TxidManifest {
+    fn empty() -> TxidManifest {
+        TxidManifest {
+            next_table_id: 0,
+            levels: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    fn table_count(&self) -> usize {
+        self.levels.iter().map(Vec::len).sum()
+    }
+
+    fn level_keys(&self, level: usize) -> usize {
+        assert!(level < TXID_LSM_LEVELS);
+        self.levels[level].iter().fold(0usize, |acc, meta| {
+            acc.saturating_add(u32_to_usize(meta.entry_count.get()))
+        })
+    }
+
+    fn encode_payload(&self) -> Result<Vec<u8>, TxidError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TXID_MANIFEST_MAGIC);
+        TXID_GRID_VERSION.encode(&mut out);
+        self.next_table_id.encode(&mut out);
+        usize_to_u32(TXID_LSM_LEVELS).encode(&mut out);
+        for (level_index, level) in self.levels.iter().enumerate() {
+            if level_index >= 1 {
+                for pair in level.windows(2) {
+                    assert!(pair[0].max_key < pair[1].min_key);
+                }
+            }
+            usize_to_u32(level.len()).encode(&mut out);
+            for table in level {
+                assert!(table.id < self.next_table_id);
+                table.encode_record(&mut out)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn write_manifest_to_grid<G: GridWriter>(
+    grid: &mut G,
+    payload: &[u8],
+) -> Result<(crate::grid::BlockPointer, Vec<crate::grid::BlockPointer>), TxidError> {
+    assert!(!payload.is_empty());
+    if payload.len() <= crate::grid::BLOCK_PAYLOAD_MAX {
+        let pointer = grid.write_block(crate::grid::UserBlockKind::Manifest, payload)?;
+        return Ok((pointer, vec![pointer]));
+    }
+    let chunk_count = payload.len().div_ceil(TXID_MANIFEST_CHUNK_DATA_MAX);
+    if chunk_count > TXID_MANIFEST_INDEX_CHUNKS_MAX {
+        return Err(TxidError::ManifestTooLarge);
+    }
+    let chunk_count_u32 = usize_to_u32(chunk_count);
+    let mut chunk_pointers = Vec::with_capacity(chunk_count);
+    let mut all_blocks = Vec::with_capacity(chunk_count + 1);
+    for (chunk_index, slice) in payload.chunks(TXID_MANIFEST_CHUNK_DATA_MAX).enumerate() {
+        let mut block = Vec::with_capacity(TXID_MANIFEST_CHUNK_HEADER_SIZE + slice.len());
+        block.extend_from_slice(&TXID_MANIFEST_CHUNK_MAGIC);
+        TXID_GRID_VERSION.encode(&mut block);
+        usize_to_u32(chunk_index).encode(&mut block);
+        chunk_count_u32.encode(&mut block);
+        block.extend_from_slice(slice);
+        let pointer = grid.write_block(crate::grid::UserBlockKind::Manifest, &block)?;
+        chunk_pointers.push(pointer);
+        all_blocks.push(pointer);
+    }
+    let payload_len_u32 = u32::try_from(payload.len()).map_err(|_| TxidError::ManifestTooLarge)?;
+    let mut index_block = Vec::with_capacity(
+        TXID_MANIFEST_INDEX_HEADER_SIZE + chunk_pointers.len() * crate::grid::BLOCK_POINTER_SIZE,
+    );
+    index_block.extend_from_slice(&TXID_MANIFEST_INDEX_MAGIC);
+    TXID_GRID_VERSION.encode(&mut index_block);
+    chunk_count_u32.encode(&mut index_block);
+    payload_len_u32.encode(&mut index_block);
+    0u32.encode(&mut index_block);
+    for &pointer in &chunk_pointers {
+        encode_block_pointer(pointer, &mut index_block);
+    }
+    let root = grid.write_block(crate::grid::UserBlockKind::Manifest, &index_block)?;
+    all_blocks.push(root);
+    Ok((root, all_blocks))
+}
+
+fn read_manifest_payload_from_grid<G: GridReader>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), TxidError> {
+    let raw = grid.read_block(root, crate::grid::UserBlockKind::Manifest)?;
+    if raw.len() < 4 {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    if raw[0..4] == TXID_MANIFEST_MAGIC {
+        return Ok((raw, vec![root]));
+    }
+    if raw[0..4] != TXID_MANIFEST_INDEX_MAGIC {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    let mut input = &raw[4..];
+    let version = decode_u32(&mut input, TxidCorruptReason::ManifestHeader)?;
+    let chunk_count = u32_to_usize(decode_u32(&mut input, TxidCorruptReason::ManifestHeader)?);
+    let payload_len = u32_to_usize(decode_u32(&mut input, TxidCorruptReason::ManifestHeader)?);
+    let reserved = decode_u32(&mut input, TxidCorruptReason::ManifestHeader)?;
+    if version != TXID_GRID_VERSION
+        || reserved != 0
+        || !(2..=TXID_MANIFEST_INDEX_CHUNKS_MAX).contains(&chunk_count)
+        || payload_len <= crate::grid::BLOCK_PAYLOAD_MAX
+        || input.len() != chunk_count * crate::grid::BLOCK_POINTER_SIZE
+    {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    let min_payload_len = (chunk_count - 1) * TXID_MANIFEST_CHUNK_DATA_MAX + 1;
+    let max_payload_len = chunk_count * TXID_MANIFEST_CHUNK_DATA_MAX;
+    if !(min_payload_len..=max_payload_len).contains(&payload_len) {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    let mut payload = Vec::with_capacity(payload_len.min(TXID_MANIFEST_CHUNK_DATA_MAX * 4));
+    let mut all_blocks = Vec::with_capacity(chunk_count + 1);
+    for chunk_index in 0..chunk_count {
+        let pointer = decode_block_pointer(
+            &mut input,
+            TxidCorruptReason::ManifestTruncated,
+            TxidCorruptReason::ManifestHeader,
+        )?;
+        let chunk_raw = grid.read_block(pointer, crate::grid::UserBlockKind::Manifest)?;
+        let Some((header, data)) = chunk_raw.split_at_checked(TXID_MANIFEST_CHUNK_HEADER_SIZE)
+        else {
+            return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+        };
+        if header[0..4] != TXID_MANIFEST_CHUNK_MAGIC
+            || u32::from_le_bytes(read_array(&header[4..8])) != TXID_GRID_VERSION
+            || u32_to_usize(u32::from_le_bytes(read_array(&header[8..12]))) != chunk_index
+            || u32_to_usize(u32::from_le_bytes(read_array(&header[12..16]))) != chunk_count
+        {
+            return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+        }
+        let is_last = chunk_index + 1 == chunk_count;
+        if (!is_last && data.len() != TXID_MANIFEST_CHUNK_DATA_MAX) || (is_last && data.is_empty())
+        {
+            return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+        }
+        payload.extend_from_slice(data);
+        all_blocks.push(pointer);
+    }
+    if payload.len() != payload_len {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    all_blocks.push(root);
+    Ok((payload, all_blocks))
+}
+
+fn load_manifest_from_grid<G: GridReader>(
+    grid: &G,
+) -> Result<(TxidManifest, Vec<crate::grid::BlockPointer>), TxidError> {
+    let Some(root) = grid.user_root() else {
+        return Ok((TxidManifest::empty(), Vec::new()));
+    };
+    let (payload, manifest_blocks) = read_manifest_payload_from_grid(grid, root)?;
+    let mut input = payload.as_slice();
+    let Some((magic, rest)) = input.split_at_checked(4) else {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    };
+    input = rest;
+    if magic != TXID_MANIFEST_MAGIC {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    let version = decode_u32(&mut input, TxidCorruptReason::ManifestHeader)?;
+    let next_table_id = decode_u64(&mut input, TxidCorruptReason::ManifestHeader)?;
+    let level_count = u32_to_usize(decode_u32(&mut input, TxidCorruptReason::ManifestHeader)?);
+    if version != TXID_GRID_VERSION || level_count != TXID_LSM_LEVELS {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    let mut levels: [Vec<TxidTableMeta>; TXID_LSM_LEVELS] = std::array::from_fn(|_| Vec::new());
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (level_index, level_vec) in levels.iter_mut().enumerate() {
+        let table_count = u32_to_usize(decode_u32(
+            &mut input,
+            TxidCorruptReason::ManifestTruncated,
+        )?);
+        let mut prev_max: Option<TxidKey> = None;
+        for _ in 0..table_count {
+            let raw = decode_raw_table_meta(&mut input).map_err(TxidError::Corrupt)?;
+            if raw.id >= next_table_id || !seen_ids.insert(raw.id) {
+                return Err(TxidError::Corrupt(TxidCorruptReason::ManifestTableMeta));
+            }
+            if level_index >= 1
+                && let Some(previous) = prev_max
+                && previous >= raw.min_key
+            {
+                return Err(TxidError::Corrupt(TxidCorruptReason::ManifestLevelOrder));
+            }
+            prev_max = Some(raw.max_key);
+            let filter = read_filter_from_grid(grid, raw.filter_len, &raw.filter_blocks)?;
+            level_vec.push(TxidTableMeta {
+                id: raw.id,
+                storage: raw.storage,
+                entry_count: raw.entry_count,
+                min_key: raw.min_key,
+                max_key: raw.max_key,
+                min_tx_num: raw.min_tx_num,
+                max_tx_num: raw.max_tx_num,
+                filter_len: raw.filter_len,
+                filter_blocks: raw.filter_blocks,
+                filter,
+            });
+        }
+    }
+    if !input.is_empty() {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestTrailingBytes));
+    }
+    let manifest = TxidManifest {
+        next_table_id,
+        levels,
+    };
+    if manifest.table_count() == 0 {
+        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
+    }
+    Ok((manifest, manifest_blocks))
+}
+
+fn write_table_to_grid<G: GridWriter>(
+    grid: &mut G,
+    id: u64,
+    keys: &[TxidKey],
+) -> Result<TxidTableMeta, TxidError> {
+    assert!(!keys.is_empty());
+    assert!(keys.len() <= TXID_TABLE_KEYS_MAX);
+    let mut min_tx_num = u64::MAX;
+    let mut max_tx_num = 0u64;
+    let mut prefix_hashes = Vec::with_capacity(keys.len());
+    let mut prev: Option<TxidKey> = None;
+    for &key in keys {
+        if let Some(previous) = prev {
+            assert!(previous < key);
+        }
+        let tx_num = key.tx_num().get();
+        min_tx_num = min_tx_num.min(tx_num);
+        max_tx_num = max_tx_num.max(tx_num);
+        prefix_hashes.push(key.prefix_u64());
+        prev = Some(key);
+    }
+    if keys.len() == 1 {
+        assert_eq!(min_tx_num, max_tx_num);
+    } else {
+        assert!(min_tx_num < max_tx_num);
+        assert!(max_tx_num - min_tx_num >= usize_to_u64(keys.len() - 1));
+    }
+    let filter = crate::utxo_forest::BinaryFuse8::build(&prefix_hashes)?;
+    let (filter_len, filter_blocks) = write_filter_to_grid(grid, &filter)?;
+    let min_key = *keys.first().expect("keys non-empty");
+    let max_key = *keys.last().expect("keys non-empty");
+    let entry_count = std::num::NonZeroU32::new(usize_to_u32(keys.len()))
+        .expect("non-empty keys count is nonzero");
+
+    let storage = if keys.len() <= TXID_DATA_KEYS_MAX {
+        let payload = encode_data_block(keys);
+        let root = grid.write_block(crate::grid::UserBlockKind::TableData, &payload)?;
+        TxidTableStorage::SingleBlock { root }
+    } else {
+        let chunk_count = keys.len().div_ceil(TXID_DATA_KEYS_MAX);
+        assert!(chunk_count >= 2);
+        assert!(chunk_count <= TXID_INDEX_CHUNKS_MAX);
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for slice in keys.chunks(TXID_DATA_KEYS_MAX) {
+            let payload = encode_data_block(slice);
+            let pointer = grid.write_block(crate::grid::UserBlockKind::TableData, &payload)?;
+            chunks.push(TxidIndexEntry {
+                first_key: slice[0],
+                pointer,
+            });
+        }
+        let index = TxidIndexBlock {
+            entry_count: entry_count.get(),
+            max_key,
+            chunks,
+        };
+        let index_payload = encode_index_block(&index);
+        let index_root =
+            grid.write_block(crate::grid::UserBlockKind::TableIndex, &index_payload)?;
+        TxidTableStorage::Indexed {
+            index_root,
+            data_block_count: usize_to_u32(chunk_count),
+        }
+    };
+
+    Ok(TxidTableMeta {
+        id,
+        storage,
+        entry_count,
+        min_key,
+        max_key,
+        min_tx_num,
+        max_tx_num,
+        filter_len,
+        filter_blocks,
+        filter,
+    })
+}
+
+fn collect_table_block_addresses<G: GridReader>(
+    grid: &G,
+    meta: &TxidTableMeta,
+    out: &mut Vec<crate::grid::BlockAddress>,
+) -> Result<(), TxidError> {
+    match meta.storage {
+        TxidTableStorage::SingleBlock { root } => {
+            out.push(root.address);
+        }
+        TxidTableStorage::Indexed {
+            index_root,
+            data_block_count,
+        } => {
+            let raw = grid.read_block(index_root, crate::grid::UserBlockKind::TableIndex)?;
+            let index = decode_index_block(&raw).map_err(TxidError::Corrupt)?;
+            if index.chunks.len() != u32_to_usize(data_block_count) {
+                return Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader));
+            }
+            out.push(index_root.address);
+            for chunk in &index.chunks {
+                out.push(chunk.pointer.address);
+            }
+        }
+    }
+    for pointer in &meta.filter_blocks {
+        out.push(pointer.address);
+    }
+    Ok(())
+}
+
+fn read_table_keys_and_blocks<G: GridReader>(
+    grid: &G,
+    meta: &TxidTableMeta,
+) -> Result<(Vec<TxidKey>, Vec<crate::grid::BlockAddress>), TxidError> {
+    let mut keys = Vec::with_capacity(u32_to_usize(meta.entry_count.get()));
+    let mut blocks = Vec::new();
+    match meta.storage {
+        TxidTableStorage::SingleBlock { root } => {
+            let raw = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
+            let chunk_keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
+            keys.extend_from_slice(&chunk_keys);
+            blocks.push(root.address);
+        }
+        TxidTableStorage::Indexed {
+            index_root,
+            data_block_count,
+        } => {
+            let raw_index = grid.read_block(index_root, crate::grid::UserBlockKind::TableIndex)?;
+            let index = decode_index_block(&raw_index).map_err(TxidError::Corrupt)?;
+            if index.chunks.len() != u32_to_usize(data_block_count)
+                || index.entry_count != meta.entry_count.get()
+                || index.max_key != meta.max_key
+            {
+                return Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader));
+            }
+            blocks.push(index_root.address);
+            let mut prev_last: Option<TxidKey> = None;
+            for chunk in &index.chunks {
+                let raw = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
+                let chunk_keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
+                if chunk_keys[0] != chunk.first_key {
+                    return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
+                }
+                if let Some(previous) = prev_last
+                    && previous >= chunk_keys[0]
+                {
+                    return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
+                }
+                prev_last = chunk_keys.last().copied();
+                keys.extend_from_slice(&chunk_keys);
+                blocks.push(chunk.pointer.address);
+            }
+        }
+    }
+    for pointer in &meta.filter_blocks {
+        blocks.push(pointer.address);
+    }
+    if keys.len() != u32_to_usize(meta.entry_count.get())
+        || keys.first().copied() != Some(meta.min_key)
+        || keys.last().copied() != Some(meta.max_key)
+    {
+        return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
+    }
+    let mut actual_min_tx_num = u64::MAX;
+    let mut actual_max_tx_num = 0u64;
+    for key in &keys {
+        let tx_num = key.tx_num().get();
+        actual_min_tx_num = actual_min_tx_num.min(tx_num);
+        actual_max_tx_num = actual_max_tx_num.max(tx_num);
+    }
+    if actual_min_tx_num != meta.min_tx_num || actual_max_tx_num != meta.max_tx_num {
+        return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
+    }
+    Ok((keys, blocks))
+}
+
+fn scan_data_block_for_prefix(
+    keys: &[TxidKey],
+    prefix: [u8; TXID_PREFIX_BYTES],
+    out: &mut Vec<TxNum>,
+) -> Result<(), TxidError> {
+    let low = TxidKey::prefix_min(prefix);
+    let high = TxidKey::prefix_max(prefix);
+    let start = keys.partition_point(|&key| key < low);
+    for &key in &keys[start..] {
+        if key > high {
+            break;
+        }
+        assert_eq!(key.prefix(), prefix);
+        if out.len() >= TXID_PREFIX_CANDIDATES_MAX {
+            return Err(TxidError::Corrupt(TxidCorruptReason::TooManyCandidates));
+        }
+        out.push(key.tx_num());
+    }
+    Ok(())
+}
+
+fn find_prefix_in_table<G: GridReader>(
+    grid: &G,
+    meta: &TxidTableMeta,
+    prefix: [u8; TXID_PREFIX_BYTES],
+    out: &mut Vec<TxNum>,
+) -> Result<(), TxidError> {
+    if !meta.overlaps_prefix(prefix) {
+        return Ok(());
+    }
+    find_prefix_in_overlapping_table(grid, meta, prefix, out)
+}
+
+fn find_prefix_in_overlapping_table<G: GridReader>(
+    grid: &G,
+    meta: &TxidTableMeta,
+    prefix: [u8; TXID_PREFIX_BYTES],
+    out: &mut Vec<TxNum>,
+) -> Result<(), TxidError> {
+    assert!(meta.overlaps_prefix(prefix));
+    let prefix_u64 = u64::from_le_bytes(prefix);
+    if !meta.filter.contains(prefix_u64) {
+        return Ok(());
+    }
+    let low = TxidKey::prefix_min(prefix);
+    let high = TxidKey::prefix_max(prefix);
+    match meta.storage {
+        TxidTableStorage::SingleBlock { root } => {
+            let raw = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
+            let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
+            scan_data_block_for_prefix(&keys, prefix, out)?;
+        }
+        TxidTableStorage::Indexed {
+            index_root,
+            data_block_count,
+        } => {
+            let raw_index = grid.read_block(index_root, crate::grid::UserBlockKind::TableIndex)?;
+            let index = decode_index_block(&raw_index).map_err(TxidError::Corrupt)?;
+            if index.chunks.len() != u32_to_usize(data_block_count) {
+                return Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader));
+            }
+            let first_after_low = index.chunks.partition_point(|chunk| chunk.first_key <= low);
+            let start_chunk = first_after_low.saturating_sub(1);
+            for chunk in &index.chunks[start_chunk..] {
+                if chunk.first_key > high {
+                    break;
+                }
+                let raw = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
+                let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
+                scan_data_block_for_prefix(&keys, prefix, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_sorted_keys_for_tables(keys: Vec<TxidKey>, target_table_keys: usize) -> Vec<Vec<TxidKey>> {
+    assert!(!keys.is_empty());
+    assert!(target_table_keys >= 1);
+    assert!(target_table_keys <= TXID_TABLE_KEYS_MAX);
+    let mut tables = Vec::with_capacity(keys.len().div_ceil(target_table_keys));
+    for chunk in keys.chunks(target_table_keys) {
+        tables.push(chunk.to_vec());
+    }
+    assert!(!tables.is_empty());
+    tables
+}
+
+fn compact_manifest_once(
+    grid: &mut crate::grid::ExternalGrid,
+    storage: &mut dyn crate::storage::Storage,
+    manifest: &mut TxidManifest,
+    config: TxidLsmConfig,
+    release_addresses: &mut Vec<crate::grid::BlockAddress>,
+) -> Result<bool, TxidError> {
+    let source_level = if manifest.levels[0].len() >= config.l0_compaction_trigger {
+        0
+    } else {
+        let mut chosen = None;
+        for level in 1..TXID_LSM_LAST_LEVEL {
+            if manifest.level_keys(level) > config.level_keys_limit(level) {
+                chosen = Some(level);
+                break;
+            }
+        }
+        let Some(level) = chosen else {
+            return Ok(false);
+        };
+        level
+    };
+    let dest_level = source_level + 1;
+    assert!(dest_level < TXID_LSM_LEVELS);
+
+    let source_range = if source_level == 0 {
+        0..manifest.levels[0].len()
+    } else {
+        0..1
+    };
+    let mut min_key = manifest.levels[source_level][source_range.start].min_key;
+    let mut max_key = manifest.levels[source_level][source_range.start].max_key;
+    for meta in &manifest.levels[source_level][source_range.clone()] {
+        min_key = min_key.min(meta.min_key);
+        max_key = max_key.max(meta.max_key);
+    }
+
+    let dest_start = manifest.levels[dest_level]
+        .partition_point(|table| table.max_key.prefix() < min_key.prefix());
+    let mut dest_end = dest_start;
+    while dest_end < manifest.levels[dest_level].len()
+        && manifest.levels[dest_level][dest_end].min_key <= max_key
+    {
+        dest_end += 1;
+    }
+
+    let mut merged = Vec::new();
+    {
+        let reader = grid.as_reader(storage);
+        for meta in &manifest.levels[source_level][source_range.clone()] {
+            let (keys, blocks) = read_table_keys_and_blocks(&reader, meta)?;
+            merged.extend_from_slice(&keys);
+            release_addresses.extend_from_slice(&blocks);
+        }
+        for meta in &manifest.levels[dest_level][dest_start..dest_end] {
+            let (keys, blocks) = read_table_keys_and_blocks(&reader, meta)?;
+            merged.extend_from_slice(&keys);
+            release_addresses.extend_from_slice(&blocks);
+        }
+    }
+    assert!(!merged.is_empty());
+    merged.sort_unstable();
+    merged.dedup();
+
+    let key_batches = split_sorted_keys_for_tables(merged, config.target_table_keys);
+    let mut new_dest_tables = Vec::with_capacity(key_batches.len());
+    {
+        let mut writer = grid.as_writer(storage);
+        for batch in &key_batches {
+            let id = manifest.next_table_id;
+            manifest.next_table_id = id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+            let meta = write_table_to_grid(&mut writer, id, batch)?;
+            new_dest_tables.push(meta);
+        }
+    }
+
+    manifest.levels[source_level].drain(source_range);
+    manifest.levels[dest_level].splice(dest_start..dest_end, new_dest_tables);
+    for pair in manifest.levels[dest_level].windows(2) {
+        assert!(pair[0].max_key < pair[1].min_key);
+    }
+    Ok(true)
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PreparedTxidUpdate {
+    prepared_grid: crate::grid::PreparedGridCheckpoint,
+    next_manifest: TxidManifest,
+    new_manifest_blocks: Vec<crate::grid::BlockPointer>,
+}
+
+impl PreparedTxidUpdate {
+    pub(crate) fn grid_checkpoint(&self) -> &crate::grid::GridCheckpoint {
+        self.prepared_grid.checkpoint()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TxidLsm {
+    grid: crate::grid::ExternalGrid,
+    manifest: TxidManifest,
+    manifest_blocks: Vec<crate::grid::BlockPointer>,
+    config: TxidLsmConfig,
+    has_pending_checkpoint: bool,
+}
+
+impl TxidLsm {
+    pub(crate) fn new_empty(
+        file: crate::storage::FileId,
+        block_count_max: u64,
+        config: TxidLsmConfig,
+    ) -> TxidLsm {
+        assert!(config.is_valid());
+        assert!(block_count_max >= crate::grid::GRID_BLOCKS_MIN);
+        assert!(block_count_max <= crate::grid::GRID_BLOCKS_MAX);
+        assert!(
+            crate::grid::free_set_chunk_count(block_count_max) <= TXID_GRID_FREE_SET_POINTERS_MAX
+        );
+        TxidLsm {
+            grid: crate::grid::ExternalGrid::new_empty(file, block_count_max),
+            manifest: TxidManifest::empty(),
+            manifest_blocks: Vec::new(),
+            config,
+            has_pending_checkpoint: false,
+        }
+    }
+
+    pub(crate) fn open(
+        storage: &dyn crate::storage::Storage,
+        file: crate::storage::FileId,
+        checkpoint: &crate::grid::GridCheckpoint,
+        config: TxidLsmConfig,
+    ) -> Result<TxidLsm, TxidError> {
+        assert!(config.is_valid());
+        assert!(checkpoint.free_set_pointers.len() <= TXID_GRID_FREE_SET_POINTERS_MAX);
+        let grid = crate::grid::ExternalGrid::open(storage, file, checkpoint)?;
+        let (manifest, manifest_blocks) = load_manifest_from_grid(&grid.as_reader(storage))?;
+        assert_eq!(manifest.table_count() == 0, manifest_blocks.is_empty());
+        Ok(TxidLsm {
+            grid,
+            manifest,
+            manifest_blocks,
+            config,
+            has_pending_checkpoint: false,
+        })
+    }
+
+    pub(crate) fn needs_recovery(&self) -> bool {
+        self.grid.needs_recovery()
+    }
+
+    pub(crate) fn tx_num_bounds(&self) -> Option<(u64, u64)> {
+        let mut min_tx_num = u64::MAX;
+        let mut max_tx_num = 0u64;
+        let mut found = false;
+        for level in &self.manifest.levels {
+            for table in level {
+                min_tx_num = min_tx_num.min(table.min_tx_num);
+                max_tx_num = max_tx_num.max(table.max_tx_num);
+                found = true;
+            }
+        }
+        found.then_some((min_tx_num, max_tx_num))
+    }
+
+    pub(crate) fn mark_needs_recovery(&mut self) {
+        self.has_pending_checkpoint = false;
+        self.grid.mark_needs_recovery();
+    }
+
+    pub(crate) fn rollback_prepared(&mut self) {
+        if self.has_pending_checkpoint {
+            self.has_pending_checkpoint = false;
+            self.grid.rollback();
+        }
+    }
+
+    pub(crate) fn find_candidates(
+        &self,
+        storage: &dyn crate::storage::Storage,
+        prefix: [u8; TXID_PREFIX_BYTES],
+    ) -> Result<Vec<TxNum>, TxidError> {
+        if self.grid.needs_recovery() {
+            return Err(TxidError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            ));
+        }
+        let reader = self.grid.as_reader(storage);
+        let mut candidates = Vec::new();
+        for meta in &self.manifest.levels[0] {
+            find_prefix_in_table(&reader, meta, prefix, &mut candidates)?;
+        }
+        let low = TxidKey::prefix_min(prefix);
+        let high = TxidKey::prefix_max(prefix);
+        for level in &self.manifest.levels[1..] {
+            let start = level.partition_point(|table| table.max_key < low);
+            for meta in &level[start..] {
+                if meta.min_key > high {
+                    break;
+                }
+                find_prefix_in_overlapping_table(&reader, meta, prefix, &mut candidates)?;
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        Ok(candidates)
+    }
+
+    pub(crate) fn prepare_append(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        mut keys: Vec<TxidKey>,
+    ) -> Result<PreparedTxidUpdate, TxidError> {
+        if self.grid.needs_recovery() {
+            return Err(TxidError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            ));
+        }
+        assert!(!self.has_pending_checkpoint);
+        assert!(!keys.is_empty());
+        keys.sort_unstable();
+        keys.dedup();
+
+        let key_batches = split_sorted_keys_for_tables(keys, self.config.target_table_keys);
+        let mut next_manifest = self.manifest.clone();
+        let mut release_addresses = Vec::new();
+
+        let outcome = (|| -> Result<(crate::grid::BlockPointer, Vec<crate::grid::BlockPointer>), TxidError> {
+            {
+                let mut writer = self.grid.as_writer(storage);
+                for batch in &key_batches {
+                    let table_id = next_manifest.next_table_id;
+                    next_manifest.next_table_id =
+                        table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+                    let meta = write_table_to_grid(&mut writer, table_id, batch)?;
+                    next_manifest.levels[0].insert(0, meta);
+                }
+            }
+
+            for _ in 0..TXID_COMPACTION_STEPS_MAX {
+                if !compact_manifest_once(
+                    &mut self.grid,
+                    storage,
+                    &mut next_manifest,
+                    self.config,
+                    &mut release_addresses,
+                )? {
+                    break;
+                }
+            }
+
+            let manifest_payload = next_manifest.encode_payload()?;
+            let mut writer = self.grid.as_writer(storage);
+            write_manifest_to_grid(&mut writer, &manifest_payload)
+        })();
+
+        let (new_manifest_root, new_manifest_blocks) = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                self.grid.rollback();
+                return Err(error);
+            }
+        };
+
+        for old_ptr in &self.manifest_blocks {
+            release_addresses.push(old_ptr.address);
+        }
+        let mut seen_release = std::collections::BTreeSet::new();
+        for address in release_addresses {
+            if seen_release.insert(address) {
+                self.grid.release_block(address);
+            }
+        }
+
+        let prepared_grid = match self
+            .grid
+            .prepare_checkpoint(storage, Some(new_manifest_root))
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.grid.rollback();
+                return Err(TxidError::Checkpoint(error));
+            }
+        };
+        self.has_pending_checkpoint = true;
+        Ok(PreparedTxidUpdate {
+            prepared_grid,
+            next_manifest,
+            new_manifest_blocks,
+        })
+    }
+
+    pub(crate) fn prepare_rewind(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        target_tx_num: u64,
+    ) -> Result<PreparedTxidUpdate, TxidError> {
+        if self.grid.needs_recovery() {
+            return Err(TxidError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            ));
+        }
+        assert!(!self.has_pending_checkpoint);
+        assert!(target_tx_num <= TX_NUM_COUNT_MAX);
+
+        let mut next_manifest = TxidManifest {
+            next_table_id: self.manifest.next_table_id,
+            levels: std::array::from_fn(|_| Vec::new()),
+        };
+        let mut release_addresses = Vec::new();
+
+        let outcome = (|| -> Result<(Option<crate::grid::BlockPointer>, Vec<crate::grid::BlockPointer>), TxidError> {
+            for level_index in 0..TXID_LSM_LEVELS {
+                for table in &self.manifest.levels[level_index] {
+                    if table.max_tx_num < target_tx_num {
+                        next_manifest.levels[level_index].push(table.clone());
+                    } else if table.min_tx_num >= target_tx_num {
+                        let reader = self.grid.as_reader(storage);
+                        collect_table_block_addresses(&reader, table, &mut release_addresses)?;
+                    } else {
+                        let (keys, old_blocks) = {
+                            let reader = self.grid.as_reader(storage);
+                            read_table_keys_and_blocks(&reader, table)?
+                        };
+                        release_addresses.extend_from_slice(&old_blocks);
+                        let kept: Vec<TxidKey> = keys
+                            .into_iter()
+                            .filter(|key| key.tx_num().get() < target_tx_num)
+                            .collect();
+                        assert!(!kept.is_empty());
+                        let table_id = next_manifest.next_table_id;
+                        next_manifest.next_table_id =
+                            table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+                        let mut writer = self.grid.as_writer(storage);
+                        let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
+                        next_manifest.levels[level_index].push(rebuilt);
+                    }
+                }
+                assert!(
+                    level_index == 0
+                        || next_manifest.levels[level_index]
+                            .windows(2)
+                            .all(|pair| pair[0].max_key < pair[1].min_key)
+                );
+            }
+
+            if next_manifest.table_count() == 0 {
+                return Ok((None, Vec::new()));
+            }
+            let manifest_payload = next_manifest.encode_payload()?;
+            let mut writer = self.grid.as_writer(storage);
+            let (root, blocks) = write_manifest_to_grid(&mut writer, &manifest_payload)?;
+            Ok((Some(root), blocks))
+        })();
+
+        let (new_manifest_root, new_manifest_blocks) = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                self.grid.rollback();
+                return Err(error);
+            }
+        };
+
+        for old_ptr in &self.manifest_blocks {
+            release_addresses.push(old_ptr.address);
+        }
+        let mut seen_release = std::collections::BTreeSet::new();
+        for address in release_addresses {
+            if seen_release.insert(address) {
+                self.grid.release_block(address);
+            }
+        }
+
+        let prepared_grid = match self.grid.prepare_checkpoint(storage, new_manifest_root) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.grid.rollback();
+                return Err(TxidError::Checkpoint(error));
+            }
+        };
+        self.has_pending_checkpoint = true;
+        Ok(PreparedTxidUpdate {
+            prepared_grid,
+            next_manifest,
+            new_manifest_blocks,
+        })
+    }
+
+    pub(crate) fn finish_update(&mut self, prepared: PreparedTxidUpdate) {
+        assert!(self.has_pending_checkpoint);
+        self.has_pending_checkpoint = false;
+        self.grid.finish_checkpoint(prepared.prepared_grid);
+        self.manifest = prepared.next_manifest;
+        self.manifest_blocks = prepared.new_manifest_blocks;
+        assert_eq!(
+            self.manifest.table_count() == 0,
+            self.manifest_blocks.is_empty()
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_block_count(&self) -> u64 {
+        self.grid.free_set().allocated_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_block_count(
+        &self,
+        storage: &dyn crate::storage::Storage,
+    ) -> Result<u64, TxidError> {
+        let reader = self.grid.as_reader(storage);
+        let mut addresses = Vec::new();
+        for pointer in self.grid.free_set_pointers() {
+            addresses.push(pointer.address);
+        }
+        for pointer in &self.manifest_blocks {
+            addresses.push(pointer.address);
+        }
+        for level in &self.manifest.levels {
+            for table in level {
+                collect_table_block_addresses(&reader, table, &mut addresses)?;
+            }
+        }
+        let unique: std::collections::BTreeSet<_> = addresses.iter().copied().collect();
+        if unique.len() != addresses.len() {
+            return Err(TxidError::Corrupt(TxidCorruptReason::ManifestBlockLeak));
+        }
+        Ok(usize_to_u64(unique.len()))
+    }
+}
+
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) fn fuzz_codecs(data: &[u8]) {
+    if let Ok(keys) = decode_data_block(data) {
+        assert_eq!(encode_data_block(&keys), data);
+    }
+    if let Ok(index) = decode_index_block(data) {
+        assert_eq!(encode_index_block(&index), data);
+    }
+    let mut input = data;
+    if let Ok(raw) = decode_raw_table_meta(&mut input) {
+        let consumed = data.len() - input.len();
+        let filter = crate::utxo_forest::BinaryFuse8::build(&[raw.min_key.prefix_u64()])
+            .expect("single-key filter builds");
+        let meta = TxidTableMeta {
+            id: raw.id,
+            storage: raw.storage,
+            entry_count: raw.entry_count,
+            min_key: raw.min_key,
+            max_key: raw.max_key,
+            min_tx_num: raw.min_tx_num,
+            max_tx_num: raw.max_tx_num,
+            filter_len: raw.filter_len,
+            filter_blocks: raw.filter_blocks,
+            filter,
+        };
+        let mut reencoded = Vec::with_capacity(consumed);
+        meta.encode_record(&mut reencoded)
+            .expect("decoded table meta reencodes");
+        assert_eq!(reencoded.as_slice(), &data[..consumed]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serialize::Encode;
+
+    #[test]
+    fn txpos_delta_chunk_round_trips_single_and_multi_block_64_tx_chunks() {
+        let mut entries = Vec::with_capacity(TXPOS_CHUNK_TXS);
+        let mut height = 1u32;
+        let mut offset = 81u32;
+        for index in 0..TXPOS_CHUNK_TXS {
+            if index > 0 && index % 7 == 0 {
+                height += if index % 14 == 0 { 3 } else { 1 };
+                offset = 81 + (index as u32 % 3);
+            }
+            let len = 60 + ((index as u32) * 37) % 1500;
+            entries.push(TxPos {
+                block_height: height,
+                offset,
+                len,
+            });
+            offset += len;
+        }
+        let encoded = encode_txpos_chunk(&entries);
+        assert!(encoded.len() < entries.len() * 12);
+        assert!(encoded.len() <= TXPOS_CHUNK_BYTES_MAX);
+        assert_eq!(decode_txpos_chunk(&encoded), Ok(entries.clone()));
+
+        for partial_len in [1usize, 2, 17, 63] {
+            let partial = encode_txpos_chunk(&entries[..partial_len]);
+            assert_eq!(
+                decode_txpos_chunk(&partial),
+                Ok(entries[..partial_len].to_vec())
+            );
+        }
+
+        assert_eq!(decode_txpos_chunk(&[]), Err(TxposCodecError::Empty));
+        assert_eq!(
+            decode_txpos_chunk(&[0]),
+            Err(TxposCodecError::InvalidCount(0))
+        );
+        assert_eq!(
+            decode_txpos_chunk(&[65]),
+            Err(TxposCodecError::InvalidCount(65))
+        );
+        let mut truncated = encoded.clone();
+        truncated.pop();
+        assert_eq!(
+            decode_txpos_chunk(&truncated),
+            Err(TxposCodecError::UnexpectedEnd)
+        );
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_txpos_chunk(&trailing),
+            Err(TxposCodecError::TrailingBytes)
+        );
+
+        let non_canonical = vec![1, 0, 0, 0, 0, 81, 0, 0, 0, 0x80 | 60, 0x00];
+        assert_eq!(
+            decode_txpos_chunk(&non_canonical),
+            Err(TxposCodecError::NonCanonicalVarint)
+        );
+        let overflow = vec![1, 0, 0, 0, 0, 81, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x10];
+        assert_eq!(
+            decode_txpos_chunk(&overflow),
+            Err(TxposCodecError::VarintOverflow)
+        );
+
+        let invalid_offset = vec![1, 0, 0, 0, 0, 10, 0, 0, 0, 60];
+        assert_eq!(
+            decode_txpos_chunk(&invalid_offset),
+            Err(TxposCodecError::InvalidEntry)
+        );
+        let invalid_len = vec![1, 0, 0, 0, 0, 81, 0, 0, 0, (TX_LEN_MIN - 1) as u8];
+        assert_eq!(
+            decode_txpos_chunk(&invalid_len),
+            Err(TxposCodecError::InvalidEntry)
+        );
+    }
+
+    #[test]
+    fn tx_spans_from_raw_block_matches_genesis_and_multi_tx_block() {
+        let genesis = crate::chainparams::Network::Regtest.genesis_block_bytes();
+        let spans = tx_spans_from_raw_block(&genesis).unwrap();
+        assert_eq!(spans.len(), 1);
+        let (offset, len) = spans[0];
+        let tx_bytes = &genesis[u32_to_usize(offset)..u32_to_usize(offset + len)];
+        let mut slice = tx_bytes;
+        let tx = crate::transaction::Transaction::decode(&mut slice).unwrap();
+        assert!(slice.is_empty());
+        assert_eq!(
+            *tx.txid().as_byte_array(),
+            crate::chainparams::Network::Regtest.genesis().merkle_root
+        );
+
+        let mut two_tx_block = genesis[..80].to_vec();
+        two_tx_block.push(2);
+        two_tx_block.extend_from_slice(tx_bytes);
+        two_tx_block.extend_from_slice(tx_bytes);
+        let two_spans = tx_spans_from_raw_block(&two_tx_block).unwrap();
+        assert_eq!(two_spans, vec![(81, len), (81 + len, len)]);
+
+        let mut bad = genesis.clone();
+        bad.push(0);
+        assert_eq!(tx_spans_from_raw_block(&bad), None);
+        assert_eq!(tx_spans_from_raw_block(&genesis[..80]), None);
+    }
+
+    #[test]
+    fn txid_lsm_append_compact_lookup_prefix_collisions_across_blocks_and_rewind_without_leaks() {
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let file = crate::storage::FileId::UtxoGrid;
+        let config = TxidLsmConfig {
+            l0_compaction_trigger: 3,
+            target_table_keys: 6000,
+        };
+        let mut lsm = TxidLsm::new_empty(file, 256, config);
+
+        let shared_prefix = 5034u64.to_be_bytes();
+        let mut batch1 = Vec::new();
+        for index in 0..5040u64 {
+            let prefix = if index == 5034 || index == 5035 {
+                shared_prefix
+            } else {
+                index.to_be_bytes()
+            };
+            batch1.push(TxidKey::new(prefix, TxNum::new(index).unwrap()));
+        }
+        let prep1 = lsm.prepare_append(&mut storage, batch1).unwrap();
+        let cp1 = prep1.grid_checkpoint().clone();
+        lsm.finish_update(prep1);
+        assert_eq!(
+            lsm.allocated_block_count(),
+            lsm.live_block_count(&storage).unwrap()
+        );
+
+        let reopened = TxidLsm::open(&storage, file, &cp1, config).unwrap();
+        assert_eq!(
+            reopened.find_candidates(&storage, shared_prefix).unwrap(),
+            vec![TxNum::new(5034).unwrap(), TxNum::new(5035).unwrap()]
+        );
+        assert_eq!(
+            reopened.find_candidates(&storage, [0xfe; 8]).unwrap(),
+            Vec::new()
+        );
+
+        let split_prefix = 5999u64.to_be_bytes();
+        for round in 0..3u64 {
+            let mut batch = Vec::new();
+            let base = 5040 + round * 500;
+            for offset in 0..500u64 {
+                let tx_num = base + offset;
+                let prefix = if offset == 0 {
+                    shared_prefix
+                } else if tx_num == 5999 || tx_num == 6000 {
+                    split_prefix
+                } else {
+                    tx_num.to_be_bytes()
+                };
+                batch.push(TxidKey::new(prefix, TxNum::new(tx_num).unwrap()));
+            }
+            let prep = lsm.prepare_append(&mut storage, batch).unwrap();
+            lsm.finish_update(prep);
+            assert_eq!(
+                lsm.allocated_block_count(),
+                lsm.live_block_count(&storage).unwrap()
+            );
+        }
+
+        assert_eq!(
+            lsm.find_candidates(&storage, shared_prefix).unwrap(),
+            vec![
+                TxNum::new(5034).unwrap(),
+                TxNum::new(5035).unwrap(),
+                TxNum::new(5040).unwrap(),
+                TxNum::new(5540).unwrap(),
+                TxNum::new(6040).unwrap(),
+            ]
+        );
+        assert_eq!(
+            lsm.find_candidates(&storage, split_prefix).unwrap(),
+            vec![TxNum::new(5999).unwrap(), TxNum::new(6000).unwrap()]
+        );
+
+        let prep_rewind = lsm.prepare_rewind(&mut storage, 5600).unwrap();
+        let cp_rewind = prep_rewind.grid_checkpoint().clone();
+        lsm.finish_update(prep_rewind);
+        assert_eq!(
+            lsm.allocated_block_count(),
+            lsm.live_block_count(&storage).unwrap()
+        );
+        let reopened_rewind = TxidLsm::open(&storage, file, &cp_rewind, config).unwrap();
+        assert_eq!(
+            reopened_rewind
+                .find_candidates(&storage, shared_prefix)
+                .unwrap(),
+            vec![
+                TxNum::new(5034).unwrap(),
+                TxNum::new(5035).unwrap(),
+                TxNum::new(5040).unwrap(),
+                TxNum::new(5540).unwrap(),
+            ]
+        );
+        assert_eq!(
+            reopened_rewind
+                .find_candidates(&storage, split_prefix)
+                .unwrap(),
+            Vec::new()
+        );
+
+        let prep_zero = lsm.prepare_rewind(&mut storage, 0).unwrap();
+        let cp_zero = prep_zero.grid_checkpoint().clone();
+        lsm.finish_update(prep_zero);
+        assert_eq!(cp_zero.user_root, None);
+        assert_eq!(
+            lsm.allocated_block_count(),
+            lsm.live_block_count(&storage).unwrap()
+        );
+        let reopened_zero = TxidLsm::open(&storage, file, &cp_zero, config).unwrap();
+        assert_eq!(
+            reopened_zero
+                .find_candidates(&storage, shared_prefix)
+                .unwrap(),
+            Vec::new()
+        );
+
+        let mut raw_key = Vec::new();
+        TxidKey::new(shared_prefix, TxNum::new(42).unwrap())
+            .as_bytes()
+            .encode(&mut raw_key);
+        assert_eq!(raw_key.len(), 13);
+    }
+
+    struct FakeGrid {
+        next_addr: u64,
+        user_root: Option<crate::grid::BlockPointer>,
+        blocks: std::collections::BTreeMap<u64, (crate::grid::UserBlockKind, Vec<u8>)>,
+        reads: std::cell::RefCell<Vec<u64>>,
+        free_set: crate::grid::FreeSet,
+    }
+
+    impl FakeGrid {
+        fn new() -> Self {
+            Self {
+                next_addr: 1,
+                user_root: None,
+                blocks: std::collections::BTreeMap::new(),
+                reads: std::cell::RefCell::new(Vec::new()),
+                free_set: crate::grid::FreeSet::new(64),
+            }
+        }
+
+        fn put(
+            &mut self,
+            kind: crate::grid::UserBlockKind,
+            payload: Vec<u8>,
+        ) -> crate::grid::BlockPointer {
+            let addr = crate::grid::BlockAddress::new(self.next_addr).unwrap();
+            self.next_addr += 1;
+            let mut checksum = [0u8; 32];
+            checksum[0..8].copy_from_slice(&addr.get().to_le_bytes());
+            self.blocks.insert(addr.get(), (kind, payload));
+            crate::grid::BlockPointer {
+                address: addr,
+                checksum,
+            }
+        }
+
+        fn replace_payload(&mut self, ptr: crate::grid::BlockPointer, payload: Vec<u8>) {
+            let entry = self.blocks.get_mut(&ptr.address.get()).unwrap();
+            entry.1 = payload;
+        }
+
+        fn read_count(&self) -> usize {
+            self.reads.borrow().len()
+        }
+
+        fn clear_reads(&self) {
+            self.reads.borrow_mut().clear();
+        }
+    }
+
+    impl GridWriter for FakeGrid {
+        fn write_block(
+            &mut self,
+            kind: crate::grid::UserBlockKind,
+            payload: &[u8],
+        ) -> Result<crate::grid::BlockPointer, crate::grid::GridWriteError> {
+            Ok(self.put(kind, payload.to_vec()))
+        }
+    }
+
+    impl GridReader for FakeGrid {
+        fn user_root(&self) -> Option<crate::grid::BlockPointer> {
+            self.user_root
+        }
+
+        fn read_user_block(
+            &self,
+            pointer: crate::grid::BlockPointer,
+        ) -> Result<(crate::grid::UserBlockKind, Vec<u8>), crate::grid::GridError> {
+            self.reads.borrow_mut().push(pointer.address.get());
+            self.blocks
+                .get(&pointer.address.get())
+                .cloned()
+                .ok_or(crate::grid::GridError::Corrupt(
+                    crate::grid::GridCorruptReason::AddressOutOfBounds,
+                ))
+        }
+
+        fn read_block(
+            &self,
+            pointer: crate::grid::BlockPointer,
+            expected_kind: crate::grid::UserBlockKind,
+        ) -> Result<Vec<u8>, crate::grid::GridError> {
+            let (kind, payload) = self.read_user_block(pointer)?;
+            if kind != expected_kind {
+                return Err(crate::grid::GridError::Corrupt(
+                    crate::grid::GridCorruptReason::BlockKindMismatch,
+                ));
+            }
+            Ok(payload)
+        }
+
+        fn free_set(&self) -> &crate::grid::FreeSet {
+            &self.free_set
+        }
+
+        fn free_set_pointers(&self) -> &[crate::grid::BlockPointer] {
+            &[]
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingStorage {
+        fn new(inner: crate::storage::test_support::SharedSimStorage) -> Self {
+            Self {
+                inner,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn take_reads(&self) -> usize {
+            self.reads.swap(0, std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::storage::Storage for CountingStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+    }
+
+    fn key(prefix_num: u64, tx_num: u64) -> TxidKey {
+        TxidKey::new(prefix_num.to_be_bytes(), TxNum::new(tx_num).unwrap())
+    }
+
+    #[test]
+    fn txindex_varint_spans_and_table_manifest_codec_validation() {
+        let mut enc_max = Vec::new();
+        encode_varint_u32(u32::MAX, &mut enc_max);
+        assert_eq!(enc_max, vec![0xff, 0xff, 0xff, 0xff, 0x0f]);
+        let mut slice = enc_max.as_slice();
+        assert_eq!(decode_varint_u32(&mut slice), Ok(u32::MAX));
+        assert!(slice.is_empty());
+
+        let mut overflow = [0xffu8, 0xff, 0xff, 0xff, 0x10].as_slice();
+        assert_eq!(
+            decode_varint_u32(&mut overflow),
+            Err(TxposCodecError::VarintOverflow)
+        );
+
+        let min_valid = TxPos {
+            block_height: 0,
+            offset: TX_OFFSET_MIN,
+            len: TX_LEN_MIN,
+        };
+        assert!(min_valid.is_valid());
+        assert!(
+            !TxPos {
+                block_height: 0,
+                offset: TX_OFFSET_MIN - 1,
+                len: TX_LEN_MIN,
+            }
+            .is_valid()
+        );
+
+        let mut minimal_block = vec![0u8; crate::block::BLOCK_HEADER_SIZE];
+        minimal_block.push(1);
+        minimal_block.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            tx_spans_from_raw_block(&minimal_block),
+            Some(vec![(81, 10)])
+        );
+
+        let mut zero_tx_block = vec![0u8; crate::block::BLOCK_HEADER_SIZE];
+        zero_tx_block.push(0);
+        assert_eq!(tx_spans_from_raw_block(&zero_tx_block), None);
+
+        let mut too_many_tx_block = vec![0u8; crate::block::BLOCK_HEADER_SIZE];
+        too_many_tx_block.push(2);
+        too_many_tx_block.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(tx_spans_from_raw_block(&too_many_tx_block), None);
+
+        let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
+        assert_eq!(tx_spans_from_raw_block(&oversized), None);
+
+        let mut exact_max_block = vec![0u8; crate::block::BLOCK_HEADER_SIZE];
+        exact_max_block.push(1);
+        exact_max_block.extend_from_slice(&1i32.to_le_bytes());
+        exact_max_block.push(1);
+        exact_max_block.extend_from_slice(&[0u8; 32]);
+        exact_max_block.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        exact_max_block.push(0);
+        exact_max_block.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        let out_count: u16 = 400;
+        exact_max_block.push(0xfd);
+        exact_max_block.extend_from_slice(&out_count.to_le_bytes());
+        let fixed_overhead = exact_max_block.len() + 4;
+        let per_out_overhead = 8 + 3;
+        let total_scripts = crate::transaction::BLOCK_WEIGHT_MAX
+            - fixed_overhead
+            - usize::from(out_count) * per_out_overhead;
+        let base_script = total_scripts / usize::from(out_count);
+        let extra = total_scripts % usize::from(out_count);
+        for i in 0..usize::from(out_count) {
+            let slen = base_script + usize::from(i < extra);
+            exact_max_block.extend_from_slice(&0u64.to_le_bytes());
+            exact_max_block.push(0xfd);
+            exact_max_block.extend_from_slice(&(slen as u16).to_le_bytes());
+            exact_max_block.resize(exact_max_block.len() + slen, 0x6a);
+        }
+        exact_max_block.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(exact_max_block.len(), crate::transaction::BLOCK_WEIGHT_MAX);
+        assert_eq!(
+            tx_spans_from_raw_block(&exact_max_block),
+            Some(vec![(
+                81,
+                (crate::transaction::BLOCK_WEIGHT_MAX - 81) as u32
+            )])
+        );
+
+        assert!(TxidLsmConfig::DEFAULT.is_valid());
+        assert!(
+            !TxidLsmConfig {
+                target_table_keys: 0,
+                l0_compaction_trigger: 2,
+            }
+            .is_valid()
+        );
+        assert!(
+            !TxidLsmConfig {
+                target_table_keys: TXID_TABLE_KEYS_MAX + 1,
+                l0_compaction_trigger: 2,
+            }
+            .is_valid()
+        );
+        assert!(
+            !TxidLsmConfig {
+                target_table_keys: 1,
+                l0_compaction_trigger: 1,
+            }
+            .is_valid()
+        );
+        let small_cfg = TxidLsmConfig {
+            target_table_keys: 4,
+            l0_compaction_trigger: 2,
+        };
+        assert_eq!(small_cfg.level_keys_limit(1), 8);
+        assert_eq!(small_cfg.level_keys_limit(2), 80);
+
+        let valid_data = encode_data_block(&[key(1, 1), key(2, 2)]);
+        assert_eq!(
+            decode_data_block(&valid_data),
+            Ok(vec![key(1, 1), key(2, 2)])
+        );
+        assert_eq!(
+            decode_data_block(&valid_data[..4]),
+            Err(TxidCorruptReason::DataBlockHeader)
+        );
+        let mut bad_magic = valid_data.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            decode_data_block(&bad_magic),
+            Err(TxidCorruptReason::DataBlockHeader)
+        );
+        let mut bad_ver = valid_data.clone();
+        bad_ver[4] ^= 1;
+        assert_eq!(
+            decode_data_block(&bad_ver),
+            Err(TxidCorruptReason::DataBlockHeader)
+        );
+        let mut zero_count = vec![0u8; TXID_DATA_HEADER_SIZE];
+        zero_count[0..4].copy_from_slice(&TXID_DATA_MAGIC);
+        zero_count[4..8].copy_from_slice(&TXID_GRID_VERSION.to_le_bytes());
+        assert_eq!(
+            decode_data_block(&zero_count),
+            Err(TxidCorruptReason::DataBlockHeader)
+        );
+        let mut huge_count = vec![0u8; TXID_DATA_HEADER_SIZE];
+        huge_count[0..4].copy_from_slice(&TXID_DATA_MAGIC);
+        huge_count[4..8].copy_from_slice(&TXID_GRID_VERSION.to_le_bytes());
+        huge_count[8..12].copy_from_slice(&((TXID_DATA_KEYS_MAX as u32) + 1).to_le_bytes());
+        assert_eq!(
+            decode_data_block(&huge_count),
+            Err(TxidCorruptReason::DataBlockHeader)
+        );
+        let mut short_body = valid_data.clone();
+        short_body.pop();
+        assert_eq!(
+            decode_data_block(&short_body),
+            Err(TxidCorruptReason::DataBlockHeader)
+        );
+        let mut unsorted_data = valid_data.clone();
+        unsorted_data[TXID_DATA_HEADER_SIZE..TXID_DATA_HEADER_SIZE + TXID_KEY_BYTES]
+            .copy_from_slice(key(5, 5).as_bytes());
+        assert_eq!(
+            decode_data_block(&unsorted_data),
+            Err(TxidCorruptReason::DataBlockOrder)
+        );
+
+        let ptr1 = crate::grid::BlockPointer {
+            address: crate::grid::BlockAddress::new(1).unwrap(),
+            checksum: [1; 32],
+        };
+        let ptr2 = crate::grid::BlockPointer {
+            address: crate::grid::BlockAddress::new(2).unwrap(),
+            checksum: [2; 32],
+        };
+        let exact_index = TxidIndexBlock {
+            entry_count: 2,
+            max_key: key(20, 2),
+            chunks: vec![
+                TxidIndexEntry {
+                    first_key: key(10, 1),
+                    pointer: ptr1,
+                },
+                TxidIndexEntry {
+                    first_key: key(20, 2),
+                    pointer: ptr2,
+                },
+            ],
+        };
+        let encoded_index = encode_index_block(&exact_index);
+        assert_eq!(decode_index_block(&encoded_index), Ok(exact_index));
+        let mut idx_bad_chunks = encoded_index.clone();
+        idx_bad_chunks[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            decode_index_block(&idx_bad_chunks),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+        let mut idx_low_entries = encoded_index.clone();
+        idx_low_entries[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            decode_index_block(&idx_low_entries),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+        let mut idx_short = encoded_index.clone();
+        idx_short.pop();
+        assert_eq!(
+            decode_index_block(&idx_short),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+        let mut idx_past_max = encoded_index.clone();
+        idx_past_max[16..16 + TXID_KEY_BYTES].copy_from_slice(key(19, 2).as_bytes());
+        assert_eq!(
+            decode_index_block(&idx_past_max),
+            Err(TxidCorruptReason::IndexBlockOrder)
+        );
+
+        let mut grid = FakeGrid::new();
+        let f_ptr = grid.put(crate::grid::UserBlockKind::Filter, vec![0u8; 20]);
+        assert!(matches!(
+            read_filter_from_grid(&grid, 21, &[f_ptr]),
+            Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
+        ));
+        assert!(matches!(
+            read_filter_from_grid(&grid, 15, &[f_ptr]),
+            Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
+        ));
+
+        let big_filter_keys: Vec<u64> = (1..=60_000u64).collect();
+        let big_filter = crate::utxo_forest::BinaryFuse8::build(&big_filter_keys).unwrap();
+        let (big_filter_len, big_filter_blocks) =
+            write_filter_to_grid(&mut grid, &big_filter).unwrap();
+        assert!(big_filter_blocks.len() >= 2);
+        let decoded_big_filter =
+            read_filter_from_grid(&grid, big_filter_len, &big_filter_blocks).unwrap();
+        assert!(decoded_big_filter.contains(1));
+        assert!(decoded_big_filter.contains(60_000));
+        let orig_f0 = grid
+            .blocks
+            .get(&big_filter_blocks[0].address.get())
+            .unwrap()
+            .1
+            .clone();
+        grid.replace_payload(big_filter_blocks[0], orig_f0[..orig_f0.len() - 1].to_vec());
+        assert!(matches!(
+            read_filter_from_grid(&grid, big_filter_len, &big_filter_blocks),
+            Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
+        ));
+        grid.replace_payload(big_filter_blocks[0], orig_f0);
+
+        let filter = crate::utxo_forest::BinaryFuse8::build(&[1u64, 2u64]).unwrap();
+        let (filter_len, filter_blocks) = write_filter_to_grid(&mut grid, &filter).unwrap();
+        let single_meta = TxidTableMeta {
+            id: 0,
+            storage: TxidTableStorage::SingleBlock { root: ptr1 },
+            entry_count: std::num::NonZeroU32::new(1).unwrap(),
+            min_key: key(10, 5),
+            max_key: key(10, 5),
+            min_tx_num: 5,
+            max_tx_num: 5,
+            filter_len,
+            filter_blocks: filter_blocks.clone(),
+            filter: filter.clone(),
+        };
+        let mut single_bytes = Vec::new();
+        single_meta.encode_record(&mut single_bytes).unwrap();
+        assert!(decode_raw_table_meta(&mut single_bytes.as_slice()).is_ok());
+
+        let indexed_meta = TxidTableMeta {
+            id: 1,
+            storage: TxidTableStorage::Indexed {
+                index_root: ptr1,
+                data_block_count: 2,
+            },
+            entry_count: std::num::NonZeroU32::new(2).unwrap(),
+            min_key: key(10, 5),
+            max_key: key(20, 6),
+            min_tx_num: 5,
+            max_tx_num: 6,
+            filter_len,
+            filter_blocks: filter_blocks.clone(),
+            filter: filter.clone(),
+        };
+        let mut indexed_bytes = Vec::new();
+        indexed_meta.encode_record(&mut indexed_bytes).unwrap();
+        assert!(decode_raw_table_meta(&mut indexed_bytes.as_slice()).is_ok());
+
+        let mut bad_cases: Vec<Vec<u8>> = Vec::new();
+        let mut m = indexed_bytes.clone();
+        m[48] = 2;
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[49..53].copy_from_slice(&1u32.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[53..57].copy_from_slice(&1u32.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = single_bytes.clone();
+        m[49..53].copy_from_slice(&2u32.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = single_bytes.clone();
+        m[53..57].copy_from_slice(&0u32.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = single_bytes.clone();
+        m[53..57].copy_from_slice(&((TXID_DATA_KEYS_MAX as u32) + 1).to_le_bytes());
+        bad_cases.push(m);
+        let mut m = single_bytes.clone();
+        m[70..83].copy_from_slice(key(11, 5).as_bytes());
+        bad_cases.push(m);
+        let mut m = single_bytes.clone();
+        m[91..99].copy_from_slice(&6u64.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = single_bytes.clone();
+        m[83..91].copy_from_slice(&4u64.to_le_bytes());
+        m[91..99].copy_from_slice(&4u64.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[70..83].copy_from_slice(key(10, 5).as_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[70..83].copy_from_slice(key(20, 5).as_bytes());
+        m[91..99].copy_from_slice(&5u64.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[91..99].copy_from_slice(&(TX_NUM_MAX + 1).to_le_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[57..70].copy_from_slice(key(10, 4).as_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[57..70].copy_from_slice(key(10, 7).as_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[70..83].copy_from_slice(key(20, 4).as_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[70..83].copy_from_slice(key(20, 7).as_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[99..103].copy_from_slice(&15u32.to_le_bytes());
+        bad_cases.push(m);
+        let mut m = indexed_bytes.clone();
+        m[103..107].copy_from_slice(&2u32.to_le_bytes());
+        bad_cases.push(m);
+        for (idx, case) in bad_cases.iter().enumerate() {
+            assert_eq!(
+                decode_raw_table_meta(&mut case.as_slice()).err(),
+                Some(TxidCorruptReason::ManifestTableMeta),
+                "bad_cases[{idx}]"
+            );
+        }
+
+        let big_payload: Vec<u8> = (0..(crate::grid::BLOCK_PAYLOAD_MAX * 2 + 500))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let (chunked_root, chunked_blocks) =
+            write_manifest_to_grid(&mut grid, &big_payload).unwrap();
+        assert_eq!(chunked_blocks.len(), 4);
+        let (read_payload, read_blocks) =
+            read_manifest_payload_from_grid(&grid, chunked_root).unwrap();
+        assert_eq!(read_payload, big_payload);
+        assert_eq!(read_blocks, chunked_blocks);
+
+        let two_chunk_payload = vec![0xab; crate::grid::BLOCK_PAYLOAD_MAX + 10];
+        let (two_root, two_blocks) = write_manifest_to_grid(&mut grid, &two_chunk_payload).unwrap();
+        assert_eq!(two_blocks.len(), 3);
+        let mut two_root_small_len = grid.blocks.get(&two_root.address.get()).unwrap().1.clone();
+        two_root_small_len[12..16]
+            .copy_from_slice(&(crate::grid::BLOCK_PAYLOAD_MAX as u32).to_le_bytes());
+        let bad_two_root = grid.put(crate::grid::UserBlockKind::Manifest, two_root_small_len);
+        let orig_two_c1_for_small = grid
+            .blocks
+            .get(&two_blocks[1].address.get())
+            .unwrap()
+            .1
+            .clone();
+        let exact_small_c1 = orig_two_c1_for_small[..orig_two_c1_for_small.len() - 10].to_vec();
+        grid.replace_payload(two_blocks[1], exact_small_c1);
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, bad_two_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        grid.replace_payload(two_blocks[1], orig_two_c1_for_small);
+
+        let mut two_c0 = grid
+            .blocks
+            .get(&two_blocks[0].address.get())
+            .unwrap()
+            .1
+            .clone();
+        let mut two_c1 = grid
+            .blocks
+            .get(&two_blocks[1].address.get())
+            .unwrap()
+            .1
+            .clone();
+        let orig_two_c0 = two_c0.clone();
+        let orig_two_c1 = two_c1.clone();
+        two_c0.pop();
+        two_c1.push(0xcd);
+        grid.replace_payload(two_blocks[0], two_c0);
+        grid.replace_payload(two_blocks[1], two_c1);
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, two_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        grid.replace_payload(two_blocks[0], orig_two_c0);
+        grid.replace_payload(two_blocks[1], orig_two_c1);
+
+        let short_3 = grid.put(crate::grid::UserBlockKind::Manifest, vec![0u8; 3]);
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, short_3),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        let exact_4 = grid.put(
+            crate::grid::UserBlockKind::Manifest,
+            TXID_MANIFEST_MAGIC.to_vec(),
+        );
+        assert_eq!(
+            read_manifest_payload_from_grid(&grid, exact_4).unwrap(),
+            (TXID_MANIFEST_MAGIC.to_vec(), vec![exact_4])
+        );
+        let bad_4 = grid.put(crate::grid::UserBlockKind::Manifest, b"XXXX".to_vec());
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, bad_4),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+
+        let valid_root_bytes = grid
+            .blocks
+            .get(&chunked_root.address.get())
+            .unwrap()
+            .1
+            .clone();
+        type RootMutator<'a> = Box<dyn Fn(&mut Vec<u8>) + 'a>;
+        let corrupt_root_mutations: Vec<RootMutator<'_>> = vec![
+            Box::new(|b| b[4..8].copy_from_slice(&99u32.to_le_bytes())),
+            Box::new(|b| b[16..20].copy_from_slice(&1u32.to_le_bytes())),
+            Box::new(|b| b[8..12].copy_from_slice(&1u32.to_le_bytes())),
+            Box::new(|b| {
+                b[12..16].copy_from_slice(&(crate::grid::BLOCK_PAYLOAD_MAX as u32).to_le_bytes())
+            }),
+            Box::new(|b| {
+                b.pop();
+            }),
+            Box::new(|b| {
+                b[12..16].copy_from_slice(&((big_payload.len() - 1) as u32).to_le_bytes());
+            }),
+            Box::new(|b| {
+                b[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+            }),
+            Box::new(|b| {
+                b[12..16].copy_from_slice(
+                    &((TXID_MANIFEST_CHUNK_DATA_MAX * 3 + 1) as u32).to_le_bytes(),
+                );
+            }),
+        ];
+        for (idx, mutate) in corrupt_root_mutations.iter().enumerate() {
+            let mut mutated = valid_root_bytes.clone();
+            mutate(&mut mutated);
+            let bad_root = grid.put(crate::grid::UserBlockKind::Manifest, mutated);
+            assert!(
+                matches!(
+                    read_manifest_payload_from_grid(&grid, bad_root),
+                    Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+                ),
+                "corrupt_root_mutations[{idx}]"
+            );
+        }
+
+        let mut huge_len_root_bytes = valid_root_bytes.clone();
+        huge_len_root_bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let huge_len_root = grid.put(crate::grid::UserBlockKind::Manifest, huge_len_root_bytes);
+        grid.clear_reads();
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, huge_len_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        assert_eq!(grid.read_count(), 1);
+
+        let mut short_len_root_bytes = valid_root_bytes.clone();
+        short_len_root_bytes[12..16]
+            .copy_from_slice(&((TXID_MANIFEST_CHUNK_DATA_MAX * 2) as u32).to_le_bytes());
+        let short_len_root = grid.put(crate::grid::UserBlockKind::Manifest, short_len_root_bytes);
+        grid.clear_reads();
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, short_len_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        assert_eq!(grid.read_count(), 1);
+
+        let mut empty_last_root_bytes = valid_root_bytes.clone();
+        empty_last_root_bytes[12..16]
+            .copy_from_slice(&((TXID_MANIFEST_CHUNK_DATA_MAX * 2) as u32).to_le_bytes());
+        let empty_last_root = grid.put(crate::grid::UserBlockKind::Manifest, empty_last_root_bytes);
+        let last_chunk_ptr = chunked_blocks[2];
+        let orig_last = grid
+            .blocks
+            .get(&last_chunk_ptr.address.get())
+            .unwrap()
+            .1
+            .clone();
+        grid.replace_payload(
+            last_chunk_ptr,
+            orig_last[..TXID_MANIFEST_CHUNK_HEADER_SIZE].to_vec(),
+        );
+        assert!(matches!(
+            read_manifest_payload_from_grid(&grid, empty_last_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+        grid.replace_payload(last_chunk_ptr, orig_last.clone());
+
+        let first_chunk_ptr = chunked_blocks[0];
+        let orig_first = grid
+            .blocks
+            .get(&first_chunk_ptr.address.get())
+            .unwrap()
+            .1
+            .clone();
+        let chunk_mutations: Vec<(crate::grid::BlockPointer, Vec<u8>)> = vec![
+            (first_chunk_ptr, {
+                let mut c = orig_first.clone();
+                c[0] ^= 1;
+                c
+            }),
+            (first_chunk_ptr, {
+                let mut c = orig_first.clone();
+                c[4] ^= 1;
+                c
+            }),
+            (first_chunk_ptr, {
+                let mut c = orig_first.clone();
+                c[8..12].copy_from_slice(&1u32.to_le_bytes());
+                c
+            }),
+            (first_chunk_ptr, {
+                let mut c = orig_first.clone();
+                c[12..16].copy_from_slice(&2u32.to_le_bytes());
+                c
+            }),
+            (first_chunk_ptr, orig_first[..orig_first.len() - 1].to_vec()),
+            (
+                last_chunk_ptr,
+                orig_last[..TXID_MANIFEST_CHUNK_HEADER_SIZE].to_vec(),
+            ),
+        ];
+        for (idx, (ptr, bad_chunk)) in chunk_mutations.into_iter().enumerate() {
+            grid.replace_payload(ptr, bad_chunk);
+            assert!(
+                matches!(
+                    read_manifest_payload_from_grid(&grid, chunked_root),
+                    Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+                ),
+                "chunk_mutations[{idx}]"
+            );
+            grid.replace_payload(first_chunk_ptr, orig_first.clone());
+            grid.replace_payload(last_chunk_ptr, orig_last.clone());
+        }
+
+        let mut manifest = TxidManifest::empty();
+        manifest.next_table_id = 2;
+        manifest.levels[0].push(single_meta.clone());
+        let valid_manifest_bytes = manifest.encode_payload().unwrap();
+        let m_root = grid.put(
+            crate::grid::UserBlockKind::Manifest,
+            valid_manifest_bytes.clone(),
+        );
+        grid.user_root = Some(m_root);
+        assert!(load_manifest_from_grid(&grid).is_ok());
+
+        let empty_manifest_bytes = TxidManifest::empty().encode_payload().unwrap();
+        grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, empty_manifest_bytes));
+        assert!(matches!(
+            load_manifest_from_grid(&grid),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+
+        let mut bad_m_ver = valid_manifest_bytes.clone();
+        bad_m_ver[4] ^= 1;
+        grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, bad_m_ver));
+        assert!(matches!(
+            load_manifest_from_grid(&grid),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+
+        let mut bad_m_levels = valid_manifest_bytes.clone();
+        bad_m_levels[16..20].copy_from_slice(&3u32.to_le_bytes());
+        grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, bad_m_levels));
+        assert!(matches!(
+            load_manifest_from_grid(&grid),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        ));
+
+        let mut bad_m_id = valid_manifest_bytes.clone();
+        bad_m_id[8..16].copy_from_slice(&0u64.to_le_bytes());
+        grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, bad_m_id));
+        assert!(matches!(
+            load_manifest_from_grid(&grid),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestTableMeta))
+        ));
+
+        let mut dup_manifest = TxidManifest::empty();
+        dup_manifest.next_table_id = 2;
+        dup_manifest.levels[0].push(single_meta.clone());
+        dup_manifest.levels[0].push(single_meta.clone());
+        let dup_bytes = dup_manifest.encode_payload().unwrap();
+        grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, dup_bytes));
+        assert!(matches!(
+            load_manifest_from_grid(&grid),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestTableMeta))
+        ));
+
+        let mut raw_l1_unsorted = Vec::new();
+        raw_l1_unsorted.extend_from_slice(&TXID_MANIFEST_MAGIC);
+        TXID_GRID_VERSION.encode(&mut raw_l1_unsorted);
+        3u64.encode(&mut raw_l1_unsorted);
+        usize_to_u32(TXID_LSM_LEVELS).encode(&mut raw_l1_unsorted);
+        0u32.encode(&mut raw_l1_unsorted);
+        2u32.encode(&mut raw_l1_unsorted);
+        let mut second_l1 = single_meta.clone();
+        second_l1.id = 1;
+        single_meta.encode_record(&mut raw_l1_unsorted).unwrap();
+        second_l1.encode_record(&mut raw_l1_unsorted).unwrap();
+        for _ in 2..TXID_LSM_LEVELS {
+            0u32.encode(&mut raw_l1_unsorted);
+        }
+        grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, raw_l1_unsorted));
+        assert!(matches!(
+            load_manifest_from_grid(&grid),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestLevelOrder))
+        ));
+
+        let d1 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(10, 1), key(15, 2)]),
+        );
+        let d2 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[
+                TxidKey::new(20u64.to_be_bytes(), TxNum::new(TX_NUM_MAX).unwrap()),
+                key(25, 4),
+            ]),
+        );
+        let d3 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(30, 5), key(40, 6)]),
+        );
+        let idx_blk = TxidIndexBlock {
+            entry_count: 6,
+            max_key: key(40, 6),
+            chunks: vec![
+                TxidIndexEntry {
+                    first_key: key(10, 1),
+                    pointer: d1,
+                },
+                TxidIndexEntry {
+                    first_key: TxidKey::new(20u64.to_be_bytes(), TxNum::new(TX_NUM_MAX).unwrap()),
+                    pointer: d2,
+                },
+                TxidIndexEntry {
+                    first_key: key(30, 5),
+                    pointer: d3,
+                },
+            ],
+        };
+        let idx_root = grid.put(
+            crate::grid::UserBlockKind::TableIndex,
+            encode_index_block(&idx_blk),
+        );
+        let f_keys = [
+            u64::from_le_bytes(10u64.to_be_bytes()),
+            u64::from_le_bytes(15u64.to_be_bytes()),
+            u64::from_le_bytes(20u64.to_be_bytes()),
+            u64::from_le_bytes(25u64.to_be_bytes()),
+            u64::from_le_bytes(30u64.to_be_bytes()),
+            u64::from_le_bytes(40u64.to_be_bytes()),
+        ];
+        let tbl_filter = crate::utxo_forest::BinaryFuse8::build(&f_keys).unwrap();
+        let (tf_len, tf_blocks) = write_filter_to_grid(&mut grid, &tbl_filter).unwrap();
+        let tbl_meta = TxidTableMeta {
+            id: 7,
+            storage: TxidTableStorage::Indexed {
+                index_root: idx_root,
+                data_block_count: 3,
+            },
+            entry_count: std::num::NonZeroU32::new(6).unwrap(),
+            min_key: key(10, 1),
+            max_key: key(40, 6),
+            min_tx_num: 1,
+            max_tx_num: TX_NUM_MAX,
+            filter_len: tf_len,
+            filter_blocks: tf_blocks,
+            filter: tbl_filter,
+        };
+        assert!(read_table_keys_and_blocks(&grid, &tbl_meta).is_ok());
+
+        let mut bad_cnt_meta = tbl_meta.clone();
+        bad_cnt_meta.entry_count = std::num::NonZeroU32::new(5).unwrap();
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_cnt_meta),
+            Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader))
+        ));
+        let mut bad_max_meta = tbl_meta.clone();
+        bad_max_meta.max_key = key(41, 6);
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_max_meta),
+            Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader))
+        ));
+        let mut bad_min_tx_num = tbl_meta.clone();
+        bad_min_tx_num.min_tx_num = 0;
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_min_tx_num),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        ));
+        let mut bad_max_tx_num = tbl_meta.clone();
+        bad_max_tx_num.max_tx_num = TX_NUM_MAX - 1;
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_max_tx_num),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        ));
+        let mut bad_min_single = single_meta.clone();
+        let single_d = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(10, 5), key(11, 6)]),
+        );
+        bad_min_single.storage = TxidTableStorage::SingleBlock { root: single_d };
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_min_single),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        ));
+        bad_min_single.entry_count = std::num::NonZeroU32::new(2).unwrap();
+        bad_min_single.min_key = key(9, 5);
+        bad_min_single.max_key = key(11, 6);
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_min_single),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        ));
+        bad_min_single.min_key = key(10, 5);
+        bad_min_single.max_key = key(12, 6);
+        assert!(matches!(
+            read_table_keys_and_blocks(&grid, &bad_min_single),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        ));
+
+        assert!(!tbl_meta.overlaps_prefix(9u64.to_be_bytes()));
+        assert!(!tbl_meta.overlaps_prefix(41u64.to_be_bytes()));
+        assert!(tbl_meta.overlaps_prefix(10u64.to_be_bytes()));
+        assert!(tbl_meta.overlaps_prefix(40u64.to_be_bytes()));
+
+        grid.clear_reads();
+        let mut out = Vec::new();
+        find_prefix_in_table(&grid, &tbl_meta, 9u64.to_be_bytes(), &mut out).unwrap();
+        find_prefix_in_table(&grid, &tbl_meta, 41u64.to_be_bytes(), &mut out).unwrap();
+        assert_eq!(grid.read_count(), 0);
+
+        grid.clear_reads();
+        find_prefix_in_table(&grid, &tbl_meta, 20u64.to_be_bytes(), &mut out).unwrap();
+        assert_eq!(out, vec![TxNum::new(TX_NUM_MAX).unwrap()]);
+        assert_eq!(grid.read_count(), 3);
+
+        let mut scan_zero_out = Vec::new();
+        scan_data_block_for_prefix(
+            &[key(5, 0), key(6, 1)],
+            5u64.to_be_bytes(),
+            &mut scan_zero_out,
+        )
+        .unwrap();
+        assert_eq!(scan_zero_out, vec![TxNum::new(0).unwrap()]);
+    }
+
+    #[test]
+    fn txid_lsm_multi_level_compaction_range_pruning_recovery_and_rewind_boundaries() {
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut storage = CountingStorage::new(shared);
+        let file = crate::storage::FileId::TxidGrid;
+        let config = TxidLsmConfig {
+            target_table_keys: 4,
+            l0_compaction_trigger: 2,
+        };
+        let mut lsm = TxidLsm::new_empty(file, 1024, config);
+
+        let mut tx_num = 0u64;
+        for batch_idx in 0..2u64 {
+            let mut keys = Vec::new();
+            for j in 0..4u64 {
+                let prefix = ((batch_idx * 4 + j + 1) * 100).to_be_bytes();
+                keys.push(TxidKey::new(prefix, TxNum::new(tx_num).unwrap()));
+                tx_num += 1;
+            }
+            let prep = lsm.prepare_append(&mut storage, keys).unwrap();
+            lsm.finish_update(prep);
+        }
+        assert!(lsm.manifest.levels[0].is_empty());
+        assert_eq!(lsm.manifest.level_keys(1), 8);
+        assert!(lsm.manifest.levels[2].is_empty());
+
+        for batch_idx in 2..14u64 {
+            let mut keys = Vec::new();
+            for j in 0..4u64 {
+                let prefix = ((batch_idx * 4 + j + 1) * 100).to_be_bytes();
+                keys.push(TxidKey::new(prefix, TxNum::new(tx_num).unwrap()));
+                tx_num += 1;
+            }
+            let prep = lsm.prepare_append(&mut storage, keys).unwrap();
+            lsm.finish_update(prep);
+        }
+        assert!(lsm.manifest.levels[0].is_empty());
+        assert!(lsm.manifest.level_keys(1) <= 8);
+        assert!(lsm.manifest.levels[2].len() >= 4);
+        assert_eq!(
+            lsm.allocated_block_count(),
+            lsm.live_block_count(&storage).unwrap()
+        );
+
+        let untouched_l2_0_id = lsm.manifest.levels[2][0].id;
+        let mid_table = lsm.manifest.levels[2][1].clone();
+        let mid_prefix = mid_table.min_key.prefix();
+        let extra = vec![TxidKey::new(mid_prefix, TxNum::new(tx_num).unwrap())];
+        tx_num += 1;
+        let prep_l0_a = lsm.prepare_append(&mut storage, extra).unwrap();
+        lsm.finish_update(prep_l0_a);
+        let prep_l0_b = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(mid_prefix, TxNum::new(tx_num).unwrap())],
+            )
+            .unwrap();
+        tx_num += 1;
+        lsm.finish_update(prep_l0_b);
+        assert!(lsm.manifest.levels[0].is_empty());
+        assert_eq!(lsm.manifest.levels[2][0].id, untouched_l2_0_id);
+        assert_eq!(lsm.find_candidates(&storage, mid_prefix).unwrap().len(), 3);
+
+        let l2_0_max_prefix = lsm.manifest.levels[2][0].max_key.prefix();
+        let prep_same_a = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(l2_0_max_prefix, TxNum::new(tx_num).unwrap())],
+            )
+            .unwrap();
+        tx_num += 1;
+        lsm.finish_update(prep_same_a);
+        let prep_same_b = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(l2_0_max_prefix, TxNum::new(tx_num).unwrap())],
+            )
+            .unwrap();
+        tx_num += 1;
+        lsm.finish_update(prep_same_b);
+        assert_eq!(
+            lsm.find_candidates(&storage, l2_0_max_prefix)
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let mut boundary_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let boundary_config = TxidLsmConfig {
+            target_table_keys: 6,
+            l0_compaction_trigger: 2,
+        };
+        let mut boundary_lsm = TxidLsm::new_empty(file, 1024, boundary_config);
+        let boundary_batches = [
+            vec![
+                TxidKey::new(10u64.to_be_bytes(), TxNum::new(1).unwrap()),
+                TxidKey::new(11u64.to_be_bytes(), TxNum::new(2).unwrap()),
+                TxidKey::new(12u64.to_be_bytes(), TxNum::new(3).unwrap()),
+                TxidKey::new(13u64.to_be_bytes(), TxNum::new(4).unwrap()),
+                TxidKey::new(14u64.to_be_bytes(), TxNum::new(5).unwrap()),
+                TxidKey::new(20u64.to_be_bytes(), TxNum::new(0).unwrap()),
+            ],
+            vec![
+                TxidKey::new(30u64.to_be_bytes(), TxNum::new(TX_NUM_MAX).unwrap()),
+                TxidKey::new(31u64.to_be_bytes(), TxNum::new(6).unwrap()),
+            ],
+        ];
+        for batch in boundary_batches {
+            let prep = boundary_lsm
+                .prepare_append(&mut boundary_storage, batch)
+                .unwrap();
+            boundary_lsm.finish_update(prep);
+        }
+        assert!(boundary_lsm.manifest.levels[0].is_empty());
+        assert_eq!(boundary_lsm.manifest.levels[1].len(), 2);
+        assert_eq!(
+            boundary_lsm
+                .find_candidates(&boundary_storage, 20u64.to_be_bytes())
+                .unwrap(),
+            vec![TxNum::new(0).unwrap()]
+        );
+        assert_eq!(
+            boundary_lsm
+                .find_candidates(&boundary_storage, 30u64.to_be_bytes())
+                .unwrap(),
+            vec![TxNum::new(TX_NUM_MAX).unwrap()]
+        );
+        let orig_b_l1_0_id = boundary_lsm.manifest.levels[1][0].id;
+        let b_max_prefix = boundary_lsm.manifest.levels[1][0].max_key.prefix();
+        let prep_b1 = boundary_lsm
+            .prepare_append(
+                &mut boundary_storage,
+                vec![TxidKey::new(b_max_prefix, TxNum::new(7).unwrap())],
+            )
+            .unwrap();
+        boundary_lsm.finish_update(prep_b1);
+        let prep_b2 = boundary_lsm
+            .prepare_append(
+                &mut boundary_storage,
+                vec![TxidKey::new(b_max_prefix, TxNum::new(8).unwrap())],
+            )
+            .unwrap();
+        boundary_lsm.finish_update(prep_b2);
+        assert_ne!(boundary_lsm.manifest.levels[1][0].id, orig_b_l1_0_id);
+        assert_eq!(
+            boundary_lsm
+                .find_candidates(&boundary_storage, b_max_prefix)
+                .unwrap(),
+            vec![
+                TxNum::new(0).unwrap(),
+                TxNum::new(7).unwrap(),
+                TxNum::new(8).unwrap(),
+            ]
+        );
+
+        let last_l2 = lsm.manifest.levels[2].last().unwrap().clone();
+        let target_prefix = last_l2.min_key.prefix();
+        let _ = storage.take_reads();
+        let found = lsm.find_candidates(&storage, target_prefix).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(storage.take_reads(), 1);
+
+        let first_l2 = lsm.manifest.levels[2][0].clone();
+        let _ = storage.take_reads();
+        let found_first = lsm
+            .find_candidates(&storage, first_l2.min_key.prefix())
+            .unwrap();
+        assert_eq!(found_first.len(), 1);
+        assert_eq!(storage.take_reads(), 1);
+
+        let before_rb_alloc = lsm.allocated_block_count();
+        let _rolled_back = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(
+                    999_999u64.to_be_bytes(),
+                    TxNum::new(tx_num).unwrap(),
+                )],
+            )
+            .unwrap();
+        lsm.rollback_prepared();
+        assert_eq!(lsm.allocated_block_count(), before_rb_alloc);
+        assert!(
+            lsm.find_candidates(&storage, 999_999u64.to_be_bytes())
+                .unwrap()
+                .is_empty()
+        );
+
+        let exact_max_table = lsm.manifest.levels[2][1].clone();
+        let target_rewind = exact_max_table.max_tx_num;
+        let prep_rw = lsm.prepare_rewind(&mut storage, target_rewind).unwrap();
+        let cp_rw = prep_rw.grid_checkpoint().clone();
+        lsm.finish_update(prep_rw);
+        assert_eq!(
+            lsm.allocated_block_count(),
+            lsm.live_block_count(&storage).unwrap()
+        );
+        for level in &lsm.manifest.levels {
+            for tbl in level {
+                assert!(tbl.max_tx_num < target_rewind);
+            }
+        }
+        let reopened_rw = TxidLsm::open(&storage, file, &cp_rw, config).unwrap();
+        assert_eq!(reopened_rw.manifest.levels, lsm.manifest.levels);
+
+        assert!(!lsm.needs_recovery());
+        lsm.mark_needs_recovery();
+        assert!(lsm.needs_recovery());
+        assert!(matches!(
+            lsm.find_candidates(&storage, target_prefix),
+            Err(TxidError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery
+            ))
+        ));
+        assert!(matches!(
+            lsm.prepare_append(
+                &mut storage,
+                vec![TxidKey::new(1u64.to_be_bytes(), TxNum::new(0).unwrap())]
+            ),
+            Err(TxidError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery
+            ))
+        ));
+        assert!(matches!(
+            lsm.prepare_rewind(&mut storage, 0),
+            Err(TxidError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery
+            ))
+        ));
+    }
+
+    #[test]
+    fn txid_table_meta_and_index_reject_oversized_entry_counts_and_report_bounds() {
+        let mut grid = FakeGrid::new();
+        let ptr1 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(1, 0)]),
+        );
+        let ptr2 = grid.put(
+            crate::grid::UserBlockKind::TableData,
+            encode_data_block(&[key(2, 1)]),
+        );
+        let idx = TxidIndexBlock {
+            entry_count: 2,
+            max_key: key(2, 1),
+            chunks: vec![
+                TxidIndexEntry {
+                    first_key: key(1, 0),
+                    pointer: ptr1,
+                },
+                TxidIndexEntry {
+                    first_key: key(2, 1),
+                    pointer: ptr2,
+                },
+            ],
+        };
+        let encoded_idx = encode_index_block(&idx);
+        assert!(decode_index_block(&encoded_idx).is_ok());
+
+        let mut at_chunk_max = encoded_idx.clone();
+        at_chunk_max[12..16].copy_from_slice(&(2 * TXID_DATA_KEYS_MAX as u32).to_le_bytes());
+        assert!(decode_index_block(&at_chunk_max).is_ok());
+
+        let mut too_many_for_chunks = encoded_idx.clone();
+        too_many_for_chunks[12..16]
+            .copy_from_slice(&((2 * TXID_DATA_KEYS_MAX as u32) + 1).to_le_bytes());
+        assert_eq!(
+            decode_index_block(&too_many_for_chunks),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+
+        let wide_chunks: Vec<TxidIndexEntry> = (0..300u64)
+            .map(|i| TxidIndexEntry {
+                first_key: key(i + 1, i),
+                pointer: ptr1,
+            })
+            .collect();
+        let wide_idx = TxidIndexBlock {
+            entry_count: TXID_TABLE_KEYS_MAX as u32,
+            max_key: key(300, 299),
+            chunks: wide_chunks,
+        };
+        let encoded_wide = encode_index_block(&wide_idx);
+        assert!(decode_index_block(&encoded_wide).is_ok());
+
+        let mut over_table_max = encoded_wide.clone();
+        over_table_max[12..16].copy_from_slice(&((TXID_TABLE_KEYS_MAX as u32) + 2).to_le_bytes());
+        assert_eq!(
+            decode_index_block(&over_table_max),
+            Err(TxidCorruptReason::IndexBlockHeader)
+        );
+
+        let filter = crate::utxo_forest::BinaryFuse8::build(&[1u64, 2u64]).unwrap();
+        let (filter_len, filter_blocks) = write_filter_to_grid(&mut grid, &filter).unwrap();
+        let meta = TxidTableMeta {
+            id: 0,
+            storage: TxidTableStorage::Indexed {
+                index_root: ptr1,
+                data_block_count: 300,
+            },
+            entry_count: std::num::NonZeroU32::new(TXID_TABLE_KEYS_MAX as u32).unwrap(),
+            min_key: key(10, 0),
+            max_key: key(20, TXID_TABLE_KEYS_MAX as u64 - 1),
+            min_tx_num: 0,
+            max_tx_num: TXID_TABLE_KEYS_MAX as u64 - 1,
+            filter_len,
+            filter_blocks: filter_blocks.clone(),
+            filter,
+        };
+        let mut meta_bytes = Vec::new();
+        meta.encode_record(&mut meta_bytes).unwrap();
+        assert!(decode_raw_table_meta(&mut meta_bytes.as_slice()).is_ok());
+
+        let mut meta_over_max = meta_bytes.clone();
+        meta_over_max[53..57].copy_from_slice(&((TXID_TABLE_KEYS_MAX as u32) + 1).to_le_bytes());
+        meta_over_max[91..99].copy_from_slice(&(TXID_TABLE_KEYS_MAX as u64).to_le_bytes());
+        assert_eq!(
+            decode_raw_table_meta(&mut meta_over_max.as_slice()).err(),
+            Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        let mut meta_short_span = meta_bytes.clone();
+        meta_short_span[91..99].copy_from_slice(&(TXID_TABLE_KEYS_MAX as u64 - 2).to_le_bytes());
+        assert_eq!(
+            decode_raw_table_meta(&mut meta_short_span.as_slice()).err(),
+            Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        let mut meta_nonzero_min_short_span = meta_bytes.clone();
+        meta_nonzero_min_short_span[53..57].copy_from_slice(&4u32.to_le_bytes());
+        meta_nonzero_min_short_span[57..70].copy_from_slice(key(10, 10).as_bytes());
+        meta_nonzero_min_short_span[70..83].copy_from_slice(key(20, 11).as_bytes());
+        meta_nonzero_min_short_span[83..91].copy_from_slice(&10u64.to_le_bytes());
+        meta_nonzero_min_short_span[91..99].copy_from_slice(&11u64.to_le_bytes());
+        assert_eq!(
+            decode_raw_table_meta(&mut meta_nonzero_min_short_span.as_slice()).err(),
+            Some(TxidCorruptReason::ManifestTableMeta)
+        );
+
+        struct DummyGridWriter(u64);
+        impl GridWriter for DummyGridWriter {
+            fn write_block(
+                &mut self,
+                _kind: crate::grid::UserBlockKind,
+                _payload: &[u8],
+            ) -> Result<crate::grid::BlockPointer, crate::grid::GridWriteError> {
+                self.0 += 1;
+                Ok(crate::grid::BlockPointer {
+                    address: crate::grid::BlockAddress::new(self.0).unwrap(),
+                    checksum: [0; 32],
+                })
+            }
+        }
+        let mut dummy_writer = DummyGridWriter(0);
+        let max_manifest = vec![0u8; TXID_MANIFEST_INDEX_CHUNKS_MAX * TXID_MANIFEST_CHUNK_DATA_MAX];
+        assert!(write_manifest_to_grid(&mut dummy_writer, &max_manifest).is_ok());
+        let over_manifest =
+            vec![0u8; (TXID_MANIFEST_INDEX_CHUNKS_MAX + 1) * TXID_MANIFEST_CHUNK_DATA_MAX + 1];
+        assert_eq!(
+            write_manifest_to_grid(&mut dummy_writer, &over_manifest),
+            Err(TxidError::ManifestTooLarge)
+        );
+
+        let three_keys = vec![key(1, 0), key(2, 1), key(3, 2)];
+        let table_meta = write_table_to_grid(&mut grid, 99, &three_keys).unwrap();
+        assert!(read_table_keys_and_blocks(&grid, &table_meta).is_ok());
+        let mut bad_count = table_meta.clone();
+        bad_count.entry_count = std::num::NonZeroU32::new(4).unwrap();
+        assert_eq!(
+            read_table_keys_and_blocks(&grid, &bad_count),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+        let mut bad_min = table_meta.clone();
+        bad_min.min_key = key(0, 0);
+        assert_eq!(
+            read_table_keys_and_blocks(&grid, &bad_min),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+        let mut bad_max = table_meta.clone();
+        bad_max.max_key = key(4, 2);
+        assert_eq!(
+            read_table_keys_and_blocks(&grid, &bad_max),
+            Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
+        );
+
+        let file = crate::storage::FileId::TxidGrid;
+        let config = TxidLsmConfig {
+            l0_compaction_trigger: 2,
+            target_table_keys: 4,
+        };
+        let mut storage =
+            CountingStorage::new(crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ));
+        let mut lsm = TxidLsm::new_empty(file, 256, config);
+        assert_eq!(lsm.tx_num_bounds(), None);
+        let prep = lsm
+            .prepare_append(
+                &mut storage,
+                vec![key(10, 0), key(20, 1), key(30, 2), key(40, 3)],
+            )
+            .unwrap();
+        lsm.finish_update(prep);
+        assert_eq!(lsm.tx_num_bounds(), Some((0, 3)));
+        let prep_rw = lsm.prepare_rewind(&mut storage, 2).unwrap();
+        lsm.finish_update(prep_rw);
+        assert_eq!(lsm.tx_num_bounds(), Some((0, 1)));
+    }
+}

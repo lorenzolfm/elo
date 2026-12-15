@@ -6,7 +6,7 @@ const V2_READ_BUF_LEN: usize = 4096;
 const _: () = assert!(V2_READ_BUF_LEN > 0);
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -46,7 +46,7 @@ impl std::fmt::Display for BridgeError {
 impl std::error::Error for BridgeError {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -557,14 +557,28 @@ pub(crate) enum BridgeFraming {
 }
 
 impl BridgeFraming {
-    fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to utreexo client in follow-up slices of #123"
+        )
+    )]
+    pub(crate) fn wire_version(&self) -> crate::transport::WireVersion {
+        match self {
+            BridgeFraming::V1 { .. } => crate::transport::WireVersion::V1,
+            BridgeFraming::V2(_) => crate::transport::WireVersion::V2,
+        }
+    }
+
+    pub(crate) fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
         match self {
             BridgeFraming::V1 { .. } => crate::transport::PAYLOAD_LENGTH_MAX as usize,
             BridgeFraming::V2(transport) => transport.max_payload_len(msg_type),
         }
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &mut self,
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
@@ -706,7 +720,7 @@ where
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -775,7 +789,7 @@ impl std::fmt::Display for AssemblyError {
 impl std::error::Error for AssemblyError {}
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"
@@ -790,7 +804,7 @@ pub(crate) struct PartialProofAssembler {
 }
 
 #[cfg_attr(
-    not(test),
+    not(any(test, fuzzing)),
     expect(
         dead_code,
         reason = "wired to bridge serving in follow-up slices of #123"

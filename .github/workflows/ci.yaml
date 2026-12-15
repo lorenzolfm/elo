@@ -97,6 +97,9 @@ jobs:
       - name: elo-fmt
         run: nix build --no-link --print-build-logs .#elo-fmt
 
+      - name: elo-nix-fmt
+        run: nix build --no-link --print-build-logs .#elo-nix-fmt
+
       - name: elo-clippy
         run: nix build --no-link --print-build-logs .#elo-clippy
 
@@ -180,7 +183,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
           lookup-only: true
 
       - id: warm-sccache
@@ -196,9 +199,10 @@ jobs:
           trap '"$sccache" --stop-server || true' EXIT
           env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
             CARGO_HOME="$RUNNER_TEMP/cargo-home" \
+            CARGO_PROFILE_DEV_DEBUG=0 \
             RUSTC_WRAPPER="$sccache" \
             SCCACHE_DIR="$RUNNER_TEMP/sccache" \
-            nix develop --profile "$RUNNER_TEMP/dev-profile" --command \
+            nix develop .#mutants --profile "$RUNNER_TEMP/dev-profile" --command \
             cargo nextest run --no-run --offline
 
       - name: save mutants sccache
@@ -207,7 +211,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
 
       - *attic-push
       - *attic-warn
@@ -290,8 +294,12 @@ jobs:
             shards="[0,1,2,3,4,5]"
           elif (( lines <= 2000 )); then
             shards="[0,1,2,3,4,5,6,7,8,9]"
-          else
+          elif (( lines <= 5000 )); then
             shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]"
+          elif (( lines <= 10000 )); then
+            shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]"
+          else
+            shards="[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]"
           fi
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
 
@@ -300,7 +308,7 @@ jobs:
     if: ${{ needs.mutants-plan.outputs.shards != '[]' }}
     needs: mutants-plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
       id-token: write
@@ -323,9 +331,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
           restore-keys: |
-            mutants-sccache-${{ runner.os }}-
+            mutants-sccache-debug0-${{ runner.os }}-
 
       - id: mutants
         name: cargo mutants
@@ -361,8 +369,9 @@ jobs:
                 ;;
             esac
             if [[ -n $filter ]]; then
+              overrides+="$(printf '\n[[profile.mutants.overrides]]\nfilter = "(%s) & test(/(out_of_order_flushes|crash_at_every|posix|survive_crashes)/)"\npriority = 50\n' "$filter")"
               overrides+="$(printf '\n[[profile.mutants.overrides]]\nfilter = "%s"\npriority = %d\n' "$filter" "$priority")"
-              if (( priority > 1 )); then
+              if (( priority > 51 )); then
                 priority=$((priority - 1))
               fi
             fi
@@ -386,9 +395,10 @@ jobs:
           fi
           env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
             CARGO_HOME="$RUNNER_TEMP/cargo-home" \
+            CARGO_PROFILE_DEV_DEBUG=0 \
             RUSTC_WRAPPER="$sccache" \
             SCCACHE_DIR="$RUNNER_TEMP/sccache" \
-            nix develop --profile "$RUNNER_TEMP/dev-profile" --command cargo mutants \
+            nix develop .#mutants --profile "$RUNNER_TEMP/dev-profile" --command cargo mutants \
             --cargo-arg=--offline \
             --in-diff "$RUNNER_TEMP/pull-request.diff" \
             --shard "${{ strategy.job-index }}/${{ strategy.job-total }}" --jobs 2 \
@@ -400,7 +410,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/sccache
-          key: mutants-sccache-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
+          key: mutants-sccache-debug0-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'flake.lock') }}
 
       - id: attic
         name: attic push devShell
@@ -458,7 +468,7 @@ jobs:
               test "$PLAN_RESULT" = success
               case "$PLAN_SHARDS" in
                 '[]') test "$MUTANTS_RESULT" = skipped ;;
-                '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]') test "$MUTANTS_RESULT" = success ;;
+                '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]') test "$MUTANTS_RESULT" = success ;;
                 *) exit 1 ;;
               esac
               ;;

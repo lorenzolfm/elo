@@ -44,6 +44,10 @@
             extensions = toolchainFile.toolchain.components ++ ["rust-src"];
           });
 
+        craneLibMutants =
+          (crane.mkLib pkgs).overrideToolchain (p:
+            p.rust-bin.stable.${toolchainFile.toolchain.channel}.minimal);
+
         asmapFilter = path: type:
           craneLib.filterCargoSources path type
           || baseNameOf path == "ip_asn.dat"
@@ -58,7 +62,9 @@
           src = ./.;
           filter = path: type:
             asmapFilter path type
-            || baseNameOf path == "README.md";
+            || baseNameOf path == "README.md"
+            || pkgs.lib.hasSuffix "/tests/fixtures" path
+            || pkgs.lib.hasInfix "/tests/fixtures/" path;
         };
 
         commonArgs = {
@@ -88,7 +94,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasInfix "/" glob
@@ -217,7 +223,7 @@
             };
           });
 
-        gates = {
+        portableGates = {
           inherit elo;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
@@ -236,6 +242,23 @@
 
           elo-fmt = craneLib.cargoFmt {inherit src;};
 
+          elo-nix-fmt = let
+            nixFiles = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
+            };
+          in
+            pkgs.runCommand "elo-nix-fmt" {
+              nativeBuildInputs = [pkgs.alejandra];
+            } ''
+              cd ${nixFiles}
+              mapfile -d "" files < <(find . -type f -name '*.nix' -print0)
+              wait $!
+              (( ''${#files[@]} > 0 ))
+              alejandra --check "''${files[@]}"
+              touch "$out"
+            '';
+
           elo-comments =
             pkgs.runCommand "elo-comments" {
               nativeBuildInputs = [checkComments];
@@ -248,84 +271,88 @@
             '';
 
           elo-ci-lint = let
-            workflows = pkgs.lib.fileset.toSource {
+            sources = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = ./.github/workflows;
+              fileset = pkgs.lib.fileset.union ./.github/workflows ./.githooks;
             };
           in
             pkgs.runCommand "elo-ci-lint" {
               nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
             } ''
-              cd ${workflows}
-              mapfile -d "" files < <(find .github/workflows -type f -print0)
+              cd ${sources}
+              mapfile -d "" workflow_files < <(find .github/workflows ! -type d -print0)
               wait $!
-              (( ''${#files[@]} > 0 ))
-              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${files[@]}"
+              (( ''${#workflow_files[@]} > 0 ))
+              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
+              mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
+              wait $!
+              (( ''${#hook_files[@]} > 0 ))
+              shellcheck --norc --shell=bash -- "''${hook_files[@]}"
               touch "$out"
             '';
-
-          elo-fuzz = craneLib.mkCargoDerivation (commonArgs
-            // {
-              src = fuzzSrc;
-              pnameSuffix = "-fuzz";
-              cargoArtifacts = null;
-              doInstallCargoArtifacts = false;
-              cargoVendorDir = craneLib.vendorMultipleCargoDeps {
-                cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
-              };
-              nativeBuildInputs = [pkgs.cargo-fuzz];
-              __darwinAllowLocalNetworking = true;
-              buildPhaseCargoCommand = ''
-                cargo fmt --manifest-path fuzz/Cargo.toml --check
-                RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
-                RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
-                  --locked -- --deny warnings
-
-                fail() { echo "elo-fuzz: $1" >&2; exit 1; }
-
-                corpus_size="$(du --summarize --bytes fuzz/corpus | cut --fields=1)"
-                test "$corpus_size" -le 1048576 || fail "the corpus is $corpus_size bytes, above 1 MiB"
-
-                long_seeds="$(find fuzz/corpus -type f -size +4096c)"
-                test -z "$long_seeds" || fail "these seeds are above 4096 bytes: $long_seeds"
-
-                packages() { sed --quiet '/^name = /{N;s/\n/ /;p}' "$1" | sort; }
-                test -n "$(packages Cargo.lock)" || fail "found no packages in Cargo.lock"
-                comm -23 <(packages Cargo.lock) <(packages fuzz/Cargo.lock) | tee only-in-root
-                test ! -s only-in-root || fail "fuzz/Cargo.lock does not have the packages above"
-
-                targets="$(cargo fuzz list)"
-                test -n "$targets" || fail "found no fuzz targets"
-
-                test "$(ls fuzz/corpus | sort)" = "$(sort <<< "$targets")" \
-                  || fail "the corpus directories are not the targets"
-                test "$(ls fuzz/fuzz_targets | sed 's/\.rs$//' | sort)" = "$(sort <<< "$targets")" \
-                  || fail "the files in fuzz_targets are not the targets"
-                manifest="$(packages fuzz/Cargo.toml)"
-                for target in $targets; do
-                  grep --fixed-strings --line-regexp --quiet \
-                    "name = \"$target\" path = \"fuzz_targets/$target.rs\"" <<< "$manifest" \
-                    || fail "target $target does not build fuzz_targets/$target.rs"
-                  grep --fixed-strings --quiet "elo::fuzz::$target(data)" "fuzz/fuzz_targets/$target.rs" \
-                    || fail "fuzz_targets/$target.rs does not call elo::fuzz::$target"
-                done
-
-                for target in $targets; do
-                  test -n "$(ls --almost-all "fuzz/corpus/$target")" || fail "target $target has no corpus"
-                  cargo fuzz run --sanitizer none "$target" -- -runs=0
-                done
-
-                RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib
-              '';
-              installPhaseCommand = ''
-                mkdir --parents "$out/targets"
-                cp --recursive fuzz/corpus "$out/corpus"
-                for target in $(cargo fuzz list); do
-                  cp fuzz/target/*/release/"$target" "$out/targets/"
-                done
-              '';
-            });
         };
+
+        elo-fuzz = craneLib.mkCargoDerivation (commonArgs
+          // {
+            src = fuzzSrc;
+            pnameSuffix = "-fuzz";
+            cargoArtifacts = null;
+            doInstallCargoArtifacts = false;
+            cargoVendorDir = craneLib.vendorMultipleCargoDeps {
+              cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
+            };
+            nativeBuildInputs = [pkgs.cargo-fuzz];
+            __darwinAllowLocalNetworking = true;
+            buildPhaseCargoCommand = ''
+              cargo fmt --manifest-path fuzz/Cargo.toml --check
+              RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
+              RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
+                --locked -- --deny warnings
+
+              fail() { echo "elo-fuzz: $1" >&2; exit 1; }
+
+              corpus_size="$(du --summarize --bytes fuzz/corpus | cut --fields=1)"
+              test "$corpus_size" -le 1048576 || fail "the corpus is $corpus_size bytes, above 1 MiB"
+
+              long_seeds="$(find fuzz/corpus -type f -size +4096c)"
+              test -z "$long_seeds" || fail "these seeds are above 4096 bytes: $long_seeds"
+
+              packages() { sed --quiet '/^name = /{N;s/\n/ /;p}' "$1" | sort; }
+              test -n "$(packages Cargo.lock)" || fail "found no packages in Cargo.lock"
+              comm -23 <(packages Cargo.lock) <(packages fuzz/Cargo.lock) | tee only-in-root
+              test ! -s only-in-root || fail "fuzz/Cargo.lock does not have the packages above"
+
+              targets="$(cargo fuzz list)"
+              test -n "$targets" || fail "found no fuzz targets"
+
+              test "$(ls fuzz/corpus | sort)" = "$(sort <<< "$targets")" \
+                || fail "the corpus directories are not the targets"
+              test "$(ls fuzz/fuzz_targets | sed 's/\.rs$//' | sort)" = "$(sort <<< "$targets")" \
+                || fail "the files in fuzz_targets are not the targets"
+              manifest="$(packages fuzz/Cargo.toml)"
+              for target in $targets; do
+                grep --fixed-strings --line-regexp --quiet \
+                  "name = \"$target\" path = \"fuzz_targets/$target.rs\"" <<< "$manifest" \
+                  || fail "target $target does not build fuzz_targets/$target.rs"
+                grep --fixed-strings --quiet "elo::fuzz::$target(data)" "fuzz/fuzz_targets/$target.rs" \
+                  || fail "fuzz_targets/$target.rs does not call elo::fuzz::$target"
+              done
+
+              for target in $targets; do
+                test -n "$(ls --almost-all "fuzz/corpus/$target")" || fail "target $target has no corpus"
+                cargo fuzz run --sanitizer none "$target" -- -runs=0
+              done
+
+              RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib
+            '';
+            installPhaseCommand = ''
+              mkdir --parents "$out/targets"
+              cp --recursive fuzz/corpus "$out/corpus"
+              for target in $(cargo fuzz list); do
+                cp fuzz/target/*/release/"$target" "$out/targets/"
+              done
+            '';
+          });
 
         fuzzSession = pkgs.writeShellApplication {
           name = "session";
@@ -340,7 +367,7 @@
             nativeBuildInputs = [pkgs.removeReferencesTo];
             allowedReferences = kept;
           } ''
-            cp --recursive --no-preserve=mode ${gates.elo-fuzz} "$out"
+            cp --recursive --no-preserve=mode ${elo-fuzz} "$out"
             chmod +x "$out"/targets/*
             for path in $(grep --binary-files=text --only-matching --no-filename --extended-regexp \
               "$NIX_STORE/[0-9a-z]{32}-[^/[:cntrl:]]*" "$out"/targets/* | sort --unique); do
@@ -388,21 +415,28 @@
             };
           };
         };
+
+        prGates =
+          portableGates
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit elo-image;
+          };
       in {
         _module.args.pkgs = import nixpkgs {
           inherit system;
           overlays = [(import rust-overlay)];
         };
 
-        checks = gates;
+        checks = prGates;
 
         packages =
-          gates
+          prGates
           // {
             default = elo;
+            inherit elo-fuzz;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-fuzz-image elo-image;
+            inherit elo-fuzz-image;
           };
 
         apps.default = {
@@ -413,12 +447,14 @@
 
         devShells.default = craneLibDev.devShell {
           packages = [
+            pkgs.actionlint
             pkgs.alejandra
             pkgs.ast-grep
             pkgs.cargo-audit
             pkgs.cargo-fuzz
             pkgs.cargo-mutants
             pkgs.cargo-nextest
+            pkgs.shellcheck
             checkComments
           ];
           BITCOIND = bitcoind;
@@ -432,6 +468,15 @@
               git config --local core.hooksPath .githooks
             fi
           '';
+        };
+
+        devShells.mutants = craneLibMutants.devShell {
+          packages = [
+            pkgs.cargo-mutants
+            pkgs.cargo-nextest
+          ];
+          BITCOIND = bitcoind;
+          BITCOIN_CLI = bitcoinCli;
         };
 
         formatter = pkgs.alejandra;
