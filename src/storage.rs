@@ -20065,4 +20065,53 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn discard_staged_blocks_to_increments_reorg_epoch_only_when_shrinking() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(4);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared), network, 2).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+
+        let (b1, u1) = (synthetic_payload(1, 300), synthetic_payload(51, 90));
+        let (b2, u2) = (synthetic_payload(2, 300), synthetic_payload(52, 90));
+        store
+            .stage_blocks(&[
+                super::BlockRecord {
+                    raw_block: &b1,
+                    raw_undo: &u1,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+                super::BlockRecord {
+                    raw_block: &b2,
+                    raw_undo: &u2,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.staged_blocks_height(), 2);
+
+        let epoch0 = store.reorg_epoch();
+        store.discard_staged_blocks_to(2);
+        assert_eq!(store.reorg_epoch(), epoch0);
+        assert_eq!(store.staged_blocks_height(), 2);
+
+        store.discard_staged_blocks_to(1);
+        assert_eq!(store.reorg_epoch(), epoch0.wrapping_add(1));
+        assert_eq!(store.staged_blocks_height(), 1);
+    }
 }

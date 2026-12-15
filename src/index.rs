@@ -1079,6 +1079,10 @@ fn committed_hash_from_snapshot(
         .flatten()
 }
 
+fn store_snapshot_stale(store: &crate::storage::HeaderStore, reorg_epoch: u64) -> bool {
+    store.is_commit_in_flight() || store.reorg_epoch() != reorg_epoch
+}
+
 fn execute_consumer_batch(
     consumer: &mut dyn IndexConsumer,
     batch: ConsumerBatch,
@@ -1113,7 +1117,7 @@ fn execute_consumer_batch_inner(
                 let Some(height_nz) = std::num::NonZeroUsize::new(height) else {
                     let consumer_genesis = {
                         let guard = crate::chain::lock_header_store(&store);
-                        if guard.is_commit_in_flight() || guard.reorg_epoch() != reorg_epoch {
+                        if store_snapshot_stale(&guard, reorg_epoch) {
                             drop(guard);
                             consumer.rollback();
                             return Ok(StepOutcome::Idle);
@@ -1131,7 +1135,7 @@ fn execute_consumer_batch_inner(
                 };
                 let consumer_hash = {
                     let guard = crate::chain::lock_header_store(&store);
-                    if guard.is_commit_in_flight() || guard.reorg_epoch() != reorg_epoch {
+                    if store_snapshot_stale(&guard, reorg_epoch) {
                         drop(guard);
                         consumer.rollback();
                         return Ok(StepOutcome::Idle);
@@ -1155,7 +1159,7 @@ fn execute_consumer_batch_inner(
             assert!(rewound >= 1);
             {
                 let mut guard = crate::chain::lock_header_store(&store);
-                if guard.is_commit_in_flight() || guard.reorg_epoch() != reorg_epoch {
+                if store_snapshot_stale(&guard, reorg_epoch) {
                     drop(guard);
                     consumer.rollback();
                     return Ok(StepOutcome::Idle);
@@ -1193,7 +1197,7 @@ fn execute_consumer_batch_inner(
                 let height = height_nz.get();
                 let read_result = {
                     let guard = crate::chain::lock_header_store(&store);
-                    if guard.is_commit_in_flight() || guard.reorg_epoch() != reorg_epoch {
+                    if store_snapshot_stale(&guard, reorg_epoch) {
                         drop(guard);
                         consumer.rollback();
                         return Ok(StepOutcome::Idle);
@@ -1235,7 +1239,7 @@ fn execute_consumer_batch_inner(
 
             {
                 let mut guard = crate::chain::lock_header_store(&store);
-                if guard.is_commit_in_flight() || guard.reorg_epoch() != reorg_epoch {
+                if store_snapshot_stale(&guard, reorg_epoch) {
                     drop(guard);
                     consumer.rollback();
                     return Ok(StepOutcome::Idle);
@@ -1350,8 +1354,7 @@ impl IndexRunner {
     ) -> Result<bool, RunError> {
         let output = match result {
             Ok(output) => output,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => panic!("index batch task cancelled: {error}"),
+            Err(error) => panic!("index batch task failed: {error}"),
         };
         let name = output.consumer.name();
         self.consumers[consumer_index] = Some(output.consumer);
