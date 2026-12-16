@@ -567,6 +567,9 @@ pub(crate) trait PeerManager {
     fn handle(&mut self, event: PeerEvent, rng: &mut SimRng, actions: &mut Vec<PeerAction>);
     fn snapshot(&self) -> ManagerSnapshot;
     fn addresses(&self) -> AddressView;
+    fn restart(&mut self, _nodes: &[SimNodeConfig]) {
+        unreachable!("only SimPeerManager schedules restarts")
+    }
     fn is_discouraged(&self, _ip: std::net::IpAddr) -> bool {
         false
     }
@@ -813,6 +816,7 @@ struct SimNode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetworkEvent {
+    ForceRestart,
     ManagerTick,
     DialResult {
         addr: std::net::SocketAddr,
@@ -963,6 +967,12 @@ pub(crate) struct Simulation<M: PeerManager> {
     manager: M,
 }
 
+impl Simulation<SimPeerManager> {
+    pub(crate) fn schedule_restart(&mut self, at: SimTime) -> Result<(), SimError> {
+        self.schedule(at.max(self.now), NetworkEvent::ForceRestart)
+    }
+}
+
 impl<M: PeerManager> Simulation<M> {
     pub(crate) fn new(seed: u64, config: SimConfig, manager: M) -> Result<Self, SimConfigError> {
         validate_config(&config)?;
@@ -1068,6 +1078,22 @@ impl<M: PeerManager> Simulation<M> {
         self.trace.mix_u64(item.seq);
 
         match item.event {
+            NetworkEvent::ForceRestart => {
+                self.trace.mix_u8(8);
+                self.manager.restart(&self.config.nodes);
+                self.connections_closed = self.connections_opened;
+                self.connections.clear();
+                self.discouraged_ips.clear();
+                self.queue.retain(|item| {
+                    matches!(
+                        item.0.event,
+                        NetworkEvent::ManagerTick
+                            | NetworkEvent::MineHonestBlock
+                            | NetworkEvent::SetNodeReachable { .. }
+                            | NetworkEvent::ForceRestart
+                    )
+                });
+            }
             NetworkEvent::ManagerTick => {
                 self.trace.mix_u8(1);
                 self.schedule_after(self.config.tick_interval, NetworkEvent::ManagerTick)?;
@@ -2873,6 +2899,7 @@ impl FeelerSchedule {
 }
 
 pub(crate) struct SimPeerManager {
+    config: crate::peer_manager::PeerManagerConfig,
     inner: crate::peer_manager::PeerManager<SimGroupMapper>,
     sync: std::collections::BTreeMap<PeerId, SimPeerSync>,
     peer_timeout: SimDuration,
@@ -2912,35 +2939,16 @@ impl SimPeerManager {
             let group = crate::netgroup::GroupMapper::group(&mapper, node.addr.ip());
             seeded_groups.push((group, group));
         }
-        (
-            Self {
-                inner: crate::peer_manager::PeerManager::new(config, addrman),
-                sync: std::collections::BTreeMap::new(),
-                peer_timeout: DEFAULT_PEER_TIMEOUT,
-                headers_timeout: HEADERS_TIMEOUT,
-                poll_interval: DEFAULT_POLL_INTERVAL,
-                headers_tip_height: 0,
-                connected_height: 0,
-                downloader: SimBlockDownloader::new(),
-                next_ping_nonce: 1,
-                #[cfg(test)]
-                feeler: None,
-                #[cfg(test)]
-                stall_stats: StallStats::default(),
-                #[cfg(test)]
-                invalid_data_stats: InvalidDataStats::default(),
-            },
-            seeded_groups,
-        )
+        (Self::with_addrman(config, addrman), seeded_groups)
     }
 
-    #[cfg(test)]
     pub(crate) fn with_addrman(
         config: crate::peer_manager::PeerManagerConfig,
         addrman: crate::addrman::AddrMan<SimGroupMapper>,
     ) -> Self {
         Self {
-            inner: crate::peer_manager::PeerManager::new(config, addrman),
+            inner: crate::peer_manager::PeerManager::new(config.clone(), addrman),
+            config,
             sync: std::collections::BTreeMap::new(),
             peer_timeout: DEFAULT_PEER_TIMEOUT,
             headers_timeout: HEADERS_TIMEOUT,
@@ -2949,8 +2957,11 @@ impl SimPeerManager {
             connected_height: 0,
             downloader: SimBlockDownloader::new(),
             next_ping_nonce: 1,
+            #[cfg(test)]
             feeler: None,
+            #[cfg(test)]
             stall_stats: StallStats::default(),
+            #[cfg(test)]
             invalid_data_stats: InvalidDataStats::default(),
         }
     }
@@ -3135,6 +3146,32 @@ impl SimPeerManager {
 }
 
 impl PeerManager for SimPeerManager {
+    fn restart(&mut self, nodes: &[SimNodeConfig]) {
+        let anchors = self.inner.block_relay_only_addrs();
+        let encoded = crate::anchors::encode(ADDR_NETWORK, &anchors);
+        let recovered: Vec<_> = crate::anchors::decode(ADDR_NETWORK, &encoded)
+            .expect("saved anchors decode")
+            .into_iter()
+            .map(crate::net::PeerAddress::socket_addr)
+            .collect();
+        assert_eq!(recovered, anchors);
+
+        let saved = self.inner.addrman().encode();
+        let addrman = crate::addrman::AddrMan::decode(
+            ADDR_NETWORK,
+            SimGroupMapper::from_nodes(nodes),
+            &saved,
+        )
+        .expect("saved address table decodes");
+        assert_eq!(addrman.encode(), saved);
+        let config = self.config.clone().with_recovered_anchors(recovered);
+        self.inner = crate::peer_manager::PeerManager::new(config, addrman);
+        self.sync.clear();
+        self.headers_tip_height = self.connected_height;
+        self.downloader = SimBlockDownloader::new();
+        self.next_ping_nonce = 1;
+    }
+
     fn handle(&mut self, event: PeerEvent, rng: &mut SimRng, actions: &mut Vec<PeerAction>) {
         let start_actions = actions.len();
         let mut pm_actions = Vec::new();
@@ -4010,6 +4047,7 @@ pub(crate) mod fuzz {
         let invalid_data_mask = data.get(cursor).copied().unwrap_or(0);
         cursor = cursor.saturating_add(1);
         let invalid_data_kind_byte = data.get(cursor).copied().unwrap_or(0);
+        let restarts = data.iter().skip(cursor + 1).take(3);
 
         for (index, node) in nodes.iter_mut().enumerate().take(u8::BITS as usize) {
             if flood_mask & (1 << index) != 0 {
@@ -4147,6 +4185,10 @@ pub(crate) mod fuzz {
                 super::PeerId::new(drop_peer_id),
             )
             .expect("initial queue accepts scheduled disconnect");
+            for &time in restarts.clone() {
+                sim.schedule_restart(super::SimTime::from_millis(u64::from(time) * 100))
+                    .expect("initial queue accepts forced restart");
+            }
             let result = sim.run_until(end, FUZZ_STEPS_MAX);
             (result, sim.now(), sim.manager().snapshot().best_tip_height)
         };
@@ -4211,6 +4253,10 @@ pub(crate) mod fuzz {
             (
                 "stalling-peers",
                 include_bytes!("../fuzz/corpus/simulator/stalling-peers").as_slice(),
+            ),
+            (
+                "forced-restarts",
+                include_bytes!("../fuzz/corpus/simulator/forced-restarts").as_slice(),
             ),
             (
                 "invalid-data",
@@ -7311,6 +7357,119 @@ mod tests {
             sim.manager().inner().distinct_automatic_groups(),
             SYBIL_ASNS.len() + 6
         );
+    }
+
+    #[test]
+    fn forced_restarts_recover_live_anchors_and_sync_with_one_honest_peer() {
+        let run = || {
+            let honest = honest_node(1, 101, 32);
+            let staller = super::SimNodeConfig {
+                behavior: super::NodeBehavior::Stall(super::StallKind::Headers),
+                ..honest_node(2, 102, 0)
+            };
+            let flood = flood_node(3, 103);
+            let mut config = base_config(vec![honest, staller, flood]);
+            config.latency_min = super::SimDuration::from_millis(100);
+            config.latency_max = config.latency_min;
+            config.block_interval = Some(super::SimDuration::from_secs(15));
+            config.liveness_bound = super::SimDuration::from_secs(14);
+            let policy = crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 0,
+                block_relay_slots: 2,
+                manual_peers: vec![flood.addr],
+                anchors: Vec::new(),
+            };
+            let pm = crate::peer_manager::PeerManagerConfig::new(policy, 30).unwrap();
+            let mut sim = build_peer_manager_sim(184, config, pm, &[honest, staller]);
+            let at = super::SimTime::from_millis;
+            sim.schedule_restart(at(1_550)).unwrap();
+            sim.schedule_restart(at(16_500)).unwrap();
+            sim.schedule_reachability(at(16_600), staller.addr, false)
+                .unwrap();
+            let before = sim.run_until(at(1_500), 1000).unwrap();
+            assert_eq!(before.best_tip_height, 16);
+            assert!(
+                sim.manager()
+                    .snapshot()
+                    .peers
+                    .iter()
+                    .any(|peer| peer.in_flight > 0)
+            );
+            let anchors = sim.manager().inner().block_relay_only_addrs();
+            assert_eq!(anchors.len(), 2);
+            assert!(anchors.contains(&honest.addr));
+            assert!(anchors.contains(&staller.addr));
+            let table = sim.manager().inner().addrman();
+            assert_eq!(table.tried_len(), 2);
+            assert!(table.new_len() > 0);
+            let saved = table.encode();
+
+            let restarted = sim.run_until(at(1_550), 1).unwrap();
+            assert_eq!(restarted.connections_closed, before.connections_opened);
+            assert_eq!(restarted.best_tip_height, before.best_tip_height);
+            assert_eq!(sim.manager().headers_tip_height(), before.best_tip_height);
+            assert!(sim.manager().snapshot().peers.is_empty());
+            assert_eq!(sim.manager().inner().addrman().encode(), saved);
+            assert!(!sim.manager().inner().addrman().is_dirty());
+            sim.run_until(at(2_100), 1000).unwrap();
+            assert_eq!(sim.manager().inner().block_relay_only_addrs(), anchors);
+            assert_eq!(sim.manager().inner().slot_counts().manual, 1);
+            let synced = sim.run_until(at(14_000), 10_000).unwrap();
+            assert_eq!(synced.best_tip_height, 32);
+            let second = sim.run_until(at(16_500), 10_000).unwrap();
+            assert_eq!(second.connections_opened, second.connections_closed);
+            let outcome = sim.run_until(at(44_000), 10_000).unwrap();
+            assert_eq!(outcome.best_tip_height, 34);
+            assert_eq!(
+                sim.manager().inner().block_relay_only_addrs(),
+                vec![honest.addr]
+            );
+            outcome
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn forced_restarts_do_not_reset_the_honest_tip_deadline() {
+        let honest = honest_node(1, 101, 12);
+        let mut config = base_config(vec![honest]);
+        config.liveness_bound = super::SimDuration::from_secs(2);
+        let pm = crate::peer_manager::PeerManagerConfig::default_automatic();
+        let mut sim = build_peer_manager_sim(186, config, pm, &[honest]);
+        for time in [1_001, 2_001, 3_001] {
+            sim.schedule_restart(super::SimTime::from_millis(time))
+                .unwrap();
+        }
+        assert_eq!(
+            violation(sim.run_until(super::SimTime::from_millis(3_001), 100)),
+            super::InvariantViolation::HonestTipStale {
+                expected_height: 12,
+                observed_height: 0,
+                stalled_for: super::SimDuration::from_millis(2_001),
+            }
+        );
+    }
+
+    #[test]
+    fn forced_restart_discards_pending_dials_and_preserves_connect_only() {
+        let honest = honest_node(1, 101, 12);
+        let mut config = base_config(vec![honest]);
+        config.latency_min = super::SimDuration::from_millis(100);
+        config.latency_max = config.latency_min;
+        let policy = crate::peer_manager::PeerPolicy::connect_only(vec![honest.addr]);
+        let pm = crate::peer_manager::PeerManagerConfig::new(policy, 30).unwrap();
+        let mut sim = build_peer_manager_sim(185, config, pm, &[]);
+        let at = super::SimTime::from_millis;
+        sim.schedule_restart(at(1_050)).unwrap();
+        sim.run_until(at(1_000), 10).unwrap();
+        assert_eq!(sim.manager().inner().pending_dial_count(), 1);
+        let restarted = sim.run_until(at(1_999), 10).unwrap();
+        assert_eq!(restarted.connections_opened, 0);
+        assert_eq!(sim.manager().inner().pending_dial_count(), 0);
+        let outcome = sim.run_until(at(3_000), 100).unwrap();
+        assert_eq!(outcome.connections_opened, 1);
+        assert_eq!(outcome.best_tip_height, 12);
+        assert!(sim.manager().inner().is_connect_only());
     }
 
     #[test]
