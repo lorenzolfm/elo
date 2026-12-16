@@ -62,6 +62,26 @@ jobs:
           seconds="$(grep --count '^\[\[bin\]\]' fuzz/Cargo.toml)"
           docker run --rm --read-only --network none --user "$(id -u):$(id -g)" \
             --volume "$data:/data" elo-fuzz:local "$seconds"
+          garimpo_data="$(mktemp --directory)"
+          docker run --rm --read-only --network none --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m \
+            --volume "$garimpo_data:/data" \
+            --env GARIMPO_RUN_ID=smoke-1 \
+            --env GARIMPO_PROJECT=elo \
+            --env GARIMPO_TARGET=frame \
+            --env GARIMPO_KIND=fuzz \
+            --env "GARIMPO_COMMIT_SHA=$GITHUB_SHA" \
+            --env GARIMPO_TIME_BUDGET_SECONDS=2 \
+            --env GARIMPO_SEED_CORPUS_DIR=/corpus/frame \
+            --env GARIMPO_DATA_DIR=/data \
+            --env TMPDIR=/tmp \
+            --env HOME=/tmp \
+            --entrypoint garimpo-job-run \
+            elo-fuzz:local /targets/frame -max_len=4096 -timeout=30
+          test -d "$garimpo_data/projects/elo/corpus/frame"
+          test -n "$(ls --almost-all "$garimpo_data/projects/elo/corpus/frame")"
 
       - id: push
         env:
