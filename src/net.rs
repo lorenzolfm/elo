@@ -29,9 +29,6 @@ const LABEL_LENGTH_MAX: usize = 63;
 
 pub(crate) const DESTINATION_LENGTH_MAX: usize = NAME_LENGTH_MAX + ".".len() + ":65535".len();
 
-const V2_READ_BUF_LEN: usize = 4096;
-
-const _: () = assert!(V2_READ_BUF_LEN > 0);
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
 pub use crate::addr_relay::ReceivedAddr;
@@ -735,31 +732,9 @@ pub enum Event {
 #[derive(Debug)]
 struct Socket<'a> {
     stream: tokio::net::TcpStream,
-    framing: Framing,
+    framing: crate::transport::PeerFraming,
     metrics: &'a crate::metrics::Metrics,
     traffic: PeerTraffic,
-}
-
-#[derive(Debug)]
-enum Framing {
-    V1 {
-        network: crate::chainparams::Network,
-        frame: PartialFrame,
-    },
-    V2(Box<crate::transport::V2Transport>),
-}
-
-#[derive(Debug)]
-enum PartialFrame {
-    Header {
-        bytes: [u8; crate::transport::MESSAGE_HEADER_SIZE],
-        filled: usize,
-    },
-    Payload {
-        header: crate::transport::MessageHeader,
-        payload: Vec<u8>,
-        filled: usize,
-    },
 }
 
 pub async fn handshake_with_handle<'a, E>(
@@ -1018,7 +993,7 @@ async fn v2_handshake_stream(
     assert_eq!(sent, initial.len());
     assert!(sent >= crate::transport::MESSAGE_HEADER_SIZE);
 
-    let mut buf = [0u8; V2_READ_BUF_LEN];
+    let mut buf = [0u8; crate::transport::V2_READ_BUF_LEN];
     loop {
         let count = match stream.read(&mut buf).await {
             Ok(0) => {
@@ -2047,10 +2022,7 @@ impl<'a> Socket<'a> {
     ) -> Socket<'a> {
         Socket {
             stream,
-            framing: Framing::V1 {
-                network,
-                frame: PartialFrame::new(),
-            },
+            framing: crate::transport::PeerFraming::v1(network),
             metrics,
             traffic: PeerTraffic::default(),
         }
@@ -2063,17 +2035,14 @@ impl<'a> Socket<'a> {
     ) -> Socket<'a> {
         Socket {
             stream,
-            framing: Framing::V2(transport),
+            framing: crate::transport::PeerFraming::v2(transport),
             metrics,
             traffic: PeerTraffic::default(),
         }
     }
 
     fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
-        match &self.framing {
-            Framing::V1 { .. } => None,
-            Framing::V2(transport) => Some(*transport.session_id()),
-        }
+        self.framing.session_id()
     }
 
     async fn send_handshake_outbound(
@@ -2125,10 +2094,7 @@ impl<'a> Socket<'a> {
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
     ) -> Result<(), std::io::Error> {
-        let frame = match &mut self.framing {
-            Framing::V1 { network, .. } => crate::transport::encode(*network, msg_type, payload),
-            Framing::V2(transport) => transport.encode(msg_type, payload),
-        };
+        let frame = self.framing.encode(msg_type, payload);
         self.stream.write_all(&frame).await?;
         self.metrics.sent(msg_type, frame.len());
         self.traffic.record_send(frame.len(), clock());
@@ -2136,53 +2102,11 @@ impl<'a> Socket<'a> {
     }
 
     async fn receive(&mut self) -> Result<crate::transport::Message, ReceiveError> {
-        let message = match &mut self.framing {
-            Framing::V1 { network, frame } => {
-                let network = *network;
-                loop {
-                    if let Some(message) = frame.cut(network).map_err(ReceiveError::Transport)? {
-                        assert!(matches!(frame, PartialFrame::Header { filled: 0, .. }));
-                        break message;
-                    }
-                    let (missing, filled) = frame.missing();
-                    assert!(!missing.is_empty());
-                    let count = self.stream.read(missing).await.map_err(ReceiveError::Io)?;
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                    *filled += count;
-                }
-            }
-            Framing::V2(transport) => {
-                let mut buf = [0u8; V2_READ_BUF_LEN];
-                loop {
-                    if let Some(message) =
-                        transport.next_message().map_err(ReceiveError::Transport)?
-                    {
-                        break message;
-                    }
-                    let want = transport.next_read_len().min(buf.len());
-                    assert!(want > 0);
-                    let count = self
-                        .stream
-                        .read(&mut buf[..want])
-                        .await
-                        .map_err(ReceiveError::Io)?;
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                    let mut slice = &buf[..count];
-                    if let Some(message) = transport
-                        .feed(&mut slice)
-                        .map_err(ReceiveError::Transport)?
-                    {
-                        assert!(slice.is_empty());
-                        break message;
-                    }
-                    assert!(slice.is_empty());
-                }
-            }
-        };
+        let message = self
+            .framing
+            .read_message(&mut self.stream)
+            .await
+            .map_err(map_read_error)?;
         self.metrics
             .received(message.msg_type(), message.wire_length());
         self.traffic.record_recv(message.wire_length(), clock());
@@ -2190,79 +2114,13 @@ impl<'a> Socket<'a> {
     }
 }
 
-impl PartialFrame {
-    fn new() -> PartialFrame {
-        PartialFrame::Header {
-            bytes: [0; crate::transport::MESSAGE_HEADER_SIZE],
-            filled: 0,
+fn map_read_error(error: crate::transport::ReadError) -> ReceiveError {
+    match error {
+        crate::transport::ReadError::Io(error) => ReceiveError::Io(error),
+        crate::transport::ReadError::Closed | crate::transport::ReadError::Truncated => {
+            ReceiveError::Closed
         }
-    }
-
-    fn missing(&mut self) -> (&mut [u8], &mut usize) {
-        match self {
-            PartialFrame::Header { bytes, filled } => (&mut bytes[*filled..], filled),
-            PartialFrame::Payload {
-                payload, filled, ..
-            } => (&mut payload[*filled..], filled),
-        }
-    }
-
-    fn decoded_header(
-        &self,
-        network: crate::chainparams::Network,
-    ) -> Result<Option<crate::transport::MessageHeader>, crate::transport::Error> {
-        if let PartialFrame::Header {
-            bytes,
-            filled: crate::transport::MESSAGE_HEADER_SIZE,
-        } = self
-        {
-            return crate::transport::decode_header(network, bytes).map(Some);
-        }
-        Ok(None)
-    }
-
-    fn begin_payload(&mut self, header: crate::transport::MessageHeader) {
-        assert!(matches!(
-            self,
-            PartialFrame::Header {
-                filled: crate::transport::MESSAGE_HEADER_SIZE,
-                ..
-            }
-        ));
-        let payload = vec![0; header.payload_length()];
-        *self = PartialFrame::Payload {
-            header,
-            payload,
-            filled: 0,
-        };
-    }
-
-    fn finish_payload(
-        &mut self,
-    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
-        if let PartialFrame::Payload {
-            header,
-            payload,
-            filled,
-        } = self
-            && *filled == payload.len()
-        {
-            let header = *header;
-            let payload = std::mem::take(payload);
-            *self = PartialFrame::new();
-            return crate::transport::check_payload(header, payload).map(Some);
-        }
-        Ok(None)
-    }
-
-    fn cut(
-        &mut self,
-        network: crate::chainparams::Network,
-    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
-        if let Some(header) = self.decoded_header(network)? {
-            self.begin_payload(header);
-        }
-        self.finish_payload()
+        crate::transport::ReadError::Transport(error) => ReceiveError::Transport(error),
     }
 }
 
@@ -2676,7 +2534,7 @@ pub(crate) fn spawn_seed_lookup(
 
 struct PeerSocket {
     stream: tokio::net::TcpStream,
-    framing: Framing,
+    framing: crate::transport::PeerFraming,
     traffic: PeerTraffic,
     in_progress_permit: Option<ReceivePermit>,
 }
@@ -2685,10 +2543,7 @@ impl PeerSocket {
     fn v1(stream: tokio::net::TcpStream, network: crate::chainparams::Network) -> PeerSocket {
         PeerSocket {
             stream,
-            framing: Framing::V1 {
-                network,
-                frame: PartialFrame::new(),
-            },
+            framing: crate::transport::PeerFraming::v1(network),
             traffic: PeerTraffic::default(),
             in_progress_permit: None,
         }
@@ -2700,17 +2555,14 @@ impl PeerSocket {
     ) -> PeerSocket {
         PeerSocket {
             stream,
-            framing: Framing::V2(transport),
+            framing: crate::transport::PeerFraming::v2(transport),
             traffic: PeerTraffic::default(),
             in_progress_permit: None,
         }
     }
 
     fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
-        match &self.framing {
-            Framing::V1 { .. } => None,
-            Framing::V2(transport) => Some(*transport.session_id()),
-        }
+        self.framing.session_id()
     }
 
     async fn send(
@@ -2718,10 +2570,7 @@ impl PeerSocket {
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
     ) -> Result<usize, std::io::Error> {
-        let frame = match &mut self.framing {
-            Framing::V1 { network, .. } => crate::transport::encode(*network, msg_type, payload),
-            Framing::V2(transport) => transport.encode(msg_type, payload),
-        };
+        let frame = self.framing.encode(msg_type, payload);
         let wire_length = frame.len();
         self.stream.write_all(&frame).await?;
         self.traffic.record_send(wire_length, clock());
@@ -2784,53 +2633,11 @@ impl PeerSocket {
     }
 
     async fn receive(&mut self) -> Result<crate::transport::Message, ReceiveError> {
-        let message = match &mut self.framing {
-            Framing::V1 { network, frame } => {
-                let network = *network;
-                loop {
-                    if let Some(message) = frame.cut(network).map_err(ReceiveError::Transport)? {
-                        assert!(matches!(frame, PartialFrame::Header { filled: 0, .. }));
-                        break message;
-                    }
-                    let (missing, filled) = frame.missing();
-                    assert!(!missing.is_empty());
-                    let count = self.stream.read(missing).await.map_err(ReceiveError::Io)?;
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                    *filled += count;
-                }
-            }
-            Framing::V2(transport) => {
-                let mut buf = [0u8; V2_READ_BUF_LEN];
-                loop {
-                    if let Some(message) =
-                        transport.next_message().map_err(ReceiveError::Transport)?
-                    {
-                        break message;
-                    }
-                    let want = transport.next_read_len().min(buf.len());
-                    assert!(want > 0);
-                    let count = self
-                        .stream
-                        .read(&mut buf[..want])
-                        .await
-                        .map_err(ReceiveError::Io)?;
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                    let mut slice = &buf[..count];
-                    if let Some(message) = transport
-                        .feed(&mut slice)
-                        .map_err(ReceiveError::Transport)?
-                    {
-                        assert!(slice.is_empty());
-                        break message;
-                    }
-                    assert!(slice.is_empty());
-                }
-            }
-        };
+        let message = self
+            .framing
+            .read_message(&mut self.stream)
+            .await
+            .map_err(map_read_error)?;
         self.traffic.record_recv(message.wire_length(), clock());
         Ok(message)
     }
@@ -2840,7 +2647,7 @@ impl PeerSocket {
         budget: &PeerReceiveBudget,
     ) -> Result<(crate::transport::Message, ReceivePermit), ReceiveError> {
         let (message, permit) = match &mut self.framing {
-            Framing::V1 { network, frame } => {
+            crate::transport::PeerFraming::V1 { network, frame } => {
                 let network = *network;
                 loop {
                     if let Some(header) = frame
@@ -2858,7 +2665,7 @@ impl PeerSocket {
                         self.in_progress_permit = None;
                         ReceiveError::Transport(error)
                     })? {
-                        assert!(matches!(frame, PartialFrame::Header { filled: 0, .. }));
+                        assert!(frame.at_boundary());
                         let Some(permit) = self.in_progress_permit.take() else {
                             unreachable!("v1 payload read holds receive permit");
                         };
@@ -2874,8 +2681,8 @@ impl PeerSocket {
                     *filled += count;
                 }
             }
-            Framing::V2(transport) => {
-                let mut buf = [0u8; V2_READ_BUF_LEN];
+            crate::transport::PeerFraming::V2(transport) => {
+                let mut buf = [0u8; crate::transport::V2_READ_BUF_LEN];
                 loop {
                     if let (None, Some(wire_length)) =
                         (&self.in_progress_permit, transport.pending_wire_length())
@@ -3269,16 +3076,13 @@ pub(crate) mod fuzz {
         stream: &[u8],
         mut read_sizes: impl Iterator<Item = std::num::NonZeroUsize>,
     ) -> FrameRead {
-        let mut frame = super::PartialFrame::new();
+        let mut frame = crate::transport::PartialV1Frame::new();
         let mut messages = Vec::new();
         let mut unread = stream;
         let end = loop {
             match frame.cut(NETWORK) {
                 Ok(Some(message)) => {
-                    assert!(matches!(
-                        frame,
-                        super::PartialFrame::Header { filled: 0, .. }
-                    ));
+                    assert!(frame.at_boundary());
                     messages.push(message);
                 }
                 Ok(None) if unread.is_empty() => break FrameEnd::BytesEnded,
@@ -5151,7 +4955,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            let super::Framing::V2(transport) = &socket.framing else {
+            let crate::transport::PeerFraming::V2(transport) = &socket.framing else {
                 unreachable!()
             };
             assert_eq!(
