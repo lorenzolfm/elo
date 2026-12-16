@@ -414,6 +414,14 @@ pub(crate) struct GetData {
 }
 
 impl GetData {
+    pub(crate) fn count(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = &bitcoin_hashes::sha256d::Hash> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
     pub(crate) fn witness_blocks(
         first: bitcoin_hashes::sha256d::Hash,
         rest: Vec<bitcoin_hashes::sha256d::Hash>,
@@ -425,13 +433,13 @@ impl GetData {
 
 impl Encode for GetData {
     fn encode(&self, out: &mut Vec<u8>) {
-        let count = 1 + self.rest.len();
+        let count = self.count();
         assert!(count <= INV_COUNT_MAX);
         let entries_size = count * INV_ENTRY_SIZE;
         crate::serialize::write_compact_size(out, count);
         let entries_start = out.len();
         out.reserve(entries_size);
-        for hash in std::iter::once(&self.first).chain(&self.rest) {
+        for hash in self.hashes() {
             INV_TYPE_WITNESS_BLOCK.encode(out);
             hash.encode(out);
         }
@@ -1575,8 +1583,8 @@ impl UtreexoProofMessage {
         let pos_max = crate::utreexo::max_position_count(crate::utreexo::FOREST_ROWS_MAX);
         let mut targets = Vec::with_capacity(targets_count.min(1024));
         for _ in 0..targets_count {
-            let target =
-                crate::serialize::read_compact_u64(input).map_err(UtreexoProofError::Payload)?;
+            let target = crate::serialize::read_compact_u64(input)
+                .map_err(|error| UtreexoProofError::Payload(error.into()))?;
             if target >= pos_max {
                 return Err(UtreexoProofError::InvalidTargetPosition(target));
             }

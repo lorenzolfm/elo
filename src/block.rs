@@ -13,23 +13,26 @@ pub(crate) struct BlockHeader {
 }
 
 impl BlockHeader {
+    pub(crate) fn to_bytes(self) -> [u8; BLOCK_HEADER_SIZE] {
+        const { assert!(BLOCK_HEADER_SIZE == 4 + 32 + 32 + 4 + 4 + 4) };
+        let mut bytes = [0u8; BLOCK_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&self.version.to_le_bytes());
+        bytes[4..36].copy_from_slice(self.prev.as_byte_array());
+        bytes[36..68].copy_from_slice(&self.merkle_root);
+        bytes[68..72].copy_from_slice(&self.time.to_le_bytes());
+        bytes[72..76].copy_from_slice(&self.bits.to_le_bytes());
+        bytes[76..80].copy_from_slice(&self.nonce.to_le_bytes());
+        bytes
+    }
+
     pub(crate) fn hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        let mut bytes = Vec::with_capacity(BLOCK_HEADER_SIZE);
-        self.encode(&mut bytes);
-        bitcoin_hashes::sha256d::Hash::hash(&bytes)
+        bitcoin_hashes::sha256d::Hash::hash(&self.to_bytes())
     }
 }
 
 impl Encode for BlockHeader {
     fn encode(&self, out: &mut Vec<u8>) {
-        let length_before = out.len();
-        self.version.encode(out);
-        self.prev.encode(out);
-        self.merkle_root.encode(out);
-        self.time.encode(out);
-        self.bits.encode(out);
-        self.nonce.encode(out);
-        assert_eq!(out.len() - length_before, BLOCK_HEADER_SIZE);
+        out.extend_from_slice(&self.to_bytes());
     }
 }
 
@@ -235,33 +238,43 @@ impl MatchedHeader {
         self.position
     }
 
-    pub(crate) fn decode_body(
+    pub(crate) fn decode_body<'a>(
         self,
-        input: &mut &[u8],
-    ) -> Result<DownloadedBlock, crate::serialize::Error> {
+        input: &mut &'a [u8],
+    ) -> Result<DownloadedBlock<'a>, crate::serialize::Error> {
+        let start = *input;
+        let block = Block::decode_body(self.header, input)?;
+        let consumed = start.len() - input.len();
         Ok(DownloadedBlock {
             position: self.position,
-            block: Block::decode_body(self.header, input)?,
+            block,
+            body: &start[..consumed],
         })
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DownloadedBlock {
+pub(crate) struct DownloadedBlock<'a> {
     position: crate::chain::BlockPosition,
     block: Block,
+    body: &'a [u8],
 }
 
-impl DownloadedBlock {
+impl DownloadedBlock<'_> {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
-        let (checked, raw) = Unmutated::check_mutation(self.block, self.position.position())
+        let (checked, raw_len) = Unmutated::check_mutation(self.block, self.position.position())
             .map_err(CheckError::Mutated)?
             .check_consensus()
             .map_err(CheckError::Invalid)?;
         assert_eq!(checked.header().hash(), self.position.hash());
         assert!(checked.header().time > self.position.prev_median_time_past());
-        assert!(raw.len() > BLOCK_HEADER_SIZE);
-        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
+        assert_eq!(raw_len, BLOCK_HEADER_SIZE + self.body.len());
+        assert!(raw_len > BLOCK_HEADER_SIZE);
+        assert!(raw_len <= crate::transaction::BLOCK_WEIGHT_MAX);
+        let mut raw = Vec::with_capacity(raw_len);
+        checked.header().encode(&mut raw);
+        raw.extend_from_slice(self.body);
+        assert_eq!(raw.len(), raw_len);
         Ok(CheckedBlock {
             position: self.position,
             checked,
@@ -310,6 +323,13 @@ impl CheckedBlock {
         assert!(self.raw.len() > BLOCK_HEADER_SIZE);
         assert!(self.raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
         &self.raw
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        let bytes = self.raw.len().max(BLOCK_HEADER_SIZE);
+        assert!(bytes >= BLOCK_HEADER_SIZE);
+        assert!(bytes <= crate::transaction::BLOCK_WEIGHT_MAX);
+        bytes
     }
 
     pub(crate) fn outputs_count(&self) -> u32 {
@@ -566,7 +586,7 @@ impl Unmutated {
                 transactions
                     .rest
                     .iter()
-                    .map(crate::transaction::HashedTransaction::transaction),
+                    .map(crate::transaction::HashedTransaction::wtxid),
             );
             let committed =
                 bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
@@ -594,7 +614,7 @@ impl Unmutated {
         })
     }
 
-    fn check_consensus(self) -> Result<(Checked, Vec<u8>), BlockError> {
+    fn check_consensus(self) -> Result<(Checked, usize), BlockError> {
         assert_eq!(self.header.hash(), self.position.hash());
         let Some(transactions) = self.transactions else {
             return Err(BlockError::Empty);
@@ -615,15 +635,6 @@ impl Unmutated {
         {
             return Err(BlockError::MultipleCoinbases);
         }
-
-        let raw_len = base_size + witness_bytes;
-        let mut raw = Vec::with_capacity(raw_len);
-        self.header.encode(&mut raw);
-        crate::serialize::write_compact_size(&mut raw, transactions.len());
-        for transaction in transactions.iter() {
-            transaction.encode(&mut raw);
-        }
-        assert_eq!(raw.len(), raw_len);
 
         let network = self.position.network();
         let (height, lock_time_cutoff, bip34_height) = match self.position {
@@ -675,15 +686,12 @@ impl Unmutated {
         if weight_from_base(base_size, witness_bytes) > crate::transaction::BLOCK_WEIGHT_MAX {
             return Err(BlockError::WeightTooLarge);
         }
-        assert!(raw.len() <= crate::transaction::BLOCK_WEIGHT_MAX);
-        Ok((
-            Checked {
-                header: self.header,
-                coinbase,
-                rest: std::sync::Arc::from(rest),
-            },
-            raw,
-        ))
+        let checked = Checked {
+            header: self.header,
+            coinbase,
+            rest: std::sync::Arc::from(rest),
+        };
+        Ok((checked, base_size + witness_bytes))
     }
 }
 
@@ -746,13 +754,11 @@ pub(crate) fn encode_bip34_height(height: std::num::NonZeroUsize) -> Bip34Height
     }
 }
 
-fn witness_merkle_root<'a>(
-    after_coinbase: impl IntoIterator<Item = &'a crate::transaction::Transaction>,
+fn witness_merkle_root(
+    after_coinbase: impl Iterator<Item = bitcoin_hashes::sha256d::Hash>,
 ) -> [u8; 32] {
     let coinbase_wtxid = [0; 32];
-    let wtxids = after_coinbase
-        .into_iter()
-        .map(|transaction| transaction.wtxid().to_byte_array());
+    let wtxids = after_coinbase.map(|hash| hash.to_byte_array());
     crate::merkle::root(std::iter::once(coinbase_wtxid).chain(wtxids).collect()).hash
 }
 
@@ -981,6 +987,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn header_to_bytes_matches_encode_and_hashes_on_stack() {
+        let header = super::BlockHeader {
+            version: -0x1234_5678,
+            prev: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+            merkle_root: [0x22; 32],
+            time: 0x3344_5566,
+            bits: 0x7788_99aa,
+            nonce: 0xbbcc_ddee,
+        };
+        let bytes = header.to_bytes();
+        let mut encoded = Vec::new();
+        header.encode(&mut encoded);
+        assert_eq!(bytes.as_slice(), encoded.as_slice());
+        let mut input = bytes.as_slice();
+        assert_eq!(super::BlockHeader::decode(&mut input), Ok(header));
+        assert!(input.is_empty());
+        assert_eq!(header.hash(), bitcoin_hashes::sha256d::Hash::hash(&bytes));
+    }
+
     fn block_103() -> super::Block {
         crate::fixtures::block(crate::fixtures::REGTEST_BLOCK_103)
     }
@@ -1052,7 +1078,12 @@ mod tests {
     fn with_commitment(mut block: super::Block) -> super::Block {
         let reserved_value = [0_u8; 32];
         let transactions = block.transactions.as_mut().unwrap();
-        let witness_root = super::witness_merkle_root(&transactions.rest);
+        let witness_root = super::witness_merkle_root(
+            transactions
+                .rest
+                .iter()
+                .map(crate::transaction::Transaction::wtxid),
+        );
         let committed =
             bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
         let mut script_pubkey = super::WITNESS_COMMITMENT_HEADER.to_vec();
@@ -1942,5 +1973,48 @@ mod tests {
         let mut with_trailing = raw;
         with_trailing.push(0x00);
         assert_eq!(super::Block::decode_exact(&with_trailing), None);
+    }
+
+    #[test]
+    fn checked_block_raw_matches_block_encode_and_excludes_trailing_bytes() {
+        let bytes = crate::fixtures::hex(crate::fixtures::REGTEST_BLOCK_103);
+        let block = super::Block::decode_exact(&bytes).unwrap();
+        let mut encoded = Vec::new();
+        block.encode(&mut encoded);
+        assert_eq!(encoded, bytes);
+
+        let height = std::num::NonZeroUsize::new(103).unwrap();
+        let block_position = crate::chain::BlockPosition::new(
+            REGTEST,
+            height,
+            block.header.hash(),
+            block.header.time - 1,
+        );
+
+        let mut exact_input = bytes.as_slice();
+        let header = super::BlockHeader::decode(&mut exact_input).unwrap();
+        let matched = super::MatchedHeader::new(block_position, header).unwrap();
+        let checked_exact = matched
+            .decode_body(&mut exact_input)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(exact_input.is_empty());
+        assert_eq!(checked_exact.raw(), encoded.as_slice());
+
+        let trailing = [0xde_u8, 0xad, 0xbe, 0xef];
+        let mut with_trailing = bytes;
+        with_trailing.extend_from_slice(&trailing);
+        assert!(super::CheckedBlock::decode_raw(block_position, &with_trailing).is_none());
+        let mut trailing_input = with_trailing.as_slice();
+        let header = super::BlockHeader::decode(&mut trailing_input).unwrap();
+        let matched = super::MatchedHeader::new(block_position, header).unwrap();
+        let checked_trailing = matched
+            .decode_body(&mut trailing_input)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(trailing_input, &trailing);
+        assert_eq!(checked_trailing.raw(), encoded.as_slice());
     }
 }

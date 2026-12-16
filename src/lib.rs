@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-pub mod addr_relay;
+mod addr_relay;
 pub mod addrman;
 pub mod anchors;
 pub mod asmap;
 mod bip324;
 mod block;
+mod block_download;
 mod blockfilter;
 pub mod chain;
 pub mod chainparams;
@@ -21,6 +22,7 @@ pub mod misbehavior;
 pub mod net;
 mod net_processing;
 pub mod netgroup;
+pub mod node;
 mod p2p_bounds;
 pub mod peer_manager;
 mod pow;
@@ -37,6 +39,7 @@ mod storage;
 pub mod swiftsync;
 mod transaction;
 mod transport;
+mod txindex;
 mod utreexo;
 mod utreexo_bridge;
 mod utreexo_client;

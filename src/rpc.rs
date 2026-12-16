@@ -1,7 +1,8 @@
-use crate::serialize::Encode;
 use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
 use std::os::unix::fs::OpenOptionsExt;
+
+pub use crate::http::Failure;
 
 const COOKIE_USER: &str = "__cookie__";
 
@@ -18,6 +19,8 @@ const BODY_LENGTH_MAX: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const BATCH_REQUESTS_MAX: usize = 64;
+
+const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 const PEERS_COUNT_MAX: usize = 128;
 
@@ -326,6 +329,34 @@ impl Drop for CookieFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionType {
+    BlockRelayOnly,
+    OutboundFullRelay,
+    Manual,
+}
+
+impl From<crate::peer_manager::ConnectedPeer> for ConnectionType {
+    fn from(peer: crate::peer_manager::ConnectedPeer) -> Self {
+        use crate::peer_manager::{ActiveRole, AutomaticRole};
+        match peer.active_role() {
+            ActiveRole::Automatic(AutomaticRole::OutboundFull) => Self::OutboundFullRelay,
+            ActiveRole::Automatic(AutomaticRole::BlockRelayOnly) => Self::BlockRelayOnly,
+            ActiveRole::Manual | ActiveRole::NamedManual => Self::Manual,
+        }
+    }
+}
+
+impl ConnectionType {
+    fn as_str(self) -> &'static str {
+        match self {
+            ConnectionType::BlockRelayOnly => "block-relay-only",
+            ConnectionType::OutboundFullRelay => "outbound-full-relay",
+            ConnectionType::Manual => "manual",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
     id: u64,
@@ -336,6 +367,16 @@ pub struct PeerInfo {
     conntime: u64,
     time_offset: i64,
     session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    connection_type: ConnectionType,
+    mapped_as: Option<std::num::NonZeroU32>,
+    starting_height: i32,
+    last_send: u64,
+    last_recv: u64,
+    bytes_sent: u64,
+    bytes_recv: u64,
+    ping_time: Option<std::time::Duration>,
+    in_flight: Vec<usize>,
+    stall: Option<crate::net_processing::TrackedStall>,
     synced_headers: Option<usize>,
     synced_blocks: Option<usize>,
 }
@@ -347,6 +388,8 @@ impl PeerInfo {
         version: &crate::protocol::Version,
         conntime: u64,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+        connection_type: ConnectionType,
+        mapped_as: Option<std::num::NonZeroU32>,
     ) -> PeerInfo {
         let offset = i128::from(version.timestamp()) - i128::from(conntime);
         let time_offset = i64::try_from(offset.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
@@ -360,6 +403,16 @@ impl PeerInfo {
             conntime,
             time_offset,
             session_id,
+            connection_type,
+            mapped_as,
+            starting_height: version.start_height(),
+            last_send: 0,
+            last_recv: 0,
+            bytes_sent: 0,
+            bytes_recv: 0,
+            ping_time: None,
+            in_flight: Vec::new(),
+            stall: None,
             synced_headers: None,
             synced_blocks: None,
         }
@@ -373,6 +426,25 @@ impl PeerInfo {
         assert!(self.synced_headers.is_some());
         self.synced_blocks = Some(height);
     }
+
+    pub fn update_stats(&mut self, stats: crate::net::PeerStats) {
+        self.update_stats_at(stats, std::time::Instant::now());
+    }
+
+    fn update_stats_at(&mut self, stats: crate::net::PeerStats, now: std::time::Instant) {
+        assert!(stats.bytes_sent >= self.bytes_sent);
+        assert!(stats.bytes_recv >= self.bytes_recv);
+        assert!(stats.in_flight.len() <= crate::net_processing::BLOCKS_WINDOW_MAX);
+        self.last_send = stats.last_send;
+        self.last_recv = stats.last_recv;
+        self.bytes_sent = stats.bytes_sent;
+        self.bytes_recv = stats.bytes_recv;
+        self.ping_time = stats.ping_time;
+        self.in_flight = stats.in_flight;
+        self.stall = stats
+            .stall
+            .map(|warning| crate::net_processing::TrackedStall::new(warning, now));
+    }
 }
 
 pub struct Server {
@@ -380,6 +452,7 @@ pub struct Server {
     cookie: CookieFile,
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
+    stale_tip: Box<dyn Fn() -> bool>,
     stop: std::cell::Cell<bool>,
 }
 
@@ -398,6 +471,7 @@ impl Server {
         cookie_path: std::path::PathBuf,
         started: std::time::Instant,
         peers: impl Fn() -> Vec<PeerInfo> + 'static,
+        stale_tip: impl Fn() -> bool + 'static,
     ) -> Result<Server, std::io::Error> {
         let cookie = CookieFile::create(cookie_path)?;
         Ok(Server {
@@ -405,6 +479,7 @@ impl Server {
             cookie,
             started,
             peers: Box::new(peers),
+            stale_tip: Box::new(stale_tip),
             stop: std::cell::Cell::new(false),
         })
     }
@@ -415,13 +490,47 @@ impl Server {
         peers
     }
 
+    fn warnings(&self, peers: &[PeerInfo]) -> Vec<crate::json::Value> {
+        self.warnings_at(peers, std::time::Instant::now())
+    }
+
+    fn warnings_at(&self, peers: &[PeerInfo], now: std::time::Instant) -> Vec<crate::json::Value> {
+        assert!(peers.len() <= PEERS_COUNT_MAX);
+        let mut warnings = Vec::new();
+        if peers.is_empty() {
+            warnings.push(crate::json::Value::String(String::from(
+                "No peers connected",
+            )));
+        }
+        for peer in peers {
+            if let Some(stall) = peer.stall {
+                warnings.push(crate::json::Value::String(format!(
+                    "Peer {} stalled on {} for {}s",
+                    peer.address,
+                    stall.kind().name(),
+                    stall.elapsed_at(now).as_secs()
+                )));
+            }
+        }
+        if (self.stale_tip)() {
+            warnings.push(crate::json::Value::String(String::from(
+                "Chain tip is stale",
+            )));
+        }
+        warnings
+    }
+
     pub fn listen(
         address: std::net::SocketAddr,
     ) -> Result<tokio::net::TcpListener, std::io::Error> {
         crate::http::listen(address)
     }
 
-    pub async fn serve(&self, listener: tokio::net::TcpListener) {
+    pub async fn serve<E>(
+        &self,
+        listener: tokio::net::TcpListener,
+        failed: impl Fn(Failure) -> Result<(), E>,
+    ) -> Result<(), E> {
         let config = crate::http::Config {
             body_length_max: BODY_LENGTH_MAX,
             exchange_timeout: EXCHANGE_TIMEOUT,
@@ -430,10 +539,10 @@ impl Server {
             listener,
             config,
             |request| self.answer(request),
-            |_| {},
+            failed,
             || self.stop.get(),
         )
-        .await;
+        .await
     }
 
     fn authorized(&self, header: Option<&str>) -> bool {
@@ -495,14 +604,14 @@ impl Server {
                 return match version {
                     JsonRpcVersion::V2 => crate::http::Response::Ok {
                         content_type: CONTENT_TYPE_JSON,
-                        body: format!("{}\n", reply_error(version, error, id).to_json()),
+                        body: json_line(&reply_error(version, error, id)),
                     },
                     JsonRpcVersion::V1 => legacy_error_response(error, id),
                 };
             }
         };
 
-        let result = self.dispatch(&request.method, request.params);
+        let result = self.dispatch(&request.method, request.params, &self.stop);
         match request.reply {
             ReplyMode::V2Notification => crate::http::Response::NoContent,
             ReplyMode::V2 { id } => {
@@ -512,13 +621,13 @@ impl Server {
                 };
                 crate::http::Response::Ok {
                     content_type: CONTENT_TYPE_JSON,
-                    body: format!("{}\n", body.to_json()),
+                    body: json_line(&body),
                 }
             }
             ReplyMode::V1 { id } => match result {
                 Ok(value) => crate::http::Response::Ok {
                     content_type: CONTENT_TYPE_JSON,
-                    body: format!("{}\n", reply_ok(JsonRpcVersion::V1, value, id).to_json()),
+                    body: json_line(&reply_ok(JsonRpcVersion::V1, value, id)),
                 },
                 Err(error) => legacy_error_response(error, id),
             },
@@ -526,62 +635,94 @@ impl Server {
     }
 
     fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
+        self.handle_batch_with_limit(items, BATCH_RESPONSE_BYTES_MAX)
+    }
+
+    fn handle_batch_with_limit(
+        &self,
+        items: Vec<crate::json::Value>,
+        response_bytes_max: usize,
+    ) -> crate::http::Response {
         if items.len() > BATCH_REQUESTS_MAX {
             return legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
                 crate::json::Value::Null,
             );
         }
-        if items.is_empty() {
-            return crate::http::Response::Ok {
-                content_type: CONTENT_TYPE_JSON,
-                body: String::from("[]\n"),
-            };
+        let stop = std::cell::Cell::new(false);
+        let mut body = crate::json::Writer::new(response_bytes_max);
+        if self.write_batch(items, &mut body, &stop).is_err() {
+            return legacy_error_response(
+                RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
+                crate::json::Value::Null,
+            );
         }
-
-        let mut replies = Vec::with_capacity(items.len());
-        for mut item in items {
-            let entries = match &mut item {
-                crate::json::Value::Object(entries) => std::mem::take(entries),
-                _ => {
-                    replies.push(reply_error(
-                        JsonRpcVersion::V1,
-                        RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
-                        crate::json::Value::Null,
-                    ));
-                    continue;
-                }
-            };
-            let request = match parse_rpc_request(entries) {
-                Ok(request) => request,
-                Err((version, id, error)) => {
-                    replies.push(reply_error(version, error, id));
-                    continue;
-                }
-            };
-            let result = self.dispatch(&request.method, request.params);
-            let (version, id) = match request.reply {
-                ReplyMode::V2Notification => continue,
-                ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
-                ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
-            };
-            let reply = match result {
-                Ok(value) => reply_ok(version, value, id),
-                Err(error) => reply_error(version, error, id),
-            };
-            replies.push(reply);
+        if stop.get() {
+            self.stop.set(true);
         }
-
-        if replies.is_empty() {
+        if body.as_str().is_empty() {
             return crate::http::Response::NoContent;
         }
         crate::http::Response::Ok {
             content_type: CONTENT_TYPE_JSON,
-            body: format!("{}\n", crate::json::Value::Array(replies).to_json()),
+            body: body.into_string(),
         }
     }
 
-    fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+    fn write_batch(
+        &self,
+        items: Vec<crate::json::Value>,
+        body: &mut crate::json::Writer,
+        stop: &std::cell::Cell<bool>,
+    ) -> std::fmt::Result {
+        const END: &str = "]\n";
+        assert!(items.len() <= BATCH_REQUESTS_MAX);
+        assert!(body.as_str().is_empty());
+        if items.is_empty() {
+            return body.write_str("[]\n");
+        }
+        for mut item in items {
+            let reply = match &mut item {
+                crate::json::Value::Object(entries) => {
+                    match parse_rpc_request(std::mem::take(entries)) {
+                        Ok(request) => {
+                            let result = self.dispatch(&request.method, request.params, stop);
+                            let (version, id) = match request.reply {
+                                ReplyMode::V2Notification => continue,
+                                ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+                                ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
+                            };
+                            match result {
+                                Ok(value) => reply_ok(version, value, id),
+                                Err(error) => reply_error(version, error, id),
+                            }
+                        }
+                        Err((version, id, error)) => reply_error(version, error, id),
+                    }
+                }
+                _ => reply_error(
+                    JsonRpcVersion::V1,
+                    RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
+                    crate::json::Value::Null,
+                ),
+            };
+            body.write_char(if body.as_str().is_empty() { '[' } else { ',' })?;
+            reply.write_to(body)?;
+            body.reserve(END.len())?;
+        }
+
+        if !body.as_str().is_empty() {
+            body.write_str(END)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &self,
+        method: &str,
+        params: Params,
+        stop: &std::cell::Cell<bool>,
+    ) -> Result<crate::json::Value, RpcError> {
         let Some(method) = RpcMethod::parse(method) else {
             return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
         };
@@ -631,7 +772,7 @@ impl Server {
             RpcMethod::Help => self.help(params),
             RpcMethod::Stop => {
                 require_no_params(params)?;
-                self.stop.set(true);
+                stop.set(true);
                 Ok(crate::json::Value::String(String::from(STOP_RESULT)))
             }
         }
@@ -650,34 +791,21 @@ impl Server {
         };
         let hash = parse_display_hash(hash_str)?;
         let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
-        let (info, raw) = match self.chain.read_block(hash) {
-            Ok(data) => data,
-            Err(crate::chain::ReadStoredBlockError::NotFound) => {
-                return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"));
+        match verbosity {
+            BlockVerbosity::Hex => {
+                let raw = self
+                    .chain
+                    .read_raw_block(hash)
+                    .map_err(read_stored_block_error)?;
+                return Ok(crate::json::Value::String(hex_lower(&raw)));
             }
-            Err(crate::chain::ReadStoredBlockError::NoDatadir) => {
-                return Err(RpcError::new(
-                    RPC_MISC_ERROR,
-                    "Block not available (no datadir)",
-                ));
-            }
-            Err(crate::chain::ReadStoredBlockError::NotStored) => {
-                return Err(RpcError::new(
-                    RPC_MISC_ERROR,
-                    "Block not available (not stored)",
-                ));
-            }
-            Err(crate::chain::ReadStoredBlockError::ReadFailed) => {
-                return Err(RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    "Block data could not be read",
-                ));
-            }
-        };
-
-        if verbosity == BlockVerbosity::Hex {
-            return Ok(crate::json::Value::String(hex_lower(&raw)));
+            BlockVerbosity::Json => {}
         }
+
+        let (info, raw) = self
+            .chain
+            .read_block(hash)
+            .map_err(read_stored_block_error)?;
 
         let Some(block) = crate::block::Block::decode_exact(&raw) else {
             return Err(RpcError::new(
@@ -804,18 +932,19 @@ impl Server {
                 RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
             })?,
         };
-        let info = self
-            .chain
-            .header_info(hash)
-            .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
-
-        if !verbose {
-            let mut raw = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
-            info.header.encode(&mut raw);
-            return Ok(crate::json::Value::String(hex_lower(&raw)));
+        if verbose {
+            let info = self
+                .chain
+                .header_info(hash)
+                .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+            Ok(crate::json::Value::Object(header_fields(info)))
+        } else {
+            let header = self
+                .chain
+                .header(hash)
+                .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+            Ok(crate::json::Value::String(hex_lower(&header.to_bytes())))
         }
-
-        Ok(crate::json::Value::Object(header_fields(info)))
     }
 
     fn get_blockchain_info(&self) -> crate::json::Value {
@@ -878,7 +1007,7 @@ impl Server {
             (String::from("pruned"), crate::json::Value::Bool(false)),
             (
                 String::from("warnings"),
-                crate::json::Value::Array(Vec::new()),
+                crate::json::Value::Array(self.warnings(&self.peers())),
             ),
         ])
     }
@@ -912,7 +1041,9 @@ impl Server {
     }
 
     fn get_network_info(&self) -> crate::json::Value {
-        let connections = usize_to_u64(self.peers().len());
+        let peers = self.peers();
+        let connections = usize_to_u64(peers.len());
+        let warnings = self.warnings(&peers);
         let local_services = crate::protocol::ServiceFlags::NONE;
         let networks = [
             ("ipv4", false, true),
@@ -993,12 +1124,12 @@ impl Server {
             ),
             (
                 String::from("warnings"),
-                crate::json::Value::Array(Vec::new()),
+                crate::json::Value::Array(warnings),
             ),
         ])
     }
 
-    fn get_peer_info(&self) -> crate::json::Value {
+    pub(crate) fn get_peer_info(&self) -> crate::json::Value {
         let items = self
             .peers()
             .into_iter()
@@ -1015,7 +1146,12 @@ impl Server {
                     Some(session_id) => ("v2", hex_lower(&session_id)),
                     None => ("v1", String::new()),
                 };
-                crate::json::Value::Object(vec![
+                let inflight = peer
+                    .in_flight
+                    .into_iter()
+                    .map(|height| crate::json::Value::unsigned(usize_to_u64(height)))
+                    .collect();
+                let mut fields = vec![
                     (String::from("id"), crate::json::Value::unsigned(peer.id)),
                     (
                         String::from("addr"),
@@ -1037,6 +1173,22 @@ impl Server {
                     ),
                     (String::from("relaytxes"), crate::json::Value::Bool(false)),
                     (
+                        String::from("lastsend"),
+                        crate::json::Value::unsigned(peer.last_send),
+                    ),
+                    (
+                        String::from("lastrecv"),
+                        crate::json::Value::unsigned(peer.last_recv),
+                    ),
+                    (
+                        String::from("bytessent"),
+                        crate::json::Value::unsigned(peer.bytes_sent),
+                    ),
+                    (
+                        String::from("bytesrecv"),
+                        crate::json::Value::unsigned(peer.bytes_recv),
+                    ),
+                    (
                         String::from("conntime"),
                         crate::json::Value::unsigned(peer.conntime),
                     ),
@@ -1053,11 +1205,19 @@ impl Server {
                         crate::json::Value::String(peer.subver),
                     ),
                     (String::from("inbound"), crate::json::Value::Bool(false)),
+                    (
+                        String::from("startingheight"),
+                        crate::json::Value::integer(i64::from(peer.starting_height)),
+                    ),
                     (String::from("synced_headers"), synced_headers),
                     (String::from("synced_blocks"), synced_blocks),
                     (
+                        String::from("inflight"),
+                        crate::json::Value::Array(inflight),
+                    ),
+                    (
                         String::from("connection_type"),
-                        crate::json::Value::String(String::from("block-relay-only")),
+                        crate::json::Value::String(String::from(peer.connection_type.as_str())),
                     ),
                     (
                         String::from("transport_protocol_type"),
@@ -1067,7 +1227,20 @@ impl Server {
                         String::from("session_id"),
                         crate::json::Value::String(session_id),
                     ),
-                ])
+                ];
+                if let Some(mapped_as) = peer.mapped_as {
+                    fields.push((
+                        String::from("mapped_as"),
+                        crate::json::Value::unsigned(u64::from(mapped_as.get())),
+                    ));
+                }
+                if let Some(ping_time) = peer.ping_time {
+                    fields.push((
+                        String::from("pingtime"),
+                        crate::json::Value::float(ping_time.as_secs_f64()),
+                    ));
+                }
+                crate::json::Value::Object(fields)
             })
             .collect();
         crate::json::Value::Array(items)
@@ -1153,6 +1326,23 @@ fn parse_block_verbosity(value: Option<&crate::json::Value>) -> Result<BlockVerb
             RPC_INVALID_PARAMETER,
             "Verbosity must be 0 or 1",
         )),
+    }
+}
+
+fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcError {
+    match error {
+        crate::chain::ReadStoredBlockError::NotFound => {
+            RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found")
+        }
+        crate::chain::ReadStoredBlockError::NoDatadir => {
+            RpcError::new(RPC_MISC_ERROR, "Block not available (no datadir)")
+        }
+        crate::chain::ReadStoredBlockError::NotStored => {
+            RpcError::new(RPC_MISC_ERROR, "Block not available (not stored)")
+        }
+        crate::chain::ReadStoredBlockError::ReadFailed => {
+            RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be read")
+        }
     }
 }
 
@@ -1618,6 +1808,12 @@ fn reply_error(
     crate::json::Value::Object(fields)
 }
 
+fn json_line(value: &crate::json::Value) -> String {
+    let mut text = value.to_json();
+    text.push('\n');
+    text
+}
+
 fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http::Response {
     let status = match error.code {
         RPC_INVALID_REQUEST => crate::http::ErrorStatus::BadRequest,
@@ -1626,7 +1822,7 @@ fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http
     };
     crate::http::Response::JsonError {
         status,
-        body: format!("{}\n", reply_error(JsonRpcVersion::V1, error, id).to_json()),
+        body: json_line(&reply_error(JsonRpcVersion::V1, error, id)),
     }
 }
 
@@ -1669,21 +1865,24 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let written = write!(out, "{byte:02x}");
-        assert!(written.is_ok());
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0_u8; bytes.len() * 2];
+    let (pairs, remainder) = out.as_chunks_mut::<2>();
+    assert!(remainder.is_empty());
+    for (&byte, pair) in bytes.iter().zip(pairs) {
+        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
+        pair[1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
-    out
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(_) => unreachable!(),
+    }
 }
 
 fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for &byte in bytes.iter().rev() {
-        let written = write!(out, "{byte:02x}");
-        assert!(written.is_ok());
-    }
-    out
+    let mut reversed = *bytes;
+    reversed.reverse();
+    hex_lower(&reversed)
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -1765,6 +1964,7 @@ pub(crate) mod fuzz {
                 },
                 started: std::time::Instant::now(),
                 peers: Box::new(Vec::new),
+                stale_tip: Box::new(|| false),
                 stop: std::cell::Cell::new(false),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
@@ -2079,7 +2279,13 @@ mod tests {
         chain: &crate::chain::Chain,
         path: std::path::PathBuf,
     ) -> Result<super::Server, std::io::Error> {
-        super::Server::start(chain.view(), path, std::time::Instant::now(), Vec::new)
+        super::Server::start(
+            chain.view(),
+            path,
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
     }
 
     fn post(server: &super::Server, auth: Option<&str>, body: &str) -> crate::http::Response {
@@ -2327,11 +2533,33 @@ mod tests {
             Some(super::hex_lower(&raw).as_str())
         );
 
+        let genesis_hex = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"getblockheader","params":["{genesis_hash}",false]}}"#
+        ));
+        assert_eq!(
+            field(&genesis_hex, "result").as_str(),
+            Some(
+                super::hex_lower(&crate::chainparams::Network::Regtest.genesis().to_bytes())
+                    .as_str()
+            )
+        );
+
         let unknown_hash = "0".repeat(64);
         let not_found = call(&format!(
             r#"{{"jsonrpc":"2.0","id":11,"method":"getblockheader","params":["{unknown_hash}"]}}"#
         ));
         assert_eq!(field(field(&not_found, "error"), "code").as_i64(), Some(-5));
+        let not_found_raw = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"getblockheader","params":["{unknown_hash}",false]}}"#
+        ));
+        assert_eq!(
+            field(field(&not_found_raw, "error"), "code").as_i64(),
+            Some(-5)
+        );
+        assert_eq!(
+            field(field(&not_found_raw, "error"), "message").as_str(),
+            field(field(&not_found, "error"), "message").as_str()
+        );
 
         let bad_hex = call(
             r#"{"jsonrpc":"2.0","id":12,"method":"getblockheader","params":["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]}"#,
@@ -2369,7 +2597,9 @@ mod tests {
         assert_eq!(field(info_obj, "pruned").as_bool(), Some(false));
         assert_eq!(
             field(info_obj, "warnings"),
-            &crate::json::Value::Array(Vec::new())
+            &crate::json::Value::Array(vec![crate::json::Value::String(String::from(
+                "No peers connected"
+            ))])
         );
 
         let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
@@ -2834,7 +3064,7 @@ mod tests {
                 let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
                 let request = format!(
                     "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
-                     Content-Length: {}\r\n\r\n{body}",
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(request.as_bytes()).await.unwrap();
@@ -2849,7 +3079,7 @@ mod tests {
             assert_eq!(exact_fit.len(), super::BODY_LENGTH_MAX);
             let too_big = format!("{exact_fit} ");
 
-            let serve = server.serve(listener);
+            let serve = server.serve(listener, |_| Ok::<(), ()>(()));
             let client = async {
                 let ok_reply = send(exact_fit).await;
                 assert!(ok_reply.starts_with("HTTP/1.1 200 OK\r\n"), "{ok_reply}");
@@ -2880,7 +3110,9 @@ mod tests {
                 if !client_done && client.as_mut().poll(context).is_ready() {
                     client_done = true;
                 }
-                if !serve_done && serve.as_mut().poll(context).is_ready() {
+                if !serve_done && let std::task::Poll::Ready(result) = serve.as_mut().poll(context)
+                {
+                    result.unwrap();
                     serve_done = true;
                 }
                 if serve_done && client_done {
@@ -2890,6 +3122,117 @@ mod tests {
                 }
             })
             .await;
+        });
+    }
+
+    #[test]
+    fn serve_reports_http_failures() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = temp_cookie("rpc-failures");
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let server = start_server(&chain, path).unwrap();
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let auth = format!(
+                "Basic {}",
+                encode_base64(server.cookie.credentials.as_bytes())
+            );
+            let failures = std::cell::RefCell::new(Vec::new());
+            {
+                let serve = server.serve(listener, |failure| {
+                    failures.borrow_mut().push(failure);
+                    Ok::<(), ()>(())
+                });
+                let client = async {
+                    let reset = tokio::net::TcpStream::connect(address).await.unwrap();
+                    reset.set_zero_linger().unwrap();
+                    drop(reset);
+
+                    let mut idle = Vec::new();
+                    for _ in 0..crate::http::EXCHANGES_MAX {
+                        idle.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                    }
+
+                    let body = r#"{"jsonrpc":"2.0","id":1,"method":"stop","params":[]}"#;
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let request = format!(
+                        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(request.as_bytes()).await.unwrap();
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response).await.unwrap();
+                    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                    assert!(response.contains(super::STOP_RESULT), "{response}");
+                    drop(idle);
+                };
+                let mut serve = std::pin::pin!(serve);
+                let mut client = std::pin::pin!(client);
+                let mut serve_done = false;
+                let mut client_done = false;
+                std::future::poll_fn(|context| {
+                    if !client_done && client.as_mut().poll(context).is_ready() {
+                        client_done = true;
+                    }
+                    if !serve_done && serve.as_mut().poll(context).is_ready() {
+                        serve_done = true;
+                    }
+                    if serve_done && client_done {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
+            let recorded = failures.into_inner();
+            assert!(
+                recorded.contains(&super::Failure::Io),
+                "expected Io failure in {recorded:?}"
+            );
+            assert!(
+                recorded.contains(&super::Failure::Evicted),
+                "expected Evicted failure in {recorded:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn serve_propagates_failure_callback_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = temp_cookie("rpc-failure-err");
+            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let server = start_server(&chain, path).unwrap();
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let serve = server.serve(listener, Err);
+            let client = async {
+                let reset = tokio::net::TcpStream::connect(address).await.unwrap();
+                reset.set_zero_linger().unwrap();
+                drop(reset);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut client = std::pin::pin!(client);
+            let mut client_done = false;
+            let result = std::future::poll_fn(|context| {
+                if !client_done && client.as_mut().poll(context).is_ready() {
+                    client_done = true;
+                }
+                serve.as_mut().poll(context)
+            })
+            .await;
+            assert_eq!(result, Err(super::Failure::Io));
         });
     }
 
@@ -3250,6 +3593,17 @@ mod tests {
             field(field(&unstored_err, "error"), "code").as_i64(),
             Some(-1)
         );
+        let unstored_hex_err = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"getblock","params":["{hash_3}",0]}}"#
+        ));
+        assert_eq!(
+            field(field(&unstored_hex_err, "error"), "code").as_i64(),
+            Some(-1)
+        );
+        assert_eq!(
+            field(field(&unstored_hex_err, "error"), "message").as_str(),
+            field(field(&unstored_err, "error"), "message").as_str()
+        );
 
         for (params, expected_code) in [
             ("[]".to_owned(), -1),
@@ -3265,6 +3619,7 @@ mod tests {
                 -8,
             ),
             (format!("[\"{}\"]", "0".repeat(64)), -5),
+            (format!("[\"{}\",0]", "0".repeat(64)), -5),
         ] {
             let err = call(&format!(
                 r#"{{"jsonrpc":"2.0","id":6,"method":"getblock","params":{params}}}"#
@@ -3315,6 +3670,19 @@ mod tests {
         assert_eq!(
             field(field(&no_datadir, "error"), "code").as_i64(),
             Some(-1)
+        );
+        let no_datadir_hex = ok_json(post(
+            &mem_server,
+            Some(&mem_auth),
+            &format!(r#"{{"jsonrpc":"2.0","id":8,"method":"getblock","params":["{mem_hash}",0]}}"#),
+        ));
+        assert_eq!(
+            field(field(&no_datadir_hex, "error"), "code").as_i64(),
+            Some(-1)
+        );
+        assert_eq!(
+            field(field(&no_datadir_hex, "error"), "message").as_str(),
+            field(field(&no_datadir, "error"), "message").as_str()
         );
     }
 
@@ -3410,9 +3778,13 @@ mod tests {
         let started = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(42))
             .unwrap();
-        let server = super::Server::start(chain.view(), path, started, move || {
-            peers_reader.borrow().clone()
-        })
+        let server = super::Server::start(
+            chain.view(),
+            path,
+            started,
+            move || peers_reader.borrow().clone(),
+            || false,
+        )
         .unwrap();
         assert!(format!("{server:?}").contains("Server"));
         let auth = format!(
@@ -3459,7 +3831,9 @@ mod tests {
         );
         assert_eq!(
             field(net_obj, "warnings"),
-            &crate::json::Value::Array(Vec::new())
+            &crate::json::Value::Array(vec![crate::json::Value::String(String::from(
+                "No peers connected"
+            ))])
         );
         let crate::json::Value::Array(networks) = field(net_obj, "networks") else {
             panic!("expected networks array");
@@ -3507,11 +3881,26 @@ mod tests {
             start_height: 10,
             relay: false,
         };
-        let peer_1 = super::PeerInfo::outbound(0, addr_1, &version_1, 1_700_000_000, None);
+        let peer_1 = super::PeerInfo::outbound(
+            0,
+            addr_1,
+            &version_1,
+            1_700_000_000,
+            None,
+            super::ConnectionType::BlockRelayOnly,
+            None,
+        );
         let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
             std::array::from_fn(|index| u8::try_from(index).unwrap());
-        let mut peer_2 =
-            super::PeerInfo::outbound(1, addr_2, &version_2, 1_700_000_000, Some(session_id));
+        let mut peer_2 = super::PeerInfo::outbound(
+            1,
+            addr_2,
+            &version_2,
+            1_700_000_000,
+            Some(session_id),
+            super::ConnectionType::OutboundFullRelay,
+            None,
+        );
         peer_2.set_synced_headers(10);
         peer_2.set_synced_blocks(8);
         *peers_cell.borrow_mut() = vec![peer_1, peer_2];
@@ -3681,7 +4070,16 @@ mod tests {
             relay: false,
         };
         assert_eq!(
-            super::PeerInfo::outbound(0, addr, &version, u64::MAX, None).time_offset,
+            super::PeerInfo::outbound(
+                0,
+                addr,
+                &version,
+                u64::MAX,
+                None,
+                super::ConnectionType::BlockRelayOnly,
+                None,
+            )
+            .time_offset,
             i64::MIN
         );
 
@@ -3870,5 +4268,524 @@ mod tests {
         drop(server);
         drop(chain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_response_size_limit_enforces_exact_boundary_aborts_early_and_rolls_back_stop() {
+        let path = temp_cookie("batch-limit");
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mut server = start_server(&chain, path).unwrap();
+        server.peers = Box::new(|| {
+            panic!("batch dispatched getconnectioncount after exceeding the byte limit")
+        });
+
+        let parse_items = |json: &str| {
+            let mut value = crate::json::parse(json.as_bytes()).unwrap();
+            match &mut value {
+                crate::json::Value::Array(items) => std::mem::take(items),
+                _ => panic!("expected array"),
+            }
+        };
+
+        let two_items = r#"[{"jsonrpc":"2.0","id":1,"method":"getblockcount"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
+        let baseline = server.handle_batch_with_limit(parse_items(two_items), 1024);
+        let crate::http::Response::Ok {
+            body: baseline_body,
+            ..
+        } = baseline
+        else {
+            panic!("expected ok response");
+        };
+        let exact_len = baseline_body.len();
+
+        let at_exact = server.handle_batch_with_limit(parse_items(two_items), exact_len);
+        assert_eq!(
+            at_exact,
+            crate::http::Response::Ok {
+                content_type: super::CONTENT_TYPE_JSON,
+                body: baseline_body,
+            }
+        );
+
+        let over_by_one = server.handle_batch_with_limit(parse_items(two_items), exact_len - 1);
+        match over_by_one {
+            crate::http::Response::JsonError { status, body } => {
+                assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                assert!(body.ends_with('\n'));
+                let parsed = crate::json::parse(body.as_bytes()).unwrap();
+                assert_eq!(
+                    field(field(&parsed, "error"), "code").as_i64(),
+                    Some(super::RPC_INVALID_REQUEST)
+                );
+                assert_eq!(
+                    field(field(&parsed, "error"), "message").as_str(),
+                    Some("Batch response too large")
+                );
+                assert!(field(&parsed, "id").is_null());
+            }
+            other => panic!("expected JsonError, got {other:?}"),
+        }
+
+        let mut with_trailing_notification = parse_items(two_items);
+        with_trailing_notification.push(
+            crate::json::parse(br#"{"jsonrpc":"2.0","method":"getconnectioncount"}"#).unwrap(),
+        );
+        let aborted = server.handle_batch_with_limit(with_trailing_notification, exact_len - 1);
+        assert!(matches!(
+            aborted,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(!server.stop.get());
+
+        let stop_then_overflow = r#"[{"jsonrpc":"2.0","id":1,"method":"stop"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
+        let rolled_back =
+            server.handle_batch_with_limit(parse_items(stop_then_overflow), exact_len);
+        assert!(matches!(
+            rolled_back,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(!server.stop.get());
+
+        let stop_notif_then_overflow = r#"[{"jsonrpc":"2.0","method":"stop"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
+        let rolled_back_notif =
+            server.handle_batch_with_limit(parse_items(stop_notif_then_overflow), 10);
+        assert!(matches!(
+            rolled_back_notif,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(!server.stop.get());
+
+        let notification = r#"[{"jsonrpc":"2.0","method":"stop"}]"#;
+        assert_eq!(
+            server.handle_batch_with_limit(parse_items(notification), 0),
+            crate::http::Response::NoContent
+        );
+        assert!(server.stop.get());
+        server.stop.set(false);
+        assert!(matches!(
+            server.handle_batch_with_limit(parse_items(stop_then_overflow), 1024),
+            crate::http::Response::Ok { .. }
+        ));
+        assert!(server.stop.get());
+
+        let preserves_existing_stop =
+            server.handle_batch_with_limit(parse_items(two_items), exact_len - 1);
+        assert!(matches!(
+            preserves_existing_stop,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(server.stop.get());
+    }
+
+    #[test]
+    fn getblock_batch_response_exceeding_max_bytes_returns_bounded_error() {
+        let path = temp_cookie("getblock-batch-cap");
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+
+        let mut script_sig = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig.push(0x01);
+        let mut padding_script = vec![0x6a];
+        padding_script.resize(300_000, 0xaa);
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: padding_script,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: coinbase.txid().to_byte_array(),
+            time: genesis.time + 10,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let (block, checked, raw) = build_checked_raw_block(
+            &chain,
+            1,
+            genesis.hash(),
+            genesis.time + 10,
+            coinbase,
+            Vec::new(),
+        );
+        chain.connect_blocks(&checked, &[]).unwrap();
+
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let block_hash = crate::chain::hash_display(block.header.hash()).to_string();
+        let expected_hex = super::hex_lower(&raw);
+
+        let single = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{block_hash}",0]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(&single, "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+
+        let small_batch = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"[{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{block_hash}",0]}},{{"jsonrpc":"2.0","id":2,"method":"getblock","params":["{block_hash}",0]}}]"#
+            ),
+        ));
+        let crate::json::Value::Array(ref small_items) = small_batch else {
+            panic!("expected array");
+        };
+        assert_eq!(small_items.len(), 2);
+        assert_eq!(
+            field(&small_items[0], "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+        assert_eq!(
+            field(&small_items[1], "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+
+        let large_batch_body = format!(
+            "[{}]",
+            (1..=32)
+                .map(|id| format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{block_hash}",0]}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let oversized = post(&server, Some(&auth), &large_batch_body);
+        match oversized {
+            crate::http::Response::JsonError { status, body } => {
+                assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                assert!(
+                    body.len() < 256,
+                    "unexpected error body size: {}",
+                    body.len()
+                );
+                let parsed = crate::json::parse(body.as_bytes()).unwrap();
+                assert_eq!(
+                    field(field(&parsed, "error"), "code").as_i64(),
+                    Some(super::RPC_INVALID_REQUEST)
+                );
+                assert_eq!(
+                    field(field(&parsed, "error"), "message").as_str(),
+                    Some("Batch response too large")
+                );
+            }
+            other => panic!("expected JsonError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn peer_info_exposes_stall_traffic_and_connection_type_and_warnings_reflect_peer_health() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let peers_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::<super::PeerInfo>::new()));
+        let peers_reader = std::rc::Rc::clone(&peers_cell);
+        let stale_tip_cell = std::rc::Rc::new(std::cell::Cell::new(false));
+        let stale_tip_reader = std::rc::Rc::clone(&stale_tip_cell);
+        let cookie = temp_cookie("peer-diagnostics");
+        let server = super::Server::start(
+            chain.view(),
+            cookie,
+            std::time::Instant::now(),
+            move || peers_reader.borrow().clone(),
+            move || stale_tip_reader.get(),
+        )
+        .unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
+        let mut version = <crate::protocol::Version as crate::serialize::Decode>::decode(
+            &mut crate::fixtures::version_payload().as_slice(),
+        )
+        .unwrap();
+        version.start_height = 42;
+
+        let mut peer = super::PeerInfo::outbound(
+            1,
+            addr,
+            &version,
+            1_700_000_000,
+            None,
+            super::ConnectionType::BlockRelayOnly,
+            None,
+        );
+        peer.update_stats(crate::net::PeerStats {
+            last_send: 1_700_000_010,
+            last_recv: 1_700_000_012,
+            bytes_sent: 1_234,
+            bytes_recv: 5_678,
+            ping_time: Some(std::time::Duration::from_millis(25)),
+            in_flight: vec![10, 11],
+            stall: None,
+        });
+        peers_cell.borrow_mut().push(peer);
+
+        let peers_resp = call(r#"{"jsonrpc":"2.0","id":1,"method":"getpeerinfo","params":[]}"#);
+        let crate::json::Value::Array(peer_list) = field(&peers_resp, "result") else {
+            panic!("expected peer array");
+        };
+        let peer_obj = &peer_list[0];
+        assert_eq!(
+            field(peer_obj, "connection_type").as_str(),
+            Some("block-relay-only")
+        );
+        assert_eq!(field(peer_obj, "startingheight").as_i64(), Some(42));
+        assert_eq!(field(peer_obj, "lastsend").as_i64(), Some(1_700_000_010));
+        assert_eq!(field(peer_obj, "lastrecv").as_i64(), Some(1_700_000_012));
+        assert_eq!(field(peer_obj, "bytessent").as_i64(), Some(1_234));
+        assert_eq!(field(peer_obj, "bytesrecv").as_i64(), Some(5_678));
+        let pingtime: f64 = field(peer_obj, "pingtime").to_json().parse().unwrap();
+        assert!((pingtime - 0.025).abs() < 1e-6, "{pingtime}");
+        assert_eq!(
+            field(peer_obj, "inflight"),
+            &crate::json::Value::Array(vec![
+                crate::json::Value::integer(10),
+                crate::json::Value::integer(11),
+            ])
+        );
+
+        let bc_healthy =
+            call(r#"{"jsonrpc":"2.0","id":2,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_healthy, "result"), "warnings"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        let net_healthy = call(r#"{"jsonrpc":"2.0","id":3,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_healthy, "result"), "warnings"),
+            &crate::json::Value::Array(Vec::new())
+        );
+
+        let session_id: [u8; crate::bip324::SESSION_ID_LEN] =
+            std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let recorded_at = std::time::Instant::now();
+        let mut full_relay = super::PeerInfo::outbound(
+            2,
+            addr,
+            &version,
+            1_700_000_020,
+            Some(session_id),
+            super::ConnectionType::OutboundFullRelay,
+            std::num::NonZeroU32::new(64512),
+        );
+        full_relay.update_stats_at(
+            crate::net::PeerStats {
+                last_send: 1_700_000_030,
+                last_recv: 1_700_000_031,
+                bytes_sent: 100,
+                bytes_recv: 200,
+                ping_time: None,
+                in_flight: vec![12],
+                stall: Some(crate::net::StallWarning::new(
+                    crate::net::StallKind::Block,
+                    std::time::Duration::from_secs(75),
+                )),
+            },
+            recorded_at,
+        );
+        assert_eq!(
+            server.warnings_at(
+                std::slice::from_ref(&full_relay),
+                recorded_at + std::time::Duration::from_secs(45),
+            ),
+            vec![crate::json::Value::String(String::from(
+                "Peer 127.0.0.1:18444 stalled on block for 120s"
+            ))]
+        );
+        *peers_cell.borrow_mut() = vec![full_relay];
+
+        let peers_resp = call(r#"{"jsonrpc":"2.0","id":4,"method":"getpeerinfo","params":[]}"#);
+        let crate::json::Value::Array(peer_list) = field(&peers_resp, "result") else {
+            panic!("expected peer array");
+        };
+        let peer_obj = &peer_list[0];
+        assert_eq!(
+            field(peer_obj, "connection_type").as_str(),
+            Some("outbound-full-relay")
+        );
+        assert_eq!(field(peer_obj, "mapped_as").as_i64(), Some(64512));
+        assert!(!has_field(peer_obj, "pingtime"));
+
+        let expected_warnings = crate::json::Value::Array(vec![crate::json::Value::String(
+            String::from("Peer 127.0.0.1:18444 stalled on block for 75s"),
+        )]);
+        let bc_stalled =
+            call(r#"{"jsonrpc":"2.0","id":5,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_stalled, "result"), "warnings"),
+            &expected_warnings
+        );
+        let net_stalled = call(r#"{"jsonrpc":"2.0","id":6,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_stalled, "result"), "warnings"),
+            &expected_warnings
+        );
+
+        stale_tip_cell.set(true);
+        let expected_stalled_and_stale = crate::json::Value::Array(vec![
+            crate::json::Value::String(String::from(
+                "Peer 127.0.0.1:18444 stalled on block for 75s",
+            )),
+            crate::json::Value::String(String::from("Chain tip is stale")),
+        ]);
+        let bc_both = call(r#"{"jsonrpc":"2.0","id":7,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_both, "result"), "warnings"),
+            &expected_stalled_and_stale
+        );
+        let net_both = call(r#"{"jsonrpc":"2.0","id":8,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_both, "result"), "warnings"),
+            &expected_stalled_and_stale
+        );
+
+        let manual_peer = super::PeerInfo::outbound(
+            3,
+            addr,
+            &version,
+            1_700_000_040,
+            None,
+            super::ConnectionType::Manual,
+            None,
+        );
+        *peers_cell.borrow_mut() = vec![manual_peer];
+        let manual_resp = call(r#"{"jsonrpc":"2.0","id":9,"method":"getpeerinfo","params":[]}"#);
+        let crate::json::Value::Array(manual_list) = field(&manual_resp, "result") else {
+            panic!("expected peer array");
+        };
+        assert_eq!(
+            field(&manual_list[0], "connection_type").as_str(),
+            Some("manual")
+        );
+        assert!(!has_field(&manual_list[0], "mapped_as"));
+
+        let expected_stale_only = crate::json::Value::Array(vec![crate::json::Value::String(
+            String::from("Chain tip is stale"),
+        )]);
+        let bc_stale =
+            call(r#"{"jsonrpc":"2.0","id":10,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_stale, "result"), "warnings"),
+            &expected_stale_only
+        );
+        let net_stale = call(r#"{"jsonrpc":"2.0","id":11,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_stale, "result"), "warnings"),
+            &expected_stale_only
+        );
+
+        peers_cell.borrow_mut().clear();
+        let expected_no_peers_and_stale = crate::json::Value::Array(vec![
+            crate::json::Value::String(String::from("No peers connected")),
+            crate::json::Value::String(String::from("Chain tip is stale")),
+        ]);
+        let bc_empty_stale =
+            call(r#"{"jsonrpc":"2.0","id":12,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_empty_stale, "result"), "warnings"),
+            &expected_no_peers_and_stale
+        );
+        let net_empty_stale =
+            call(r#"{"jsonrpc":"2.0","id":13,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_empty_stale, "result"), "warnings"),
+            &expected_no_peers_and_stale
+        );
+
+        stale_tip_cell.set(false);
+        let expected_no_peers = crate::json::Value::Array(vec![crate::json::Value::String(
+            String::from("No peers connected"),
+        )]);
+        let bc_cleared =
+            call(r#"{"jsonrpc":"2.0","id":14,"method":"getblockchaininfo","params":[]}"#);
+        assert_eq!(
+            field(field(&bc_cleared, "result"), "warnings"),
+            &expected_no_peers
+        );
+        let net_cleared =
+            call(r#"{"jsonrpc":"2.0","id":15,"method":"getnetworkinfo","params":[]}"#);
+        assert_eq!(
+            field(field(&net_cleared, "result"), "warnings"),
+            &expected_no_peers
+        );
+    }
+
+    #[test]
+    fn hex_lower_encodes_all_byte_values_and_reversed_hashes() {
+        assert_eq!(super::hex_lower(&[]), "");
+        assert_eq!(super::hex_lower(&[0x00]), "00");
+        assert_eq!(super::hex_lower(&[0x0a, 0xf5, 0xff]), "0af5ff");
+
+        let all_bytes: Vec<u8> = (0_u8..=u8::MAX).collect();
+        let encoded = super::hex_lower(&all_bytes);
+        let expected: String = all_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(encoded, expected);
+
+        let mut raw = [0_u8; 32];
+        for (index, slot) in raw.iter_mut().enumerate() {
+            *slot = u8::try_from(index).unwrap();
+        }
+        let reversed = super::hex_lower_reversed(&raw);
+        let expected_reversed: String =
+            raw.iter().rev().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(reversed, expected_reversed);
     }
 }
