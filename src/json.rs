@@ -174,23 +174,30 @@ impl Value {
 }
 
 fn write_escaped_string(text: &str, out: &mut String) {
+    out.reserve(text.len() + 2);
     out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if u32::from(ch) < 0x20 || ch == '\u{007f}' => {
-                let written = write!(out, "\\u{:04x}", u32::from(ch));
+    let mut start = 0;
+    for (index, &byte) in text.as_bytes().iter().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' && byte != 0x7f {
+            continue;
+        }
+        out.push_str(&text[start..index]);
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let written = write!(out, "\\u{byte:04x}");
                 assert!(written.is_ok());
             }
-            ch => out.push(ch),
         }
+        start = index + 1;
     }
+    out.push_str(&text[start..]);
     out.push('"');
 }
 
@@ -749,5 +756,47 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn write_escaped_string_handles_controls_utf8_boundaries_and_reserves_capacity() {
+        assert_eq!(super::Value::String(String::new()).to_json(), "\"\"");
+        assert_eq!(
+            super::Value::String(String::from("\"\\")).to_json(),
+            "\"\\\"\\\\\""
+        );
+
+        let mut all_controls = String::new();
+        for code in 0x00_u8..=0x1f_u8 {
+            all_controls.push(char::from(code));
+        }
+        all_controls.push('\u{007f}');
+        let encoded_controls = super::Value::String(all_controls.clone()).to_json();
+        assert_eq!(
+            encoded_controls,
+            "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\
+             \\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\
+             \\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\""
+        );
+        assert_eq!(
+            super::parse(encoded_controls.as_bytes()),
+            Ok(super::Value::String(all_controls))
+        );
+
+        let mixed = String::from("\n \u{00e9}\"\u{20bf}\\\u{1f680}\t\u{007f}\u{1d161}\u{0000}");
+        let encoded_mixed = super::Value::String(mixed.clone()).to_json();
+        assert_eq!(
+            encoded_mixed,
+            "\"\\n \u{00e9}\\\"\u{20bf}\\\\\u{1f680}\\t\\u007f\u{1d161}\\u0000\""
+        );
+        assert_eq!(
+            super::parse(encoded_mixed.as_bytes()),
+            Ok(super::Value::String(mixed))
+        );
+
+        let mut reserved = String::new();
+        super::write_escaped_string(&"a".repeat(1024), &mut reserved);
+        assert_eq!(reserved.len(), 1026);
+        assert!(reserved.capacity() >= 1026 && reserved.capacity() < 2048);
     }
 }

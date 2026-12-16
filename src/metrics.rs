@@ -112,6 +112,49 @@ const RECONNECTS: Definition = Definition::counter(
     "Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again.",
 );
 
+const PEERS_CONNECTED: Definition =
+    Definition::gauge("elo_peers_connected", "The connected peers, by role.");
+
+const PEER_OUTBOUND_GROUPS: Definition = Definition::gauge(
+    "elo_peer_outbound_groups",
+    "The distinct network groups among automatic outbound peers.",
+);
+
+const PEER_OUTBOUND_ASNS: Definition = Definition::gauge(
+    "elo_peer_outbound_asns",
+    "The distinct ASNs mapped by ASMap among automatic outbound peers.",
+);
+
+const PEERS_DISCOURAGED: Definition = Definition::gauge(
+    "elo_peers_discouraged",
+    "The distinct peer IP addresses currently discouraged for misbehavior.",
+);
+
+const PEER_CONNECTS: Definition = Definition::counter(
+    "elo_peer_connects_total",
+    "The peers that completed handshake, by role.",
+);
+
+const PEER_DISCONNECTS: Definition = Definition::counter(
+    "elo_peer_disconnects_total",
+    "The connected peers that disconnected, by cause.",
+);
+
+const PEER_MISBEHAVIOR: Definition = Definition::counter(
+    "elo_peer_misbehavior_total",
+    "The misbehavior violations recorded against peers.",
+);
+
+const PEER_STALE_TIP_EVICTIONS: Definition = Definition::counter(
+    "elo_peer_stale_tip_evictions_total",
+    "The automatic outbound peers evicted during stale-tip recovery.",
+);
+
+const PEER_BLOCK_STALL_DISCONNECTS: Definition = Definition::counter(
+    "elo_peer_block_stall_disconnects_total",
+    "The peers disconnected for stalling block downloads.",
+);
+
 const RECEIVED_MESSAGES: Definition = Definition::counter(
     "elo_peer_received_messages_total",
     "The messages from the peer that elo read whole and checked, by command: other for each command that elo does not know.",
@@ -150,6 +193,10 @@ pub struct Metrics {
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     reconnects: std::cell::Cell<u64>,
+    peer_pool: std::cell::Cell<PeerPoolSnapshot>,
+    peer_connects: [std::cell::Cell<u64>; crate::peer_manager::PeerRole::ALL.len()],
+    peer_disconnects: [std::cell::Cell<u64>; DisconnectCause::ALL.len()],
+    peer_misbehavior: std::cell::Cell<u64>,
     received: Traffic,
     sent: Traffic,
     addresses_accepted: std::cell::Cell<u64>,
@@ -158,6 +205,88 @@ pub struct Metrics {
     io_failures: std::cell::Cell<u64>,
     timeout_failures: std::cell::Cell<u64>,
     evicted_failures: std::cell::Cell<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PeerPoolSnapshot {
+    pub slots: crate::peer_manager::SlotCounts,
+    pub outbound_asns: usize,
+    pub discouraged: usize,
+}
+
+impl PeerPoolSnapshot {
+    fn count_for_role(self, role: crate::peer_manager::PeerRole) -> usize {
+        match role {
+            crate::peer_manager::PeerRole::OutboundFull => self.slots.full_outbound,
+            crate::peer_manager::PeerRole::BlockRelayOnly => self.slots.block_relay_only,
+            crate::peer_manager::PeerRole::Feeler => 0,
+            crate::peer_manager::PeerRole::Manual => self.slots.manual,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisconnectCause {
+    Remote,
+    Io,
+    Protocol,
+    Misbehavior,
+    BlockStall,
+    StaleTipEviction,
+    FeelerComplete,
+    Policy,
+    Storage,
+}
+
+impl DisconnectCause {
+    const ALL: [Self; 9] = [
+        Self::Remote,
+        Self::Io,
+        Self::Protocol,
+        Self::Misbehavior,
+        Self::BlockStall,
+        Self::StaleTipEviction,
+        Self::FeelerComplete,
+        Self::Policy,
+        Self::Storage,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Remote => 0,
+            Self::Io => 1,
+            Self::Protocol => 2,
+            Self::Misbehavior => 3,
+            Self::BlockStall => 4,
+            Self::StaleTipEviction => 5,
+            Self::FeelerComplete => 6,
+            Self::Policy => 7,
+            Self::Storage => 8,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Io => "io",
+            Self::Protocol => "protocol",
+            Self::Misbehavior => "misbehavior",
+            Self::BlockStall => "block_stall",
+            Self::StaleTipEviction => "stale_tip_eviction",
+            Self::FeelerComplete => "feeler_complete",
+            Self::Policy => "policy",
+            Self::Storage => "storage",
+        }
+    }
+}
+
+const fn peer_role_index(role: crate::peer_manager::PeerRole) -> usize {
+    match role {
+        crate::peer_manager::PeerRole::OutboundFull => 0,
+        crate::peer_manager::PeerRole::BlockRelayOnly => 1,
+        crate::peer_manager::PeerRole::Feeler => 2,
+        crate::peer_manager::PeerRole::Manual => 3,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +325,11 @@ impl Metrics {
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
+            peer_pool: std::cell::Cell::new(PeerPoolSnapshot::default()),
+            peer_connects: [const { std::cell::Cell::new(0) };
+                crate::peer_manager::PeerRole::ALL.len()],
+            peer_disconnects: [const { std::cell::Cell::new(0) }; DisconnectCause::ALL.len()],
+            peer_misbehavior: std::cell::Cell::new(0),
             received: Traffic::new(),
             sent: Traffic::new(),
             addresses_accepted: std::cell::Cell::new(0),
@@ -246,7 +380,7 @@ impl Metrics {
             }
             std::cmp::Ordering::Greater => {
                 let delta = next_height - before_height;
-                assert!(delta <= crate::net_processing::BLOCKS_WINDOW_MAX);
+                assert!(delta <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
                 assert_eq!(progress.tip(), before.tip());
                 assert_eq!(progress.low_work_download(), before.low_work_download());
                 let delta = u64::try_from(delta).expect("usize fits in u64");
@@ -302,6 +436,31 @@ impl Metrics {
         self.reconnects.set(self.reconnects.get().saturating_add(1));
     }
 
+    pub(crate) fn set_peer_pool(&self, pool: PeerPoolSnapshot) {
+        assert!(pool.slots.total() <= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX);
+        assert!(pool.outbound_asns <= pool.slots.automatic());
+        assert!(pool.discouraged <= crate::misbehavior::DISCOURAGED_MAX);
+        self.peer_pool.set(pool);
+    }
+
+    pub(crate) fn record_peer_connect(&self, role: crate::peer_manager::PeerRole) {
+        let counter = &self.peer_connects[peer_role_index(role)];
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    pub(crate) fn record_peer_disconnect(&self, cause: DisconnectCause) {
+        if cause == DisconnectCause::Misbehavior {
+            self.record_peer_misbehavior();
+        }
+        let counter = &self.peer_disconnects[cause.index()];
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    pub(crate) fn record_peer_misbehavior(&self) {
+        self.peer_misbehavior
+            .set(self.peer_misbehavior.get().saturating_add(1));
+    }
+
     pub(crate) fn addresses_counts(&self, accepted: u64, rate_limited: u64) {
         self.addresses_accepted
             .set(self.addresses_accepted.get().saturating_add(accepted));
@@ -318,17 +477,6 @@ impl Metrics {
 
     pub(crate) fn sent(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
         self.sent.count(msg_type, wire_length);
-    }
-
-    pub(crate) fn addresses(&self, received: &crate::addr_relay::Received) {
-        const { assert!(usize::BITS <= u64::BITS) };
-        for (counter, count) in [
-            (&self.addresses_accepted, received.accepted().len()),
-            (&self.addresses_rate_limited, received.rate_limited()),
-        ] {
-            assert!(count <= crate::p2p_bounds::ADDR_COUNT_MAX);
-            counter.set(counter.get().saturating_add(count as u64));
-        }
     }
 
     pub fn listen(
@@ -371,6 +519,11 @@ impl Metrics {
 
     fn text(&self) -> String {
         self.text_at(std::time::Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_for_test(&self) -> String {
+        self.text()
     }
 
     fn text_at(&self, now: std::time::Instant) -> String {
@@ -427,6 +580,37 @@ impl Metrics {
         text.family(PEER_STALL_SECONDS)
             .sample(progress.peer_stall_seconds_at(now));
         text.family(RECONNECTS).sample(self.reconnects.get());
+        let pool = self.peer_pool.get();
+        let mut family = text.family(PEERS_CONNECTED);
+        for role in crate::peer_manager::PeerRole::ALL {
+            family.sample_labelled("role", role.name(), pool.count_for_role(role));
+        }
+        text.family(PEER_OUTBOUND_GROUPS)
+            .sample(pool.slots.automatic());
+        text.family(PEER_OUTBOUND_ASNS).sample(pool.outbound_asns);
+        text.family(PEERS_DISCOURAGED).sample(pool.discouraged);
+        let mut family = text.family(PEER_CONNECTS);
+        for role in crate::peer_manager::PeerRole::ALL {
+            family.sample_labelled(
+                "role",
+                role.name(),
+                self.peer_connects[peer_role_index(role)].get(),
+            );
+        }
+        let mut family = text.family(PEER_DISCONNECTS);
+        for cause in DisconnectCause::ALL {
+            family.sample_labelled(
+                "cause",
+                cause.name(),
+                self.peer_disconnects[cause.index()].get(),
+            );
+        }
+        text.family(PEER_MISBEHAVIOR)
+            .sample(self.peer_misbehavior.get());
+        text.family(PEER_STALE_TIP_EVICTIONS)
+            .sample(self.peer_disconnects[DisconnectCause::StaleTipEviction.index()].get());
+        text.family(PEER_BLOCK_STALL_DISCONNECTS)
+            .sample(self.peer_disconnects[DisconnectCause::BlockStall.index()].get());
         for (definition, counts) in [
             (RECEIVED_MESSAGES, &self.received.messages),
             (RECEIVED_BYTES, &self.received.bytes),
@@ -724,6 +908,50 @@ elo_peer_stall_seconds 0
 # TYPE elo_reconnects_total counter
 ";
 
+    const EXPECTED_PEER_POOL: &str = "\
+# HELP elo_peers_connected The connected peers, by role.
+# TYPE elo_peers_connected gauge
+elo_peers_connected{role=\"outbound_full\"} 0
+elo_peers_connected{role=\"block_relay_only\"} 0
+elo_peers_connected{role=\"feeler\"} 0
+elo_peers_connected{role=\"manual\"} 0
+# HELP elo_peer_outbound_groups The distinct network groups among automatic outbound peers.
+# TYPE elo_peer_outbound_groups gauge
+elo_peer_outbound_groups 0
+# HELP elo_peer_outbound_asns The distinct ASNs mapped by ASMap among automatic outbound peers.
+# TYPE elo_peer_outbound_asns gauge
+elo_peer_outbound_asns 0
+# HELP elo_peers_discouraged The distinct peer IP addresses currently discouraged for misbehavior.
+# TYPE elo_peers_discouraged gauge
+elo_peers_discouraged 0
+# HELP elo_peer_connects_total The peers that completed handshake, by role.
+# TYPE elo_peer_connects_total counter
+elo_peer_connects_total{role=\"outbound_full\"} 0
+elo_peer_connects_total{role=\"block_relay_only\"} 0
+elo_peer_connects_total{role=\"feeler\"} 0
+elo_peer_connects_total{role=\"manual\"} 0
+# HELP elo_peer_disconnects_total The connected peers that disconnected, by cause.
+# TYPE elo_peer_disconnects_total counter
+elo_peer_disconnects_total{cause=\"remote\"} 0
+elo_peer_disconnects_total{cause=\"io\"} 0
+elo_peer_disconnects_total{cause=\"protocol\"} 0
+elo_peer_disconnects_total{cause=\"misbehavior\"} 0
+elo_peer_disconnects_total{cause=\"block_stall\"} 0
+elo_peer_disconnects_total{cause=\"stale_tip_eviction\"} 0
+elo_peer_disconnects_total{cause=\"feeler_complete\"} 0
+elo_peer_disconnects_total{cause=\"policy\"} 0
+elo_peer_disconnects_total{cause=\"storage\"} 0
+# HELP elo_peer_misbehavior_total The misbehavior violations recorded against peers.
+# TYPE elo_peer_misbehavior_total counter
+elo_peer_misbehavior_total 0
+# HELP elo_peer_stale_tip_evictions_total The automatic outbound peers evicted during stale-tip recovery.
+# TYPE elo_peer_stale_tip_evictions_total counter
+elo_peer_stale_tip_evictions_total 0
+# HELP elo_peer_block_stall_disconnects_total The peers disconnected for stalling block downloads.
+# TYPE elo_peer_block_stall_disconnects_total counter
+elo_peer_block_stall_disconnects_total 0
+";
+
     const EXPECTED_ADDRESSES: &str = "\
 # HELP elo_peer_addresses_total The addresses in addr and addrv2 messages from the peer, by outcome: accepted under the rate limit, or rate_limited and dropped.
 # TYPE elo_peer_addresses_total counter
@@ -952,7 +1180,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; 16]),
             traffic(1, [0; 16]),
@@ -1429,7 +1657,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let mut over_window_chain = chain_at(0);
         let mut over_window_blocks = Vec::new();
         let mut prev = genesis;
-        for height in 1..=crate::net_processing::BLOCKS_WINDOW_MAX + 1 {
+        for height in 1..=crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 1 {
             let block = regtest_block(height, prev, 1, 1);
             prev = block.header;
             over_window_blocks.push(block);
@@ -1876,5 +2104,56 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 .text()
                 .contains("elo_utreexo_blocks_waiting_proof 0\n")
         );
+    }
+
+    #[test]
+    fn multi_peer_pool_gauges_and_enforcement_counters_render_within_body_bound() {
+        let metrics = metrics();
+        metrics.set_peer_pool(super::PeerPoolSnapshot {
+            slots: crate::peer_manager::SlotCounts {
+                full_outbound: 6,
+                block_relay_only: 2,
+                manual: 1,
+            },
+            outbound_asns: 7,
+            discouraged: 3,
+        });
+        metrics.record_peer_connect(crate::peer_manager::PeerRole::OutboundFull);
+        metrics.record_peer_connect(crate::peer_manager::PeerRole::BlockRelayOnly);
+        metrics.record_peer_connect(crate::peer_manager::PeerRole::Feeler);
+        metrics.record_peer_connect(crate::peer_manager::PeerRole::Manual);
+        for cause in super::DisconnectCause::ALL {
+            metrics.record_peer_disconnect(cause);
+        }
+        metrics.record_peer_misbehavior();
+        let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+        for expected in [
+            "elo_peers_connected{role=\"outbound_full\"} 6\n",
+            "elo_peers_connected{role=\"block_relay_only\"} 2\n",
+            "elo_peers_connected{role=\"feeler\"} 0\n",
+            "elo_peers_connected{role=\"manual\"} 1\n",
+            "elo_peer_outbound_groups 8\n",
+            "elo_peer_outbound_asns 7\n",
+            "elo_peers_discouraged 3\n",
+            "elo_peer_connects_total{role=\"outbound_full\"} 1\n",
+            "elo_peer_connects_total{role=\"block_relay_only\"} 1\n",
+            "elo_peer_connects_total{role=\"feeler\"} 1\n",
+            "elo_peer_connects_total{role=\"manual\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"remote\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"io\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"protocol\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"misbehavior\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"block_stall\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"stale_tip_eviction\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"feeler_complete\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"policy\"} 1\n",
+            "elo_peer_disconnects_total{cause=\"storage\"} 1\n",
+            "elo_peer_misbehavior_total 2\n",
+            "elo_peer_stale_tip_evictions_total 1\n",
+            "elo_peer_block_stall_disconnects_total 1\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in:\n{text}");
+        }
     }
 }
