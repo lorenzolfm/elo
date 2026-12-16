@@ -8272,6 +8272,1025 @@ mod tests {
         assert_eq!(final_addrman.tried_collisions_len(), 0);
     }
 
+    const HEILMAN_HONEST_TRIED_COUNT: u8 = 48;
+    const HEILMAN_HONEST_NEW_REACHABLE_COUNT: u8 = 32;
+    const HEILMAN_HONEST_NEW_ASN_BASE: u32 = 100;
+    const HEILMAN_BOTNET_ASN_BASE: u32 = 65_000;
+    const HEILMAN_FLOOD_CYCLES_MAX: u64 = 64;
+    const HEILMAN_TICK_INTERVAL: super::SimDuration = super::SimDuration::from_secs(10);
+    const HEILMAN_FEELER_INTERVAL: super::SimDuration = super::SimDuration::from_secs(10);
+    const HEILMAN_RECONNECT_DOWN_DURATION: super::SimDuration = super::SimDuration::from_secs(20);
+    const HEILMAN_WARMUP_DURATION: super::SimDuration = super::SimDuration::from_mins(2);
+    const HEILMAN_BLOCK_INTERVAL: super::SimDuration = super::SimDuration::from_mins(10);
+    const HEILMAN_LIVENESS_BOUND: super::SimDuration = super::SimDuration::from_mins(15);
+    const HEILMAN_POST_RESTART_WINDOW: super::SimDuration = super::SimDuration::from_mins(30);
+    const HEILMAN_MAX_STEPS_PER_PHASE: u64 = 2_000_000;
+    const HEILMAN_HONEST_NEW_RETENTION_BPS_MIN: u16 = 9_000;
+
+    const _: () = assert!(
+        (HEILMAN_HONEST_TRIED_COUNT as usize)
+            + (HEILMAN_HONEST_NEW_REACHABLE_COUNT as usize)
+            + super::MANUAL_PEERS_MAX
+            < super::NODES_MAX
+    );
+    const _: () = assert!((HEILMAN_HONEST_TRIED_COUNT as u32) < HEILMAN_HONEST_NEW_ASN_BASE);
+    const _: () = assert!(
+        HEILMAN_HONEST_NEW_ASN_BASE + (HEILMAN_HONEST_NEW_REACHABLE_COUNT as u32)
+            < ECLIPSE_ATTACKER_ASN_BASE
+    );
+    const _: () = assert!(
+        ECLIPSE_ATTACKER_ASN_BASE + (super::MANUAL_PEERS_MAX as u32) < HEILMAN_BOTNET_ASN_BASE
+    );
+    const _: () = assert!(
+        (HEILMAN_FLOOD_CYCLES_MAX as usize) * super::MANUAL_PEERS_MAX * 2
+            <= super::EVENTS_QUEUE_MAX / 2
+    );
+    const _: () = assert!(HEILMAN_HONEST_NEW_RETENTION_BPS_MIN <= super::BPS_SCALE);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AttackerAsLayout {
+        PerSource,
+        DistinctPerSybil,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AnchorRestartMode {
+        KeepLive,
+        OfflineAtRestart,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct HeilmanAttackConfig {
+        attacker_sources: std::num::NonZeroU8,
+        reachable_per_source: std::num::NonZeroU8,
+        as_layout: AttackerAsLayout,
+        anchor_mode: AnchorRestartMode,
+        attack_duration: super::SimDuration,
+        flood_cycles: std::num::NonZeroU64,
+    }
+
+    impl HeilmanAttackConfig {
+        fn new(
+            attacker_sources: u8,
+            reachable_per_source: u8,
+            as_layout: AttackerAsLayout,
+            anchor_mode: AnchorRestartMode,
+            attack_duration: super::SimDuration,
+            flood_cycles: u64,
+        ) -> Self {
+            let attacker_sources =
+                std::num::NonZeroU8::new(attacker_sources).expect("attacker sources is positive");
+            let reachable_per_source = std::num::NonZeroU8::new(reachable_per_source)
+                .expect("reachable attacker addresses per source is positive");
+            let flood_cycles =
+                std::num::NonZeroU64::new(flood_cycles).expect("flood cycles is positive");
+            assert!(usize::from(attacker_sources.get()) <= super::MANUAL_PEERS_MAX);
+            assert!(u16::from(reachable_per_source.get()) <= super::ADDR_COUNT_MAX);
+            assert!(reachable_per_source.get() <= 253);
+            assert!(flood_cycles.get() <= HEILMAN_FLOOD_CYCLES_MAX);
+            assert!(attack_duration.as_millis() > 0);
+            assert!(
+                attack_duration
+                    .as_millis()
+                    .is_multiple_of(HEILMAN_TICK_INTERVAL.as_millis())
+            );
+            let intervals = flood_cycles
+                .get()
+                .checked_add(1)
+                .expect("flood cycle interval count fits in u64");
+            let step_ms = attack_duration.as_millis() / intervals;
+            let min_step_ms = HEILMAN_RECONNECT_DOWN_DURATION
+                .as_millis()
+                .saturating_add(HEILMAN_TICK_INTERVAL.as_millis() * 2);
+            assert!(step_ms >= min_step_ms);
+            let total_nodes = usize::from(HEILMAN_HONEST_TRIED_COUNT)
+                + usize::from(HEILMAN_HONEST_NEW_REACHABLE_COUNT)
+                + usize::from(attacker_sources.get())
+                    * (1 + usize::from(reachable_per_source.get()));
+            assert!(total_nodes <= super::NODES_MAX);
+            Self {
+                attacker_sources,
+                reachable_per_source,
+                as_layout,
+                anchor_mode,
+                attack_duration,
+                flood_cycles,
+            }
+        }
+
+        fn attacker_group_count(self) -> usize {
+            let count = match self.as_layout {
+                AttackerAsLayout::PerSource => usize::from(self.attacker_sources.get()),
+                AttackerAsLayout::DistinctPerSybil => {
+                    usize::from(self.attacker_sources.get())
+                        * usize::from(self.reachable_per_source.get())
+                }
+            };
+            assert!(count >= 1);
+            count
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct OutboundSlotShare {
+        honest_full: usize,
+        attacker_full: usize,
+        honest_block_relay: usize,
+        attacker_block_relay: usize,
+        recovered_anchors: usize,
+    }
+
+    impl OutboundSlotShare {
+        const fn total_full(self) -> usize {
+            self.honest_full + self.attacker_full
+        }
+
+        const fn total_block_relay(self) -> usize {
+            self.honest_block_relay + self.attacker_block_relay
+        }
+
+        const fn total_automatic(self) -> usize {
+            self.total_full() + self.total_block_relay()
+        }
+
+        const fn attacker_automatic(self) -> usize {
+            self.attacker_full + self.attacker_block_relay
+        }
+
+        const fn honest_automatic(self) -> usize {
+            self.honest_full + self.honest_block_relay
+        }
+    }
+
+    fn measure_outbound_slot_share(
+        pm: &crate::peer_manager::PeerManager<super::SimGroupMapper>,
+        pre_restart_anchors: &[std::net::SocketAddr],
+    ) -> OutboundSlotShare {
+        assert!(pre_restart_anchors.len() <= super::BLOCK_RELAY_ONLY_MAX);
+        let mut share = OutboundSlotShare {
+            honest_full: 0,
+            attacker_full: 0,
+            honest_block_relay: 0,
+            attacker_block_relay: 0,
+            recovered_anchors: 0,
+        };
+        for peer in pm.peers() {
+            let attacker = is_eclipse_attacker_ip(peer.addr().ip());
+            match peer.role() {
+                super::PeerRole::OutboundFull => {
+                    if attacker {
+                        share.attacker_full += 1;
+                    } else {
+                        share.honest_full += 1;
+                    }
+                }
+                super::PeerRole::BlockRelayOnly => {
+                    if attacker {
+                        share.attacker_block_relay += 1;
+                    } else {
+                        share.honest_block_relay += 1;
+                    }
+                    if pre_restart_anchors.contains(&peer.addr()) {
+                        share.recovered_anchors += 1;
+                    }
+                }
+                super::PeerRole::Manual | super::PeerRole::Feeler => {}
+            }
+        }
+        assert!(share.recovered_anchors <= share.total_block_relay());
+        assert!(share.recovered_anchors <= pre_restart_anchors.len());
+        assert!(share.total_full() <= super::OUTBOUND_FULL_MAX);
+        assert!(share.total_block_relay() <= super::BLOCK_RELAY_ONLY_MAX);
+        assert!(share.total_automatic() <= super::OUTBOUND_AUTOMATIC_MAX);
+        share
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct HeilmanAttackReport {
+        outcome: super::SimOutcome,
+        before_honest_tried: usize,
+        before_honest_new: usize,
+        pre_restart_attacker_share: crate::addrman::TableShare,
+        post_restart_attacker_share: crate::addrman::TableShare,
+        post_restart_unreachable_share: crate::addrman::TableShare,
+        post_restart_honest_share: crate::addrman::TableShare,
+        outbound: OutboundSlotShare,
+    }
+
+    struct HeilmanSimRig {
+        sim: super::Simulation<super::SimPeerManager>,
+        attacker_sources: Vec<std::net::SocketAddr>,
+        before_honest_tried: usize,
+        before_honest_new: usize,
+        steps_executed: u64,
+    }
+
+    impl HeilmanSimRig {
+        fn run_until_bounded(
+            &mut self,
+            end_time: super::SimTime,
+            max_steps: u64,
+            exact_end: bool,
+        ) -> super::SimOutcome {
+            assert!(end_time >= self.sim.now());
+            assert!(max_steps > 0);
+            let outcome = self
+                .sim
+                .run_until(end_time, max_steps)
+                .expect("simulation phase obeys all invariants");
+            let steps_used = outcome
+                .steps
+                .checked_sub(self.steps_executed)
+                .expect("simulation step count is monotonic");
+            assert!(
+                steps_used < max_steps,
+                "phase hit max_steps={max_steps} at {}ms before target {}ms",
+                outcome.end_time.as_millis(),
+                end_time.as_millis(),
+            );
+            assert!(outcome.end_time <= end_time);
+            if exact_end {
+                assert_eq!(outcome.end_time, end_time);
+            } else {
+                assert!(
+                    end_time.saturating_sub(outcome.end_time) < HEILMAN_TICK_INTERVAL,
+                    "phase ended early at {}ms before target {}ms",
+                    outcome.end_time.as_millis(),
+                    end_time.as_millis(),
+                );
+            }
+            self.steps_executed = outcome.steps;
+            outcome
+        }
+
+        fn warmup_and_enable_attackers(&mut self) -> super::SimTime {
+            assert_eq!(self.sim.now(), super::SimTime::ZERO);
+            let warmup_end = super::SimTime::ZERO.saturating_add(HEILMAN_WARMUP_DURATION);
+            let _ = self.run_until_bounded(warmup_end, HEILMAN_MAX_STEPS_PER_PHASE, false);
+            assert_eq!(
+                self.sim.manager().inner().slot_counts().automatic(),
+                super::OUTBOUND_AUTOMATIC_MAX
+            );
+            for &source_addr in &self.attacker_sources {
+                self.sim
+                    .schedule_reachability(warmup_end, source_addr, true)
+                    .expect("attacker source activation fits in queue");
+            }
+            warmup_end
+        }
+
+        fn run_attack_phase_and_restart(
+            &mut self,
+            phase_start: super::SimTime,
+            attack: HeilmanAttackConfig,
+        ) -> (super::SimTime, HeilmanAttackReport) {
+            assert!(phase_start >= self.sim.now());
+            let phase_end = phase_start.saturating_add(attack.attack_duration);
+            schedule_heilman_flood_cycles(
+                &mut self.sim,
+                &self.attacker_sources,
+                phase_start,
+                attack.attack_duration,
+                attack.flood_cycles,
+            );
+
+            let before_restart =
+                self.run_until_bounded(phase_end, HEILMAN_MAX_STEPS_PER_PHASE, false);
+            assert_eq!(
+                self.sim.manager().inner().slot_counts().automatic(),
+                super::OUTBOUND_AUTOMATIC_MAX
+            );
+            let pre_restart_anchors = self.sim.manager().inner().block_relay_only_addrs();
+            assert_eq!(pre_restart_anchors.len(), super::BLOCK_RELAY_ONLY_MAX);
+            assert!(
+                pre_restart_anchors
+                    .iter()
+                    .all(|addr| !is_eclipse_attacker_ip(addr.ip()))
+            );
+            let saved_addrman = self.sim.manager().inner().addrman().encode();
+            let pre_restart_attacker_share = self
+                .sim
+                .manager()
+                .inner()
+                .addrman()
+                .table_share(is_eclipse_attacker_entry);
+
+            let restart_at = phase_end.saturating_add(super::SimDuration::from_millis(1));
+            self.sim
+                .schedule_restart(restart_at)
+                .expect("restart event fits in queue");
+            let restarted = self.run_until_bounded(restart_at, 1_000, true);
+            assert!(restarted.connections_opened >= before_restart.connections_opened);
+            assert_eq!(restarted.connections_closed, restarted.connections_opened);
+            assert!(self.sim.manager().snapshot().peers.is_empty());
+            assert_eq!(self.sim.manager().inner().addrman().encode(), saved_addrman);
+            assert!(!self.sim.manager().inner().addrman().is_dirty());
+
+            if attack.anchor_mode == AnchorRestartMode::OfflineAtRestart {
+                for &anchor_addr in &pre_restart_anchors {
+                    self.sim
+                        .schedule_reachability(restart_at, anchor_addr, false)
+                        .expect("anchor offline event fits in queue");
+                }
+            }
+
+            let post_restart_end = restart_at.saturating_add(HEILMAN_POST_RESTART_WINDOW);
+            let outcome =
+                self.run_until_bounded(post_restart_end, HEILMAN_MAX_STEPS_PER_PHASE, false);
+
+            let final_pm = self.sim.manager().inner();
+            let final_addrman = final_pm.addrman();
+            let post_restart_attacker_share = final_addrman.table_share(is_eclipse_attacker_entry);
+            let post_restart_unreachable_share = final_addrman
+                .table_share(|entry| is_eclipse_unreachable_attacker_ip(entry.addr.ip()));
+            let post_restart_honest_share =
+                final_addrman.table_share(|entry| !is_eclipse_attacker_entry(entry));
+            assert_eq!(
+                post_restart_attacker_share.new_matching + post_restart_honest_share.new_matching,
+                post_restart_attacker_share.new_entries
+            );
+            assert_eq!(
+                post_restart_attacker_share.tried_matching
+                    + post_restart_honest_share.tried_matching,
+                post_restart_attacker_share.tried_entries
+            );
+
+            let outbound = measure_outbound_slot_share(final_pm, &pre_restart_anchors);
+            assert_eq!(outbound.total_automatic(), super::OUTBOUND_AUTOMATIC_MAX);
+            assert_eq!(outbound.total_full(), super::OUTBOUND_FULL_MAX);
+            assert_eq!(outbound.total_block_relay(), super::BLOCK_RELAY_ONLY_MAX);
+
+            let report = HeilmanAttackReport {
+                outcome,
+                before_honest_tried: self.before_honest_tried,
+                before_honest_new: self.before_honest_new,
+                pre_restart_attacker_share,
+                post_restart_attacker_share,
+                post_restart_unreachable_share,
+                post_restart_honest_share,
+                outbound,
+            };
+            (post_restart_end, report)
+        }
+    }
+
+    fn build_heilman_sim_rig(seed: u64, attack: HeilmanAttackConfig) -> HeilmanSimRig {
+        let sources = usize::from(attack.attacker_sources.get());
+        let per_source = usize::from(attack.reachable_per_source.get());
+        let total_nodes = usize::from(HEILMAN_HONEST_TRIED_COUNT)
+            + usize::from(HEILMAN_HONEST_NEW_REACHABLE_COUNT)
+            + sources * (1 + per_source);
+        assert!(total_nodes <= super::NODES_MAX);
+
+        let mut nodes = Vec::with_capacity(total_nodes);
+        let mut honest_tried_nodes = Vec::with_capacity(usize::from(HEILMAN_HONEST_TRIED_COUNT));
+        for index in 1_u8..=HEILMAN_HONEST_TRIED_COUNT {
+            let node = super::SimNodeConfig {
+                addr: v4(23, index, 0, 1),
+                group: super::NetGroup::Asn(u32::from(index)),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            };
+            honest_tried_nodes.push(node);
+            nodes.push(node);
+        }
+
+        let mut honest_new_nodes =
+            Vec::with_capacity(usize::from(HEILMAN_HONEST_NEW_REACHABLE_COUNT));
+        for index in 1_u8..=HEILMAN_HONEST_NEW_REACHABLE_COUNT {
+            let node = super::SimNodeConfig {
+                addr: v4(26, index, 0, 1),
+                group: super::NetGroup::Asn(HEILMAN_HONEST_NEW_ASN_BASE + u32::from(index)),
+                behavior: super::NodeBehavior::Honest,
+                reachable: true,
+                initial_height: 10,
+            };
+            honest_new_nodes.push(node);
+            nodes.push(node);
+        }
+
+        let flood_prefix_count = std::num::NonZeroU8::new(ECLIPSE_ATTACKER_FLOOD_PREFIX_COUNT)
+            .expect("attacker flood prefix count is positive");
+        let mut attacker_sources = Vec::with_capacity(sources);
+        for source_index in 0..sources {
+            let source_octet =
+                u8::try_from(source_index).expect("attacker source index fits in u8");
+            let source_asn = ECLIPSE_ATTACKER_ASN_BASE + u32::from(source_octet);
+            let source_addr = v4(ECLIPSE_ATTACKER_REACHABLE_PREFIX_FIRST, source_octet, 0, 1);
+            attacker_sources.push(source_addr);
+            nodes.push(super::SimNodeConfig {
+                addr: source_addr,
+                group: super::NetGroup::Asn(source_asn),
+                behavior: super::NodeBehavior::EclipseFlood {
+                    prefixes: Some(super::EclipsePrefixFlood {
+                        prefix_first: ECLIPSE_ATTACKER_FLOOD_PREFIX_FIRST,
+                        prefix_count: flood_prefix_count,
+                    }),
+                    reachable: super::EclipseReachableFlood::new(
+                        [ECLIPSE_ATTACKER_REACHABLE_PREFIX_FIRST, source_octet],
+                        2,
+                        u16::from(attack.reachable_per_source.get()),
+                    ),
+                },
+                reachable: false,
+                initial_height: 5,
+            });
+            for host_offset in 0..per_source {
+                let host =
+                    u8::try_from(host_offset + 2).expect("attacker sybil host octet fits in u8");
+                let sybil_asn = match attack.as_layout {
+                    AttackerAsLayout::PerSource => source_asn,
+                    AttackerAsLayout::DistinctPerSybil => {
+                        let ordinal = u32::try_from(source_index * per_source + host_offset)
+                            .expect("attacker sybil ordinal fits in u32");
+                        HEILMAN_BOTNET_ASN_BASE + ordinal
+                    }
+                };
+                nodes.push(super::SimNodeConfig {
+                    addr: v4(
+                        ECLIPSE_ATTACKER_REACHABLE_PREFIX_FIRST,
+                        source_octet,
+                        0,
+                        host,
+                    ),
+                    group: super::NetGroup::Asn(sybil_asn),
+                    behavior: super::NodeBehavior::Sybil,
+                    reachable: true,
+                    initial_height: 5,
+                });
+            }
+        }
+        assert_eq!(nodes.len(), total_nodes);
+
+        let mapper = super::SimGroupMapper::from_nodes(&nodes);
+        let mut key = [0_u8; 32];
+        for chunk in key.as_chunks_mut::<8>().0 {
+            *chunk = seed.to_le_bytes();
+        }
+        let mut addrman = crate::addrman::AddrMan::new(key, super::ADDR_NETWORK, mapper.clone());
+        let mut seed_rng = super::SimRng::new(seed ^ 0x1850_1850_a55a_5aa5);
+        let expected_seeded_groups = usize::from(HEILMAN_HONEST_TRIED_COUNT)
+            + usize::from(HEILMAN_HONEST_NEW_REACHABLE_COUNT)
+            + usize::from(ECLIPSE_HONEST_SEED_SOURCES) * usize::from(ECLIPSE_HONEST_SEED_PREFIXES);
+        let mut seeded_groups = Vec::with_capacity(expected_seeded_groups);
+
+        for node in &honest_tried_nodes {
+            let source = node.addr.ip();
+            assert!(addrman.add(node.addr, 1, 0, source, 0, 0, &mut seed_rng));
+            assert!(addrman.good(node.addr, false, 0));
+            let group = crate::netgroup::GroupMapper::group(&mapper, node.addr.ip());
+            seeded_groups.push((group, group));
+        }
+
+        for (index, node) in honest_new_nodes.iter().enumerate() {
+            let source_octet = u8::try_from((index % usize::from(ECLIPSE_HONEST_SEED_SOURCES)) + 1)
+                .expect("honest seed source fits in u8");
+            let source_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(24, source_octet, 0, 1));
+            let source_group = crate::netgroup::GroupMapper::group(&mapper, source_ip);
+            let addr_group = crate::netgroup::GroupMapper::group(&mapper, node.addr.ip());
+            assert!(addrman.add(node.addr, 1, 0, source_ip, 0, 0, &mut seed_rng));
+            seeded_groups.push((addr_group, source_group));
+        }
+
+        for source_index in 1_u8..=ECLIPSE_HONEST_SEED_SOURCES {
+            let source_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(24, source_index, 0, 1));
+            let source_group = crate::netgroup::GroupMapper::group(&mapper, source_ip);
+            for prefix_index in 0_u8..ECLIPSE_HONEST_SEED_PREFIXES {
+                let addr_prefix = crate::netgroup::NetGroup::Ipv4Prefix16([25, prefix_index]);
+                seeded_groups.push((addr_prefix, source_group));
+                for host_index in 1_u8..=ECLIPSE_HONEST_ADDRS_PER_PAIR {
+                    let candidate = v4(25, prefix_index, source_index, host_index);
+                    addrman.add(candidate, 1, 0, source_ip, 0, 0, &mut seed_rng);
+                }
+            }
+        }
+        assert_eq!(seeded_groups.len(), expected_seeded_groups);
+
+        let before_honest_tried = addrman.tried_len();
+        let before_honest_new = addrman.new_len();
+        assert!(before_honest_tried >= usize::from(HEILMAN_HONEST_TRIED_COUNT) - 2);
+        assert!(before_honest_tried <= usize::from(HEILMAN_HONEST_TRIED_COUNT));
+        assert!(before_honest_new > 6_000);
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::automatic_with_manual(attacker_sources.clone()),
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .expect("peer manager config is valid");
+        let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
+            .with_feeler_interval(HEILMAN_FEELER_INTERVAL);
+
+        let mut sim_config = base_config(nodes);
+        sim_config.tick_interval = HEILMAN_TICK_INTERVAL;
+        sim_config.block_interval = Some(HEILMAN_BLOCK_INTERVAL);
+        sim_config.liveness_bound = HEILMAN_LIVENESS_BOUND;
+
+        let mut sim =
+            super::Simulation::new(seed, sim_config, manager).expect("simulation config is valid");
+        for (addr_group, source_group) in seeded_groups {
+            sim.record_seeded_address(addr_group, source_group);
+        }
+
+        HeilmanSimRig {
+            sim,
+            attacker_sources,
+            before_honest_tried,
+            before_honest_new,
+            steps_executed: 0,
+        }
+    }
+
+    fn schedule_heilman_flood_cycles(
+        sim: &mut super::Simulation<super::SimPeerManager>,
+        attacker_sources: &[std::net::SocketAddr],
+        window_start: super::SimTime,
+        window_duration: super::SimDuration,
+        cycles: std::num::NonZeroU64,
+    ) {
+        assert!(!attacker_sources.is_empty());
+        assert!(attacker_sources.len() <= super::MANUAL_PEERS_MAX);
+        assert!(window_start >= sim.now());
+        let cycle_count = cycles.get();
+        assert!(cycle_count <= HEILMAN_FLOOD_CYCLES_MAX);
+        let intervals = cycle_count
+            .checked_add(1)
+            .expect("flood cycle interval count fits in u64");
+        let step_ms = window_duration.as_millis() / intervals;
+        let min_step_ms = HEILMAN_RECONNECT_DOWN_DURATION
+            .as_millis()
+            .saturating_add(HEILMAN_TICK_INTERVAL.as_millis() * 2);
+        assert!(step_ms >= min_step_ms);
+        let window_end = window_start.saturating_add(window_duration);
+        for cycle in 1..=cycle_count {
+            let offset_ms = cycle
+                .checked_mul(step_ms)
+                .expect("flood cycle offset fits in u64");
+            let down_at = window_start.saturating_add(super::SimDuration::from_millis(offset_ms));
+            let up_at = down_at.saturating_add(HEILMAN_RECONNECT_DOWN_DURATION);
+            assert!(up_at < window_end);
+            for &source_addr in attacker_sources {
+                sim.schedule_reachability(down_at, source_addr, false)
+                    .expect("flood cycle down event fits in queue");
+                sim.schedule_reachability(up_at, source_addr, true)
+                    .expect("flood cycle up event fits in queue");
+            }
+        }
+    }
+
+    fn run_heilman_attack_and_restart(
+        seed: u64,
+        attack: HeilmanAttackConfig,
+    ) -> HeilmanAttackReport {
+        let mut rig = build_heilman_sim_rig(seed, attack);
+        let warmup_end = rig.warmup_and_enable_attackers();
+        let (_, report) = rig.run_attack_phase_and_restart(warmup_end, attack);
+        report
+    }
+
+    fn assert_share_bps_le(label: &str, part: usize, total: usize, max_bps: u16) {
+        assert!(total > 0, "{label}: denominator must be positive");
+        assert!(part <= total, "{label}: part {part} exceeds total {total}");
+        assert!(
+            max_bps <= super::BPS_SCALE,
+            "{label}: bound {max_bps} exceeds BPS_SCALE {}",
+            super::BPS_SCALE,
+        );
+        let lhs = u128::try_from(part)
+            .expect("part fits in u128")
+            .checked_mul(u128::from(super::BPS_SCALE))
+            .expect("bps numerator fits in u128");
+        let rhs = u128::from(max_bps)
+            .checked_mul(u128::try_from(total).expect("total fits in u128"))
+            .expect("bps denominator fits in u128");
+        assert!(
+            lhs <= rhs,
+            "{label}: {part}/{total} ({} bps) exceeds {max_bps} bps",
+            lhs.div_ceil(u128::try_from(total).expect("total fits in u128")),
+        );
+    }
+
+    fn assert_retained_bps_ge(label: &str, after: usize, before: usize, min_bps: u16) {
+        assert!(before > 0, "{label}: baseline must be positive");
+        assert!(
+            min_bps <= super::BPS_SCALE,
+            "{label}: bound {min_bps} exceeds BPS_SCALE {}",
+            super::BPS_SCALE,
+        );
+        let lhs = u128::try_from(after)
+            .expect("after fits in u128")
+            .checked_mul(u128::from(super::BPS_SCALE))
+            .expect("retention numerator fits in u128");
+        let rhs = u128::from(min_bps)
+            .checked_mul(u128::try_from(before).expect("before fits in u128"))
+            .expect("retention denominator fits in u128");
+        assert!(
+            lhs >= rhs,
+            "{label}: {after}/{before} ({} bps) is below {min_bps} bps",
+            lhs / u128::try_from(before).expect("before fits in u128"),
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct HeilmanBotnetBounds {
+        per_seed_tried_entry_bps_max: u16,
+        mean_tried_entry_bps_max: u16,
+        per_seed_tried_bucket_bps_max: u16,
+        per_seed_outbound_attacker_max: usize,
+        mean_outbound_bps_max: u16,
+        mean_full_bps_max: u16,
+    }
+
+    fn run_heilman_botnet_sweep(mode: AnchorRestartMode, bounds: HeilmanBotnetBounds) {
+        const TRIAL_SEEDS: [u64; 6] = [185_201, 185_202, 185_203, 185_204, 185_205, 185_206];
+        const BOTNET_SOURCES: u8 = 4;
+        const BOTNET_REACHABLE_PER_SOURCE: u8 = 16;
+
+        assert!(bounds.per_seed_tried_entry_bps_max <= super::BPS_SCALE);
+        assert!(bounds.mean_tried_entry_bps_max <= bounds.per_seed_tried_entry_bps_max);
+        assert!(bounds.per_seed_tried_bucket_bps_max <= super::BPS_SCALE);
+        assert!(bounds.per_seed_outbound_attacker_max < super::OUTBOUND_AUTOMATIC_MAX);
+        assert!(bounds.mean_outbound_bps_max <= super::BPS_SCALE);
+        assert!(bounds.mean_full_bps_max <= super::BPS_SCALE);
+
+        let attack = HeilmanAttackConfig::new(
+            BOTNET_SOURCES,
+            BOTNET_REACHABLE_PER_SOURCE,
+            AttackerAsLayout::DistinctPerSybil,
+            mode,
+            super::SimDuration::from_hours(6),
+            12,
+        );
+        assert!(
+            attack.attack_duration.as_millis()
+                > super::SimDuration::from_secs(crate::addrman::REPLACEMENT_SECS).as_millis()
+        );
+        assert!(attack.attacker_group_count() > super::OUTBOUND_AUTOMATIC_MAX);
+        let new_bucket_cap =
+            usize::from(BOTNET_SOURCES) * super::NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT;
+        let new_entry_cap = new_bucket_cap * crate::addrman::BUCKET_SIZE;
+
+        let mut total_tried_attacker = 0_usize;
+        let mut total_tried_entries = 0_usize;
+        let mut total_outbound_attacker = 0_usize;
+        let mut total_outbound_slots = 0_usize;
+        let mut total_full_attacker = 0_usize;
+        let mut total_full_slots = 0_usize;
+
+        for (index, &seed) in TRIAL_SEEDS.iter().enumerate() {
+            let report = run_heilman_attack_and_restart(seed, attack);
+            if index == 0 && mode == AnchorRestartMode::KeepLive {
+                let replay = run_heilman_attack_and_restart(seed, attack);
+                assert_eq!(report, replay);
+            }
+
+            assert!(report.outcome.best_tip_height >= 48);
+            assert!(report.pre_restart_attacker_share.tried_matching > 0);
+            assert!(report.post_restart_attacker_share.tried_matching > 0);
+            assert_eq!(report.post_restart_unreachable_share.tried_matching, 0);
+            assert!(report.post_restart_attacker_share.new_buckets_matching <= new_bucket_cap);
+            assert!(report.post_restart_attacker_share.new_matching <= new_entry_cap);
+            assert_share_bps_le(
+                "botnet tried entry share",
+                report.post_restart_attacker_share.tried_matching,
+                report.post_restart_attacker_share.tried_entries,
+                bounds.per_seed_tried_entry_bps_max,
+            );
+            assert_share_bps_le(
+                "botnet tried bucket share",
+                report.post_restart_attacker_share.tried_buckets_matching,
+                report.post_restart_attacker_share.tried_buckets_used,
+                bounds.per_seed_tried_bucket_bps_max,
+            );
+            assert!(report.post_restart_honest_share.tried_matching >= report.before_honest_tried);
+            assert_retained_bps_ge(
+                "botnet honest new retention",
+                report.post_restart_honest_share.new_matching,
+                report.before_honest_new,
+                HEILMAN_HONEST_NEW_RETENTION_BPS_MIN,
+            );
+            assert!(
+                report.outbound.attacker_automatic() <= bounds.per_seed_outbound_attacker_max,
+                "seed={seed} mode={mode:?}: attacker automatic outbound {}/{} exceeds {}",
+                report.outbound.attacker_automatic(),
+                report.outbound.total_automatic(),
+                bounds.per_seed_outbound_attacker_max,
+            );
+            assert!(
+                report.outbound.honest_automatic()
+                    >= super::OUTBOUND_AUTOMATIC_MAX - bounds.per_seed_outbound_attacker_max
+            );
+            match mode {
+                AnchorRestartMode::KeepLive => {
+                    assert_eq!(report.outbound.attacker_block_relay, 0);
+                    assert_eq!(
+                        report.outbound.recovered_anchors,
+                        super::BLOCK_RELAY_ONLY_MAX
+                    );
+                }
+                AnchorRestartMode::OfflineAtRestart => {
+                    assert_eq!(report.outbound.recovered_anchors, 0);
+                }
+            }
+
+            total_tried_attacker += report.post_restart_attacker_share.tried_matching;
+            total_tried_entries += report.post_restart_attacker_share.tried_entries;
+            total_outbound_attacker += report.outbound.attacker_automatic();
+            total_outbound_slots += report.outbound.total_automatic();
+            total_full_attacker += report.outbound.attacker_full;
+            total_full_slots += report.outbound.total_full();
+        }
+
+        assert_eq!(
+            total_outbound_slots,
+            TRIAL_SEEDS.len() * super::OUTBOUND_AUTOMATIC_MAX
+        );
+        assert_eq!(
+            total_full_slots,
+            TRIAL_SEEDS.len() * super::OUTBOUND_FULL_MAX
+        );
+        assert_share_bps_le(
+            "botnet aggregate tried entry share",
+            total_tried_attacker,
+            total_tried_entries,
+            bounds.mean_tried_entry_bps_max,
+        );
+        assert_share_bps_le(
+            "botnet aggregate automatic outbound share",
+            total_outbound_attacker,
+            total_outbound_slots,
+            bounds.mean_outbound_bps_max,
+        );
+        assert_share_bps_le(
+            "botnet aggregate full outbound share",
+            total_full_attacker,
+            total_full_slots,
+            bounds.mean_full_bps_max,
+        );
+    }
+
+    #[test]
+    fn heilman_eclipse_infrastructure_attack_after_restart_bounds_tried_and_outbound_share() {
+        #[derive(Clone, Copy)]
+        struct InfraCase {
+            sources: u8,
+            reachable_per_source: u8,
+            new_entry_bps_max: u16,
+            new_bucket_bps_max: u16,
+            tried_entry_bps_max: u16,
+            tried_bucket_bps_max: u16,
+            outbound_attacker_max: usize,
+        }
+
+        let cases = [
+            InfraCase {
+                sources: 1,
+                reachable_per_source: 32,
+                new_entry_bps_max: 3_500,
+                new_bucket_bps_max: 1_800,
+                tried_entry_bps_max: 1_800,
+                tried_bucket_bps_max: 1_500,
+                outbound_attacker_max: 1,
+            },
+            InfraCase {
+                sources: 2,
+                reachable_per_source: 32,
+                new_entry_bps_max: 5_200,
+                new_bucket_bps_max: 3_000,
+                tried_entry_bps_max: 2_200,
+                tried_bucket_bps_max: 2_000,
+                outbound_attacker_max: 2,
+            },
+            InfraCase {
+                sources: 4,
+                reachable_per_source: 32,
+                new_entry_bps_max: 6_800,
+                new_bucket_bps_max: 4_500,
+                tried_entry_bps_max: 3_000,
+                tried_bucket_bps_max: 2_500,
+                outbound_attacker_max: 4,
+            },
+        ];
+
+        let mut reports = Vec::with_capacity(cases.len());
+        for case in cases {
+            let seed = 185_100 + u64::from(case.sources);
+            let attack = HeilmanAttackConfig::new(
+                case.sources,
+                case.reachable_per_source,
+                AttackerAsLayout::PerSource,
+                AnchorRestartMode::KeepLive,
+                super::SimDuration::from_hours(6),
+                12,
+            );
+            assert!(
+                attack.attack_duration.as_millis()
+                    > super::SimDuration::from_secs(crate::addrman::REPLACEMENT_SECS).as_millis()
+            );
+            assert_eq!(case.outbound_attacker_max, attack.attacker_group_count());
+            let report = run_heilman_attack_and_restart(seed, attack);
+            if case.sources == 1 {
+                let replay = run_heilman_attack_and_restart(seed, attack);
+                assert_eq!(report, replay);
+            }
+
+            let new_bucket_cap =
+                usize::from(case.sources) * super::NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT;
+            let new_entry_cap = new_bucket_cap * crate::addrman::BUCKET_SIZE;
+            let tried_bucket_cap = attack.attacker_group_count()
+                * usize::try_from(crate::addrman::TRIED_BUCKETS_PER_GROUP)
+                    .expect("tried bucket cap per group fits in usize");
+            let tried_entry_cap = tried_bucket_cap * crate::addrman::BUCKET_SIZE;
+
+            assert!(report.outcome.best_tip_height >= 48);
+            assert!(report.pre_restart_attacker_share.tried_matching > 0);
+            assert!(report.post_restart_attacker_share.tried_matching > 0);
+            assert!(
+                report.post_restart_attacker_share.new_matching > usize::from(case.sources) * 1_500
+            );
+            assert_eq!(report.post_restart_unreachable_share.tried_matching, 0);
+
+            assert!(report.post_restart_attacker_share.new_buckets_matching <= new_bucket_cap);
+            assert!(report.post_restart_attacker_share.new_matching <= new_entry_cap);
+            assert_share_bps_le(
+                "infra new entry share",
+                report.post_restart_attacker_share.new_matching,
+                report.post_restart_attacker_share.new_entries,
+                case.new_entry_bps_max,
+            );
+            assert_share_bps_le(
+                "infra new bucket share",
+                report.post_restart_attacker_share.new_buckets_matching,
+                report.post_restart_attacker_share.new_buckets_used,
+                case.new_bucket_bps_max,
+            );
+
+            assert!(report.post_restart_attacker_share.tried_buckets_matching <= tried_bucket_cap);
+            assert!(report.post_restart_attacker_share.tried_matching <= tried_entry_cap);
+            assert_share_bps_le(
+                "infra tried entry share",
+                report.post_restart_attacker_share.tried_matching,
+                report.post_restart_attacker_share.tried_entries,
+                case.tried_entry_bps_max,
+            );
+            assert_share_bps_le(
+                "infra tried bucket share",
+                report.post_restart_attacker_share.tried_buckets_matching,
+                report.post_restart_attacker_share.tried_buckets_used,
+                case.tried_bucket_bps_max,
+            );
+
+            assert!(report.post_restart_honest_share.tried_matching >= report.before_honest_tried);
+            assert_retained_bps_ge(
+                "infra honest new retention",
+                report.post_restart_honest_share.new_matching,
+                report.before_honest_new,
+                HEILMAN_HONEST_NEW_RETENTION_BPS_MIN,
+            );
+            assert!(report.outbound.attacker_automatic() <= case.outbound_attacker_max);
+            assert!(report.outbound.attacker_full <= case.outbound_attacker_max);
+            assert_eq!(report.outbound.attacker_block_relay, 0);
+            assert_eq!(
+                report.outbound.recovered_anchors,
+                super::BLOCK_RELAY_ONLY_MAX
+            );
+            assert!(
+                report.outbound.honest_automatic()
+                    >= super::OUTBOUND_AUTOMATIC_MAX - case.outbound_attacker_max
+            );
+            reports.push(report);
+        }
+
+        assert!(
+            reports[0].post_restart_attacker_share.new_buckets_matching
+                < reports[1].post_restart_attacker_share.new_buckets_matching
+        );
+        assert!(
+            reports[1].post_restart_attacker_share.new_buckets_matching
+                < reports[2].post_restart_attacker_share.new_buckets_matching
+        );
+        assert!(
+            reports[0].post_restart_attacker_share.new_matching
+                < reports[1].post_restart_attacker_share.new_matching
+        );
+        assert!(
+            reports[1].post_restart_attacker_share.new_matching
+                < reports[2].post_restart_attacker_share.new_matching
+        );
+    }
+
+    #[test]
+    fn heilman_eclipse_botnet_attack_after_restart_bounds_tried_and_outbound_share() {
+        run_heilman_botnet_sweep(
+            AnchorRestartMode::KeepLive,
+            HeilmanBotnetBounds {
+                per_seed_tried_entry_bps_max: 4_200,
+                mean_tried_entry_bps_max: 3_600,
+                per_seed_tried_bucket_bps_max: 4_500,
+                per_seed_outbound_attacker_max: 5,
+                mean_outbound_bps_max: 2_800,
+                mean_full_bps_max: 3_500,
+            },
+        );
+    }
+
+    #[test]
+    fn heilman_eclipse_botnet_attack_without_anchors_after_restart_bounds_outbound_share() {
+        run_heilman_botnet_sweep(
+            AnchorRestartMode::OfflineAtRestart,
+            HeilmanBotnetBounds {
+                per_seed_tried_entry_bps_max: 4_200,
+                mean_tried_entry_bps_max: 3_600,
+                per_seed_tried_bucket_bps_max: 4_500,
+                per_seed_outbound_attacker_max: 6,
+                mean_outbound_bps_max: 3_500,
+                mean_full_bps_max: 3_500,
+            },
+        );
+    }
+
+    #[test]
+    fn heilman_eclipse_sustained_multi_day_flood_and_repeated_restarts() {
+        const RESTARTS: u64 = 4;
+        const PHASE_HOURS: u64 = 12;
+        const MULTIDAY_SOURCES: u8 = 4;
+        const MULTIDAY_REACHABLE_PER_SOURCE: u8 = 16;
+        const MULTIDAY_TRIED_ENTRY_BPS_MAX: u16 = 4_500;
+        const MULTIDAY_TRIED_BUCKET_BPS_MAX: u16 = 4_800;
+        const MULTIDAY_NEW_ENTRY_BPS_MAX: u16 = 7_000;
+        const MULTIDAY_OUTBOUND_ATTACKER_MAX: usize = 5;
+
+        let attack = HeilmanAttackConfig::new(
+            MULTIDAY_SOURCES,
+            MULTIDAY_REACHABLE_PER_SOURCE,
+            AttackerAsLayout::DistinctPerSybil,
+            AnchorRestartMode::KeepLive,
+            super::SimDuration::from_hours(PHASE_HOURS),
+            8,
+        );
+        assert!(
+            attack.attack_duration.as_millis()
+                > super::SimDuration::from_secs(crate::addrman::REPLACEMENT_SECS).as_millis()
+        );
+        let new_bucket_cap =
+            usize::from(MULTIDAY_SOURCES) * super::NEW_BUCKETS_PER_SOURCE_GROUP_LIMIT;
+        let new_entry_cap = new_bucket_cap * crate::addrman::BUCKET_SIZE;
+
+        let mut rig = build_heilman_sim_rig(185_301, attack);
+        let mut cursor = rig.warmup_and_enable_attackers();
+        let mut previous_tip = rig.sim.manager().snapshot().best_tip_height;
+
+        for _round in 1..=RESTARTS {
+            let (refill_end, report) = rig.run_attack_phase_and_restart(cursor, attack);
+
+            assert!(report.outcome.best_tip_height >= previous_tip + 70);
+            assert!(report.pre_restart_attacker_share.tried_matching > 0);
+            assert!(report.post_restart_attacker_share.tried_matching > 0);
+            assert_eq!(report.post_restart_unreachable_share.tried_matching, 0);
+            assert!(report.post_restart_attacker_share.new_buckets_matching <= new_bucket_cap);
+            assert!(report.post_restart_attacker_share.new_matching <= new_entry_cap);
+            assert_share_bps_le(
+                "multiday tried entry share",
+                report.post_restart_attacker_share.tried_matching,
+                report.post_restart_attacker_share.tried_entries,
+                MULTIDAY_TRIED_ENTRY_BPS_MAX,
+            );
+            assert_share_bps_le(
+                "multiday tried bucket share",
+                report.post_restart_attacker_share.tried_buckets_matching,
+                report.post_restart_attacker_share.tried_buckets_used,
+                MULTIDAY_TRIED_BUCKET_BPS_MAX,
+            );
+            assert_share_bps_le(
+                "multiday new entry share",
+                report.post_restart_attacker_share.new_matching,
+                report.post_restart_attacker_share.new_entries,
+                MULTIDAY_NEW_ENTRY_BPS_MAX,
+            );
+            assert!(report.post_restart_honest_share.tried_matching >= report.before_honest_tried);
+            assert_retained_bps_ge(
+                "multiday honest new retention",
+                report.post_restart_honest_share.new_matching,
+                report.before_honest_new,
+                HEILMAN_HONEST_NEW_RETENTION_BPS_MIN,
+            );
+            assert!(report.outbound.attacker_automatic() <= MULTIDAY_OUTBOUND_ATTACKER_MAX);
+            assert_eq!(report.outbound.attacker_block_relay, 0);
+            assert_eq!(
+                report.outbound.recovered_anchors,
+                super::BLOCK_RELAY_ONLY_MAX
+            );
+            assert!(
+                report.outbound.honest_automatic()
+                    >= super::OUTBOUND_AUTOMATIC_MAX - MULTIDAY_OUTBOUND_ATTACKER_MAX
+            );
+
+            previous_tip = report.outcome.best_tip_height;
+            cursor = refill_end;
+        }
+        assert!(cursor >= super::SimTime::ZERO.saturating_add(super::SimDuration::from_days(2)));
+    }
+
     fn stalling_node(
         octet: u8,
         asn: u32,

@@ -49,11 +49,15 @@ impl<const N: usize> Encode for [u8; N] {
     }
 }
 
+fn take_array<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, rest) = input.split_first_chunk()?;
+    *input = rest;
+    Some(*bytes)
+}
+
 impl<const N: usize> Decode for [u8; N] {
     fn decode(input: &mut &[u8]) -> Result<Self, Error> {
-        let (bytes, rest) = input.split_first_chunk().ok_or(Error::UnexpectedEnd)?;
-        *input = rest;
-        Ok(*bytes)
+        take_array(input).ok_or(Error::UnexpectedEnd)
     }
 }
 
@@ -194,18 +198,38 @@ pub(crate) fn write_compact_u64(out: &mut Vec<u8>, value: u64) {
     assert_eq!(out.len() - start, compact_u64_length(value));
 }
 
-pub(crate) fn read_compact_u64(input: &mut &[u8]) -> Result<u64, Error> {
-    let (value, value_min) = match u8::decode(input)? {
-        0xfd => (u64::from(u16::decode(input)?), 0xfd),
-        0xfe => (u64::from(u32::decode(input)?), 0x1_0000),
-        0xff => (u64::decode(input)?, 0x1_0000_0000),
-        byte => (u64::from(byte), 0),
-    };
-    if value < value_min {
-        Err(Error::NonCanonicalCompactSize)
-    } else {
-        Ok(value)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactSizeReadError {
+    UnexpectedEnd,
+    NonCanonical,
+}
+
+impl From<CompactSizeReadError> for Error {
+    fn from(error: CompactSizeReadError) -> Self {
+        match error {
+            CompactSizeReadError::UnexpectedEnd => Self::UnexpectedEnd,
+            CompactSizeReadError::NonCanonical => Self::NonCanonicalCompactSize,
+        }
     }
+}
+
+pub(crate) fn read_compact_u64(input: &mut &[u8]) -> Result<u64, CompactSizeReadError> {
+    use CompactSizeReadError::{NonCanonical, UnexpectedEnd};
+
+    let start = input.len();
+    let [prefix] = take_array(input).ok_or(UnexpectedEnd)?;
+    let value = match prefix {
+        0xfd => u64::from(u16::from_le_bytes(take_array(input).ok_or(UnexpectedEnd)?)),
+        0xfe => u64::from(u32::from_le_bytes(take_array(input).ok_or(UnexpectedEnd)?)),
+        0xff => u64::from_le_bytes(take_array(input).ok_or(UnexpectedEnd)?),
+        byte => u64::from(byte),
+    };
+    let consumed = start - input.len();
+    assert!(matches!(consumed, 1 | 3 | 5 | 9));
+    if consumed != compact_u64_length(value) {
+        return Err(NonCanonical);
+    }
+    Ok(value)
 }
 
 pub(crate) fn read_compact_size(input: &mut &[u8]) -> Result<usize, Error> {
@@ -370,8 +394,24 @@ mod tests {
         let mut input: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(
             super::read_compact_u64(&mut input),
-            Err(super::Error::NonCanonicalCompactSize)
+            Err(super::CompactSizeReadError::NonCanonical)
         );
+    }
+
+    #[test]
+    fn compact_u64_truncation_consumes_only_the_available_prefix() {
+        for (prefix, width) in [(0xfc, 1), (0xfd, 3), (0xfe, 5), (0xff, 9)] {
+            let mut bytes = [0xff; 9];
+            bytes[0] = prefix;
+            for length in 0..width {
+                let mut input = &bytes[..length];
+                assert_eq!(
+                    super::read_compact_u64(&mut input),
+                    Err(super::CompactSizeReadError::UnexpectedEnd)
+                );
+                assert_eq!(input, &bytes[length.min(1)..length]);
+            }
+        }
     }
 
     #[test]

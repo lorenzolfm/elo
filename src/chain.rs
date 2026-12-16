@@ -598,6 +598,7 @@ impl ConnectBlocksError {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     fn into_connect_error(self) -> crate::utxo::ConnectError {
         match self {
             Self::Block { error, .. } => error,
@@ -1197,6 +1198,7 @@ impl Chain {
         self.inner.borrow().blocks_scripts_skipped()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -3467,6 +3469,7 @@ impl ChainInner {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
