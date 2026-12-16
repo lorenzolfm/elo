@@ -3640,6 +3640,10 @@ mod tests {
             let frame_4mb = crate::transport::MESSAGE_HEADER_SIZE
                 + crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
             let permit_a1 = budget_a.acquire(frame_4mb).await;
+            assert_eq!(
+                format!("{permit_a1:?}"),
+                format!("ReceivePermit {{ peer_id: {peer_a:?}, bytes: {frame_4mb} }}")
+            );
             assert_eq!(budget.peer_receive_bytes(peer_a), frame_4mb);
             assert_eq!(budget.global_receive_bytes(), frame_4mb);
             assert!(budget.try_acquire(peer_a, frame_4mb).is_none());
