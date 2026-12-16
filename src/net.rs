@@ -848,11 +848,10 @@ async fn addresses(
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Addresses, LookupError> {
     match destination {
-        Destination::Address(address) | Destination::Anchor(address) => Ok(Addresses {
-            before: Vec::new(),
-            last: *address,
-        }),
-        Destination::Name { name, port } => name_order(lookup(&name.0, *port).await?),
+        Destination::Address(address) | Destination::Anchor(address) => {
+            dial_order::<1>(std::iter::once(*address), discouraged)
+        }
+        Destination::Name { name, port } => name_order(lookup(&name.0, *port).await?, discouraged),
         Destination::Seed { seed, port } => lookup_seed_addresses(seed, *port, discouraged).await,
     }
 }
@@ -888,9 +887,10 @@ async fn lookup(
 
 fn name_order(
     answers: impl IntoIterator<Item = std::net::SocketAddr>,
+    discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Addresses, LookupError> {
     let answers = answers.into_iter().filter_map(PeerAddress::new);
-    dial_order::<ADDRESSES_COUNT_MAX>(answers)
+    dial_order::<ADDRESSES_COUNT_MAX>(answers, discouraged)
 }
 
 fn seed_order(
@@ -900,16 +900,19 @@ fn seed_order(
     let routable = answers
         .into_iter()
         .filter_map(PeerAddress::new)
-        .filter(|address| !is_reserved(address.0.ip()))
-        .filter(|address| discouraged.is_none_or(|set| !set.contains(address.0.ip())));
-    dial_order::<SEED_ADDRESSES_COUNT_MAX>(routable)
+        .filter(|address| !is_reserved(address.0.ip()));
+    dial_order::<SEED_ADDRESSES_COUNT_MAX>(routable, discouraged)
 }
 
 fn dial_order<const COUNT_MAX: usize>(
     answers: impl Iterator<Item = PeerAddress>,
+    discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Addresses, LookupError> {
     const { assert!(COUNT_MAX <= ADDRESSES_COUNT_MAX) };
-    let mut before: Vec<PeerAddress> = answers.take(COUNT_MAX).collect();
+    let mut before: Vec<PeerAddress> = answers
+        .filter(|address| discouraged.is_none_or(|set| !set.contains(address.0.ip())))
+        .take(COUNT_MAX)
+        .collect();
     before.sort_unstable_by_key(|address| address.0);
     before.dedup();
     let random = std::hash::RandomState::new();
@@ -3541,12 +3544,17 @@ mod tests {
     fn anchor_is_block_relay_only_with_no_getaddr_and_its_addresses_ignored() {
         let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let metrics = crate::metrics::Metrics::new(&chain);
+        let mut discouraged = crate::misbehavior::Discouraged::new();
         let mut frames = crate::transport::encode(
             crate::chainparams::Network::Regtest,
             crate::protocol::ADDR,
-            &[0xfd, 0xe9, 0x03],
+            &[0],
         );
-        frames.extend(empty_headers_frame());
+        frames.extend(crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::ADDRV2,
+            &[0xfd, 0xe9, 0x03],
+        ));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
@@ -3560,16 +3568,25 @@ mod tests {
             let (connection, _theirs) = super::handshake(
                 &super::Destination::Anchor(super::PeerAddress::new(peer).unwrap()),
                 super::Transport::V1Only,
-                None,
+                Some(&mut discouraged),
                 &mut chain,
                 &metrics,
             )
             .await
             .unwrap();
-            connection.sync().await
+            connection.sync().await.map(|_| ())
         });
         peer_thread.join().unwrap();
-        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(super::RunError::Addr(
+                    crate::addr_relay::AddrError::TooMany(1_001)
+                ))
+            ),
+            "{result:?}"
+        );
+        assert!(discouraged.contains(peer.ip()));
         let text = scrape(&metrics);
         for line in [
             "elo_peer_received_messages_total{command=\"addr\"} 1\n",
@@ -3985,7 +4002,7 @@ mod tests {
             std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), 1)),
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         ];
-        let result = super::name_order(unspecified);
+        let result = super::name_order(unspecified, None);
         assert!(
             matches!(result, Err(super::LookupError::Empty)),
             "{result:?}"
@@ -3994,7 +4011,7 @@ mod tests {
         let answers: Vec<std::net::SocketAddr> = (1..=super::ADDRESSES_COUNT_MAX + 1)
             .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], u16::try_from(port).unwrap())))
             .collect();
-        let kept = super::name_order(unspecified.into_iter().chain(answers.iter().copied()));
+        let kept = super::name_order(unspecified.into_iter().chain(answers.iter().copied()), None);
         let mut kept = dialed(kept.unwrap());
         kept.sort_unstable_by_key(|address| address.0);
         assert_eq!(kept, peer_addresses(&answers[..super::ADDRESSES_COUNT_MAX]));
@@ -4004,7 +4021,7 @@ mod tests {
     fn name_order_keeps_each_address_one_time() {
         let first = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
         let second = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
-        let addresses = super::name_order([first, second, first, first]).unwrap();
+        let addresses = super::name_order([first, second, first, first], None).unwrap();
         let mut kept = dialed(addresses);
         kept.sort_unstable_by_key(|address| address.0);
         assert_eq!(kept, peer_addresses(&[first, second]));
@@ -4014,7 +4031,7 @@ mod tests {
     fn lookup_gives_the_addresses_of_a_name_with_the_port() {
         let name = super::Name::new("localhost").unwrap();
         let answers = block_on(super::lookup(&name.0, std::num::NonZeroU16::MIN)).unwrap();
-        let addresses = super::name_order(answers).unwrap();
+        let addresses = super::name_order(answers, None).unwrap();
         for super::PeerAddress(address) in dialed(addresses) {
             assert!(address.ip().is_loopback(), "{address}");
             assert_eq!(address.port(), 1, "{address}");
@@ -4053,6 +4070,22 @@ mod tests {
         );
         let addresses = super::seed_order([kept, dropped], Some(&discouraged)).unwrap();
         assert_eq!(dialed(addresses), peer_addresses(&[kept]));
+        let addresses = super::name_order([kept, dropped], Some(&discouraged)).unwrap();
+        assert_eq!(dialed(addresses), peer_addresses(&[kept]));
+        let peer = super::PeerAddress::new(dropped).unwrap();
+        for destination in [
+            super::Destination::Address(peer),
+            super::Destination::Anchor(peer),
+        ] {
+            assert!(matches!(
+                block_on(super::addresses(&destination, Some(&discouraged))),
+                Err(super::LookupError::Empty)
+            ));
+            assert_eq!(
+                block_on(super::addresses(&destination, None)).unwrap().last,
+                peer
+            );
+        }
         let result = super::seed_order([dropped], Some(&discouraged));
         assert!(
             matches!(result, Err(super::LookupError::Empty)),
