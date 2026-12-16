@@ -381,7 +381,7 @@ impl PeerAddrRelay {
         now: u64,
     ) -> Result<Option<Received>, AddrError> {
         match &mut self.kind {
-            PeerAddrKind::BlockRelayOnly => Ok(None),
+            PeerAddrKind::BlockRelayOnly => check_ignored_addr_count(payload).map(|()| None),
             PeerAddrKind::Outbound { bucket } | PeerAddrKind::Inbound { bucket, .. } => {
                 bucket.receive_payload(format, payload, now).map(Some)
             }
@@ -546,10 +546,16 @@ pub fn encode_v2(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
 }
 
 fn read_count(input: &mut &[u8]) -> Result<usize, AddrError> {
-    let count = crate::serialize::read_compact_size(input).map_err(AddrError::Payload)?;
-    match crate::p2p_bounds::check_addr_count(count) {
-        Ok(()) => Ok(count),
-        Err(_) => Err(AddrError::TooMany(count)),
+    let count = crate::serialize::read_compact_u64(input).map_err(AddrError::Payload)?;
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    crate::p2p_bounds::check_addr_count(count).map_err(|_| AddrError::TooMany(count))?;
+    Ok(count)
+}
+
+pub(crate) fn check_ignored_addr_count(mut payload: &[u8]) -> Result<(), AddrError> {
+    match read_count(&mut payload) {
+        Err(error @ AddrError::TooMany(_)) => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -1268,6 +1274,10 @@ mod tests {
         crate::serialize::write_compact_size(&mut over, crate::p2p_bounds::ADDR_COUNT_MAX + 1);
         for msg_type in [crate::protocol::ADDR, crate::protocol::ADDRV2] {
             assert_eq!(
+                accept_all(msg_type, &[0xff; 9]),
+                Err(super::AddrError::TooMany(usize::MAX))
+            );
+            assert_eq!(
                 accept_all(msg_type, &over),
                 Err(super::AddrError::TooMany(
                     crate::p2p_bounds::ADDR_COUNT_MAX + 1
@@ -1708,7 +1718,7 @@ mod tests {
         crate::serialize::write_compact_size(&mut over, crate::p2p_bounds::ADDR_COUNT_MAX + 1);
         assert_eq!(
             block_relay.on_addr_payload(super::AddrFormat::V1, &over, now),
-            Ok(None)
+            Err(super::AddrError::TooMany(1_001))
         );
         assert_eq!(cache.expires_at(super::AddrNetwork::Ipv4), None);
 

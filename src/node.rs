@@ -91,6 +91,7 @@ impl PeerEnd {
                 | crate::net::HandshakeError::NetProcessing(
                     crate::net::PeerHandshakeError::Version(_)
                     | crate::net::PeerHandshakeError::SelfConnection
+                    | crate::net::PeerHandshakeError::PreHandshakeMessage
                     | crate::net::PeerHandshakeError::TooManyMessages,
                 ),
             ) => true,
@@ -1490,7 +1491,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let tip_before = self.chain.tip();
 
         let result: Result<(PeerSync, PeerMessageOutcome), crate::net::RunError> = match sync {
-            PeerSync::Waiting(state) => match state.receive(&message, now) {
+            PeerSync::Waiting(state) => match state.receive(&self.chain, &message, now) {
                 Ok((next, crate::net_processing::WaitingReceived::NoReply)) => {
                     Ok((PeerSync::Waiting(next), PeerMessageOutcome::None))
                 }

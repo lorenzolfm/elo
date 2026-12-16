@@ -1118,6 +1118,10 @@ impl Chain {
         self.inner.borrow().extend_branch_tip(tip, headers)
     }
 
+    pub(crate) fn contains_header(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.inner.borrow().header_heights.contains_key(&hash)
+    }
+
     pub(crate) fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
         self.inner.borrow().locator()
     }
@@ -3453,6 +3457,12 @@ impl ChainInner {
                     out_count: block.outputs_count(),
                 });
             }
+            assert_eq!(store.staged_blocks_height(), connected_before);
+            assert_eq!(self.utxo.height() - connected_before, records.len());
+            assert_eq!(
+                self.utxo.best_block(),
+                rest.last().copied().unwrap_or(first).position().hash()
+            );
             if let Err(error) = store.stage_blocks(&records) {
                 let expected_next_out_num = store.staged_next_out_num();
                 self.rollback_batch(rollbacks);
@@ -5962,7 +5972,21 @@ mod tests {
         )
         .unwrap();
         let block_2_bad = make_block(2, block_1.header, vec![missing_spend]);
-        let mut chain = regtest_with(&[block_1.header, block_2_bad.header]);
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = super::Chain::open_with_storage(
+            regtest,
+            Box::new(storage.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header, block_2_bad.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
         let pos_1 = chain
             .block_position(std::num::NonZeroUsize::new(1).unwrap())
             .unwrap();
@@ -5991,6 +6015,14 @@ mod tests {
         );
         assert_eq!(chain.utxo_summary(), crate::utxo::UtxoSummary::Genesis);
         assert_eq!(chain.blocks_connected(), 0);
+        assert_eq!(chain.view().committed_blocks_height(), Some(0));
+        drop(chain);
+        let reopened =
+            super::Chain::open_with_storage(regtest, Box::new(storage), crate::fixtures::CLOCK)
+                .unwrap();
+        assert_eq!(reopened.connected_height(), 0);
+        assert_eq!(reopened.tip().height(), 2);
+        assert_eq!(reopened.blocks_connected(), 0);
     }
 
     #[test]
