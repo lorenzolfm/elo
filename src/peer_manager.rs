@@ -57,6 +57,22 @@ pub enum PeerRole {
 }
 
 impl PeerRole {
+    pub const ALL: [Self; 4] = [
+        Self::OutboundFull,
+        Self::BlockRelayOnly,
+        Self::Feeler,
+        Self::Manual,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OutboundFull => "outbound_full",
+            Self::BlockRelayOnly => "block_relay_only",
+            Self::Feeler => "feeler",
+            Self::Manual => "manual",
+        }
+    }
+
     pub const fn is_automatic_outbound(self) -> bool {
         matches!(self, Self::OutboundFull | Self::BlockRelayOnly)
     }
@@ -197,6 +213,20 @@ pub struct PeerManagerConfig {
 }
 
 impl PeerManagerConfig {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn with_recovered_anchors(
+        mut self,
+        network: crate::chainparams::Network,
+        live: &[std::net::SocketAddr],
+    ) -> Self {
+        let recovered = crate::anchors::round_trip(network, live);
+        match &mut self.policy {
+            ValidatedPolicy::Automatic { anchors, .. } => *anchors = recovered,
+            ValidatedPolicy::ConnectOnly { .. } => assert!(recovered.is_empty()),
+        }
+        self
+    }
+
     pub fn default_automatic() -> Self {
         Self {
             policy: ValidatedPolicy::Automatic {
@@ -313,6 +343,25 @@ pub enum DisconnectReason {
     ExtraOutboundEvicted,
     InvalidAddr(crate::addr_relay::AddrError),
     Misbehavior(crate::misbehavior::Violation),
+}
+
+impl std::fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidAddress => f.write_str("invalid peer address"),
+            Self::DuplicateAddress => f.write_str("duplicate peer address"),
+            Self::SlotsFull => f.write_str("outbound peer slots full"),
+            Self::DuplicateGroup => f.write_str("duplicate outbound network group"),
+            Self::Discouraged => f.write_str("peer address is discouraged"),
+            Self::UnconfiguredManual => f.write_str("unconfigured manual peer"),
+            Self::ReservedForManual => f.write_str("peer address reserved for manual slot"),
+            Self::ConnectOnlyMode => f.write_str("connect-only mode rejects automatic peer"),
+            Self::FeelerComplete => f.write_str("feeler connection complete"),
+            Self::ExtraOutboundEvicted => f.write_str("evicted extra outbound peer"),
+            Self::InvalidAddr(error) => write!(f, "peer: {error}"),
+            Self::Misbehavior(violation) => write!(f, "misbehavior: {violation}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -684,6 +733,17 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .collect();
         assert_eq!(groups.len(), self.slot_counts().automatic());
         groups.len()
+    }
+
+    pub fn distinct_automatic_asns(&self) -> usize {
+        let count = self
+            .peers
+            .values()
+            .filter(|active| active.role.is_automatic_outbound())
+            .filter_map(|active| active.group.asn())
+            .count();
+        assert!(count <= OUTBOUND_AUTOMATIC_WITH_EXTRA_MAX);
+        count
     }
 
     pub fn block_relay_only_addrs(&self) -> Vec<std::net::SocketAddr> {
@@ -4719,5 +4779,65 @@ mod tests {
             }]
         );
         assert_eq!(mgr.slot_counts().full_outbound, 2);
+    }
+
+    #[test]
+    fn distinct_automatic_asns_and_disconnect_reason_display() {
+        let mapper = crate::netgroup::NetGroupManager::embedded().unwrap();
+        let addrman =
+            crate::addrman::AddrMan::new([7u8; 32], crate::chainparams::Network::Mainnet, mapper);
+        let manual_addr: std::net::SocketAddr = "9.9.9.9:8333".parse().unwrap();
+        let policy = super::PeerPolicy::Automatic {
+            full_slots: 4,
+            block_relay_slots: 2,
+            manual_peers: vec![manual_addr],
+            anchors: Vec::new(),
+        };
+        let config = super::PeerManagerConfig::new(policy, 65).unwrap();
+        let mut mgr = super::PeerManager::new(config, addrman);
+        let mut rng = TestRng::new(77);
+        let mut actions = Vec::new();
+
+        for (id, addr, role) in [
+            (1, "1.1.1.1:8333", super::PeerRole::OutboundFull),
+            (2, "8.8.8.8:8333", super::PeerRole::BlockRelayOnly),
+            (3, "9.9.9.9:8333", super::PeerRole::Manual),
+        ] {
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new(id),
+                    addr: addr.parse().unwrap(),
+                    role,
+                    now_secs: 1_000,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(mgr.distinct_automatic_groups(), 2);
+        assert_eq!(mgr.distinct_automatic_asns(), 2);
+
+        let all_reasons = [
+            super::DisconnectReason::InvalidAddress,
+            super::DisconnectReason::DuplicateAddress,
+            super::DisconnectReason::SlotsFull,
+            super::DisconnectReason::DuplicateGroup,
+            super::DisconnectReason::Discouraged,
+            super::DisconnectReason::UnconfiguredManual,
+            super::DisconnectReason::ReservedForManual,
+            super::DisconnectReason::ConnectOnlyMode,
+            super::DisconnectReason::FeelerComplete,
+            super::DisconnectReason::ExtraOutboundEvicted,
+            super::DisconnectReason::InvalidAddr(crate::addr_relay::AddrError::TooMany(1001)),
+            super::DisconnectReason::Misbehavior(crate::misbehavior::Violation::InvalidHeader),
+        ];
+        let mut texts = std::collections::BTreeSet::new();
+        for reason in all_reasons {
+            let text = reason.to_string();
+            assert!(!text.is_empty());
+            assert_ne!(text, "the peer closed the connection");
+            assert!(texts.insert(text));
+        }
+        assert_eq!(texts.len(), 12);
     }
 }

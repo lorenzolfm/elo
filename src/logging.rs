@@ -6,7 +6,7 @@ const _: () = assert!(crate::net::DESTINATION_LENGTH_MAX <= VALUE_LENGTH_MAX);
 
 const CUT_MARK: &str = "...";
 
-const FIELDS_COUNT_MAX: usize = 8;
+const FIELDS_COUNT_MAX: usize = 10;
 
 const KEY_LENGTH_MAX: usize = 16;
 
@@ -33,10 +33,14 @@ pub enum Event<'a> {
     },
     Dial {
         destination: &'a crate::net::Destination,
+        role: Option<crate::peer_manager::PeerRole>,
+        asn: Option<std::num::NonZeroU32>,
         failure: Option<crate::net::DialAttempt<'a>>,
     },
     Version {
         peer: std::net::SocketAddr,
+        role: crate::peer_manager::PeerRole,
+        asn: Option<std::num::NonZeroU32>,
         version: &'a crate::protocol::Version,
     },
     Sync {
@@ -54,6 +58,10 @@ pub enum Event<'a> {
     Stall {
         peer: std::net::SocketAddr,
         stall: crate::net::StallWarning,
+    },
+    StaleTip {
+        height: usize,
+        tip_age_secs: u64,
     },
     Metrics {
         address: std::net::SocketAddr,
@@ -115,6 +123,7 @@ impl Event<'_> {
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
             Event::Stall { .. } => "stall",
+            Event::StaleTip { .. } => "stale_tip",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
             Event::RpcFailure { .. } => "rpc_failure",
@@ -139,6 +148,7 @@ impl Event<'_> {
             | Event::Index { .. }
             | Event::Migrate(_) => Level::Info,
             Event::Stall { .. }
+            | Event::StaleTip { .. }
             | Event::RpcFailure { .. }
             | Event::ProofFailed { .. }
             | Event::PeerCache { .. }
@@ -161,9 +171,17 @@ impl Event<'_> {
             }
             Event::Dial {
                 destination,
+                role,
+                asn,
                 failure,
             } => {
                 line.field("destination", destination);
+                if let Some(role) = role {
+                    line.field("role", role.name());
+                }
+                if let Some(asn) = asn {
+                    line.field("asn", asn);
+                }
                 if let Some(failure) = failure {
                     line.field("address", failure.address);
                     line.field("attempt", failure.attempt);
@@ -171,13 +189,22 @@ impl Event<'_> {
                     line.field("reason", failure.error);
                 }
             }
-            Event::Version { peer, version } => {
+            Event::Version {
+                peer,
+                role,
+                asn,
+                version,
+            } => {
                 line.field("peer", peer);
                 line.field("version", version.version());
                 line.field("services", format_args!("{:016x}", version.services()));
                 line.field("user_agent", version.user_agent());
                 line.field("start_height", version.start_height());
                 line.field("relay", version.relay());
+                line.field("role", role.name());
+                if let Some(asn) = asn {
+                    line.field("asn", asn);
+                }
             }
             Event::Sync { peer, progress } => {
                 line.field("peer", peer);
@@ -205,6 +232,13 @@ impl Event<'_> {
                 line.field("peer", peer);
                 line.field("kind", stall.kind().name());
                 line.field("elapsed_s", stall.elapsed().as_secs());
+            }
+            Event::StaleTip {
+                height,
+                tip_age_secs,
+            } => {
+                line.field("height", height);
+                line.field("tip_age_s", tip_age_secs);
             }
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address, cookie } => {
@@ -620,6 +654,17 @@ mod tests {
             (
                 super::Event::Dial {
                     destination: &destination,
+                    role: Some(crate::peer_manager::PeerRole::OutboundFull),
+                    asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
+                    failure: None,
+                },
+                "level=info event=dial destination=127.0.0.1:18444 role=outbound_full asn=13335",
+            ),
+            (
+                super::Event::Dial {
+                    destination: &destination,
+                    role: None,
+                    asn: None,
                     failure: None,
                 },
                 "level=info event=dial destination=127.0.0.1:18444",
@@ -627,6 +672,8 @@ mod tests {
             (
                 super::Event::Dial {
                     destination: &destination,
+                    role: Some(crate::peer_manager::PeerRole::Manual),
+                    asn: None,
                     failure: Some(crate::net::DialAttempt {
                         address: PEER,
                         attempt: 1,
@@ -634,16 +681,37 @@ mod tests {
                         error: &crate::net::ConnectError::Timeout,
                     }),
                 },
-                "level=info event=dial destination=127.0.0.1:18444 address=127.0.0.1:18444 \
-                 attempt=1 addresses=3 reason=\"took longer than 5 s\"",
+                "level=info event=dial destination=127.0.0.1:18444 role=manual \
+                 address=127.0.0.1:18444 attempt=1 addresses=3 reason=\"took longer than 5 s\"",
             ),
             (
                 super::Event::Version {
                     peer: PEER,
+                    role: crate::peer_manager::PeerRole::OutboundFull,
+                    asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
                     version: &version,
                 },
                 "level=info event=version peer=127.0.0.1:18444 version=70016 \
-                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true",
+                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
+                 role=outbound_full asn=13335",
+            ),
+            (
+                super::Event::Version {
+                    peer: PEER,
+                    role: crate::peer_manager::PeerRole::BlockRelayOnly,
+                    asn: None,
+                    version: &version,
+                },
+                "level=info event=version peer=127.0.0.1:18444 version=70016 \
+                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
+                 role=block_relay_only",
+            ),
+            (
+                super::Event::StaleTip {
+                    height: 840_000,
+                    tip_age_secs: 2_100,
+                },
+                "level=warn event=stale_tip height=840000 tip_age_s=2100",
             ),
             (
                 super::Event::Sync {
@@ -925,6 +993,8 @@ mod tests {
         ));
         let dial_line = line(super::Event::Dial {
             destination: &destination,
+            role: Some(crate::peer_manager::PeerRole::OutboundFull),
+            asn: Some(std::num::NonZeroU32::new(u32::MAX).unwrap()),
             failure: Some(crate::net::DialAttempt {
                 address: std::net::SocketAddr::from((
                     std::net::Ipv6Addr::new(

@@ -2020,6 +2020,7 @@ pub(crate) enum OwnerToConn {
 pub(crate) enum ConnToOwner {
     DialAttempt {
         destination: Destination,
+        role: crate::peer_manager::PeerRole,
         address: std::net::SocketAddr,
         attempt: usize,
         addresses: usize,
@@ -2264,6 +2265,7 @@ impl PeerSocket {
 
 async fn connect_first_for_task(
     destination: &Destination,
+    role: crate::peer_manager::PeerRole,
     addresses: &Addresses,
     to_owner: &tokio::sync::mpsc::Sender<ConnToOwner>,
 ) -> Result<(PeerAddress, tokio::net::TcpStream), HandshakeError> {
@@ -2278,6 +2280,7 @@ async fn connect_first_for_task(
                 if throttle.should_emit(tokio::time::Instant::now()) {
                     let _ = to_owner.try_send(ConnToOwner::DialAttempt {
                         destination: destination.clone(),
+                        role,
                         address: address.0,
                         attempt: index + 1,
                         addresses: addresses_count,
@@ -2402,22 +2405,23 @@ async fn run_connection(
             return;
         }
     };
-    let (address, stream) = match connect_first_for_task(&destination, &resolved, &to_owner).await {
-        Ok(connected) => connected,
-        Err(error) => {
-            let _ = to_owner
-                .send(ConnToOwner::DialFailed {
-                    peer_id,
-                    destination,
-                    role,
-                    handshake_sent: Vec::new(),
-                    handshake_received: Vec::new(),
-                    error,
-                })
-                .await;
-            return;
-        }
-    };
+    let (address, stream) =
+        match connect_first_for_task(&destination, role, &resolved, &to_owner).await {
+            Ok(connected) => connected,
+            Err(error) => {
+                let _ = to_owner
+                    .send(ConnToOwner::DialFailed {
+                        peer_id,
+                        destination,
+                        role,
+                        handshake_sent: Vec::new(),
+                        handshake_received: Vec::new(),
+                        error,
+                    })
+                    .await;
+                return;
+            }
+        };
     let try_v2 = crate::transport::should_try_v2(transport, None);
     let mut handshake_sent = Vec::new();
     let mut handshake_received = Vec::new();
@@ -5864,17 +5868,24 @@ mod tests {
                 port: std::num::NonZeroU16::new(open_addr.port()).unwrap(),
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-            let (connected_addr, _stream) = super::connect_first_for_task(&dest, &addresses, &tx)
-                .await
-                .unwrap();
+            let (connected_addr, _stream) = super::connect_first_for_task(
+                &dest,
+                crate::peer_manager::PeerRole::Manual,
+                &addresses,
+                &tx,
+            )
+            .await
+            .unwrap();
             assert_eq!(connected_addr.socket_addr(), open_addr);
             match rx.try_recv().unwrap() {
                 super::ConnToOwner::DialAttempt {
+                    role,
                     attempt,
                     addresses: count,
                     address,
                     ..
                 } => {
+                    assert_eq!(role, crate::peer_manager::PeerRole::Manual);
                     assert_eq!(attempt, 1);
                     assert_eq!(count, 2);
                     assert_eq!(address, closed_addr);
