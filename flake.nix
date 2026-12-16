@@ -339,15 +339,28 @@
                 }
                 trap on_term TERM
                 printf 'ready\n' > "$MOCK_READY_FILE"
-                while true; do
+                for _ in $(seq 1 300); do
                   sleep 0.1
                 done
+                exit 1
+              fi
+              if [ "''${MOCK_MODE:-}" = "sigint" ]; then
+                on_int() {
+                  printf 'flushed-on-int' > "$work_corpus/discovered-int"
+                  exit 130
+                }
+                trap on_int INT
+                printf 'ready\n' > "$MOCK_READY_FILE"
+                for _ in $(seq 1 300); do
+                  sleep 0.1
+                done
+                exit 1
               fi
               exit 2
             '';
           in
             pkgs.runCommand "elo-garimpo" {
-              nativeBuildInputs = [pkgs.coreutils pkgs.findutils pkgs.python3 garimpoJobRun];
+              nativeBuildInputs = [pkgs.coreutils pkgs.findutils pkgs.python3 garimpoJobRun fuzzEntrypoint];
             } ''
               python3 - ${sources}/fuzz/Cargo.toml ${sources}/garimpo.toml <<'PY'
               import sys
@@ -359,28 +372,27 @@
               with open(garimpo_path, "rb") as f:
                   garimpo = tomllib.load(f)
 
-              allowed_top = {"project", "triggers", "fuzz_targets", "mutation_targets"}
-              extra_top = set(garimpo) - allowed_top
-              assert not extra_top, f"unknown top-level keys in garimpo.toml: {sorted(extra_top)}"
+              expected_top = {"project", "triggers", "fuzz_targets"}
+              assert set(garimpo) == expected_top, f"unexpected top-level keys in garimpo.toml: {sorted(garimpo)}"
 
               project = garimpo["project"]
-              assert set(project) <= {"slug", "repo_url", "default_branch", "description"}
+              assert set(project) == {"slug", "repo_url", "default_branch", "description"}
               assert project["slug"] == "elo"
               assert project["repo_url"] == "https://github.com/lorenzolfm/elo"
               assert project["default_branch"] == "main"
-              assert isinstance(project.get("description"), str) and project["description"].strip()
+              assert type(project["description"]) is str and project["description"].strip()
 
-              triggers = garimpo.get("triggers", {})
-              assert set(triggers) <= {"on_push", "on_pull_request", "branches"}
-              assert triggers.get("on_push", False) is False
-              assert triggers.get("on_pull_request", False) is False
-              assert triggers.get("branches", []) == ["main"]
+              triggers = garimpo["triggers"]
+              assert set(triggers) == {"on_push", "on_pull_request", "branches"}
+              assert triggers["on_push"] is False
+              assert triggers["on_pull_request"] is False
+              assert triggers["branches"] == ["main"]
 
               cargo_bins = [entry["name"] for entry in cargo.get("bin", [])]
               assert cargo_bins, "fuzz/Cargo.toml defines no targets"
               assert len(cargo_bins) == len(set(cargo_bins)), "duplicate targets in fuzz/Cargo.toml"
 
-              fuzz_targets = garimpo.get("fuzz_targets", [])
+              fuzz_targets = garimpo["fuzz_targets"]
               garimpo_names = [entry["name"] for entry in fuzz_targets]
               assert len(garimpo_names) == len(set(garimpo_names)), "duplicate fuzz targets in garimpo.toml"
 
@@ -389,7 +401,7 @@
               extra = sorted(set(garimpo_names) - set(cargo_bins))
               assert not extra, f"targets in garimpo.toml missing from fuzz/Cargo.toml: {extra}"
 
-              allowed_target = {
+              expected_target = {
                   "name",
                   "image",
                   "binary",
@@ -404,20 +416,19 @@
                   "stop_on_crash",
               }
               for entry in fuzz_targets:
-                  unknown = set(entry) - allowed_target
-                  assert not unknown, f"unknown keys on target {entry.get('name')}: {sorted(unknown)}"
+                  assert set(entry) == expected_target, f"unexpected keys on target {entry.get('name')}: {sorted(entry)}"
                   name = entry["name"]
                   assert entry["image"] == "ghcr.io/lorenzolfm/elo-fuzz:main", name
                   assert entry["binary"] == f"/targets/{name}", name
                   assert entry["nix_flake_attr"] == "elo-fuzz-image", name
                   assert entry["seed_corpus_dir"] == f"/corpus/{name}", name
-                  assert entry["max_len"] == 4096, name
-                  assert entry["timeout_seconds"] == 30, name
-                  assert isinstance(entry["default_duration_seconds"], int) and 10 <= entry["default_duration_seconds"] <= 86400, name
-                  assert isinstance(entry["cpu_millicores"], int) and 100 <= entry["cpu_millicores"] <= 16000, name
-                  assert entry["memory_mib"] == 1024, name
-                  assert isinstance(entry.get("idle_eligible", False), bool), name
-                  assert isinstance(entry.get("stop_on_crash", True), bool), name
+                  assert type(entry["max_len"]) is int and entry["max_len"] == 4096, name
+                  assert type(entry["timeout_seconds"]) is int and entry["timeout_seconds"] == 30, name
+                  assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
+                  assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
+                  assert type(entry["memory_mib"]) is int and entry["memory_mib"] == 1024, name
+                  assert type(entry["idle_eligible"]) is bool, name
+                  assert type(entry["stop_on_crash"]) is bool, name
               PY
 
               root="$(mktemp --directory)"
@@ -473,6 +484,8 @@
               test "$crash_status" -eq 77
               crash_sha="$(printf 'boom-input' | sha256sum | cut --delimiter=' ' --fields=1)"
               test -f "$data/projects/elo/crashes/run-crash/frame-a1b2c3d-panic-$crash_sha"
+              kept_sha="$(printf 'kept-on-crash' | sha256sum | cut --delimiter=' ' --fields=1)"
+              test -f "$data/projects/elo/corpus/frame/$kept_sha"
 
               ready_file="$root/ready"
               term_status=0
@@ -499,9 +512,49 @@
               term_sha="$(printf 'flushed-on-term' | sha256sum | cut --delimiter=' ' --fields=1)"
               test -f "$data/projects/elo/corpus/frame/$term_sha"
 
+              int_ready_file="$root/int-ready"
+              int_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-int" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="frame" \
+              GARIMPO_KIND="fuzz" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              GARIMPO_TIME_BUDGET_SECONDS="30" \
+              MOCK_MODE="sigint" \
+              MOCK_READY_FILE="$int_ready_file" \
+                env --default-signal=INT -- garimpo-job-run ${mockFuzz} &
+              int_pid=$!
+              for _ in $(seq 1 100); do
+                test -f "$int_ready_file" && break
+                sleep 0.05
+              done
+              test -f "$int_ready_file"
+              kill -INT "$int_pid"
+              wait "$int_pid" || int_status=$?
+              test "$int_status" -eq 130
+              int_sha="$(printf 'flushed-on-int' | sha256sum | cut --delimiter=' ' --fields=1)"
+              test -f "$data/projects/elo/corpus/frame/$int_sha"
+
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-entry" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="frame" \
+              GARIMPO_KIND="fuzz" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              GARIMPO_TIME_BUDGET_SECONDS="5" \
+              MOCK_CORPUS_PAYLOAD="corpus-entry" \
+                elo-fuzz-entrypoint ${mockFuzz} -max_len=4096 -timeout=30
+              entry_sha="$(printf 'corpus-entry' | sha256sum | cut --delimiter=' ' --fields=1)"
+              test -f "$data/projects/elo/corpus/frame/$entry_sha"
+
               bad_data="$root/bad-data"
               mkdir --parents "$bad_data"
               ln --symbolic "$seeds" "$root/seed-link"
+              ln --symbolic "$bad_data" "$root/data-link"
+              printf 'not-a-dir' > "$root/seed-file"
               bad_status=0
               TMPDIR="$tmp" \
               GARIMPO_RUN_ID="run-bad" \
@@ -514,6 +567,41 @@
               GARIMPO_SEED_CORPUS_DIR="$root/seed-link" \
                 garimpo-job-run ${mockFuzz} >/dev/null 2>&1 || bad_status=$?
               test "$bad_status" -eq 64
+              data_link_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="frame" \
+              GARIMPO_KIND="fuzz" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$root/data-link" \
+              GARIMPO_TIME_BUDGET_SECONDS="5" \
+                garimpo-job-run ${mockFuzz} >/dev/null 2>&1 || data_link_status=$?
+              test "$data_link_status" -eq 64
+              seed_file_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="frame" \
+              GARIMPO_KIND="fuzz" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$bad_data" \
+              GARIMPO_TIME_BUDGET_SECONDS="5" \
+              GARIMPO_SEED_CORPUS_DIR="$root/seed-file" \
+                garimpo-job-run ${mockFuzz} >/dev/null 2>&1 || seed_file_status=$?
+              test "$seed_file_status" -eq 64
+              seed_overlap_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="frame" \
+              GARIMPO_KIND="fuzz" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$bad_data" \
+              GARIMPO_TIME_BUDGET_SECONDS="5" \
+              GARIMPO_SEED_CORPUS_DIR="$tmp" \
+                garimpo-job-run ${mockFuzz} >/dev/null 2>&1 || seed_overlap_status=$?
+              test "$seed_overlap_status" -eq 64
               override_status=0
               TMPDIR="$tmp" \
               GARIMPO_RUN_ID="run-bad" \

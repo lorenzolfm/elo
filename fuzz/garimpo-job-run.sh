@@ -8,6 +8,8 @@ readonly LOG_TAIL_BYTES_MAX=1048576
 readonly CRASH_ARTIFACTS_MAX=4096
 readonly CORPUS_FILES_MAX=100000
 readonly WAIT_INTERRUPTS_MAX=1024
+readonly HELPER_WAIT_POLLS_MAX=50
+readonly RUN_NONCE_BYTES=16
 
 die() {
   local code="$1"
@@ -26,11 +28,11 @@ validate_segment() {
   if [ "${#value}" -gt "$SEGMENT_BYTES_MAX" ]; then
     die 64 "$name exceeds $SEGMENT_BYTES_MAX bytes"
   fi
-  if [[ "$value" == *".."* ]] || [[ "$value" == *"/"* ]] || [[ "$value" == *"\\"* ]]; then
-    die 64 "$name contains forbidden path characters: $value"
-  fi
   if [[ "$value" =~ [[:space:][:cntrl:]] ]]; then
     die 64 "$name contains whitespace or control characters"
+  fi
+  if [[ "$value" == *".."* ]] || [[ "$value" == *"/"* ]] || [[ "$value" == *"\\"* ]]; then
+    die 64 "$name contains forbidden path characters: $value"
   fi
   if [[ ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     die 64 "$name is not a valid path segment: $value"
@@ -47,11 +49,11 @@ normalize_abs_dir() {
   if [ "${#value}" -gt "$PATH_BYTES_MAX" ]; then
     die 64 "$name exceeds $PATH_BYTES_MAX bytes"
   fi
-  if [[ "$value" != /* ]]; then
-    die 64 "$name must be an absolute path: $value"
-  fi
   if [[ "$value" =~ [[:space:][:cntrl:]] ]] || [[ "$value" == *"\\"* ]]; then
     die 64 "$name contains whitespace, control characters, or backslashes"
+  fi
+  if [[ "$value" != /* ]]; then
+    die 64 "$name must be an absolute path: $value"
   fi
   if [[ "$value" == *"//"* ]]; then
     die 64 "$name contains empty segments: $value"
@@ -75,6 +77,10 @@ normalize_abs_dir() {
 
 reject_overlapping_dirs() {
   local left_name="$1" left="$2" right_name="$3" right="$4"
+  [ -n "$left_name" ] || die 1 "internal invariant: empty left directory name"
+  [ -n "$right_name" ] || die 1 "internal invariant: empty right directory name"
+  [[ "$left" == /* ]] || die 1 "internal invariant: left directory not absolute: $left"
+  [[ "$right" == /* ]] || die 1 "internal invariant: right directory not absolute: $right"
   if [ "$left" = "$right" ] || [[ "$left" == "$right/"* ]] ||
     [[ "$right" == "$left/"* ]]; then
     die 64 "$left_name ($left) and $right_name ($right) must not overlap"
@@ -85,6 +91,9 @@ validate_positive_int() {
   local LC_ALL=C
   local name="$1" value="$2"
   [ -n "$name" ] || die 1 "internal invariant: empty integer variable name"
+  if [[ "$value" =~ [[:space:][:cntrl:]] ]]; then
+    die 64 "$name contains whitespace or control characters"
+  fi
   if [[ ! "$value" =~ ^[1-9][0-9]*$ ]] || [ "${#value}" -gt 9 ]; then
     die 64 "$name must be a positive integer: $value"
   fi
@@ -94,6 +103,9 @@ validate_fuzz_commit() {
   local LC_ALL=C
   local target_name="$1" value="$2" max_crash_name_len
   [ -n "$target_name" ] || die 1 "internal invariant: empty target name"
+  if [[ "$value" =~ [[:space:][:cntrl:]] ]]; then
+    die 64 "GARIMPO_COMMIT_SHA contains whitespace or control characters"
+  fi
   if [[ ! "$value" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
     die 64 "GARIMPO_COMMIT_SHA must be 7-40 hex characters for fuzz runs: $value"
   fi
@@ -107,11 +119,15 @@ validate_fuzz_commit() {
 }
 
 reject_fuzzer_override() {
+  local LC_ALL=C
   local arg
   for arg in "$@"; do
     case "$arg" in
       -artifact_prefix | -artifact_prefix=* | -exact_artifact_path | -exact_artifact_path=* \
         | -max_total_time | -max_total_time=*)
+        if [[ "$arg" =~ [[:cntrl:]] ]]; then
+          die 64 "do not pass managed libFuzzer artifact or budget flags"
+        fi
         die 64 "do not pass $arg; garimpo-job-run manages budget and artifact_prefix"
         ;;
     esac
@@ -120,8 +136,11 @@ reject_fuzzer_override() {
 
 verify_no_symlink_ancestors() {
   local current="$1" rel="$2" segment
-  local IFS='/'
-  for segment in $rel; do
+  local -a segments
+  [[ "$current" == /* ]] || die 1 "internal invariant: symlink check base not absolute"
+  [ -n "$rel" ] || die 1 "internal invariant: symlink check relative path empty"
+  IFS='/' read -r -a segments <<< "$rel"
+  for segment in "${segments[@]}"; do
     [ -n "$segment" ] || continue
     current="$current/$segment"
     if [ -L "$current" ]; then
@@ -131,12 +150,16 @@ verify_no_symlink_ancestors() {
 }
 
 ATOMIC_COPY_SEQ=0
+run_nonce=""
+active_tmp_dst=""
 
 atomic_copy() {
+  local LC_ALL=C
   local src="$1" dst="$2" dst_dir tmp_dst
   [ -n "$src" ] || die 1 "internal invariant: atomic_copy empty source"
   [ -n "$dst" ] || die 1 "internal invariant: atomic_copy empty destination"
   [[ "$dst" == /* ]] || die 1 "internal invariant: atomic_copy destination not absolute"
+  [[ "$run_nonce" =~ ^[0-9a-f]{32}$ ]] || die 1 "internal invariant: atomic_copy missing run nonce"
   if [ -L "$src" ] || [ ! -f "$src" ]; then
     die 1 "refusing to copy symlink or non-regular source: $src"
   fi
@@ -144,26 +167,32 @@ atomic_copy() {
     die 1 "refusing to overwrite symlink or directory destination: $dst"
   fi
   dst_dir="${dst%/*}"
+  [ -n "$dst_dir" ] || die 1 "internal invariant: atomic_copy destination has no parent directory: $dst"
   if [ ! -d "$dst_dir" ]; then
     mkdir --parents -- "$dst_dir"
   fi
   ATOMIC_COPY_SEQ=$((ATOMIC_COPY_SEQ + 1))
-  tmp_dst="$dst_dir/.tmp.$$.$ATOMIC_COPY_SEQ"
+  tmp_dst="$dst_dir/.tmp.${run_nonce}.$$.$ATOMIC_COPY_SEQ"
   if [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
     tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
   fi
+  active_tmp_dst="$tmp_dst"
   if ! cp --no-dereference -- "$src" "$tmp_dst"; then
     rm --force -- "$tmp_dst"
+    active_tmp_dst=""
     return 1
   fi
   if [ -L "$tmp_dst" ] || [ ! -f "$tmp_dst" ]; then
     rm --force -- "$tmp_dst"
+    active_tmp_dst=""
     die 1 "refusing symlink or non-regular file after copy: $src"
   fi
   if ! mv --force --no-target-directory -- "$tmp_dst" "$dst"; then
     rm --force -- "$tmp_dst"
+    active_tmp_dst=""
     return 1
   fi
+  active_tmp_dst=""
   if [ -L "$dst" ] || [ ! -f "$dst" ]; then
     die 1 "internal invariant: atomic_copy destination invalid after rename: $dst"
   fi
@@ -172,6 +201,7 @@ atomic_copy() {
 classify_log_tail() {
   local LC_ALL=C
   local log_file="$1"
+  [ -n "$log_file" ] || die 1 "internal invariant: classify_log_tail empty log_file"
   if [ -s "$log_file" ]; then
     if grep --text --quiet --fixed-strings 'panicked at ' -- "$log_file"; then
       printf 'panic'
@@ -210,19 +240,36 @@ harvest_crashes() {
   local LC_ALL=C
   local crash_dir="$1" dest_dir="$2" log_file="$3"
   local entry artifact base sha kind log_fallback dest_name dest_path
-  local list_file hashes_file count=0
+  local list_file hashes_file entry_count=0 count=0
+  local -a pipe_rc
   [ -d "$crash_dir" ] && [ ! -L "$crash_dir" ] ||
     die 1 "internal invariant: invalid crash_dir: $crash_dir"
   [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
     die 1 "internal invariant: invalid crash dest_dir: $dest_dir"
   list_file="$(mktemp "$run_tmp/crashes-list.XXXXXX")"
   hashes_file="$(mktemp "$run_tmp/crashes-hashes.XXXXXX")"
+  set +o errexit
   find -P "$crash_dir" -maxdepth 1 -type f ! -name '.*' -print0 |
     head --zero-terminated --lines="$((CRASH_ARTIFACTS_MAX + 1))" |
     LC_ALL=C sort --zero-terminated > "$list_file"
-  if [ -s "$list_file" ]; then
+  pipe_rc=("${PIPESTATUS[@]}")
+  set -o errexit
+  if [ "${pipe_rc[1]}" -ne 0 ] || [ "${pipe_rc[2]}" -ne 0 ]; then
+    die 1 "failed to enumerate crash artifacts"
+  fi
+  entry_count="$(tr --complement --delete '\000' < "$list_file" | wc --bytes)"
+  entry_count="${entry_count//[[:space:]]/}"
+  [[ "$entry_count" =~ ^[0-9]+$ ]] ||
+    die 1 "internal invariant: invalid crash artifact count: $entry_count"
+  if [ "$entry_count" -gt "$CRASH_ARTIFACTS_MAX" ]; then
+    die 1 "crash artifact count exceeds limit ($CRASH_ARTIFACTS_MAX)"
+  fi
+  if [ "${pipe_rc[0]}" -ne 0 ]; then
+    die 1 "failed to enumerate crash artifacts (find exit ${pipe_rc[0]})"
+  fi
+  if [ "$entry_count" -gt 0 ]; then
     log_fallback="$(classify_log_tail "$log_file")"
-    xargs --null --no-run-if-empty sha256sum --zero -- < "$list_file" > "$hashes_file"
+    xargs --null --no-run-if-empty sha256sum --text --zero -- < "$list_file" > "$hashes_file"
     while IFS= read -r -d "" entry; do
       count=$((count + 1))
       if [ "$count" -gt "$CRASH_ARTIFACTS_MAX" ]; then
@@ -256,6 +303,9 @@ harvest_crashes() {
         atomic_copy "$artifact" "$dest_path"
       fi
     done < "$hashes_file"
+    if [ "$count" -ne "$entry_count" ]; then
+      die 1 "internal invariant: crash hash count ($count) != listed ($entry_count)"
+    fi
   fi
   rm --force -- "$list_file" "$hashes_file"
 }
@@ -263,19 +313,36 @@ harvest_crashes() {
 merge_corpus() {
   local LC_ALL=C
   local work_dir="$1" dest_dir="$2"
-  local entry input sha dest_path list_file hashes_file count=0
+  local entry input sha dest_path list_file hashes_file entry_count=0 count=0
+  local -a pipe_rc
   [ -d "$work_dir" ] && [ ! -L "$work_dir" ] ||
     die 1 "internal invariant: invalid work_dir: $work_dir"
   [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
     die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
   list_file="$(mktemp "$run_tmp/corpus-list.XXXXXX")"
   hashes_file="$(mktemp "$run_tmp/corpus-hashes.XXXXXX")"
+  set +o errexit
   find -P "$work_dir" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
     -o \( -type f -print0 \) |
     head --zero-terminated --lines="$((CORPUS_FILES_MAX + 1))" |
     LC_ALL=C sort --zero-terminated > "$list_file"
-  if [ -s "$list_file" ]; then
-    xargs --null --no-run-if-empty sha256sum --zero -- < "$list_file" > "$hashes_file"
+  pipe_rc=("${PIPESTATUS[@]}")
+  set -o errexit
+  if [ "${pipe_rc[1]}" -ne 0 ] || [ "${pipe_rc[2]}" -ne 0 ]; then
+    die 1 "failed to enumerate discovered corpus files"
+  fi
+  entry_count="$(tr --complement --delete '\000' < "$list_file" | wc --bytes)"
+  entry_count="${entry_count//[[:space:]]/}"
+  [[ "$entry_count" =~ ^[0-9]+$ ]] ||
+    die 1 "internal invariant: invalid corpus file count: $entry_count"
+  if [ "$entry_count" -gt "$CORPUS_FILES_MAX" ]; then
+    die 1 "discovered corpus file count exceeds limit ($CORPUS_FILES_MAX)"
+  fi
+  if [ "${pipe_rc[0]}" -ne 0 ]; then
+    die 1 "failed to enumerate discovered corpus files (find exit ${pipe_rc[0]})"
+  fi
+  if [ "$entry_count" -gt 0 ]; then
+    xargs --null --no-run-if-empty sha256sum --text --zero -- < "$list_file" > "$hashes_file"
     while IFS= read -r -d "" entry; do
       count=$((count + 1))
       if [ "$count" -gt "$CORPUS_FILES_MAX" ]; then
@@ -297,6 +364,9 @@ merge_corpus() {
         atomic_copy "$input" "$dest_path"
       fi
     done < "$hashes_file"
+    if [ "$count" -ne "$entry_count" ]; then
+      die 1 "internal invariant: corpus hash count ($count) != listed ($entry_count)"
+    fi
   fi
   rm --force -- "$list_file" "$hashes_file"
 }
@@ -309,6 +379,9 @@ if [ "$#" -eq 0 ]; then
 fi
 if [ -z "$1" ]; then
   die 64 "target command must not be empty"
+fi
+if [[ "$1" =~ [[:cntrl:]] ]]; then
+  die 64 "target command contains control characters"
 fi
 if [[ "$1" == -* ]]; then
   die 64 "target command must not start with '-': $1"
@@ -331,6 +404,12 @@ fi
 validate_segment "GARIMPO_COMMIT_SHA" "$commit_raw"
 
 data_dir="$(normalize_abs_dir "GARIMPO_DATA_DIR" "${GARIMPO_DATA_DIR-/data}")"
+if [ -L "$data_dir" ]; then
+  die 64 "GARIMPO_DATA_DIR must not be a symlink: $data_dir"
+fi
+if [ -e "$data_dir" ] && [ ! -d "$data_dir" ]; then
+  die 64 "GARIMPO_DATA_DIR must be a directory: $data_dir"
+fi
 tmp_root="$(normalize_abs_dir "TMPDIR" "${TMPDIR-/tmp}")"
 reject_overlapping_dirs "GARIMPO_DATA_DIR" "$data_dir" "TMPDIR" "$tmp_root"
 seed_corpus=""
@@ -338,6 +417,12 @@ if [ -n "$seed_corpus_raw" ]; then
   seed_corpus="$(normalize_abs_dir "GARIMPO_SEED_CORPUS_DIR" "$seed_corpus_raw")"
   if [ -L "$seed_corpus" ]; then
     die 64 "GARIMPO_SEED_CORPUS_DIR must not be a symlink: $seed_corpus"
+  fi
+  if [ -e "$seed_corpus" ] && [ ! -d "$seed_corpus" ]; then
+    die 64 "GARIMPO_SEED_CORPUS_DIR must be a directory: $seed_corpus"
+  fi
+  if [ "$seed_corpus" = "$tmp_root" ] || [[ "$tmp_root" == "$seed_corpus/"* ]]; then
+    die 64 "GARIMPO_SEED_CORPUS_DIR ($seed_corpus) must not contain TMPDIR ($tmp_root)"
   fi
 fi
 
@@ -374,8 +459,12 @@ cleanup() {
     wait "$diag_pid" 2>/dev/null || true
     diag_pid=""
   fi
+  if [ -n "$active_tmp_dst" ]; then
+    rm --force -- "$active_tmp_dst" || true
+    active_tmp_dst=""
+  fi
   if [ "${#cleanup_paths[@]}" -gt 0 ]; then
-    rm --recursive --force -- "${cleanup_paths[@]}"
+    rm --recursive --force -- "${cleanup_paths[@]}" || true
   fi
 }
 
@@ -412,7 +501,7 @@ wait_for_helper() {
   local LC_ALL=C
   local pid="$1" poll=0
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 1 "internal invariant: invalid helper pid: $pid"
-  while [ "$poll" -lt 50 ]; do
+  while [ "$poll" -lt "$HELPER_WAIT_POLLS_MAX" ]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       set +o errexit
       wait "$pid" 2>/dev/null
@@ -439,6 +528,10 @@ crashes_dir="$data_dir/projects/$project/crashes/$run_id"
 verify_no_symlink_ancestors "$data_dir" "projects/$project/corpus/$target"
 verify_no_symlink_ancestors "$data_dir" "projects/$project/crashes/$run_id"
 mkdir --parents -- "$corpus_dir" "$crashes_dir"
+
+run_nonce="$(od --address-radix=none --format=x1 --read-bytes="$RUN_NONCE_BYTES" /dev/urandom |
+  tr --delete ' \t\n')"
+[[ "$run_nonce" =~ ^[0-9a-f]{32}$ ]] || die 1 "internal invariant: invalid run nonce"
 
 run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"
 cleanup_paths=("$run_tmp")
@@ -480,7 +573,15 @@ diag_pid=$!
 ) &
 tee_pid=$!
 
-"$binary" "${fuzzer_args[@]}" > "$log_fifo" 2>&1 &
+if [ -n "$termination_signal" ]; then
+  if [ "$termination_signal" = "INT" ]; then
+    exit 130
+  fi
+  exit 143
+fi
+
+env --default-signal=INT -- "${BASH:-bash}" -c 'exec -- "$@"' _ \
+  "$binary" "${fuzzer_args[@]}" > "$log_fifo" 2>&1 &
 child_pid=$!
 if [ -n "$termination_signal" ] && [ "$signal_forwarded" -eq 0 ]; then
   signal_forwarded=1
