@@ -315,6 +315,13 @@ impl CheckedBlock {
         &self.raw
     }
 
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        let bytes = self.raw.len().max(BLOCK_HEADER_SIZE);
+        assert!(bytes >= BLOCK_HEADER_SIZE);
+        assert!(bytes <= crate::transaction::BLOCK_WEIGHT_MAX);
+        bytes
+    }
+
     pub(crate) fn outputs_count(&self) -> u32 {
         let coinbase_outputs = self.checked.coinbase.outputs().len().get();
         let rest_outputs: usize = self

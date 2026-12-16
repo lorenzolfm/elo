@@ -580,6 +580,31 @@ pub(crate) enum ExtendStep {
     Pending(PendingCommitToken<CommittedExtended>, StoreCommit),
 }
 
+#[derive(Debug)]
+pub(crate) enum ConnectBlocksError {
+    Block {
+        index: usize,
+        error: crate::utxo::ConnectError,
+    },
+    Storage(crate::storage::StorageError),
+}
+
+impl ConnectBlocksError {
+    fn from_block(index: usize, error: crate::utxo::ConnectError) -> Self {
+        match error {
+            crate::utxo::ConnectError::Storage(storage) => Self::Storage(storage),
+            error => Self::Block { index, error },
+        }
+    }
+
+    fn into_connect_error(self) -> crate::utxo::ConnectError {
+        match self {
+            Self::Block { error, .. } => error,
+            Self::Storage(error) => crate::utxo::ConnectError::Storage(error),
+        }
+    }
+}
+
 impl ChainStep<()> {
     fn into_extend_tip(self, full: bool) -> ExtendStep {
         match self {
@@ -1183,6 +1208,20 @@ impl Chain {
         crate::utxo::ConnectError,
     > {
         self.inner.borrow_mut().connect_blocks(first, rest)
+    }
+
+    pub(crate) fn connect_blocks_indexed(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        self.inner.borrow_mut().connect_blocks_indexed(first, rest)
     }
 
     pub(crate) fn tip(&self) -> Tip {
@@ -3408,9 +3447,26 @@ impl ChainInner {
         ),
         crate::utxo::ConnectError,
     > {
+        self.connect_blocks_indexed(first, rest)
+            .map_err(ConnectBlocksError::into_connect_error)
+    }
+
+    pub(crate) fn connect_blocks_indexed(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         let connected_before = self.utxo.height();
-        let (first_connected, first_undo, first_rollback, first_work) = self.connect_one(first)?;
+        let (first_connected, first_undo, first_rollback, first_work) = self
+            .connect_one(first)
+            .map_err(|error| ConnectBlocksError::from_block(0, error))?;
         let has_store = matches!(self.store, StoreState::Persistent(_));
         let mut undos = if has_store {
             let mut list = Vec::with_capacity(1 + rest.len());
@@ -3422,7 +3478,7 @@ impl ChainInner {
         let mut rollbacks = Vec::with_capacity(1 + rest.len());
         rollbacks.push((first_rollback, first_work));
         let mut rest_connected = Vec::with_capacity(rest.len());
-        for next in rest {
+        for (index, next) in rest.iter().enumerate() {
             match self.connect_one(next) {
                 Ok((connected, raw_undo, batch_rollback, block_work)) => {
                     if has_store {
@@ -3437,7 +3493,7 @@ impl ChainInner {
                     if let StoreState::Persistent(store) = &self.store {
                         assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
                     }
-                    return Err(error);
+                    return Err(ConnectBlocksError::from_block(1 + index, error));
                 }
             }
         }
@@ -3468,7 +3524,7 @@ impl ChainInner {
                 self.rollback_batch(rollbacks);
                 assert_eq!(self.utxo.height(), connected_before);
                 assert_eq!(self.utxo.next_out_num(), expected_next_out_num);
-                return Err(crate::utxo::ConnectError::Storage(error));
+                return Err(ConnectBlocksError::Storage(error));
             }
             assert_eq!(self.utxo.next_out_num(), store.staged_next_out_num());
         }
@@ -3496,7 +3552,7 @@ impl ChainInner {
                     self.rollback_batch(rollbacks);
                     assert_eq!(self.utxo.height(), connected_before);
                 }
-                return Err(crate::utxo::ConnectError::Storage(error));
+                return Err(ConnectBlocksError::Storage(error));
             }
             flushed = true;
         }
@@ -3508,8 +3564,7 @@ impl ChainInner {
         );
         self.notify_change();
         if flushed {
-            self.maybe_compact()
-                .map_err(crate::utxo::ConnectError::Storage)?;
+            self.maybe_compact().map_err(ConnectBlocksError::Storage)?;
         }
         Ok((first_connected, rest_connected))
     }
