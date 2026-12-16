@@ -20506,6 +20506,8 @@ mod tests {
             super::DecodedSuperblock::Corrupt
         ));
 
+        let pointer_count = crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX as u64;
+        let max_address = pointer_count * crate::grid::FREE_SET_CHUNK_BITS_MAX;
         let free_set_max_addr_sb = super::Superblock {
             txid: super::TxidCursor::Populated(super::NonEmptyTxidCursor {
                 height_count: std::num::NonZeroU64::new(2).unwrap(),
@@ -20514,10 +20516,12 @@ mod tests {
                 meta_last_digest: [0; super::DIGEST_SIZE],
                 tip_block_hash: [0x33; 32],
                 grid: crate::grid::GridCheckpoint {
-                    block_count_max: two_chunk_blocks,
-                    allocated_count: 3,
-                    user_root: Some(ptr(two_chunk_blocks - 1, 0xaa)),
-                    free_set_pointers: vec![ptr(1, 0xbb), ptr(two_chunk_blocks, 0xcc)],
+                    block_count_max: max_address,
+                    allocated_count: pointer_count + 1,
+                    user_root: Some(ptr(1, 0xaa)),
+                    free_set_pointers: (1..=pointer_count)
+                        .map(|chunk| ptr(chunk * crate::grid::FREE_SET_CHUNK_BITS_MAX, 0xcc))
+                        .collect(),
                 },
             }),
             ..pop_sb.clone()
@@ -20525,7 +20529,7 @@ mod tests {
         let encoded_fs_max = super::encode_superblock(network, 0, &free_set_max_addr_sb);
         assert!(matches!(
             super::decode_superblock(network, 0, &encoded_fs_max),
-            super::DecodedSuperblock::Valid(_)
+            super::DecodedSuperblock::Valid(decoded) if *decoded == free_set_max_addr_sb
         ));
 
         let max_txpos_data_sectors = 1u64 << 32;
