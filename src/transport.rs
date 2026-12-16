@@ -789,7 +789,8 @@ impl V2Transport {
         }
     }
 
-    pub(crate) fn next_message(&mut self) -> Result<Option<Message>, Error> {
+    #[cfg(test)]
+    fn next_message(&mut self) -> Result<Option<Message>, Error> {
         while self.has_unread() {
             if let Some(message) = self.feed_unread_step()? {
                 return Ok(Some(message));
@@ -1105,12 +1106,13 @@ impl PeerFraming {
             Self::V2(transport) => {
                 let mut buf = [0u8; V2_READ_BUF_LEN];
                 for _ in 0..max_steps {
-                    match transport.next_message() {
-                        Ok(Some(message)) => return std::task::Poll::Ready(Ok(message)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            return std::task::Poll::Ready(Err(ReadError::Transport(error)));
+                    if transport.has_unread() {
+                        if let Some(message) =
+                            transport.feed_unread_step().map_err(ReadError::Transport)?
+                        {
+                            return std::task::Poll::Ready(Ok(message));
                         }
+                        continue;
                     }
                     let want = transport.next_read_len().min(buf.len());
                     assert!(want > 0);
@@ -2400,6 +2402,49 @@ mod tests {
     }
 
     #[test]
+    fn peer_framing_charges_buffered_v2_decoys_to_the_poll_budget() {
+        let (mut receiver, mut sender) =
+            establish_v2_pair(crate::chainparams::Network::Regtest, Vec::new(), &[]);
+        let mut buffered = Vec::new();
+        for _ in 0..super::READ_POLL_STEPS_MAX {
+            let mut decoy = [0; crate::bip324::PACKET_EXPANSION];
+            sender
+                .encrypt(&[], &[], crate::bip324::PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            buffered.extend_from_slice(&decoy);
+        }
+        let mut sender = super::V2Transport::new(sender);
+        buffered.extend(sender.encode(crate::protocol::VERACK, &[]));
+        assert!(buffered.len() <= super::V2_READ_BUF_LEN);
+        receiver.push_unread(&buffered);
+
+        let mut framing = super::PeerFraming::v2(Box::new(receiver));
+        let mut stream: &[u8] = &[];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2 {
+            assert!(
+                framing
+                    .poll_read_message(&mut stream, &mut cx, super::READ_POLL_STEPS_MAX)
+                    .is_pending()
+            );
+            assert!(!framing.at_boundary());
+        }
+        assert!(
+            framing
+                .poll_read_message(&mut stream, &mut cx, 1)
+                .is_pending()
+        );
+        let std::task::Poll::Ready(Ok(message)) =
+            framing.poll_read_message(&mut stream, &mut cx, 1)
+        else {
+            panic!("expected buffered message after its length and payload steps");
+        };
+        assert_eq!(message.msg_type(), crate::protocol::VERACK);
+        assert!(message.payload().is_empty());
+        assert!(framing.at_boundary());
+    }
+
+    #[test]
     fn peer_framing_v1_and_v2_cover_boundary_eof_and_bounded_polling() {
         struct ByteByByte<'a> {
             bytes: &'a [u8],
@@ -2468,6 +2513,10 @@ mod tests {
                 bytes: &v1_wire,
                 pos: 0,
             };
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(v1.poll_read_message(&mut slow, &mut cx, 1).is_pending());
+            assert_eq!(slow.pos, 1);
+            assert!(!v1.at_boundary());
             let msg = std::future::poll_fn(|cx| v1.poll_read_message(&mut slow, cx, 1))
                 .await
                 .unwrap();
@@ -2511,6 +2560,14 @@ mod tests {
                 bytes: &v2_wire,
                 pos: 0,
             };
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                v2_server
+                    .poll_read_message(&mut slow_v2, &mut cx, 1)
+                    .is_pending()
+            );
+            assert_eq!(slow_v2.pos, 1);
+            assert!(!v2_server.at_boundary());
             let msg = std::future::poll_fn(|cx| v2_server.poll_read_message(&mut slow_v2, cx, 1))
                 .await
                 .unwrap();
