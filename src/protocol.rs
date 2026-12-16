@@ -1583,8 +1583,8 @@ impl UtreexoProofMessage {
         let pos_max = crate::utreexo::max_position_count(crate::utreexo::FOREST_ROWS_MAX);
         let mut targets = Vec::with_capacity(targets_count.min(1024));
         for _ in 0..targets_count {
-            let target =
-                crate::serialize::read_compact_u64(input).map_err(UtreexoProofError::Payload)?;
+            let target = crate::serialize::read_compact_u64(input)
+                .map_err(|error| UtreexoProofError::Payload(error.into()))?;
             if target >= pos_max {
                 return Err(UtreexoProofError::InvalidTargetPosition(target));
             }
