@@ -226,12 +226,12 @@ async fn run(options: Options) -> std::process::ExitCode {
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
     };
     let anchors_dir = anchors_dir(&options);
-    let anchors = match &anchors_dir {
-        Some(dir) => match elo::anchors::load(dir, options.network) {
+    let (anchors, anchor_removal) = match &anchors_dir {
+        Some(dir) => match elo::anchors::prepare(dir, options.network) {
             Ok(anchors) => anchors,
             Err(error) => return exit(&format_args!("anchors: {error}")),
         },
-        None => Vec::new(),
+        None => Default::default(),
     };
     let peer_config = match options.peers.build_policy(anchors) {
         Ok(config) => config,
@@ -239,6 +239,9 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
 
+    if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
+        return stop(signal);
+    }
     let metrics_listener = match options.metrics {
         None => None,
         Some(address) => match listen(address) {
@@ -246,6 +249,9 @@ async fn run(options: Options) -> std::process::ExitCode {
             Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
         },
     };
+    if let Err(error) = anchor_removal.commit() {
+        return exit(&format_args!("anchors: {error}"));
+    }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     let rpc = match options.rpc {
