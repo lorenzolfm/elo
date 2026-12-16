@@ -45,8 +45,6 @@ const POLL_READ_STEPS_MAX: usize = 64;
 
 const POLL_IGNORED_MESSAGES_MAX: usize = 16;
 
-const V2_READ_BUF_LEN: usize = 4096;
-
 const TYPICAL_LEAF_ESTIMATE_BYTES: usize = 48;
 
 const MAX_COMPACT_U64_BYTES: usize = 9;
@@ -93,7 +91,6 @@ const _: () = assert!(!PEER_COOLDOWN_DEFAULT.is_zero());
 const _: () = assert!(PEER_COOLDOWN_DEFAULT.as_secs() <= PEER_COOLDOWN_MAX.as_secs());
 const _: () = assert!(POLL_READ_STEPS_MAX >= 1);
 const _: () = assert!(POLL_IGNORED_MESSAGES_MAX >= 1);
-const _: () = assert!(V2_READ_BUF_LEN > 0);
 
 pub(crate) const fn proof_hashes_per_part(part_payload_limit: usize) -> usize {
     assert!(part_payload_limit >= PART_PAYLOAD_LIMIT_MIN);
@@ -1964,228 +1961,10 @@ fn apply_block_proof(
     stump.modify(&block.added_leaf_hashes, &sorted_hashes, &proof)
 }
 
-#[derive(Debug)]
-enum V1PartialFrame {
-    Header {
-        bytes: [u8; crate::transport::MESSAGE_HEADER_SIZE],
-        filled: usize,
-    },
-    Payload {
-        header: crate::transport::MessageHeader,
-        payload: Vec<u8>,
-        filled: usize,
-    },
-}
-
-impl V1PartialFrame {
-    fn new() -> Self {
-        Self::Header {
-            bytes: [0u8; crate::transport::MESSAGE_HEADER_SIZE],
-            filled: 0,
-        }
-    }
-
-    fn missing(&mut self) -> (&mut [u8], &mut usize) {
-        match self {
-            Self::Header { bytes, filled } => (&mut bytes[*filled..], filled),
-            Self::Payload {
-                payload, filled, ..
-            } => (&mut payload[*filled..], filled),
-        }
-    }
-
-    fn cut(
-        &mut self,
-        network: crate::chainparams::Network,
-    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
-        if let Self::Header {
-            bytes,
-            filled: crate::transport::MESSAGE_HEADER_SIZE,
-        } = self
-        {
-            let header = crate::transport::decode_header(network, bytes)?;
-            let payload = vec![0u8; header.payload_length()];
-            *self = Self::Payload {
-                header,
-                payload,
-                filled: 0,
-            };
-        }
-        if let Self::Payload {
-            header,
-            payload,
-            filled,
-        } = self
-            && *filled == payload.len()
-        {
-            let header = *header;
-            let payload = std::mem::take(payload);
-            *self = Self::new();
-            let message = crate::transport::check_payload(header, payload)?;
-            return Ok(Some(message));
-        }
-        Ok(None)
-    }
-}
-
-enum ClientPeerFraming {
-    V1 {
-        network: crate::chainparams::Network,
-        frame: V1PartialFrame,
-    },
-    V2(Box<crate::transport::V2Transport>),
-}
-
-impl ClientPeerFraming {
-    fn from_bridge(framing: crate::utreexo_bridge::BridgeFraming) -> Self {
-        match framing {
-            crate::utreexo_bridge::BridgeFraming::V1 { network } => Self::V1 {
-                network,
-                frame: V1PartialFrame::new(),
-            },
-            crate::utreexo_bridge::BridgeFraming::V2(transport) => Self::V2(transport),
-        }
-    }
-
-    fn encode(
-        &mut self,
-        msg_type: crate::protocol::MessageType,
-        payload: &[u8],
-    ) -> Option<Vec<u8>> {
-        match self {
-            Self::V1 { network, .. } => crate::transport::try_encode(*network, msg_type, payload),
-            Self::V2(transport) => transport.try_encode(msg_type, payload),
-        }
-    }
-
-    fn poll_read_message<S>(
-        &mut self,
-        stream: &mut S,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<
-        Result<Option<crate::transport::Message>, crate::utreexo_bridge::ConnectionError>,
-    >
-    where
-        S: tokio::io::AsyncRead + Unpin,
-    {
-        match self {
-            Self::V1 { network, frame } => {
-                let network = *network;
-                for _ in 0..POLL_READ_STEPS_MAX {
-                    match frame.cut(network) {
-                        Ok(Some(message)) => return std::task::Poll::Ready(Ok(Some(message))),
-                        Ok(None) => {}
-                        Err(error) => {
-                            return std::task::Poll::Ready(Err(
-                                crate::utreexo_bridge::ConnectionError::Transport(error),
-                            ));
-                        }
-                    }
-                    let (missing, filled) = frame.missing();
-                    assert!(!missing.is_empty());
-                    let mut read_buf = tokio::io::ReadBuf::new(missing);
-                    match tokio::io::AsyncRead::poll_read(
-                        std::pin::Pin::new(&mut *stream),
-                        cx,
-                        &mut read_buf,
-                    ) {
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
-                        std::task::Poll::Ready(Err(error)) => {
-                            return std::task::Poll::Ready(Err(
-                                crate::utreexo_bridge::ConnectionError::Io(error),
-                            ));
-                        }
-                        std::task::Poll::Ready(Ok(())) => {
-                            let count = read_buf.filled().len();
-                            if count == 0 {
-                                return std::task::Poll::Ready(Ok(None));
-                            }
-                            *filled += count;
-                        }
-                    }
-                }
-                match frame.cut(network) {
-                    Ok(Some(message)) => std::task::Poll::Ready(Ok(Some(message))),
-                    Ok(None) => {
-                        cx.waker().wake_by_ref();
-                        std::task::Poll::Pending
-                    }
-                    Err(error) => std::task::Poll::Ready(Err(
-                        crate::utreexo_bridge::ConnectionError::Transport(error),
-                    )),
-                }
-            }
-            Self::V2(transport) => {
-                let mut raw = [0u8; V2_READ_BUF_LEN];
-                for _ in 0..POLL_READ_STEPS_MAX {
-                    match transport.next_message() {
-                        Ok(Some(message)) => return std::task::Poll::Ready(Ok(Some(message))),
-                        Ok(None) => {}
-                        Err(error) => {
-                            return std::task::Poll::Ready(Err(
-                                crate::utreexo_bridge::ConnectionError::Transport(error),
-                            ));
-                        }
-                    }
-                    let want = transport.next_read_len().min(raw.len());
-                    assert!(want > 0);
-                    let mut read_buf = tokio::io::ReadBuf::new(&mut raw[..want]);
-                    match tokio::io::AsyncRead::poll_read(
-                        std::pin::Pin::new(&mut *stream),
-                        cx,
-                        &mut read_buf,
-                    ) {
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
-                        std::task::Poll::Ready(Err(error)) => {
-                            return std::task::Poll::Ready(Err(
-                                crate::utreexo_bridge::ConnectionError::Io(error),
-                            ));
-                        }
-                        std::task::Poll::Ready(Ok(())) => {
-                            let count = read_buf.filled().len();
-                            if count == 0 {
-                                return std::task::Poll::Ready(Ok(None));
-                            }
-                            let mut slice = &raw[..count];
-                            match transport.feed(&mut slice) {
-                                Ok(Some(message)) => {
-                                    assert!(slice.is_empty());
-                                    return std::task::Poll::Ready(Ok(Some(message)));
-                                }
-                                Ok(None) => {
-                                    assert!(slice.is_empty());
-                                }
-                                Err(error) => {
-                                    return std::task::Poll::Ready(Err(
-                                        crate::utreexo_bridge::ConnectionError::Transport(error),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            }
-        }
-    }
-
-    #[cfg(test)]
-    async fn read_message<S>(
-        &mut self,
-        stream: &mut S,
-    ) -> Result<Option<crate::transport::Message>, crate::utreexo_bridge::ConnectionError>
-    where
-        S: tokio::io::AsyncRead + Unpin,
-    {
-        std::future::poll_fn(|cx| self.poll_read_message(stream, cx)).await
-    }
-}
-
 pub(crate) struct PeerConnection<S> {
     pub(crate) addr: std::net::SocketAddr,
     pub(crate) services: crate::protocol::ServiceFlags,
-    pub(crate) framing: crate::utreexo_bridge::BridgeFraming,
+    pub(crate) framing: crate::transport::PeerFraming,
     pub(crate) stream: S,
 }
 
@@ -2240,7 +2019,7 @@ impl std::error::Error for SyncError {}
 struct ActivePeerIo<S> {
     addr: std::net::SocketAddr,
     stream: S,
-    framing: ClientPeerFraming,
+    framing: crate::transport::PeerFraming,
     write_buf: Vec<u8>,
     write_offset: usize,
 }
@@ -2251,7 +2030,10 @@ where
 {
     fn enqueue_request(&mut self, request: &crate::protocol::GetUtreexoProof) -> bool {
         let payload = request.to_bytes();
-        let Some(frame) = self.framing.encode(crate::protocol::GETUPROOF, &payload) else {
+        let Some(frame) = self
+            .framing
+            .try_encode(crate::protocol::GETUPROOF, &payload)
+        else {
             return false;
         };
         self.write_buf.extend_from_slice(&frame);
@@ -2284,9 +2066,12 @@ where
 
     fn poll_io(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<PeerIoEvent> {
         for _ in 0..POLL_IGNORED_MESSAGES_MAX {
-            match self.framing.poll_read_message(&mut self.stream, cx) {
+            match self
+                .framing
+                .poll_read_message(&mut self.stream, cx, POLL_READ_STEPS_MAX)
+            {
                 std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(Ok(Some(message))) => {
+                std::task::Poll::Ready(Ok(message)) => {
                     let msg_type = message.msg_type();
                     if msg_type == crate::protocol::UPROOF {
                         return match crate::protocol::UtreexoProofMessage::from_bytes(
@@ -2313,7 +2098,12 @@ where
                         };
                     }
                 }
-                std::task::Poll::Ready(Ok(None)) | std::task::Poll::Ready(Err(_)) => {
+                std::task::Poll::Ready(Err(
+                    crate::transport::ReadError::Closed
+                    | crate::transport::ReadError::Truncated
+                    | crate::transport::ReadError::Io(_)
+                    | crate::transport::ReadError::Transport(_),
+                )) => {
                     return std::task::Poll::Ready(PeerIoEvent::Disconnected { peer: self.addr });
                 }
             }
@@ -2345,7 +2135,7 @@ where
                 ActivePeerIo {
                     addr: conn.addr,
                     stream: conn.stream,
-                    framing: ClientPeerFraming::from_bridge(conn.framing),
+                    framing: conn.framing,
                     write_buf: Vec::new(),
                     write_offset: 0,
                 },
@@ -2887,11 +2677,8 @@ mod tests {
         drop_limit: usize,
         dropped_hashes: std::sync::Arc<std::sync::Mutex<Vec<bitcoin_hashes::sha256d::Hash>>>,
     ) {
-        let mut framing = super::ClientPeerFraming::V1 {
-            network,
-            frame: super::V1PartialFrame::new(),
-        };
-        while let Ok(Some(message)) = framing.read_message(&mut stream).await {
+        let mut framing = crate::transport::PeerFraming::v1(network);
+        while let Ok(message) = framing.read_message(&mut stream).await {
             if message.msg_type() != crate::protocol::GETUPROOF {
                 continue;
             }
@@ -2988,7 +2775,7 @@ mod tests {
                 let (stream, _) = partial_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &partial_store,
                 )
                 .await
@@ -3009,13 +2796,13 @@ mod tests {
                     super::PeerConnection {
                         addr: castor_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: castor_stream,
                     },
                     super::PeerConnection {
                         addr: partial_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: partial_stream,
                     },
                 ],
@@ -3105,7 +2892,7 @@ mod tests {
                 let (stream, _) = partial_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &partial_store,
                 )
                 .await
@@ -3132,10 +2919,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let mut castor_framing = super::ClientPeerFraming::V1 {
-                network,
-                frame: super::V1PartialFrame::new(),
-            };
+            let mut castor_framing = crate::transport::PeerFraming::v1(network);
             let mut castor_stream = castor_stream;
             let block_273 = blocks.remove(0);
             client.enqueue_block(block_273).unwrap();
@@ -3143,14 +2927,13 @@ mod tests {
             assert_eq!(reqs.len(), 1);
             assert_eq!(reqs[0].peer, castor_addr);
             let frame = castor_framing
-                .encode(crate::protocol::GETUPROOF, &reqs[0].request.to_bytes())
+                .try_encode(crate::protocol::GETUPROOF, &reqs[0].request.to_bytes())
                 .unwrap();
             castor_stream.write_all(&frame).await.unwrap();
             castor_stream.flush().await.unwrap();
             let msg = castor_framing
                 .read_message(&mut castor_stream)
                 .await
-                .unwrap()
                 .unwrap();
             let uproof = crate::protocol::UtreexoProofMessage::from_bytes(msg.payload()).unwrap();
             let step = client.on_uproof(castor_addr, uproof, now);
@@ -3168,13 +2951,13 @@ mod tests {
                     super::PeerConnection {
                         addr: castor_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: castor_stream_reconnected,
                     },
                     super::PeerConnection {
                         addr: partial_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: partial_stream,
                     },
                 ],
@@ -3229,11 +3012,8 @@ mod tests {
 
             let server_task = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut framing = super::ClientPeerFraming::V1 {
-                    network,
-                    frame: super::V1PartialFrame::new(),
-                };
-                while let Ok(Some(message)) = framing.read_message(&mut stream).await {
+                let mut framing = crate::transport::PeerFraming::v1(network);
+                while let Ok(message) = framing.read_message(&mut stream).await {
                     if message.msg_type() != crate::protocol::GETUPROOF {
                         continue;
                     }
@@ -3266,7 +3046,7 @@ mod tests {
                 vec![super::PeerConnection {
                     addr,
                     services: utreexo_services(),
-                    framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    framing: crate::transport::PeerFraming::v1(network),
                     stream,
                 }],
                 blocks,
@@ -3806,7 +3586,7 @@ mod tests {
                 let (stream, _) = healthy_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &healthy_store,
                 )
                 .await
@@ -3830,13 +3610,13 @@ mod tests {
                     super::PeerConnection {
                         addr: silent_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: silent_stream,
                     },
                     super::PeerConnection {
                         addr: healthy_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: healthy_stream,
                     },
                 ],
@@ -3980,7 +3760,7 @@ mod tests {
                 let (stream, _) = v1_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &v1_store,
                 )
                 .await
@@ -3991,7 +3771,7 @@ mod tests {
                 let (stream, _) = v2_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V2(Box::new(server_v2)),
+                    crate::transport::PeerFraming::v2(Box::new(server_v2)),
                     &v2_store,
                 )
                 .await
@@ -4019,13 +3799,13 @@ mod tests {
                     super::PeerConnection {
                         addr: v1_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: v1_stream,
                     },
                     super::PeerConnection {
                         addr: v2_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V2(Box::new(client_v2)),
+                        framing: crate::transport::PeerFraming::v2(Box::new(client_v2)),
                         stream: v2_stream,
                     },
                 ],
@@ -4106,7 +3886,7 @@ mod tests {
                 let (stream, _) = v1_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &v1_store,
                 )
                 .await
@@ -4116,7 +3896,7 @@ mod tests {
                 let (stream, _) = v2_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V2(Box::new(server_v2)),
+                    crate::transport::PeerFraming::v2(Box::new(server_v2)),
                     &v2_store,
                 )
                 .await
@@ -4139,13 +3919,13 @@ mod tests {
                     super::PeerConnection {
                         addr: v1_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: v1_stream,
                     },
                     super::PeerConnection {
                         addr: v2_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V2(Box::new(client_v2)),
+                        framing: crate::transport::PeerFraming::v2(Box::new(client_v2)),
                         stream: v2_stream,
                     },
                 ],
@@ -4640,7 +4420,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &bridge_store,
                 )
                 .await
@@ -4657,7 +4437,7 @@ mod tests {
                 vec![super::PeerConnection {
                     addr,
                     services: utreexo_services(),
-                    framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    framing: crate::transport::PeerFraming::v1(network),
                     stream,
                 }],
                 blocks,
@@ -4698,11 +4478,8 @@ mod tests {
 
             let bad_task = tokio::spawn(async move {
                 let (mut stream, _) = bad_listener.accept().await.unwrap();
-                let mut framing = super::ClientPeerFraming::V1 {
-                    network,
-                    frame: super::V1PartialFrame::new(),
-                };
-                if let Ok(Some(_)) = framing.read_message(&mut stream).await {
+                let mut framing = crate::transport::PeerFraming::v1(network);
+                if framing.read_message(&mut stream).await.is_ok() {
                     let garbage = crate::transport::encode(
                         network,
                         crate::protocol::UPROOF,
@@ -4718,7 +4495,7 @@ mod tests {
                 let (stream, _) = good_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &good_store,
                 )
                 .await
@@ -4735,13 +4512,13 @@ mod tests {
                     super::PeerConnection {
                         addr: bad_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: bad_stream,
                     },
                     super::PeerConnection {
                         addr: good_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: good_stream,
                     },
                 ],
@@ -5274,7 +5051,7 @@ mod tests {
                 let (stream, _) = healthy_listener.accept().await.unwrap();
                 crate::utreexo_bridge::serve_connection(
                     stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &healthy_store,
                 )
                 .await
@@ -5298,13 +5075,13 @@ mod tests {
                     super::PeerConnection {
                         addr: noisy_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: noisy_stream,
                     },
                     super::PeerConnection {
                         addr: healthy_addr,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: healthy_stream,
                     },
                 ],
@@ -5874,7 +5651,7 @@ mod tests {
             let server_task = tokio::spawn(async move {
                 crate::utreexo_bridge::serve_connection(
                     server_stream,
-                    crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    crate::transport::PeerFraming::v1(network),
                     &store,
                 )
                 .await
@@ -5899,7 +5676,7 @@ mod tests {
                 vec![super::PeerConnection {
                     addr: live_addr,
                     services: utreexo_services(),
-                    framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                    framing: crate::transport::PeerFraming::v1(network),
                     stream: client_stream,
                 }],
                 blocks,
@@ -5972,13 +5749,13 @@ mod tests {
                     super::PeerConnection {
                         addr: peer_a,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: client_a,
                     },
                     super::PeerConnection {
                         addr: peer_b,
                         services: utreexo_services(),
-                        framing: crate::utreexo_bridge::BridgeFraming::V1 { network },
+                        framing: crate::transport::PeerFraming::v1(network),
                         stream: client_b,
                     },
                 ],
