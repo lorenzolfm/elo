@@ -7,15 +7,16 @@
 }: let
   dockerfile = builtins.readFile ../site/Dockerfile;
   from = lib.findFirst (lib.hasPrefix "FROM ") (throw "site/Dockerfile needs a FROM instruction") (lib.splitString "\n" dockerfile);
-  pin = builtins.match "FROM ([^ :@]+):[^ @]+@(sha256:[0-9a-f]{64})" from;
+  pin = builtins.match "FROM ([^ :@]+):[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}@(sha256:[0-9a-f]{64})" from;
+  imageName = builtins.head pin;
+  imageDigest = builtins.elemAt pin 1;
+  sourceHash = builtins.hashString "sha256" "${imageName}@${imageDigest}";
   buildSite = arch: hash: let
-    imageDigest = builtins.elemAt pin 1;
     finalImageName = "localhost/elo-site-base";
     base = dockerTools.pullImage {
-      inherit arch hash imageDigest finalImageName;
-      imageName = builtins.head pin;
+      inherit arch hash imageName imageDigest finalImageName;
       finalImageTag = arch;
-      name = "elo-site-base-${lib.removePrefix "sha256:" imageDigest}-${arch}.tar";
+      name = "elo-site-base-${sourceHash}-${arch}.tar";
     };
     context = runCommand "elo-site-context-${arch}" {} ''
       cp -r ${../site} "$out"

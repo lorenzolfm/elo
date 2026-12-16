@@ -37,7 +37,7 @@ RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
 RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings
 alejandra --check flake.nix
 actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
-shellcheck --norc --shell=bash -- .githooks/*
+shellcheck --norc --shell=bash -- .githooks/* ci/smoke-site.sh
 ```
 
 Run the PR flake checks or individual gates locally. Linux adds `elo-image`, and x86_64 Linux also builds the fuzz targets and image and smoke-tests the site container.
@@ -56,6 +56,8 @@ nix build --no-link --print-build-logs .#checks.x86_64-linux.elo-site
 nix build --no-link --print-build-logs .#elo-image
 nix build --no-link --print-build-logs .#elo
 ```
+
+When updating the base image digest in `site/Dockerfile`, run `nix build --keep-going --no-link .#checks.x86_64-linux.elo-site`. Use the hash mismatch for each architecture to update its archive hash in `ci/site.nix`, then rerun the check.
 
 Build and smoke-test the static site container image locally:
 

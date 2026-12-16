@@ -273,7 +273,7 @@
           elo-ci-lint = let
             sources = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = pkgs.lib.fileset.union ./.github/workflows ./.githooks;
+              fileset = pkgs.lib.fileset.unions [./.github/workflows ./.githooks ./ci/smoke-site.sh];
             };
           in
             pkgs.runCommand "elo-ci-lint" {
@@ -287,7 +287,7 @@
               mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
               wait $!
               (( ''${#hook_files[@]} > 0 ))
-              shellcheck --norc --shell=bash -- "''${hook_files[@]}"
+              shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/smoke-site.sh
               touch "$out"
             '';
         };
