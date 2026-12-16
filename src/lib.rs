@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-pub mod addr_relay;
+mod addr_relay;
 pub mod addrman;
 pub mod anchors;
 pub mod asmap;

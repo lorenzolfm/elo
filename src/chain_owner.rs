@@ -364,6 +364,7 @@ enum ChainCommand {
         >,
     },
     Shutdown {
+        flush: bool,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
 }
@@ -503,13 +504,24 @@ impl ChainOwner {
         Ok((owner, handle))
     }
 
-    pub async fn shutdown(mut self) -> Result<(), ChainShutdownError> {
+    pub async fn shutdown(self) -> Result<(), ChainShutdownError> {
+        self.shutdown_inner(true).await
+    }
+
+    pub async fn shutdown_without_flush(self) -> Result<(), ChainShutdownError> {
+        self.shutdown_inner(false).await
+    }
+
+    async fn shutdown_inner(mut self, flush: bool) -> Result<(), ChainShutdownError> {
         let tx = self.tx.take().ok_or(ChainShutdownError::ChannelClosed)?;
         let join = self.join.take().ok_or(ChainShutdownError::ChannelClosed)?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        tx.send(ChainCommand::Shutdown { reply: reply_tx })
-            .await
-            .map_err(|_| ChainShutdownError::ChannelClosed)?;
+        tx.send(ChainCommand::Shutdown {
+            flush,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ChainShutdownError::ChannelClosed)?;
         drop(tx);
         let flush_result = reply_rx
             .await
@@ -1382,10 +1394,15 @@ fn owner_loop(
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }
-            ChainCommand::Shutdown { reply } => {
+            ChainCommand::Shutdown { flush, reply } => {
                 drop(peer);
-                let result = inner.flush();
-                inner.publish_snapshot();
+                let result = if flush {
+                    let result = inner.flush();
+                    inner.publish_snapshot();
+                    result
+                } else {
+                    Ok(())
+                };
                 let _ = reply.send(result);
                 break;
             }

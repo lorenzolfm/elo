@@ -713,7 +713,7 @@ pub struct HandleSynced<'a> {
     socket: Socket<'a>,
     chain: &'a crate::chain::ChainHandle,
     ping: crate::net_processing::PingState,
-    addresses: crate::addr_relay::PeerAddrRelay,
+    addresses: Option<crate::addr_relay::AddrBucket>,
     tip: crate::chain::Tip,
     pending: PendingEvents,
     in_flight: std::collections::VecDeque<SyncedInFlight>,
@@ -1068,22 +1068,28 @@ pub(crate) async fn run_commit(
 
 fn receive_addresses(
     socket: &Socket<'_>,
-    addresses: &mut crate::addr_relay::PeerAddrRelay,
+    addresses: &mut Option<crate::addr_relay::AddrBucket>,
     message: &crate::transport::Message,
     on_addresses: &mut impl FnMut(&[ReceivedAddr]),
 ) -> Result<bool, RunError> {
     if let Some(format) = crate::addr_relay::AddrFormat::from_msg_type(message.msg_type()) {
-        if let Some(received) = addresses
-            .on_addr_payload(format, message.payload(), clock())
-            .map_err(RunError::Addr)?
-        {
-            const { assert!(usize::BITS <= u64::BITS) };
-            socket.metrics.addresses_counts(
-                received.accepted().len() as u64,
-                received.rate_limited() as u64,
-            );
-            if !received.accepted().is_empty() {
-                on_addresses(received.accepted());
+        match addresses {
+            Some(bucket) => {
+                let received = bucket
+                    .receive_payload(format, message.payload(), clock())
+                    .map_err(RunError::Addr)?;
+                const { assert!(usize::BITS <= u64::BITS) };
+                socket.metrics.addresses_counts(
+                    received.accepted().len() as u64,
+                    received.rate_limited() as u64,
+                );
+                if !received.accepted().is_empty() {
+                    on_addresses(received.accepted());
+                }
+            }
+            None => {
+                crate::addr_relay::check_ignored_addr_count(message.payload())
+                    .map_err(RunError::Addr)?;
             }
         }
         return Ok(true);
@@ -1421,7 +1427,7 @@ async fn sync_turns_handle<'a, E>(
         (
             Socket<'a>,
             crate::net_processing::PingState,
-            crate::addr_relay::PeerAddrRelay,
+            Option<crate::addr_relay::AddrBucket>,
             crate::chain::Tip,
             Option<crate::transport::Message>,
         ),
@@ -1429,12 +1435,8 @@ async fn sync_turns_handle<'a, E>(
     >,
     E,
 > {
-    let mut addresses = if addr_relay {
-        crate::addr_relay::PeerAddrRelay::outbound_full(clock())
-    } else {
-        crate::addr_relay::PeerAddrRelay::block_relay_only()
-    };
-    if addresses.should_send_getaddr()
+    let mut addresses = addr_relay.then(|| crate::addr_relay::AddrBucket::getaddr_sent(clock()));
+    if addresses.is_some()
         && let Err(error) =
             run_send(&mut socket, &crate::net_processing::PeerOutbound::GetAddr).await
     {
