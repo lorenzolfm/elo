@@ -1025,6 +1025,399 @@ impl UndoRecorder {
     }
 }
 
+trait ForestReadBackend {
+    type Error: From<Error>;
+
+    fn num_leaves(&self) -> u64;
+    fn row_count(&self) -> usize;
+    fn get_coord(&mut self, row: u8, col: u64) -> Result<Option<Hash>, Self::Error>;
+    fn invariant_violation(&self) -> Self::Error;
+}
+
+trait ForestWriteBackend: ForestReadBackend {
+    fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), Self::Error>;
+    fn append_slot(&mut self, row: u8, value: Option<Hash>) -> Result<(), Self::Error>;
+    fn live_leaves_count(&self) -> u64;
+    fn set_live_leaves_count(&mut self, count: u64);
+    fn set_num_leaves(&mut self, count: u64);
+    fn on_leaf_deleted(&mut self, _hash: Hash) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn on_leaf_added(&mut self, _hash: Hash, _row: u8, _col: u64) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn on_leaf_moved(&mut self, _hash: Hash, _row: u8, _col: u64) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn is_leaf_coord<B: ForestReadBackend>(
+    backend: &mut B,
+    row: u8,
+    col: u64,
+) -> Result<bool, B::Error> {
+    if backend.get_coord(row, col)?.is_none() {
+        return Ok(false);
+    }
+    if row == 0 {
+        return Ok(true);
+    }
+    let left_col = col << 1;
+    let has_left = backend.get_coord(row - 1, left_col)?.is_some();
+    let has_right = backend.get_coord(row - 1, left_col + 1)?.is_some();
+    if has_left != has_right {
+        return Err(backend.invariant_violation());
+    }
+    Ok(!has_left)
+}
+
+fn validate_leaf_targets<B: ForestReadBackend>(
+    backend: &mut B,
+    targets: &[u64],
+) -> Result<Vec<(u8, u64)>, B::Error> {
+    validate_strictly_increasing(targets)?;
+    let num_leaves = backend.num_leaves();
+    let mut coords = Vec::with_capacity(targets.len());
+    for &pos in targets {
+        let Some((row, col)) = pos_to_row_col(pos, num_leaves) else {
+            return Err(Error::InvalidPosition(pos).into());
+        };
+        if !is_leaf_coord(backend, row, col)? {
+            return Err(Error::TargetNotLeaf(pos).into());
+        }
+        coords.push((row, col));
+    }
+    Ok(coords)
+}
+
+fn collect_stump_roots<B: ForestReadBackend>(
+    backend: &mut B,
+) -> Result<Vec<Option<Hash>>, B::Error> {
+    let num_leaves = backend.num_leaves();
+    let row_count = backend.row_count();
+    let expected_roots = root_count_for_leaves(num_leaves);
+    let mut roots = Vec::with_capacity(expected_roots);
+    for row_usize in (0..row_count).rev() {
+        let Ok(row) = u8::try_from(row_usize) else {
+            return Err(backend.invariant_violation());
+        };
+        if ((num_leaves >> row) & 1) == 1 {
+            let col = (num_leaves >> row) - 1;
+            roots.push(backend.get_coord(row, col)?);
+        }
+    }
+    Ok(roots)
+}
+
+fn prove_with_limits<B: ForestReadBackend>(
+    backend: &mut B,
+    targets: &[u64],
+    targets_max: usize,
+    hashes_max: usize,
+) -> Result<Proof, B::Error> {
+    if targets.len() > targets_max {
+        return Err(Error::TooManyTargets {
+            count: targets.len(),
+            max: targets_max,
+        }
+        .into());
+    }
+    let coords = validate_leaf_targets(backend, targets)?;
+    assert_eq!(coords.len(), targets.len());
+    let num_leaves = backend.num_leaves();
+    let rows = forest_rows(num_leaves);
+    let row_count = usize::from(rows) + 1;
+    let mut targets_by_row: Vec<Vec<(u64, ())>> = vec![Vec::new(); row_count];
+    for (&pos, &(row, _)) in targets.iter().zip(&coords) {
+        targets_by_row[usize::from(row)].push((pos, ()));
+    }
+
+    let mut proof_hashes = Vec::new();
+    let mut current: Vec<(u64, ())> = Vec::new();
+    for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
+        let Ok(row) = u8::try_from(row_usize) else {
+            return Err(backend.invariant_violation());
+        };
+        current = merge_sorted_pos_values(current, row_targets)?;
+        let root_pos =
+            (((num_leaves >> row) & 1) == 1).then(|| root_position(num_leaves, row, rows));
+        let mut next = Vec::with_capacity(current.len());
+        let mut iter = current.into_iter().peekable();
+        while let Some((pos, ())) = iter.next() {
+            if root_pos == Some(pos) {
+                continue;
+            }
+            if (pos & 1) == 0
+                && iter
+                    .peek()
+                    .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
+            {
+                iter.next().expect("peeked sibling exists");
+                next.push((parent_pos(pos, rows), ()));
+            } else {
+                if proof_hashes.len() >= hashes_max {
+                    return Err(Error::TooManyProofHashes {
+                        count: proof_hashes.len() + 1,
+                        max: hashes_max,
+                    }
+                    .into());
+                }
+                let sibling_pos = pos ^ 1;
+                let Some((sib_row, sib_col)) = pos_to_row_col(sibling_pos, num_leaves) else {
+                    return Err(backend.invariant_violation());
+                };
+                let Some(sibling_hash) = backend.get_coord(sib_row, sib_col)? else {
+                    return Err(backend.invariant_violation());
+                };
+                proof_hashes.push(sibling_hash);
+                next.push((parent_pos(pos, rows), ()));
+            }
+        }
+        current = next;
+    }
+    assert!(current.is_empty());
+    assert!(proof_hashes.len() <= hashes_max);
+    Ok(Proof::new(targets.to_vec(), proof_hashes)?)
+}
+
+fn promote_subtree<B: ForestWriteBackend>(
+    backend: &mut B,
+    src_row: u8,
+    src_col: u64,
+) -> Result<(), B::Error> {
+    assert!(src_row < FOREST_ROWS_MAX);
+    assert!((usize::from(src_row) + 1) < backend.row_count());
+    let mut moves = vec![(src_col, src_col >> 1)];
+    for current_row in (0..=src_row).rev() {
+        let mut next_moves = Vec::new();
+        for (from_col, to_col) in moves {
+            let Some(hash) = backend.get_coord(current_row, from_col)? else {
+                return Err(backend.invariant_violation());
+            };
+            let is_leaf = if current_row == 0 {
+                true
+            } else {
+                let left_src = from_col << 1;
+                let has_left = backend.get_coord(current_row - 1, left_src)?.is_some();
+                let has_right = backend.get_coord(current_row - 1, left_src + 1)?.is_some();
+                if has_left != has_right {
+                    return Err(backend.invariant_violation());
+                }
+                if has_left {
+                    let left_dst = to_col << 1;
+                    next_moves.push((left_src, left_dst));
+                    next_moves.push((left_src + 1, left_dst + 1));
+                }
+                !has_left
+            };
+            backend.set_coord(current_row, from_col, None)?;
+            backend.set_coord(current_row + 1, to_col, Some(hash))?;
+            if is_leaf {
+                backend.on_leaf_moved(hash, current_row + 1, to_col)?;
+            }
+        }
+        if next_moves.is_empty() {
+            break;
+        }
+        moves = next_moves;
+    }
+    Ok(())
+}
+
+fn modify_forest<B: ForestWriteBackend>(
+    backend: &mut B,
+    adds: &[Hash],
+    deletes: &[u64],
+) -> Result<(), B::Error> {
+    let expected_num_leaves = check_add_capacity(backend.num_leaves(), adds.len())?;
+    let delete_coords = validate_leaf_targets(backend, deletes)?;
+
+    let row_count = backend.row_count();
+    let mut dels_by_row: Vec<Vec<u64>> = vec![Vec::new(); row_count];
+    for (row, col) in delete_coords {
+        let Some(hash) = backend.get_coord(row, col)? else {
+            return Err(backend.invariant_violation());
+        };
+        backend.on_leaf_deleted(hash)?;
+        dels_by_row[usize::from(row)].push(col);
+    }
+    let mut modified_by_row: Vec<std::collections::BTreeSet<u64>> =
+        vec![std::collections::BTreeSet::new(); row_count];
+
+    let initial_num_leaves = backend.num_leaves();
+    for row_usize in 0..row_count {
+        let Ok(row) = u8::try_from(row_usize) else {
+            return Err(backend.invariant_violation());
+        };
+        let root_col =
+            (((initial_num_leaves >> row) & 1) == 1).then(|| (initial_num_leaves >> row) - 1);
+
+        let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
+        dels.sort_unstable();
+        if dels.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(backend.invariant_violation());
+        }
+        let mut iter = dels.into_iter().peekable();
+        while let Some(col) = iter.next() {
+            if (col & 1) == 0 && iter.peek().is_some_and(|&next_col| next_col == col + 1) {
+                iter.next().expect("peeked sibling exists");
+                backend.set_coord(row, col, None)?;
+                backend.set_coord(row, col + 1, None)?;
+                dels_by_row[row_usize + 1].push(col >> 1);
+            } else if root_col == Some(col) {
+                backend.set_coord(row, col, None)?;
+            } else {
+                let sibling_col = col ^ 1;
+                backend.set_coord(row, col, None)?;
+                promote_subtree(backend, row, sibling_col)?;
+                modified_by_row[row_usize].remove(&sibling_col);
+                modified_by_row[row_usize + 1].insert(col >> 1);
+            }
+        }
+
+        let modified = std::mem::take(&mut modified_by_row[row_usize]);
+        let mut parents_to_rehash = std::collections::BTreeSet::new();
+        for col in modified {
+            if root_col != Some(col) {
+                parents_to_rehash.insert(col >> 1);
+            }
+        }
+        for parent_col in parents_to_rehash {
+            let left_col = parent_col << 1;
+            let Some(left_hash) = backend.get_coord(row, left_col)? else {
+                return Err(backend.invariant_violation());
+            };
+            let Some(right_hash) = backend.get_coord(row, left_col + 1)? else {
+                return Err(backend.invariant_violation());
+            };
+            backend.set_coord(
+                row + 1,
+                parent_col,
+                Some(parent_hash(left_hash, right_hash)),
+            )?;
+            modified_by_row[row_usize + 1].insert(parent_col);
+        }
+    }
+    let deletes_count = u64::try_from(deletes.len()).expect("deletes length fits in u64");
+    let Some(remaining_live) = backend.live_leaves_count().checked_sub(deletes_count) else {
+        return Err(backend.invariant_violation());
+    };
+    backend.set_live_leaves_count(remaining_live);
+
+    for &leaf in adds {
+        let num_leaves = backend.num_leaves();
+        let mut col = num_leaves;
+        backend.on_leaf_added(leaf, 0, col)?;
+        backend.append_slot(0, Some(leaf))?;
+        let mut height: u8 = 0;
+        while ((num_leaves >> height) & 1) == 1 {
+            assert!(height < FOREST_ROWS_MAX);
+            let right_col = col;
+            let left_col = right_col - 1;
+            let parent_row = height + 1;
+            let parent_col = right_col >> 1;
+            backend.append_slot(parent_row, None)?;
+            match backend.get_coord(height, left_col)? {
+                Some(left_hash) => {
+                    let Some(right_hash) = backend.get_coord(height, right_col)? else {
+                        return Err(backend.invariant_violation());
+                    };
+                    backend.set_coord(
+                        parent_row,
+                        parent_col,
+                        Some(parent_hash(left_hash, right_hash)),
+                    )?;
+                }
+                None => {
+                    promote_subtree(backend, height, right_col)?;
+                }
+            }
+            col = parent_col;
+            height += 1;
+        }
+        backend.set_num_leaves(num_leaves + 1);
+        backend.set_live_leaves_count(backend.live_leaves_count() + 1);
+    }
+
+    assert_eq!(backend.num_leaves(), expected_num_leaves);
+    Ok(())
+}
+
+struct ForestReadView<'a>(&'a Forest);
+
+impl ForestReadBackend for ForestReadView<'_> {
+    type Error = Error;
+
+    fn num_leaves(&self) -> u64 {
+        self.0.num_leaves
+    }
+
+    fn row_count(&self) -> usize {
+        self.0.rows.len()
+    }
+
+    fn get_coord(&mut self, row: u8, col: u64) -> Result<Option<Hash>, Error> {
+        Ok(self.0.get_coord(row, col))
+    }
+
+    fn invariant_violation(&self) -> Error {
+        panic!("forest invariant violation");
+    }
+}
+
+struct ForestWriteView<'a> {
+    forest: &'a mut Forest,
+    undo: &'a mut UndoRecorder,
+}
+
+impl ForestReadBackend for ForestWriteView<'_> {
+    type Error = Error;
+
+    fn num_leaves(&self) -> u64 {
+        self.forest.num_leaves
+    }
+
+    fn row_count(&self) -> usize {
+        self.forest.rows.len()
+    }
+
+    fn get_coord(&mut self, row: u8, col: u64) -> Result<Option<Hash>, Error> {
+        Ok(self.forest.get_coord(row, col))
+    }
+
+    fn invariant_violation(&self) -> Error {
+        panic!("forest invariant violation");
+    }
+}
+
+impl ForestWriteBackend for ForestWriteView<'_> {
+    fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), Error> {
+        self.forest.set_coord(row, col, value, self.undo);
+        Ok(())
+    }
+
+    fn append_slot(&mut self, row: u8, value: Option<Hash>) -> Result<(), Error> {
+        let row_usize = usize::from(row);
+        if self.forest.rows.len() == row_usize {
+            self.forest.rows.push(Vec::new());
+        }
+        self.forest.rows[row_usize].push(value);
+        Ok(())
+    }
+
+    fn live_leaves_count(&self) -> u64 {
+        self.forest.live_leaves_count
+    }
+
+    fn set_live_leaves_count(&mut self, count: u64) {
+        self.forest.live_leaves_count = count;
+    }
+
+    fn set_num_leaves(&mut self, count: u64) {
+        self.forest.num_leaves = count;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Forest {
     rows: Vec<Vec<Option<Hash>>>,
@@ -1073,17 +1466,10 @@ impl Forest {
     }
 
     fn is_leaf_coord(&self, row: u8, col: u64) -> bool {
-        if self.get_coord(row, col).is_none() {
-            return false;
-        }
-        if row == 0 {
-            return true;
-        }
-        let left_col = col << 1;
-        let has_left = self.get_coord(row - 1, left_col).is_some();
-        let has_right = self.get_coord(row - 1, left_col + 1).is_some();
-        assert_eq!(has_left, has_right);
-        !has_left
+        let Ok(is_leaf) = is_leaf_coord(&mut ForestReadView(self), row, col) else {
+            unreachable!();
+        };
+        is_leaf
     }
 
     pub(crate) fn leaf_at(&self, pos: u64) -> Option<Hash> {
@@ -1118,66 +1504,22 @@ impl Forest {
     }
 
     pub(crate) fn stump(&self) -> Stump {
-        let expected_roots = root_count_for_leaves(self.num_leaves);
-        let mut roots = Vec::with_capacity(expected_roots);
-        for row_usize in (0..self.rows.len()).rev() {
-            let row = u8::try_from(row_usize).expect("row index fits in u8");
-            if ((self.num_leaves >> row) & 1) == 1 {
-                let col = (self.num_leaves >> row) - 1;
-                roots.push(self.get_coord(row, col));
-            }
-        }
-        assert_eq!(roots.len(), expected_roots);
+        let Ok(roots) = collect_stump_roots(&mut ForestReadView(self)) else {
+            unreachable!();
+        };
+        assert_eq!(roots.len(), root_count_for_leaves(self.num_leaves));
         Stump {
             roots,
             num_leaves: self.num_leaves,
         }
     }
 
+    #[cfg(test)]
     fn promote_subtree(&mut self, src_row: u8, src_col: u64, undo: &mut UndoRecorder) {
-        assert!(src_row < FOREST_ROWS_MAX);
-        assert!((usize::from(src_row) + 1) < self.rows.len());
-        let mut moves = vec![(src_col, src_col >> 1)];
-        for current_row in (0..=src_row).rev() {
-            let mut next_moves = Vec::new();
-            for (from_col, to_col) in moves {
-                let hash = self.get_coord(current_row, from_col);
-                assert!(hash.is_some());
-                self.set_coord(current_row, from_col, None, undo);
-                self.set_coord(current_row + 1, to_col, hash, undo);
-                if current_row > 0 {
-                    let left_src = from_col << 1;
-                    let right_src = left_src + 1;
-                    let has_left = self.get_coord(current_row - 1, left_src).is_some();
-                    let has_right = self.get_coord(current_row - 1, right_src).is_some();
-                    assert_eq!(has_left, has_right);
-                    if has_left {
-                        let left_dst = to_col << 1;
-                        next_moves.push((left_src, left_dst));
-                        next_moves.push((right_src, left_dst + 1));
-                    }
-                }
-            }
-            if next_moves.is_empty() {
-                break;
-            }
-            moves = next_moves;
-        }
-    }
-
-    fn validate_delete_targets(&self, deletes: &[u64]) -> Result<Vec<(u8, u64)>, Error> {
-        validate_strictly_increasing(deletes)?;
-        let mut coords = Vec::with_capacity(deletes.len());
-        for &pos in deletes {
-            let Some((row, col)) = pos_to_row_col(pos, self.num_leaves) else {
-                return Err(Error::InvalidPosition(pos));
-            };
-            if !self.is_leaf_coord(row, col) {
-                return Err(Error::TargetNotLeaf(pos));
-            }
-            coords.push((row, col));
-        }
-        Ok(coords)
+        let mut view = ForestWriteView { forest: self, undo };
+        let Ok(()) = promote_subtree(&mut view, src_row, src_col) else {
+            unreachable!();
+        };
     }
 
     pub(crate) fn add(&mut self, adds: &[Hash]) -> Result<ForestUndo, Error> {
@@ -1190,113 +1532,14 @@ impl Forest {
 
     pub(crate) fn modify(&mut self, adds: &[Hash], deletes: &[u64]) -> Result<ForestUndo, Error> {
         self.assert_row_lengths();
-        let expected_num_leaves = check_add_capacity(self.num_leaves, adds.len())?;
-        let delete_coords = self.validate_delete_targets(deletes)?;
         let mut undo = UndoRecorder::new(self);
-
-        let row_count = self.rows.len();
-        let mut dels_by_row: Vec<Vec<u64>> = vec![Vec::new(); row_count];
-        for (row, col) in delete_coords {
-            dels_by_row[usize::from(row)].push(col);
+        {
+            let mut view = ForestWriteView {
+                forest: self,
+                undo: &mut undo,
+            };
+            modify_forest(&mut view, adds, deletes)?;
         }
-        let mut modified_by_row: Vec<std::collections::BTreeSet<u64>> =
-            vec![std::collections::BTreeSet::new(); row_count];
-
-        for row_usize in 0..row_count {
-            let row = u8::try_from(row_usize).expect("row index fits in u8");
-            let root_col =
-                (((self.num_leaves >> row) & 1) == 1).then(|| (self.num_leaves >> row) - 1);
-
-            let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
-            dels.sort_unstable();
-            assert!(dels.windows(2).all(|pair| pair[0] < pair[1]));
-            let mut iter = dels.into_iter().peekable();
-            while let Some(col) = iter.next() {
-                if (col & 1) == 0 && iter.peek().is_some_and(|&next_col| next_col == col + 1) {
-                    let _ = iter.next().expect("peeked sibling exists");
-                    self.set_coord(row, col, None, &mut undo);
-                    self.set_coord(row, col + 1, None, &mut undo);
-                    dels_by_row[row_usize + 1].push(col >> 1);
-                } else if root_col == Some(col) {
-                    self.set_coord(row, col, None, &mut undo);
-                } else {
-                    let sibling_col = col ^ 1;
-                    self.set_coord(row, col, None, &mut undo);
-                    self.promote_subtree(row, sibling_col, &mut undo);
-                    modified_by_row[row_usize].remove(&sibling_col);
-                    modified_by_row[row_usize + 1].insert(col >> 1);
-                }
-            }
-
-            let modified = std::mem::take(&mut modified_by_row[row_usize]);
-            let mut parents_to_rehash = std::collections::BTreeSet::new();
-            for col in modified {
-                if root_col != Some(col) {
-                    parents_to_rehash.insert(col >> 1);
-                }
-            }
-            for parent_col in parents_to_rehash {
-                let left_col = parent_col << 1;
-                let left_hash = self
-                    .get_coord(row, left_col)
-                    .expect("left child exists when rehashing parent");
-                let right_hash = self
-                    .get_coord(row, left_col + 1)
-                    .expect("right child exists when rehashing parent");
-                self.set_coord(
-                    row + 1,
-                    parent_col,
-                    Some(parent_hash(left_hash, right_hash)),
-                    &mut undo,
-                );
-                modified_by_row[row_usize + 1].insert(parent_col);
-            }
-        }
-        let deletes_count = u64::try_from(deletes.len()).expect("deletes length fits in u64");
-        assert!(self.live_leaves_count >= deletes_count);
-        self.live_leaves_count -= deletes_count;
-
-        for &leaf in adds {
-            let mut col = self.num_leaves;
-            if self.rows.is_empty() {
-                self.rows.push(Vec::new());
-            }
-            self.rows[0].push(Some(leaf));
-            let mut height: u8 = 0;
-            while ((self.num_leaves >> height) & 1) == 1 {
-                assert!(height < FOREST_ROWS_MAX);
-                let right_col = col;
-                let left_col = right_col - 1;
-                let parent_row = height + 1;
-                let parent_col = right_col >> 1;
-                if self.rows.len() <= usize::from(parent_row) {
-                    self.rows.push(Vec::new());
-                }
-                self.rows[usize::from(parent_row)].push(None);
-                match self.get_coord(height, left_col) {
-                    Some(left_hash) => {
-                        let right_hash = self
-                            .get_coord(height, right_col)
-                            .expect("right subtree root exists during add carry");
-                        self.set_coord(
-                            parent_row,
-                            parent_col,
-                            Some(parent_hash(left_hash, right_hash)),
-                            &mut undo,
-                        );
-                    }
-                    None => {
-                        self.promote_subtree(height, right_col, &mut undo);
-                    }
-                }
-                col = parent_col;
-                height += 1;
-            }
-            self.num_leaves += 1;
-            self.live_leaves_count += 1;
-        }
-
-        assert_eq!(self.num_leaves, expected_num_leaves);
         self.assert_row_lengths();
         Ok(undo.finish(self))
     }
@@ -1350,63 +1593,7 @@ impl Forest {
         hashes_max: usize,
     ) -> Result<Proof, Error> {
         self.assert_row_lengths();
-        if targets.len() > targets_max {
-            return Err(Error::TooManyTargets {
-                count: targets.len(),
-                max: targets_max,
-            });
-        }
-        let coords = self.validate_delete_targets(targets)?;
-        assert_eq!(coords.len(), targets.len());
-        let rows = forest_rows(self.num_leaves);
-        let row_count = usize::from(rows) + 1;
-        let mut targets_by_row: Vec<Vec<(u64, ())>> = vec![Vec::new(); row_count];
-        for (&pos, &(row, _)) in targets.iter().zip(&coords) {
-            targets_by_row[usize::from(row)].push((pos, ()));
-        }
-
-        let mut proof_hashes = Vec::new();
-        let mut current: Vec<(u64, ())> = Vec::new();
-        for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-            let row = u8::try_from(row_usize).expect("row index fits in u8");
-            current = merge_sorted_pos_values(current, row_targets)?;
-            let root_pos = (((self.num_leaves >> row) & 1) == 1)
-                .then(|| root_position(self.num_leaves, row, rows));
-            let mut next = Vec::with_capacity(current.len());
-            let mut iter = current.into_iter().peekable();
-            while let Some((pos, ())) = iter.next() {
-                if root_pos == Some(pos) {
-                    continue;
-                }
-                if (pos & 1) == 0
-                    && iter
-                        .peek()
-                        .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
-                {
-                    let _ = iter.next().expect("peeked sibling exists");
-                    next.push((parent_pos(pos, rows), ()));
-                } else {
-                    if proof_hashes.len() >= hashes_max {
-                        return Err(Error::TooManyProofHashes {
-                            count: proof_hashes.len() + 1,
-                            max: hashes_max,
-                        });
-                    }
-                    let sibling_pos = pos ^ 1;
-                    let (sib_row, sib_col) = pos_to_row_col(sibling_pos, self.num_leaves)
-                        .expect("non-root node always has an in-bounds sibling");
-                    let sibling_hash = self
-                        .get_coord(sib_row, sib_col)
-                        .expect("sibling of live proof node exists in forest");
-                    proof_hashes.push(sibling_hash);
-                    next.push((parent_pos(pos, rows), ()));
-                }
-            }
-            current = next;
-        }
-        assert!(current.is_empty());
-        assert!(proof_hashes.len() <= hashes_max);
-        Proof::new(targets.to_vec(), proof_hashes)
+        prove_with_limits(&mut ForestReadView(self), targets, targets_max, hashes_max)
     }
 
     #[cfg_attr(false, mutants::skip)]
@@ -1568,85 +1755,135 @@ impl BlockTtlRecord {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 const GRID_MANIFEST_MAGIC: [u8; 4] = *b"ELOU";
+#[cfg(any(test, fuzzing))]
 const GRID_FOREST_FORMAT_VERSION: u32 = 1;
+#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_MAGIC: [u8; 4] = *b"ELFC";
+#[cfg(any(test, fuzzing))]
 const FOREST_PTR_NODE_MAGIC: [u8; 4] = *b"ELFP";
+#[cfg(any(test, fuzzing))]
 const UNDO_INLINE_MAGIC: [u8; 4] = *b"ELUI";
+#[cfg(any(test, fuzzing))]
 const UNDO_INDIRECT_ROOT_MAGIC: [u8; 4] = *b"ELUR";
+#[cfg(test)]
 const UNDO_INDIRECT_CHUNK_MAGIC: [u8; 4] = *b"ELUC";
+#[cfg(any(test, fuzzing))]
 const LSM_DATA_MAGIC: [u8; 4] = *b"ELLD";
+#[cfg(any(test, fuzzing))]
 const LSM_INDEX_MAGIC: [u8; 4] = *b"ELLI";
 
+#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 pub(crate) const FOREST_SLOTS_PER_CHUNK_MAX: usize = 2032;
+#[cfg(any(test, fuzzing))]
 const FOREST_CHUNK_BITMAP_MAX: usize = 254;
 
+#[cfg(any(test, fuzzing))]
 const PTR_NODE_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const GRID_BLOCK_POINTER_SIZE: usize = 40;
+#[cfg(any(test, fuzzing))]
 pub(crate) const PTR_NODE_FANOUT_MAX: usize = 1024;
+#[cfg(test)]
 const PTR_TREE_HEIGHT_MAX: u8 = 64;
 
+#[cfg(any(test, fuzzing))]
 const UNDO_NODE_HEADER_SIZE: usize = 56;
+#[cfg(any(test, fuzzing))]
 const UNDO_CHUNK_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_INLINE_MAX: usize = 65_416;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_CHUNK_MAX: usize = 65_456;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_INDIRECT_CHUNKS_MAX: usize = 1635;
+#[cfg(any(test, fuzzing))]
 const UNDO_BLOB_BYTES_MAX: usize = 107_020_560;
+#[cfg(any(test, fuzzing))]
 const UNDO_SLOT_CHANGES_MAX: usize = 1_048_576;
 
+#[cfg(any(test, fuzzing))]
 const LSM_LEVELS_MAX: usize = 8;
+#[cfg(test)]
 const LSM_LEVEL_RATIO: usize = 4;
+#[cfg(any(test, fuzzing))]
 const LSM_DATA_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const LSM_DATA_ENTRY_SIZE: usize = 41;
+#[cfg(any(test, fuzzing))]
 pub(crate) const LSM_DATA_ENTRIES_MAX: usize = 1596;
+#[cfg(any(test, fuzzing))]
 const LSM_INDEX_HEADER_SIZE: usize = 16;
+#[cfg(any(test, fuzzing))]
 const LSM_INDEX_ENTRY_SIZE: usize = 72;
+#[cfg(any(test, fuzzing))]
 pub(crate) const LSM_INDEX_FANOUT_MAX: usize = 909;
+#[cfg(test)]
 pub(crate) const LSM_L0_ENTRIES_DEFAULT: usize = 1024;
+#[cfg(any(test, fuzzing))]
 const LSM_L0_ENTRIES_MAX_LIMIT: usize = 1_048_576;
+#[cfg(any(test, fuzzing))]
 const LSM_TREE_HEIGHT_MAX: u8 = 8;
 
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(u32::BITS <= usize::BITS);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(FOREST_SLOTS_PER_CHUNK_MAX.is_multiple_of(8));
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(FOREST_CHUNK_BITMAP_MAX * 8 == FOREST_SLOTS_PER_CHUNK_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     FOREST_CHUNK_HEADER_SIZE + FOREST_CHUNK_BITMAP_MAX + FOREST_SLOTS_PER_CHUNK_MAX * 32
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     PTR_NODE_HEADER_SIZE + PTR_NODE_FANOUT_MAX * GRID_BLOCK_POINTER_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () =
     assert!(UNDO_NODE_HEADER_SIZE + UNDO_BLOB_INLINE_MAX == crate::grid::BLOCK_PAYLOAD_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () =
     assert!(UNDO_CHUNK_HEADER_SIZE + UNDO_BLOB_CHUNK_MAX == crate::grid::BLOCK_PAYLOAD_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     UNDO_NODE_HEADER_SIZE + UNDO_BLOB_INDIRECT_CHUNKS_MAX * GRID_BLOCK_POINTER_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(UNDO_BLOB_INDIRECT_CHUNKS_MAX * UNDO_BLOB_CHUNK_MAX == UNDO_BLOB_BYTES_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(UNDO_BLOB_BYTES_MAX <= u32::MAX as usize);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     LSM_DATA_HEADER_SIZE + LSM_DATA_ENTRIES_MAX * LSM_DATA_ENTRY_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(LSM_INDEX_ENTRY_SIZE == 32 + GRID_BLOCK_POINTER_SIZE);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     LSM_INDEX_HEADER_SIZE + LSM_INDEX_FANOUT_MAX * LSM_INDEX_ENTRY_SIZE
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     104 + ((FOREST_ROWS_MAX as usize) + 1) * GRID_BLOCK_POINTER_SIZE + LSM_LEVELS_MAX * 114
         <= crate::grid::BLOCK_PAYLOAD_MAX
 );
 
+#[cfg(test)]
 fn usize_to_u64(value: usize) -> u64 {
     const { assert!(usize::BITS <= u64::BITS) };
     value as u64
 }
 
+#[cfg(any(test, fuzzing))]
 fn u32_to_usize(value: u32) -> usize {
     const { assert!(u32::BITS <= usize::BITS) };
     value as usize
@@ -1659,10 +1896,12 @@ fn row_count_for_leaves(num_leaves: u64) -> u8 {
     row_count
 }
 
+#[cfg(test)]
 fn coord_to_stable_pos(row: u8, col: u64) -> u64 {
     row_col_to_pos(row, col, FOREST_ROWS_MAX)
 }
 
+#[cfg(any(test, fuzzing))]
 fn stable_pos_to_coord(stable_pos: u64) -> Option<(u8, u64)> {
     if stable_pos >= max_position_count(FOREST_ROWS_MAX) {
         return None;
@@ -1672,6 +1911,7 @@ fn stable_pos_to_coord(stable_pos: u64) -> Option<(u8, u64)> {
     Some((row, col))
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridForestCorruptReason {
     Manifest,
@@ -1681,36 +1921,61 @@ pub(crate) enum GridForestCorruptReason {
     UndoRecord,
     LsmDataBlock,
     LsmIndexBlock,
+    #[cfg(test)]
     InvariantViolation,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridForestError {
+    #[cfg(test)]
     Utreexo(Error),
+    #[cfg(test)]
     Grid(crate::grid::GridError),
+    #[cfg(test)]
     Write(crate::grid::GridWriteError),
+    #[cfg(test)]
     Checkpoint(crate::grid::GridCheckpointError),
     Corrupt(GridForestCorruptReason),
-    HeightMismatch { expected: u32, got: u32 },
+    #[cfg(test)]
+    HeightMismatch {
+        expected: u32,
+        got: u32,
+    },
+    #[cfg(test)]
     HeightOverflow,
+    #[cfg(test)]
     DuplicateLeafHash,
+    #[cfg(test)]
     NoBlockToRollback,
-    UndoTooLarge { size: usize, max: usize },
+    UndoTooLarge {
+        size: usize,
+        max: usize,
+    },
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for GridForestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(test)]
             GridForestError::Utreexo(error) => write!(f, "{error}"),
+            #[cfg(test)]
             GridForestError::Grid(error) => write!(f, "{error}"),
+            #[cfg(test)]
             GridForestError::Write(error) => write!(f, "{error}"),
+            #[cfg(test)]
             GridForestError::Checkpoint(error) => write!(f, "{error}"),
             GridForestError::Corrupt(reason) => write!(f, "corrupt utreexo grid: {reason:?}"),
+            #[cfg(test)]
             GridForestError::HeightMismatch { expected, got } => {
                 write!(f, "expected block height {expected}, got {got}")
             }
+            #[cfg(test)]
             GridForestError::HeightOverflow => write!(f, "block height exceeds u32::MAX"),
+            #[cfg(test)]
             GridForestError::DuplicateLeafHash => write!(f, "leaf hash is already live in forest"),
+            #[cfg(test)]
             GridForestError::NoBlockToRollback => write!(f, "no block available to roll back"),
             GridForestError::UndoTooLarge { size, max } => {
                 write!(f, "encoded forest undo size {size} exceeds {max}")
@@ -1719,32 +1984,38 @@ impl std::fmt::Display for GridForestError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for GridForestError {}
 
+#[cfg(test)]
 impl From<Error> for GridForestError {
     fn from(error: Error) -> GridForestError {
         GridForestError::Utreexo(error)
     }
 }
 
+#[cfg(test)]
 impl From<crate::grid::GridError> for GridForestError {
     fn from(error: crate::grid::GridError) -> GridForestError {
         GridForestError::Grid(error)
     }
 }
 
+#[cfg(test)]
 impl From<crate::grid::GridWriteError> for GridForestError {
     fn from(error: crate::grid::GridWriteError) -> GridForestError {
         GridForestError::Write(error)
     }
 }
 
+#[cfg(test)]
 impl From<crate::grid::GridCheckpointError> for GridForestError {
     fn from(error: crate::grid::GridCheckpointError) -> GridForestError {
         GridForestError::Checkpoint(error)
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GridForestConfig {
     pub(crate) slots_per_chunk: usize,
@@ -1754,14 +2025,9 @@ pub(crate) struct GridForestConfig {
     pub(crate) lsm_l0_entries_max: usize,
 }
 
+#[cfg(any(test, fuzzing))]
 impl GridForestConfig {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge consumer in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) const DEFAULT: GridForestConfig = GridForestConfig {
         slots_per_chunk: FOREST_SLOTS_PER_CHUNK_MAX,
         ptr_fanout: PTR_NODE_FANOUT_MAX,
@@ -1783,6 +2049,7 @@ impl GridForestConfig {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn take_bytes<'a, const N: usize>(
     input: &mut &'a [u8],
     reason: GridForestCorruptReason,
@@ -1794,6 +2061,7 @@ fn take_bytes<'a, const N: usize>(
     Ok(head)
 }
 
+#[cfg(any(test, fuzzing))]
 fn take_slice<'a>(
     input: &mut &'a [u8],
     len: usize,
@@ -1806,11 +2074,13 @@ fn take_slice<'a>(
     Ok(head)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_block_pointer(out: &mut Vec<u8>, pointer: crate::grid::BlockPointer) {
     out.extend_from_slice(&pointer.address.get().to_le_bytes());
     out.extend_from_slice(&pointer.checksum);
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_block_pointer(
     input: &mut &[u8],
     reason: GridForestCorruptReason,
@@ -1823,6 +2093,7 @@ fn decode_block_pointer(
     Ok(crate::grid::BlockPointer { address, checksum })
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_opt_block_pointer(out: &mut Vec<u8>, pointer: Option<crate::grid::BlockPointer>) {
     match pointer {
         Some(ptr) => encode_block_pointer(out, ptr),
@@ -1830,6 +2101,7 @@ fn encode_opt_block_pointer(out: &mut Vec<u8>, pointer: Option<crate::grid::Bloc
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_opt_block_pointer(
     input: &mut &[u8],
     reason: GridForestCorruptReason,
@@ -1848,6 +2120,7 @@ fn decode_opt_block_pointer(
     Ok(Some(crate::grid::BlockPointer { address, checksum }))
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
     let Ok(roots_len) = u8::try_from(undo.post_roots.len()) else {
         return Err(GridForestError::Corrupt(
@@ -1890,6 +2163,7 @@ fn encode_forest_undo(undo: &ForestUndo) -> Result<Vec<u8>, GridForestError> {
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     let reason = GridForestCorruptReason::UndoRecord;
     let mut input = bytes;
@@ -1959,6 +2233,7 @@ fn decode_forest_undo(bytes: &[u8]) -> Result<ForestUndo, GridForestError> {
     })
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_hash_chunk(
     row: u8,
     chunk_index: u64,
@@ -1995,6 +2270,7 @@ fn encode_hash_chunk(
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_hash_chunk(
     bytes: &[u8],
     expected_row: u8,
@@ -2047,6 +2323,7 @@ fn decode_hash_chunk(
     Ok(slots)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_pointer_node(
     magic: [u8; 4],
     height: u8,
@@ -2078,6 +2355,7 @@ fn encode_pointer_node(
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_pointer_node(
     bytes: &[u8],
     expected_magic: [u8; 4],
@@ -2112,6 +2390,7 @@ fn decode_pointer_node(
     Ok(children)
 }
 
+#[cfg(test)]
 fn tree_height_for_leaves(leaf_count: u64, fanout: usize) -> u8 {
     assert!(leaf_count >= 1);
     assert!(fanout >= 2);
@@ -2127,6 +2406,7 @@ fn tree_height_for_leaves(leaf_count: u64, fanout: usize) -> u8 {
     height
 }
 
+#[cfg(test)]
 fn fanout_pow(fanout: usize, exp: u8) -> u128 {
     let mut result: u128 = 1;
     let base = u128::from(usize_to_u64(fanout));
@@ -2136,6 +2416,7 @@ fn fanout_pow(fanout: usize, exp: u8) -> u128 {
     result
 }
 
+#[cfg(test)]
 fn child_count_for_node(height: u8, node_index: u64, total_leaves: u64, fanout: usize) -> usize {
     assert!(height >= 1);
     let fanout_u128 = u128::from(usize_to_u64(fanout));
@@ -2151,6 +2432,7 @@ fn child_count_for_node(height: u8, node_index: u64, total_leaves: u64, fanout: 
     usize::try_from(capped).unwrap_or(fanout)
 }
 
+#[cfg(test)]
 fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) -> usize {
     let spc_u64 = usize_to_u64(slots_per_chunk);
     let start = chunk_index.saturating_mul(spc_u64);
@@ -2160,6 +2442,7 @@ fn chunk_slot_count(chunk_index: u64, total_len: u64, slots_per_chunk: usize) ->
     usize::try_from(count).unwrap_or(slots_per_chunk)
 }
 
+#[cfg(test)]
 fn read_forest_chunk<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     row_root: crate::grid::BlockPointer,
@@ -2212,6 +2495,7 @@ fn read_forest_chunk<S: crate::storage::Storage>(
     decode_hash_chunk(&chunk_payload, row, chunk_index, expected_slots)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ForestTreeSpec {
     row: u8,
@@ -2219,6 +2503,7 @@ struct ForestTreeSpec {
     config: GridForestConfig,
 }
 
+#[cfg(test)]
 fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2254,6 +2539,7 @@ fn collect_forest_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2270,6 +2556,7 @@ fn collect_forest_subtree_addresses<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 struct ForestRowUpdateCtx<'a> {
     row: u8,
     old_len: u64,
@@ -2281,6 +2568,7 @@ struct ForestRowUpdateCtx<'a> {
     touched_chunks: &'a std::collections::BTreeSet<u64>,
 }
 
+#[cfg(test)]
 fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, end: u128) -> bool {
     let Ok(start_u64) = u64::try_from(start) else {
         return false;
@@ -2295,6 +2583,7 @@ fn has_touched_in_range(touched: &std::collections::BTreeSet<u64>, start: u128, 
         .is_some()
 }
 
+#[cfg(test)]
 fn update_forest_subtree<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_ptr: Option<crate::grid::BlockPointer>,
@@ -2427,6 +2716,7 @@ fn update_forest_subtree<S: crate::storage::Storage>(
     Ok(new_ptr)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct ForestRowResize {
     row: u8,
@@ -2435,6 +2725,7 @@ struct ForestRowResize {
     config: GridForestConfig,
 }
 
+#[cfg(test)]
 fn update_forest_row<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_root: Option<crate::grid::BlockPointer>,
@@ -2564,6 +2855,7 @@ fn update_forest_row<S: crate::storage::Storage>(
     Ok(Some(updated_root))
 }
 
+#[cfg(any(test, fuzzing))]
 enum UndoNodeBody<'a> {
     Inline(&'a [u8]),
     Indirect {
@@ -2572,11 +2864,13 @@ enum UndoNodeBody<'a> {
     },
 }
 
+#[cfg(any(test, fuzzing))]
 struct DecodedUndoNode<'a> {
     prev_undo: Option<crate::grid::BlockPointer>,
     body: UndoNodeBody<'a>,
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_undo_node<'a>(
     payload: &'a [u8],
     expected_height: u32,
@@ -2630,6 +2924,7 @@ fn decode_undo_node<'a>(
     Err(GridForestError::Corrupt(reason))
 }
 
+#[cfg(test)]
 fn write_undo_node<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
@@ -2640,6 +2935,7 @@ fn write_undo_node<S: crate::storage::Storage>(
     write_undo_node_raw(grid, height, prev_undo, &raw, UNDO_BLOB_BYTES_MAX)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_undo_node(
     height: u32,
     prev_undo: Option<crate::grid::BlockPointer>,
@@ -2691,6 +2987,7 @@ fn encode_undo_node(
     }
 }
 
+#[cfg(test)]
 fn write_undo_node_raw<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     height: u32,
@@ -2742,6 +3039,7 @@ fn write_undo_node_raw<S: crate::storage::Storage>(
     Ok(root_ptr)
 }
 
+#[cfg(test)]
 fn read_undo_node<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2786,6 +3084,7 @@ fn read_undo_node<S: crate::storage::Storage>(
     Ok((decoded.prev_undo, undo))
 }
 
+#[cfg(test)]
 fn collect_undo_node_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -2801,6 +3100,7 @@ fn collect_undo_node_pointers<S: crate::storage::Storage>(
     Ok(decoded.prev_undo)
 }
 
+#[cfg(test)]
 fn update_undo_stack<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     old_head: Option<crate::grid::BlockPointer>,
@@ -2839,6 +3139,7 @@ fn update_undo_stack<S: crate::storage::Storage>(
     Ok((cur_head, cur_count))
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LsmLevelMeta {
     root: crate::grid::BlockPointer,
@@ -2848,6 +3149,7 @@ struct LsmLevelMeta {
     max_key: Hash,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LsmLookup {
     NotFound,
@@ -2855,6 +3157,7 @@ enum LsmLookup {
     Live(u64),
 }
 
+#[cfg(test)]
 fn lsm_level_capacity(l0_entries_max: usize, level_idx: usize) -> usize {
     let mut cap = l0_entries_max;
     for _ in 0..level_idx {
@@ -2863,6 +3166,7 @@ fn lsm_level_capacity(l0_entries_max: usize, level_idx: usize) -> usize {
     cap
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_lsm_data_block(entries: &[(Hash, Option<u64>)]) -> Result<Vec<u8>, GridForestError> {
     if entries.is_empty() || entries.len() > LSM_DATA_ENTRIES_MAX {
         return Err(GridForestError::Corrupt(
@@ -2896,6 +3200,7 @@ fn encode_lsm_data_block(entries: &[(Hash, Option<u64>)]) -> Result<Vec<u8>, Gri
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_lsm_data_block(
     bytes: &[u8],
     max_entries: usize,
@@ -2945,6 +3250,7 @@ fn decode_lsm_data_block(
     Ok(entries)
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_lsm_index_block(
     height: u8,
     children: &[(Hash, crate::grid::BlockPointer)],
@@ -2978,6 +3284,7 @@ fn encode_lsm_index_block(
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_lsm_index_block(
     bytes: &[u8],
     expected_height: u8,
@@ -3019,6 +3326,7 @@ fn decode_lsm_index_block(
     Ok(children)
 }
 
+#[cfg(test)]
 fn write_lsm_table<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     entries: &[(Hash, Option<u64>)],
@@ -3071,6 +3379,7 @@ fn write_lsm_table<S: crate::storage::Storage>(
     })
 }
 
+#[cfg(test)]
 fn lookup_lsm_table<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
@@ -3101,6 +3410,7 @@ fn lookup_lsm_table<S: crate::storage::Storage>(
     }
 }
 
+#[cfg(test)]
 fn lookup_lsm_levels<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     levels: &[Option<LsmLevelMeta>; LSM_LEVELS_MAX],
@@ -3117,6 +3427,7 @@ fn lookup_lsm_levels<S: crate::storage::Storage>(
     Ok(None)
 }
 
+#[cfg(test)]
 fn read_lsm_subtree_entries<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3138,6 +3449,7 @@ fn read_lsm_subtree_entries<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 fn read_lsm_table_entries<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     meta: &LsmLevelMeta,
@@ -3154,6 +3466,7 @@ fn read_lsm_table_entries<S: crate::storage::Storage>(
     Ok(entries)
 }
 
+#[cfg(test)]
 fn collect_lsm_subtree_pointers<S: crate::storage::Storage>(
     grid: &crate::grid::Grid<S>,
     ptr: crate::grid::BlockPointer,
@@ -3173,6 +3486,7 @@ fn collect_lsm_subtree_pointers<S: crate::storage::Storage>(
     Ok(())
 }
 
+#[cfg(test)]
 fn merge_lsm_entries(
     newer: Vec<(Hash, Option<u64>)>,
     older: Vec<(Hash, Option<u64>)>,
@@ -3205,6 +3519,7 @@ fn merge_lsm_entries(
     merged
 }
 
+#[cfg(test)]
 fn flush_lsm_updates<S: crate::storage::Storage>(
     grid: &mut crate::grid::Grid<S>,
     committed_levels: &[Option<LsmLevelMeta>; LSM_LEVELS_MAX],
@@ -3249,6 +3564,7 @@ fn flush_lsm_updates<S: crate::storage::Storage>(
     Ok(levels)
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForestManifest {
     config: GridForestConfig,
@@ -3261,6 +3577,7 @@ struct ForestManifest {
     lsm_levels: [Option<LsmLevelMeta>; LSM_LEVELS_MAX],
 }
 
+#[cfg(test)]
 impl ForestManifest {
     fn empty(config: GridForestConfig) -> ForestManifest {
         ForestManifest {
@@ -3276,6 +3593,7 @@ impl ForestManifest {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError> {
     manifest.config.validate()?;
     let Ok(slots_per_chunk) = u32::try_from(manifest.config.slots_per_chunk) else {
@@ -3338,6 +3656,7 @@ fn encode_manifest(manifest: &ForestManifest) -> Result<Vec<u8>, GridForestError
     Ok(out)
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     let reason = GridForestCorruptReason::Manifest;
     let mut input = bytes;
@@ -3437,6 +3756,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<ForestManifest, GridForestError> {
     })
 }
 
+#[cfg(test)]
 struct StagedApply<'a, S: crate::storage::Storage> {
     forest: &'a GridForest<S>,
     num_leaves: u64,
@@ -3449,6 +3769,7 @@ struct StagedApply<'a, S: crate::storage::Storage> {
     prev_num_leaves: u64,
 }
 
+#[cfg(test)]
 impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
     fn new(forest: &'a GridForest<S>) -> StagedApply<'a, S> {
         let row_count = usize::from(row_count_for_leaves(forest.working_num_leaves));
@@ -3469,6 +3790,34 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
         }
     }
 
+    fn is_leaf_live(&self, hash: Hash) -> Result<bool, GridForestError> {
+        if let Some(entry) = self.leaves.get(&hash) {
+            return Ok(entry.is_some());
+        }
+        Ok(self.forest.lookup_stable_pos(hash)?.is_some())
+    }
+
+    fn promote_subtree(&mut self, src_row: u8, src_col: u64) -> Result<(), GridForestError> {
+        promote_subtree(self, src_row, src_col)
+    }
+
+    fn stump_roots(&mut self) -> Result<Vec<Option<Hash>>, GridForestError> {
+        collect_stump_roots(self)
+    }
+}
+
+#[cfg(test)]
+impl<S: crate::storage::Storage> ForestReadBackend for StagedApply<'_, S> {
+    type Error = GridForestError;
+
+    fn num_leaves(&self) -> u64 {
+        self.num_leaves
+    }
+
+    fn row_count(&self) -> usize {
+        self.row_lengths.len()
+    }
+
     fn get_coord(&mut self, row: u8, col: u64) -> Result<Option<Hash>, GridForestError> {
         let Some(&len) = self.row_lengths.get(usize::from(row)) else {
             return Ok(None);
@@ -3483,24 +3832,13 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
             .get_coord_cached(row, col, &mut self.chunk_cache)
     }
 
-    fn is_leaf_coord(&mut self, row: u8, col: u64) -> Result<bool, GridForestError> {
-        if self.get_coord(row, col)?.is_none() {
-            return Ok(false);
-        }
-        if row == 0 {
-            return Ok(true);
-        }
-        let left_col = col << 1;
-        let has_left = self.get_coord(row - 1, left_col)?.is_some();
-        let has_right = self.get_coord(row - 1, left_col + 1)?.is_some();
-        if has_left != has_right {
-            return Err(GridForestError::Corrupt(
-                GridForestCorruptReason::InvariantViolation,
-            ));
-        }
-        Ok(!has_left)
+    fn invariant_violation(&self) -> GridForestError {
+        GridForestError::Corrupt(GridForestCorruptReason::InvariantViolation)
     }
+}
 
+#[cfg(test)]
+impl<S: crate::storage::Storage> ForestWriteBackend for StagedApply<'_, S> {
     fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), GridForestError> {
         let previous = self.get_coord(row, col)?;
         if col < (self.prev_num_leaves >> row) {
@@ -3510,75 +3848,95 @@ impl<'a, S: crate::storage::Storage> StagedApply<'a, S> {
         Ok(())
     }
 
-    fn is_leaf_live(&self, hash: Hash) -> Result<bool, GridForestError> {
-        if let Some(entry) = self.leaves.get(&hash) {
-            return Ok(entry.is_some());
+    fn append_slot(&mut self, row: u8, value: Option<Hash>) -> Result<(), GridForestError> {
+        let row_usize = usize::from(row);
+        if self.row_lengths.len() == row_usize {
+            self.row_lengths.push(0);
         }
-        Ok(self.forest.lookup_stable_pos(hash)?.is_some())
-    }
-
-    fn promote_subtree(&mut self, src_row: u8, src_col: u64) -> Result<(), GridForestError> {
-        let mut moves = vec![(src_col, src_col >> 1)];
-        for current_row in (0..=src_row).rev() {
-            let mut next_moves = Vec::new();
-            for (from_col, to_col) in moves {
-                let Some(hash) = self.get_coord(current_row, from_col)? else {
-                    return Err(GridForestError::Corrupt(
-                        GridForestCorruptReason::InvariantViolation,
-                    ));
-                };
-                let is_leaf = if current_row == 0 {
-                    true
-                } else {
-                    let left_src = from_col << 1;
-                    let has_left = self.get_coord(current_row - 1, left_src)?.is_some();
-                    let has_right = self.get_coord(current_row - 1, left_src + 1)?.is_some();
-                    if has_left != has_right {
-                        return Err(GridForestError::Corrupt(
-                            GridForestCorruptReason::InvariantViolation,
-                        ));
-                    }
-                    if has_left {
-                        let left_dst = to_col << 1;
-                        next_moves.push((left_src, left_dst));
-                        next_moves.push((left_src + 1, left_dst + 1));
-                    }
-                    !has_left
-                };
-                self.set_coord(current_row, from_col, None)?;
-                self.set_coord(current_row + 1, to_col, Some(hash))?;
-                if is_leaf {
-                    self.leaves
-                        .insert(hash, Some(coord_to_stable_pos(current_row + 1, to_col)));
-                }
-            }
-            if next_moves.is_empty() {
-                break;
-            }
-            moves = next_moves;
-        }
+        let col = self.row_lengths[row_usize];
+        self.row_lengths[row_usize] = col + 1;
+        self.slots.insert((row, col), value);
         Ok(())
     }
 
-    fn stump_roots(&mut self) -> Result<Vec<Option<Hash>>, GridForestError> {
-        let row_count = usize::from(row_count_for_leaves(self.num_leaves));
-        let expected_roots = root_count_for_leaves(self.num_leaves);
-        let mut roots = Vec::with_capacity(expected_roots);
-        for row_usize in (0..row_count).rev() {
-            let Ok(row) = u8::try_from(row_usize) else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            if ((self.num_leaves >> row) & 1) == 1 {
-                let col = (self.num_leaves >> row) - 1;
-                roots.push(self.get_coord(row, col)?);
-            }
+    fn live_leaves_count(&self) -> u64 {
+        self.live_leaves_count
+    }
+
+    fn set_live_leaves_count(&mut self, count: u64) {
+        self.live_leaves_count = count;
+    }
+
+    fn set_num_leaves(&mut self, count: u64) {
+        self.num_leaves = count;
+    }
+
+    fn on_leaf_deleted(&mut self, hash: Hash) -> Result<(), GridForestError> {
+        self.leaves.insert(hash, None);
+        Ok(())
+    }
+
+    fn on_leaf_added(&mut self, hash: Hash, row: u8, col: u64) -> Result<(), GridForestError> {
+        if self.is_leaf_live(hash)? {
+            return Err(GridForestError::DuplicateLeafHash);
         }
-        Ok(roots)
+        self.leaves
+            .insert(hash, Some(coord_to_stable_pos(row, col)));
+        Ok(())
+    }
+
+    fn on_leaf_moved(&mut self, hash: Hash, row: u8, col: u64) -> Result<(), GridForestError> {
+        self.leaves
+            .insert(hash, Some(coord_to_stable_pos(row, col)));
+        Ok(())
     }
 }
 
+#[cfg(test)]
+const GRID_READ_CACHE_CHUNKS_MAX: usize = 8;
+
+#[cfg(test)]
+struct GridForestReadView<'a, S: crate::storage::Storage> {
+    forest: &'a GridForest<S>,
+    chunk_cache: std::collections::BTreeMap<(u8, u64), Vec<Option<Hash>>>,
+}
+
+#[cfg(test)]
+impl<'a, S: crate::storage::Storage> GridForestReadView<'a, S> {
+    fn new(forest: &'a GridForest<S>) -> Self {
+        Self {
+            forest,
+            chunk_cache: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<S: crate::storage::Storage> ForestReadBackend for GridForestReadView<'_, S> {
+    type Error = GridForestError;
+
+    fn num_leaves(&self) -> u64 {
+        self.forest.working_num_leaves
+    }
+
+    fn row_count(&self) -> usize {
+        usize::from(row_count_for_leaves(self.forest.working_num_leaves))
+    }
+
+    fn get_coord(&mut self, row: u8, col: u64) -> Result<Option<Hash>, GridForestError> {
+        if self.chunk_cache.len() == GRID_READ_CACHE_CHUNKS_MAX {
+            self.chunk_cache.clear();
+        }
+        self.forest
+            .get_coord_cached(row, col, &mut self.chunk_cache)
+    }
+
+    fn invariant_violation(&self) -> GridForestError {
+        GridForestError::Corrupt(GridForestCorruptReason::InvariantViolation)
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct GridForest<S: crate::storage::Storage> {
     grid: crate::grid::Grid<S>,
@@ -3595,13 +3953,7 @@ pub(crate) struct GridForest<S: crate::storage::Storage> {
     dirty: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 impl<S: crate::storage::Storage> GridForest<S> {
     pub(crate) fn open(grid: crate::grid::Grid<S>) -> Result<GridForest<S>, GridForestError> {
         Self::open_with_config(grid, GridForestConfig::DEFAULT)
@@ -3716,36 +4068,6 @@ impl<S: crate::storage::Storage> GridForest<S> {
         Ok(value)
     }
 
-    fn is_leaf_coord_cached(
-        &self,
-        row: u8,
-        col: u64,
-        cache: &mut std::collections::BTreeMap<(u8, u64), Vec<Option<Hash>>>,
-    ) -> Result<bool, GridForestError> {
-        if self.get_coord_cached(row, col, cache)?.is_none() {
-            return Ok(false);
-        }
-        if row == 0 {
-            return Ok(true);
-        }
-        let left_col = col << 1;
-        let has_left = self.get_coord_cached(row - 1, left_col, cache)?.is_some();
-        let has_right = self
-            .get_coord_cached(row - 1, left_col + 1, cache)?
-            .is_some();
-        if has_left != has_right {
-            return Err(GridForestError::Corrupt(
-                GridForestCorruptReason::InvariantViolation,
-            ));
-        }
-        Ok(!has_left)
-    }
-
-    fn is_leaf_coord(&self, row: u8, col: u64) -> Result<bool, GridForestError> {
-        let mut cache = std::collections::BTreeMap::new();
-        self.is_leaf_coord_cached(row, col, &mut cache)
-    }
-
     fn lookup_stable_pos(&self, leaf_hash: Hash) -> Result<Option<u64>, GridForestError> {
         if let Some(&entry) = self.dirty_leaves.get(&leaf_hash) {
             return Ok(entry);
@@ -3762,8 +4084,9 @@ impl<S: crate::storage::Storage> GridForest<S> {
         let Some((row, col)) = pos_to_row_col(pos, self.working_num_leaves) else {
             return Ok(None);
         };
-        if self.is_leaf_coord(row, col)? {
-            self.get_coord(row, col)
+        let mut view = GridForestReadView::new(self);
+        if is_leaf_coord(&mut view, row, col)? {
+            view.get_coord(row, col)
         } else {
             Ok(None)
         }
@@ -3788,20 +4111,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
     }
 
     pub(crate) fn stump(&self) -> Result<Stump, GridForestError> {
-        let row_count = usize::from(row_count_for_leaves(self.working_num_leaves));
-        let expected_roots = root_count_for_leaves(self.working_num_leaves);
-        let mut roots = Vec::with_capacity(expected_roots);
-        for row_usize in (0..row_count).rev() {
-            let Ok(row) = u8::try_from(row_usize) else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            if ((self.working_num_leaves >> row) & 1) == 1 {
-                let col = (self.working_num_leaves >> row) - 1;
-                roots.push(self.get_coord(row, col)?);
-            }
-        }
+        let mut view = GridForestReadView::new(self);
+        let roots = collect_stump_roots(&mut view)?;
         Stump::from_parts(roots, self.working_num_leaves).map_err(GridForestError::Utreexo)
     }
 
@@ -3815,82 +4126,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
         targets_max: usize,
         hashes_max: usize,
     ) -> Result<Proof, GridForestError> {
-        if targets.len() > targets_max {
-            return Err(GridForestError::Utreexo(Error::TooManyTargets {
-                count: targets.len(),
-                max: targets_max,
-            }));
-        }
-        validate_strictly_increasing(targets)?;
-        let mut coords = Vec::with_capacity(targets.len());
-        for &pos in targets {
-            let Some((row, col)) = pos_to_row_col(pos, self.working_num_leaves) else {
-                return Err(GridForestError::Utreexo(Error::InvalidPosition(pos)));
-            };
-            if !self.is_leaf_coord(row, col)? {
-                return Err(GridForestError::Utreexo(Error::TargetNotLeaf(pos)));
-            }
-            coords.push((row, col));
-        }
-
-        let rows = forest_rows(self.working_num_leaves);
-        let row_count = usize::from(rows) + 1;
-        let mut targets_by_row: Vec<Vec<(u64, ())>> = vec![Vec::new(); row_count];
-        for (&pos, &(row, _)) in targets.iter().zip(&coords) {
-            targets_by_row[usize::from(row)].push((pos, ()));
-        }
-
-        let mut proof_hashes = Vec::new();
-        let mut current: Vec<(u64, ())> = Vec::new();
-        for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-            let Ok(row) = u8::try_from(row_usize) else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            current = merge_sorted_pos_values(current, row_targets)?;
-            let root_pos = (((self.working_num_leaves >> row) & 1) == 1)
-                .then(|| root_position(self.working_num_leaves, row, rows));
-            let mut next = Vec::with_capacity(current.len());
-            let mut iter = current.into_iter().peekable();
-            while let Some((pos, ())) = iter.next() {
-                if root_pos == Some(pos) {
-                    continue;
-                }
-                if (pos & 1) == 0
-                    && iter
-                        .peek()
-                        .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
-                {
-                    let _ = iter.next();
-                    next.push((parent_pos(pos, rows), ()));
-                } else {
-                    if proof_hashes.len() >= hashes_max {
-                        return Err(GridForestError::Utreexo(Error::TooManyProofHashes {
-                            count: proof_hashes.len() + 1,
-                            max: hashes_max,
-                        }));
-                    }
-                    let sibling_pos = pos ^ 1;
-                    let Some((sib_row, sib_col)) =
-                        pos_to_row_col(sibling_pos, self.working_num_leaves)
-                    else {
-                        return Err(GridForestError::Corrupt(
-                            GridForestCorruptReason::InvariantViolation,
-                        ));
-                    };
-                    let Some(sibling_hash) = self.get_coord(sib_row, sib_col)? else {
-                        return Err(GridForestError::Corrupt(
-                            GridForestCorruptReason::InvariantViolation,
-                        ));
-                    };
-                    proof_hashes.push(sibling_hash);
-                    next.push((parent_pos(pos, rows), ()));
-                }
-            }
-            current = next;
-        }
-        Ok(Proof::new(targets.to_vec(), proof_hashes)?)
+        let mut view = GridForestReadView::new(self);
+        prove_with_limits(&mut view, targets, targets_max, hashes_max)
     }
 
     pub(crate) fn read_undo(&self, height: u32) -> Result<Option<ForestUndo>, GridForestError> {
@@ -3951,147 +4188,8 @@ impl<S: crate::storage::Storage> GridForest<S> {
                 got: height,
             });
         }
-        let expected_num_leaves = check_add_capacity(self.working_num_leaves, adds.len())?;
-        validate_strictly_increasing(deletes)?;
         let mut staged = StagedApply::new(self);
-        let mut delete_coords = Vec::with_capacity(deletes.len());
-        for &pos in deletes {
-            let Some((row, col)) = pos_to_row_col(pos, self.working_num_leaves) else {
-                return Err(GridForestError::Utreexo(Error::InvalidPosition(pos)));
-            };
-            if !staged.is_leaf_coord(row, col)? {
-                return Err(GridForestError::Utreexo(Error::TargetNotLeaf(pos)));
-            }
-            delete_coords.push((row, col));
-        }
-
-        let row_count = staged.row_lengths.len();
-        let mut dels_by_row: Vec<Vec<u64>> = vec![Vec::new(); row_count];
-        for (row, col) in delete_coords {
-            let Some(hash) = staged.get_coord(row, col)? else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            staged.leaves.insert(hash, None);
-            dels_by_row[usize::from(row)].push(col);
-        }
-        let mut modified_by_row: Vec<std::collections::BTreeSet<u64>> =
-            vec![std::collections::BTreeSet::new(); row_count];
-
-        for row_usize in 0..row_count {
-            let Ok(row) = u8::try_from(row_usize) else {
-                return Err(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ));
-            };
-            let root_col =
-                (((staged.num_leaves >> row) & 1) == 1).then(|| (staged.num_leaves >> row) - 1);
-
-            let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
-            dels.sort_unstable();
-            let mut iter = dels.into_iter().peekable();
-            while let Some(col) = iter.next() {
-                if (col & 1) == 0 && iter.peek().is_some_and(|&next_col| next_col == col + 1) {
-                    let _ = iter.next();
-                    staged.set_coord(row, col, None)?;
-                    staged.set_coord(row, col + 1, None)?;
-                    dels_by_row[row_usize + 1].push(col >> 1);
-                } else if root_col == Some(col) {
-                    staged.set_coord(row, col, None)?;
-                } else {
-                    let sibling_col = col ^ 1;
-                    staged.set_coord(row, col, None)?;
-                    staged.promote_subtree(row, sibling_col)?;
-                    modified_by_row[row_usize].remove(&sibling_col);
-                    modified_by_row[row_usize + 1].insert(col >> 1);
-                }
-            }
-
-            let modified = std::mem::take(&mut modified_by_row[row_usize]);
-            let mut parents_to_rehash = std::collections::BTreeSet::new();
-            for col in modified {
-                if root_col != Some(col) {
-                    parents_to_rehash.insert(col >> 1);
-                }
-            }
-            for parent_col in parents_to_rehash {
-                let left_col = parent_col << 1;
-                let Some(left_hash) = staged.get_coord(row, left_col)? else {
-                    return Err(GridForestError::Corrupt(
-                        GridForestCorruptReason::InvariantViolation,
-                    ));
-                };
-                let Some(right_hash) = staged.get_coord(row, left_col + 1)? else {
-                    return Err(GridForestError::Corrupt(
-                        GridForestCorruptReason::InvariantViolation,
-                    ));
-                };
-                staged.set_coord(
-                    row + 1,
-                    parent_col,
-                    Some(parent_hash(left_hash, right_hash)),
-                )?;
-                modified_by_row[row_usize + 1].insert(parent_col);
-            }
-        }
-        let deletes_count = usize_to_u64(deletes.len());
-        staged.live_leaves_count =
-            staged
-                .live_leaves_count
-                .checked_sub(deletes_count)
-                .ok_or(GridForestError::Corrupt(
-                    GridForestCorruptReason::InvariantViolation,
-                ))?;
-
-        for &leaf in adds {
-            if staged.is_leaf_live(leaf)? {
-                return Err(GridForestError::DuplicateLeafHash);
-            }
-            let mut col = staged.num_leaves;
-            if staged.row_lengths.is_empty() {
-                staged.row_lengths.push(0);
-            }
-            staged.row_lengths[0] += 1;
-            staged.slots.insert((0, col), Some(leaf));
-            staged
-                .leaves
-                .insert(leaf, Some(coord_to_stable_pos(0, col)));
-            let mut height_row: u8 = 0;
-            while ((staged.num_leaves >> height_row) & 1) == 1 {
-                let right_col = col;
-                let left_col = right_col - 1;
-                let parent_row = height_row + 1;
-                let parent_col = right_col >> 1;
-                if staged.row_lengths.len() <= usize::from(parent_row) {
-                    staged.row_lengths.push(0);
-                }
-                staged.row_lengths[usize::from(parent_row)] += 1;
-                staged.slots.insert((parent_row, parent_col), None);
-                match staged.get_coord(height_row, left_col)? {
-                    Some(left_hash) => {
-                        let Some(right_hash) = staged.get_coord(height_row, right_col)? else {
-                            return Err(GridForestError::Corrupt(
-                                GridForestCorruptReason::InvariantViolation,
-                            ));
-                        };
-                        staged.set_coord(
-                            parent_row,
-                            parent_col,
-                            Some(parent_hash(left_hash, right_hash)),
-                        )?;
-                    }
-                    None => {
-                        staged.promote_subtree(height_row, right_col)?;
-                    }
-                }
-                col = parent_col;
-                height_row += 1;
-            }
-            staged.num_leaves += 1;
-            staged.live_leaves_count += 1;
-        }
-        assert_eq!(staged.num_leaves, expected_num_leaves);
+        modify_forest(&mut staged, adds, deletes)?;
 
         let post_roots = staged.stump_roots()?;
         let StagedApply {
@@ -4146,7 +4244,7 @@ impl<S: crate::storage::Storage> GridForest<S> {
             return Err(GridForestError::Utreexo(Error::UndoMismatch));
         }
 
-        let mut chunk_cache = std::collections::BTreeMap::new();
+        let mut view = GridForestReadView::new(self);
         let mut old_live_leaves: std::collections::BTreeSet<Hash> =
             std::collections::BTreeSet::new();
         let post_row_count = row_count_for_leaves(undo.post_num_leaves);
@@ -4155,21 +4253,21 @@ impl<S: crate::storage::Storage> GridForest<S> {
             let post_len = undo.post_num_leaves >> row;
             assert!(post_len <= (self.working_num_leaves >> row));
             for col in prev_len..post_len {
-                if self.is_leaf_coord_cached(row, col, &mut chunk_cache)?
-                    && let Some(hash) = self.get_coord_cached(row, col, &mut chunk_cache)?
+                if is_leaf_coord(&mut view, row, col)?
+                    && let Some(hash) = view.get_coord(row, col)?
                 {
                     old_live_leaves.insert(hash);
                 }
             }
         }
         for change in &undo.slot_changes {
-            if self.is_leaf_coord_cached(change.row, change.col, &mut chunk_cache)?
-                && let Some(hash) =
-                    self.get_coord_cached(change.row, change.col, &mut chunk_cache)?
+            if is_leaf_coord(&mut view, change.row, change.col)?
+                && let Some(hash) = view.get_coord(change.row, change.col)?
             {
                 old_live_leaves.insert(hash);
             }
         }
+        let mut chunk_cache = view.chunk_cache;
 
         let mut restored_overrides: std::collections::BTreeMap<(u8, u64), Option<Hash>> =
             std::collections::BTreeMap::new();
@@ -7689,6 +7787,88 @@ mod tests {
         assert_eq!(
             gf_mismatch.rollback_block(),
             Err(super::GridForestError::Utreexo(super::Error::UndoMismatch))
+        );
+    }
+
+    #[test]
+    fn grid_rejects_overlapping_deletions_in_a_corrupt_subtree_atomically() {
+        let mut grid = open_sim_grid_forest(
+            crate::storage::test_support::SimDisk::new(),
+            32,
+            small_grid_config(),
+        );
+        let leaves = [leaf_hash(1), leaf_hash(2), leaf_hash(3), leaf_hash(4)];
+        grid.apply_block(0, &leaves, &[]).unwrap();
+        grid.dirty_slots.insert((1, 0), None);
+        grid.dirty_slots.insert((1, 1), None);
+        let slots = grid.dirty_slots.clone();
+        let positions = grid.dirty_leaves.clone();
+        let root = super::root_position(4, 2, 2);
+        assert_eq!(
+            grid.apply_block(1, &[], &[0, 1, 2, 3, root]),
+            Err(super::GridForestError::Corrupt(
+                super::GridForestCorruptReason::InvariantViolation
+            ))
+        );
+        assert_eq!(grid.tip_height(), Some(0));
+        assert_eq!(grid.undo_count(), 1);
+        assert_eq!(grid.dirty_slots, slots);
+        assert_eq!(grid.dirty_leaves, positions);
+    }
+
+    #[test]
+    fn grid_proof_bounds_cached_chunks_across_sparse_targets() {
+        let mut grid = open_sim_grid_forest(
+            crate::storage::test_support::SimDisk::new(),
+            192,
+            small_grid_config(),
+        );
+        let leaves: Vec<_> = (0..64).map(leaf_hash).collect();
+        grid.apply_block(0, &leaves, &[]).unwrap();
+        grid.checkpoint().unwrap();
+        let targets: Vec<_> = (0..64).step_by(4).collect();
+        let mut view = super::GridForestReadView::new(&grid);
+        let proof = super::prove_with_limits(
+            &mut view,
+            &targets,
+            super::PROOF_TARGETS_MAX,
+            super::PROOF_HASHES_MAX,
+        )
+        .unwrap();
+        assert!(view.chunk_cache.len() <= super::GRID_READ_CACHE_CHUNKS_MAX);
+        let hashes: Vec<_> = targets.into_iter().map(leaf_hash).collect();
+        assert_eq!(grid.stump().unwrap().verify(&proof, &hashes), Ok(()));
+    }
+
+    #[test]
+    fn forest_and_staged_apply_promote_subtree_delegate_to_shared_helper() {
+        let mut forest = super::Forest::new();
+        forest.add(&[leaf_hash(1), leaf_hash(2)]).unwrap();
+        let mut undo = super::UndoRecorder::new(&forest);
+        forest.promote_subtree(0, 1, &mut undo);
+        assert_eq!(forest.get_coord(0, 1), None);
+        assert_eq!(forest.get_coord(1, 0), Some(leaf_hash(2)));
+
+        let mut gf = open_sim_grid_forest(
+            crate::storage::test_support::SimDisk::new(),
+            32,
+            small_grid_config(),
+        );
+        gf.apply_block(0, &[leaf_hash(1), leaf_hash(2)], &[])
+            .unwrap();
+        let mut staged = super::StagedApply::new(&gf);
+        staged.promote_subtree(0, 1).unwrap();
+        assert_eq!(
+            super::ForestReadBackend::get_coord(&mut staged, 0, 1),
+            Ok(None)
+        );
+        assert_eq!(
+            super::ForestReadBackend::get_coord(&mut staged, 1, 0),
+            Ok(Some(leaf_hash(2)))
+        );
+        assert_eq!(
+            staged.leaves.get(&leaf_hash(2)),
+            Some(&Some(super::coord_to_stable_pos(1, 0)))
         );
     }
 

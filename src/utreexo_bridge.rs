@@ -1,9 +1,5 @@
 use crate::serialize::{Decode, Encode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const V2_READ_BUF_LEN: usize = 4096;
-
-const _: () = assert!(V2_READ_BUF_LEN > 0);
+use tokio::io::AsyncWriteExt;
 
 #[cfg_attr(
     not(any(test, fuzzing)),
@@ -548,141 +544,23 @@ fn handle_bridge_message_with_limit(
         reason = "wired to bridge serving in follow-up slices of #123"
     )
 )]
-#[derive(Debug)]
-pub(crate) enum BridgeFraming {
-    V1 {
-        network: crate::chainparams::Network,
-    },
-    V2(Box<crate::transport::V2Transport>),
-}
-
-impl BridgeFraming {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to utreexo client in follow-up slices of #123"
-        )
-    )]
-    pub(crate) fn wire_version(&self) -> crate::transport::WireVersion {
-        match self {
-            BridgeFraming::V1 { .. } => crate::transport::WireVersion::V1,
-            BridgeFraming::V2(_) => crate::transport::WireVersion::V2,
-        }
-    }
-
-    pub(crate) fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
-        match self {
-            BridgeFraming::V1 { .. } => crate::transport::PAYLOAD_LENGTH_MAX as usize,
-            BridgeFraming::V2(transport) => transport.max_payload_len(msg_type),
-        }
-    }
-
-    pub(crate) fn encode(
-        &mut self,
-        msg_type: crate::protocol::MessageType,
-        payload: &[u8],
-    ) -> Option<Vec<u8>> {
-        match self {
-            BridgeFraming::V1 { network } => {
-                crate::transport::try_encode(*network, msg_type, payload)
-            }
-            BridgeFraming::V2(transport) => transport.try_encode(msg_type, payload),
-        }
-    }
-
-    async fn read_message<S>(
-        &mut self,
-        stream: &mut S,
-    ) -> Result<Option<crate::transport::Message>, ConnectionError>
-    where
-        S: tokio::io::AsyncRead + Unpin,
-    {
-        match self {
-            BridgeFraming::V1 { network } => read_v1_message(stream, *network).await,
-            BridgeFraming::V2(transport) => read_v2_message(stream, transport).await,
-        }
-    }
-}
-
-async fn read_v1_message<S>(
+async fn read_bridge_message<S>(
+    framing: &mut crate::transport::PeerFraming,
     stream: &mut S,
-    network: crate::chainparams::Network,
 ) -> Result<Option<crate::transport::Message>, ConnectionError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut header_bytes = [0u8; crate::transport::MESSAGE_HEADER_SIZE];
-    let mut filled = 0usize;
-    while filled < header_bytes.len() {
-        let count = stream
-            .read(&mut header_bytes[filled..])
-            .await
-            .map_err(ConnectionError::Io)?;
-        if count == 0 {
-            if filled == 0 {
-                return Ok(None);
-            }
-            return Err(ConnectionError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated v1 frame header",
-            )));
+    match framing.read_message(stream).await {
+        Ok(message) => Ok(Some(message)),
+        Err(crate::transport::ReadError::Closed) => Ok(None),
+        Err(crate::transport::ReadError::Truncated) => Err(ConnectionError::Io(
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated message"),
+        )),
+        Err(crate::transport::ReadError::Io(error)) => Err(ConnectionError::Io(error)),
+        Err(crate::transport::ReadError::Transport(error)) => {
+            Err(ConnectionError::Transport(error))
         }
-        filled += count;
-        assert!(filled <= header_bytes.len());
-    }
-    assert_eq!(filled, header_bytes.len());
-    let header = crate::transport::decode_header(network, &header_bytes)
-        .map_err(ConnectionError::Transport)?;
-    let mut payload = vec![0u8; header.payload_length()];
-    stream
-        .read_exact(&mut payload)
-        .await
-        .map_err(ConnectionError::Io)?;
-    let message =
-        crate::transport::check_payload(header, payload).map_err(ConnectionError::Transport)?;
-    Ok(Some(message))
-}
-
-async fn read_v2_message<S>(
-    stream: &mut S,
-    transport: &mut crate::transport::V2Transport,
-) -> Result<Option<crate::transport::Message>, ConnectionError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let mut buf = [0u8; V2_READ_BUF_LEN];
-    loop {
-        if let Some(message) = transport
-            .next_message()
-            .map_err(ConnectionError::Transport)?
-        {
-            return Ok(Some(message));
-        }
-        let want = transport.next_read_len().min(buf.len());
-        assert!(want > 0);
-        let count = stream
-            .read(&mut buf[..want])
-            .await
-            .map_err(ConnectionError::Io)?;
-        if count == 0 {
-            if transport.at_packet_boundary() {
-                return Ok(None);
-            }
-            return Err(ConnectionError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated v2 packet",
-            )));
-        }
-        let mut slice = &buf[..count];
-        if let Some(message) = transport
-            .feed(&mut slice)
-            .map_err(ConnectionError::Transport)?
-        {
-            assert!(slice.is_empty());
-            return Ok(Some(message));
-        }
-        assert!(slice.is_empty());
     }
 }
 
@@ -695,20 +573,18 @@ where
 )]
 pub(crate) async fn serve_connection<S>(
     mut stream: S,
-    mut framing: BridgeFraming,
+    mut framing: crate::transport::PeerFraming,
     store: &impl ProofLookup,
 ) -> Result<(), ConnectionError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let uproof_payload_len_max = framing.max_payload_len(crate::protocol::UPROOF);
-    while let Some(message) = framing.read_message(&mut stream).await? {
+    while let Some(message) = read_bridge_message(&mut framing, &mut stream).await? {
         if let Some((reply_type, payload)) =
             handle_bridge_message_with_limit(store, uproof_payload_len_max, &message)?
         {
-            let frame = framing
-                .encode(reply_type, &payload)
-                .expect("bridge reply fits transport payload limit");
+            let frame = framing.encode(reply_type, &payload);
             stream
                 .write_all(&frame)
                 .await
@@ -1231,7 +1107,8 @@ mod tests {
         stream: &mut tokio::net::TcpStream,
         network: crate::chainparams::Network,
     ) -> crate::transport::Message {
-        super::read_v1_message(stream, network)
+        let mut framing = crate::transport::PeerFraming::v1(network);
+        super::read_bridge_message(&mut framing, stream)
             .await
             .unwrap()
             .expect("peer replied before closing")
@@ -1239,7 +1116,7 @@ mod tests {
 
     async fn send_v2_request(
         stream: &mut tokio::net::TcpStream,
-        client: &mut crate::transport::V2Transport,
+        client: &mut crate::transport::PeerFraming,
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
     ) {
@@ -1250,9 +1127,9 @@ mod tests {
 
     async fn recv_v2_reply(
         stream: &mut tokio::net::TcpStream,
-        client: &mut crate::transport::V2Transport,
+        client: &mut crate::transport::PeerFraming,
     ) -> crate::transport::Message {
-        super::read_v2_message(stream, client)
+        super::read_bridge_message(client, stream)
             .await
             .unwrap()
             .expect("peer replied before closing")
@@ -1281,8 +1158,12 @@ mod tests {
             let server_store = store.clone();
             let server_task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                super::serve_connection(stream, super::BridgeFraming::V1 { network }, &server_store)
-                    .await
+                super::serve_connection(
+                    stream,
+                    crate::transport::PeerFraming::v1(network),
+                    &server_store,
+                )
+                .await
             });
 
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1421,14 +1302,15 @@ mod tests {
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let (mut client_v2, server_v2) = v2_utreexo_pair(network);
+            let (client_v2, server_v2) = v2_utreexo_pair(network);
+            let mut client_v2 = crate::transport::PeerFraming::v2(Box::new(client_v2));
 
             let server_store = store.clone();
             let server_task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 super::serve_connection(
                     stream,
-                    super::BridgeFraming::V2(Box::new(server_v2)),
+                    crate::transport::PeerFraming::v2(Box::new(server_v2)),
                     &server_store,
                 )
                 .await
@@ -1518,8 +1400,12 @@ mod tests {
             let server_store = store.clone();
             let server_task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
-                super::serve_connection(stream, super::BridgeFraming::V1 { network }, &server_store)
-                    .await
+                super::serve_connection(
+                    stream,
+                    crate::transport::PeerFraming::v1(network),
+                    &server_store,
+                )
+                .await
             });
 
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1992,19 +1878,20 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mut truncated_v1: &[u8] = &[0x01, 0x02, 0x03];
+            let mut v1_framing =
+                crate::transport::PeerFraming::v1(crate::chainparams::Network::Regtest);
             assert!(matches!(
-                super::read_v1_message(&mut truncated_v1, crate::chainparams::Network::Regtest)
-                    .await,
+                super::read_bridge_message(&mut v1_framing, &mut truncated_v1).await,
                 Err(super::ConnectionError::Io(error))
                     if error.kind() == std::io::ErrorKind::UnexpectedEof
             ));
 
-            let (mut client_v2, mut server_v2) =
-                v2_utreexo_pair(crate::chainparams::Network::Regtest);
+            let (mut client_v2, server_v2) = v2_utreexo_pair(crate::chainparams::Network::Regtest);
             let pkt = client_v2.encode(crate::protocol::PING, &7u64.to_le_bytes());
             let mut truncated_v2 = &pkt[..5];
+            let mut v2_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
             assert!(matches!(
-                super::read_v2_message(&mut truncated_v2, &mut server_v2).await,
+                super::read_bridge_message(&mut v2_framing, &mut truncated_v2).await,
                 Err(super::ConnectionError::Io(error))
                     if error.kind() == std::io::ErrorKind::UnexpectedEof
             ));
@@ -2013,8 +1900,9 @@ mod tests {
                 v2_utreexo_pair(crate::chainparams::Network::Regtest);
             let pkt = client_v2.encode(crate::protocol::PING, &9u64.to_le_bytes());
             server_v2.push_unread(&pkt);
+            let mut v2_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
             let mut empty: &[u8] = &[];
-            let buffered = super::read_v2_message(&mut empty, &mut server_v2)
+            let buffered = super::read_bridge_message(&mut v2_framing, &mut empty)
                 .await
                 .unwrap()
                 .unwrap();
@@ -2098,11 +1986,10 @@ mod tests {
         let resp_kp = test_key_pair(0x33, 0x34);
         let init_pub = init_kp.pubkey();
         let resp_pub = resp_kp.pubkey();
-        let mut client_v2 = crate::transport::V2Transport::new(init_kp.derive_cipher(
-            &resp_pub,
-            network,
-            crate::bip324::Role::Initiator,
-        ));
+        let mut client_v2 =
+            crate::transport::PeerFraming::v2(Box::new(crate::transport::V2Transport::new(
+                init_kp.derive_cipher(&resp_pub, network, crate::bip324::Role::Initiator),
+            )));
         let server_v2 = crate::transport::V2Transport::new(resp_kp.derive_cipher(
             &init_pub,
             network,
@@ -2124,7 +2011,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 super::serve_connection(
                     stream,
-                    super::BridgeFraming::V2(Box::new(server_v2)),
+                    crate::transport::PeerFraming::v2(Box::new(server_v2)),
                     &server_store,
                 )
                 .await
@@ -2266,11 +2153,12 @@ mod tests {
             let resp_pub = resp_kp.pubkey();
             let mut client_cipher =
                 init_kp.derive_cipher(&resp_pub, network, crate::bip324::Role::Initiator);
-            let mut server_v2 = crate::transport::V2Transport::with_utreexo(resp_kp.derive_cipher(
+            let server_v2 = crate::transport::V2Transport::with_utreexo(resp_kp.derive_cipher(
                 &init_pub,
                 network,
                 crate::bip324::Role::Responder,
             ));
+            let mut server_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
 
             let mut decoy = vec![0u8; crate::bip324::PACKET_EXPANSION + 3];
             client_cipher
@@ -2278,7 +2166,7 @@ mod tests {
                 .unwrap();
             let mut stream = decoy.as_slice();
             assert_eq!(
-                super::read_v2_message(&mut stream, &mut server_v2)
+                super::read_bridge_message(&mut server_framing, &mut stream)
                     .await
                     .unwrap(),
                 None
@@ -2287,9 +2175,10 @@ mod tests {
             let (mut client_v2, mut server_v2) = v2_utreexo_pair(network);
             let pkt = client_v2.encode(crate::protocol::PING, &7u64.to_le_bytes());
             server_v2.push_unread(&pkt[..5]);
+            let mut server_framing = crate::transport::PeerFraming::v2(Box::new(server_v2));
             let mut empty: &[u8] = &[];
             assert!(matches!(
-                super::read_v2_message(&mut empty, &mut server_v2).await,
+                super::read_bridge_message(&mut server_framing, &mut empty).await,
                 Err(super::ConnectionError::Io(error))
                     if error.kind() == std::io::ErrorKind::UnexpectedEof
             ));
