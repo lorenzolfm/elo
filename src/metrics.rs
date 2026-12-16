@@ -62,6 +62,11 @@ const BLOCKS_SCRIPTS_SKIPPED: Definition = Definition::counter(
     "The blocks that connected with script checks skipped under assumevalid.",
 );
 
+const BLOCKS_IN_FLIGHT: Definition = Definition::gauge(
+    "elo_blocks_in_flight",
+    "The requested blocks currently in flight from the peer.",
+);
+
 const UTXO_COINS: Definition = Definition::gauge(
     "elo_utxo_coins",
     "The unspent transaction outputs in the UTXO set.",
@@ -87,9 +92,19 @@ const UTXO_COMPACTION_BYTES: Definition = Definition::counter(
     "The table bytes written by UTXO Coin Forest compactions.",
 );
 
+const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
+    "elo_utreexo_blocks_waiting_proof",
+    "The blocks waiting on a utreexo proof before they can be verified and connected.",
+);
+
 const PEER_STATE: Definition = Definition::gauge(
     "elo_peer_state",
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
+);
+
+const PEER_STALL_SECONDS: Definition = Definition::gauge(
+    "elo_peer_stall_seconds",
+    "The age in seconds of the longest active peer stall warning, or 0 when no stall is active.",
 );
 
 const RECONNECTS: Definition = Definition::counter(
@@ -132,6 +147,7 @@ pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
+    utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     reconnects: std::cell::Cell<u64>,
     received: Traffic,
@@ -145,7 +161,7 @@ pub struct Metrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PeerState {
+pub(crate) enum PeerState {
     Dial,
     Sync,
     Synced,
@@ -177,6 +193,7 @@ impl Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
+            utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             reconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
@@ -246,6 +263,11 @@ impl Metrics {
         self.progress.set(progress);
     }
 
+    pub fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
+        let count = u64::try_from(count).expect("usize fits in u64");
+        self.utreexo_blocks_waiting_proof.set(count);
+    }
+
     pub fn peer_dial(&self) {
         assert_eq!(self.peer.get(), PeerState::Wait);
         self.peer.set(PeerState::Dial);
@@ -270,6 +292,24 @@ impl Metrics {
         self.peer.set(PeerState::Wait);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress(progress);
+    }
+
+    pub(crate) fn set_peer_state(&self, state: PeerState) {
+        self.peer.set(state);
+    }
+
+    pub(crate) fn record_reconnect(&self) {
+        self.reconnects.set(self.reconnects.get().saturating_add(1));
+    }
+
+    pub(crate) fn addresses_counts(&self, accepted: u64, rate_limited: u64) {
+        self.addresses_accepted
+            .set(self.addresses_accepted.get().saturating_add(accepted));
+        self.addresses_rate_limited.set(
+            self.addresses_rate_limited
+                .get()
+                .saturating_add(rate_limited),
+        );
     }
 
     pub(crate) fn received(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
@@ -330,6 +370,10 @@ impl Metrics {
     }
 
     fn text(&self) -> String {
+        self.text_at(std::time::Instant::now())
+    }
+
+    fn text_at(&self, now: std::time::Instant) -> String {
         let tip = self.tip.get();
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
@@ -363,6 +407,8 @@ impl Metrics {
             .sample(progress.blocks_connected());
         text.family(BLOCKS_SCRIPTS_SKIPPED)
             .sample(progress.blocks_scripts_skipped());
+        text.family(BLOCKS_IN_FLIGHT)
+            .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
         let forest = progress.forest();
         text.family(UTXO_NURSERY_BYTES).sample(forest.nursery_bytes);
@@ -371,11 +417,15 @@ impl Metrics {
             .sample(forest.flush_bytes_total);
         text.family(UTXO_COMPACTION_BYTES)
             .sample(forest.compaction_bytes_total);
+        text.family(UTREEXO_BLOCKS_WAITING_PROOF)
+            .sample(self.utreexo_blocks_waiting_proof.get());
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
             family.sample_labelled("state", state.name(), u8::from(state == peer));
         }
+        text.family(PEER_STALL_SECONDS)
+            .sample(progress.peer_stall_seconds_at(now));
         text.family(RECONNECTS).sample(self.reconnects.get());
         for (definition, counts) in [
             (RECEIVED_MESSAGES, &self.received.messages),
@@ -641,6 +691,9 @@ elo_blocks_connected_total 0
 # HELP elo_blocks_scripts_skipped_total The blocks that connected with script checks skipped under assumevalid.
 # TYPE elo_blocks_scripts_skipped_total counter
 elo_blocks_scripts_skipped_total 0
+# HELP elo_blocks_in_flight The requested blocks currently in flight from the peer.
+# TYPE elo_blocks_in_flight gauge
+elo_blocks_in_flight 0
 # HELP elo_utxo_coins The unspent transaction outputs in the UTXO set.
 # TYPE elo_utxo_coins gauge
 elo_utxo_coins 0
@@ -656,11 +709,17 @@ elo_utxo_flush_bytes_total 0
 # HELP elo_utxo_compaction_bytes_total The table bytes written by UTXO Coin Forest compactions.
 # TYPE elo_utxo_compaction_bytes_total counter
 elo_utxo_compaction_bytes_total 0
+# HELP elo_utreexo_blocks_waiting_proof The blocks waiting on a utreexo proof before they can be verified and connected.
+# TYPE elo_utreexo_blocks_waiting_proof gauge
+elo_utreexo_blocks_waiting_proof 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
 
     const EXPECTED_END: &str = "\
+# HELP elo_peer_stall_seconds The age in seconds of the longest active peer stall warning, or 0 when no stall is active.
+# TYPE elo_peer_stall_seconds gauge
+elo_peer_stall_seconds 0
 # HELP elo_reconnects_total Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again.
 # TYPE elo_reconnects_total counter
 ";
@@ -1759,6 +1818,63 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 forest.compaction_bytes_total
             )),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn blocks_in_flight_and_peer_stall_seconds_update_and_reset_on_peer_wait() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = super::Metrics::new(&chain);
+        metrics.peer_sync();
+        metrics.peer_synced();
+        let recorded_at = std::time::Instant::now();
+        let stall = crate::net_processing::TrackedStall::new(
+            crate::net_processing::StallWarning::new(
+                crate::net_processing::StallKind::Block,
+                std::time::Duration::from_secs(135),
+            ),
+            recorded_at,
+        );
+        metrics.progress(crate::net_processing::Progress::from_chain_with_peer(
+            &chain,
+            None,
+            7,
+            Some(stall),
+        ));
+        let text = metrics.text_at(recorded_at);
+        assert!(text.contains("elo_blocks_in_flight 7\n"), "{text}");
+        assert!(text.contains("elo_peer_stall_seconds 135\n"), "{text}");
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+
+        let later = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        assert!(later.contains("elo_peer_stall_seconds 175\n"), "{later}");
+        assert!(later.len() <= super::BODY_LENGTH_MAX);
+
+        metrics.peer_wait(&chain);
+        let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        assert!(reset.contains("elo_blocks_in_flight 0\n"), "{reset}");
+        assert!(reset.contains("elo_peer_stall_seconds 0\n"), "{reset}");
+    }
+
+    #[test]
+    fn utreexo_blocks_waiting_proof_gauge_updates_and_resets() {
+        let metrics = metrics();
+        assert!(
+            metrics
+                .text()
+                .contains("elo_utreexo_blocks_waiting_proof 0\n")
+        );
+        metrics.set_utreexo_blocks_waiting_proof(7);
+        assert!(
+            metrics
+                .text()
+                .contains("elo_utreexo_blocks_waiting_proof 7\n")
+        );
+        metrics.set_utreexo_blocks_waiting_proof(0);
+        assert!(
+            metrics
+                .text()
+                .contains("elo_utreexo_blocks_waiting_proof 0\n")
         );
     }
 }

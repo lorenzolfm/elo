@@ -19,6 +19,16 @@ pub(crate) enum IndexErrorKind {
     CorruptFilter {
         height: usize,
     },
+    CorruptTxposMeta {
+        height: usize,
+    },
+    CorruptTxpos {
+        tx_num: u64,
+    },
+    CorruptTxidMeta {
+        height: usize,
+    },
+    CorruptTxid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +62,16 @@ impl std::fmt::Display for IndexError {
             IndexErrorKind::CorruptFilter { height } => {
                 write!(f, "stored filter at height {height} is corrupt")
             }
+            IndexErrorKind::CorruptTxposMeta { height } => {
+                write!(f, "stored txpos metadata at height {height} is corrupt")
+            }
+            IndexErrorKind::CorruptTxpos { tx_num } => {
+                write!(f, "stored txpos entry for transaction {tx_num} is corrupt")
+            }
+            IndexErrorKind::CorruptTxidMeta { height } => {
+                write!(f, "stored txid metadata at height {height} is corrupt")
+            }
+            IndexErrorKind::CorruptTxid => write!(f, "stored txid index is corrupt"),
         }
     }
 }
@@ -92,6 +112,38 @@ impl StoredFilter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredTransaction {
+    pub(crate) txid: bitcoin_hashes::sha256d::Hash,
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) block_height: usize,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl StoredTransaction {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn block_height(&self) -> usize {
+        self.block_height
+    }
+
+    pub fn block_hash_display(&self) -> impl std::fmt::Display {
+        crate::chain::hash_display(self.block_hash)
+    }
+
+    pub fn txid_display(&self) -> impl std::fmt::Display {
+        crate::chain::hash_display(self.txid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexConfig {
+    pub blockfilterindex: bool,
+    pub txindex: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConsumerTip {
     pub(crate) height: usize,
@@ -103,6 +155,7 @@ pub(crate) struct ConnectedBlock<'a> {
     pub(crate) height: std::num::NonZeroUsize,
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) block: &'a crate::block::Block,
+    pub(crate) raw_block: &'a [u8],
     pub(crate) raw_undo: &'a [u8],
 }
 
@@ -129,6 +182,8 @@ pub(crate) trait IndexConsumer {
         store: &crate::storage::HeaderStore,
         height: usize,
     ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, IndexError>;
+
+    fn corrupt_meta_error(&self, height: usize) -> IndexError;
 
     fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError>;
 
@@ -288,6 +343,10 @@ impl IndexConsumer for BlockFilterConsumer {
         )))
     }
 
+    fn corrupt_meta_error(&self, height: usize) -> IndexError {
+        IndexError::new(IndexErrorKind::CorruptFilterMeta { height })
+    }
+
     fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError> {
         assert_eq!(self.effective_tip(), None);
         let genesis_hash = network.genesis().hash();
@@ -379,6 +438,496 @@ impl IndexConsumer for BlockFilterConsumer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommittedTxIndexTip {
+    tip: ConsumerTip,
+    tx_count: u64,
+}
+
+fn txpos_committed_from_store(store: &crate::storage::HeaderStore) -> Option<CommittedTxIndexTip> {
+    store.txpos_tip().map(|tip| CommittedTxIndexTip {
+        tip: ConsumerTip {
+            height: tip.height,
+            block_hash: tip.block_hash,
+        },
+        tx_count: tip.tx_count,
+    })
+}
+
+struct PendingTxposBlock {
+    block_hash: [u8; 32],
+    positions: Vec<crate::txindex::TxPos>,
+}
+
+struct PendingTxposAppend {
+    start_height: usize,
+    blocks: Vec<PendingTxposBlock>,
+    end_tx_count: u64,
+}
+
+impl PendingTxposAppend {
+    fn tip(&self) -> ConsumerTip {
+        let last = self.blocks.last().expect("pending txpos append non-empty");
+        ConsumerTip {
+            height: self.start_height + self.blocks.len() - 1,
+            block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
+        }
+    }
+}
+
+enum PendingTxposAction {
+    None,
+    Append(PendingTxposAppend),
+    Rewind { target_height: usize },
+}
+
+pub(crate) struct TxposConsumer {
+    committed: Option<CommittedTxIndexTip>,
+    pending: PendingTxposAction,
+}
+
+impl TxposConsumer {
+    pub(crate) fn open(store: &crate::storage::HeaderStore) -> TxposConsumer {
+        TxposConsumer {
+            committed: txpos_committed_from_store(store),
+            pending: PendingTxposAction::None,
+        }
+    }
+
+    fn effective_tip(&self) -> Option<ConsumerTip> {
+        match &self.pending {
+            PendingTxposAction::None => self.committed.map(|committed| committed.tip),
+            PendingTxposAction::Append(append) => Some(append.tip()),
+            PendingTxposAction::Rewind { .. } => {
+                panic!("effective_tip called during pending txpos rewind")
+            }
+        }
+    }
+
+    fn effective_tx_count(&self) -> u64 {
+        match &self.pending {
+            PendingTxposAction::None => self.committed.map_or(0, |committed| committed.tx_count),
+            PendingTxposAction::Append(append) => append.end_tx_count,
+            PendingTxposAction::Rewind { .. } => {
+                panic!("effective_tx_count called during pending txpos rewind")
+            }
+        }
+    }
+
+    fn push_block(
+        &mut self,
+        height: usize,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        positions: Vec<crate::txindex::TxPos>,
+    ) {
+        assert!(!matches!(self.pending, PendingTxposAction::Rewind { .. }));
+        assert!(!positions.is_empty());
+        let end_tx_count = self
+            .effective_tx_count()
+            .checked_add(u64::try_from(positions.len()).expect("tx count fits u64"))
+            .expect("txpos total fits u64");
+        assert!(end_tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+        let record = PendingTxposBlock {
+            block_hash: *block_hash.as_byte_array(),
+            positions,
+        };
+        if let PendingTxposAction::Append(append) = &mut self.pending {
+            assert_eq!(height, append.start_height + append.blocks.len());
+            append.blocks.push(record);
+            append.end_tx_count = end_tx_count;
+        } else {
+            self.pending = PendingTxposAction::Append(PendingTxposAppend {
+                start_height: height,
+                blocks: vec![record],
+                end_tx_count,
+            });
+        }
+    }
+}
+
+impl IndexConsumer for TxposConsumer {
+    fn name(&self) -> &'static str {
+        "txpos"
+    }
+
+    fn committed_tip(&self) -> Option<ConsumerTip> {
+        self.committed.map(|committed| committed.tip)
+    }
+
+    fn block_hash_at(
+        &self,
+        store: &crate::storage::HeaderStore,
+        height: usize,
+    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, IndexError> {
+        if height >= store.txpos_count() {
+            return Ok(None);
+        }
+        let meta = match store.txpos_meta(height) {
+            Ok(meta) => meta,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(IndexError::new(IndexErrorKind::Storage(error)));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(IndexError::new(IndexErrorKind::CorruptTxposMeta { height }));
+            }
+        };
+        Ok(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
+            meta.block_hash,
+        )))
+    }
+
+    fn corrupt_meta_error(&self, height: usize) -> IndexError {
+        IndexError::new(IndexErrorKind::CorruptTxposMeta { height })
+    }
+
+    fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError> {
+        assert_eq!(self.effective_tip(), None);
+        let raw_genesis = network.genesis_block_bytes();
+        let spans = crate::txindex::tx_spans_from_raw_block(&raw_genesis)
+            .expect("network genesis block encodes one transaction");
+        assert_eq!(spans.len(), 1);
+        let (offset, len) = spans[0];
+        let pos = crate::txindex::TxPos {
+            block_height: 0,
+            offset,
+            len,
+        };
+        assert!(pos.is_valid());
+        self.push_block(0, network.genesis().hash(), vec![pos]);
+        Ok(())
+    }
+
+    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
+        let prev = self
+            .effective_tip()
+            .expect("on_genesis runs before on_connect");
+        let height = block.height.get();
+        assert_eq!(height, prev.height + 1);
+        assert_eq!(block.block.header.hash(), block.block_hash);
+        let block_height = u32::try_from(height).expect("block height fits in u32");
+        let Some(spans) = crate::txindex::tx_spans_from_raw_block(block.raw_block) else {
+            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+        };
+        let expected_txs = block
+            .block
+            .transactions
+            .as_ref()
+            .expect("connected block has transactions")
+            .len();
+        if spans.len() != expected_txs {
+            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+        }
+        let positions: Vec<crate::txindex::TxPos> = spans
+            .into_iter()
+            .map(|(offset, len)| crate::txindex::TxPos {
+                block_height,
+                offset,
+                len,
+            })
+            .collect();
+        self.push_block(height, block.block_hash, positions);
+        Ok(())
+    }
+
+    fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError> {
+        assert!(!matches!(self.pending, PendingTxposAction::Append(_)));
+        let target_height = block.height.get() - 1;
+        if let PendingTxposAction::Rewind {
+            target_height: current_target,
+        } = &mut self.pending
+        {
+            assert_eq!(*current_target, block.height.get());
+            *current_target = target_height;
+        } else {
+            let committed = self
+                .committed
+                .expect("on_disconnect requires committed txpos tip");
+            assert_eq!(committed.tip.height, block.height.get());
+            assert_eq!(committed.tip.block_hash, block.block_hash);
+            self.pending = PendingTxposAction::Rewind { target_height };
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError> {
+        let action = std::mem::replace(&mut self.pending, PendingTxposAction::None);
+        match action {
+            PendingTxposAction::None => Ok(()),
+            PendingTxposAction::Append(append) => {
+                let tip = append.tip();
+                let end_tx_count = append.end_tx_count;
+                let raw_records: Vec<crate::storage::TxposBlockRecord<'_>> = append
+                    .blocks
+                    .iter()
+                    .map(|record| crate::storage::TxposBlockRecord {
+                        block_hash: record.block_hash,
+                        positions: &record.positions,
+                    })
+                    .collect();
+                let result = store.append_txpos(&raw_records);
+                self.committed = txpos_committed_from_store(store);
+                result?;
+                assert_eq!(store.txpos_count(), tip.height + 1);
+                assert_eq!(
+                    self.committed.map(|committed| committed.tx_count),
+                    Some(end_tx_count)
+                );
+                Ok(())
+            }
+            PendingTxposAction::Rewind { target_height } => {
+                let result = store.truncate_txpos_to(target_height + 1);
+                self.committed = txpos_committed_from_store(store);
+                result?;
+                let committed = self
+                    .committed
+                    .expect("rewound txpos store retains genesis tip");
+                assert_eq!(committed.tip.height, target_height);
+                Ok(())
+            }
+        }
+    }
+
+    fn rollback(&mut self) {
+        self.pending = PendingTxposAction::None;
+    }
+}
+
+fn txid_committed_from_store(store: &crate::storage::HeaderStore) -> Option<CommittedTxIndexTip> {
+    store.txid_tip().map(|tip| CommittedTxIndexTip {
+        tip: ConsumerTip {
+            height: tip.height,
+            block_hash: tip.block_hash,
+        },
+        tx_count: tip.tx_count,
+    })
+}
+
+struct PendingTxidBlock {
+    block_hash: [u8; 32],
+    keys: Vec<crate::txindex::TxidKey>,
+}
+
+struct PendingTxidAppend {
+    start_height: usize,
+    blocks: Vec<PendingTxidBlock>,
+    end_tx_count: u64,
+}
+
+impl PendingTxidAppend {
+    fn tip(&self) -> ConsumerTip {
+        let last = self.blocks.last().expect("pending txid append non-empty");
+        ConsumerTip {
+            height: self.start_height + self.blocks.len() - 1,
+            block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
+        }
+    }
+}
+
+enum PendingTxidAction {
+    None,
+    Append(PendingTxidAppend),
+    Rewind { target_height: usize },
+}
+
+pub(crate) struct TxidConsumer {
+    committed: Option<CommittedTxIndexTip>,
+    pending: PendingTxidAction,
+}
+
+impl TxidConsumer {
+    pub(crate) fn open(store: &crate::storage::HeaderStore) -> TxidConsumer {
+        TxidConsumer {
+            committed: txid_committed_from_store(store),
+            pending: PendingTxidAction::None,
+        }
+    }
+
+    fn effective_tip(&self) -> Option<ConsumerTip> {
+        match &self.pending {
+            PendingTxidAction::None => self.committed.map(|committed| committed.tip),
+            PendingTxidAction::Append(append) => Some(append.tip()),
+            PendingTxidAction::Rewind { .. } => {
+                panic!("effective_tip called during pending txid rewind")
+            }
+        }
+    }
+
+    fn effective_tx_count(&self) -> u64 {
+        match &self.pending {
+            PendingTxidAction::None => self.committed.map_or(0, |committed| committed.tx_count),
+            PendingTxidAction::Append(append) => append.end_tx_count,
+            PendingTxidAction::Rewind { .. } => {
+                panic!("effective_tx_count called during pending txid rewind")
+            }
+        }
+    }
+
+    fn push_block(
+        &mut self,
+        height: usize,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        keys: Vec<crate::txindex::TxidKey>,
+        end_tx_count: u64,
+    ) {
+        assert!(!matches!(self.pending, PendingTxidAction::Rewind { .. }));
+        assert!(!keys.is_empty());
+        assert!(end_tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+        let record = PendingTxidBlock {
+            block_hash: *block_hash.as_byte_array(),
+            keys,
+        };
+        if let PendingTxidAction::Append(append) = &mut self.pending {
+            assert_eq!(height, append.start_height + append.blocks.len());
+            append.blocks.push(record);
+            append.end_tx_count = end_tx_count;
+        } else {
+            self.pending = PendingTxidAction::Append(PendingTxidAppend {
+                start_height: height,
+                blocks: vec![record],
+                end_tx_count,
+            });
+        }
+    }
+}
+
+impl IndexConsumer for TxidConsumer {
+    fn name(&self) -> &'static str {
+        "txid"
+    }
+
+    fn committed_tip(&self) -> Option<ConsumerTip> {
+        self.committed.map(|committed| committed.tip)
+    }
+
+    fn block_hash_at(
+        &self,
+        store: &crate::storage::HeaderStore,
+        height: usize,
+    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, IndexError> {
+        if height >= store.txid_count() {
+            return Ok(None);
+        }
+        let meta = match store.txid_meta(height) {
+            Ok(meta) => meta,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(IndexError::new(IndexErrorKind::Storage(error)));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(IndexError::new(IndexErrorKind::CorruptTxidMeta { height }));
+            }
+        };
+        Ok(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
+            meta.block_hash,
+        )))
+    }
+
+    fn corrupt_meta_error(&self, height: usize) -> IndexError {
+        IndexError::new(IndexErrorKind::CorruptTxidMeta { height })
+    }
+
+    fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError> {
+        assert_eq!(self.effective_tip(), None);
+        let genesis = network.genesis();
+        let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(genesis.merkle_root);
+        let tx_num = crate::txindex::TxNum::new(0).expect("tx_num 0 is valid");
+        self.push_block(
+            0,
+            genesis.hash(),
+            vec![crate::txindex::TxidKey::from_txid(txid, tx_num)],
+            1,
+        );
+        Ok(())
+    }
+
+    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
+        let prev = self
+            .effective_tip()
+            .expect("on_genesis runs before on_connect");
+        let height = block.height.get();
+        assert_eq!(height, prev.height + 1);
+        assert_eq!(block.block.header.hash(), block.block_hash);
+        let transactions = block
+            .block
+            .transactions
+            .as_ref()
+            .expect("connected block has transactions");
+        let mut next_tx_num = self.effective_tx_count();
+        let mut keys = Vec::with_capacity(transactions.len());
+        for tx in transactions.iter() {
+            let tx_num = crate::txindex::TxNum::new(next_tx_num)
+                .expect("connected transaction number fits in 40 bits");
+            keys.push(crate::txindex::TxidKey::from_txid(tx.txid(), tx_num));
+            next_tx_num = next_tx_num
+                .checked_add(1)
+                .expect("transaction count fits in u64");
+        }
+        self.push_block(height, block.block_hash, keys, next_tx_num);
+        Ok(())
+    }
+
+    fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError> {
+        assert!(!matches!(self.pending, PendingTxidAction::Append(_)));
+        let target_height = block.height.get() - 1;
+        if let PendingTxidAction::Rewind {
+            target_height: current_target,
+        } = &mut self.pending
+        {
+            assert_eq!(*current_target, block.height.get());
+            *current_target = target_height;
+        } else {
+            let committed = self
+                .committed
+                .expect("on_disconnect requires committed txid tip");
+            assert_eq!(committed.tip.height, block.height.get());
+            assert_eq!(committed.tip.block_hash, block.block_hash);
+            self.pending = PendingTxidAction::Rewind { target_height };
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError> {
+        let action = std::mem::replace(&mut self.pending, PendingTxidAction::None);
+        match action {
+            PendingTxidAction::None => Ok(()),
+            PendingTxidAction::Append(append) => {
+                let tip = append.tip();
+                let end_tx_count = append.end_tx_count;
+                let raw_records: Vec<crate::storage::TxidBlockRecord<'_>> = append
+                    .blocks
+                    .iter()
+                    .map(|record| crate::storage::TxidBlockRecord {
+                        block_hash: record.block_hash,
+                        keys: &record.keys,
+                    })
+                    .collect();
+                let result = store.append_txid(&raw_records);
+                self.committed = txid_committed_from_store(store);
+                result?;
+                assert_eq!(store.txid_count(), tip.height + 1);
+                assert_eq!(
+                    self.committed.map(|committed| committed.tx_count),
+                    Some(end_tx_count)
+                );
+                Ok(())
+            }
+            PendingTxidAction::Rewind { target_height } => {
+                let result = store.truncate_txid_to(target_height + 1);
+                self.committed = txid_committed_from_store(store);
+                result?;
+                let committed = self
+                    .committed
+                    .expect("rewound txid store retains genesis tip");
+                assert_eq!(committed.tip.height, target_height);
+                Ok(())
+            }
+        }
+    }
+
+    fn rollback(&mut self) {
+        self.pending = PendingTxidAction::None;
+    }
+}
+
 pub(crate) fn step_consumer(
     chain: &crate::chain::ChainView,
     consumer: &mut dyn IndexConsumer,
@@ -419,14 +968,10 @@ fn step_consumer_inner(
                     .with_store(|store| consumer.block_hash_at(store, 0))
                     .ok_or(IndexError::new(IndexErrorKind::NoStore))??
                 else {
-                    return Err(IndexError::new(IndexErrorKind::CorruptFilterMeta {
-                        height: 0,
-                    }));
+                    return Err(consumer.corrupt_meta_error(0));
                 };
                 if chain.committed_block_hash(0) != Some(genesis_hash) {
-                    return Err(IndexError::new(IndexErrorKind::CorruptFilterMeta {
-                        height: 0,
-                    }));
+                    return Err(consumer.corrupt_meta_error(0));
                 }
                 reached_common = true;
                 break;
@@ -435,9 +980,7 @@ fn step_consumer_inner(
                 .with_store(|store| consumer.block_hash_at(store, height))
                 .ok_or(IndexError::new(IndexErrorKind::NoStore))??
             else {
-                return Err(IndexError::new(IndexErrorKind::CorruptFilterMeta {
-                    height,
-                }));
+                return Err(consumer.corrupt_meta_error(height));
             };
             if chain.committed_block_hash(height) == Some(consumer_hash) {
                 reached_common = true;
@@ -515,6 +1058,7 @@ fn step_consumer_inner(
             height: height_nz,
             block_hash: expected_hash,
             block: &block,
+            raw_block: &raw_block,
             raw_undo: &raw_undo,
         })?;
         did_work = true;
@@ -539,18 +1083,41 @@ fn step_consumer_inner(
 
 pub struct IndexRunner {
     chain: crate::chain::ChainView,
-    consumer: Box<dyn IndexConsumer>,
+    consumers: Vec<Box<dyn IndexConsumer>>,
 }
 
 impl IndexRunner {
-    pub fn with_block_filter(chain: crate::chain::ChainView) -> Result<IndexRunner, IndexError> {
-        let Some(consumer) = chain.with_store(BlockFilterConsumer::open) else {
+    pub fn open(
+        chain: crate::chain::ChainView,
+        config: IndexConfig,
+    ) -> Result<IndexRunner, IndexError> {
+        assert!(config.blockfilterindex || config.txindex);
+        let Some(consumers) = chain.with_store(|store| {
+            let mut list: Vec<Box<dyn IndexConsumer>> = Vec::new();
+            if config.blockfilterindex {
+                list.push(Box::new(BlockFilterConsumer::open(store)));
+            }
+            if config.txindex {
+                list.push(Box::new(TxposConsumer::open(store)));
+                list.push(Box::new(TxidConsumer::open(store)));
+            }
+            list
+        }) else {
             return Err(IndexError::new(IndexErrorKind::NoStore));
         };
-        Ok(IndexRunner {
+        assert!(!consumers.is_empty());
+        Ok(IndexRunner { chain, consumers })
+    }
+
+    #[cfg(test)]
+    pub fn with_block_filter(chain: crate::chain::ChainView) -> Result<IndexRunner, IndexError> {
+        IndexRunner::open(
             chain,
-            consumer: Box::new(consumer),
-        })
+            IndexConfig {
+                blockfilterindex: true,
+                txindex: false,
+            },
+        )
     }
 
     pub async fn run(
@@ -559,16 +1126,22 @@ impl IndexRunner {
     ) -> Result<std::convert::Infallible, RunError> {
         loop {
             let generation = self.chain.change_generation();
-            match step_consumer(&self.chain, self.consumer.as_mut(), BATCH_BLOCKS_MAX)
-                .map_err(RunError::Index)?
-            {
-                StepOutcome::Idle => {
-                    self.chain.wait_change(generation).await;
+            let mut any_work = false;
+            for consumer in &mut self.consumers {
+                match step_consumer(&self.chain, consumer.as_mut(), BATCH_BLOCKS_MAX)
+                    .map_err(RunError::Index)?
+                {
+                    StepOutcome::Idle => {}
+                    StepOutcome::Advanced { height } | StepOutcome::Rewound { height } => {
+                        on_commit(consumer.name(), height).map_err(RunError::Stdout)?;
+                        any_work = true;
+                    }
                 }
-                StepOutcome::Advanced { height } | StepOutcome::Rewound { height } => {
-                    on_commit(self.consumer.name(), height).map_err(RunError::Stdout)?;
-                    yield_now().await;
-                }
+            }
+            if any_work {
+                yield_now().await;
+            } else {
+                self.chain.wait_change(generation).await;
             }
         }
     }
@@ -748,6 +1321,10 @@ mod tests {
             height: usize,
         ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, super::IndexError> {
             Ok(self.committed.get(height).copied())
+        }
+
+        fn corrupt_meta_error(&self, height: usize) -> super::IndexError {
+            super::IndexError::new(super::IndexErrorKind::CorruptFilterMeta { height })
         }
 
         fn on_genesis(
@@ -1896,5 +2473,698 @@ mod tests {
             super::StepOutcome::Advanced { height: 1 }
         );
         assert_eq!(chain.filter_height(), Some(1));
+    }
+
+    fn encode_tx_bytes(tx: &crate::transaction::Transaction) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        tx.encode(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn txpos_and_txid_consumers_index_lookup_survive_crashes_and_unwind_reorgs() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, shared) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+
+        let mut prev = network.genesis();
+        let mut all_blocks = Vec::new();
+        let cb1 = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let cb1_txid = cb1.txid();
+        let block1 = mine_block(prev, cb1, Vec::new());
+        prev = block1.header;
+        all_blocks.push(block1);
+
+        for height in 2..=101 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x52],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            all_blocks.push(block);
+        }
+
+        let spend_tx = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: cb1_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 4_000_000_000,
+                    script_pubkey: vec![0x53, 0x54],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x02, 0xaa, 0xbb],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let cb102 = make_coinbase(
+            102,
+            102,
+            vec![crate::transaction::TxOut {
+                value: 6_000_000_000,
+                script_pubkey: vec![0x55],
+            }],
+        );
+        let block102 = mine_block(prev, cb102, vec![spend_tx.clone()]);
+        prev = block102.header;
+        all_blocks.push(block102);
+
+        for height in 103..=105 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x56],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            all_blocks.push(block);
+        }
+
+        connect_blocks_on_chain(&mut chain, 1, &all_blocks);
+        assert_eq!(chain.txpos_height(), None);
+        assert_eq!(chain.txid_height(), None);
+        assert_eq!(
+            chain.read_transaction_by_txid(*cb1_txid.as_byte_array()),
+            Ok(None)
+        );
+
+        let view = chain.view();
+        let mut txpos = view.with_store(super::TxposConsumer::open).unwrap();
+        let mut txid = view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(super::IndexConsumer::name(&txpos), "txpos");
+        assert_eq!(super::IndexConsumer::name(&txid), "txid");
+
+        assert_eq!(
+            super::step_consumer(&view, &mut txpos, 50),
+            Ok(super::StepOutcome::Advanced { height: 49 })
+        );
+        assert_eq!(chain.txpos_height(), Some(49));
+        assert_eq!(chain.txid_height(), None);
+        assert_eq!(
+            chain.read_transaction_by_txid(*cb1_txid.as_byte_array()),
+            Ok(None)
+        );
+        assert_eq!(
+            super::step_consumer(&view, &mut txid, 40),
+            Ok(super::StepOutcome::Advanced { height: 39 })
+        );
+        assert_eq!(chain.txid_height(), Some(39));
+
+        let lagged_disk = shared.disk().reboot();
+        let (restarted_chain, restarted_shared) = open_sim_chain(lagged_disk);
+        assert_eq!(restarted_chain.txpos_height(), Some(49));
+        assert_eq!(restarted_chain.txid_height(), Some(39));
+
+        let restarted_view = restarted_chain.view();
+        let mut restarted_txpos = restarted_view
+            .with_store(super::TxposConsumer::open)
+            .unwrap();
+        let mut restarted_txid = restarted_view
+            .with_store(super::TxidConsumer::open)
+            .unwrap();
+
+        let before_catchup = restarted_shared.disk().reboot();
+        restarted_shared.disk().clear_trace();
+        while super::step_consumer(&restarted_view, &mut restarted_txpos, 64).unwrap()
+            != super::StepOutcome::Idle
+        {}
+        while super::step_consumer(&restarted_view, &mut restarted_txid, 64).unwrap()
+            != super::StepOutcome::Idle
+        {}
+        let ops = restarted_shared.disk().ops().to_vec();
+        assert!(!ops.is_empty());
+
+        assert_eq!(restarted_chain.txpos_height(), Some(105));
+        assert_eq!(restarted_chain.txid_height(), Some(105));
+
+        let genesis_txid = network.genesis().merkle_root;
+        let genesis_stored = restarted_chain
+            .read_transaction_by_txid(genesis_txid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(genesis_stored.block_height(), 0);
+        assert_eq!(
+            genesis_stored.block_hash_display().to_string(),
+            crate::chain::hash_display(network.genesis().hash()).to_string()
+        );
+        assert_eq!(
+            genesis_stored.txid_display().to_string(),
+            crate::chain::hash_display(bitcoin_hashes::sha256d::Hash::from_byte_array(
+                genesis_txid
+            ))
+            .to_string()
+        );
+        let raw_genesis = network.genesis_block_bytes();
+        let (gen_off, gen_len) = crate::txindex::tx_spans_from_raw_block(&raw_genesis).unwrap()[0];
+        assert_eq!(
+            genesis_stored.bytes(),
+            &raw_genesis[(gen_off as usize)..((gen_off + gen_len) as usize)]
+        );
+
+        for (index, block) in all_blocks.iter().enumerate() {
+            let height = index + 1;
+            for tx in block.transactions.as_ref().unwrap().iter() {
+                let stored = restarted_chain
+                    .read_transaction_by_txid(*tx.txid().as_byte_array())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.block_height(), height);
+                assert_eq!(stored.bytes(), encode_tx_bytes(tx).as_slice());
+            }
+        }
+        assert_eq!(
+            restarted_chain.read_transaction_by_txid([0xab; 32]),
+            Ok(None)
+        );
+
+        for (op_index, op) in ops.iter().enumerate() {
+            let crashed = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                &before_catchup,
+                &ops,
+                op_index,
+                None,
+            );
+            let (recovered_chain, _) = open_sim_chain(crashed);
+            assert!(matches!(
+                recovered_chain.txpos_height(),
+                Some(49) | Some(105)
+            ));
+            assert!(matches!(
+                recovered_chain.txid_height(),
+                Some(39) | Some(103) | Some(105)
+            ));
+            let recovered_view = recovered_chain.view();
+            let mut rec_txpos = recovered_view
+                .with_store(super::TxposConsumer::open)
+                .unwrap();
+            let mut rec_txid = recovered_view
+                .with_store(super::TxidConsumer::open)
+                .unwrap();
+            while super::step_consumer(&recovered_view, &mut rec_txpos, 64).unwrap()
+                != super::StepOutcome::Idle
+            {}
+            while super::step_consumer(&recovered_view, &mut rec_txid, 64).unwrap()
+                != super::StepOutcome::Idle
+            {}
+            assert_eq!(recovered_chain.txpos_height(), Some(105));
+            assert_eq!(recovered_chain.txid_height(), Some(105));
+            let fetched = recovered_chain
+                .read_transaction_by_txid(*spend_tx.txid().as_byte_array())
+                .unwrap()
+                .unwrap();
+            assert_eq!(fetched.bytes(), encode_tx_bytes(&spend_tx).as_slice());
+
+            if matches!(op, crate::storage::test_support::RecordedOp::Write { .. }) {
+                let torn = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                    &before_catchup,
+                    &ops,
+                    op_index,
+                    Some(512),
+                );
+                let (recovered_torn, _) = open_sim_chain(torn);
+                assert!(matches!(
+                    recovered_torn.txpos_height(),
+                    Some(49) | Some(105)
+                ));
+                assert!(matches!(
+                    recovered_torn.txid_height(),
+                    Some(39) | Some(103) | Some(105)
+                ));
+                let torn_view = recovered_torn.view();
+                let mut torn_txpos = torn_view.with_store(super::TxposConsumer::open).unwrap();
+                let mut torn_txid = torn_view.with_store(super::TxidConsumer::open).unwrap();
+                while super::step_consumer(&torn_view, &mut torn_txpos, 64).unwrap()
+                    != super::StepOutcome::Idle
+                {}
+                while super::step_consumer(&torn_view, &mut torn_txid, 64).unwrap()
+                    != super::StepOutcome::Idle
+                {}
+                assert_eq!(recovered_torn.txpos_height(), Some(105));
+                assert_eq!(recovered_torn.txid_height(), Some(105));
+            }
+        }
+
+        let (mut reorg_chain, reorg_shared) = open_sim_chain(restarted_shared.disk().reboot());
+        let stale_103_txid = *all_blocks[102]
+            .transactions
+            .as_ref()
+            .unwrap()
+            .first
+            .txid()
+            .as_byte_array();
+        let mut branch_prev = all_blocks[101].header;
+        let mut branch_blocks = Vec::new();
+        for height in 103..=106 {
+            let cb = make_coinbase(
+                height,
+                900 + height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x57],
+                }],
+            );
+            let block = mine_block(branch_prev, cb, Vec::new());
+            branch_prev = block.header;
+            branch_blocks.push(block);
+        }
+        let branch_headers: Vec<_> = branch_blocks.iter().map(|block| block.header).collect();
+        reorg_chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&branch_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            reorg_chain.read_transaction_by_txid(stale_103_txid),
+            Ok(None)
+        );
+        let checked_branch: Vec<_> = branch_blocks
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| checked_block(&reorg_chain, 103 + offset, block))
+            .collect();
+        let (first, rest) = checked_branch.split_first().unwrap();
+        let rest_refs: Vec<_> = rest.iter().collect();
+        reorg_chain.connect_blocks(first, &rest_refs).unwrap();
+        reorg_chain.flush().unwrap();
+
+        assert_eq!(reorg_chain.txpos_height(), None);
+        assert_eq!(reorg_chain.txid_height(), None);
+        assert_eq!(
+            reorg_chain.read_transaction_by_txid(stale_103_txid),
+            Ok(None)
+        );
+        assert!(
+            reorg_chain
+                .read_transaction_by_txid(*spend_tx.txid().as_byte_array())
+                .unwrap()
+                .is_some()
+        );
+
+        let before_reorg_unwind = reorg_shared.disk().reboot();
+        reorg_shared.disk().clear_trace();
+        let reorg_view = reorg_chain.view();
+        let mut reorg_txpos = reorg_view.with_store(super::TxposConsumer::open).unwrap();
+        let mut reorg_txid = reorg_view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(
+            super::step_consumer(&reorg_view, &mut reorg_txpos, 2),
+            Ok(super::StepOutcome::Rewound { height: 103 })
+        );
+        assert_eq!(
+            super::step_consumer(&reorg_view, &mut reorg_txpos, 10),
+            Ok(super::StepOutcome::Rewound { height: 102 })
+        );
+        assert_eq!(
+            super::step_consumer(&reorg_view, &mut reorg_txid, 2),
+            Ok(super::StepOutcome::Rewound { height: 103 })
+        );
+        assert_eq!(
+            super::step_consumer(&reorg_view, &mut reorg_txid, 10),
+            Ok(super::StepOutcome::Rewound { height: 102 })
+        );
+        assert_eq!(reorg_chain.txpos_height(), Some(102));
+        assert_eq!(reorg_chain.txid_height(), Some(102));
+        assert_eq!(
+            super::step_consumer(&reorg_view, &mut reorg_txpos, 64),
+            Ok(super::StepOutcome::Advanced { height: 106 })
+        );
+        assert_eq!(
+            super::step_consumer(&reorg_view, &mut reorg_txid, 64),
+            Ok(super::StepOutcome::Advanced { height: 106 })
+        );
+        let unwind_ops = reorg_shared.disk().ops().to_vec();
+        assert!(!unwind_ops.is_empty());
+
+        assert_eq!(reorg_chain.txpos_height(), Some(106));
+        assert_eq!(reorg_chain.txid_height(), Some(106));
+        assert_eq!(
+            reorg_chain.read_transaction_by_txid(stale_103_txid),
+            Ok(None)
+        );
+        for (offset, block) in branch_blocks.iter().enumerate() {
+            let tx = &block.transactions.as_ref().unwrap().first;
+            let stored = reorg_chain
+                .read_transaction_by_txid(*tx.txid().as_byte_array())
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.block_height(), 103 + offset);
+            assert_eq!(stored.bytes(), encode_tx_bytes(tx).as_slice());
+        }
+
+        for op_index in 0..unwind_ops.len() {
+            let crashed = crate::storage::test_support::SimDisk::apply_recorded_prefix(
+                &before_reorg_unwind,
+                &unwind_ops,
+                op_index,
+                None,
+            );
+            let (rec_chain, _) = open_sim_chain(crashed);
+            let rec_view = rec_chain.view();
+            let mut r_txpos = rec_view.with_store(super::TxposConsumer::open).unwrap();
+            let mut r_txid = rec_view.with_store(super::TxidConsumer::open).unwrap();
+            while super::step_consumer(&rec_view, &mut r_txpos, 64).unwrap()
+                != super::StepOutcome::Idle
+            {}
+            while super::step_consumer(&rec_view, &mut r_txid, 64).unwrap()
+                != super::StepOutcome::Idle
+            {}
+            assert_eq!(rec_chain.txpos_height(), Some(106));
+            assert_eq!(rec_chain.txid_height(), Some(106));
+            assert_eq!(rec_chain.read_transaction_by_txid(stale_103_txid), Ok(None));
+            let branch_last_tx = &branch_blocks[3].transactions.as_ref().unwrap().first;
+            assert!(
+                rec_chain
+                    .read_transaction_by_txid(*branch_last_tx.txid().as_byte_array())
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn txid_prefix_collision_returns_only_matching_full_txid() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let cb1 = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block1 = mine_block(network.genesis(), cb1.clone(), Vec::new());
+        let cb2 = make_coinbase(
+            2,
+            2,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x52],
+            }],
+        );
+        let block2 = mine_block(block1.header, cb2.clone(), Vec::new());
+        let cb3 = make_coinbase(
+            3,
+            3,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x53],
+            }],
+        );
+        let block3 = mine_block(block2.header, cb3.clone(), Vec::new());
+        let cb4 = make_coinbase(
+            4,
+            4,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x54],
+            }],
+        );
+        let block4 = mine_block(block3.header, cb4.clone(), Vec::new());
+        let cb5 = make_coinbase(
+            5,
+            5,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x55],
+            }],
+        );
+        let block5 = mine_block(block4.header, cb5.clone(), Vec::new());
+        connect_blocks_on_chain(
+            &mut chain,
+            1,
+            &[
+                block1.clone(),
+                block2.clone(),
+                block3.clone(),
+                block4.clone(),
+                block5.clone(),
+            ],
+        );
+
+        let view = chain.view();
+        let mut txpos = view.with_store(super::TxposConsumer::open).unwrap();
+        assert_eq!(
+            super::step_consumer(&view, &mut txpos, 10),
+            Ok(super::StepOutcome::Advanced { height: 5 })
+        );
+
+        let cb2_txid = cb2.txid();
+        let cb2_prefix: [u8; 8] = cb2_txid.as_byte_array()[..8].try_into().unwrap();
+        let cb5_txid = cb5.txid();
+        let cb5_prefix: [u8; 8] = cb5_txid.as_byte_array()[..8].try_into().unwrap();
+        let genesis_txid =
+            bitcoin_hashes::sha256d::Hash::from_byte_array(network.genesis().merkle_root);
+
+        view.with_store_mut(|store| {
+            let k0 = [crate::txindex::TxidKey::from_txid(
+                genesis_txid,
+                crate::txindex::TxNum::new(0).unwrap(),
+            )];
+            let k1 = [crate::txindex::TxidKey::new(
+                cb2_prefix,
+                crate::txindex::TxNum::new(1).unwrap(),
+            )];
+            let k2 = [crate::txindex::TxidKey::new(
+                cb2_prefix,
+                crate::txindex::TxNum::new(2).unwrap(),
+            )];
+            let k3 = [crate::txindex::TxidKey::new(
+                cb2_prefix,
+                crate::txindex::TxNum::new(3).unwrap(),
+            )];
+            let k4 = [crate::txindex::TxidKey::new(
+                cb5_prefix,
+                crate::txindex::TxNum::new(4).unwrap(),
+            )];
+            let k5 = [crate::txindex::TxidKey::new(
+                cb5_prefix,
+                crate::txindex::TxNum::new(5).unwrap(),
+            )];
+            store
+                .append_txid(&[
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *network.genesis().hash().as_byte_array(),
+                        keys: &k0,
+                    },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block1.header.hash().as_byte_array(),
+                        keys: &k1,
+                    },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block2.header.hash().as_byte_array(),
+                        keys: &k2,
+                    },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block3.header.hash().as_byte_array(),
+                        keys: &k3,
+                    },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block4.header.hash().as_byte_array(),
+                        keys: &k4,
+                    },
+                    crate::storage::TxidBlockRecord {
+                        block_hash: *block5.header.hash().as_byte_array(),
+                        keys: &k5,
+                    },
+                ])
+                .unwrap();
+        })
+        .unwrap();
+
+        let candidates = view
+            .with_store(|store| store.find_txid_candidates(cb2_prefix).unwrap())
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+
+        let found_cb2 = chain
+            .read_transaction_by_txid(*cb2_txid.as_byte_array())
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_cb2.block_height(), 2);
+        assert_eq!(found_cb2.bytes(), encode_tx_bytes(&cb2).as_slice());
+
+        let found_cb5 = chain
+            .read_transaction_by_txid(*cb5_txid.as_byte_array())
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_cb5.block_height(), 5);
+        assert_eq!(found_cb5.bytes(), encode_tx_bytes(&cb5).as_slice());
+
+        let mut fake_txid = *cb2_txid.as_byte_array();
+        fake_txid[31] ^= 0xff;
+        assert_eq!(chain.read_transaction_by_txid(fake_txid), Ok(None));
+    }
+
+    #[test]
+    fn txpos_and_txid_runner_errors_and_corruption_paths() {
+        let memory_chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        assert_eq!(memory_chain.txpos_height(), None);
+        assert_eq!(memory_chain.txid_height(), None);
+        assert_eq!(memory_chain.read_transaction_by_txid([0; 32]), Ok(None));
+        assert_eq!(
+            super::IndexRunner::open(
+                memory_chain.view(),
+                super::IndexConfig {
+                    blockfilterindex: false,
+                    txindex: true,
+                },
+            )
+            .err()
+            .map(super::IndexError::kind),
+            Some(super::IndexErrorKind::NoStore)
+        );
+        for kind in [
+            super::IndexErrorKind::CorruptTxposMeta { height: 1 },
+            super::IndexErrorKind::CorruptTxpos { tx_num: 2 },
+            super::IndexErrorKind::CorruptTxidMeta { height: 3 },
+            super::IndexErrorKind::CorruptTxid,
+        ] {
+            assert!(!super::IndexError::new(kind).to_string().is_empty());
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let (mut chain, shared) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            let cb1 = make_coinbase(
+                1,
+                1,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let cb1_txid = *cb1.txid().as_byte_array();
+            let block1 = mine_block(network.genesis(), cb1, Vec::new());
+            connect_blocks_on_chain(&mut chain, 1, &[block1]);
+
+            let mut runner = super::IndexRunner::open(
+                chain.view(),
+                super::IndexConfig {
+                    blockfilterindex: true,
+                    txindex: true,
+                },
+            )
+            .unwrap();
+            let commits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let commits_ref = std::rc::Rc::clone(&commits);
+            let run_future = async move {
+                let _ = runner
+                    .run(|name, height| {
+                        commits_ref.borrow_mut().push((name, height));
+                        Ok(())
+                    })
+                    .await;
+            };
+            let driver = async {
+                for _ in 0..16 {
+                    if commits.borrow().len() >= 3 {
+                        break;
+                    }
+                    super::yield_now().await;
+                }
+                assert_eq!(
+                    commits.borrow().as_slice(),
+                    &[("blockfilter", 1), ("txpos", 1), ("txid", 1)]
+                );
+            };
+            let mut run_pin = std::pin::pin!(run_future);
+            let mut driver_pin = std::pin::pin!(driver);
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                std::future::poll_fn(|context| {
+                    if driver_pin.as_mut().poll(context).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    let _ = run_pin.as_mut().poll(context);
+                    std::task::Poll::Pending
+                }),
+            )
+            .await;
+            assert!(done.is_ok());
+            assert_eq!(chain.filter_height(), Some(1));
+            assert_eq!(chain.txpos_height(), Some(1));
+            assert_eq!(chain.txid_height(), Some(1));
+            assert!(chain.read_transaction_by_txid(cb1_txid).unwrap().is_some());
+
+            shared
+                .disk()
+                .corrupt_bit(crate::storage::FileId::BlockSegment(0), 82, 0);
+            let corrupt_res = chain.read_transaction_by_txid(cb1_txid);
+            assert!(
+                corrupt_res == Ok(None)
+                    || matches!(
+                        corrupt_res.err().map(super::IndexError::kind),
+                        Some(super::IndexErrorKind::CorruptBlock { height: 1 })
+                    )
+            );
+        });
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut rb_chain, rb_shared) =
+            open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let rb_cb1 = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let rb_block1 = mine_block(network.genesis(), rb_cb1, Vec::new());
+        connect_blocks_on_chain(&mut rb_chain, 1, &[rb_block1]);
+        let rb_view = rb_chain.view();
+        let mut txpos_consumer = rb_view.with_store(super::TxposConsumer::open).unwrap();
+        let mut txid_consumer = rb_view.with_store(super::TxidConsumer::open).unwrap();
+
+        rb_shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::Interrupted);
+        assert!(super::step_consumer(&rb_view, &mut txpos_consumer, 8).is_err());
+        rb_shared.disk().clear_fail();
+        assert_eq!(
+            super::step_consumer(&rb_view, &mut txpos_consumer, 8),
+            Ok(super::StepOutcome::Advanced { height: 1 })
+        );
+
+        rb_shared
+            .disk()
+            .set_fail_at(0, std::io::ErrorKind::Interrupted);
+        assert!(super::step_consumer(&rb_view, &mut txid_consumer, 8).is_err());
+        rb_shared.disk().clear_fail();
+        assert_eq!(
+            super::step_consumer(&rb_view, &mut txid_consumer, 8),
+            Ok(super::StepOutcome::Advanced { height: 1 })
+        );
     }
 }

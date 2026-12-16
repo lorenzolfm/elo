@@ -278,7 +278,7 @@ impl<'a> BitReader<'a> {
             remaining -= take;
         }
         assert!(self.remaining_bits < 8);
-        assert!(u64::BITS - value.leading_zeros() <= u32::from(count));
+        assert!(value.bit_width() <= u32::from(count));
         Ok(value)
     }
 

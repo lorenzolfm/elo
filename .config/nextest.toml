@@ -20,7 +20,7 @@ test-group = "posix-io"
 fail-fast = { max-fail = 1, terminate = "immediate" }
 
 [[profile.mutants.overrides]]
-filter = 'kind(lib) and test(/^(block|chain|grid|headerssync|http|net_processing|storage|utreexo|utxo|utxo_forest)::/)'
+filter = 'kind(lib) and test(/^(block|chain|grid|headerssync|http|index|net_processing|storage|utreexo|utxo|utxo_forest)::/)'
 priority = -50
 
 [[profile.mutants.overrides]]

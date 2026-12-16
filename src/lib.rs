@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-mod addr_relay;
-mod addrman;
+pub mod addr_relay;
+pub mod addrman;
 pub mod anchors;
 pub mod asmap;
 mod bip324;
@@ -21,13 +21,16 @@ pub mod misbehavior;
 pub mod net;
 mod net_processing;
 pub mod netgroup;
+pub mod node;
 mod p2p_bounds;
+pub mod peer_manager;
 mod pow;
 mod probes;
 mod protocol;
 pub mod rpc;
 mod script;
 pub mod script_pool;
+pub mod seeds;
 mod serialize;
 #[cfg(any(test, fuzzing))]
 mod sim;
@@ -35,8 +38,11 @@ mod storage;
 pub mod swiftsync;
 mod transaction;
 mod transport;
+mod txindex;
 mod utreexo;
 mod utreexo_bridge;
+mod utreexo_client;
+mod utreexo_forest;
 mod utxo;
 mod utxo_forest;
 
@@ -61,6 +67,7 @@ pub mod fuzz {
     pub use crate::swiftsync::fuzz::swiftsync;
     pub use crate::transport::fuzz::v2_frame;
     pub use crate::utreexo::fuzz::utreexo;
+    pub use crate::utreexo_forest::fuzz::utreexo_forest;
     pub use crate::utxo::fuzz::utxo;
     pub use crate::utxo_forest::fuzz::utxo_forest;
 }
