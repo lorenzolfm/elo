@@ -3206,10 +3206,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert_eq!(raw_field(&elo_peers, "relaytxes"), "false");
     assert_eq!(raw_field(&elo_peers, "synced_headers"), "5");
     assert_eq!(raw_field(&elo_peers, "synced_blocks"), "5");
-    assert_eq!(
-        string_field(&elo_peers, "connection_type"),
-        "outbound-full-relay"
-    );
+    assert_eq!(string_field(&elo_peers, "connection_type"), "manual");
     assert_eq!(
         string_field(&elo_peers, "transport_protocol_type"),
         string_field(&core_peers, "transport_protocol_type")
@@ -5395,7 +5392,11 @@ fn connect_multiple_bitcoind_peers_syncs_and_fails_over_on_disconnect() {
     assert!(peers_json.contains(&peer_a), "{peers_json}");
     assert!(peers_json.contains(&peer_b), "{peers_json}");
     assert!(
-        peers_json.contains("\"connection_type\": \"block-relay-only\""),
+        peers_json.contains("\"connection_type\": \"manual\""),
+        "{peers_json}"
+    );
+    assert!(
+        !peers_json.contains("\"connection_type\": \"block-relay-only\""),
         "{peers_json}"
     );
     assert!(

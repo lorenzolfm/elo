@@ -544,6 +544,7 @@ enum ExtraOutboundState {
 struct StaleTipState {
     staleness: Option<TipStaleness>,
     extra: ExtraOutboundState,
+    stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -770,6 +771,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     pub fn is_trying_extra_outbound(&self) -> bool {
         self.stale_tip.extra == ExtraOutboundState::Trying
+    }
+
+    pub fn is_stale_tip(&self) -> bool {
+        self.stale_tip.stale
     }
 
     pub fn needs_automatic_peer(&self) -> bool {
@@ -1409,11 +1414,13 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             last_tip_update_secs: tip_updated,
             next_check_secs,
         });
+        self.stale_tip.stale = false;
         if self.stale_tip.extra == ExtraOutboundState::Trying {
             self.stale_tip.extra = ExtraOutboundState::Idle;
             self.trim_pending_role(AutomaticRole::OutboundFull);
         }
         assert!(!self.is_trying_extra_outbound());
+        assert!(!self.is_stale_tip());
     }
 
     fn on_check_stale_tip(
@@ -1424,12 +1431,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         rng: &mut impl crate::addrman::AddrRng,
         actions: &mut Vec<PeerAction>,
     ) {
-        if self.is_connect_only() || self.full_slots_limit() == 0 {
-            return;
+        let can_try_extra = !self.is_connect_only() && self.full_slots_limit() > 0;
+        if can_try_extra {
+            self.evict_extra_outbound_if_due(now_secs, actions);
         }
-        assert!(!self.is_connect_only());
-        assert!(self.full_slots_limit() > 0);
-        self.evict_extra_outbound_if_due(now_secs, actions);
         let Some(staleness) = self.stale_tip.staleness else {
             self.stale_tip.staleness = Some(TipStaleness {
                 last_tip_update_secs: now_secs,
@@ -1455,6 +1460,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             silent_secs >= STALE_CHECK_INTERVAL_SECS && tip_age_secs >= STALE_TIP_AGE_SECS;
         let tip_is_silent = silent_secs >= STALE_TIP_AGE_SECS;
         let stale = blocks_in_flight == 0 && (tip_is_old || tip_is_silent);
+        self.stale_tip.stale = stale;
+        if !can_try_extra {
+            assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
+            return;
+        }
         if stale {
             if self.slot_counts().full_outbound == self.full_slots_limit() {
                 self.stale_tip.extra = ExtraOutboundState::Trying;
@@ -1727,6 +1737,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
         if let Some(staleness) = self.stale_tip.staleness {
             assert!(staleness.next_check_secs >= staleness.last_tip_update_secs);
+        } else {
+            assert!(!self.stale_tip.stale);
         }
         match self.stale_tip.extra {
             ExtraOutboundState::Idle => {
@@ -4839,5 +4851,151 @@ mod tests {
             assert!(texts.insert(text));
         }
         assert_eq!(texts.len(), 12);
+    }
+
+    #[test]
+    fn stale_tip_flag_activates_clears_and_tracks_connect_only_without_extra_dials() {
+        let mut rng = TestRng::new(2026);
+        let mut addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        let addrs: Vec<std::net::SocketAddr> = (1_u8..=4).map(|i| v4(45, i, 0, 1, 8333)).collect();
+        seed_addrs(&mut addrman, &addrs, 10_000, &mut rng);
+
+        let mut mgr = super::PeerManager::new(
+            super::PeerManagerConfig::new(
+                super::PeerPolicy::Automatic {
+                    full_slots: 2,
+                    block_relay_slots: 0,
+                    manual_peers: Vec::new(),
+                    anchors: Vec::new(),
+                },
+                super::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap(),
+            addrman,
+        );
+        let mut actions = Vec::new();
+        for (i, &addr) in addrs.iter().enumerate().take(2) {
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: super::PeerId::new((i + 1) as u64),
+                    addr,
+                    role: super::PeerRole::OutboundFull,
+                    now_secs: 10_000,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert!(!mgr.is_stale_tip());
+
+        let t0 = 10_000_u64;
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: t0 - super::STALE_TIP_AGE_SECS,
+                blocks_in_flight: 0,
+                now_secs: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!mgr.is_stale_tip());
+
+        let t1 = t0 + super::STALE_CHECK_INTERVAL_SECS;
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: t1 - super::STALE_TIP_AGE_SECS,
+                blocks_in_flight: 0,
+                now_secs: t1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.is_stale_tip());
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::NewBlock {
+                peer: super::PeerId::new(1),
+                now_secs: t1 + 5,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!mgr.is_stale_tip());
+
+        let t2 = t1 + 5 + super::STALE_CHECK_INTERVAL_SECS;
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: t2 - super::STALE_TIP_AGE_SECS,
+                blocks_in_flight: 0,
+                now_secs: t2,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.is_stale_tip());
+
+        let t3 = t2 + super::STALE_CHECK_INTERVAL_SECS;
+        mgr.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: t3,
+                blocks_in_flight: 1,
+                now_secs: t3,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!mgr.is_stale_tip());
+
+        let manual_addr = v4(45, 99, 0, 1, 8333);
+        let mut connect_only = super::PeerManager::new(
+            super::PeerManagerConfig::new(
+                super::PeerPolicy::connect_only(vec![manual_addr]),
+                super::DIAL_TIMEOUT_SECS_DEFAULT,
+            )
+            .unwrap(),
+            make_addrman(
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+        assert!(!connect_only.is_stale_tip());
+        actions.clear();
+        connect_only.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: 0,
+                blocks_in_flight: 0,
+                now_secs: 50_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!connect_only.is_stale_tip());
+        connect_only.handle(
+            super::PeerEvent::CheckStaleTip {
+                tip_time_secs: 0,
+                blocks_in_flight: 0,
+                now_secs: 50_000 + super::STALE_CHECK_INTERVAL_SECS,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(connect_only.is_stale_tip());
+        assert!(!connect_only.is_trying_extra_outbound());
+        assert!(actions.is_empty());
+
+        connect_only.handle(
+            super::PeerEvent::NewBlock {
+                peer: super::PeerId::new(1),
+                now_secs: 50_000 + super::STALE_CHECK_INTERVAL_SECS + 1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(!connect_only.is_stale_tip());
     }
 }
