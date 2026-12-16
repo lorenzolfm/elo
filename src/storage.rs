@@ -16167,6 +16167,12 @@ mod tests {
             );
         }
 
+        let checksum_without_root = reseal(encoded_empty_root, &|b| b[u + 32] = 1);
+        assert!(matches!(
+            super::decode_superblock(network, 0, &checksum_without_root),
+            super::DecodedSuperblock::Corrupt
+        ));
+
         let bad_empty = reseal(encoded_empty_root, &|b| {
             b[u + 8..u + 16].copy_from_slice(&0u64.to_le_bytes());
             b[u + 16..u + 24].copy_from_slice(&0u64.to_le_bytes());
@@ -20311,6 +20317,7 @@ mod tests {
             }),
             Box::new(move |s| s[0].0[q + 184..q + 188].copy_from_slice(&1u32.to_le_bytes())),
             Box::new(move |s| s[0].0[q + 144..q + 152].copy_from_slice(&0u64.to_le_bytes())),
+            Box::new(move |s| s[0].0[q + 144..q + 184].fill(0)),
             Box::new(move |s| {
                 s[0].0[q + 144..q + 152].copy_from_slice(&(two_chunk_blocks + 1).to_le_bytes())
             }),
