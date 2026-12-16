@@ -2716,6 +2716,18 @@ mod tests {
         }
     }
 
+    struct SplitMixRng(u64);
+
+    impl crate::addrman::AddrRng for SplitMixRng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
     struct TempDir(std::path::PathBuf);
 
     impl TempDir {
@@ -3255,7 +3267,7 @@ mod tests {
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
 
-            let mut rng = DetRng(42);
+            let mut rng = SplitMixRng(42);
             let now_secs = crate::net::clock();
             let addrman = (0_u8..=u8::MAX)
                 .find_map(|key| {
