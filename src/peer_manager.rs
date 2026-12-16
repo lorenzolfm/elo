@@ -811,7 +811,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         violation: crate::misbehavior::Violation,
     ) {
         self.assert_invariants();
-        if role.is_automatic_outbound() {
+        if role != PeerRole::Manual {
             self.discouraged.punish(addr.ip(), Some(violation));
         }
         self.assert_invariants();
@@ -1276,12 +1276,25 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let Some(active) = self.peers.get_mut(&peer) else {
             return;
         };
-        let Some(relay) = active.addr_relay.as_mut() else {
-            return;
+        let received = match active.addr_relay.as_mut() {
+            Some(relay) => relay
+                .bucket
+                .receive_payload(format, payload, now_secs)
+                .map(|received| (relay, received)),
+            None => match crate::addr_relay::check_ignored_addr_count(payload) {
+                Ok(()) => return,
+                Err(error) => Err(error),
+            },
         };
-        let received = match relay.bucket.receive_payload(format, payload, now_secs) {
-            Ok(received) => received,
+        let (relay, received) = match received {
+            Ok(pair) => pair,
             Err(error) => {
+                if active.role.is_automatic_outbound() {
+                    self.discouraged.punish(
+                        active.addr.ip(),
+                        crate::misbehavior::Violation::of_addr(error),
+                    );
+                }
                 let removed = self.remove_peer(peer);
                 assert!(removed.is_some());
                 actions.push(PeerAction::Disconnect {
@@ -2415,8 +2428,17 @@ mod tests {
             &mut rng,
             &mut actions,
         );
-        assert!(actions.is_empty());
-        assert_eq!(mgr.peer(super::PeerId::new(1)).unwrap().addr_accepted(), 0);
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+                reason: super::DisconnectReason::InvalidAddr(
+                    crate::addr_relay::AddrError::TooMany(1_001)
+                ),
+            }]
+        );
+        assert!(mgr.peer(super::PeerId::new(1)).is_none());
+        assert!(!mgr.discouraged().contains(connect_peers[0].ip()));
 
         for (id, role, expected_reason) in [
             (
@@ -3050,10 +3072,11 @@ mod tests {
             vec![super::PeerAction::Disconnect {
                 peer: super::PeerId::new(1),
                 reason: super::DisconnectReason::InvalidAddr(
-                    crate::addr_relay::AddrError::TooMany(1_001),
+                    crate::addr_relay::AddrError::TooMany(1_001)
                 ),
             }]
         );
+        assert!(mgr.discouraged().contains(full_addr.ip()));
         assert!(mgr.peer(super::PeerId::new(1)).is_none());
 
         actions.clear();
@@ -3609,6 +3632,13 @@ mod tests {
             crate::misbehavior::Violation::PreHandshakeMessage,
         );
         assert!(mgr.discouraged().contains(bad_auto.ip()));
+        let bad_feeler = v4(44, 3, 0, 1, 8333);
+        mgr.record_dial_misbehavior(
+            bad_feeler,
+            super::PeerRole::Feeler,
+            crate::misbehavior::Violation::PreHandshakeMessage,
+        );
+        assert!(!mgr.is_feeler_candidate_eligible(bad_feeler));
 
         let mut flood = Vec::new();
         for i in 1_u16..=1_000 {

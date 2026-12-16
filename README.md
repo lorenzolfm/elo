@@ -69,8 +69,21 @@ A peer announces a block with an `inv` when its headers do not connect to the
 last header it sent, so an `inv` of a block makes elo ask too. While a
 `getheaders` of elo is out, a `headers` that does not start on one of its hashes
 is an announcement. elo skips it, and the answer or the next `getheaders` gets
-those headers again. From the
-handshake on, it pings the peer every 2 min.
+those headers again. After 10 consecutive nonempty headers messages with an
+unknown parent, the next such message disconnects the peer and discourages its
+IP. A parent on the active chain or at a tracked sync or branch tip resets
+the count. A peer may send up to 16
+unsolicited blocks in a 60-second interval starting at the first such block.
+The next unsolicited block in that interval also triggers discouragement.
+A reply to an earlier block request is still solicited after a reorganization.
+If another request would leave more than 32 block replies outstanding on one
+connection, elo disconnects the peer and keeps its IP eligible for dialing.
+
+elo expects `version` first, then allows `wtxidrelay` and `sendaddrv2` until
+`verack`. An unexpected message during the handshake disconnects the peer and
+discourages its IP. elo remembers up to 50,000 discouraged IPs in memory and
+evicts the oldest when it adds a new one. Manual peers are exempt from IP
+discouragement. From the handshake on, elo pings the peer every 2 min.
 It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It drops a peer whose header sync does not end within 15 min plus
 1 ms for each 10 min from the tip of elo to the local clock. After the header
@@ -81,8 +94,8 @@ shows no such tip within 2 min. A tip at genesis never starts this timer. It
 also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
 elo sends `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
 the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4 and
-IPv6 addresses. It ignores the addresses from an anchor. It drops a peer that
-sends more than 1000 addresses in one message. It accepts 1 address each 10 s
+IPv6 addresses. It ignores the addresses from an anchor. It disconnects and
+discourages a peer that sends more than 1000 addresses in one message. It accepts 1 address each 10 s
 from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
 others. Accepted addresses go into the address manager's New and Tried tables
 keyed by a random per-node secret key. With `--datadir`, elo persists the
