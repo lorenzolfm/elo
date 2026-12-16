@@ -124,9 +124,10 @@ impl SimDuration {
     }
 
     pub(crate) const fn from_std(duration: std::time::Duration) -> Self {
-        let secs_ms = duration.as_secs().saturating_mul(MILLIS_PER_SECOND);
-        let sub_ms = duration.subsec_millis() as u64;
-        Self(secs_ms.saturating_add(sub_ms))
+        assert!(duration.subsec_nanos().is_multiple_of(1_000_000));
+        let millis = duration.as_millis();
+        assert!(millis <= u64::MAX as u128);
+        Self(millis as u64)
     }
 
     pub(crate) const fn to_std(self) -> std::time::Duration {
@@ -775,12 +776,51 @@ impl std::cmp::PartialOrd for ScheduledEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingBlocks {
+    heights: std::collections::BTreeSet<u64>,
+    oldest_since: SimTime,
+}
+
+impl PendingBlocks {
+    fn record(slot: &mut Option<Self>, request: BlockRequest, now: SimTime) {
+        assert!(!request.heights().is_empty());
+        let pending = slot.get_or_insert_with(|| Self {
+            heights: std::collections::BTreeSet::new(),
+            oldest_since: now,
+        });
+        for &height in request.heights() {
+            pending.heights.insert(height);
+        }
+        assert!(!pending.heights.is_empty());
+    }
+
+    fn on_block(slot: &mut Option<Self>, height: u64, now: SimTime) {
+        let Some(pending) = slot.as_mut() else {
+            return;
+        };
+        assert!(!pending.heights.is_empty());
+        let was_oldest = pending.heights.first().copied() == Some(height);
+        if pending.heights.remove(&height) {
+            if pending.heights.is_empty() {
+                *slot = None;
+            } else if was_oldest {
+                pending.oldest_since = now;
+            }
+        }
+    }
+
+    fn oldest_since(&self) -> SimTime {
+        assert!(!self.heights.is_empty());
+        self.oldest_since
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LiveConnection {
     node_index: usize,
     getaddr_sent: Option<SimTime>,
     headers_pending_since: Option<SimTime>,
-    pending_blocks: std::collections::BTreeSet<u64>,
-    blocks_pending_since: Option<SimTime>,
+    pending_blocks: Option<PendingBlocks>,
 }
 
 #[derive(Default)]
@@ -962,14 +1002,7 @@ impl<M: PeerManager> Simulation<M> {
                             conn.headers_pending_since = None;
                         }
                         SimMessage::Block { height } => {
-                            let was_oldest = conn.pending_blocks.first().copied() == Some(height);
-                            if conn.pending_blocks.remove(&height) {
-                                if conn.pending_blocks.is_empty() {
-                                    conn.blocks_pending_since = None;
-                                } else if was_oldest {
-                                    conn.blocks_pending_since = Some(self.now);
-                                }
-                            }
+                            PendingBlocks::on_block(&mut conn.pending_blocks, height, self.now);
                         }
                         SimMessage::GetHeaders { .. }
                         | SimMessage::GetData(_)
@@ -1193,8 +1226,7 @@ impl<M: PeerManager> Simulation<M> {
                 node_index,
                 getaddr_sent: None,
                 headers_pending_since: None,
-                pending_blocks: std::collections::BTreeSet::new(),
-                blocks_pending_since: None,
+                pending_blocks: None,
             },
         );
         assert!(previous.is_none());
@@ -1309,6 +1341,8 @@ impl<M: PeerManager> Simulation<M> {
         chain_height: u64,
         request: BlockRequest,
     ) -> Result<(), SimError> {
+        assert!(self.connections.contains_key(&peer));
+        assert!(!request.heights().is_empty());
         for &height in request.heights() {
             if height <= chain_height {
                 self.reply_to_manager(peer, SimMessage::Block { height })?;
@@ -1408,11 +1442,7 @@ impl<M: PeerManager> Simulation<M> {
                             conn.headers_pending_since.get_or_insert(self.now);
                         }
                         SimMessage::GetData(request) => {
-                            for &height in request.heights() {
-                                conn.pending_blocks.insert(height);
-                            }
-                            assert!(!conn.pending_blocks.is_empty());
-                            conn.blocks_pending_since.get_or_insert(self.now);
+                            PendingBlocks::record(&mut conn.pending_blocks, request, self.now);
                         }
                         SimMessage::Headers { .. }
                         | SimMessage::Block { .. }
@@ -1573,8 +1603,8 @@ impl<M: PeerManager> Simulation<M> {
                     }));
                 }
             }
-            if let Some(since) = conn.blocks_pending_since {
-                assert!(!conn.pending_blocks.is_empty());
+            if let Some(pending) = &conn.pending_blocks {
+                let since = pending.oldest_since();
                 assert!(since <= self.now);
                 let stalled_for = self.now.saturating_sub(since);
                 if stalled_for > block_stall_limit {
@@ -1797,6 +1827,23 @@ enum StallDisconnect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum SimAcceptOutcome {
+    Ignored,
+    Buffered,
+    Connected {
+        new_connected: u64,
+        peers: Vec<PeerId>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SimCandidateTier {
+    AtTip,
+    Unknown,
+    Behind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SimBlockDownloader {
     window: Option<SimDownloadWindow>,
     stalling_timeout: SimDuration,
@@ -1821,9 +1868,13 @@ impl SimBlockDownloader {
         assert!(self.stalling_timeout >= BLOCK_STALLING_TIMEOUT_DEFAULT);
         assert!(self.stalling_timeout <= BLOCK_STALLING_TIMEOUT_MAX);
         assert!(self.block_timeout.as_millis() > 0);
+        let window_limit = connected_height
+            .saturating_add(u64::try_from(BLOCK_DOWNLOAD_WINDOW).expect("window size fits in u64"));
         assert!(self.released_heights.len() <= BLOCK_DOWNLOAD_WINDOW);
         for &height in &self.released_heights {
             assert!(height > connected_height);
+            assert!(height <= window_limit);
+            assert!(!self.is_slot_occupied(connected_height, height));
         }
         let Some(window) = &self.window else {
             return;
@@ -1897,6 +1948,15 @@ impl SimBlockDownloader {
         }
     }
 
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_peers_tracked(&self, sync: &std::collections::BTreeMap<PeerId, SimPeerSync>) {
+        if let Some(window) = &self.window {
+            for peer in window.peers.keys() {
+                assert!(sync.contains_key(peer));
+            }
+        }
+    }
+
     fn peer_in_flight_count(&self, peer: PeerId) -> usize {
         let count = self
             .window
@@ -1944,9 +2004,9 @@ impl SimBlockDownloader {
             return Vec::new();
         }
 
-        let has_tip_or_unknown = candidates
-            .iter()
-            .any(|candidate| sim_candidate_tier(*candidate, tip_height) < 2);
+        let has_tip_or_unknown = candidates.iter().any(|candidate| {
+            sim_candidate_tier(*candidate, tip_height) != SimCandidateTier::Behind
+        });
 
         let mut ordered = candidates.to_vec();
         ordered.sort_by_key(|candidate| {
@@ -2009,18 +2069,20 @@ impl SimBlockDownloader {
         peer: PeerId,
         height: u64,
         now: SimTime,
-    ) -> Option<(u64, Vec<PeerId>)> {
+    ) -> SimAcceptOutcome {
         self.assert_invariants(connected_height);
         let expected = connected_height.saturating_add(1);
         if height < expected {
-            return None;
+            return SimAcceptOutcome::Ignored;
         }
-        let offset = usize::try_from(height - expected).ok()?;
+        let Ok(offset) = usize::try_from(height - expected) else {
+            return SimAcceptOutcome::Ignored;
+        };
         let matches_slot = self.window.as_ref().is_some_and(|window| {
             window.slots.get(offset) == Some(&SimWindowSlot::InFlight { peer })
         });
         if !matches_slot {
-            return None;
+            return SimAcceptOutcome::Ignored;
         }
 
         self.clear_peer_in_flight_height(peer, height, now);
@@ -2029,7 +2091,7 @@ impl SimBlockDownloader {
             window.slots[offset] = SimWindowSlot::Buffered { peer };
             window.buffered_count += 1;
             self.assert_invariants(connected_height);
-            return None;
+            return SimAcceptOutcome::Buffered;
         }
 
         assert_eq!(height, expected);
@@ -2038,14 +2100,17 @@ impl SimBlockDownloader {
             let oldest = window.slots.pop_front().expect("oldest slot present");
             assert_eq!(oldest, SimWindowSlot::InFlight { peer });
             let mut connected_peers = vec![peer];
-            while matches!(window.slots.front(), Some(SimWindowSlot::Buffered { .. })) {
-                let slot = window.slots.pop_front().expect("buffered slot present");
-                let SimWindowSlot::Buffered {
-                    peer: buffered_peer,
-                } = slot
-                else {
-                    unreachable!("drained slot must be buffered");
-                };
+            while let Some(&SimWindowSlot::Buffered {
+                peer: buffered_peer,
+            }) = window.slots.front()
+            {
+                let popped = window.slots.pop_front();
+                assert_eq!(
+                    popped,
+                    Some(SimWindowSlot::Buffered {
+                        peer: buffered_peer,
+                    })
+                );
                 assert!(window.buffered_count >= 1);
                 window.buffered_count -= 1;
                 connected_peers.push(buffered_peer);
@@ -2070,7 +2135,10 @@ impl SimBlockDownloader {
                 ));
         }
         self.assert_invariants(new_connected);
-        Some((new_connected, connected_peers))
+        SimAcceptOutcome::Connected {
+            new_connected,
+            peers: connected_peers,
+        }
     }
 
     fn remove_peer(&mut self, peer: PeerId, connected_height: u64) {
@@ -2305,11 +2373,11 @@ impl SimBlockDownloader {
     }
 }
 
-fn sim_candidate_tier(candidate: SimDownloadCandidate, tip_height: u64) -> u8 {
+fn sim_candidate_tier(candidate: SimDownloadCandidate, tip_height: u64) -> SimCandidateTier {
     match candidate.best_height {
-        Some(best) if best >= tip_height => 0,
-        None => 1,
-        Some(_) => 2,
+        Some(best) if best >= tip_height => SimCandidateTier::AtTip,
+        None => SimCandidateTier::Unknown,
+        Some(_) => SimCandidateTier::Behind,
     }
 }
 
@@ -2523,6 +2591,8 @@ impl SimPeerManager {
             rng,
             pm_actions,
         );
+        assert!(self.inner.peer(peer).is_none());
+        assert_eq!(self.downloader.peer_in_flight_count(peer), 0);
         actions.push(PeerAction::Disconnect { peer });
     }
 
@@ -2628,46 +2698,45 @@ impl PeerManager for SimPeerManager {
                             );
                             self.translate_actions(&pm_actions, actions);
                             self.assign_blocks(None, now, actions);
-                            self.downloader.assert_invariants(self.connected_height);
-                            assert!(self.connected_height <= self.headers_tip_height);
-                            assert_eq!(self.sync.len(), self.inner.slot_counts().total());
-                            assert!(
-                                actions.len().saturating_sub(start_actions) <= ACTIONS_PER_STEP_MAX
-                            );
-                            return;
-                        }
-                        sync.headers_requested_at = None;
-                        let preferred = if count > 0 {
-                            sync.best_height = Some(
-                                sync.best_height
-                                    .map_or(tip_height, |prev| prev.max(tip_height)),
-                            );
-                            self.headers_tip_height = self.headers_tip_height.max(tip_height);
-                            if count == HEADERS_PER_MESSAGE_MAX {
-                                sync.headers_requested_at = Some(now);
-                                actions.push(PeerAction::Send {
-                                    peer,
-                                    message: SimMessage::GetHeaders {
-                                        from_height: self.headers_tip_height,
-                                    },
-                                });
-                            }
-                            Some(peer)
                         } else {
-                            None
-                        };
-                        self.assign_blocks(preferred, now, actions);
+                            sync.headers_requested_at = None;
+                            let preferred = if count > 0 {
+                                sync.best_height = Some(
+                                    sync.best_height
+                                        .map_or(tip_height, |prev| prev.max(tip_height)),
+                                );
+                                self.headers_tip_height = self.headers_tip_height.max(tip_height);
+                                if count == HEADERS_PER_MESSAGE_MAX {
+                                    sync.headers_requested_at = Some(now);
+                                    actions.push(PeerAction::Send {
+                                        peer,
+                                        message: SimMessage::GetHeaders {
+                                            from_height: self.headers_tip_height,
+                                        },
+                                    });
+                                }
+                                Some(peer)
+                            } else {
+                                None
+                            };
+                            self.assign_blocks(preferred, now, actions);
+                        }
                     }
-                    SimMessage::Block { height } => {
-                        if let Some((new_connected, connected_peers)) =
-                            self.downloader.accept_block(
-                                self.connected_height,
-                                self.headers_tip_height,
-                                peer,
-                                height,
-                                now,
-                            )
-                        {
+                    SimMessage::Block { height } => match self.downloader.accept_block(
+                        self.connected_height,
+                        self.headers_tip_height,
+                        peer,
+                        height,
+                        now,
+                    ) {
+                        SimAcceptOutcome::Ignored => {}
+                        SimAcceptOutcome::Buffered => {
+                            self.assign_blocks(Some(peer), now, actions);
+                        }
+                        SimAcceptOutcome::Connected {
+                            new_connected,
+                            peers: connected_peers,
+                        } => {
                             assert!(new_connected > self.connected_height);
                             assert!(new_connected <= self.headers_tip_height);
                             self.connected_height = new_connected;
@@ -2682,9 +2751,9 @@ impl PeerManager for SimPeerManager {
                                 );
                             }
                             self.translate_actions(&pm_actions, actions);
+                            self.assign_blocks(Some(peer), now, actions);
                         }
-                        self.assign_blocks(Some(peer), now, actions);
-                    }
+                    },
                     SimMessage::Ping(nonce) => {
                         actions.push(PeerAction::Send {
                             peer,
@@ -2732,9 +2801,7 @@ impl PeerManager for SimPeerManager {
 
                 let block_disconnects = self.downloader.tick(now, self.connected_height);
                 for (peer, reason) in block_disconnects {
-                    if !self.sync.contains_key(&peer) {
-                        continue;
-                    }
+                    assert!(self.sync.contains_key(&peer));
                     #[cfg(test)]
                     match reason {
                         StallDisconnect::WindowStall(_) => {
@@ -2803,8 +2870,6 @@ impl PeerManager for SimPeerManager {
                     actions.push(PeerAction::Send { peer, message });
                 }
 
-                self.assign_blocks(None, now, actions);
-
                 self.inner.handle(
                     crate::peer_manager::PeerEvent::Tick {
                         now_secs: now.as_secs(),
@@ -2813,6 +2878,7 @@ impl PeerManager for SimPeerManager {
                     &mut pm_actions,
                 );
                 self.translate_actions(&pm_actions, actions);
+                self.assign_blocks(None, now, actions);
 
                 #[cfg(test)]
                 if let Some(feeler) = self.feeler.as_mut()
@@ -2841,6 +2907,7 @@ impl PeerManager for SimPeerManager {
             }
         }
         self.downloader.assert_invariants(self.connected_height);
+        self.downloader.assert_peers_tracked(&self.sync);
         assert!(self.connected_height <= self.headers_tip_height);
         assert_eq!(self.sync.len(), self.inner.slot_counts().total());
         assert!(actions.len().saturating_sub(start_actions) <= ACTIONS_PER_STEP_MAX);
@@ -7872,6 +7939,7 @@ mod tests {
             &mut rng,
             &mut actions,
         );
+        assert!(actions.is_empty());
         assert_eq!(mgr.snapshot().best_tip_height, 0);
         for height in [1_u64, 3, 4] {
             actions.clear();
@@ -8635,7 +8703,7 @@ mod tests {
                     for &height in req.heights() {
                         progressed = true;
                         let out = stall_dl.accept_block(0, tip, peer, height, t0);
-                        assert!(out.is_none());
+                        assert_eq!(out, super::SimAcceptOutcome::Buffered);
                     }
                 }
             }
@@ -8644,6 +8712,18 @@ mod tests {
             }
             reqs = stall_dl.assign_blocks(0, tip, &stall_candidates, Some(p_low), t0);
         }
+        assert_eq!(
+            stall_dl.accept_block(0, tip, p_low, 0, t0),
+            super::SimAcceptOutcome::Ignored
+        );
+        assert_eq!(
+            stall_dl.accept_block(0, tip, p_tip, 1, t0),
+            super::SimAcceptOutcome::Ignored
+        );
+        assert_eq!(
+            stall_dl.accept_block(0, tip, p_low, tip + 1, t0),
+            super::SimAcceptOutcome::Ignored
+        );
         stall_dl.remove_peer(p_bystander, 0);
         let disconnected =
             stall_dl.tick(t0.saturating_add(super::BLOCK_STALLING_TIMEOUT_DEFAULT), 0);
