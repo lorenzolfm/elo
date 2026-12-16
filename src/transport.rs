@@ -798,14 +798,29 @@ impl V2Transport {
     }
 
     pub(crate) fn next_message(&mut self) -> Result<Option<Message>, Error> {
+        while self.has_unread() {
+            if let Some(message) = self.feed_unread_step()? {
+                return Ok(Some(message));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn has_unread(&self) -> bool {
+        matches!(self.unread, Unread::Buffered { .. })
+    }
+
+    pub(crate) fn feed_unread_step(&mut self) -> Result<Option<Message>, Error> {
         let Unread::Buffered { bytes, pos } = &mut self.unread else {
-            return Ok(None);
+            unreachable!("buffered step requires unread data");
         };
         assert!(*pos < bytes.len());
-        let mut slice = &bytes[*pos..];
+        let remaining = &bytes[*pos..];
+        let mut slice = &remaining[..self.packet.next_read_len().min(remaining.len())];
         let start_len = slice.len();
         let result = feed_app(&mut self.cipher, &mut self.packet, self.limit, &mut slice);
         let consumed = start_len - slice.len();
+        assert!(consumed > 0);
         *pos += consumed;
         if *pos == bytes.len() {
             self.unread = Unread::Empty;

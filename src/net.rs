@@ -1399,7 +1399,6 @@ struct PeerSocket {
     framing: Framing,
     traffic: PeerTraffic,
     in_progress_permit: Option<ReceivePermit>,
-    pending_v2_message: Option<crate::transport::Message>,
 }
 
 impl PeerSocket {
@@ -1412,7 +1411,6 @@ impl PeerSocket {
             },
             traffic: PeerTraffic::default(),
             in_progress_permit: None,
-            pending_v2_message: None,
         }
     }
 
@@ -1425,7 +1423,6 @@ impl PeerSocket {
             framing: Framing::V2(transport),
             traffic: PeerTraffic::default(),
             in_progress_permit: None,
-            pending_v2_message: None,
         }
     }
 
@@ -1600,60 +1597,40 @@ impl PeerSocket {
             Framing::V2(transport) => {
                 let mut buf = [0u8; V2_READ_BUF_LEN];
                 loop {
-                    if let Some(wire_length) = self
-                        .pending_v2_message
-                        .as_ref()
-                        .map(crate::transport::Message::wire_length)
+                    if let (None, Some(wire_length)) =
+                        (&self.in_progress_permit, transport.pending_wire_length())
                     {
-                        let permit = budget.acquire(wire_length).await;
-                        let Some(message) = self.pending_v2_message.take() else {
-                            unreachable!("pending v2 message present");
-                        };
-                        assert_eq!(permit.bytes(), message.wire_length());
-                        break (message, permit);
+                        self.in_progress_permit = Some(budget.acquire(wire_length).await);
                     }
-                    if let Some(message) = transport.next_message().map_err(|error| {
-                        self.in_progress_permit = None;
-                        ReceiveError::Transport(error)
-                    })? {
-                        if let Some(permit) = self.in_progress_permit.take() {
-                            assert_eq!(permit.bytes(), message.wire_length());
-                            break (message, permit);
-                        }
-                        self.pending_v2_message = Some(message);
-                        continue;
-                    }
-                    if let Some(wire_length) = transport.pending_wire_length() {
-                        if self.in_progress_permit.is_none() {
-                            let permit = budget.acquire(wire_length).await;
-                            self.in_progress_permit = Some(permit);
-                        }
+                    let result = if transport.has_unread() {
+                        transport.feed_unread_step()
                     } else {
-                        self.in_progress_permit = None;
-                    }
-                    let want = transport.next_read_len().min(buf.len());
-                    assert!(want > 0);
-                    let count = self
-                        .stream
-                        .read(&mut buf[..want])
-                        .await
-                        .map_err(ReceiveError::Io)?;
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                    let mut slice = &buf[..count];
-                    if let Some(message) = transport.feed(&mut slice).map_err(|error| {
+                        let want = transport.next_read_len().min(buf.len());
+                        assert!(want > 0);
+                        let count = self
+                            .stream
+                            .read(&mut buf[..want])
+                            .await
+                            .map_err(ReceiveError::Io)?;
+                        if count == 0 {
+                            return Err(ReceiveError::Closed);
+                        }
+                        let mut slice = &buf[..count];
+                        let result = transport.feed(&mut slice);
+                        assert!(slice.is_empty());
+                        result
+                    };
+                    if let Some(message) = result.map_err(|error| {
                         self.in_progress_permit = None;
                         ReceiveError::Transport(error)
                     })? {
-                        assert!(slice.is_empty());
-                        let Some(permit) = self.in_progress_permit.take() else {
-                            unreachable!("v2 payload read holds receive permit");
-                        };
+                        let permit = self
+                            .in_progress_permit
+                            .take()
+                            .expect("v2 payload read holds receive permit");
                         assert_eq!(permit.bytes(), message.wire_length());
                         break (message, permit);
                     }
-                    assert!(slice.is_empty());
                     if transport.pending_wire_length().is_none() {
                         self.in_progress_permit = None;
                     }
@@ -2147,6 +2124,7 @@ mod tests {
             crate::chainparams::Network::Regtest,
             transport,
             to_owner,
+            super::ReceiveBudget::new(),
         );
         (cmd_tx, rx, handle)
     }
@@ -3628,6 +3606,66 @@ mod tests {
     }
 
     #[test]
+    fn buffered_v2_packets_wait_for_budget_before_decoding_and_resume_after_cancel() {
+        block_on(async {
+            use crate::bip324::{Bip324Cipher, PacketKind, Role};
+            let network = crate::chainparams::Network::Regtest;
+            let cipher = |role| {
+                Bip324Cipher::from_shared_secret(&[7; crate::bip324::KEY_LEN], network, role)
+            };
+            let mut sender = cipher(Role::Responder);
+            let mut receiver = crate::transport::V2Transport::new(cipher(Role::Initiator));
+            let mut wire = vec![0; crate::bip324::PACKET_EXPANSION];
+            sender
+                .encrypt(&[], &[], PacketKind::Decoy, &mut wire)
+                .unwrap();
+            let mut sender = crate::transport::V2Transport::new(sender);
+            let ping = sender.encode(crate::protocol::PING, &[9; 8]);
+            wire.extend_from_slice(&ping);
+            receiver.push_unread(&wire);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut socket = super::PeerSocket::v2(stream, Box::new(receiver));
+            let budget = super::ReceiveBudget::new();
+            let peer = crate::peer_manager::PeerId::new(1);
+            let peer_budget = budget.register_peer(peer).await;
+            let held = peer_budget
+                .acquire(crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX)
+                .await;
+            tokio::time::pause();
+            let timeout = std::time::Duration::from_secs(1);
+            assert!(
+                tokio::time::timeout(timeout, socket.receive_bounded(&peer_budget))
+                    .await
+                    .is_err()
+            );
+            let super::Framing::V2(transport) = &socket.framing else {
+                unreachable!()
+            };
+            assert_eq!(
+                transport.pending_wire_length(),
+                Some(crate::bip324::PACKET_EXPANSION)
+            );
+            drop(held);
+
+            let (message, permit) =
+                tokio::time::timeout(timeout, socket.receive_bounded(&peer_budget))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(message.msg_type(), crate::protocol::PING);
+            assert_eq!(message.payload(), &[9; 8]);
+            assert_eq!(permit.bytes(), ping.len());
+            assert_eq!(budget.peer_receive_bytes(peer), ping.len());
+            drop(permit);
+            assert_eq!(budget.global_receive_bytes(), 0);
+        });
+    }
+
+    #[test]
     fn receive_budget_enforces_per_peer_byte_and_message_bounds() {
         block_on(async {
             let budget = super::ReceiveBudget::new();
@@ -3656,28 +3694,20 @@ mod tests {
             assert_eq!(budget.peer_receive_bytes(peer_b), frame_4mb);
             assert_eq!(budget.global_receive_bytes(), frame_4mb * 2 + 100);
 
-            let waiter_budget = budget.clone();
             let waiting = tokio::spawn(async move {
-                let mut notified = std::pin::pin!(waiter_budget.notify.notified());
-                notified.as_mut().enable();
-                loop {
-                    if let Some(permit) = waiter_budget.try_acquire(peer_a, frame_4mb) {
-                        return permit;
-                    }
-                    notified.as_mut().await;
-                    notified.set(waiter_budget.notify.notified());
-                    notified.as_mut().enable();
-                }
+                let permit = budget_a.acquire(frame_4mb).await;
+                (budget_a, permit)
             });
             tokio::task::yield_now().await;
             assert!(!waiting.is_finished());
 
             drop(permit_a1);
             drop(permit_a2);
-            let permit_a3 = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
-                .await
-                .unwrap()
-                .unwrap();
+            let (budget_a, permit_a3) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(budget.peer_receive_bytes(peer_a), frame_4mb);
 
             drop(budget_b);
@@ -3730,7 +3760,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(!waiter.is_finished());
 
-            let _ = permits.pop();
+            drop(permits.pop().unwrap());
             let (extra_budget, extra_permit) =
                 tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
                     .await
@@ -3764,9 +3794,6 @@ mod tests {
                     break;
                 }
             }
-            let _ = stream.flush();
-            let mut sink = [0u8; 64];
-            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
         });
 
         block_on(async {
@@ -3828,11 +3855,13 @@ mod tests {
                     .unwrap()
                     .unwrap();
             assert!(matches!(second, super::ConnToOwner::Message { .. }));
-            drop(second);
 
             handle.abort();
-            let _ = handle.await;
+            assert!(handle.await.unwrap_err().is_cancelled());
             drop(to_owner_rx);
+            assert_eq!(budget.tracked_peers(), 1);
+            assert_eq!(budget.global_receive_bytes(), expected_wire);
+            drop(second);
             assert_eq!(budget.global_receive_bytes(), 0);
             assert_eq!(budget.tracked_peers(), 0);
         });
