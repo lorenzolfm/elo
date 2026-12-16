@@ -734,11 +734,12 @@ fn candidate_tier(
     has_tier0: bool,
     has_tier1: bool,
 ) -> Option<u8> {
+    assert!(slot_height > connected_height);
     if candidate.best_work >= Some(tip_work) {
         Some(0)
     } else if candidate
         .best_height
-        .is_some_and(|height| height >= slot_height && height > connected_height)
+        .is_some_and(|height| height >= slot_height)
     {
         Some(1)
     } else if !has_tier0 && !has_tier1 && candidate.best_height.is_none() {
@@ -1192,5 +1193,502 @@ mod tests {
         }];
         let _ = scheduler.assign(&chain, &only_tier2, now);
         assert_eq!(scheduler.peer_in_flight_heights(p_tier2), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn delivery_stats_prune_window_and_penalty_boundaries() {
+        let t0 = std::time::Instant::now();
+        let mut stats = super::PeerDeliveryStats::default();
+        assert_eq!(stats.recent_deliveries(t0), 0);
+        assert!(!stats.is_penalized(t0));
+
+        stats.record_delivery(t0);
+        assert_eq!(stats.recent_deliveries(t0), 1);
+        stats.record_delivery(t0 + std::time::Duration::from_secs(1));
+        assert_eq!(
+            stats.recent_deliveries(t0 + std::time::Duration::from_secs(1)),
+            2
+        );
+
+        let at_window = t0 + super::DELIVERY_WINDOW;
+        assert_eq!(stats.recent_deliveries(at_window), 2);
+        stats.prune(at_window);
+        assert_eq!(stats.recent.len(), 2);
+
+        let past_window = at_window + std::time::Duration::from_nanos(1);
+        assert_eq!(stats.recent_deliveries(past_window), 1);
+        stats.prune(past_window);
+        assert_eq!(stats.recent.len(), 1);
+
+        let past_both = t0
+            + std::time::Duration::from_secs(1)
+            + super::DELIVERY_WINDOW
+            + std::time::Duration::from_nanos(1);
+        assert_eq!(stats.recent_deliveries(past_both), 0);
+        stats.prune(past_both);
+        assert!(stats.recent.is_empty());
+
+        for i in 0..=super::DELIVERY_SAMPLES_MAX {
+            stats.record_delivery(past_both + std::time::Duration::from_nanos(i as u64));
+        }
+        assert_eq!(stats.recent.len(), super::DELIVERY_SAMPLES_MAX);
+
+        stats.mark_head_stalled(past_both);
+        assert!(stats.is_penalized(past_both));
+        assert!(stats.is_penalized(
+            past_both + super::HEAD_STALL_COOLDOWN - std::time::Duration::from_nanos(1)
+        ));
+        assert!(!stats.is_penalized(past_both + super::HEAD_STALL_COOLDOWN));
+
+        stats.mark_head_stalled(past_both);
+        assert!(stats.is_penalized(past_both));
+        stats.record_delivery(past_both + std::time::Duration::from_secs(1));
+        assert!(!stats.is_penalized(past_both + std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn ranks_candidates_by_delivery_rate_penalized_state_and_measured_rtt() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let blocks = mine_regtest_chain(genesis, 1, 20, 8);
+        extend_chain(&mut chain, &blocks);
+        let tip_work = chain.tip().work();
+
+        let p1 = crate::peer_manager::PeerId::new(1);
+        let p2 = crate::peer_manager::PeerId::new(2);
+        let t0 = std::time::Instant::now();
+
+        let mut scheduler = super::BlockScheduler::new();
+        let candidates_rtt = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(tip_work),
+                best_height: Some(20),
+                ping_time: None,
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: Some(tip_work),
+                best_height: Some(20),
+                ping_time: Some(std::time::Duration::from_millis(50)),
+            },
+        ];
+        let _ = scheduler.assign(&chain, &candidates_rtt, t0);
+        assert_eq!(
+            scheduler.peer_in_flight_count(p2),
+            crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX
+        );
+        assert_eq!(scheduler.peer_in_flight_count(p1), 4);
+
+        let b1 = checked_block(&chain, 1, &blocks[0]);
+        let connected = scheduler
+            .accept_block(&mut chain, p2, b1, t0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(connected.into_parts().0.height().get(), 1);
+        let b2 = checked_block(&chain, 2, &blocks[1]);
+        let connected2 = scheduler
+            .accept_block(&mut chain, p2, b2, t0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(connected2.into_parts().0.height().get(), 2);
+
+        scheduler.release_peer(p1);
+        let same_rtt = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(tip_work),
+                best_height: Some(20),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: Some(tip_work),
+                best_height: Some(20),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+        ];
+        let reqs = scheduler.assign(&chain, &same_rtt, t0);
+        assert!(!reqs.is_empty());
+        assert_eq!(
+            scheduler.peer_in_flight_count(p2),
+            crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX
+        );
+
+        let mut sched2 = super::BlockScheduler::new();
+        let mut chain2 = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let blocks2 = mine_regtest_chain(genesis, 1, 130, 9);
+        extend_chain(&mut chain2, &blocks2);
+        let tip_work2 = chain2.tip().work();
+        let peers_full: Vec<super::PeerCandidate> = (1_u64..=9)
+            .map(|id| super::PeerCandidate {
+                peer: crate::peer_manager::PeerId::new(id),
+                best_work: Some(tip_work2),
+                best_height: Some(130),
+                ping_time: Some(std::time::Duration::from_millis(10 + id)),
+            })
+            .collect();
+        let _ = sched2.assign(&chain2, &peers_full, t0);
+        assert_eq!(
+            sched2.in_flight_count(),
+            crate::p2p_bounds::BLOCKS_DOWNLOAD_WINDOW_MAX
+        );
+        let head_owner = crate::peer_manager::PeerId::new(1);
+        assert!(sched2.peer_in_flight_heights(head_owner).contains(&1));
+
+        let t_stall = t0 + super::BLOCK_HEAD_STALL_TIMEOUT;
+        let outcome = sched2.tick(&chain2, &peers_full, t_stall);
+        assert_eq!(outcome.reassigned_from, Some(head_owner));
+        assert_eq!(sched2.peer_in_flight_count(head_owner), 0);
+
+        let peer9 = crate::peer_manager::PeerId::new(9);
+        let two_peers = vec![peers_full[0], peers_full[8]];
+        let _ = sched2.assign(&chain2, &two_peers, t_stall);
+        assert!(sched2.peer_in_flight_heights(peer9).contains(&1));
+        assert!(!sched2.peer_in_flight_heights(head_owner).contains(&1));
+
+        sched2.release_peer(peer9);
+        let after_cooldown = t_stall + super::HEAD_STALL_COOLDOWN;
+        let _ = sched2.assign(&chain2, &two_peers, after_cooldown);
+        assert!(sched2.peer_in_flight_heights(head_owner).contains(&1));
+    }
+
+    #[test]
+    fn match_block_and_peer_active_stall_check_owner_and_hash() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let blocks = mine_regtest_chain(genesis, 1, 4, 10);
+        extend_chain(&mut chain, &blocks);
+        let tip_work = chain.tip().work();
+
+        let p1 = crate::peer_manager::PeerId::new(1);
+        let p2 = crate::peer_manager::PeerId::new(2);
+        let candidates = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: Some(tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+        ];
+
+        let t0 = std::time::Instant::now();
+        let mut scheduler = super::BlockScheduler::new();
+        let _ = scheduler.assign(&chain, &candidates, t0);
+        assert_eq!(scheduler.peer_in_flight_heights(p1), vec![1, 3]);
+        assert_eq!(scheduler.peer_in_flight_heights(p2), vec![2, 4]);
+        let active: Vec<crate::peer_manager::PeerId> = scheduler.active_peers().collect();
+        assert_eq!(active, vec![p1, p2]);
+
+        assert!(
+            scheduler
+                .match_block(&chain, p1, blocks[0].header)
+                .is_some()
+        );
+        assert!(
+            scheduler
+                .match_block(&chain, p2, blocks[0].header)
+                .is_none()
+        );
+        assert!(
+            scheduler
+                .match_block(&chain, p1, blocks[1].header)
+                .is_none()
+        );
+        assert!(scheduler.match_block(&chain, p1, genesis).is_none());
+
+        assert!(scheduler.peer_active_stall(p1, t0).is_none());
+        let at_warn = t0 + crate::net_processing::BLOCK_STALL_WARN;
+        let tick = scheduler.tick(&chain, &candidates, at_warn);
+        assert_eq!(tick.stalls.len(), 2);
+        let stall_p1 = scheduler.peer_active_stall(p1, at_warn).unwrap();
+        assert_eq!(stall_p1.elapsed(), crate::net_processing::BLOCK_STALL_WARN);
+        assert!(
+            scheduler
+                .peer_active_stall(crate::peer_manager::PeerId::new(99), at_warn)
+                .is_none()
+        );
+
+        scheduler.release_peer(p1);
+        assert_eq!(scheduler.peer_in_flight_heights(p2), vec![2, 4]);
+        assert!(
+            scheduler
+                .match_block(&chain, p1, blocks[0].header)
+                .is_none()
+        );
+        assert!(scheduler.peer_active_stall(p1, at_warn).is_none());
+    }
+
+    #[test]
+    fn next_wake_tracks_warn_timeout_and_head_stall_pressure() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let blocks = mine_regtest_chain(genesis, 1, 130, 11);
+        extend_chain(&mut chain, &blocks);
+        let tip_work = chain.tip().work();
+
+        let p1 = crate::peer_manager::PeerId::new(1);
+        let p2 = crate::peer_manager::PeerId::new(2);
+        let t0 = std::time::Instant::now();
+
+        let mut scheduler = super::BlockScheduler::new();
+        assert_eq!(scheduler.next_wake(&chain, &[]), None);
+
+        let one_peer = vec![super::PeerCandidate {
+            peer: p1,
+            best_work: Some(tip_work),
+            best_height: Some(130),
+            ping_time: Some(std::time::Duration::from_millis(20)),
+        }];
+        let _ = scheduler.assign(&chain, &one_peer, t0);
+        assert_eq!(
+            scheduler.next_wake(&chain, &one_peer),
+            Some(t0 + crate::net_processing::BLOCK_STALL_WARN)
+        );
+
+        let at_warn = t0 + crate::net_processing::BLOCK_STALL_WARN;
+        let _ = scheduler.tick(&chain, &one_peer, at_warn);
+        assert_eq!(
+            scheduler.next_wake(&chain, &one_peer),
+            Some(t0 + crate::net_processing::BLOCK_TIMEOUT)
+        );
+
+        let mut sched2 = super::BlockScheduler::new();
+        let mut small_chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        extend_chain(&mut small_chain, &blocks[..4]);
+        let small_tip_work = small_chain.tip().work();
+        let two_peers = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(small_tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: Some(small_tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+        ];
+        let _ = sched2.assign(&small_chain, &two_peers, t0);
+        assert_eq!(
+            sched2.next_wake(&small_chain, &two_peers),
+            Some(t0 + crate::net_processing::BLOCK_STALL_WARN)
+        );
+
+        let b2 = checked_block(&small_chain, 2, &blocks[1]);
+        assert!(
+            sched2
+                .accept_block(&mut small_chain, p2, b2, t0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sched2.next_wake(&small_chain, &two_peers),
+            Some(t0 + super::BLOCK_HEAD_STALL_TIMEOUT)
+        );
+        assert_eq!(
+            sched2.next_wake(&small_chain, &[two_peers[0]]),
+            Some(t0 + crate::net_processing::BLOCK_STALL_WARN)
+        );
+
+        let mut sched3 = super::BlockScheduler::new();
+        let nine_peers: Vec<super::PeerCandidate> = (1_u64..=9)
+            .map(|id| super::PeerCandidate {
+                peer: crate::peer_manager::PeerId::new(id),
+                best_work: Some(tip_work),
+                best_height: Some(130),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            })
+            .collect();
+        let _ = sched3.assign(&chain, &nine_peers[..8], t0);
+        assert_eq!(sched3.buffered_count(), 0);
+        assert_eq!(
+            sched3.next_wake(&chain, &nine_peers),
+            Some(t0 + super::BLOCK_HEAD_STALL_TIMEOUT)
+        );
+        assert_eq!(
+            sched3.next_wake(&chain, &nine_peers[..8]),
+            Some(t0 + crate::net_processing::BLOCK_STALL_WARN)
+        );
+    }
+
+    #[test]
+    fn has_alternative_candidate_and_assign_tier_boundaries() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let blocks = mine_regtest_chain(genesis, 1, 4, 12);
+        extend_chain(&mut chain, &blocks);
+        let tip_work = chain.tip().work();
+
+        let p1 = crate::peer_manager::PeerId::new(1);
+        let p2 = crate::peer_manager::PeerId::new(2);
+        let t0 = std::time::Instant::now();
+
+        let mut scheduler = super::BlockScheduler::new();
+        let full_cands = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: Some(tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+        ];
+        let _ = scheduler.assign(&chain, &full_cands, t0);
+        let b1 = checked_block(&chain, 1, &blocks[0]);
+        assert!(
+            scheduler
+                .accept_block(&mut chain, p1, b1, t0)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(chain.connected_height(), 1);
+
+        scheduler.clear();
+        let stale_and_unknown = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: None,
+                best_height: Some(1),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+        ];
+        let _ = scheduler.assign(&chain, &stale_and_unknown, t0);
+        assert_eq!(scheduler.peer_in_flight_heights(p2), vec![2, 3, 4]);
+        assert_eq!(scheduler.peer_in_flight_count(p1), 0);
+
+        let p3 = crate::peer_manager::PeerId::new(3);
+        let stale_and_two_unknown = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: None,
+                best_height: Some(1),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+            super::PeerCandidate {
+                peer: p3,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(30)),
+            },
+        ];
+        assert!(scheduler.has_alternative_candidate(&chain, &stale_and_two_unknown, p2, 2));
+
+        let with_tier0_and_unknown = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(tip_work),
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            },
+            super::PeerCandidate {
+                peer: p3,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(30)),
+            },
+        ];
+        assert!(!scheduler.has_alternative_candidate(&chain, &with_tier0_and_unknown, p1, 2));
+        assert!(scheduler.has_alternative_candidate(&chain, &with_tier0_and_unknown, p3, 2));
+    }
+
+    #[test]
+    fn tick_handles_direct_timeout_multi_slot_warn_and_reorg_above_zero() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let blocks = mine_regtest_chain(genesis, 1, 6, 13);
+        extend_chain(&mut chain, &blocks);
+        let tip_work = chain.tip().work();
+
+        let p1 = crate::peer_manager::PeerId::new(1);
+        let p2 = crate::peer_manager::PeerId::new(2);
+        let cands = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: Some(tip_work),
+                best_height: Some(6),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: Some(tip_work),
+                best_height: Some(6),
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+        ];
+
+        let t0 = std::time::Instant::now();
+        let mut scheduler = super::BlockScheduler::new();
+        let _ = scheduler.assign(&chain, &cands, t0);
+
+        let before_head_stall =
+            t0 + super::BLOCK_HEAD_STALL_TIMEOUT - std::time::Duration::from_secs(1);
+        assert!(
+            scheduler
+                .tick(&chain, &cands, before_head_stall)
+                .reassigned_from
+                .is_none()
+        );
+
+        let direct_timeout =
+            scheduler.tick(&chain, &cands, t0 + crate::net_processing::BLOCK_TIMEOUT);
+        assert_eq!(direct_timeout.timed_out_peers, vec![p1, p2]);
+        assert!(direct_timeout.stalls.is_empty());
+        assert!(direct_timeout.reassigned_from.is_none());
+
+        scheduler.clear();
+        let _ = scheduler.assign(&chain, &[cands[0]], t0);
+        let b1 = checked_block(&chain, 1, &blocks[0]);
+        assert!(
+            scheduler
+                .accept_block(&mut chain, p1, b1, t0)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(chain.connected_height(), 1);
+
+        let t1 = t0 + std::time::Duration::from_secs(10);
+        scheduler.reorg(3, 1);
+        assert_eq!(scheduler.peer_in_flight_heights(p1), vec![2, 3]);
+        let _ = scheduler.assign(&chain, &[cands[0]], t1);
+        assert_eq!(scheduler.peer_in_flight_heights(p1), vec![2, 3, 4, 5, 6]);
+
+        let warn1 = scheduler.tick(
+            &chain,
+            &[cands[0]],
+            t0 + crate::net_processing::BLOCK_STALL_WARN,
+        );
+        assert_eq!(warn1.stalls.len(), 1);
+        let warn2 = scheduler.tick(
+            &chain,
+            &[cands[0]],
+            t1 + crate::net_processing::BLOCK_STALL_WARN,
+        );
+        assert!(warn2.stalls.is_empty());
     }
 }

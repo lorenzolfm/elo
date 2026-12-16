@@ -9504,4 +9504,101 @@ mod tests {
         };
         assert!(lw_synced2.low_work_download(&low_work_chain_tall).is_some());
     }
+
+    #[test]
+    fn best_height_after_and_synced_state_readiness() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let all_headers = crate::fixtures::headers_on_genesis(7);
+        let headers = &all_headers[..5];
+        let extra = &all_headers[5..];
+        let batch = crate::fixtures::headers_batch(headers);
+        let clock = u64::from(headers.last().unwrap().time);
+        chain.extend(batch, clock).unwrap();
+        let tip = chain.tip();
+        assert_eq!(tip.height(), 5);
+
+        assert_eq!(
+            super::best_height_after(None, Some(tip.hash()), tip),
+            Some(5)
+        );
+        assert_eq!(
+            super::best_height_after(Some(3), Some(tip.hash()), tip),
+            Some(5)
+        );
+        assert_eq!(
+            super::best_height_after(Some(10), Some(tip.hash()), tip),
+            Some(10)
+        );
+        assert_eq!(super::best_height_after(None, None, tip), None);
+        assert_eq!(
+            super::best_height_after(Some(2), Some(genesis.hash()), tip),
+            Some(2)
+        );
+
+        let start = std::time::Instant::now();
+        let work_min = crate::pow::Work::from_be_bytes([0u8; 32]);
+        let syncing = super::SyncingState::new(
+            &chain,
+            work_min,
+            crate::headerssync::Salt::new([7, 8], 0),
+            0,
+        );
+        let (syncing, _, _) = syncing.tick(&chain, start, 1).unwrap();
+        let empty = headers_payload_message(&[0]);
+        let mut blocks = super::Blocks::new();
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(synced, _)) = syncing
+            .receive_step(&mut chain, Some(&mut blocks), &empty, clock, start)
+            .unwrap()
+        else {
+            panic!("expected Synced");
+        };
+        assert_eq!(synced.best_height(), None);
+        assert!(synced.is_ready_for_blocks());
+
+        let extra_clock = u64::from(extra.last().unwrap().time);
+        let mut extra_payload = Vec::new();
+        extra_payload
+            .extend_from_slice(crate::serialize::encode_compact_size(extra.len()).as_slice());
+        for h in extra {
+            crate::serialize::Encode::encode(h, &mut extra_payload);
+            extra_payload.push(0);
+        }
+        let ann = headers_payload_message(&extra_payload);
+        let super::SyncedStateStep::Done(synced, _) = synced
+            .receive_step(&mut chain, &mut blocks, false, &ann, extra_clock, start)
+            .unwrap()
+        else {
+            panic!("expected synced after announcement");
+        };
+        assert_eq!(synced.best_height(), Some(7));
+        assert!(synced.is_ready_for_blocks());
+
+        let fork_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0xbb; 32],
+            time: genesis.time + 2,
+            ..genesis
+        });
+        let mut fork_payload = Vec::new();
+        fork_payload.extend_from_slice(crate::serialize::encode_compact_size(1).as_slice());
+        crate::serialize::Encode::encode(&fork_header, &mut fork_payload);
+        fork_payload.push(0);
+        let fork_ann = headers_payload_message(&fork_payload);
+        let super::SyncedStateStep::Done(not_ready, _) = synced
+            .receive_step(
+                &mut chain,
+                &mut blocks,
+                false,
+                &fork_ann,
+                extra_clock,
+                start,
+            )
+            .unwrap()
+        else {
+            panic!("expected post-sync state");
+        };
+        assert!(!not_ready.is_ready_for_blocks());
+    }
 }

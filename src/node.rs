@@ -1620,7 +1620,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     );
                     assert!(actions.is_empty());
                 }
-                let mut schedule_needed = chain_tip_changed;
                 match outcome {
                     PeerMessageOutcome::None | PeerMessageOutcome::SyncProgress(_) => {}
                     PeerMessageOutcome::Pong(nonce) => {
@@ -1647,7 +1646,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             tip: &tip,
                         })
                         .map_err(RunStop::Stdout)?;
-                        schedule_needed = true;
                     }
                     PeerMessageOutcome::Tip(tip) => {
                         if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&peer_id) {
@@ -1663,7 +1661,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             })
                             .map_err(RunStop::Stdout)?;
                         }
-                        schedule_needed = true;
                     }
                     PeerMessageOutcome::Blocks(blocks) => {
                         let (first, rest) = blocks.into_parts();
@@ -1684,11 +1681,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 .map_err(RunStop::Stdout)?;
                             }
                         }
-                        schedule_needed = true;
                     }
-                }
-                if msg_type == crate::protocol::BLOCK {
-                    schedule_needed = true;
                 }
 
                 let mut any_dropped = false;
@@ -1717,7 +1710,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         }
                     }
                 }
-                if schedule_needed && self.schedule_blocks(on_log)? == PeerTickOutcome::Dropped {
+                if self.schedule_blocks(on_log)? == PeerTickOutcome::Dropped {
                     any_dropped = true;
                 }
                 if any_dropped {
@@ -1849,9 +1842,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
 
         for peer_id in tick_outcome.timed_out_peers {
-            if !self.connected.contains_key(&peer_id) {
-                continue;
-            }
+            assert!(self.connected.contains_key(&peer_id));
             let error = crate::net::RunError::from(crate::net_processing::PeerError::BlockTimeout);
             if let Some(violation) = crate::misbehavior::Violation::of_run(&error) {
                 let mut actions = Vec::new();
@@ -1933,24 +1924,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     }
                 }
             }
-            let now_tokio = tokio::time::Instant::now();
-            let due_synced: Vec<crate::peer_manager::PeerId> = self
+            let unticked_synced: Vec<crate::peer_manager::PeerId> = self
                 .connected
                 .iter()
                 .filter_map(|(&id, session)| match &session.sync {
-                    PeerSync::Synced(synced)
-                        if !synced.is_ready_for_blocks()
-                            || session.meta.wake.is_none_or(|wake| wake <= now_tokio) =>
-                    {
-                        Some(id)
-                    }
+                    PeerSync::Synced(_) if session.meta.wake.is_none() => Some(id),
                     PeerSync::Waiting(_) | PeerSync::Syncing(_) | PeerSync::Synced(_) => None,
                 })
                 .collect();
-            for peer_id in due_synced {
-                if self.tick_peer_once(peer_id, on_log)? == PeerTickOutcome::Dropped {
-                    dropped_in_pass = true;
-                }
+            for peer_id in unticked_synced {
+                let _ = self.tick_peer_once(peer_id, on_log)?;
             }
             if self.schedule_blocks(on_log)? == PeerTickOutcome::Dropped {
                 dropped_in_pass = true;
@@ -6834,6 +6817,56 @@ mod tests {
             assert_eq!(node.chain.connected_height(), 10);
             assert_eq!(node.block_scheduler.in_flight_count(), 0);
             assert_eq!(node.block_scheduler.buffered_count(), 0);
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn schedule_blocks_warns_and_drops_timed_out_peer() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let blocks = mine_regtest_chain(genesis, 1, 2, 307);
+            let (mut node, peers) = setup_multi_peer_node(&blocks, 1);
+            let peer_a = peers[0].0;
+            let mut logs: Vec<String> = Vec::new();
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                let mut line = Vec::new();
+                event.write(&mut line)?;
+                logs.push(String::from_utf8(line).unwrap());
+                Ok(())
+            };
+
+            assert_eq!(
+                node.schedule_blocks(&mut on_log).unwrap(),
+                super::PeerTickOutcome::Active
+            );
+            assert_eq!(
+                node.block_scheduler.peer_in_flight_heights(peer_a),
+                vec![1, 2]
+            );
+
+            tokio::time::advance(crate::net_processing::BLOCK_STALL_WARN).await;
+            assert_eq!(
+                node.schedule_blocks(&mut on_log).unwrap(),
+                super::PeerTickOutcome::Active
+            );
+
+            tokio::time::advance(
+                crate::net_processing::BLOCK_TIMEOUT - crate::net_processing::BLOCK_STALL_WARN,
+            )
+            .await;
+            assert_eq!(
+                node.schedule_blocks(&mut on_log).unwrap(),
+                super::PeerTickOutcome::Dropped
+            );
+            assert!(logs.iter().any(|line| line.contains("event=stall")));
+            assert!(!node.connected.contains_key(&peer_a));
+            assert_eq!(node.block_scheduler.in_flight_count(), 0);
             node.drain_background().await;
         });
     }
