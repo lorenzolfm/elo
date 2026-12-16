@@ -28,6 +28,10 @@ impl ReconnectBackoff {
             PeerEnd::Handshake(_) => {}
             PeerEnd::Run(_) | PeerEnd::Disconnect(_) => self.next = RECONNECT_WAIT_MIN,
         }
+        self.next_wait()
+    }
+
+    fn next_wait(&mut self) -> std::time::Duration {
         let wait = self.next;
         assert!(wait >= RECONNECT_WAIT_MIN, "{wait:?}");
         assert!(wait <= RECONNECT_WAIT_MAX, "{wait:?}");
@@ -109,9 +113,14 @@ impl PeerEnd {
         }
     }
 
-    fn disconnect_cause(&self) -> crate::metrics::DisconnectCause {
-        match self {
-            PeerEnd::Handshake(_) => crate::metrics::DisconnectCause::Protocol,
+    fn record_metrics(&self, metrics: &crate::metrics::Metrics) {
+        let cause = match self {
+            PeerEnd::Handshake(error) => {
+                if crate::misbehavior::Violation::of_handshake(error).is_some() {
+                    metrics.record_peer_misbehavior();
+                }
+                return;
+            }
             PeerEnd::Run(error) => match error {
                 crate::net::RunError::Closed => crate::metrics::DisconnectCause::Remote,
                 crate::net::RunError::SendTimeout | crate::net::RunError::Io(_) => {
@@ -120,7 +129,8 @@ impl PeerEnd {
                 crate::net::RunError::Evicted => crate::metrics::DisconnectCause::StaleTipEviction,
                 crate::net::RunError::Storage(_) => crate::metrics::DisconnectCause::Storage,
                 crate::net::RunError::NetProcessing(
-                    crate::net_processing::PeerError::BlockStallTimeout(_),
+                    crate::net_processing::PeerError::BlockTimeout
+                    | crate::net_processing::PeerError::BlockStallTimeout(_),
                 ) => crate::metrics::DisconnectCause::BlockStall,
                 crate::net::RunError::Transport(_)
                 | crate::net::RunError::NetProcessing(_)
@@ -160,7 +170,8 @@ impl PeerEnd {
                     crate::metrics::DisconnectCause::Misbehavior
                 }
             },
-        }
+        };
+        metrics.record_peer_disconnect(cause);
     }
 }
 
@@ -776,14 +787,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     fn refresh_metrics(&self, now: std::time::Instant) {
         let state = self.aggregate_peer_state();
         self.metrics.set_peer_state(state);
-        let counts = self.peer_manager.slot_counts();
         self.metrics
             .set_peer_pool(crate::metrics::PeerPoolSnapshot {
-                outbound_full: counts.full_outbound,
-                block_relay_only: counts.block_relay_only,
-                feeler: 0,
-                manual: counts.manual,
-                outbound_groups: self.peer_manager.distinct_automatic_groups(),
+                slots: self.peer_manager.slot_counts(),
                 outbound_asns: self.peer_manager.distinct_automatic_asns(),
                 discouraged: self.peer_manager.discouraged().len(),
             });
@@ -1122,84 +1128,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     self.spawn_dial(destination, role, manual_index, on_log)?;
                 }
                 crate::peer_manager::PeerAction::SendGetAddr { peer } => {
-                    if !self.send_to_peer(peer, crate::net_processing::PeerOutbound::GetAddr) {
-                        self.drop_connected_peer(
-                            peer,
-                            &PeerEnd::Run(crate::net::RunError::Closed),
-                            on_log,
-                        )?;
+                    if let Err(error) =
+                        self.send_to_peer(peer, crate::net_processing::PeerOutbound::GetAddr)
+                    {
+                        self.drop_connected_peer(peer, &PeerEnd::Run(error), on_log)?;
                     }
                 }
                 crate::peer_manager::PeerAction::Disconnect { peer, reason } => {
-                    if self.connected.contains_key(&peer) {
-                        let end = match reason {
-                            crate::peer_manager::DisconnectReason::InvalidAddress => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::InvalidAddress,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::DuplicateAddress => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::DuplicateAddress,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::SlotsFull => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::SlotsFull,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::DuplicateGroup => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::DuplicateGroup,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::Discouraged => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::Discouraged,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::UnconfiguredManual => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::UnconfiguredManual,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::ReservedForManual => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::ReservedForManual,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::ConnectOnlyMode => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::ConnectOnlyMode,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::FeelerComplete => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::FeelerComplete,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::ExtraOutboundEvicted => {
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::ExtraOutboundEvicted,
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::InvalidAddr(error) => {
-                                if crate::misbehavior::Violation::of_addr(error).is_some() {
-                                    self.metrics.record_peer_misbehavior();
-                                }
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::InvalidAddr(error),
-                                )
-                            }
-                            crate::peer_manager::DisconnectReason::Misbehavior(violation) => {
-                                self.metrics.record_peer_misbehavior();
-                                PeerEnd::Disconnect(
-                                    crate::peer_manager::DisconnectReason::Misbehavior(violation),
-                                )
-                            }
-                        };
-                        self.drop_connected_peer(peer, &end, on_log)?;
-                    }
+                    self.drop_connected_peer(peer, &PeerEnd::Disconnect(reason), on_log)?;
                 }
             }
         }
@@ -1207,24 +1143,25 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     }
 
     fn send_to_peer(
-        &mut self,
+        &self,
         peer_id: crate::peer_manager::PeerId,
         outbound: crate::net_processing::PeerOutbound,
-    ) -> bool {
-        let Some(session) = self.connected.get(&peer_id) else {
-            return false;
-        };
-        match session
+    ) -> Result<(), crate::net::RunError> {
+        let session = self
+            .connected
+            .get(&peer_id)
+            .expect("outbound peer is connected");
+        session
             .meta
             .tx
             .try_send(crate::net::OwnerToConn::Send(outbound))
-        {
-            Ok(()) => true,
-            Err(
-                tokio::sync::mpsc::error::TrySendError::Full(_)
-                | tokio::sync::mpsc::error::TrySendError::Closed(_),
-            ) => false,
-        }
+            .map_err(|error| {
+                let message = match error {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => "peer send queue full",
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "peer send queue closed",
+                };
+                crate::net::RunError::Io(std::io::Error::other(message))
+            })
     }
 
     async fn handle_conn_event(
@@ -1277,7 +1214,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 | crate::net::Destination::Anchor(peer_addr) = &destination
                 {
                     if let Some(violation) = crate::misbehavior::Violation::of_handshake(&error) {
-                        self.metrics.record_peer_misbehavior();
                         self.peer_manager.record_dial_misbehavior(
                             peer_addr.socket_addr(),
                             role,
@@ -1297,6 +1233,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     assert!(actions.is_empty());
                 }
                 let end = PeerEnd::Handshake(error);
+                end.record_metrics(self.metrics);
                 if !end.retries(self.is_exclusive_single_peer()) {
                     return Err(RunStop::Fatal(end.to_string()));
                 }
@@ -1363,33 +1300,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 };
                 self.peer_manager.handle(event, &mut self.rng, &mut actions);
                 self.metrics.record_peer_connect(role);
-                if let Some(reason) = actions.iter().find_map(|action| match *action {
-                    crate::peer_manager::PeerAction::Disconnect { peer, reason }
-                        if peer == peer_id =>
-                    {
-                        Some(reason)
-                    }
-                    _ => None,
-                }) {
+                assert!(actions.len() <= 1);
+                if let [crate::peer_manager::PeerAction::Disconnect { peer, reason }] =
+                    actions.as_slice()
+                {
+                    assert_eq!(*peer, peer_id);
+                    assert!(self.peer_manager.peer(peer_id).is_none());
                     pending.handle.abort();
-                    let end = PeerEnd::Disconnect(reason);
-                    self.metrics.record_peer_disconnect(end.disconnect_cause());
-                    if matches!(
-                        reason,
-                        crate::peer_manager::DisconnectReason::Misbehavior(_)
-                    ) {
-                        self.metrics.record_peer_misbehavior();
-                    }
-                    if matches!(
-                        reason,
-                        crate::peer_manager::DisconnectReason::ExtraOutboundEvicted
-                    ) {
-                        self.metrics.record_stale_tip_eviction();
-                    }
+                    let end = PeerEnd::Disconnect(*reason);
+                    end.record_metrics(self.metrics);
                     let wait = if let Some(idx) = pending.manual_index {
                         let target = &mut self.manual_targets[idx];
                         assert_eq!(target.active_peer(), Some(peer_id));
-                        let wait = target.backoff.wait_after(&end);
+                        let wait = target.backoff.next_wait();
                         target.activity =
                             ManualTargetActivity::Backoff(tokio::time::Instant::now() + wait);
                         if let Some(addr) = target.static_addr() {
@@ -1544,7 +1467,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     return Ok(());
                 }
                 if let Some(violation) = crate::misbehavior::Violation::of_run(&error) {
-                    self.metrics.record_peer_misbehavior();
                     let mut actions = Vec::new();
                     self.peer_manager.handle(
                         crate::peer_manager::PeerEvent::Misbehavior {
@@ -1557,6 +1479,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 let end = PeerEnd::Run(error);
                 if !end.retries(self.is_exclusive_single_peer()) {
+                    end.record_metrics(self.metrics);
                     return Err(RunStop::Fatal(end.to_string()));
                 }
                 self.drop_connected_peer(peer_id, &end, on_log)?;
@@ -1921,14 +1844,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         should_schedule = true;
                     }
                     PeerMessageOutcome::Pong(nonce) => {
-                        if !self
+                        if let Err(error) = self
                             .send_to_peer(peer_id, crate::net_processing::PeerOutbound::Pong(nonce))
                         {
-                            self.drop_connected_peer(
-                                peer_id,
-                                &PeerEnd::Run(crate::net::RunError::Closed),
-                                on_log,
-                            )?;
+                            self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                             self.recover_after_peer_drop(on_log).await?;
                             return Ok(());
                         }
@@ -1993,7 +1912,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             if let Some(violation) =
                                 crate::misbehavior::Violation::of_run(&run_error)
                             {
-                                self.metrics.record_peer_misbehavior();
                                 let mut actions = Vec::new();
                                 self.peer_manager.handle(
                                     crate::peer_manager::PeerEvent::Misbehavior {
@@ -2050,7 +1968,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             Err(error) => {
                 if let Some(violation) = crate::misbehavior::Violation::of_run(&error) {
-                    self.metrics.record_peer_misbehavior();
                     let mut actions = Vec::new();
                     self.peer_manager.handle(
                         crate::peer_manager::PeerEvent::Misbehavior {
@@ -2063,6 +1980,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 let end = PeerEnd::Run(error);
                 if !end.retries(self.is_exclusive_single_peer()) {
+                    end.record_metrics(self.metrics);
                     meta.handle.abort();
                     return Err(RunStop::Fatal(end.to_string()));
                 }
@@ -2227,15 +2145,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     any_dropped = true;
                     continue;
                 }
-                if !self.send_to_peer(
+                if let Err(error) = self.send_to_peer(
                     request.peer,
                     crate::net_processing::PeerOutbound::GetData(request.get_data),
                 ) {
-                    self.drop_connected_peer(
-                        request.peer,
-                        &PeerEnd::Run(crate::net::RunError::Closed),
-                        on_log,
-                    )?;
+                    self.drop_connected_peer(request.peer, &PeerEnd::Run(error), on_log)?;
                     dropped_in_pass = true;
                     any_dropped = true;
                     continue;
@@ -2422,12 +2336,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .map_err(RunStop::Stdout)?;
                 }
                 for outbound in outbounds {
-                    if !self.send_to_peer(peer_id, outbound) {
-                        self.drop_connected_peer(
-                            peer_id,
-                            &PeerEnd::Run(crate::net::RunError::Closed),
-                            on_log,
-                        )?;
+                    if let Err(error) = self.send_to_peer(peer_id, outbound) {
+                        self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
                         return Ok(PeerTickOutcome::Dropped);
                     }
                 }
@@ -2435,7 +2345,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             Err(error) => {
                 if let Some(violation) = crate::misbehavior::Violation::of_run(&error) {
-                    self.metrics.record_peer_misbehavior();
                     let mut actions = Vec::new();
                     self.peer_manager.handle(
                         crate::peer_manager::PeerEvent::Misbehavior {
@@ -2519,22 +2428,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         };
 
         self.metrics.record_reconnect();
-        self.metrics.record_peer_disconnect(end.disconnect_cause());
-        if matches!(
-            end,
-            PeerEnd::Disconnect(crate::peer_manager::DisconnectReason::ExtraOutboundEvicted)
-                | PeerEnd::Run(crate::net::RunError::Evicted)
-        ) {
-            self.metrics.record_stale_tip_eviction();
-        }
-        if matches!(
-            end,
-            PeerEnd::Run(crate::net::RunError::NetProcessing(
-                crate::net_processing::PeerError::BlockStallTimeout(_),
-            ))
-        ) {
-            self.metrics.record_block_stall_disconnect();
-        }
+        end.record_metrics(self.metrics);
         self.refresh_metrics(tokio::time::Instant::now().into_std());
         on_log(&crate::logging::Event::End {
             destination: &meta.destination,
@@ -4303,6 +4197,38 @@ mod tests {
             .unwrap();
             assert!(node.manual_targets[0].retry_at().unwrap() > before);
 
+            let named_id = crate::peer_manager::PeerId::new(102);
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            node.manual_targets[1].activity = super::ManualTargetActivity::Active(named_id);
+            node.pending_dials.insert(
+                named_id,
+                super::PendingDialTask {
+                    destination: node.manual_targets[1].destination(),
+                    manual_index: Some(1),
+                    tx,
+                    handle: tokio::spawn(std::future::pending::<()>()),
+                },
+            );
+            node.handle_conn_event(
+                crate::net::ConnToOwner::DialFailed {
+                    peer_id: named_id,
+                    destination: node.manual_targets[1].destination(),
+                    role: crate::peer_manager::PeerRole::Manual,
+                    handshake_sent: Vec::new(),
+                    handshake_received: Vec::new(),
+                    error: crate::net::HandshakeError::NetProcessing(
+                        crate::net_processing::HandshakeError::PreHandshakeMessage,
+                    ),
+                },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let scraped = metrics.render_for_test();
+            assert!(scraped.contains("elo_peer_misbehavior_total 1\n"));
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"misbehavior\"} 0\n"));
+            assert!(scraped.contains("elo_peers_discouraged 0\n"));
+
             let (tx_rej, _rx_rej) = tokio::sync::mpsc::channel(4);
             let rej_id = crate::peer_manager::PeerId::new(101);
             node.manual_targets[1].activity = super::ManualTargetActivity::Active(rej_id);
@@ -4332,7 +4258,14 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(node.manual_targets[1].retry_at().unwrap() > before_rej);
+            assert!(
+                node.manual_targets[1].retry_at().unwrap()
+                    >= before_rej + 2 * super::RECONNECT_WAIT_MIN
+            );
+            let scraped = metrics.render_for_test();
+            assert!(scraped.contains("elo_peer_connects_total{role=\"manual\"} 1\n"));
+            assert!(scraped.contains("elo_peers_connected{role=\"manual\"} 0\n"));
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"policy\"} 1\n"));
             assert!(!node.manual_targets[1].is_active());
 
             assert_eq!(
@@ -5935,11 +5868,17 @@ mod tests {
                     0,
                 )),
             );
-            drop(rx1);
+            for _ in 0..crate::net::PEER_OUTBOX_CAPACITY {
+                node.send_to_peer(id1, crate::net_processing::PeerOutbound::GetAddr)
+                    .unwrap();
+            }
             drop(rx2);
-
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
             node.recover_after_peer_drop(&mut on_log).await.unwrap();
+            drop(rx1);
+            let scraped = metrics.render_for_test();
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"io\"} 2\n"));
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"remote\"} 0\n"));
             assert_eq!(node.connected_count(), 0);
             assert_eq!(node.initial_sync_peer, None);
 
@@ -7189,6 +7128,9 @@ mod tests {
             tokio::time::advance(std::time::Duration::from_millis(1)).await;
             node.handle_timers(&mut on_log).await.unwrap();
             assert!(!node.connected.contains_key(&reassigned_holder));
+            let scraped = metrics.render_for_test();
+            assert!(scraped.contains("elo_peer_disconnects_total{cause=\"block_stall\"} 2\n"));
+            assert!(scraped.contains("elo_peer_block_stall_disconnects_total 2\n"));
             assert_eq!(
                 node.downloader.stalling_timeout(),
                 std::time::Duration::from_secs(8)
@@ -7665,6 +7607,30 @@ mod tests {
 
             node.drain_background().await;
         });
+    }
+
+    #[test]
+    fn run_errors_count_each_disconnect_once_and_separate_block_timeouts_from_protocol_errors() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::new(&chain);
+        for error in [
+            crate::net::RunError::Closed,
+            crate::net::RunError::NetProcessing(crate::net_processing::PeerError::BlockTimeout),
+            crate::net::RunError::NetProcessing(crate::net_processing::PeerError::PingTimeout),
+            crate::net::RunError::NetProcessing(
+                crate::net_processing::PeerError::UnconnectedHeaders,
+            ),
+        ] {
+            super::PeerEnd::Run(error).record_metrics(&metrics);
+        }
+        let scraped = metrics.render_for_test();
+        for cause in ["remote", "block_stall", "protocol", "misbehavior"] {
+            assert!(scraped.contains(&format!(
+                "elo_peer_disconnects_total{{cause=\"{cause}\"}} 1\n"
+            )));
+        }
+        assert!(scraped.contains("elo_peer_block_stall_disconnects_total 1\n"));
+        assert!(scraped.contains("elo_peer_misbehavior_total 1\n"));
     }
 
     #[test]

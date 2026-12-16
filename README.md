@@ -189,8 +189,8 @@ elo writes one line to stdout for each event, in logfmt. A collector of the log,
 container runtime, reads stdout and adds the time. elo sends nothing to a log server.
 
 ```text
-level=info event=dial destination=127.0.0.1:18444
-level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true
+level=info event=dial destination=127.0.0.1:18444 role=manual
+level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual
 level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
 level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
 level=info event=stop signal=SIGTERM

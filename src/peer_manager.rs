@@ -722,14 +722,14 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     }
 
     pub fn distinct_automatic_asns(&self) -> usize {
-        let asns: std::collections::BTreeSet<std::num::NonZeroU32> = self
+        let count = self
             .peers
             .values()
             .filter(|active| active.role.is_automatic_outbound())
             .filter_map(|active| active.group.asn())
-            .collect();
-        assert!(asns.len() <= self.slot_counts().automatic());
-        asns.len()
+            .count();
+        assert!(count <= OUTBOUND_AUTOMATIC_WITH_EXTRA_MAX);
+        count
     }
 
     pub fn block_relay_only_addrs(&self) -> Vec<std::net::SocketAddr> {

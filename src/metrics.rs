@@ -197,8 +197,6 @@ pub struct Metrics {
     peer_connects: [std::cell::Cell<u64>; crate::peer_manager::PeerRole::ALL.len()],
     peer_disconnects: [std::cell::Cell<u64>; DisconnectCause::ALL.len()],
     peer_misbehavior: std::cell::Cell<u64>,
-    peer_stale_tip_evictions: std::cell::Cell<u64>,
-    peer_block_stall_disconnects: std::cell::Cell<u64>,
     received: Traffic,
     sent: Traffic,
     addresses_accepted: std::cell::Cell<u64>,
@@ -211,11 +209,7 @@ pub struct Metrics {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PeerPoolSnapshot {
-    pub outbound_full: usize,
-    pub block_relay_only: usize,
-    pub feeler: usize,
-    pub manual: usize,
-    pub outbound_groups: usize,
+    pub slots: crate::peer_manager::SlotCounts,
     pub outbound_asns: usize,
     pub discouraged: usize,
 }
@@ -223,10 +217,10 @@ pub(crate) struct PeerPoolSnapshot {
 impl PeerPoolSnapshot {
     fn count_for_role(self, role: crate::peer_manager::PeerRole) -> usize {
         match role {
-            crate::peer_manager::PeerRole::OutboundFull => self.outbound_full,
-            crate::peer_manager::PeerRole::BlockRelayOnly => self.block_relay_only,
-            crate::peer_manager::PeerRole::Feeler => self.feeler,
-            crate::peer_manager::PeerRole::Manual => self.manual,
+            crate::peer_manager::PeerRole::OutboundFull => self.slots.full_outbound,
+            crate::peer_manager::PeerRole::BlockRelayOnly => self.slots.block_relay_only,
+            crate::peer_manager::PeerRole::Feeler => 0,
+            crate::peer_manager::PeerRole::Manual => self.slots.manual,
         }
     }
 }
@@ -336,8 +330,6 @@ impl Metrics {
                 crate::peer_manager::PeerRole::ALL.len()],
             peer_disconnects: [const { std::cell::Cell::new(0) }; DisconnectCause::ALL.len()],
             peer_misbehavior: std::cell::Cell::new(0),
-            peer_stale_tip_evictions: std::cell::Cell::new(0),
-            peer_block_stall_disconnects: std::cell::Cell::new(0),
             received: Traffic::new(),
             sent: Traffic::new(),
             addresses_accepted: std::cell::Cell::new(0),
@@ -445,9 +437,9 @@ impl Metrics {
     }
 
     pub(crate) fn set_peer_pool(&self, pool: PeerPoolSnapshot) {
-        let automatic = pool.outbound_full + pool.block_relay_only;
-        assert!(pool.outbound_groups <= automatic);
-        assert!(pool.outbound_asns <= automatic);
+        assert!(pool.slots.total() <= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX);
+        assert!(pool.outbound_asns <= pool.slots.automatic());
+        assert!(pool.discouraged <= crate::misbehavior::DISCOURAGED_MAX);
         self.peer_pool.set(pool);
     }
 
@@ -457,6 +449,9 @@ impl Metrics {
     }
 
     pub(crate) fn record_peer_disconnect(&self, cause: DisconnectCause) {
+        if cause == DisconnectCause::Misbehavior {
+            self.record_peer_misbehavior();
+        }
         let counter = &self.peer_disconnects[cause.index()];
         counter.set(counter.get().saturating_add(1));
     }
@@ -464,16 +459,6 @@ impl Metrics {
     pub(crate) fn record_peer_misbehavior(&self) {
         self.peer_misbehavior
             .set(self.peer_misbehavior.get().saturating_add(1));
-    }
-
-    pub(crate) fn record_stale_tip_eviction(&self) {
-        self.peer_stale_tip_evictions
-            .set(self.peer_stale_tip_evictions.get().saturating_add(1));
-    }
-
-    pub(crate) fn record_block_stall_disconnect(&self) {
-        self.peer_block_stall_disconnects
-            .set(self.peer_block_stall_disconnects.get().saturating_add(1));
     }
 
     pub(crate) fn addresses_counts(&self, accepted: u64, rate_limited: u64) {
@@ -612,7 +597,7 @@ impl Metrics {
             family.sample_labelled("role", role.name(), pool.count_for_role(role));
         }
         text.family(PEER_OUTBOUND_GROUPS)
-            .sample(pool.outbound_groups);
+            .sample(pool.slots.automatic());
         text.family(PEER_OUTBOUND_ASNS).sample(pool.outbound_asns);
         text.family(PEERS_DISCOURAGED).sample(pool.discouraged);
         let mut family = text.family(PEER_CONNECTS);
@@ -634,9 +619,9 @@ impl Metrics {
         text.family(PEER_MISBEHAVIOR)
             .sample(self.peer_misbehavior.get());
         text.family(PEER_STALE_TIP_EVICTIONS)
-            .sample(self.peer_stale_tip_evictions.get());
+            .sample(self.peer_disconnects[DisconnectCause::StaleTipEviction.index()].get());
         text.family(PEER_BLOCK_STALL_DISCONNECTS)
-            .sample(self.peer_block_stall_disconnects.get());
+            .sample(self.peer_disconnects[DisconnectCause::BlockStall.index()].get());
         for (definition, counts) in [
             (RECEIVED_MESSAGES, &self.received.messages),
             (RECEIVED_BYTES, &self.received.bytes),
@@ -2136,11 +2121,11 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     fn multi_peer_pool_gauges_and_enforcement_counters_render_within_body_bound() {
         let metrics = metrics();
         metrics.set_peer_pool(super::PeerPoolSnapshot {
-            outbound_full: 6,
-            block_relay_only: 2,
-            feeler: 0,
-            manual: 1,
-            outbound_groups: 8,
+            slots: crate::peer_manager::SlotCounts {
+                full_outbound: 6,
+                block_relay_only: 2,
+                manual: 1,
+            },
             outbound_asns: 7,
             discouraged: 3,
         });
@@ -2152,9 +2137,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             metrics.record_peer_disconnect(cause);
         }
         metrics.record_peer_misbehavior();
-        metrics.record_peer_misbehavior();
-        metrics.record_stale_tip_eviction();
-        metrics.record_block_stall_disconnect();
         let text = metrics.text();
         assert!(text.len() <= super::BODY_LENGTH_MAX);
         for expected in [
