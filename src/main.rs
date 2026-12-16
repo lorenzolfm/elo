@@ -277,6 +277,8 @@ async fn run(options: Options) -> std::process::ExitCode {
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
+    let rpc_stale_tip: std::rc::Rc<elo::node::RpcStaleTip> =
+        std::rc::Rc::new(std::cell::Cell::new(false));
     let rpc = match options.rpc {
         None => None,
         Some(rpc_options) => {
@@ -288,11 +290,13 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
             };
             let peer_view = std::rc::Rc::clone(&rpc_peers);
+            let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
             let server = match elo::rpc::Server::start_with_handle(
                 chain.clone(),
                 rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().values().cloned().collect(),
+                move || stale_tip_view.get(),
             ) {
                 Ok(server) => server,
                 Err(error) => {
@@ -365,6 +369,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         options.transport,
         &metrics,
         &rpc_peers,
+        &rpc_stale_tip,
         addrman_dir,
     );
     let done = beside(

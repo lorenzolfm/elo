@@ -12,27 +12,34 @@ const DIGEST_SIZE: usize = 32;
 
 const BLOCK_MAGIC: [u8; 4] = *b"ELOB";
 
+#[cfg(any(test, fuzzing))]
 const GRID_SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOG";
 
 const FORMAT_VERSION: u32 = 1;
 
+#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_SLOTS_COUNT: usize = 2;
 
+#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_MIRRORS_COUNT: usize = 2;
 
+#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_COPIES_COUNT: usize = 4;
 
 const GRID_DATA_START_SECTOR: u64 = BLOCK_SECTORS as u64;
 
 pub(crate) const BLOCK_POINTER_SIZE: usize = 8 + DIGEST_SIZE;
 
+#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_FIXED_SIZE: usize = 80;
 
 pub(crate) const FREE_SET_POINTERS_MAX: usize = 64;
 
+#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_USED_SIZE: usize =
     SUPERBLOCK_FIXED_SIZE + FREE_SET_POINTERS_MAX * BLOCK_POINTER_SIZE;
 
+#[cfg(any(test, fuzzing))]
 const SUPERBLOCK_BODY_SIZE: usize = crate::storage::SECTOR_SIZE - DIGEST_SIZE;
 
 const FREE_SET_CHUNK_HEADER_SIZE: usize = 24;
@@ -47,15 +54,20 @@ pub(crate) const GRID_BLOCKS_MIN: u64 = 3;
 
 pub(crate) const GRID_BLOCKS_MAX: u64 = (FREE_SET_POINTERS_MAX as u64) * FREE_SET_CHUNK_BITS_MAX;
 
+#[cfg(any(test, fuzzing))]
 const SCRUB_BLOCKS_PER_STEP_MAX: usize = 1024;
 
 const _: () = assert!(BLOCK_SIZE == 65_536);
 const _: () = assert!(BLOCK_SIZE.is_power_of_two());
 const _: () = assert!(BLOCK_HEADER_SIZE < BLOCK_SIZE);
 const _: () = assert!(BLOCK_HEADER_SIZE + BLOCK_PAYLOAD_MAX == BLOCK_SIZE);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_COPIES_COUNT == SUPERBLOCK_SLOTS_COUNT * SUPERBLOCK_MIRRORS_COUNT);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_COPIES_COUNT as u64 <= GRID_DATA_START_SECTOR);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_USED_SIZE == 2640);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 const _: () = assert!(FREE_SET_CHUNK_HEADER_SIZE + FREE_SET_CHUNK_BYTES_MAX == BLOCK_PAYLOAD_MAX);
 const _: () = assert!(GRID_BLOCKS_MIN >= 3);
@@ -155,15 +167,9 @@ pub(crate) struct BlockHeader {
     pub(crate) checksum: [u8; DIGEST_SIZE],
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 grid corruption reasons are not yet wired to main"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GridCorruptReason {
+    #[cfg(any(test, fuzzing))]
     Superblock,
     CapacityMismatch,
     AddressOutOfBounds,
@@ -179,6 +185,7 @@ pub(crate) enum GridCorruptReason {
 impl std::fmt::Display for GridCorruptReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(any(test, fuzzing))]
             GridCorruptReason::Superblock => write!(f, "no valid grid superblock copy"),
             GridCorruptReason::CapacityMismatch => {
                 write!(f, "grid capacity does not match superblock")
@@ -281,10 +288,7 @@ fn read_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     out
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "Storage slice 3 helper is not yet wired to main")
-)]
+#[cfg(any(test, fuzzing))]
 fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
 }
@@ -846,13 +850,7 @@ impl FreeSet {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 grid superblock is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GridSuperblock {
     sequence: u64,
@@ -862,25 +860,13 @@ struct GridSuperblock {
     free_set_pointers: Vec<BlockPointer>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 superblock helper is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn superblock_slot_for_sequence(sequence: u64) -> usize {
     assert!(sequence >= 1);
     (sequence % SUPERBLOCK_SLOTS_COUNT as u64) as usize
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 superblock encoding is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate::storage::Sector {
     assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
     assert!(superblock.sequence >= 1);
@@ -935,13 +921,7 @@ fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate
     sector
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 superblock decoding is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn decode_grid_superblock(
     expected_copy_index: u32,
     sector: &crate::storage::Sector,
@@ -1039,13 +1019,7 @@ fn decode_grid_superblock(
     })
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 superblock I/O is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn write_grid_superblock_copy<S: crate::storage::Storage>(
     storage: &mut S,
     file: crate::storage::FileId,
@@ -1058,13 +1032,7 @@ fn write_grid_superblock_copy<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 superblock I/O is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn write_grid_superblock_slot<S: crate::storage::Storage>(
     storage: &mut S,
     file: crate::storage::FileId,
@@ -1078,13 +1046,7 @@ fn write_grid_superblock_slot<S: crate::storage::Storage>(
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 superblock I/O is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn read_grid_superblock_copy<S: crate::storage::Storage>(
     storage: &S,
     file: crate::storage::FileId,
@@ -1121,18 +1083,21 @@ fn read_block_sectors<S: crate::storage::Storage + ?Sized>(
 
 #[derive(Clone, Debug)]
 struct GridInner {
+    #[cfg(any(test, fuzzing))]
     sequence: u64,
     user_root: Option<BlockPointer>,
     free_set: FreeSet,
     free_set_pointers: Vec<BlockPointer>,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 enum GridState {
     Ready(GridInner),
     NeedsRecovery,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Debug)]
 pub(crate) struct Grid<S: crate::storage::Storage> {
     storage: S,
@@ -1141,14 +1106,8 @@ pub(crate) struct Grid<S: crate::storage::Storage> {
     state: GridState,
 }
 
+#[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> Grid<S> {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 CoW block grid is not yet wired to main"
-        )
-    )]
     pub(crate) fn open(
         mut storage: S,
         file: crate::storage::FileId,
@@ -1285,13 +1244,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid helper is not yet wired to main"
-        )
-    )]
     fn ready_inner_mut(&mut self) -> &mut GridInner {
         match &mut self.state {
             GridState::Ready(inner) => inner,
@@ -1301,46 +1253,20 @@ impl<S: crate::storage::Storage> Grid<S> {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn needs_recovery(&self) -> bool {
         matches!(self.state, GridState::NeedsRecovery)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn into_storage(self) -> S {
         self.storage
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn sequence(&self) -> u64 {
         self.ready_inner().sequence
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn block_count_max(&self) -> u64 {
         self.block_count_max
     }
@@ -1357,13 +1283,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         &self.ready_inner().free_set_pointers
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid accessor is not yet wired to main"
-        )
-    )]
     pub(crate) fn storage(&self) -> &S {
         &self.storage
     }
@@ -1434,13 +1353,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid verify is not yet wired to main"
-        )
-    )]
     pub(crate) fn verify_block(
         &self,
         pointer: BlockPointer,
@@ -1455,13 +1367,6 @@ impl<S: crate::storage::Storage> Grid<S> {
         verify_block_sectors(&sectors, pointer, expected_kind).map_err(GridError::Corrupt)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid release is not yet wired to main"
-        )
-    )]
     pub(crate) fn release_block(&mut self, address: BlockAddress) {
         let block_count_max = self.block_count_max;
         let inner = self.ready_inner_mut();
@@ -1475,24 +1380,10 @@ impl<S: crate::storage::Storage> Grid<S> {
         inner.free_set.release(address);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid rollback is not yet wired to main"
-        )
-    )]
     pub(crate) fn rollback(&mut self) {
         self.ready_inner_mut().free_set.rollback();
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 grid checkpoint is not yet wired to main"
-        )
-    )]
     pub(crate) fn checkpoint(
         &mut self,
         user_root: Option<BlockPointer>,
@@ -1584,6 +1475,7 @@ pub(crate) trait GridWriter {
     ) -> Result<BlockPointer, GridWriteError>;
 }
 
+#[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> GridReader for Grid<S> {
     fn read_block(
         &self,
@@ -1613,6 +1505,7 @@ impl<S: crate::storage::Storage> GridReader for Grid<S> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> GridWriter for Grid<S> {
     fn write_block(
         &mut self,
@@ -1674,6 +1567,7 @@ impl ExternalGrid {
             file,
             block_count_max,
             inner: GridInner {
+                #[cfg(any(test, fuzzing))]
                 sequence: 0,
                 user_root: None,
                 free_set: FreeSet::new(block_count_max),
@@ -1738,6 +1632,7 @@ impl ExternalGrid {
             file,
             block_count_max,
             inner: GridInner {
+                #[cfg(any(test, fuzzing))]
                 sequence: 0,
                 user_root: checkpoint.user_root,
                 free_set,
@@ -1994,13 +1889,7 @@ impl GridWriter for ExternalGridMut<'_> {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 scrubber report is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScrubReport {
     pub(crate) blocks_checked: usize,
@@ -2009,13 +1898,7 @@ pub(crate) struct ScrubReport {
     pub(crate) completed_tour: bool,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 scrubber fault is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrubFault {
     Corrupt {
@@ -2028,13 +1911,7 @@ pub(crate) enum ScrubFault {
     },
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "Storage slice 3 background scrubber is not yet wired to main"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Scrubber {
     blocks_per_step_max: usize,
@@ -2043,14 +1920,8 @@ pub(crate) struct Scrubber {
     total_blocks_checked: u64,
 }
 
+#[cfg(any(test, fuzzing))]
 impl Scrubber {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 background scrubber is not yet wired to main"
-        )
-    )]
     pub(crate) fn new(blocks_per_step_max: usize) -> Scrubber {
         assert!(blocks_per_step_max >= 1);
         assert!(blocks_per_step_max <= SCRUB_BLOCKS_PER_STEP_MAX);
@@ -2062,35 +1933,16 @@ impl Scrubber {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 scrubber metric is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn tours_completed(&self) -> u64 {
         self.tours_completed
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 scrubber metric is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn total_blocks_checked(&self) -> u64 {
         self.total_blocks_checked
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 background scrubber is not yet wired to main"
-        )
-    )]
     pub(crate) fn step<S: crate::storage::Storage>(
         &mut self,
         grid: &Grid<S>,

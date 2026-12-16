@@ -1728,6 +1728,7 @@ mod tests {
                 cookie_path.clone(),
                 std::time::Instant::now(),
                 Vec::new,
+                || false,
             )
             .unwrap();
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
