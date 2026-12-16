@@ -315,6 +315,14 @@ impl std::hash::Hasher for HeaderHashHasher {
         self.0
     }
 
+    fn write_usize(&mut self, length: usize) {
+        assert_eq!(
+            length,
+            <bitcoin_hashes::sha256d::Hash as bitcoin_hashes::Hash>::LEN,
+            "unexpected header hash length"
+        );
+    }
+
     fn write(&mut self, bytes: &[u8]) {
         let first = bytes
             .first_chunk::<8>()
@@ -10991,6 +10999,14 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "unexpected header hash length")]
+    fn header_hash_hasher_rejects_wrong_length_prefix() {
+        use std::hash::{BuildHasher, Hasher};
+
+        super::HeaderHashBuildHasher.build_hasher().write_usize(31);
+    }
+
+    #[test]
     fn migrate_v4_chain_keeps_utxos_survives_every_crash_and_continues_syncing() {
         let network = crate::chainparams::Network::Regtest;
         let genesis = network.genesis();
@@ -11665,13 +11681,19 @@ mod tests {
         use std::hash::{BuildHasher, Hasher};
 
         let builder = super::HeaderHashBuildHasher;
-        assert_eq!(builder.build_hasher().finish(), 0);
+        let mut hasher = builder.build_hasher();
+        assert_eq!(hasher.finish(), 0);
+        hasher.write_usize(32);
+        assert_eq!(hasher.finish(), 0);
 
         let mut bytes_a = [0u8; 32];
         bytes_a[..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
         let hash_a = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes_a);
         let expected_a = u64::from_le_bytes([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
         assert_eq!(builder.hash_one(hash_a), expected_a);
+        bytes_a[31] = 1;
+        let collision = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes_a);
+        assert_eq!(builder.hash_one(collision), expected_a);
 
         let mut bytes_b = [0u8; 32];
         bytes_b[..8].copy_from_slice(&[0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01]);
@@ -11683,7 +11705,10 @@ mod tests {
         let mut map = std::collections::HashMap::with_hasher(builder);
         assert_eq!(map.insert(hash_a, 10), None);
         assert_eq!(map.insert(hash_b, 20), None);
+        assert_eq!(map.get(&collision), None);
+        assert_eq!(map.insert(collision, 30), None);
         assert_eq!(map.get(&hash_a), Some(&10));
+        assert_eq!(map.get(&collision), Some(&30));
         assert_eq!(map.get(&hash_b), Some(&20));
         let absent = bitcoin_hashes::sha256d::Hash::from_byte_array([0x5a; 32]);
         assert_eq!(map.get(&absent), None);
