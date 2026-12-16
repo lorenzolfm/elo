@@ -91,8 +91,35 @@ type NodeWaitingReceiveResult = Result<
     crate::net_processing::PeerError,
 >;
 
+struct RecordReorg {
+    reorgs: Vec<(usize, usize)>,
+}
+
+impl RecordReorg {
+    fn new() -> Self {
+        Self { reorgs: Vec::new() }
+    }
+}
+
+impl crate::net_processing::BlockReorg for RecordReorg {
+    fn reorg(&mut self, fork_height: usize, connected_height: usize) {
+        self.reorgs.push((fork_height, connected_height));
+    }
+}
+
+pub(crate) enum NodeReceiveBlockOutcome {
+    Unmatched,
+    Buffered,
+    Connected(crate::block_download::ConnectedBatch),
+    ConnectedAndDropCulprit {
+        prefix: crate::block_download::ConnectedBatch,
+        culprit: crate::p2p_bounds::PeerId,
+        error: crate::utxo::ConnectError,
+    },
+}
+
 type NodeSyncingReceiveResult = (
-    crate::net_processing::Blocks,
+    Vec<(usize, usize)>,
     Result<
         (
             crate::net_processing::SyncingStateReceived,
@@ -102,8 +129,8 @@ type NodeSyncingReceiveResult = (
     >,
 );
 
-type NodeSyncedReceiveResult = (
-    crate::net_processing::Blocks,
+type NodeSyncedReceiveNonBlockResult = (
+    Vec<(usize, usize)>,
     Result<
         (
             crate::net_processing::SyncedState,
@@ -111,6 +138,16 @@ type NodeSyncedReceiveResult = (
         ),
         crate::net_processing::PeerError,
     >,
+);
+
+type NodeReceiveBlockResult = (
+    Box<crate::block_download::BlockDownloader>,
+    Result<NodeReceiveBlockOutcome, crate::net::RunError>,
+);
+
+type NodeAssignBlocksResult = (
+    Box<crate::block_download::BlockDownloader>,
+    Vec<crate::block_download::AssignedRequest>,
 );
 
 type NodeSyncingTickResult = Result<
@@ -122,17 +159,14 @@ type NodeSyncingTickResult = Result<
     crate::net_processing::PeerError,
 >;
 
-type NodeSyncedTickResult = (
-    Option<crate::net_processing::Blocks>,
-    Result<
-        (
-            crate::net_processing::SyncedState,
-            crate::net_processing::SyncedOutbound,
-            std::time::Instant,
-        ),
-        crate::net_processing::PeerError,
-    >,
-);
+type NodeSyncedTickResult = Result<
+    (
+        crate::net_processing::SyncedState,
+        crate::net_processing::SyncedOutbound,
+        std::time::Instant,
+    ),
+    crate::net_processing::PeerError,
+>;
 
 enum ChainCommand {
     BlockHash {
@@ -202,20 +236,33 @@ enum ChainCommand {
     },
     NodeSyncingReceive {
         state: Box<crate::net_processing::SyncingState>,
-        blocks: crate::net_processing::Blocks,
         message: crate::transport::Message,
         clock: u64,
         now: std::time::Instant,
         reply: tokio::sync::oneshot::Sender<NodeSyncingReceiveResult>,
     },
-    NodeSyncedReceive {
+    NodeSyncedReceiveNonBlock {
         state: Box<crate::net_processing::SyncedState>,
-        blocks: crate::net_processing::Blocks,
-        accept_blocks: bool,
         message: crate::transport::Message,
         clock: u64,
         now: std::time::Instant,
-        reply: tokio::sync::oneshot::Sender<NodeSyncedReceiveResult>,
+        reply: tokio::sync::oneshot::Sender<NodeSyncedReceiveNonBlockResult>,
+    },
+    NodeReceiveBlock {
+        downloader: Box<crate::block_download::BlockDownloader>,
+        peer_id: crate::p2p_bounds::PeerId,
+        header: crate::block::BlockHeader,
+        message: crate::transport::Message,
+        rest_offset: usize,
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<NodeReceiveBlockResult>,
+    },
+    NodeAssignBlocks {
+        downloader: Box<crate::block_download::BlockDownloader>,
+        candidates: Vec<crate::block_download::DownloadCandidate>,
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<NodeAssignBlocksResult>,
     },
     NodeSyncingTick {
         state: Box<crate::net_processing::SyncingState>,
@@ -225,7 +272,6 @@ enum ChainCommand {
     },
     NodeSyncedTick {
         state: Box<crate::net_processing::SyncedState>,
-        blocks: Option<crate::net_processing::Blocks>,
         now: std::time::Instant,
         nonce: u64,
         reply: tokio::sync::oneshot::Sender<NodeSyncedTickResult>,
@@ -632,14 +678,12 @@ impl ChainHandle {
     pub(crate) async fn node_syncing_receive(
         &self,
         state: crate::net_processing::SyncingState,
-        blocks: crate::net_processing::Blocks,
         message: crate::transport::Message,
         clock: u64,
         now: std::time::Instant,
     ) -> Result<NodeSyncingReceiveResult, ChainCallError> {
         self.call(|reply| ChainCommand::NodeSyncingReceive {
             state: Box::new(state),
-            blocks,
             message,
             clock,
             now,
@@ -648,21 +692,55 @@ impl ChainHandle {
         .await
     }
 
-    pub(crate) async fn node_synced_receive(
+    pub(crate) async fn node_synced_receive_non_block(
         &self,
         state: crate::net_processing::SyncedState,
-        blocks: crate::net_processing::Blocks,
-        accept_blocks: bool,
         message: crate::transport::Message,
         clock: u64,
         now: std::time::Instant,
-    ) -> Result<NodeSyncedReceiveResult, ChainCallError> {
-        self.call(|reply| ChainCommand::NodeSyncedReceive {
+    ) -> Result<NodeSyncedReceiveNonBlockResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeSyncedReceiveNonBlock {
             state: Box::new(state),
-            blocks,
-            accept_blocks,
             message,
             clock,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_receive_block(
+        &self,
+        downloader: Box<crate::block_download::BlockDownloader>,
+        peer_id: crate::p2p_bounds::PeerId,
+        header: crate::block::BlockHeader,
+        message: crate::transport::Message,
+        rest_offset: usize,
+        now: std::time::Instant,
+    ) -> Result<NodeReceiveBlockResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeReceiveBlock {
+            downloader,
+            peer_id,
+            header,
+            message,
+            rest_offset,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn node_assign_blocks(
+        &self,
+        downloader: Box<crate::block_download::BlockDownloader>,
+        candidates: Vec<crate::block_download::DownloadCandidate>,
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        now: std::time::Instant,
+    ) -> Result<NodeAssignBlocksResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeAssignBlocks {
+            downloader,
+            candidates,
+            preferred,
             now,
             reply,
         })
@@ -687,13 +765,11 @@ impl ChainHandle {
     pub(crate) async fn node_synced_tick(
         &self,
         state: crate::net_processing::SyncedState,
-        blocks: Option<crate::net_processing::Blocks>,
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<NodeSyncedTickResult, ChainCallError> {
         self.call(|reply| ChainCommand::NodeSyncedTick {
             state: Box::new(state),
-            blocks,
             now,
             nonce,
             reply,
@@ -1019,19 +1095,19 @@ fn owner_loop(
             }
             ChainCommand::NodeSyncingReceive {
                 state,
-                mut blocks,
                 message,
                 clock,
                 now,
                 reply,
             } => {
                 let is_headers = message.msg_type() == crate::protocol::HEADERS;
+                let mut reorg = RecordReorg::new();
                 let received =
-                    match state.receive_step(&mut inner, Some(&mut blocks), &message, clock, now) {
+                    match state.receive_step(&mut inner, Some(&mut reorg), &message, clock, now) {
                         Ok(crate::net_processing::SyncingStateStep::Done(received)) => Ok(received),
                         Ok(crate::net_processing::SyncingStateStep::Commit(pending, commit)) => {
                             let completed = commit.run();
-                            pending.finish(&mut inner, Some(&mut blocks), completed)
+                            pending.finish(&mut inner, Some(&mut reorg), completed)
                         }
                         Err(error) => Err(error),
                     };
@@ -1047,36 +1123,105 @@ fn owner_loop(
                     };
                     (received, progress)
                 });
-                let _ = reply.send((blocks, result));
+                let _ = reply.send((reorg.reorgs, result));
             }
-            ChainCommand::NodeSyncedReceive {
+            ChainCommand::NodeSyncedReceiveNonBlock {
                 state,
-                mut blocks,
-                accept_blocks,
                 message,
                 clock,
                 now,
                 reply,
             } => {
-                let result = match state.receive_step(
-                    &mut inner,
-                    &mut blocks,
-                    accept_blocks,
-                    &message,
-                    clock,
-                    now,
-                ) {
+                let mut reorg = RecordReorg::new();
+                let result = match state
+                    .receive_step_non_block(&mut inner, &mut reorg, &message, clock, now)
+                {
                     Ok(crate::net_processing::SyncedStateStep::Done(next, received)) => {
                         Ok((next, received))
                     }
                     Ok(crate::net_processing::SyncedStateStep::Commit(pending, commit)) => {
                         let completed = commit.run();
-                        pending.finish(&mut inner, &mut blocks, completed)
+                        pending.finish(&mut inner, &mut reorg, completed)
                     }
                     Err(error) => Err(error),
                 };
                 inner.publish_snapshot();
-                let _ = reply.send((blocks, result));
+                let _ = reply.send((reorg.reorgs, result));
+            }
+            ChainCommand::NodeReceiveBlock {
+                mut downloader,
+                peer_id,
+                header,
+                message,
+                rest_offset,
+                now,
+                reply,
+            } => {
+                let result = match downloader.match_block(&inner, peer_id, header) {
+                    None => Ok(NodeReceiveBlockOutcome::Unmatched),
+                    Some(matched) => {
+                        let mut rest = &message.payload()[rest_offset..];
+                        let checked = matched
+                            .decode_body(&mut rest)
+                            .map_err(crate::net_processing::PeerError::Block)
+                            .and_then(|block| {
+                                block.check().map_err(|error| match error {
+                                    crate::block::CheckError::Mutated(error) => {
+                                        crate::net_processing::PeerError::BlockMutation(error)
+                                    }
+                                    crate::block::CheckError::Invalid(error) => {
+                                        crate::net_processing::PeerError::BlockInvalid(error)
+                                    }
+                                })
+                            })
+                            .map_err(crate::net::RunError::from);
+                        match checked {
+                            Ok(checked) => {
+                                match downloader.accept_block(&mut inner, peer_id, checked, now) {
+                                    Ok(
+                                        crate::block_download::AcceptOutcome::Buffered
+                                        | crate::block_download::AcceptOutcome::ShedForBufferCap,
+                                    ) => Ok(NodeReceiveBlockOutcome::Buffered),
+                                    Ok(crate::block_download::AcceptOutcome::Connected(batch)) => {
+                                        Ok(NodeReceiveBlockOutcome::Connected(batch))
+                                    }
+                                    Err(accept_error) => match *accept_error {
+                                        crate::block_download::AcceptError::Storage(error) => {
+                                            Err(crate::net::RunError::Storage(error))
+                                        }
+                                        crate::block_download::AcceptError::OldestInvalid(
+                                            error,
+                                        ) => Err(crate::net::RunError::from(
+                                            crate::net_processing::PeerError::BlockConnect(error),
+                                        )),
+                                        crate::block_download::AcceptError::BufferedInvalid {
+                                            culprit,
+                                            error,
+                                            connected_prefix,
+                                        } => Ok(NodeReceiveBlockOutcome::ConnectedAndDropCulprit {
+                                            prefix: connected_prefix,
+                                            culprit,
+                                            error,
+                                        }),
+                                    },
+                                }
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                };
+                inner.publish_snapshot();
+                let _ = reply.send((downloader, result));
+            }
+            ChainCommand::NodeAssignBlocks {
+                mut downloader,
+                candidates,
+                preferred,
+                now,
+                reply,
+            } => {
+                let assigned = downloader.assign_blocks(&inner, &candidates, preferred, now);
+                let _ = reply.send((downloader, assigned));
             }
             ChainCommand::NodeSyncingTick {
                 state,
@@ -1089,13 +1234,12 @@ fn owner_loop(
             }
             ChainCommand::NodeSyncedTick {
                 state,
-                mut blocks,
                 now,
                 nonce,
                 reply,
             } => {
-                let result = state.tick(&inner, blocks.as_mut(), now, nonce);
-                let _ = reply.send((blocks, result));
+                let result = state.tick(&inner, None, now, nonce);
+                let _ = reply.send(result);
             }
             ChainCommand::PeerBeginHandshake {
                 peer: addr,

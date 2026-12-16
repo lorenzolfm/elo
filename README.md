@@ -25,19 +25,21 @@ only a salted bit of one header in each run of about 600. The second time, each
 of those headers must match its bit, and a header goes on the chain when about
 15,000 headers are above it, or when the chain reaches the minimum. After the
 sync, elo stays connected and answers each `ping` with a `pong`. It also sends
-`sendheaders`, so the peer announces each new header with a `headers`, and asks
-the peer for each unconnected block (from height 1 on an empty state) with
-`getdata` (`MSG_WITNESS_BLOCK`), at
-most 16 in flight at once. On each `block` that it asked for, elo checks that its transactions match the
+`sendheaders`, so the peer announces each new header with a `headers`, and downloads
+unconnected blocks (from height 1 on an empty state) in parallel across synced peers with
+`getdata` (`MSG_WITNESS_BLOCK`) across a 1024-block moving window above the connected tip,
+with at most 16 blocks in flight per peer. On each `block` that it asked for, elo checks that its transactions match the
 merkle root and witness commitment of its header, and checks the transaction,
 size, coinbase, sigop, finality, BIP34 height and weight rules. It buffers
-out-of-order blocks up to the 16-block window and connects each block in order
+out-of-order blocks up to the 1024-block window and a 64 MiB byte cap and connects each block in order
 to its in-memory UTXO set, checking BIP30, input availability, coinbase
 maturity, value conservation, BIP68 relative lock-times, P2SH and witness
 sigops, input scripts (legacy, P2SH, segwit v0 and taproot, with DERSIG, CLTV,
 CSV and NULLDUMMY from their activation heights), and coinbase reward, while
 keeping undo data so a reorg disconnects blocks back to the fork. It then logs
-the `block`. Unsolicited blocks are skipped, and a mutated,
+the `block`. When one peer holds the oldest block in the window while another peer
+waits on the window or buffer, elo gives it a 2 s stall timeout (doubling at each stall up to 64 s),
+then disconnects it and reassigns its blocks. Unsolicited blocks are skipped (up to 16 per minute), and a mutated,
 invalid or unconnectable block or no block within 10 min ends the connection. elo puts
 those headers on its tip, as a batch of a sync, and logs the `tip` when it
 moves. After a reorg, the headers of an announcement are not on the tip of elo.

@@ -401,6 +401,13 @@ impl NodeChain {
         }
     }
 
+    fn connected_height(&self) -> usize {
+        match self {
+            NodeChain::Direct(chain) => chain.connected_height(),
+            NodeChain::Handle(handle) => handle.snapshot().block_count(),
+        }
+    }
+
     fn progress_with_peer(
         &self,
         low_work_download: Option<crate::net_processing::LowWorkDownload>,
@@ -447,8 +454,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     chain: NodeChain,
     peer_manager: crate::peer_manager::PeerManager<G>,
     rng: R,
-    blocks: crate::net_processing::Blocks,
-    block_peer: Option<crate::peer_manager::PeerId>,
+    downloader: crate::block_download::BlockDownloader,
     initial_sync_peer: Option<crate::peer_manager::PeerId>,
     transport: crate::net::Transport,
     work_min: crate::pow::Work,
@@ -576,8 +582,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             chain,
             peer_manager,
             rng,
-            blocks: crate::net_processing::Blocks::new(),
-            block_peer: None,
+            downloader: crate::block_download::BlockDownloader::new(),
             initial_sync_peer: None,
             transport,
             work_min,
@@ -643,9 +648,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             handle.abort();
         }
         self.rpc_peers.borrow_mut().clear();
-        self.block_peer = None;
         self.initial_sync_peer = None;
-        self.blocks.clear();
+        self.downloader.clear();
     }
 
     pub async fn drain_background(&mut self) {
@@ -791,6 +795,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if let Some(retry_at) = self.seed.as_ref().and_then(SeedCoordinator::retry_at) {
             wake = wake.min(retry_at);
         }
+        if let Some(download_wake) = self.downloader.next_wake() {
+            wake = wake.min(tokio::time::Instant::from_std(download_wake));
+        }
         if self.in_flight_addrman_save.is_none()
             && let Some(save_at) = self.next_addrman_save
         {
@@ -835,18 +842,22 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .connected
             .iter()
             .filter_map(|(&id, session)| {
-                let blocks = (self.block_peer == Some(id)).then_some(&self.blocks);
-                match &session.sync {
+                let peer_stall = match &session.sync {
                     PeerSync::Waiting(state) => state.active_stall(now),
                     PeerSync::Syncing(state) => state.active_stall(now),
-                    PeerSync::Synced(state) => state.active_stall(blocks, now),
-                }
+                    PeerSync::Synced(state) => state.active_stall(None, now),
+                };
+                let block_stall = self.downloader.peer_stall(id, now);
+                [peer_stall, block_stall]
+                    .into_iter()
+                    .flatten()
+                    .max_by_key(|stall| stall.elapsed())
             })
             .max_by_key(|stall| stall.elapsed())
             .map(|warning| crate::net_processing::TrackedStall::new(warning, now));
         self.chain.progress_with_peer(
             low_work_download,
-            self.blocks.in_flight_count(),
+            self.downloader.in_flight_count(),
             longest_stall,
         )
     }
@@ -861,22 +872,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let Some(session) = self.connected.get(&peer_id) else {
             return;
         };
-        let is_block_peer = self.block_peer == Some(peer_id);
         let (ping_time, in_flight, stall) = match &session.sync {
             PeerSync::Waiting(state) => (state.ping_time(), Vec::new(), state.active_stall(now)),
             PeerSync::Syncing(state) => (state.ping_time(), Vec::new(), state.active_stall(now)),
             PeerSync::Synced(state) => {
-                let blocks = is_block_peer.then_some(&self.blocks);
-                let in_flight = if is_block_peer {
-                    self.blocks.in_flight_heights()
-                } else {
-                    Vec::new()
-                };
-                (
-                    state.ping_time(),
-                    in_flight,
-                    state.active_stall(blocks, now),
-                )
+                let in_flight = self.downloader.peer_in_flight_heights(peer_id);
+                let stall = [
+                    state.active_stall(None, now),
+                    self.downloader.peer_stall(peer_id, now),
+                ]
+                .into_iter()
+                .flatten()
+                .max_by_key(|stall| stall.elapsed());
+                (state.ping_time(), in_flight, stall)
             }
         };
         let stats = crate::net::PeerStats {
@@ -939,7 +947,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.peer_manager.handle(
             crate::peer_manager::PeerEvent::CheckStaleTip {
                 tip_time_secs: u64::from(self.chain.tip_time()),
-                blocks_in_flight: self.blocks.in_flight_count(),
+                blocks_in_flight: self.downloader.in_flight_count(),
                 now_secs,
             },
             &mut self.rng,
@@ -1683,8 +1691,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let clock_secs = crate::net::clock();
         let peer_manager_secs = self.now_secs(now_tokio);
         let msg_type = message.msg_type();
-        let accept_blocks = self.block_peer == Some(peer_id);
         let tip_before = self.chain.tip();
+        let mut reorg_fork_height: Option<usize> = None;
 
         let result: Result<(PeerSync, PeerMessageOutcome), crate::net::RunError> = match sync {
             PeerSync::Waiting(state) => {
@@ -1714,10 +1722,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             PeerSync::Syncing(state) => {
                 let received = match &mut self.chain {
                     NodeChain::Direct(chain) => {
-                        match state
-                            .receive_step(chain, Some(&mut self.blocks), &message, clock_secs, now)
-                            .map_err(crate::net::RunError::from)
-                        {
+                        let mut reorg = NodeReorg {
+                            downloader: &mut self.downloader,
+                            fork_height: None,
+                        };
+                        let step = state
+                            .receive_step(chain, Some(&mut reorg), &message, clock_secs, now)
+                            .map_err(crate::net::RunError::from);
+                        reorg_fork_height = reorg.fork_height;
+                        match step {
                             Ok(crate::net_processing::SyncingStateStep::Done(received)) => {
                                 let progress = match &received {
                                     crate::net_processing::SyncingStateReceived::NoReply(next)
@@ -1734,8 +1747,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 commit,
                             )) => {
                                 let completed = crate::net::run_commit(commit).await;
-                                pending
-                                    .finish(chain, Some(&mut self.blocks), completed)
+                                let mut reorg = NodeReorg {
+                                    downloader: &mut self.downloader,
+                                    fork_height: reorg_fork_height,
+                                };
+                                let finished = pending
+                                    .finish(chain, Some(&mut reorg), completed)
                                     .map(|received| {
                                         let progress = match &received {
                                             crate::net_processing::SyncingStateReceived::NoReply(
@@ -1747,22 +1764,26 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                         };
                                         (received, progress)
                                     })
-                                    .map_err(crate::net::RunError::from)
+                                    .map_err(crate::net::RunError::from);
+                                reorg_fork_height = reorg.fork_height;
+                                finished
                             }
                             Err(error) => Err(error),
                         }
                     }
                     NodeChain::Handle(handle) => {
-                        let blocks = std::mem::replace(
-                            &mut self.blocks,
-                            crate::net_processing::Blocks::new(),
-                        );
                         match handle
-                            .node_syncing_receive(state, blocks, message, clock_secs, now)
+                            .node_syncing_receive(state, message, clock_secs, now)
                             .await
                         {
-                            Ok((returned_blocks, result)) => {
-                                self.blocks = returned_blocks;
+                            Ok((reorgs, result)) => {
+                                for (fork_height, connected_height) in reorgs {
+                                    self.downloader.reorg(fork_height, connected_height);
+                                    reorg_fork_height = Some(
+                                        reorg_fork_height
+                                            .map_or(fork_height, |prev| prev.min(fork_height)),
+                                    );
+                                }
                                 result.map_err(crate::net::RunError::from)
                             }
                             Err(crate::chain_owner::ChainCallError::Closed) => {
@@ -1791,75 +1812,239 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     Err(error) => Err(error),
                 }
             }
-            PeerSync::Synced(state) => {
-                let received = match &mut self.chain {
-                    NodeChain::Direct(chain) => {
-                        match state
-                            .receive_step(
-                                chain,
-                                &mut self.blocks,
-                                accept_blocks,
-                                &message,
-                                clock_secs,
-                                now,
-                            )
-                            .map_err(crate::net::RunError::from)
-                        {
-                            Ok(crate::net_processing::SyncedStateStep::Done(next, received)) => {
-                                Ok((next, received))
+            PeerSync::Synced(mut state) => {
+                if msg_type == crate::protocol::BLOCK {
+                    match state.receive_block_header(&message, now) {
+                        Ok(None) => Ok((PeerSync::Synced(state), PeerMessageOutcome::None)),
+                        Ok(Some((header, mut rest))) => {
+                            let rest_offset = message.payload().len() - rest.len();
+                            match &mut self.chain {
+                                NodeChain::Direct(chain) => {
+                                    match self.downloader.match_block(chain, peer_id, header) {
+                                        None => {
+                                            Ok((PeerSync::Synced(state), PeerMessageOutcome::None))
+                                        }
+                                        Some(matched) => {
+                                            let checked = matched
+                                                .decode_body(&mut rest)
+                                                .map_err(crate::net_processing::PeerError::Block)
+                                                .and_then(|block| {
+                                                    block.check().map_err(|error| match error {
+                                                        crate::block::CheckError::Mutated(
+                                                            error,
+                                                        ) => {
+                                                            crate::net_processing::PeerError::BlockMutation(
+                                                                error,
+                                                            )
+                                                        }
+                                                        crate::block::CheckError::Invalid(
+                                                            error,
+                                                        ) => {
+                                                            crate::net_processing::PeerError::BlockInvalid(
+                                                                error,
+                                                            )
+                                                        }
+                                                    })
+                                                })
+                                                .map_err(crate::net::RunError::from);
+                                            match checked {
+                                                Ok(checked) => match self.downloader.accept_block(
+                                                    chain, peer_id, checked, now,
+                                                ) {
+                                                    Ok(
+                                                        crate::block_download::AcceptOutcome::Buffered
+                                                        | crate::block_download::AcceptOutcome::ShedForBufferCap,
+                                                    ) => Ok((
+                                                        PeerSync::Synced(state),
+                                                        PeerMessageOutcome::BlockBuffered,
+                                                    )),
+                                                    Ok(
+                                                        crate::block_download::AcceptOutcome::Connected(
+                                                            batch,
+                                                        ),
+                                                    ) => Ok((
+                                                        PeerSync::Synced(state),
+                                                        PeerMessageOutcome::Blocks(batch),
+                                                    )),
+                                                    Err(accept_error) => match *accept_error {
+                                                        crate::block_download::AcceptError::Storage(
+                                                            error,
+                                                        ) => Err(crate::net::RunError::Storage(
+                                                            error,
+                                                        )),
+                                                        crate::block_download::AcceptError::OldestInvalid(
+                                                            error,
+                                                        ) => Err(crate::net::RunError::from(
+                                                            crate::net_processing::PeerError::BlockConnect(
+                                                                error,
+                                                            ),
+                                                        )),
+                                                        crate::block_download::AcceptError::BufferedInvalid {
+                                                            culprit,
+                                                            error,
+                                                            connected_prefix,
+                                                        } => Ok((
+                                                            PeerSync::Synced(state),
+                                                            PeerMessageOutcome::ConnectedAndDropCulprit {
+                                                                prefix: connected_prefix,
+                                                                culprit,
+                                                                error,
+                                                            },
+                                                        )),
+                                                    },
+                                                },
+                                                Err(error) => Err(error),
+                                            }
+                                        }
+                                    }
+                                }
+                                NodeChain::Handle(handle) => {
+                                    let downloader = Box::new(std::mem::take(&mut self.downloader));
+                                    match handle
+                                        .node_receive_block(
+                                            downloader,
+                                            peer_id,
+                                            header,
+                                            message,
+                                            rest_offset,
+                                            now,
+                                        )
+                                        .await
+                                    {
+                                        Ok((returned_downloader, result)) => {
+                                            self.downloader = *returned_downloader;
+                                            match result {
+                                                Ok(
+                                                    crate::chain_owner::NodeReceiveBlockOutcome::Unmatched,
+                                                ) => Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::None,
+                                                )),
+                                                Ok(
+                                                    crate::chain_owner::NodeReceiveBlockOutcome::Buffered,
+                                                ) => Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::BlockBuffered,
+                                                )),
+                                                Ok(
+                                                    crate::chain_owner::NodeReceiveBlockOutcome::Connected(
+                                                        batch,
+                                                    ),
+                                                ) => Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::Blocks(batch),
+                                                )),
+                                                Ok(
+                                                    crate::chain_owner::NodeReceiveBlockOutcome::ConnectedAndDropCulprit {
+                                                        prefix,
+                                                        culprit,
+                                                        error,
+                                                    },
+                                                ) => Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::ConnectedAndDropCulprit {
+                                                        prefix,
+                                                        culprit,
+                                                        error,
+                                                    },
+                                                )),
+                                                Err(error) => Err(error),
+                                            }
+                                        }
+                                        Err(crate::chain_owner::ChainCallError::Closed) => {
+                                            Err(crate::net::RunError::ChainClosed)
+                                        }
+                                    }
+                                }
                             }
-                            Ok(crate::net_processing::SyncedStateStep::Commit(pending, commit)) => {
-                                let completed = crate::net::run_commit(commit).await;
-                                pending
-                                    .finish(chain, &mut self.blocks, completed)
-                                    .map_err(crate::net::RunError::from)
-                            }
-                            Err(error) => Err(error),
                         }
+                        Err(error) => Err(crate::net::RunError::from(error)),
                     }
-                    NodeChain::Handle(handle) => {
-                        let blocks = std::mem::replace(
-                            &mut self.blocks,
-                            crate::net_processing::Blocks::new(),
-                        );
-                        match handle
-                            .node_synced_receive(
-                                state,
-                                blocks,
-                                accept_blocks,
-                                message,
-                                clock_secs,
-                                now,
-                            )
-                            .await
-                        {
-                            Ok((returned_blocks, result)) => {
-                                self.blocks = returned_blocks;
-                                result.map_err(crate::net::RunError::from)
-                            }
-                            Err(crate::chain_owner::ChainCallError::Closed) => {
-                                Err(crate::net::RunError::ChainClosed)
+                } else {
+                    let received = match &mut self.chain {
+                        NodeChain::Direct(chain) => {
+                            let mut reorg = NodeReorg {
+                                downloader: &mut self.downloader,
+                                fork_height: None,
+                            };
+                            let step = state
+                                .receive_step_non_block(
+                                    chain, &mut reorg, &message, clock_secs, now,
+                                )
+                                .map_err(crate::net::RunError::from);
+                            reorg_fork_height = reorg.fork_height;
+                            match step {
+                                Ok(crate::net_processing::SyncedStateStep::Done(
+                                    next,
+                                    received,
+                                )) => Ok((next, received)),
+                                Ok(crate::net_processing::SyncedStateStep::Commit(
+                                    pending,
+                                    commit,
+                                )) => {
+                                    let completed = crate::net::run_commit(commit).await;
+                                    let mut reorg = NodeReorg {
+                                        downloader: &mut self.downloader,
+                                        fork_height: reorg_fork_height,
+                                    };
+                                    let finished = pending
+                                        .finish(chain, &mut reorg, completed)
+                                        .map_err(crate::net::RunError::from);
+                                    reorg_fork_height = reorg.fork_height;
+                                    finished
+                                }
+                                Err(error) => Err(error),
                             }
                         }
+                        NodeChain::Handle(handle) => {
+                            match handle
+                                .node_synced_receive_non_block(state, message, clock_secs, now)
+                                .await
+                            {
+                                Ok((reorgs, result)) => {
+                                    for (fork_height, connected_height) in reorgs {
+                                        self.downloader.reorg(fork_height, connected_height);
+                                        reorg_fork_height = Some(
+                                            reorg_fork_height
+                                                .map_or(fork_height, |prev| prev.min(fork_height)),
+                                        );
+                                    }
+                                    result.map_err(crate::net::RunError::from)
+                                }
+                                Err(crate::chain_owner::ChainCallError::Closed) => {
+                                    Err(crate::net::RunError::ChainClosed)
+                                }
+                            }
+                        }
+                    };
+                    match received {
+                        Ok((next, crate::net_processing::SyncedReceived::NoReply)) => {
+                            Ok((PeerSync::Synced(next), PeerMessageOutcome::None))
+                        }
+                        Ok((next, crate::net_processing::SyncedReceived::Pong(nonce))) => {
+                            Ok((PeerSync::Synced(next), PeerMessageOutcome::Pong(nonce)))
+                        }
+                        Ok((next, crate::net_processing::SyncedReceived::Tip(tip))) => {
+                            Ok((PeerSync::Synced(next), PeerMessageOutcome::Tip(tip)))
+                        }
+                        Ok((_, crate::net_processing::SyncedReceived::Blocks(_))) => {
+                            unreachable!("non-block message cannot return connected blocks");
+                        }
+                        Err(error) => Err(error),
                     }
-                };
-                match received {
-                    Ok((next, crate::net_processing::SyncedReceived::NoReply)) => {
-                        Ok((PeerSync::Synced(next), PeerMessageOutcome::None))
-                    }
-                    Ok((next, crate::net_processing::SyncedReceived::Pong(nonce))) => {
-                        Ok((PeerSync::Synced(next), PeerMessageOutcome::Pong(nonce)))
-                    }
-                    Ok((next, crate::net_processing::SyncedReceived::Tip(tip))) => {
-                        Ok((PeerSync::Synced(next), PeerMessageOutcome::Tip(tip)))
-                    }
-                    Ok((next, crate::net_processing::SyncedReceived::Blocks(blocks))) => {
-                        Ok((PeerSync::Synced(next), PeerMessageOutcome::Blocks(blocks)))
-                    }
-                    Err(error) => Err(error),
                 }
             }
         };
+
+        if let Some(fork_height) = reorg_fork_height {
+            for session in self.connected.values_mut() {
+                match &mut session.sync {
+                    PeerSync::Synced(other_state) => other_state.on_reorg(fork_height),
+                    PeerSync::Syncing(other_state) => other_state.on_reorg(fork_height),
+                    PeerSync::Waiting(_) => {}
+                }
+            }
+        }
 
         match result {
             Ok((next_sync, outcome)) => {
@@ -1890,8 +2075,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
 
                 let chain_tip_changed = self.chain.tip() != tip_before;
-                let connected_blocks = matches!(outcome, PeerMessageOutcome::Blocks(_));
-                if chain_tip_changed || connected_blocks {
+                if chain_tip_changed {
                     let mut actions = Vec::new();
                     self.peer_manager.handle(
                         crate::peer_manager::PeerEvent::NewBlock {
@@ -1904,9 +2088,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     assert!(actions.is_empty());
                 }
                 let mut tip_advanced = chain_tip_changed;
-                let mut check_block_peer = tip_advanced;
+                let mut should_schedule = tip_advanced;
+                let mut any_dropped = false;
                 match outcome {
                     PeerMessageOutcome::None | PeerMessageOutcome::SyncProgress(_) => {}
+                    PeerMessageOutcome::BlockBuffered => {
+                        should_schedule = true;
+                    }
                     PeerMessageOutcome::Pong(nonce) => {
                         if !self
                             .send_to_peer(peer_id, crate::net_processing::PeerOutbound::Pong(nonce))
@@ -1932,7 +2120,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         })
                         .map_err(RunStop::Stdout)?;
                         tip_advanced = true;
-                        check_block_peer = true;
+                        should_schedule = true;
                     }
                     PeerMessageOutcome::Tip(tip) => {
                         if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&peer_id) {
@@ -1948,33 +2136,56 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             })
                             .map_err(RunStop::Stdout)?;
                             tip_advanced = true;
-                            check_block_peer = true;
                         }
+                        should_schedule = true;
                     }
-                    PeerMessageOutcome::Blocks(blocks) => {
-                        let (first, rest) = blocks.into_parts();
-                        let tip_height = self.chain.tip().height();
-                        for block in std::iter::once(first).chain(rest) {
-                            let height = block.height().get();
-                            if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&peer_id) {
-                                info.set_synced_blocks(height);
-                            }
-                            if self
-                                .block_throttle
-                                .should_emit(height, tip_height, now_tokio)
+                    PeerMessageOutcome::Blocks(batch) => {
+                        self.record_connected_batch(
+                            batch,
+                            address,
+                            now_tokio,
+                            peer_manager_secs,
+                            on_log,
+                        )?;
+                        should_schedule = true;
+                    }
+                    PeerMessageOutcome::ConnectedAndDropCulprit {
+                        prefix,
+                        culprit,
+                        error,
+                    } => {
+                        self.record_connected_batch(
+                            prefix,
+                            address,
+                            now_tokio,
+                            peer_manager_secs,
+                            on_log,
+                        )?;
+                        let run_error = crate::net::RunError::from(
+                            crate::net_processing::PeerError::BlockConnect(error),
+                        );
+                        if self.connected.contains_key(&culprit) {
+                            if let Some(violation) =
+                                crate::misbehavior::Violation::of_run(&run_error)
                             {
-                                on_log(&crate::logging::Event::Block {
-                                    peer: address,
-                                    block: &block,
-                                })
-                                .map_err(RunStop::Stdout)?;
+                                let mut actions = Vec::new();
+                                self.peer_manager.handle(
+                                    crate::peer_manager::PeerEvent::Misbehavior {
+                                        peer: culprit,
+                                        violation,
+                                    },
+                                    &mut self.rng,
+                                    &mut actions,
+                                );
                             }
+                            let end = PeerEnd::Run(run_error);
+                            self.drop_connected_peer(culprit, &end, on_log)?;
+                            any_dropped = true;
                         }
-                        check_block_peer = true;
+                        should_schedule = true;
                     }
                 }
 
-                let mut any_dropped = false;
                 if self.chain.tip().work() >= self.work_min {
                     if self.initial_sync_peer.is_some() {
                         self.initial_sync_peer = None;
@@ -1982,11 +2193,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     if self.promote_waiting_peers(on_log).await? {
                         any_dropped = true;
                     }
-                }
-                let prev_block_peer = self.block_peer;
-                if check_block_peer {
-                    let preferred = tip_advanced.then_some(peer_id);
-                    self.ensure_block_peer(preferred);
                 }
                 if self.tick_peer_once(peer_id, on_log).await? == PeerTickOutcome::Dropped {
                     any_dropped = true;
@@ -2005,12 +2211,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                             any_dropped = true;
                         }
                     }
-                } else if let Some(bp) = self.block_peer
-                    && (tip_advanced || self.block_peer != prev_block_peer)
-                    && bp != peer_id
-                    && self.tick_peer_once(bp, on_log).await? == PeerTickOutcome::Dropped
-                {
-                    any_dropped = true;
+                }
+                if should_schedule {
+                    let preferred = tip_advanced.then_some(peer_id);
+                    if self.schedule_block_downloads(preferred, on_log).await? {
+                        any_dropped = true;
+                    }
                 }
                 if any_dropped {
                     self.recover_after_peer_drop(on_log).await?;
@@ -2041,6 +2247,59 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
+    fn record_connected_batch(
+        &mut self,
+        batch: crate::block_download::ConnectedBatch,
+        fallback_address: std::net::SocketAddr,
+        now_tokio: tokio::time::Instant,
+        peer_manager_secs: u64,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let (first, rest) = batch.into_parts();
+        let tip_height = self.chain.tip().height();
+        let mut notified = std::collections::BTreeSet::new();
+        for entry in std::iter::once(first).chain(rest) {
+            let height = entry.block.height().get();
+            assert!(height <= tip_height);
+            if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&entry.peer) {
+                info.set_synced_blocks(height);
+            }
+            let peer_address = match self
+                .connected
+                .get(&entry.peer)
+                .map(|session| session.meta.address)
+            {
+                Some(peer_address) => {
+                    if notified.insert(entry.peer) {
+                        let mut actions = Vec::new();
+                        self.peer_manager.handle(
+                            crate::peer_manager::PeerEvent::NewBlock {
+                                peer: entry.peer,
+                                now_secs: peer_manager_secs,
+                            },
+                            &mut self.rng,
+                            &mut actions,
+                        );
+                        assert!(actions.is_empty());
+                    }
+                    peer_address
+                }
+                None => fallback_address,
+            };
+            if self
+                .block_throttle
+                .should_emit(height, tip_height, now_tokio)
+            {
+                on_log(&crate::logging::Event::Block {
+                    peer: peer_address,
+                    block: &entry.block,
+                })
+                .map_err(RunStop::Stdout)?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(false, mutants::skip)]
     fn assert_sync_invariants(&self) {
         if self.chain.tip().work() >= self.work_min {
@@ -2058,14 +2317,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .is_some_and(|session| matches!(session.sync, PeerSync::Syncing(_)))
             );
         }
-        if let Some(bp) = self.block_peer {
+        self.downloader
+            .assert_invariants(self.chain.connected_height());
+        for tracked_peer in self.downloader.tracked_peers() {
             assert!(
                 self.connected
-                    .get(&bp)
+                    .get(&tracked_peer)
                     .is_some_and(|session| matches!(session.sync, PeerSync::Synced(_)))
             );
-        } else {
-            assert_eq!(self.blocks.in_flight_count(), 0);
         }
     }
 
@@ -2099,36 +2358,118 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(any_dropped)
     }
 
-    fn ensure_block_peer(&mut self, preferred: Option<crate::peer_manager::PeerId>) {
-        let tip_work = self.chain.tip().work();
-        let preferred_synced = preferred.filter(|id| {
-            self.connected.get(id).is_some_and(|session| {
-                matches!(&session.sync, PeerSync::Synced(state) if state.best_work() >= Some(tip_work))
-            })
-        });
-        let best_synced = preferred_synced.or_else(|| {
-            self.connected
+    async fn schedule_block_downloads(
+        &mut self,
+        preferred: Option<crate::peer_manager::PeerId>,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<bool, RunStop> {
+        let mut any_dropped = false;
+        let now = tokio::time::Instant::now().into_std();
+        for _ in 0..=crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX {
+            let candidates: Vec<crate::block_download::DownloadCandidate> = self
+                .connected
                 .iter()
-                .find_map(|(&id, session)| match &session.sync {
-                    PeerSync::Synced(state) if state.best_work() >= Some(tip_work) => Some(id),
+                .filter_map(|(&id, session)| match &session.sync {
+                    PeerSync::Synced(state) if state.is_synced() && state.has_sent_headers() => {
+                        Some(crate::block_download::DownloadCandidate {
+                            peer: id,
+                            best: state.best(),
+                        })
+                    }
                     _ => None,
                 })
-        });
-        if let Some(bp) = self.block_peer
-            && let Some(session) = self.connected.get(&bp)
-            && let PeerSync::Synced(state) = &session.sync
-            && (state.best_work() >= Some(tip_work)
-                || self.blocks.in_flight_count() > 0
-                || best_synced.is_none())
-        {
-            return;
+                .collect();
+            let assigned = match &self.chain {
+                NodeChain::Direct(chain) => {
+                    self.downloader
+                        .assign_blocks(chain, &candidates, preferred, now)
+                }
+                NodeChain::Handle(handle) => {
+                    let downloader = Box::new(std::mem::take(&mut self.downloader));
+                    match handle
+                        .node_assign_blocks(downloader, candidates, preferred, now)
+                        .await
+                    {
+                        Ok((returned_downloader, assigned)) => {
+                            self.downloader = *returned_downloader;
+                            assigned
+                        }
+                        Err(crate::chain_owner::ChainCallError::Closed) => {
+                            return Err(RunStop::Fatal(
+                                crate::net::RunError::ChainClosed.to_string(),
+                            ));
+                        }
+                    }
+                }
+            };
+            let mut dropped_in_pass = false;
+            for request in assigned {
+                let record_result = {
+                    let session = self
+                        .connected
+                        .get_mut(&request.peer)
+                        .expect("assigned download peer must be connected");
+                    let PeerSync::Synced(state) = &mut session.sync else {
+                        unreachable!("assigned download peer must be synced");
+                    };
+                    state.record_block_request(&request.get_data)
+                };
+                if let Err(error) = record_result {
+                    let end = PeerEnd::Run(crate::net::RunError::from(error));
+                    self.drop_connected_peer(request.peer, &end, on_log)?;
+                    dropped_in_pass = true;
+                    any_dropped = true;
+                    continue;
+                }
+                if !self.send_to_peer(
+                    request.peer,
+                    crate::net_processing::PeerOutbound::GetData(request.get_data),
+                ) {
+                    self.drop_connected_peer(
+                        request.peer,
+                        &PeerEnd::Run(crate::net::RunError::Closed),
+                        on_log,
+                    )?;
+                    dropped_in_pass = true;
+                    any_dropped = true;
+                    continue;
+                }
+                self.update_rpc_stats(request.peer, now);
+            }
+            if !dropped_in_pass {
+                break;
+            }
         }
-        self.blocks.clear();
-        let any_synced = self
-            .connected
-            .iter()
-            .find_map(|(&id, session)| matches!(session.sync, PeerSync::Synced(_)).then_some(id));
-        self.block_peer = best_synced.or(any_synced);
+        self.refresh_metrics(tokio::time::Instant::now().into_std());
+        Ok(any_dropped)
+    }
+
+    fn tick_downloader(
+        &mut self,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<bool, RunStop> {
+        let now = tokio::time::Instant::now().into_std();
+        let ticked = self.downloader.tick(now, self.chain.connected_height());
+        for (peer_id, stall) in ticked.stall_warnings {
+            if let Some(session) = self.connected.get(&peer_id) {
+                let address = session.meta.address;
+                self.update_rpc_stats(peer_id, now);
+                on_log(&crate::logging::Event::Stall {
+                    peer: address,
+                    stall,
+                })
+                .map_err(RunStop::Stdout)?;
+            }
+        }
+        let mut any_dropped = false;
+        for (peer_id, error) in ticked.disconnects {
+            assert!(self.connected.contains_key(&peer_id));
+            let end = PeerEnd::Run(crate::net::RunError::from(error));
+            self.drop_connected_peer(peer_id, &end, on_log)?;
+            any_dropped = true;
+        }
+        self.refresh_metrics(tokio::time::Instant::now().into_std());
+        Ok(any_dropped)
     }
 
     async fn recover_after_peer_drop(
@@ -2162,12 +2503,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     }
                 }
             }
-            let prev_block_peer = self.block_peer;
-            self.ensure_block_peer(None);
-            if let Some(bp) = self.block_peer
-                && prev_block_peer != Some(bp)
-                && self.tick_peer_once(bp, on_log).await? == PeerTickOutcome::Dropped
-            {
+            if self.schedule_block_downloads(None, on_log).await? {
                 dropped_in_pass = true;
             }
             if !dropped_in_pass {
@@ -2189,7 +2525,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         peer_id: crate::peer_manager::PeerId,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        if self.tick_peer_once(peer_id, on_log).await? == PeerTickOutcome::Dropped {
+        let mut any_dropped =
+            self.tick_peer_once(peer_id, on_log).await? == PeerTickOutcome::Dropped;
+        if !any_dropped
+            && self.connected.get(&peer_id).is_some_and(|session| {
+                matches!(&session.sync, PeerSync::Synced(state) if state.is_synced() && state.has_sent_headers())
+            })
+            && self.schedule_block_downloads(Some(peer_id), on_log).await?
+        {
+            any_dropped = true;
+        }
+        if any_dropped {
             self.recover_after_peer_drop(on_log).await?;
         }
         Ok(())
@@ -2206,7 +2552,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let address = meta.address;
         let now = tokio::time::Instant::now().into_std();
         let nonce = crate::net::nonce();
-        let is_block_peer = self.block_peer == Some(peer_id);
 
         let mut outbounds: Vec<crate::net_processing::PeerOutbound> = Vec::new();
         let mut stalls: Vec<crate::net::StallWarning> = Vec::new();
@@ -2251,26 +2596,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             PeerSync::Synced(state) => {
                 let result = match &self.chain {
-                    NodeChain::Direct(chain) => {
-                        let blocks = is_block_peer.then_some(&mut self.blocks);
-                        state
-                            .tick(chain, blocks, now, nonce)
-                            .map_err(crate::net::RunError::from)
-                    }
+                    NodeChain::Direct(chain) => state
+                        .tick(chain, None, now, nonce)
+                        .map_err(crate::net::RunError::from),
                     NodeChain::Handle(handle) => {
-                        let blocks = is_block_peer.then(|| {
-                            std::mem::replace(
-                                &mut self.blocks,
-                                crate::net_processing::Blocks::new(),
-                            )
-                        });
-                        match handle.node_synced_tick(state, blocks, now, nonce).await {
-                            Ok((returned_blocks, result)) => {
-                                if let Some(blocks) = returned_blocks {
-                                    self.blocks = blocks;
-                                }
-                                result.map_err(crate::net::RunError::from)
-                            }
+                        match handle.node_synced_tick(state, now, nonce).await {
+                            Ok(result) => result.map_err(crate::net::RunError::from),
                             Err(crate::chain_owner::ChainCallError::Closed) => {
                                 Err(crate::net::RunError::ChainClosed)
                             }
@@ -2370,10 +2701,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if self.initial_sync_peer == Some(peer_id) {
             self.initial_sync_peer = None;
         }
-        if self.block_peer == Some(peer_id) {
-            self.block_peer = None;
-            self.blocks.clear();
-        }
+        self.downloader
+            .remove_peer(peer_id, self.chain.connected_height());
 
         let now_secs = self.now_secs(tokio::time::Instant::now());
         if self.peer_manager.peer(peer_id).is_some() {
@@ -2443,6 +2772,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             self.tick_peer(peer_id, on_log).await?;
         }
 
+        let now_std = tokio::time::Instant::now().into_std();
+        if self
+            .downloader
+            .next_wake()
+            .is_some_and(|wake| now_std >= wake)
+            && self.tick_downloader(on_log)?
+        {
+            self.recover_after_peer_drop(on_log).await?;
+        }
+
         let any_manual_ready = self
             .manual_targets
             .iter()
@@ -2476,13 +2815,34 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     }
 }
 
+struct NodeReorg<'a> {
+    downloader: &'a mut crate::block_download::BlockDownloader,
+    fork_height: Option<usize>,
+}
+
+impl crate::net_processing::BlockReorg for NodeReorg<'_> {
+    fn reorg(&mut self, fork_height: usize, connected_height: usize) {
+        self.downloader.reorg(fork_height, connected_height);
+        self.fork_height = Some(
+            self.fork_height
+                .map_or(fork_height, |prev| prev.min(fork_height)),
+        );
+    }
+}
+
 enum PeerMessageOutcome {
     None,
+    BlockBuffered,
     SyncProgress(Option<crate::net::SyncProgress>),
     Pong(u64),
     InitialSynced(crate::chain::Tip),
     Tip(crate::chain::Tip),
-    Blocks(crate::net_processing::ConnectedBlocks),
+    Blocks(crate::block_download::ConnectedBatch),
+    ConnectedAndDropCulprit {
+        prefix: crate::block_download::ConnectedBatch,
+        culprit: crate::peer_manager::PeerId,
+        error: crate::utxo::ConnectError,
+    },
 }
 
 enum OwnerLoopEvent {
@@ -3686,7 +4046,6 @@ mod tests {
                 .unwrap();
             assert_eq!(node.next_manager_tick, far_tick);
 
-            node.block_peer = Some(good_id);
             let bad_addr = test_message(crate::protocol::ADDR, &[0xff]);
             node.handle_peer_message(good_id, bad_addr, &mut on_log)
                 .await
@@ -3766,7 +4125,7 @@ mod tests {
                 .any(|a| matches!(a, crate::peer_manager::PeerAction::Disconnect { .. })),
             "unexpected disconnect inserting synthetic peer: {actions:?}"
         );
-        let rpc_info = crate::rpc::PeerInfo::outbound(
+        let mut rpc_info = crate::rpc::PeerInfo::outbound(
             peer_id.get(),
             addr,
             &fake_version(),
@@ -3776,6 +4135,9 @@ mod tests {
                 node.peer_manager.peer_relays_addrs(peer_id),
             ),
         );
+        if matches!(sync, super::PeerSync::Synced(_)) {
+            rpc_info.set_synced_headers(node.chain.tip().height());
+        }
         node.rpc_peers.borrow_mut().insert(peer_id, rpc_info);
         if let Some(idx) = manual_index {
             node.manual_targets[idx].activity = super::ManualTargetActivity::Active(peer_id);
@@ -3910,7 +4272,7 @@ mod tests {
 
             let id_a = crate::peer_manager::PeerId::new(1);
             let id_b = crate::peer_manager::PeerId::new(2);
-            let _rx_a = insert_synthetic_peer(
+            let mut rx_a = insert_synthetic_peer(
                 &mut node,
                 id_a,
                 addr_a,
@@ -3944,14 +4306,11 @@ mod tests {
             assert_eq!(node.manager_tick_interval(), super::MANAGER_TICK_ACTIVE);
             node.pending_dials.clear();
 
-            node.ensure_block_peer(None);
-            assert_eq!(node.block_peer, Some(id_b));
-
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
             tokio::time::pause();
             let now_before_stall = tokio::time::Instant::now();
             node.tick_peer(id_b, &mut on_log).await.unwrap();
-            assert!(node.blocks.in_flight_count() > 0);
+            assert!(node.downloader.in_flight_count() > 0);
             node.update_rpc_stats(id_a, now_before_stall.into_std());
             node.update_rpc_stats(id_b, now_before_stall.into_std());
             let snap_a = format!("{:?}", rpc_peers.borrow().get(&id_a).unwrap());
@@ -3965,16 +4324,9 @@ mod tests {
                 .unwrap();
             tokio::time::advance(std::time::Duration::from_secs(65)).await;
             let block_stall_time = tokio::time::Instant::now().into_std();
-            node.tick_peer(id_b, &mut on_log).await.unwrap();
+            assert!(!node.tick_downloader(&mut on_log).unwrap());
             let progress_with_bp = node.aggregate_progress(block_stall_time);
             assert!(progress_with_bp.peer_stall_seconds_at(block_stall_time) > 0);
-            node.block_peer = None;
-            let progress_without_bp = node.aggregate_progress(block_stall_time);
-            assert_eq!(
-                progress_without_bp.peer_stall_seconds_at(block_stall_time),
-                0
-            );
-            node.block_peer = Some(id_b);
             let _ = rx_b.try_recv();
 
             let wake_b_before = node.connected.get(&id_b).unwrap().meta.wake;
@@ -3988,12 +4340,16 @@ mod tests {
             node.handle_peer_message(id_a, msg4, &mut on_log)
                 .await
                 .unwrap();
-            assert!(matches!(
-                rx_b.try_recv(),
-                Ok(crate::net::OwnerToConn::Send(
-                    crate::net_processing::PeerOutbound::GetData(_)
-                ))
-            ));
+            let mut a_requested = false;
+            while let Ok(cmd) = rx_a.try_recv() {
+                if matches!(
+                    cmd,
+                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
+                ) {
+                    a_requested = true;
+                }
+            }
+            assert!(a_requested || !node.downloader.peer_in_flight_heights(id_b).is_empty());
             while rx_b.try_recv().is_ok() {}
             let wake_b_after_h4 = node.connected.get(&id_b).unwrap().meta.wake;
             let _ = wake_b_before;
@@ -4003,14 +4359,22 @@ mod tests {
                 &mut on_log,
             )
             .unwrap();
-            assert_eq!(node.block_peer, Some(id_b));
             tokio::time::advance(std::time::Duration::from_secs(2)).await;
             node.recover_after_peer_drop(&mut on_log).await.unwrap();
             assert_eq!(
                 node.connected.get(&id_b).unwrap().meta.wake,
                 wake_b_after_h4
             );
-            assert!(rx_b.try_recv().is_err());
+            assert!(
+                matches!(
+                    rx_b.try_recv(),
+                    Ok(crate::net::OwnerToConn::Send(
+                        crate::net_processing::PeerOutbound::GetData(_)
+                    ))
+                ),
+                "dropping peer A must immediately reassign its in-flight block to peer B"
+            );
+            while rx_b.try_recv().is_ok() {}
 
             let state_c = make_synced(node.chain_mut(), false);
             let id_c = crate::peer_manager::PeerId::new(10);
@@ -4022,6 +4386,7 @@ mod tests {
                 Some(0),
                 super::PeerSync::Synced(state_c),
             );
+            node.tick_peer(id_c, &mut on_log).await.unwrap();
             while rx_c.try_recv().is_ok() {}
             let before_drop_b = tokio::time::Instant::now();
             node.drop_connected_peer(
@@ -4030,10 +4395,10 @@ mod tests {
                 &mut on_log,
             )
             .unwrap();
-            assert_eq!(node.block_peer, None);
+            assert_eq!(node.downloader.in_flight_count(), 0);
             assert!(node.manual_targets[1].retry_at().unwrap() > before_drop_b);
             node.recover_after_peer_drop(&mut on_log).await.unwrap();
-            assert_eq!(node.block_peer, Some(id_c));
+            assert!(node.downloader.peer_in_flight_count(id_c) > 0);
             assert!(rx_c.try_recv().is_ok());
 
             let invalid_addr_msg = test_message(crate::protocol::ADDR, &[0xff]);
@@ -4041,7 +4406,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(node.connected_count(), 1);
-            let _ = node.block_peer;
 
             node.drop_connected_peer(
                 id_c,
@@ -5217,9 +5581,7 @@ mod tests {
                 super::PeerSync::Synced(state_b),
             );
 
-            node.ensure_block_peer(None);
-            assert_eq!(node.block_peer, Some(id_a));
-            assert_eq!(node.blocks.in_flight_count(), 0);
+            assert_eq!(node.downloader.in_flight_count(), 0);
 
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
             let far_tick = tokio::time::Instant::now() + std::time::Duration::from_secs(3_600);
@@ -5247,7 +5609,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(node.next_manager_tick, far_tick);
-            assert_eq!(node.block_peer, Some(id_b));
+            assert_eq!(node.downloader.peer_in_flight_heights(id_b), vec![3]);
             let mut b_requested_block = false;
             while let Ok(cmd) = rx_b.try_recv() {
                 if matches!(
@@ -5281,7 +5643,8 @@ mod tests {
             node.handle_peer_message(id_a, msg4, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id_b));
+            assert_eq!(node.downloader.peer_in_flight_heights(id_b), vec![3]);
+            assert_eq!(node.downloader.peer_in_flight_heights(id_a), vec![4]);
             while rx_a.try_recv().is_ok() {}
             while rx_b.try_recv().is_ok() {}
 
@@ -5293,16 +5656,15 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(node.chain().connected_height(), 3);
-            assert_eq!(node.block_peer, Some(id_b));
             let blk4_msg = test_message(
                 crate::protocol::BLOCK,
                 &encode_block_payload(&blocks_mined[3]),
             );
-            node.handle_peer_message(id_b, blk4_msg, &mut on_log)
+            node.handle_peer_message(id_a, blk4_msg, &mut on_log)
                 .await
                 .unwrap();
             assert_eq!(node.chain().connected_height(), 4);
-            assert_eq!(node.blocks.in_flight_count(), 0);
+            assert_eq!(node.downloader.in_flight_count(), 0);
 
             let blocks_extra = mine_regtest_chain(blocks_mined[3].header, 5, 2, 41);
             let msg5 = test_message(
@@ -5312,8 +5674,8 @@ mod tests {
             node.handle_peer_message(id_b, msg5, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id_b));
-            assert_eq!(node.blocks.in_flight_count(), 1);
+            assert_eq!(node.downloader.peer_in_flight_heights(id_b), vec![5]);
+            assert_eq!(node.downloader.in_flight_count(), 1);
             let msg6 = test_message(
                 crate::protocol::HEADERS,
                 &encode_headers_payload(&[blocks_extra[1].header]),
@@ -5321,8 +5683,8 @@ mod tests {
             node.handle_peer_message(id_a, msg6, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id_b));
-            assert_eq!(node.blocks.in_flight_count(), 2);
+            assert_eq!(node.downloader.peer_in_flight_heights(id_a), vec![6]);
+            assert_eq!(node.downloader.in_flight_count(), 2);
             while rx_a.try_recv().is_ok() {}
             let blk5 = test_message(
                 crate::protocol::BLOCK,
@@ -5335,7 +5697,7 @@ mod tests {
             node.handle_peer_message(id_b, blk5, &mut on_log)
                 .await
                 .unwrap();
-            node.handle_peer_message(id_b, blk6, &mut on_log)
+            node.handle_peer_message(id_a, blk6, &mut on_log)
                 .await
                 .unwrap();
             assert_eq!(node.chain().connected_height(), 6);
@@ -5345,14 +5707,11 @@ mod tests {
                 crate::protocol::HEADERS,
                 &encode_headers_payload(&[blocks_drain[0].header]),
             );
-            let prev_blocks =
-                std::mem::replace(&mut node.blocks, crate::net_processing::Blocks::new());
-            drop(prev_blocks);
-            node.block_peer = Some(id_b);
+            node.downloader.clear();
             node.handle_peer_message(id_a, msg7, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id_a));
+            assert_eq!(node.downloader.peer_in_flight_heights(id_a), vec![7]);
             let mut a_requested_after_switch = false;
             while let Ok(cmd) = rx_a.try_recv() {
                 if matches!(
@@ -5373,8 +5732,9 @@ mod tests {
             node.handle_peer_message(id_a, msg_16, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id_a));
-            assert_eq!(node.blocks.in_flight_count(), 16);
+            assert_eq!(node.downloader.peer_in_flight_count(id_a), 16);
+            assert_eq!(node.downloader.in_flight_count(), 16);
+            while rx_b.try_recv().is_ok() {}
             let msg_17 = test_message(
                 crate::protocol::HEADERS,
                 &encode_headers_payload(&[window_blocks[16].header]),
@@ -5382,9 +5742,19 @@ mod tests {
             node.handle_peer_message(id_b, msg_17, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id_a));
-            assert_eq!(node.blocks.in_flight_count(), 16);
-            while rx_b.try_recv().is_ok() {}
+            assert_eq!(node.downloader.peer_in_flight_count(id_a), 16);
+            assert_eq!(node.downloader.peer_in_flight_heights(id_b), vec![23, 24]);
+            assert_eq!(node.downloader.in_flight_count(), 18);
+            let mut b_requested_parallel = false;
+            while let Ok(cmd) = rx_b.try_recv() {
+                if matches!(
+                    cmd,
+                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
+                ) {
+                    b_requested_parallel = true;
+                }
+            }
+            assert!(b_requested_parallel);
 
             for blk in &window_blocks[..15] {
                 let blk_msg = test_message(crate::protocol::BLOCK, &encode_block_payload(blk));
@@ -5400,17 +5770,14 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(node.chain().connected_height(), 22);
-            assert_eq!(node.block_peer, Some(id_b));
-            let mut b_requested_17 = false;
-            while let Ok(cmd) = rx_b.try_recv() {
-                if matches!(
-                    cmd,
-                    crate::net::OwnerToConn::Send(crate::net_processing::PeerOutbound::GetData(_))
-                ) {
-                    b_requested_17 = true;
-                }
+            for blk in &window_blocks[15..17] {
+                let blk_msg = test_message(crate::protocol::BLOCK, &encode_block_payload(blk));
+                node.handle_peer_message(id_b, blk_msg, &mut on_log)
+                    .await
+                    .unwrap();
             }
-            assert!(b_requested_17);
+            assert_eq!(node.chain().connected_height(), 24);
+            assert_eq!(node.downloader.in_flight_count(), 0);
 
             node.drain_background().await;
         });
@@ -5825,8 +6192,11 @@ mod tests {
             drop(rx3);
             drop(rx4);
             node.recover_after_peer_drop(&mut on_log).await.unwrap();
+            assert_eq!(node.connected_count(), 2);
+            node.tick_peer(id3, &mut on_log).await.unwrap();
+            node.tick_peer(id4, &mut on_log).await.unwrap();
             assert_eq!(node.connected_count(), 0);
-            assert_eq!(node.block_peer, None);
+            assert_eq!(node.downloader.in_flight_count(), 0);
 
             let id5 = crate::peer_manager::PeerId::new(5);
             let _rx5 = insert_synthetic_peer(
@@ -5871,37 +6241,39 @@ mod tests {
                 super::PeerSync::Synced(s7),
             );
             let headers =
-                mine_regtest_chain(crate::chainparams::Network::Regtest.genesis(), 1, 3, 88);
-            let h1_msg = test_message(
-                crate::protocol::HEADERS,
-                &encode_headers_payload(&[headers[0].header]),
-            );
+                mine_regtest_chain(crate::chainparams::Network::Regtest.genesis(), 1, 19, 88);
+            let first_17: Vec<_> = headers[..17].iter().map(|b| b.header).collect();
+            let h1_msg = test_message(crate::protocol::HEADERS, &encode_headers_payload(&first_17));
             node.handle_peer_message(id5, h1_msg, &mut on_log)
                 .await
                 .unwrap();
-            assert_eq!(node.block_peer, Some(id5));
-            node.blocks.clear();
-            node.block_peer = Some(ping_id);
+            assert_eq!(node.downloader.peer_in_flight_count(id5), 16);
             node.tick_peer(ping_id, &mut on_log).await.unwrap();
-            assert_eq!(node.blocks.in_flight_count(), 1);
+            assert_eq!(node.downloader.peer_in_flight_heights(ping_id), vec![17]);
             drop(rx7);
             node.next_manager_tick = far_tick;
             let h2_msg = test_message(
                 crate::protocol::HEADERS,
-                &encode_headers_payload(&[headers[1].header]),
+                &encode_headers_payload(&[headers[17].header]),
             );
             node.handle_peer_message(id5, h2_msg, &mut on_log)
                 .await
                 .unwrap();
             assert!(node.next_manager_tick < far_tick);
             assert!(!node.connected.contains_key(&ping_id));
-            assert_eq!(node.block_peer, Some(id5));
+            assert_eq!(node.downloader.peer_in_flight_count(id5), 16);
 
+            for block in &headers[..3] {
+                let blk_msg = test_message(crate::protocol::BLOCK, &encode_block_payload(block));
+                node.handle_peer_message(id5, blk_msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
             drop(_rx5);
             node.next_manager_tick = far_tick;
             let h3_msg = test_message(
                 crate::protocol::HEADERS,
-                &encode_headers_payload(&[headers[2].header]),
+                &encode_headers_payload(&[headers[18].header]),
             );
             node.handle_peer_message(id5, h3_msg, &mut on_log)
                 .await
@@ -6119,8 +6491,7 @@ mod tests {
                     .last_block_at_secs(),
                 None
             );
-            node.block_peer = Some(victim_id);
-            node.blocks.clear();
+            node.downloader.clear();
 
             tokio::time::advance(std::time::Duration::from_secs(
                 crate::peer_manager::EXTRA_PEER_CHECK_INTERVAL_SECS - 1,
@@ -6146,10 +6517,7 @@ mod tests {
                     .any(|msg| msg == "evicted extra outbound peer"),
                 "{evicted_logs:?}"
             );
-            assert!(
-                node.block_peer.is_some() && node.block_peer != Some(victim_id),
-                "evicting block_peer must fail over to another synced peer"
-            );
+            assert_eq!(node.downloader.peer_in_flight_count(victim_id), 0);
 
             node.drain_background().await;
         });
@@ -6393,8 +6761,6 @@ mod tests {
                         .unwrap();
                 }
             }
-            node.blocks.clear();
-            node.block_peer = None;
 
             let before_h3 = tokio::time::Instant::now();
             let h3_msg = test_message(
@@ -6413,8 +6779,20 @@ mod tests {
                 node.connected.get(&id_lagging).unwrap().meta.wake.unwrap()
                     <= before_h3 + std::time::Duration::from_mins(5)
             );
-            node.blocks.clear();
-            node.block_peer = None;
+            for (idx, blk) in mined.iter().enumerate() {
+                let height = idx + 1;
+                let owner = [id_fast, id_lagging, id_recovering]
+                    .into_iter()
+                    .find(|&id| node.downloader.peer_in_flight_heights(id).contains(&height));
+                if let Some(owner_id) = owner {
+                    let blk_msg = test_message(crate::protocol::BLOCK, &encode_block_payload(blk));
+                    node.handle_peer_message(owner_id, blk_msg, &mut on_log)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(node.chain.connected_height(), 3);
+            assert_eq!(node.downloader.in_flight_count(), 0);
 
             let mut lagging_got_getheaders = false;
             let mut recovering_got_getheaders = false;
@@ -6471,8 +6849,6 @@ mod tests {
                     );
                     assert!(node.connected.contains_key(&id_lagging));
                 }
-                node.blocks.clear();
-                node.block_peer = None;
             }
 
             assert!(
@@ -6659,8 +7035,7 @@ mod tests {
                 );
                 assert!(tmp.is_empty());
             }
-            node.block_peer = Some(id_block_relay);
-            node.blocks.clear();
+            node.downloader.clear();
 
             tokio::time::advance(std::time::Duration::from_secs(
                 crate::peer_manager::EXTRA_PEER_CHECK_INTERVAL_SECS,
@@ -6673,16 +7048,829 @@ mod tests {
                 &mut on_log,
             )
             .unwrap();
-            assert_eq!(node.block_peer, None);
             node.recover_after_peer_drop(&mut on_log).await.unwrap();
 
             assert!(!node.connected.contains_key(&id_victim));
             assert_eq!(node.peer_manager.slot_counts().full_outbound, 2);
+            assert_eq!(node.downloader.peer_in_flight_count(id_victim), 0);
+            assert_eq!(node.downloader.peer_in_flight_count(id_block_relay), 0);
+
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn multi_peer_parallel_block_download_exceeds_16_and_connects_out_of_order() {
+        runtime().block_on(async {
+            let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let mined = mine_regtest_chain(genesis, 1, 48, 701);
+            let headers: Vec<_> = mined.iter().map(|block| block.header).collect();
+            let payload = encode_headers_payload(&headers);
+            let clock = u64::from(headers.last().unwrap().time);
+            chain
+                .extend(
+                    crate::protocol::Headers::decode(&mut payload.as_slice()).unwrap(),
+                    clock,
+                )
+                .unwrap();
+
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let addrs: Vec<std::net::SocketAddr> = (0..3)
+                .map(|idx| format!("127.0.0.{}:18444", 120 + idx).parse().unwrap())
+                .collect();
+            let mode = super::PeerMode::ConnectOnly {
+                peers: addrs
+                    .iter()
+                    .map(|&addr| {
+                        super::PeerTarget::Address(crate::net::PeerAddress::new(addr).unwrap())
+                    })
+                    .collect(),
+            };
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [71u8; 32],
+                        crate::chainparams::Network::Regtest,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(71),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                None,
+            );
+
+            let start = std::time::Instant::now();
+            let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+            let make_synced = |chain: &mut crate::chain::Chain| {
+                let s = crate::net_processing::SyncingState::new(
+                    chain,
+                    work_min,
+                    crate::headerssync::Salt::new([1, 2], 0),
+                    0,
+                );
+                let (s, _, _) = s.tick(chain, start, 1).unwrap();
+                let empty = test_message(crate::protocol::HEADERS, &[0]);
+                let crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(synced, _),
+                ) = s.receive_step(chain, None, &empty, clock, start).unwrap()
+                else {
+                    panic!("expected synced");
+                };
+                *synced
+            };
+
+            let block_logs = std::cell::RefCell::new(Vec::<usize>::new());
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                if let crate::logging::Event::Block { block, .. } = event {
+                    block_logs.borrow_mut().push(block.height().get());
+                }
+                Ok(())
+            };
+            let ids = [
+                crate::peer_manager::PeerId::new(1),
+                crate::peer_manager::PeerId::new(2),
+                crate::peer_manager::PeerId::new(3),
+            ];
+            let mut rxs = Vec::new();
+            for (idx, &id) in ids.iter().enumerate() {
+                let state = make_synced(node.chain_mut());
+                let rx = insert_synthetic_peer(
+                    &mut node,
+                    id,
+                    addrs[idx],
+                    crate::peer_manager::PeerRole::Manual,
+                    Some(idx),
+                    super::PeerSync::Synced(state),
+                );
+                rxs.push(rx);
+            }
+            for &id in &ids {
+                node.tick_peer(id, &mut on_log).await.unwrap();
+            }
+
+            assert_eq!(node.downloader.in_flight_count(), 48);
+            for (idx, &id) in ids.iter().enumerate() {
+                let expected: Vec<usize> = ((idx * 16 + 1)..=((idx + 1) * 16)).collect();
+                assert_eq!(node.downloader.peer_in_flight_heights(id), expected);
+                let snap = format!("{:?}", rpc_peers.borrow().get(&id).unwrap());
+                assert!(snap.contains(&format!("in_flight: {expected:?}")), "{snap}");
+            }
+            assert_eq!(
+                node.aggregate_progress(std::time::Instant::now())
+                    .blocks_in_flight(),
+                48
+            );
+
+            for (idx, block) in mined.iter().enumerate().take(48).skip(16) {
+                let owner = if idx < 32 { ids[1] } else { ids[2] };
+                let msg = test_message(crate::protocol::BLOCK, &encode_block_payload(block));
+                node.handle_peer_message(owner, msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(node.chain().connected_height(), 0);
+            assert_eq!(node.downloader.buffered_count(), 32);
+            assert_eq!(node.downloader.in_flight_count(), 16);
+
+            for block in &mined[..16] {
+                let msg = test_message(crate::protocol::BLOCK, &encode_block_payload(block));
+                node.handle_peer_message(ids[0], msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(node.chain().connected_height(), 48);
+            assert_eq!(node.downloader.in_flight_count(), 0);
+            assert_eq!(node.downloader.buffered_count(), 0);
+            assert_eq!(node.downloader.buffered_bytes(), 0);
+            assert!(!block_logs.borrow().is_empty());
+            for (idx, &id) in ids.iter().enumerate() {
+                let expected_synced = (idx + 1) * 16;
+                let snap = format!("{:?}", rpc_peers.borrow().get(&id).unwrap());
+                assert!(
+                    snap.contains(&format!("synced_blocks: Some({expected_synced})")),
+                    "{snap}"
+                );
+            }
+
+            drop(rxs);
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn node_block_stall_timeout_disconnects_doubles_and_reassigns_preserving_buffer() {
+        runtime().block_on(async {
+            tokio::time::pause();
+            let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let total = crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 16;
+            let mined = mine_regtest_chain(genesis, 1, total, 702);
+            let headers: Vec<_> = mined.iter().map(|block| block.header).collect();
+            let payload = encode_headers_payload(&headers);
+            let clock = u64::from(headers.last().unwrap().time);
+            chain
+                .extend(
+                    crate::protocol::Headers::decode(&mut payload.as_slice()).unwrap(),
+                    clock,
+                )
+                .unwrap();
+
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let addr_s1: std::net::SocketAddr = "127.0.0.130:18444".parse().unwrap();
+            let addr_fast: std::net::SocketAddr = "127.0.0.131:18444".parse().unwrap();
+            let addr_s2: std::net::SocketAddr = "127.0.0.132:18444".parse().unwrap();
+            let mode = super::PeerMode::ConnectOnly {
+                peers: [addr_s1, addr_fast, addr_s2]
+                    .iter()
+                    .map(|&addr| {
+                        super::PeerTarget::Address(crate::net::PeerAddress::new(addr).unwrap())
+                    })
+                    .collect(),
+            };
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [72u8; 32],
+                        crate::chainparams::Network::Regtest,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(72),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                None,
+            );
+
+            let start = tokio::time::Instant::now().into_std();
+            let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+            let make_synced = |chain: &mut crate::chain::Chain| {
+                let s = crate::net_processing::SyncingState::new(
+                    chain,
+                    work_min,
+                    crate::headerssync::Salt::new([3, 4], 0),
+                    0,
+                );
+                let (s, _, _) = s.tick(chain, start, 1).unwrap();
+                let empty = test_message(crate::protocol::HEADERS, &[0]);
+                let crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(synced, _),
+                ) = s.receive_step(chain, None, &empty, clock, start).unwrap()
+                else {
+                    panic!("expected synced");
+                };
+                *synced
+            };
+
+            let end_reasons = std::cell::RefCell::new(Vec::<(String, String)>::new());
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                if let crate::logging::Event::End {
+                    destination,
+                    reason,
+                    ..
+                } = event
+                {
+                    end_reasons
+                        .borrow_mut()
+                        .push((destination.to_string(), reason.to_string()));
+                }
+                Ok(())
+            };
+
+            let id_s1 = crate::peer_manager::PeerId::new(1);
+            let id_fast = crate::peer_manager::PeerId::new(2);
+            let id_s2 = crate::peer_manager::PeerId::new(3);
+            let s1 = make_synced(node.chain_mut());
+            let s_fast = make_synced(node.chain_mut());
+            let mut _rx_s1 = insert_synthetic_peer(
+                &mut node,
+                id_s1,
+                addr_s1,
+                crate::peer_manager::PeerRole::Manual,
+                Some(0),
+                super::PeerSync::Synced(s1),
+            );
+            let mut rx_fast = insert_synthetic_peer(
+                &mut node,
+                id_fast,
+                addr_fast,
+                crate::peer_manager::PeerRole::Manual,
+                Some(1),
+                super::PeerSync::Synced(s_fast),
+            );
+
+            node.tick_peer(id_s1, &mut on_log).await.unwrap();
+            node.tick_peer(id_fast, &mut on_log).await.unwrap();
+            assert_eq!(
+                node.downloader.peer_in_flight_heights(id_s1),
+                (1..=16).collect::<Vec<_>>()
+            );
+
+            loop {
+                while rx_fast.try_recv().is_ok() {}
+                let heights = node.downloader.peer_in_flight_heights(id_fast);
+                if heights.is_empty() {
+                    break;
+                }
+                for height in heights {
+                    let msg = test_message(
+                        crate::protocol::BLOCK,
+                        &encode_block_payload(&mined[height - 1]),
+                    );
+                    node.handle_peer_message(id_fast, msg, &mut on_log)
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                node.downloader.buffered_count(),
+                crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW - 16
+            );
+            assert_eq!(node.downloader.active_stalling_peer(), Some(id_s1));
+
+            let now = tokio::time::Instant::now();
+            node.next_manager_tick = now + std::time::Duration::from_hours(1);
+            assert!(node.next_wake() <= now + std::time::Duration::from_secs(2));
+
+            tokio::time::advance(std::time::Duration::from_millis(1_999)).await;
+            node.handle_timers(&mut on_log).await.unwrap();
+            assert!(node.connected.contains_key(&id_s1));
+
+            let s2 = make_synced(node.chain_mut());
+            let mut _rx_s2 = insert_synthetic_peer(
+                &mut node,
+                id_s2,
+                addr_s2,
+                crate::peer_manager::PeerRole::Manual,
+                Some(2),
+                super::PeerSync::Synced(s2),
+            );
+            node.tick_peer(id_s2, &mut on_log).await.unwrap();
+
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            node.handle_timers(&mut on_log).await.unwrap();
+            assert!(!node.connected.contains_key(&id_s1));
+            assert!(!node.peer_manager.discouraged().contains(addr_s1.ip()));
             assert!(
-                node.block_peer.is_some()
-                    && node.block_peer != Some(id_victim)
-                    && node.block_peer != Some(id_block_relay),
-                "recover_after_peer_drop must re-select block_peer if drive_dials evicts it"
+                end_reasons.borrow().iter().any(|(dest, reason)| {
+                    dest == &addr_s1.to_string() && reason == "peer: stalled block download for 2 s"
+                }),
+                "{:?}",
+                end_reasons.borrow()
+            );
+            assert_eq!(
+                node.downloader.buffered_count(),
+                crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW - 16
+            );
+            assert_eq!(
+                node.downloader.stalling_timeout(),
+                std::time::Duration::from_secs(4)
+            );
+
+            let reassigned_holder = node
+                .downloader
+                .active_stalling_peer()
+                .expect("new staller holds oldest block");
+            assert_ne!(reassigned_holder, id_s1);
+            assert_eq!(
+                node.downloader.peer_in_flight_heights(reassigned_holder),
+                (1..=16).collect::<Vec<_>>()
+            );
+
+            tokio::time::advance(std::time::Duration::from_millis(3_999)).await;
+            node.handle_timers(&mut on_log).await.unwrap();
+            assert!(node.connected.contains_key(&reassigned_holder));
+
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            node.handle_timers(&mut on_log).await.unwrap();
+            assert!(!node.connected.contains_key(&reassigned_holder));
+            assert_eq!(
+                node.downloader.stalling_timeout(),
+                std::time::Duration::from_secs(8)
+            );
+
+            let survivor = if reassigned_holder == id_fast {
+                id_s2
+            } else {
+                id_fast
+            };
+            assert_eq!(
+                node.downloader.peer_in_flight_heights(survivor),
+                (1..=16).collect::<Vec<_>>()
+            );
+            for height in 1..=16 {
+                let msg = test_message(
+                    crate::protocol::BLOCK,
+                    &encode_block_payload(&mined[height - 1]),
+                );
+                node.handle_peer_message(survivor, msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                node.chain().connected_height(),
+                crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
+            );
+            assert_eq!(node.downloader.buffered_count(), 0);
+            assert_eq!(
+                node.downloader.peer_in_flight_heights(survivor),
+                ((crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 1)..=total).collect::<Vec<_>>()
+            );
+            for height in (crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 1)..=total {
+                let msg = test_message(
+                    crate::protocol::BLOCK,
+                    &encode_block_payload(&mined[height - 1]),
+                );
+                node.handle_peer_message(survivor, msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(node.chain().connected_height(), total);
+            assert_eq!(node.downloader.in_flight_count(), 0);
+            assert_eq!(
+                node.downloader.stalling_timeout(),
+                crate::block_download::BLOCK_STALLING_TIMEOUT_DEFAULT
+            );
+
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn node_invalid_buffered_block_discourages_culprit_and_preserves_honest_peer() {
+        runtime().block_on(async {
+            let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let mut mined = mine_regtest_chain(genesis, 1, 17, 703);
+
+            let prev = mined[16].header;
+            let height_nz = std::num::NonZeroUsize::new(18).unwrap();
+            let mut script_sig = crate::block::encode_bip34_height(height_nz)
+                .as_slice()
+                .to_vec();
+            script_sig.extend_from_slice(&703_u32.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let bad_spend = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x55; 32]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let mut pair = [0u8; 64];
+            pair[..32].copy_from_slice(coinbase.txid().as_ref());
+            pair[32..].copy_from_slice(bad_spend.txid().as_ref());
+            let bad_merkle = bitcoin_hashes::sha256d::Hash::hash(&pair).to_byte_array();
+            let bad_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: bad_merkle,
+                time: prev.time + 1,
+                ..genesis
+            });
+            mined.push(crate::block::Block {
+                header: bad_header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: vec![bad_spend],
+                }),
+            });
+
+            let headers: Vec<_> = mined.iter().map(|block| block.header).collect();
+            let payload = encode_headers_payload(&headers);
+            let clock = u64::from(headers.last().unwrap().time);
+            chain
+                .extend(
+                    crate::protocol::Headers::decode(&mut payload.as_slice()).unwrap(),
+                    clock,
+                )
+                .unwrap();
+
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let addr_honest: std::net::SocketAddr = "127.0.0.140:18444".parse().unwrap();
+            let addr_evil: std::net::SocketAddr = "127.0.0.141:18444".parse().unwrap();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [73u8; 32],
+                        crate::chainparams::Network::Regtest,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(73),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                None,
+            );
+
+            let start = std::time::Instant::now();
+            let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+            let make_synced = |chain: &mut crate::chain::Chain| {
+                let s = crate::net_processing::SyncingState::new(
+                    chain,
+                    work_min,
+                    crate::headerssync::Salt::new([5, 6], 0),
+                    0,
+                );
+                let (s, _, _) = s.tick(chain, start, 1).unwrap();
+                let empty = test_message(crate::protocol::HEADERS, &[0]);
+                let crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(synced, _),
+                ) = s.receive_step(chain, None, &empty, clock, start).unwrap()
+                else {
+                    panic!("expected synced");
+                };
+                *synced
+            };
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let id_honest = crate::peer_manager::PeerId::new(1);
+            let id_evil = crate::peer_manager::PeerId::new(2);
+            let s_honest = make_synced(node.chain_mut());
+            let s_evil = make_synced(node.chain_mut());
+            let mut _rx_honest = insert_synthetic_peer(
+                &mut node,
+                id_honest,
+                addr_honest,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s_honest),
+            );
+            let mut _rx_evil = insert_synthetic_peer(
+                &mut node,
+                id_evil,
+                addr_evil,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s_evil),
+            );
+            node.tick_peer(id_honest, &mut on_log).await.unwrap();
+            node.tick_peer(id_evil, &mut on_log).await.unwrap();
+            assert_eq!(
+                node.downloader.peer_in_flight_heights(id_honest),
+                (1..=16).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                node.downloader.peer_in_flight_heights(id_evil),
+                vec![17, 18]
+            );
+
+            for height in [17, 18] {
+                let msg = test_message(
+                    crate::protocol::BLOCK,
+                    &encode_block_payload(&mined[height - 1]),
+                );
+                node.handle_peer_message(id_evil, msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(node.downloader.buffered_count(), 2);
+
+            for height in 1..=16 {
+                let msg = test_message(
+                    crate::protocol::BLOCK,
+                    &encode_block_payload(&mined[height - 1]),
+                );
+                node.handle_peer_message(id_honest, msg, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(node.chain().connected_height(), 17);
+            assert!(node.connected.contains_key(&id_honest));
+            assert!(!node.connected.contains_key(&id_evil));
+            assert!(!node.peer_manager.discouraged().contains(addr_honest.ip()));
+            assert!(node.peer_manager.discouraged().contains(addr_evil.ip()));
+
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn node_self_culprit_schedule_drop_failover_and_live_reorg_clear_old_fork() {
+        runtime().block_on(async {
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            let make_bad_block = |prev: crate::block::BlockHeader, height: usize, tag: u32| {
+                let height_nz = std::num::NonZeroUsize::new(height).unwrap();
+                let mut script_sig = crate::block::encode_bip34_height(height_nz)
+                    .as_slice()
+                    .to_vec();
+                script_sig.extend_from_slice(&tag.to_le_bytes());
+                let coinbase = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                            vout: u32::MAX,
+                        },
+                        script_sig,
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 0,
+                        script_pubkey: vec![0x51],
+                    }],
+                    0,
+                )
+                .unwrap();
+                let bad_spend = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x44; 32]),
+                            vout: 0,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 1_000,
+                        script_pubkey: vec![0x51],
+                    }],
+                    0,
+                )
+                .unwrap();
+                let mut pair = [0u8; 64];
+                pair[..32].copy_from_slice(coinbase.txid().as_ref());
+                pair[32..].copy_from_slice(bad_spend.txid().as_ref());
+                let bad_merkle = bitcoin_hashes::sha256d::Hash::hash(&pair).to_byte_array();
+                let bad_header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root: bad_merkle,
+                    time: prev.time + 1,
+                    ..genesis
+                });
+                crate::block::Block {
+                    header: bad_header,
+                    transactions: Some(crate::block::Transactions {
+                        first: coinbase,
+                        rest: vec![bad_spend],
+                    }),
+                }
+            };
+
+            let b1 = mine_regtest_block(1, genesis, 801);
+            let b2_bad = make_bad_block(b1.header, 2, 801);
+            let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let payload = encode_headers_payload(&[b1.header, b2_bad.header]);
+            let clock = u64::from(b2_bad.header.time);
+            chain
+                .extend(
+                    crate::protocol::Headers::decode(&mut payload.as_slice()).unwrap(),
+                    clock,
+                )
+                .unwrap();
+
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let addr1: std::net::SocketAddr = "127.0.0.150:18444".parse().unwrap();
+            let addr2: std::net::SocketAddr = "127.0.0.151:18444".parse().unwrap();
+            let addr3: std::net::SocketAddr = "127.0.0.152:18444".parse().unwrap();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [74u8; 32],
+                        crate::chainparams::Network::Regtest,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(74),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                None,
+            );
+
+            let start = std::time::Instant::now();
+            let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+            let make_synced = |chain: &mut crate::chain::Chain| {
+                let s = crate::net_processing::SyncingState::new(
+                    chain,
+                    work_min,
+                    crate::headerssync::Salt::new([7, 8], 0),
+                    0,
+                );
+                let (s, _, _) = s.tick(chain, start, 1).unwrap();
+                let empty = test_message(crate::protocol::HEADERS, &[0]);
+                let crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(synced, _),
+                ) = s.receive_step(chain, None, &empty, clock, start).unwrap()
+                else {
+                    panic!("expected synced");
+                };
+                *synced
+            };
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let id1 = crate::peer_manager::PeerId::new(1);
+            let id2 = crate::peer_manager::PeerId::new(2);
+            let id3 = crate::peer_manager::PeerId::new(3);
+            let s1 = make_synced(node.chain_mut());
+            let s2 = make_synced(node.chain_mut());
+            let rx1 = insert_synthetic_peer(
+                &mut node,
+                id1,
+                addr1,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s1),
+            );
+            let _rx2 = insert_synthetic_peer(
+                &mut node,
+                id2,
+                addr2,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s2),
+            );
+            assert!(
+                node.tick_peer_once(id1, &mut on_log).await.unwrap()
+                    == super::PeerTickOutcome::Active
+            );
+            assert!(
+                node.tick_peer_once(id2, &mut on_log).await.unwrap()
+                    == super::PeerTickOutcome::Active
+            );
+            drop(rx1);
+            assert!(
+                node.schedule_block_downloads(Some(id1), &mut on_log)
+                    .await
+                    .unwrap()
+            );
+            assert!(!node.connected.contains_key(&id1));
+            assert_eq!(node.downloader.peer_in_flight_heights(id2), vec![1, 2]);
+
+            let msg_b2 = test_message(crate::protocol::BLOCK, &encode_block_payload(&b2_bad));
+            node.handle_peer_message(id2, msg_b2, &mut on_log)
+                .await
+                .unwrap();
+            assert_eq!(node.downloader.buffered_count(), 1);
+            let msg_b1 = test_message(crate::protocol::BLOCK, &encode_block_payload(&b1));
+            node.handle_peer_message(id2, msg_b1, &mut on_log)
+                .await
+                .unwrap();
+            assert_eq!(node.chain().connected_height(), 1);
+            assert!(!node.connected.contains_key(&id2));
+            assert!(node.peer_manager.discouraged().contains(addr2.ip()));
+
+            let s3 = make_synced(node.chain_mut());
+            let _rx3 = insert_synthetic_peer(
+                &mut node,
+                id3,
+                addr3,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s3),
+            );
+            node.tick_peer(id3, &mut on_log).await.unwrap();
+            assert_eq!(node.downloader.peer_in_flight_heights(id3), vec![2]);
+
+            let fork_blocks = mine_regtest_chain(b1.header, 2, 2, 999);
+            let fork_hdrs = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&[fork_blocks[0].header, fork_blocks[1].header]),
+            );
+            node.handle_peer_message(id3, fork_hdrs, &mut on_log)
+                .await
+                .unwrap();
+            let empty_after_fork = test_message(crate::protocol::HEADERS, &[0]);
+            node.handle_peer_message(id3, empty_after_fork, &mut on_log)
+                .await
+                .unwrap();
+            let fork_hdrs_answer = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&[fork_blocks[0].header, fork_blocks[1].header]),
+            );
+            let id4 = crate::peer_manager::PeerId::new(4);
+            let addr4: std::net::SocketAddr = "127.0.0.153:18444".parse().unwrap();
+            let s4 = make_synced(node.chain_mut());
+            let _rx4 = insert_synthetic_peer(
+                &mut node,
+                id4,
+                addr4,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s4),
+            );
+            node.tick_peer(id4, &mut on_log).await.unwrap();
+            node.handle_peer_message(id4, fork_hdrs_answer, &mut on_log)
+                .await
+                .unwrap();
+            let fork_hdrs_reorg = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&[fork_blocks[0].header, fork_blocks[1].header]),
+            );
+            node.handle_peer_message(id4, fork_hdrs_reorg, &mut on_log)
+                .await
+                .unwrap();
+            assert_eq!(node.chain().tip().height(), 3);
+            assert_eq!(
+                node.chain()
+                    .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                    .unwrap()
+                    .hash(),
+                fork_blocks[0].header.hash()
+            );
+            assert_eq!(
+                node.downloader
+                    .match_block(node.chain(), id3, b2_bad.header),
+                None
             );
 
             node.drain_background().await;

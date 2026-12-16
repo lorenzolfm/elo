@@ -8,6 +8,12 @@ pub(crate) const SEND_QUEUE_BYTES_MAX: usize = 5_000_000;
 
 pub(crate) const BLOCKS_IN_FLIGHT_MAX: usize = 16;
 
+pub(crate) const BLOCK_DOWNLOAD_WINDOW: usize = 1_024;
+
+pub(crate) const OUT_OF_ORDER_BUFFER_BLOCKS_MAX: usize = BLOCK_DOWNLOAD_WINDOW - 1;
+
+pub(crate) const OUT_OF_ORDER_BUFFER_BYTES_MAX: usize = 64 * 1024 * 1024;
+
 pub(crate) const PENDING_GETDATA_MAX: usize = 1_000;
 
 pub(crate) const ADDR_COUNT_MAX: usize = 1_000;
@@ -74,6 +80,19 @@ const _: () = assert!(BLOCKS_IN_FLIGHT_MAX == 16);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= PENDING_GETDATA_MAX);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= INV_COUNT_MAX);
+
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW == 1_024);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW >= BLOCKS_IN_FLIGHT_MAX);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW.is_multiple_of(BLOCKS_IN_FLIGHT_MAX));
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BLOCKS_MAX == BLOCK_DOWNLOAD_WINDOW - 1);
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX == 64 * 1024 * 1024);
+const _: () =
+    assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX >= BLOCKS_IN_FLIGHT_MAX * (PAYLOAD_LENGTH_MAX as usize));
+const _: () = assert!(
+    OUT_OF_ORDER_BUFFER_BYTES_MAX
+        >= OUT_OF_ORDER_BUFFER_BLOCKS_MAX * crate::block::BLOCK_HEADER_SIZE
+);
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX <= GLOBAL_MEMORY_BYTES_MAX);
 
 const _: () = assert!(PENDING_GETDATA_MAX == 1_000);
 const _: () = assert!(PENDING_GETDATA_MAX >= 1);
