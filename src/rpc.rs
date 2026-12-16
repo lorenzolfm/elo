@@ -4692,6 +4692,83 @@ mod tests {
         drop(p2);
         drop(p3);
         assert_eq!(limiter.in_flight(), 0);
+
+        let single = super::BlockReadLimiter::new(1);
+        let sf_1 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let sf_2 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let swaker_1 = std::task::Waker::from(std::sync::Arc::clone(&sf_1));
+        let swaker_2 = std::task::Waker::from(std::sync::Arc::clone(&sf_2));
+        let mut scx_1 = std::task::Context::from_waker(&swaker_1);
+        let mut scx_2 = std::task::Context::from_waker(&swaker_2);
+
+        let mut sa1 = Box::pin(single.acquire());
+        let std::task::Poll::Ready(sp1) = sa1.as_mut().poll(&mut scx_1) else {
+            panic!("single first acquire should succeed");
+        };
+        let mut sw1 = Box::pin(single.acquire());
+        let mut sw2 = Box::pin(single.acquire());
+        assert!(sw1.as_mut().poll(&mut scx_1).is_pending());
+        assert!(sw2.as_mut().poll(&mut scx_2).is_pending());
+
+        drop(sp1);
+        assert!(sf_1.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!sf_2.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut sa2 = Box::pin(single.acquire());
+        let std::task::Poll::Ready(sp2) = sa2.as_mut().poll(&mut scx_1) else {
+            panic!("single second acquire should take free slot");
+        };
+        assert_eq!(single.in_flight(), 1);
+
+        drop(sw1);
+        assert!(!sf_2.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(sp2);
+        assert!(sf_2.0.load(std::sync::atomic::Ordering::SeqCst));
+        let std::task::Poll::Ready(sp3) = sw2.as_mut().poll(&mut scx_2) else {
+            panic!("sw2 should acquire after sp2 drops");
+        };
+        drop(sp3);
+        assert_eq!(single.in_flight(), 0);
+
+        let qf_1 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let qf_2 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let qf_3 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let qwaker_1 = std::task::Waker::from(std::sync::Arc::clone(&qf_1));
+        let qwaker_2 = std::task::Waker::from(std::sync::Arc::clone(&qf_2));
+        let qwaker_3 = std::task::Waker::from(std::sync::Arc::clone(&qf_3));
+        let mut qcx_1 = std::task::Context::from_waker(&qwaker_1);
+        let mut qcx_2 = std::task::Context::from_waker(&qwaker_2);
+        let mut qcx_3 = std::task::Context::from_waker(&qwaker_3);
+
+        let mut qa1 = Box::pin(single.acquire());
+        let std::task::Poll::Ready(qp1) = qa1.as_mut().poll(&mut qcx_1) else {
+            panic!("single acquire should succeed");
+        };
+        let mut qw1 = Box::pin(single.acquire());
+        let mut qw2 = Box::pin(single.acquire());
+        let mut qw3 = Box::pin(single.acquire());
+        assert!(qw1.as_mut().poll(&mut qcx_1).is_pending());
+        assert!(qw2.as_mut().poll(&mut qcx_2).is_pending());
+        assert!(qw3.as_mut().poll(&mut qcx_3).is_pending());
+
+        drop(qp1);
+        assert!(qf_1.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!qf_3.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(qw2);
+        assert!(!qf_3.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        let std::task::Poll::Ready(qp2) = qw1.as_mut().poll(&mut qcx_1) else {
+            panic!("qw1 should acquire after qp1 drops");
+        };
+        drop(qp2);
+        assert!(qf_3.0.load(std::sync::atomic::Ordering::SeqCst));
+        let std::task::Poll::Ready(qp3) = qw3.as_mut().poll(&mut qcx_3) else {
+            panic!("qw3 should acquire after qp2 drops");
+        };
+        drop(qp3);
+        assert_eq!(single.in_flight(), 0);
     }
 
     fn connect_regtest_block_1(

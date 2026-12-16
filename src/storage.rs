@@ -21683,6 +21683,17 @@ mod tests {
             .unwrap_err();
         assert_eq!(missing_err.kind(), std::io::ErrorKind::UnexpectedEof);
 
+        let loop_path = dir
+            .join(super::SegmentKind::Block.dir_name())
+            .join(super::SegmentKind::Block.file_name(98));
+        std::os::unix::fs::symlink(loop_path.file_name().unwrap(), &loop_path).unwrap();
+        let loop_err = reader
+            .as_ref()
+            .read_sectors(super::FileId::BlockSegment(98), 0, &mut missing_buf)
+            .unwrap_err();
+        assert_ne!(loop_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_ne!(loop_err.kind(), std::io::ErrorKind::NotFound);
+
         let sector_0_plan = store.block_read_plan(std::num::NonZeroUsize::new(1).unwrap());
         let sector_1_plan = store.block_read_plan(
             std::num::NonZeroUsize::new(super::BLOCK_METAS_PER_SECTOR + 1).unwrap(),
