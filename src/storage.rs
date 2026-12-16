@@ -1,4 +1,4 @@
-use crate::serialize::{Decode, Encode};
+use crate::serialize::Decode;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -109,18 +109,24 @@ const TXID_META_SECTOR_MAGIC: [u8; 4] = *b"ELOI";
 struct ChainedSectorLayout {
     magic: [u8; 4],
     entry_count: u32,
-    payload_len: usize,
+    row_size: usize,
 }
 
 impl ChainedSectorLayout {
     const fn new(magic: [u8; 4], entry_count: u32, row_size: usize) -> ChainedSectorLayout {
-        let payload_len = entry_count as usize * row_size;
-        assert!(HEADER_SECTOR_HEADER_SIZE + payload_len <= SECTOR_SIZE - DIGEST_SIZE);
-        ChainedSectorLayout {
+        assert!(entry_count > 0);
+        assert!(row_size > 0);
+        let layout = ChainedSectorLayout {
             magic,
             entry_count,
-            payload_len,
-        }
+            row_size,
+        };
+        assert!(layout.payload_end() <= SECTOR_SIZE - DIGEST_SIZE);
+        layout
+    }
+
+    const fn payload_end(self) -> usize {
+        HEADER_SECTOR_HEADER_SIZE + self.entry_count as usize * self.row_size
     }
 }
 
@@ -2361,25 +2367,20 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
 }
 
 trait SectorRow: Sized {
-    const ROW_SIZE: usize;
-    const PER_SECTOR: usize;
     const LAYOUT: ChainedSectorLayout;
+    const ROW_SIZE: usize = Self::LAYOUT.row_size;
+    const PER_SECTOR: usize = Self::LAYOUT.entry_count as usize;
 
     fn encode_row(&self, out: &mut [u8]);
     fn decode_row(bytes: &[u8]) -> Option<Self>;
 }
 
 impl SectorRow for crate::block::BlockHeader {
-    const ROW_SIZE: usize = crate::block::BLOCK_HEADER_SIZE;
-    const PER_SECTOR: usize = HEADERS_PER_SECTOR;
     const LAYOUT: ChainedSectorLayout = HEADER_SECTOR_LAYOUT;
 
     fn encode_row(&self, out: &mut [u8]) {
         assert_eq!(out.len(), Self::ROW_SIZE);
-        let mut encoded = Vec::with_capacity(Self::ROW_SIZE);
-        self.encode(&mut encoded);
-        assert_eq!(encoded.len(), Self::ROW_SIZE);
-        out.copy_from_slice(&encoded);
+        out.copy_from_slice(&self.to_bytes());
     }
 
     fn decode_row(bytes: &[u8]) -> Option<Self> {
@@ -2392,8 +2393,6 @@ impl SectorRow for crate::block::BlockHeader {
 }
 
 impl SectorRow for BlockMeta {
-    const ROW_SIZE: usize = BLOCK_META_ROW_SIZE;
-    const PER_SECTOR: usize = BLOCK_METAS_PER_SECTOR;
     const LAYOUT: ChainedSectorLayout = BLOCK_META_SECTOR_LAYOUT;
 
     fn encode_row(&self, out: &mut [u8]) {
@@ -2406,8 +2405,6 @@ impl SectorRow for BlockMeta {
 }
 
 impl SectorRow for FilterMeta {
-    const ROW_SIZE: usize = FILTER_META_ROW_SIZE;
-    const PER_SECTOR: usize = FILTER_METAS_PER_SECTOR;
     const LAYOUT: ChainedSectorLayout = FILTER_META_SECTOR_LAYOUT;
 
     fn encode_row(&self, out: &mut [u8]) {
@@ -3825,7 +3822,7 @@ fn encode_chained_sector_versioned(
     sector.0[12..16].copy_from_slice(&layout.entry_count.to_le_bytes());
     sector.0[16..24].copy_from_slice(&sector_index.to_le_bytes());
     sector.0[24..56].copy_from_slice(&prev_sector_digest);
-    let payload_end = HEADER_SECTOR_HEADER_SIZE + layout.payload_len;
+    let payload_end = layout.payload_end();
     write_payload(&mut sector.0[HEADER_SECTOR_HEADER_SIZE..payload_end]);
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     let digest = sha256_bytes(&sector.0[..body_end]);
@@ -3881,7 +3878,7 @@ fn decode_chained_sector_versioned(
     if prev_digest != expected_prev_digest {
         return None;
     }
-    let payload_end = HEADER_SECTOR_HEADER_SIZE + layout.payload_len;
+    let payload_end = layout.payload_end();
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     if !sector.0[56..HEADER_SECTOR_HEADER_SIZE]
         .iter()
@@ -4644,10 +4641,35 @@ pub(crate) enum V3MigrationOutcome {
     ResetBlocks,
 }
 
-fn read_verified_sector_versioned<T: SectorRow>(
+trait MetaSectorRow: SectorRow {
+    const FILE: FileId;
+
+    fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]];
+}
+
+impl MetaSectorRow for BlockMeta {
+    const FILE: FileId = FileId::BlockMeta;
+
+    fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]] {
+        let digests = &store.block_meta_sector_digests;
+        assert_eq!(digests.len() as u64, store.blocks.meta_full_sectors);
+        digests
+    }
+}
+
+impl MetaSectorRow for FilterMeta {
+    const FILE: FileId = FileId::FilterMeta;
+
+    fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]] {
+        let digests = &store.filter_meta_sector_digests;
+        assert_eq!(digests.len() as u64, store.filters.meta_full_sectors());
+        digests
+    }
+}
+
+fn read_verified_sector_versioned<T: MetaSectorRow>(
     format_version: FormatVersion,
     storage: &dyn Storage,
-    file: FileId,
     network: crate::chainparams::Network,
     digests: &[[u8; DIGEST_SIZE]],
     sector_index: usize,
@@ -4660,7 +4682,7 @@ fn read_verified_sector_versioned<T: SectorRow>(
     };
     let sector_index_u64 = sector_index as u64;
     let mut buf = [Sector::ZERO; 1];
-    match storage.read_sectors(file, sector_index_u64, &mut buf) {
+    match storage.read_sectors(T::FILE, sector_index_u64, &mut buf) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
             return Err(ReadBlockError::Corrupt);
@@ -4707,10 +4729,13 @@ impl LegacyV3Store {
     }
 
     fn read_meta_sector(&self, sector_index: usize) -> Result<Vec<BlockMeta>, ReadBlockError> {
+        assert_eq!(
+            self.block_meta_sector_digests.len() as u64,
+            self.active.blocks.meta_full_sectors
+        );
         read_verified_sector_versioned(
             FormatVersion::V3,
             self.storage.as_ref(),
-            FileId::BlockMeta,
             self.network,
             &self.block_meta_sector_digests,
             sector_index,
@@ -7054,11 +7079,7 @@ impl HeaderStore {
         }
         let sector_index = index / BLOCK_METAS_PER_SECTOR;
         let slot = index % BLOCK_METAS_PER_SECTOR;
-        let metas: Vec<BlockMeta> = self.read_verified_sector(
-            FileId::BlockMeta,
-            &self.block_meta_sector_digests,
-            sector_index,
-        )?;
+        let metas = self.read_verified_sector::<BlockMeta>(sector_index)?;
         Ok(metas[slot])
     }
 
@@ -7077,11 +7098,7 @@ impl HeaderStore {
         let from_full_sectors = committed_wanted.min(full_count);
         let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
         for sector_index in 0..sectors_needed {
-            let metas: Vec<BlockMeta> = self.read_verified_sector(
-                FileId::BlockMeta,
-                &self.block_meta_sector_digests,
-                sector_index,
-            )?;
+            let metas = self.read_verified_sector::<BlockMeta>(sector_index)?;
             let remaining = from_full_sectors - ranges.len();
             let take = remaining.min(metas.len());
             for meta in &metas[..take] {
@@ -7103,18 +7120,15 @@ impl HeaderStore {
         Ok(ranges)
     }
 
-    fn read_verified_sector<T: SectorRow>(
+    fn read_verified_sector<T: MetaSectorRow>(
         &self,
-        file: FileId,
-        digests: &[[u8; DIGEST_SIZE]],
         sector_index: usize,
     ) -> Result<Vec<T>, ReadBlockError> {
         read_verified_sector_versioned(
             FormatVersion::V5,
             self.storage.as_ref(),
-            file,
             self.network,
-            digests,
+            T::digests(self),
             sector_index,
         )
     }
@@ -7301,11 +7315,7 @@ impl HeaderStore {
         } else if new_meta_full_sectors == self.blocks.meta_full_sectors {
             self.block_meta_tail[..new_meta_tail_count].to_vec()
         } else {
-            let metas = match self.read_verified_sector::<BlockMeta>(
-                FileId::BlockMeta,
-                &self.block_meta_sector_digests,
-                new_meta_full_sectors_usize,
-            ) {
+            let metas = match self.read_verified_sector::<BlockMeta>(new_meta_full_sectors_usize) {
                 Ok(metas) => metas,
                 Err(ReadBlockError::Io(error)) => return Err(error),
                 Err(ReadBlockError::Corrupt) => {
@@ -7407,11 +7417,7 @@ impl HeaderStore {
         }
         let sector_index = height / FILTER_METAS_PER_SECTOR;
         let slot = height % FILTER_METAS_PER_SECTOR;
-        let metas: Vec<FilterMeta> = self.read_verified_sector(
-            FileId::FilterMeta,
-            &self.filter_meta_sector_digests,
-            sector_index,
-        )?;
+        let metas = self.read_verified_sector::<FilterMeta>(sector_index)?;
         Ok(metas[slot])
     }
 
@@ -7682,11 +7688,7 @@ impl HeaderStore {
         } else if new_meta_full_sectors == self.filters.meta_full_sectors() {
             self.filter_meta_tail[..new_meta_tail_count].to_vec()
         } else {
-            let metas = match self.read_verified_sector::<FilterMeta>(
-                FileId::FilterMeta,
-                &self.filter_meta_sector_digests,
-                new_meta_full_sectors_usize,
-            ) {
+            let metas = match self.read_verified_sector::<FilterMeta>(new_meta_full_sectors_usize) {
                 Ok(metas) => metas,
                 Err(ReadBlockError::Io(error)) => return Err(error),
                 Err(ReadBlockError::Corrupt) => {
