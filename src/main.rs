@@ -222,11 +222,9 @@ async fn run(options: Options) -> std::process::ExitCode {
         {
             Ok((addrman, outcome)) => {
                 if outcome == elo::addrman::LoadOutcome::Corrupt
-                    && let Err(error) = log(&elo::logging::Event::PeerCache {
-                        file: "addrman.dat",
-                        action: "reset",
-                        reason: &"corrupt",
-                    })
+                    && let Err(error) = log(&elo::logging::Event::PeerCache(
+                        elo::logging::PeerCacheWarning::AddrManReset,
+                    ))
                 {
                     return exit_stdout(error);
                 }
@@ -237,16 +235,12 @@ async fn run(options: Options) -> std::process::ExitCode {
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
     };
     let anchors_dir = anchors_dir(&options);
-    let (anchors, anchors_outcome, anchor_removal) = match &anchors_dir {
+    let (anchors, anchor_removal) = match &anchors_dir {
         Some(dir) => match elo::anchors::prepare(dir, options.network) {
             Ok(prepared) => prepared,
             Err(error) => return exit(&format_args!("anchors: {error}")),
         },
-        None => (
-            Vec::new(),
-            elo::anchors::LoadOutcome::Missing,
-            elo::anchors::PendingRemoval::default(),
-        ),
+        None => Default::default(),
     };
     let peer_config = match options.peers.build_policy(anchors) {
         Ok(config) => config,
@@ -264,15 +258,14 @@ async fn run(options: Options) -> std::process::ExitCode {
             Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
         },
     };
-    if let Err(error) = anchor_removal.commit() {
-        return exit(&format_args!("anchors: {error}"));
-    }
+    let anchors_outcome = match anchor_removal.commit_with_outcome() {
+        Ok(outcome) => outcome,
+        Err(error) => return exit(&format_args!("anchors: {error}")),
+    };
     if anchors_outcome == elo::anchors::LoadOutcome::Corrupt
-        && let Err(error) = log(&elo::logging::Event::PeerCache {
-            file: "anchors.dat",
-            action: "reset",
-            reason: &"corrupt",
-        })
+        && let Err(error) = log(&elo::logging::Event::PeerCache(
+            elo::logging::PeerCacheWarning::AnchorsReset,
+        ))
     {
         return exit_stdout(error);
     }
@@ -373,7 +366,11 @@ async fn run(options: Options) -> std::process::ExitCode {
     .await;
     match done {
         Either::First(Err(elo::index::RunError::Index(error))) => {
-            node.drain_and_flush().await;
+            if error.is_storage() {
+                node.drain_background().await;
+            } else {
+                node.drain_and_flush().await;
+            }
             exit(&format_args!("index: {error}"))
         }
         Either::First(Err(elo::index::RunError::Stdout(error))) => {

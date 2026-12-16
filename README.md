@@ -107,11 +107,11 @@ A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo logs a
 `peer_cache` warning when a corrupt file is reset, starts with an empty table
 and a new secret key, and falls back to seeds. A failed periodic save of
 `addrman.dat` is also non-fatal: elo logs a `peer_cache` warning and retries on
-the next 15 min interval. When a
-connection ends, elo logs the reason, waits and dials
-again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
-the next wait, up to 60 s. A connection that completes the handshake sets the
-next wait back to 5 s. Each connection logs the `version` and the `tip` again. The
+the next 15 min interval. If a periodic save fails during shutdown, elo
+still attempts the final write. When a connection ends, elo logs the reason,
+waits and dials again. The first wait is 5 s. Each failed lookup, dial or
+handshake doubles the next wait, up to 60 s. A connection that completes the
+handshake sets the next wait back to 5 s. Each connection logs the `version` and the `tip` again. The
 chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
@@ -167,8 +167,8 @@ the addresses of the connected block-relay-only peers (up to 2) to
 next start, elo reads that file, deletes it, and dials those addresses first
 into the block-relay-only slots, before it looks up a seed. A connection to an
 anchor relays blocks only: no addresses. A missing, torn, corrupt or too large
-file gives no anchors and is not an error; a torn, corrupt or too large file
-logs a `peer_cache` warning. A crash leaves no file, so elo does
+file gives no anchors. elo logs a `peer_cache` warning for a torn, corrupt or
+too large file. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
 
@@ -180,11 +180,11 @@ listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
 of `addrman.dat` at a start or its write at a stop hits an I/O fault, or the
-read or delete of `anchors.dat` at a start or its write at a stop fails. elo also exits with 1
-when the peer that you name is on a different network (wrong magic), has a
-protocol version that is too old, or does not serve witness blocks: a new dial
-cannot change these. A seed peer with these faults gives a new dial. A bug
-panics: elo logs the panic and exits with 101. Bad usage exits with 2.
+read or delete of `anchors.dat` at a start or its write at a stop fails. elo
+also exits with 1 when the peer that you name is on a different network
+(wrong magic), has a protocol version that is too old, or does not serve
+witness blocks. A new dial cannot change these. A seed peer with these faults
+gives a new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits with 2.
 `-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
 
 ## Log
@@ -216,7 +216,7 @@ level=info event=stop signal=SIGTERM
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`) |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
-| `peer_cache` | `warn` | `file` `action` `reason`: a peer cache file (`addrman.dat` or `anchors.dat`) failed a periodic save (`action` is `save`) or was reset on start because it was corrupt (`action` is `reset`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |

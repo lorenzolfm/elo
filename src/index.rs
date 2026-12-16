@@ -35,6 +35,10 @@ pub(crate) enum IndexErrorKind {
 pub struct IndexError(IndexErrorKind);
 
 impl IndexError {
+    pub const fn is_storage(self) -> bool {
+        matches!(self.0, IndexErrorKind::Storage(_))
+    }
+
     pub(crate) const fn new(kind: IndexErrorKind) -> IndexError {
         IndexError(kind)
     }
@@ -1843,6 +1847,10 @@ mod tests {
             crate::storage::FileId::FilterMeta,
             crate::storage::Operation::Write,
             &std::io::Error::new(std::io::ErrorKind::StorageFull, "full"),
+        );
+        assert!(super::IndexError::from(io_err).is_storage());
+        assert!(
+            !super::IndexError::new(super::IndexErrorKind::CorruptBlock { height: 1 }).is_storage()
         );
         for kind in [
             super::IndexErrorKind::NoStore,
