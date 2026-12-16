@@ -5972,6 +5972,8 @@ mod tests {
         )
         .unwrap();
         let block_2_bad = make_block(2, block_1.header, vec![missing_spend]);
+        let headers = [block_1.header, block_2_bad.header];
+        let mut memory = regtest_with(&headers);
         let storage = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
         );
@@ -5983,7 +5985,7 @@ mod tests {
         .unwrap();
         chain
             .extend(
-                crate::fixtures::headers_batch(&[block_1.header, block_2_bad.header]),
+                crate::fixtures::headers_batch(&headers),
                 crate::fixtures::CLOCK,
             )
             .unwrap();
@@ -6009,12 +6011,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            chain.connect_blocks(&checked_1, &[&checked_2]),
-            Err(crate::utxo::ConnectError::MissingInputs)
-        );
-        assert_eq!(chain.utxo_summary(), crate::utxo::UtxoSummary::Genesis);
-        assert_eq!(chain.blocks_connected(), 0);
+        storage.disk().clear_trace();
+        for chain in [&mut memory, &mut chain] {
+            assert_eq!(
+                chain.connect_blocks(&checked_1, &[&checked_2]),
+                Err(crate::utxo::ConnectError::MissingInputs)
+            );
+            assert_eq!(chain.utxo_summary(), crate::utxo::UtxoSummary::Genesis);
+            assert_eq!(chain.blocks_connected(), 0);
+        }
+        assert!(storage.disk().ops().is_empty());
         assert_eq!(chain.view().committed_blocks_height(), Some(0));
         drop(chain);
         let reopened =

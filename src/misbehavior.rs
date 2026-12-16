@@ -171,6 +171,7 @@ impl Violation {
             | crate::net_processing::PeerError::ChainSyncTimeout
             | crate::net_processing::PeerError::ChainWorkTooLow
             | crate::net_processing::PeerError::SecondLowWorkSync
+            | crate::net_processing::PeerError::TooManyPendingBlockReplies
             | crate::net_processing::PeerError::BlockTimeout
             | crate::net_processing::PeerError::LateWtxidRelay
             | crate::net_processing::PeerError::LateSendAddrV2 => None,
@@ -326,6 +327,7 @@ mod tests {
             crate::net_processing::PeerError::HeadersSync(
                 crate::headerssync::HeadersSyncError::WorkTooLow,
             ),
+            crate::net_processing::PeerError::TooManyPendingBlockReplies,
             crate::net_processing::PeerError::BlockTimeout,
             crate::net_processing::PeerError::HeadersTimeout,
             crate::net_processing::PeerError::HeadersSyncTimeout,
