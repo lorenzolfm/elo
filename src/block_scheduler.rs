@@ -1615,6 +1615,50 @@ mod tests {
         ];
         assert!(!scheduler.has_alternative_candidate(&chain, &with_tier0_and_unknown, p1, 2));
         assert!(scheduler.has_alternative_candidate(&chain, &with_tier0_and_unknown, p3, 2));
+
+        let with_tier1_and_unknown = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: None,
+                best_height: Some(4),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            },
+            super::PeerCandidate {
+                peer: p3,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(30)),
+            },
+        ];
+        assert!(!scheduler.has_alternative_candidate(&chain, &with_tier1_and_unknown, p1, 2));
+        assert!(scheduler.has_alternative_candidate(&chain, &with_tier1_and_unknown, p3, 2));
+
+        let below_connected_and_two_unknown = vec![
+            super::PeerCandidate {
+                peer: p1,
+                best_work: None,
+                best_height: Some(0),
+                ping_time: Some(std::time::Duration::from_millis(10)),
+            },
+            super::PeerCandidate {
+                peer: p2,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(20)),
+            },
+            super::PeerCandidate {
+                peer: p3,
+                best_work: None,
+                best_height: None,
+                ping_time: Some(std::time::Duration::from_millis(30)),
+            },
+        ];
+        assert!(scheduler.has_alternative_candidate(
+            &chain,
+            &below_connected_and_two_unknown,
+            p2,
+            2,
+        ));
     }
 
     #[test]
