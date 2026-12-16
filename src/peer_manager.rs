@@ -197,6 +197,20 @@ pub struct PeerManagerConfig {
 }
 
 impl PeerManagerConfig {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn with_recovered_anchors(
+        mut self,
+        network: crate::chainparams::Network,
+        live: &[std::net::SocketAddr],
+    ) -> Self {
+        let recovered = crate::anchors::round_trip(network, live);
+        match &mut self.policy {
+            ValidatedPolicy::Automatic { anchors, .. } => *anchors = recovered,
+            ValidatedPolicy::ConnectOnly { .. } => assert!(recovered.is_empty()),
+        }
+        self
+    }
+
     pub fn default_automatic() -> Self {
         Self {
             policy: ValidatedPolicy::Automatic {

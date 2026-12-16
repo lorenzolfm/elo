@@ -69,6 +69,21 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(bytes)
 }
 
+#[cfg(any(test, fuzzing))]
+pub(crate) fn round_trip(
+    network: crate::chainparams::Network,
+    anchors: &[std::net::SocketAddr],
+) -> Vec<std::net::SocketAddr> {
+    let encoded = encode(network, anchors);
+    let recovered: Vec<_> = decode(network, &encoded)
+        .expect("saved anchors decode")
+        .into_iter()
+        .map(crate::net::PeerAddress::socket_addr)
+        .collect();
+    assert_eq!(recovered, anchors);
+    recovered
+}
+
 fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]) -> Vec<u8> {
     let mut unique: Vec<std::net::SocketAddr> = Vec::with_capacity(ANCHORS_MAX);
     for &address in anchors {
