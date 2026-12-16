@@ -1,45 +1,6 @@
-fn manifest_file(relative: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-}
+mod parity;
 
-fn find_block<'a>(source: &'a str, marker: &str) -> &'a str {
-    let start = source
-        .find(marker)
-        .unwrap_or_else(|| panic!("missing '{marker}'"));
-    let open = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .unwrap_or_else(|| panic!("missing '{{' after '{marker}'"));
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (offset, ch) in source[open..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[open + 1..open + offset];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("unclosed block for '{marker}'");
-}
+use parity::*;
 
 fn extract_tag_inner<'a>(
     html: &'a str,
@@ -48,7 +9,7 @@ fn extract_tag_inner<'a>(
 ) -> Result<&'a str, String> {
     let start = html
         .find(open_marker)
-        .ok_or_else(|| format!("missing '{open_marker}' in site/index.html"))?;
+        .ok_or_else(|| format!("missing '{open_marker}'"))?;
     let after_open = &html[start + open_marker.len()..];
     let end = after_open
         .find(close_tag)
@@ -56,18 +17,19 @@ fn extract_tag_inner<'a>(
     Ok(&after_open[..end])
 }
 
-fn extract_code_tokens(html: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
+fn extract_code_tokens(html: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut tokens = std::collections::BTreeSet::new();
     let mut rest = html;
     while let Some(start) = rest.find("<code>") {
         rest = &rest[start + "<code>".len()..];
-        let Some(end) = rest.find("</code>") else {
-            break;
-        };
-        tokens.push(&rest[..end]);
+        let end = rest.find("</code>").ok_or("unclosed <code> in list")?;
+        let token = &rest[..end];
+        if !tokens.insert(token.to_owned()) {
+            return Err(format!("duplicate list entry '{token}'"));
+        }
         rest = &rest[end + "</code>".len()..];
     }
-    tokens
+    Ok(tokens)
 }
 
 fn unescape_html(text: &str) -> String {
@@ -95,6 +57,10 @@ fn extract_direct_dependencies(cargo_toml: &str) -> std::collections::BTreeSet<S
             }
         }
     }
+    assert!(
+        !deps.is_empty(),
+        "no direct dependencies parsed from Cargo.toml"
+    );
     deps
 }
 
@@ -117,6 +83,12 @@ fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<Str
             }
         }
     }
+    assert!(!targets.is_empty(), "no fuzz targets parsed");
+    assert_eq!(
+        targets.len(),
+        fuzz_cargo_toml.matches("[[bin]]").count(),
+        "expected one unique name per fuzz target"
+    );
     targets
 }
 
@@ -129,196 +101,51 @@ fn extract_networks(chainparams_rs: &str) -> std::collections::BTreeSet<String> 
             networks.insert(variant.to_ascii_lowercase());
         }
     }
+    assert!(!networks.is_empty(), "no Network variants parsed");
     networks
 }
 
 fn extract_rpc_methods(rpc_rs: &str) -> std::collections::BTreeSet<String> {
     let help_fn = find_block(rpc_rs, "const fn help(self) -> HelpEntry");
+    let (_, table) = rpc_rs
+        .split_once("const ALL: &[RpcMethod] = &[")
+        .expect("RPC dispatch table");
+    let (entries, _) = table.split_once("];").expect("end of RPC dispatch table");
     let mut methods = std::collections::BTreeSet::new();
-    let mut rest = help_fn;
-    let marker = "name: \"";
-    while let Some(pos) = rest.find(marker) {
-        rest = &rest[pos + marker.len()..];
-        let Some(end) = rest.find('"') else {
-            break;
-        };
-        methods.insert(rest[..end].to_owned());
-        rest = &rest[end + 1..];
+    for entry in entries
+        .split_terminator(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let arm = find_block(help_fn, &format!("{entry} => HelpEntry"));
+        let name = extract_tag_inner(arm, "name: \"", "\"").expect("RPC method name");
+        assert!(!name.is_empty());
+        assert!(
+            methods.insert(name.to_owned()),
+            "duplicate RPC method '{name}'"
+        );
     }
+    assert!(!methods.is_empty());
     methods
 }
 
-fn extract_long_flags(text: &str) -> std::collections::BTreeSet<String> {
-    let mut flags = std::collections::BTreeSet::new();
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index + 2 < bytes.len() {
-        if bytes[index] == b'-'
-            && bytes[index + 1] == b'-'
-            && bytes[index + 2].is_ascii_lowercase()
-            && (index == 0
-                || !matches!(
-                    bytes[index - 1],
-                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'
-                ))
-        {
-            let start = index;
-            index += 2;
-            while index < bytes.len() && matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-') {
-                index += 1;
-            }
-            flags.insert(text[start..index].to_owned());
-        } else {
-            index += 1;
-        }
-    }
-    flags
-}
-
-fn extract_main_parse_flags(main_rs: &str) -> std::collections::BTreeSet<String> {
-    let parse_fn = find_block(main_rs, "fn parse(args:");
-    let mut flags = std::collections::BTreeSet::new();
-    let mut rest = parse_fn;
-    while let Some(pos) = rest.find("b\"--") {
-        rest = &rest[pos + 2..];
-        let Some(quote) = rest.find('"') else {
-            break;
-        };
-        let candidate = &rest[..quote];
-        if candidate.len() > 2
-            && candidate
-                .bytes()
-                .skip(2)
-                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-        {
-            flags.insert(candidate.to_owned());
-        }
-        rest = &rest[quote + 1..];
-    }
-    flags
-}
-
-fn run_help() -> String {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-        .arg("--help")
-        .output()
-        .expect("run elo --help");
-    assert!(
-        output.status.success(),
-        "elo --help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("UTF-8 --help output")
-}
-
-fn help_positionals(help: &str) -> &str {
-    let usage = help.lines().next().expect("usage line in --help");
-    let positionals = usage
-        .strip_prefix("usage: elo [OPTIONS] ")
-        .unwrap_or_else(|| panic!("unexpected usage line in --help: {usage}"));
-    assert!(!positionals.is_empty(), "no positionals in --help usage");
-    positionals
-}
-
-fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
-    let options_start = help
-        .find("\nOptions:\n")
-        .expect("Options section in --help");
-    let options_end = help[options_start..]
-        .find("\n\n")
-        .map(|offset| options_start + offset)
-        .unwrap_or(help.len());
-    let mut flags = std::collections::BTreeSet::new();
-    for line in help[options_start..options_end].lines() {
-        if line.starts_with("  -") {
-            flags.extend(extract_long_flags(line));
-        }
-    }
-    flags
-}
-
-fn scrape_live_metrics_count() -> usize {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .expect("tokio runtime");
-    let body = runtime.block_on(async {
-        let chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
-        let metrics = elo::metrics::Metrics::new(&chain);
-        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
-        let listener = elo::metrics::Metrics::listen(addr).expect("bind metrics listener");
-        let bound = listener.local_addr().expect("local_addr");
-
-        let client = async {
-            let mut stream = tokio::net::TcpStream::connect(bound)
-                .await
-                .expect("connect metrics");
-            stream
-                .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await
-                .expect("write request");
-            let mut response = Vec::new();
-            stream
-                .read_to_end(&mut response)
-                .await
-                .expect("read response");
-            String::from_utf8(response).expect("UTF-8 metrics response")
-        };
-
-        let server = metrics.serve(listener);
-        let mut server = std::pin::pin!(server);
-        let mut client = std::pin::pin!(client);
-        std::future::poll_fn(|context| {
-            if let std::task::Poll::Ready(output) = client.as_mut().poll(context) {
-                return std::task::Poll::Ready(output);
-            }
-            match server.as_mut().poll(context) {
-                std::task::Poll::Ready(never) => match never {},
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
-        })
-        .await
-    });
-
-    let (_, payload) = body
-        .split_once("\r\n\r\n")
-        .expect("HTTP response separator in metrics scrape");
-    let count = payload
-        .lines()
-        .filter(|line| line.starts_with("# TYPE "))
-        .count();
-    assert!(count > 0, "scraped zero metric families");
-    count
-}
-
-fn parse_hero_facts(html: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+fn parse_hero_facts(html: &str) -> Result<std::collections::BTreeMap<&str, usize>, String> {
     let dl = extract_tag_inner(
         html,
         "<dl class=\"facts\" aria-label=\"Verified repository facts\">",
         "</dl>",
     )?;
     let mut facts = std::collections::BTreeMap::new();
-    let mut rest = dl;
-    while let Some(dt_start) = rest.find("<dt>") {
-        let after_dt = &rest[dt_start + "<dt>".len()..];
-        let dt_end = after_dt
-            .find("</dt>")
-            .ok_or_else(|| "unclosed <dt> in hero facts".to_owned())?;
-        let label = after_dt[..dt_end].trim().to_owned();
-        let after_label = &after_dt[dt_end + "</dt>".len()..];
-        let dd_start = after_label
-            .find("<dd>")
-            .ok_or_else(|| format!("missing <dd> for fact '{label}'"))?;
-        let after_dd = &after_label[dd_start + "<dd>".len()..];
-        let dd_end = after_dd
-            .find("</dd>")
-            .ok_or_else(|| format!("unclosed <dd> for fact '{label}'"))?;
-        let value = after_dd[..dd_end].trim().to_owned();
-        facts.insert(label, value);
-        rest = &after_dd[dd_end + "</dd>".len()..];
+    for item in dl.split("<div class=\"fact\">").skip(1) {
+        let (fact, _) = item.split_once("</div>").ok_or("unclosed hero fact")?;
+        let label = extract_tag_inner(fact, "<dt>", "</dt>")?.trim();
+        let value = extract_tag_inner(fact, "<dd>", "</dd>")?
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid count for hero fact '{label}'"))?;
+        if facts.insert(label, value).is_some() {
+            return Err(format!("duplicate hero fact '{label}'"));
+        }
     }
     Ok(facts)
 }
@@ -334,21 +161,19 @@ fn check_facts_parity(
     let deps_count = extract_direct_dependencies(cargo_toml).len();
     let fuzz_count = extract_fuzz_targets(fuzz_cargo_toml).len();
     let networks_count = extract_networks(chainparams_rs).len();
-    let unsafe_count = if lib_rs.contains("#![forbid(unsafe_code)]") {
-        0
-    } else {
+    if !lib_rs.contains("#![forbid(unsafe_code)]") {
         return Err("src/lib.rs is missing #![forbid(unsafe_code)]".to_owned());
-    };
+    }
 
     for (label, expected) in [
-        ("Direct deps", deps_count.to_string()),
-        ("Unsafe code", unsafe_count.to_string()),
-        ("Fuzz targets", fuzz_count.to_string()),
-        ("Networks", networks_count.to_string()),
+        ("Direct deps", deps_count),
+        ("Unsafe code", 0),
+        ("Fuzz targets", fuzz_count),
+        ("Networks", networks_count),
     ] {
         let actual = facts
             .get(label)
-            .ok_or_else(|| format!("missing hero fact '{label}' in site/index.html"))?;
+            .ok_or_else(|| format!("missing hero fact '{label}'"))?;
         if actual != &expected {
             return Err(format!(
                 "site/index.html hero fact '{label}' is '{actual}', expected '{expected}'"
@@ -365,24 +190,9 @@ fn check_fuzz_targets_parity(html: &str, fuzz_cargo_toml: &str) -> Result<(), St
         "<h3>Fuzzed, mutated, and SIGKILL-tested</h3>",
         "</article>",
     )?;
-    let count_phrase = format!("{} libFuzzer targets (", expected.len());
-    if !section.contains(&count_phrase) {
-        return Err(format!(
-            "site/index.html fuzzing principle does not mention '{count_phrase}'"
-        ));
-    }
-    let list_open = section
-        .find(&count_phrase)
-        .ok_or_else(|| "missing fuzz target list opening".to_owned())?
-        + count_phrase.len();
-    let list_close = section[list_open..]
-        .find(')')
-        .ok_or_else(|| "missing fuzz target list closing ')'".to_owned())?;
-    let actual: std::collections::BTreeSet<String> =
-        extract_code_tokens(&section[list_open..list_open + list_close])
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+    let count_phrase = format!(" {} libFuzzer targets (", expected.len());
+    let list = extract_tag_inner(section, &count_phrase, ")")?;
+    let actual = extract_code_tokens(list)?;
 
     if actual != expected {
         let missing: Vec<&String> = expected.difference(&actual).collect();
@@ -394,12 +204,27 @@ fn check_fuzz_targets_parity(html: &str, fuzz_cargo_toml: &str) -> Result<(), St
     Ok(())
 }
 
+fn pipeline_svg(html: &str) -> Result<&str, String> {
+    extract_tag_inner(html, "<svg class=\"pipeline-svg\"", "</svg>")
+}
+
+fn pipeline_description(svg: &str) -> Result<&str, String> {
+    extract_tag_inner(svg, "<desc id=\"pipeline-desc\">", "</desc>")
+}
+
 fn check_rpc_parity(html: &str, rpc_rs: &str) -> Result<(), String> {
     let expected = extract_rpc_methods(rpc_rs);
     let count = expected.len();
 
-    let svg_pill = format!("JSON-RPC ({count} methods)");
-    if !html.contains(&svg_pill) {
+    let svg = pipeline_svg(html)?;
+    let description = pipeline_description(svg)?;
+    if !description.contains(&format!(" {count} JSON-RPC methods")) {
+        return Err(format!(
+            "pipeline description must list {count} JSON-RPC methods"
+        ));
+    }
+    let svg_pill = format!(">JSON-RPC ({count} methods)</text>");
+    if !svg.contains(&svg_pill) {
         return Err(format!(
             "site/index.html pipeline SVG is missing '{svg_pill}'"
         ));
@@ -407,19 +232,10 @@ fn check_rpc_parity(html: &str, rpc_rs: &str) -> Result<(), String> {
 
     let card = extract_tag_inner(html, "<h3>Cookie-authenticated JSON-RPC</h3>", "</article>")?;
     let card_count = format!("implementing {count} methods");
-    if !card.contains(&card_count) {
-        return Err(format!(
-            "site/index.html JSON-RPC card is missing '{card_count}'"
-        ));
-    }
-
-    let card_codes: std::collections::BTreeSet<String> = extract_code_tokens(card)
-        .into_iter()
-        .filter(|token| {
-            !token.starts_with("--") && token.bytes().all(|byte| byte.is_ascii_lowercase())
-        })
-        .map(str::to_owned)
-        .collect();
+    let (_, methods) = card
+        .split_once(&card_count)
+        .ok_or_else(|| format!("site/index.html JSON-RPC card is missing '{card_count}'"))?;
+    let card_codes = extract_code_tokens(methods)?;
     if card_codes != expected {
         let missing: Vec<&String> = expected.difference(&card_codes).collect();
         let extra: Vec<&String> = card_codes.difference(&expected).collect();
@@ -439,8 +255,16 @@ fn check_rpc_parity(html: &str, rpc_rs: &str) -> Result<(), String> {
 }
 
 fn check_metrics_parity(html: &str, live_count: usize) -> Result<(), String> {
-    let svg_pill = format!("GET /metrics ({live_count} metrics)");
-    if !html.contains(&svg_pill) {
+    let svg = pipeline_svg(html)?;
+    let description = pipeline_description(svg)?;
+    let card_phrase = format!(" {live_count} Prometheus metrics");
+    if !description.contains(&card_phrase) {
+        return Err(format!(
+            "pipeline description must list {live_count} Prometheus metrics"
+        ));
+    }
+    let svg_pill = format!(">GET /metrics ({live_count} metrics)</text>");
+    if !svg.contains(&svg_pill) {
         return Err(format!(
             "site/index.html pipeline SVG is missing '{svg_pill}'"
         ));
@@ -451,7 +275,6 @@ fn check_metrics_parity(html: &str, live_count: usize) -> Result<(), String> {
         "<h3>Logfmt stdout &amp; Prometheus metrics</h3>",
         "</article>",
     )?;
-    let card_phrase = format!("{live_count} Prometheus metrics");
     if !card.contains(&card_phrase) {
         return Err(format!(
             "site/index.html metrics card is missing '{card_phrase}'"
@@ -475,6 +298,12 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
         "</code></pre>",
     )?;
     let synopsis = unescape_html(raw_synopsis);
+    let readme = extract_cli_synopsis(&manifest_file("README.md"))?;
+    if synopsis != readme {
+        return Err(format!(
+            "site CLI synopsis differs from README.md: expected '{readme}', found '{synopsis}'"
+        ));
+    }
     let positionals = help_positionals(help);
     if !synopsis.ends_with(&format!(" {positionals}")) {
         return Err(format!(
@@ -492,11 +321,7 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
 
     let mut site_flags = extract_long_flags(&synopsis);
     let note = extract_tag_inner(usage_box, "<p class=\"usage-note\">", "</p>")?;
-    for meta_flag in ["--help", "--version"] {
-        if note.contains(meta_flag) {
-            site_flags.insert(meta_flag.to_owned());
-        }
-    }
+    site_flags.extend(extract_long_flags(note));
 
     if site_flags != parse_flags {
         let missing: Vec<&String> = parse_flags.difference(&site_flags).collect();
@@ -509,15 +334,23 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
 }
 
 fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), String> {
-    if !main_rs.contains("elo::net::Transport::V2FallbackV1") {
+    let parse = find_block(main_rs, "fn parse(args:");
+    if !parse.contains("let mut force_v1 = false;")
+        || !parse.contains("elo::net::Transport::V2FallbackV1")
+    {
         return Err("src/main.rs no longer defaults to Transport::V2FallbackV1".to_owned());
     }
 
-    let svg = extract_tag_inner(html, "<svg class=\"pipeline-svg\"", "</svg>")?;
+    let hero = extract_tag_inner(html, "<p class=\"hero-lead\">", "</p>")?;
+    if !hero.contains("BIP324 v2") {
+        return Err("hero is missing BIP324 v2".to_owned());
+    }
+
+    let svg = pipeline_svg(html)?;
     if !svg.contains(">P2P v2/v1</text>") {
         return Err("site/index.html pipeline SVG transport node is not 'P2P v2/v1'".to_owned());
     }
-    let desc = extract_tag_inner(svg, "<desc id=\"pipeline-desc\">", "</desc>")?;
+    let desc = pipeline_description(svg)?;
     if !desc.contains("BIP324 v2") || !desc.contains("v1 fallback") {
         return Err(
             "site/index.html pipeline SVG <desc> does not describe BIP324 v2 with v1 fallback"
@@ -528,7 +361,7 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), St
     let header_card = extract_tag_inner(html, "<h3>Anti-DoS header sync</h3>", "</article>")?;
     if !header_card.contains("BIP324 v2") || !header_card.contains("<code>--v1</code>") {
         return Err(
-            "site/index.html header sync card does not describe BIP324 v2 default with --v1 fallback"
+            "site/index.html header sync card does not describe BIP324 v2 default with a --v1 override"
                 .to_owned(),
         );
     }
@@ -598,7 +431,7 @@ fn site_rpc_methods_match_rpc_rs() {
 #[test]
 fn site_metrics_count_matches_live_metrics() {
     let html = manifest_file("site/index.html");
-    let live_count = scrape_live_metrics_count();
+    let live_count = scrape_live_metrics_families().len();
     check_metrics_parity(&html, live_count).unwrap();
 }
 
@@ -627,11 +460,13 @@ fn site_drift_checks_detect_stale_claims() {
     let rpc_rs = manifest_file("src/rpc.rs");
     let main_rs = manifest_file("src/main.rs");
     let help = run_help();
-    let live_count = scrape_live_metrics_count();
+    let live_count = scrape_live_metrics_families().len();
 
+    let fuzz_count = extract_fuzz_targets(&fuzz_cargo_toml).len();
+    let rpc_count = extract_rpc_methods(&rpc_rs).len();
     let stale_fuzz_fact = html.replacen(
-        "<dt>Fuzz targets</dt>\n              <dd>20</dd>",
-        "<dt>Fuzz targets</dt>\n              <dd>15</dd>",
+        &format!("<dt>Fuzz targets</dt>\n              <dd>{fuzz_count}</dd>"),
+        "<dt>Fuzz targets</dt>\n              <dd>0</dd>",
         1,
     );
     assert_ne!(stale_fuzz_fact, html);
@@ -646,25 +481,85 @@ fn site_drift_checks_detect_stale_claims() {
         .is_err()
     );
 
+    let duplicate_fact = html.replacen("<dt>Networks</dt>", "<dt>Direct deps</dt>", 1);
+    assert!(parse_hero_facts(&duplicate_fact).is_err());
+
     let missing_fuzz_target = html.replacen(", <code>simulator</code>", "", 1);
     assert_ne!(missing_fuzz_target, html);
     assert!(check_fuzz_targets_parity(&missing_fuzz_target, &fuzz_cargo_toml).is_err());
 
-    let stale_rpc_count = html.replacen("JSON-RPC (14 methods)", "JSON-RPC (6 methods)", 1);
+    let stale_rpc_count = html.replacen(
+        &format!("JSON-RPC ({rpc_count} methods)"),
+        "JSON-RPC (0 methods)",
+        1,
+    );
     assert_ne!(stale_rpc_count, html);
     assert!(check_rpc_parity(&stale_rpc_count, &rpc_rs).is_err());
+
+    let unregistered = rpc_rs.replacen("RpcMethod::GetPeerInfo,", "", 1);
+    assert!(check_rpc_parity(&html, &unregistered).is_err());
 
     let missing_rpc_method = html.replacen(", <code>getpeerinfo</code>", "", 1);
     assert_ne!(missing_rpc_method, html);
     assert!(check_rpc_parity(&missing_rpc_method, &rpc_rs).is_err());
 
-    let stale_metrics = html.replacen("GET /metrics (25 metrics)", "GET /metrics (17 metrics)", 1);
+    let stale_metrics = html.replacen(
+        &format!("GET /metrics ({live_count} metrics)"),
+        "GET /metrics (0 metrics)",
+        1,
+    );
     assert_ne!(stale_metrics, html);
     assert!(check_metrics_parity(&stale_metrics, live_count).is_err());
+
+    let stale_description = html.replacen(
+        &format!("{rpc_count} JSON-RPC methods"),
+        "0 JSON-RPC methods",
+        1,
+    );
+    assert_ne!(stale_description, html);
+    assert!(check_rpc_parity(&stale_description, &rpc_rs).is_err());
+
+    let phrase = format!("{live_count} Prometheus metrics");
+    assert_eq!(html.matches(&phrase).count(), 3);
+    for (start, _) in html.match_indices(&phrase) {
+        let mut stale = html.clone();
+        stale.insert(start, '1');
+        assert!(check_metrics_parity(&stale, live_count).is_err());
+    }
+
+    assert!(extract_code_tokens("<code>unterminated").is_err());
+    let duplicate_target = html.replacen(
+        "<code>simulator</code>",
+        "<code>simulator</code>, <code>simulator</code>",
+        1,
+    );
+    assert!(check_fuzz_targets_parity(&duplicate_target, &fuzz_cargo_toml).is_err());
+    let duplicate_method = html.replacen(
+        "<code>help</code>",
+        "<code>help</code>, <code>help</code>",
+        1,
+    );
+    assert!(check_rpc_parity(&duplicate_method, &rpc_rs).is_err());
+
+    let forced_v1 = main_rs.replacen(
+        "elo::net::Transport::V2FallbackV1",
+        "elo::net::Transport::V1Only",
+        1,
+    );
+    assert!(check_transport_and_status_parity(&html, &forced_v1).is_err());
+
+    let stale_note = html.replacen("elo --version", "elo --version-old", 1);
+    assert!(check_cli_parity(&stale_note, &main_rs, &help).is_err());
 
     let missing_cli_flag = html.replacen("[--v1] ", "", 1);
     assert_ne!(missing_cli_flag, html);
     assert!(check_cli_parity(&missing_cli_flag, &main_rs, &help).is_err());
+
+    let wrong_argument = html.replacen("--script-threads &lt;count&gt;", "--script-threads", 1);
+    assert!(check_cli_parity(&wrong_argument, &main_rs, &help).is_err());
+
+    let stale_hero = html.replacen("BIP324 v2", "v1", 1);
+    assert!(check_transport_and_status_parity(&stale_hero, &main_rs).is_err());
 
     let stale_transport = html.replacen(">P2P v2/v1</text>", ">P2P v1</text>", 1);
     assert_ne!(stale_transport, html);
