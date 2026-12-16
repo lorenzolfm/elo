@@ -26,6 +26,13 @@ pub enum AsmapSource<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub enum PeerCacheWarning<'a> {
+    AddrManSave(&'a std::io::Error),
+    AddrManReset,
+    AnchorsReset,
+}
+
+#[derive(Clone, Copy)]
 pub enum Event<'a> {
     Asmap {
         source: AsmapSource<'a>,
@@ -84,6 +91,7 @@ pub enum Event<'a> {
         hash: bitcoin_hashes::sha256d::Hash,
         reason: &'a dyn std::fmt::Display,
     },
+    PeerCache(PeerCacheWarning<'a>),
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -125,6 +133,7 @@ impl Event<'_> {
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
             Event::ProofFailed { .. } => "proof_failed",
+            Event::PeerCache(_) => "peer_cache",
             Event::End { .. } => "end",
         }
     }
@@ -145,6 +154,7 @@ impl Event<'_> {
             | Event::StaleTip { .. }
             | Event::RpcFailure { .. }
             | Event::ProofFailed { .. }
+            | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
         }
     }
@@ -302,6 +312,16 @@ impl Event<'_> {
                 line.field("peer", peer);
                 line.field("height", height);
                 line.field("hash", crate::chain::hash_display(hash));
+                line.field("reason", reason);
+            }
+            Event::PeerCache(warning) => {
+                let (file, action, reason): (_, _, &dyn std::fmt::Display) = match warning {
+                    PeerCacheWarning::AddrManSave(error) => ("addrman.dat", "save", error),
+                    PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
+                    PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
+                };
+                line.field("file", file);
+                line.field("action", action);
                 line.field("reason", reason);
             }
             Event::End {
@@ -798,6 +818,16 @@ mod tests {
                     height: 7,
                 },
                 "level=info event=index name=blockfilter height=7",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::AddrManSave(
+                    &std::io::Error::other("disk full"),
+                )),
+                "level=warn event=peer_cache file=addrman.dat action=save reason=\"disk full\"",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::AnchorsReset),
+                "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {

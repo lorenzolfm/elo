@@ -220,7 +220,16 @@ async fn run(options: Options) -> std::process::ExitCode {
     let addrman = match &addrman_dir {
         Some(dir) => match elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
         {
-            Ok((addrman, _outcome)) => addrman,
+            Ok((addrman, outcome)) => {
+                if outcome == elo::addrman::LoadOutcome::Corrupt
+                    && let Err(error) = log(&elo::logging::Event::PeerCache(
+                        elo::logging::PeerCacheWarning::AddrManReset,
+                    ))
+                {
+                    return exit_stdout(error);
+                }
+                addrman
+            }
             Err(error) => return exit(&format_args!("addrman: {error}")),
         },
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
@@ -228,7 +237,7 @@ async fn run(options: Options) -> std::process::ExitCode {
     let anchors_dir = anchors_dir(&options);
     let (anchors, anchor_removal) = match &anchors_dir {
         Some(dir) => match elo::anchors::prepare(dir, options.network) {
-            Ok(anchors) => anchors,
+            Ok(prepared) => prepared,
             Err(error) => return exit(&format_args!("anchors: {error}")),
         },
         None => Default::default(),
@@ -249,8 +258,16 @@ async fn run(options: Options) -> std::process::ExitCode {
             Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
         },
     };
-    if let Err(error) = anchor_removal.commit() {
-        return exit(&format_args!("anchors: {error}"));
+    let anchors_outcome = match anchor_removal.commit_with_outcome() {
+        Ok(outcome) => outcome,
+        Err(error) => return exit(&format_args!("anchors: {error}")),
+    };
+    if anchors_outcome == elo::anchors::LoadOutcome::Corrupt
+        && let Err(error) = log(&elo::logging::Event::PeerCache(
+            elo::logging::PeerCacheWarning::AnchorsReset,
+        ))
+    {
+        return exit_stdout(error);
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
@@ -354,11 +371,15 @@ async fn run(options: Options) -> std::process::ExitCode {
     .await;
     match done {
         Either::First(Err(elo::index::RunError::Index(error))) => {
-            node.drain_background().await;
+            if error.is_storage() {
+                node.drain_background().await;
+            } else {
+                node.drain_and_flush().await;
+            }
             exit(&format_args!("index: {error}"))
         }
         Either::First(Err(elo::index::RunError::Stdout(error))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit_stdout(error)
         }
         Either::First(Ok(never)) => match never {},
@@ -370,7 +391,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Either::Second(Either::First(Err(error))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit_stdout(error)
         }
         Either::Second(Either::Second(Err(signal))) => {
@@ -380,11 +401,15 @@ async fn run(options: Options) -> std::process::ExitCode {
             stop(signal)
         }
         Either::Second(Either::Second(Ok(elo::node::RunStop::Fatal(reason)))) => {
+            node.drain_and_flush().await;
+            exit(&reason)
+        }
+        Either::Second(Either::Second(Ok(elo::node::RunStop::Storage(reason)))) => {
             node.drain_background().await;
             exit(&reason)
         }
         Either::Second(Either::Second(Ok(elo::node::RunStop::Stdout(error)))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit_stdout(error)
         }
     }

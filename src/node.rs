@@ -113,6 +113,17 @@ impl PeerEnd {
         }
     }
 
+    fn stop(&self, exclusive_single_peer: bool) -> Option<RunStop> {
+        if self.retries(exclusive_single_peer) {
+            return None;
+        }
+        Some(match self {
+            PeerEnd::Handshake(crate::net::HandshakeError::Storage(_))
+            | PeerEnd::Run(crate::net::RunError::Storage(_)) => RunStop::Storage(self.to_string()),
+            _ => RunStop::Fatal(self.to_string()),
+        })
+    }
+
     fn record_metrics(&self, metrics: &crate::metrics::Metrics) {
         let cause = match self {
             PeerEnd::Handshake(error) => {
@@ -274,6 +285,7 @@ impl PeerMode {
 #[derive(Debug)]
 pub enum RunStop {
     Fatal(String),
+    Storage(String),
     Stdout(std::io::Error),
 }
 
@@ -282,6 +294,7 @@ pub enum ShutdownError {
     Storage(crate::storage::StorageError),
     Anchors(std::io::Error),
     AddrMan(std::io::Error),
+    Stdout(std::io::Error),
 }
 
 impl std::fmt::Display for ShutdownError {
@@ -290,6 +303,7 @@ impl std::fmt::Display for ShutdownError {
             ShutdownError::Storage(error) => write!(f, "storage: {error}"),
             ShutdownError::Anchors(error) => write!(f, "anchors: {error}"),
             ShutdownError::AddrMan(error) => write!(f, "addrman: {error}"),
+            ShutdownError::Stdout(error) => write!(f, "stdout: {error}"),
         }
     }
 }
@@ -595,9 +609,25 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
+    pub async fn drain_and_flush(&mut self) {
+        self.drain_background().await;
+        let _ = self.chain.flush();
+    }
+
     pub async fn shutdown(
         &mut self,
         anchors_dir: Option<&std::path::Path>,
+    ) -> Result<(), ShutdownError> {
+        self.shutdown_with_log(anchors_dir, |event| {
+            event.write(&mut std::io::stdout().lock())
+        })
+        .await
+    }
+
+    async fn shutdown_with_log(
+        &mut self,
+        anchors_dir: Option<&std::path::Path>,
+        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
     ) -> Result<(), ShutdownError> {
         let now = self.now_secs(tokio::time::Instant::now());
         let block_relay_addrs = self.peer_manager.block_relay_only_addrs();
@@ -624,20 +654,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         for addr in connected_addrs {
             self.peer_manager.record_peer_connected(addr, now);
         }
-        if let Some(handle) = self.in_flight_addrman_save.take() {
-            let saved = handle
-                .await
-                .expect("addrman save task panicked")
-                .map_err(ShutdownError::AddrMan)?;
-            self.peer_manager.mark_addrman_saved(saved);
-        }
+        let warning = if let Some(handle) = self.in_flight_addrman_save.take() {
+            let result = handle.await.expect("addrman save task panicked");
+            self.handle_addrman_saved(result, &mut on_log)
+        } else {
+            Ok(())
+        };
         if let Some(dir) = &self.addrman_dir
             && let Some(snapshot) = self.peer_manager.addrman().snapshot_if_dirty()
         {
             let saved = snapshot.write(dir).map_err(ShutdownError::AddrMan)?;
             self.peer_manager.mark_addrman_saved(saved);
         }
-        Ok(())
+        warning.map_err(ShutdownError::Stdout)
     }
 
     pub async fn run(
@@ -662,8 +691,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
             match event {
                 OwnerLoopEvent::AddrmanSaved(result) => {
-                    if let Err(stop) = self.handle_addrman_saved(result) {
-                        return stop;
+                    if let Err(error) = self.handle_addrman_saved(result, &mut on_log) {
+                        return RunStop::Stdout(error);
                     }
                 }
                 OwnerLoopEvent::Inbox(message) => {
@@ -683,15 +712,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     fn handle_addrman_saved(
         &mut self,
         result: Result<crate::addrman::SavedGeneration, std::io::Error>,
-    ) -> Result<(), RunStop> {
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> std::io::Result<()> {
+        self.next_addrman_save = Some(tokio::time::Instant::now() + crate::addrman::SAVE_INTERVAL);
         match result {
             Ok(saved) => {
                 self.peer_manager.mark_addrman_saved(saved);
-                self.next_addrman_save =
-                    Some(tokio::time::Instant::now() + crate::addrman::SAVE_INTERVAL);
                 Ok(())
             }
-            Err(error) => Err(RunStop::Fatal(format!("addrman: {error}"))),
+            Err(error) => on_log(&crate::logging::Event::PeerCache(
+                crate::logging::PeerCacheWarning::AddrManSave(&error),
+            )),
         }
     }
 
@@ -1241,8 +1272,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 let end = PeerEnd::Handshake(error);
                 end.record_metrics(self.metrics);
-                if !end.retries(self.is_exclusive_single_peer()) {
-                    return Err(RunStop::Fatal(end.to_string()));
+                if let Some(stop) = end.stop(self.is_exclusive_single_peer()) {
+                    return Err(stop);
                 }
                 let wait = if let Some(idx) = pending.manual_index {
                     let target = &mut self.manual_targets[idx];
@@ -1401,7 +1432,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     if let Err(error) = self.restart_chain_below_work_min().await {
                         pending.handle.abort();
                         let _ = self.rpc_peers.borrow_mut().remove(&peer_id);
-                        return Err(RunStop::Fatal(format!("storage: {error}")));
+                        return Err(RunStop::Storage(format!("storage: {error}")));
                     }
                     self.initial_sync_peer = Some(peer_id);
                     PeerSync::Syncing(crate::net_processing::SyncingState::new(
@@ -1487,9 +1518,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     );
                 }
                 let end = PeerEnd::Run(error);
-                if !end.retries(self.is_exclusive_single_peer()) {
+                if let Some(stop) = end.stop(self.is_exclusive_single_peer()) {
                     end.record_metrics(self.metrics);
-                    return Err(RunStop::Fatal(end.to_string()));
+                    return Err(stop);
                 }
                 self.drop_connected_peer(peer_id, &end, on_log)?;
                 self.recover_after_peer_drop(on_log).await?;
@@ -1990,10 +2021,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     );
                 }
                 let end = PeerEnd::Run(error);
-                if !end.retries(self.is_exclusive_single_peer()) {
+                if let Some(stop) = end.stop(self.is_exclusive_single_peer()) {
                     end.record_metrics(self.metrics);
                     meta.handle.abort();
-                    return Err(RunStop::Fatal(end.to_string()));
+                    return Err(stop);
                 }
                 self.finish_drop_peer(peer_id, meta, &end, on_log)?;
                 self.recover_after_peer_drop(on_log).await?;
@@ -2222,7 +2253,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 });
                 if let Some(next_id) = next_waiting {
                     if let Err(error) = self.restart_chain_below_work_min().await {
-                        return Err(RunStop::Fatal(format!("storage: {error}")));
+                        return Err(RunStop::Storage(format!("storage: {error}")));
                     }
                     if let Some(mut session) = self.connected.remove(&next_id) {
                         if let PeerSync::Waiting(waiting) = session.sync {
@@ -5226,7 +5257,7 @@ mod tests {
             let handle = node.in_flight_addrman_save.take().unwrap();
             let saved = handle.await.unwrap();
             let before_saved = tokio::time::Instant::now();
-            node.handle_addrman_saved(saved).unwrap();
+            node.handle_addrman_saved(saved, &mut on_log).unwrap();
             assert!(node.next_addrman_save.unwrap() > before_saved);
             assert!(node.peer_manager().addrman().snapshot_if_dirty().is_none());
 
@@ -5236,11 +5267,232 @@ mod tests {
             assert!(node.in_flight_addrman_save.is_none());
             assert!(node.next_addrman_save.unwrap() > now);
 
-            let fatal = node.handle_addrman_saved(Err(std::io::Error::other("io")));
-            assert!(matches!(fatal, Err(super::RunStop::Fatal(ref s)) if s.contains("addrman")));
+            let dirty_addr: std::net::SocketAddr = "203.0.113.10:38333".parse().unwrap();
+            node.peer_manager.record_peer_good(
+                dirty_addr,
+                1 | (1 << 3),
+                crate::fixtures::CLOCK,
+                &mut node.rng,
+            );
+            assert!(node.peer_manager().addrman().snapshot_if_dirty().is_some());
+
+            let mut logged = Vec::new();
+            let mut capture_log = |event: &crate::logging::Event<'_>| {
+                let mut buf = Vec::new();
+                event.write(&mut buf).unwrap();
+                logged.push(String::from_utf8(buf).unwrap());
+                Ok(())
+            };
+            tokio::time::pause();
+            let before_err = tokio::time::Instant::now();
+            node.handle_addrman_saved(Err(std::io::Error::other("disk full")), &mut capture_log)
+                .unwrap();
+            assert_eq!(node.next_addrman_save, Some(before_err + crate::addrman::SAVE_INTERVAL));
+            assert!(node.peer_manager().addrman().snapshot_if_dirty().is_some());
+            assert_eq!(
+                logged,
+                vec![
+                    "level=warn event=peer_cache file=addrman.dat action=save reason=\"disk full\"\n"
+                ]
+            );
+
+            let mut failing_log =
+                |_: &crate::logging::Event<'_>| Err(std::io::Error::other("broken pipe"));
+            let stdout_err =
+                node.handle_addrman_saved(Err(std::io::Error::other("io")), &mut failing_log);
+            assert_eq!(stdout_err.unwrap_err().to_string(), "broken pipe");
 
             node.drain_background().await;
         });
+    }
+
+    #[test]
+    fn shutdown_retries_a_failed_periodic_save_and_requires_the_final_write() {
+        runtime().block_on(async {
+            let dir = TempDir::new("shutdown-addrman");
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain::Chain::new(network);
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_peers_stale = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let blocked = dir.path().join("addrman.dat.tmp");
+            for (recover, stdout_fails) in [(true, false), (false, false), (true, true)] {
+                let addrman =
+                    crate::addrman::AddrMan::new([17; 32], network, LoopbackOctetGroup::distinct());
+                let mut node = super::Node::new(
+                    crate::chain::Chain::new(network),
+                    crate::peer_manager::PeerManager::new(
+                        mode.build_policy(Vec::new()).unwrap(),
+                        addrman,
+                    ),
+                    DetRng(17),
+                    &mode,
+                    crate::net::Transport::V1Only,
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_peers_stale,
+                    Some(dir.path().to_path_buf()),
+                );
+                node.peer_manager.record_peer_good(
+                    "203.0.113.10:38333".parse().unwrap(),
+                    crate::seeds::SEED_SERVICES,
+                    crate::fixtures::CLOCK,
+                    &mut node.rng,
+                );
+                let snapshot = node.peer_manager.addrman().snapshot_if_dirty().unwrap();
+                std::fs::create_dir(&blocked).unwrap();
+                let result = snapshot.write(dir.path());
+                assert!(result.is_err());
+                node.in_flight_addrman_save = Some(tokio::spawn(async move { result }));
+                if recover {
+                    std::fs::remove_dir(&blocked).unwrap();
+                }
+                let mut warnings = 0;
+                let shutdown = node
+                    .shutdown_with_log(None, |event| {
+                        assert!(matches!(
+                            event,
+                            crate::logging::Event::PeerCache(
+                                crate::logging::PeerCacheWarning::AddrManSave(_)
+                            )
+                        ));
+                        warnings += 1;
+                        if stdout_fails {
+                            return Err(std::io::Error::other("broken pipe"));
+                        }
+                        Ok(())
+                    })
+                    .await;
+                assert_eq!(warnings, 1);
+                assert!(node.in_flight_addrman_save.is_none());
+                assert_eq!(node.peer_manager.addrman().is_dirty(), !recover);
+                if recover {
+                    let path = dir.path().join("addrman.dat");
+                    assert_eq!(std::fs::read(&path).unwrap(), snapshot.bytes());
+                    std::fs::remove_file(path).unwrap();
+                    if stdout_fails {
+                        assert!(matches!(shutdown, Err(super::ShutdownError::Stdout(_))));
+                    } else {
+                        shutdown.unwrap();
+                    }
+                } else {
+                    assert!(matches!(shutdown, Err(super::ShutdownError::AddrMan(_))));
+                    std::fs::remove_dir(&blocked).unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn drain_and_flush_flushes_nursery_without_writing_anchors() {
+        runtime().block_on(async {
+            let dir = TempDir::new("drain-and-flush");
+            let network = crate::chainparams::Network::Regtest;
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let mut chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                crate::fixtures::CLOCK,
+                crate::chainparams::AssumeValid::disabled(),
+                script_pool,
+            )
+            .unwrap();
+            let genesis = network.genesis();
+            let blocks = mine_regtest_chain(genesis, 1, 1, 7);
+            chain
+                .extend(
+                    crate::fixtures::headers_batch(&[blocks[0].header]),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let mut block_bytes = Vec::new();
+            crate::serialize::Encode::encode(&blocks[0], &mut block_bytes);
+            let mut input = block_bytes.as_slice();
+            let decoded_header: crate::block::BlockHeader =
+                crate::serialize::Decode::decode(&mut input).unwrap();
+            let pos = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
+            let checked = crate::block::MatchedHeader::new(pos, decoded_header)
+                .unwrap()
+                .decode_body(&mut input)
+                .unwrap()
+                .check()
+                .unwrap();
+            let (_, rest) = chain.connect_blocks(&checked, &[]).unwrap();
+            assert!(rest.is_empty());
+            assert!(chain.forest_metrics().nursery_bytes > 0);
+            assert_eq!(chain.forest_metrics().flushes_total, 0);
+
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_peers_stale = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let policy = mode.build_policy(Vec::new()).unwrap();
+            let addrman =
+                crate::addrman::AddrMan::new([19u8; 32], network, LoopbackOctetGroup::distinct());
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(policy, addrman),
+                DetRng(19),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_peers_stale,
+                Some(dir.path().to_path_buf()),
+            );
+
+            node.drain_and_flush().await;
+            assert_eq!(node.chain().forest_metrics().nursery_bytes, 0);
+            assert!(node.chain().forest_metrics().flushes_total > 0);
+            assert!(!dir.path().join("anchors.dat").exists());
+        });
+    }
+
+    #[test]
+    fn peer_end_stops_on_storage_errors_even_with_multiple_peers() {
+        let storage_error = crate::storage::StorageError::from_io(
+            crate::storage::FileId::Superblock,
+            crate::storage::Operation::Write,
+            &std::io::Error::other("io"),
+        );
+        let storage_handshake =
+            super::PeerEnd::Handshake(crate::net::HandshakeError::Storage(storage_error));
+        assert!(matches!(
+            storage_handshake.stop(false),
+            Some(super::RunStop::Storage(_))
+        ));
+
+        let storage_error = crate::storage::StorageError::from_io(
+            crate::storage::FileId::Superblock,
+            crate::storage::Operation::Write,
+            &std::io::Error::other("io"),
+        );
+        let storage_run = super::PeerEnd::Run(crate::net::RunError::Storage(storage_error));
+        assert!(matches!(
+            storage_run.stop(false),
+            Some(super::RunStop::Storage(_))
+        ));
+
+        let non_storage = super::PeerEnd::Handshake(crate::net::HandshakeError::Salt(
+            std::io::Error::other("urandom"),
+        ));
+        assert!(matches!(
+            non_storage.stop(false),
+            Some(super::RunStop::Fatal(_))
+        ));
+        assert!(
+            super::PeerEnd::Run(crate::net::RunError::Closed)
+                .stop(true)
+                .is_none()
+        );
     }
 
     #[test]
