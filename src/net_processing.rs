@@ -342,7 +342,8 @@ impl std::fmt::Display for PeerError {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
             }
             PeerError::BlockStallTimeout(timeout) => {
-                if timeout.subsec_millis() == 0 {
+                assert!(!timeout.is_zero());
+                if timeout.subsec_nanos() == 0 {
                     write!(f, "stalled block download for {} s", timeout.as_secs())
                 } else {
                     write!(f, "stalled block download for {} ms", timeout.as_millis())
@@ -1303,6 +1304,7 @@ impl SendHeadersState {
     }
 
     fn record_request(&mut self, request: &crate::protocol::GetData) -> Result<(), PeerError> {
+        assert!(request.count() >= 1);
         let Self::Sent { pending_replies } = self else {
             unreachable!("sendheaders must be sent before requesting blocks");
         };
@@ -1310,6 +1312,7 @@ impl SendHeadersState {
             return Err(PeerError::TooManyPendingBlockReplies);
         }
         pending_replies.extend(request.hashes().copied());
+        assert!(pending_replies.len() <= PENDING_BLOCK_REPLIES_MAX);
         Ok(())
     }
 
@@ -1905,6 +1908,13 @@ impl SyncingState {
         Progress::from_chain_with_peer(chain, low_work_download, 0, peer_stall)
     }
 
+    pub(crate) fn on_reorg(&mut self, fork_height: usize) {
+        assert!(fork_height < usize::MAX);
+        if let Some(best) = &mut self.best {
+            best.height = best.height.min(fork_height);
+        }
+    }
+
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
         self.activity.ping.last_rtt()
     }
@@ -2271,6 +2281,7 @@ impl SyncedState {
     }
 
     pub(crate) fn on_reorg(&mut self, fork_height: usize) {
+        assert!(fork_height < usize::MAX);
         if let Some(best) = &mut self.chain_sync.best {
             best.height = best.height.min(fork_height);
         }
@@ -9927,5 +9938,51 @@ mod tests {
                 .unwrap_err(),
             super::PeerError::LateSendAddrV2
         );
+    }
+
+    #[test]
+    fn syncing_state_on_reorg_clamps_peer_best_and_stall_timeout_display_formats_units() {
+        assert_eq!(
+            super::PeerError::BlockStallTimeout(std::time::Duration::from_secs(2)).to_string(),
+            "stalled block download for 2 s"
+        );
+        assert_eq!(
+            super::PeerError::BlockStallTimeout(std::time::Duration::from_millis(3_400))
+                .to_string(),
+            "stalled block download for 3400 ms"
+        );
+
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let headers = crate::fixtures::headers_on_genesis(crate::p2p_bounds::HEADERS_COUNT_MAX);
+        let clock = u64::from(headers.last().unwrap().time);
+        let now = std::time::Instant::now();
+        let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
+
+        let syncing = super::SyncingState::new(
+            &chain,
+            work_min,
+            crate::headerssync::Salt::new([9, 10], 0),
+            0,
+        );
+        let (syncing, _, _) = syncing.tick(&chain, now, 1).unwrap();
+        let full_batch = headers_message(&headers);
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::NoReply(mut syncing)) =
+            syncing
+                .receive_step(&mut chain, None, &full_batch, clock, now)
+                .unwrap()
+        else {
+            panic!("expected syncing after full batch");
+        };
+
+        syncing.on_reorg(500);
+        let (syncing, _, _) = syncing.tick(&chain, now, 2).unwrap();
+        let empty = headers_message(&[]);
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(synced, _)) = syncing
+            .receive_step(&mut chain, None, &empty, clock, now)
+            .unwrap()
+        else {
+            panic!("expected synced after empty batch");
+        };
+        assert_eq!(synced.best().map(super::PeerBest::height), Some(500));
     }
 }

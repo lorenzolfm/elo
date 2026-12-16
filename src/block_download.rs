@@ -83,10 +83,14 @@ pub(crate) enum AcceptOutcome {
 }
 
 #[derive(Debug)]
-pub(crate) struct AcceptError {
-    pub(crate) culprit: crate::p2p_bounds::PeerId,
-    pub(crate) error: crate::utxo::ConnectError,
-    pub(crate) connected_prefix: Option<ConnectedBatch>,
+pub(crate) enum AcceptError {
+    Storage(crate::storage::StorageError),
+    OldestInvalid(crate::utxo::ConnectError),
+    BufferedInvalid {
+        culprit: crate::p2p_bounds::PeerId,
+        error: crate::utxo::ConnectError,
+        connected_prefix: ConnectedBatch,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -117,6 +121,10 @@ enum WindowSlot {
 struct DownloadWindow {
     base_height: std::num::NonZeroUsize,
     slots: std::collections::VecDeque<WindowSlot>,
+    peers: std::collections::BTreeMap<crate::p2p_bounds::PeerId, PeerInFlight>,
+    buffered_count: usize,
+    buffered_bytes: usize,
+    active_stall: Option<WindowStall>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,10 +149,6 @@ struct WindowStall {
 #[derive(Debug)]
 pub(crate) struct BlockDownloader {
     window: Option<DownloadWindow>,
-    peers: std::collections::BTreeMap<crate::p2p_bounds::PeerId, PeerInFlight>,
-    buffered_count: usize,
-    buffered_bytes: usize,
-    active_stall: Option<WindowStall>,
     stalling_timeout: std::time::Duration,
 }
 
@@ -164,127 +168,126 @@ impl BlockDownloader {
     pub(crate) fn new() -> BlockDownloader {
         BlockDownloader {
             window: None,
-            peers: std::collections::BTreeMap::new(),
-            buffered_count: 0,
-            buffered_bytes: 0,
-            active_stall: None,
             stalling_timeout: BLOCK_STALLING_TIMEOUT_DEFAULT,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.window = None;
-        self.peers.clear();
-        self.buffered_count = 0;
-        self.buffered_bytes = 0;
-        self.active_stall = None;
     }
 
     #[cfg_attr(false, mutants::skip)]
     pub(crate) fn assert_invariants(&self, connected_height: usize) {
         assert!(self.stalling_timeout >= BLOCK_STALLING_TIMEOUT_DEFAULT);
         assert!(self.stalling_timeout <= BLOCK_STALLING_TIMEOUT_MAX);
-        assert!(self.buffered_count <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BLOCKS_MAX);
-        assert!(self.buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
-        match &self.window {
-            None => {
-                assert!(self.peers.is_empty());
-                assert_eq!(self.buffered_count, 0);
-                assert_eq!(self.buffered_bytes, 0);
-                assert!(self.active_stall.is_none());
-            }
-            Some(window) => {
-                assert_eq!(window.base_height.get(), connected_height + 1);
-                assert!(!window.slots.is_empty());
-                assert!(window.slots.len() <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-                assert!(!matches!(
-                    window.slots.front(),
-                    Some(WindowSlot::Buffered { .. })
-                ));
-                assert!(!matches!(window.slots.back(), Some(WindowSlot::Unassigned)));
+        let Some(window) = &self.window else {
+            return;
+        };
+        assert!(window.buffered_count <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BLOCKS_MAX);
+        assert!(window.buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+        assert_eq!(window.base_height.get(), connected_height + 1);
+        assert!(!window.slots.is_empty());
+        assert!(window.slots.len() <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+        assert!(!matches!(
+            window.slots.front(),
+            Some(WindowSlot::Buffered { .. })
+        ));
+        assert!(!matches!(window.slots.back(), Some(WindowSlot::Unassigned)));
 
-                let mut seen_buffered_count = 0_usize;
-                let mut seen_buffered_bytes = 0_usize;
-                let mut seen_in_flight = 0_usize;
-                for (offset, slot) in window.slots.iter().enumerate() {
-                    let expected_height = window.base_height.get() + offset;
-                    match slot {
-                        WindowSlot::Unassigned => {}
-                        WindowSlot::InFlight { position, peer } => {
-                            assert_eq!(position.height().get(), expected_height);
-                            seen_in_flight += 1;
-                            let entry = self
-                                .peers
-                                .get(peer)
-                                .expect("in-flight slot peer must be tracked");
-                            assert!(entry.positions.contains(position));
-                        }
-                        WindowSlot::Buffered { block, bytes, .. } => {
-                            assert_eq!(block.position().height().get(), expected_height);
-                            assert_eq!(*bytes, block.buffered_bytes());
-                            seen_buffered_count += 1;
-                            seen_buffered_bytes += *bytes;
-                        }
-                    }
+        let mut seen_buffered_count = 0_usize;
+        let mut seen_buffered_bytes = 0_usize;
+        let mut seen_in_flight = 0_usize;
+        for (offset, slot) in window.slots.iter().enumerate() {
+            let expected_height = window.base_height.get() + offset;
+            match slot {
+                WindowSlot::Unassigned => {}
+                WindowSlot::InFlight { position, peer } => {
+                    assert_eq!(position.height().get(), expected_height);
+                    seen_in_flight += 1;
+                    let entry = window
+                        .peers
+                        .get(peer)
+                        .expect("in-flight slot peer must be tracked");
+                    assert!(entry.positions.contains(position));
                 }
-                assert_eq!(seen_buffered_count, self.buffered_count);
-                assert_eq!(seen_buffered_bytes, self.buffered_bytes);
-
-                let mut peer_in_flight_sum = 0_usize;
-                for (&peer_id, entry) in &self.peers {
-                    assert!(!entry.positions.is_empty());
-                    assert!(entry.positions.len() <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
-                    let mut prev_height = 0_usize;
-                    for position in &entry.positions {
-                        let height = position.height().get();
-                        assert!(height > prev_height);
-                        prev_height = height;
-                        let offset = height
-                            .checked_sub(window.base_height.get())
-                            .expect("peer in-flight height at or above base");
-                        match window.slots.get(offset) {
-                            Some(WindowSlot::InFlight {
-                                position: slot_pos,
-                                peer: slot_peer,
-                            }) => {
-                                assert_eq!(slot_pos, position);
-                                assert_eq!(*slot_peer, peer_id);
-                            }
-                            _ => panic!("peer in-flight position missing from window"),
-                        }
-                    }
-                    peer_in_flight_sum += entry.positions.len();
-                }
-                assert_eq!(peer_in_flight_sum, seen_in_flight);
-
-                if let Some(stall) = self.active_stall {
-                    assert_eq!(stall.blocking_height, window.base_height);
-                    assert!(self.peers.contains_key(&stall.peer));
-                    assert!(matches!(
-                        window.slots.front(),
-                        Some(WindowSlot::InFlight { peer, .. }) if *peer == stall.peer
-                    ));
+                WindowSlot::Buffered { block, bytes, .. } => {
+                    assert_eq!(block.position().height().get(), expected_height);
+                    assert_eq!(*bytes, block.buffered_bytes());
+                    seen_buffered_count += 1;
+                    seen_buffered_bytes += *bytes;
                 }
             }
+        }
+        assert_eq!(seen_buffered_count, window.buffered_count);
+        assert_eq!(seen_buffered_bytes, window.buffered_bytes);
+
+        let mut peer_in_flight_sum = 0_usize;
+        for (&peer_id, entry) in &window.peers {
+            assert!(!entry.positions.is_empty());
+            assert!(entry.positions.len() <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
+            let mut prev_height = 0_usize;
+            for position in &entry.positions {
+                let height = position.height().get();
+                assert!(height > prev_height);
+                prev_height = height;
+                let offset = height
+                    .checked_sub(window.base_height.get())
+                    .expect("peer in-flight height at or above base");
+                match window.slots.get(offset) {
+                    Some(WindowSlot::InFlight {
+                        position: slot_pos,
+                        peer: slot_peer,
+                    }) => {
+                        assert_eq!(slot_pos, position);
+                        assert_eq!(*slot_peer, peer_id);
+                    }
+                    _ => panic!("peer in-flight position missing from window"),
+                }
+            }
+            peer_in_flight_sum += entry.positions.len();
+        }
+        assert_eq!(peer_in_flight_sum, seen_in_flight);
+
+        if let Some(stall) = window.active_stall {
+            assert_eq!(stall.blocking_height, window.base_height);
+            assert!(window.peers.contains_key(&stall.peer));
+            assert!(matches!(
+                window.slots.front(),
+                Some(WindowSlot::InFlight { peer, .. }) if *peer == stall.peer
+            ));
         }
     }
 
     pub(crate) fn in_flight_count(&self) -> usize {
-        let total: usize = self.peers.values().map(|entry| entry.positions.len()).sum();
+        let total: usize = self.window.as_ref().map_or(0, |window| {
+            window
+                .peers
+                .values()
+                .map(|entry| entry.positions.len())
+                .sum()
+        });
         assert!(total <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
         total
     }
 
     #[cfg(test)]
     pub(crate) fn buffered_count(&self) -> usize {
-        assert!(self.buffered_count <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BLOCKS_MAX);
-        self.buffered_count
+        let count = self
+            .window
+            .as_ref()
+            .map_or(0, |window| window.buffered_count);
+        assert!(count <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BLOCKS_MAX);
+        count
     }
 
     #[cfg(test)]
     pub(crate) fn buffered_bytes(&self) -> usize {
-        assert!(self.buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
-        self.buffered_bytes
+        let bytes = self
+            .window
+            .as_ref()
+            .map_or(0, |window| window.buffered_bytes);
+        assert!(bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+        bytes
     }
 
     #[cfg(test)]
@@ -294,25 +297,34 @@ impl BlockDownloader {
 
     #[cfg(test)]
     pub(crate) fn active_stalling_peer(&self) -> Option<crate::p2p_bounds::PeerId> {
-        self.active_stall.map(|stall| stall.peer)
+        self.window
+            .as_ref()
+            .and_then(|window| window.active_stall.map(|stall| stall.peer))
     }
 
     #[cfg_attr(false, mutants::skip)]
     pub(crate) fn tracked_peers(&self) -> impl Iterator<Item = crate::p2p_bounds::PeerId> + '_ {
-        self.peers.keys().copied()
+        self.window
+            .iter()
+            .flat_map(|window| window.peers.keys().copied())
     }
 
     pub(crate) fn peer_in_flight_count(&self, peer: crate::p2p_bounds::PeerId) -> usize {
         let count = self
-            .peers
-            .get(&peer)
+            .window
+            .as_ref()
+            .and_then(|window| window.peers.get(&peer))
             .map_or(0, |entry| entry.positions.len());
         assert!(count <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
         count
     }
 
     pub(crate) fn peer_in_flight_heights(&self, peer: crate::p2p_bounds::PeerId) -> Vec<usize> {
-        let Some(entry) = self.peers.get(&peer) else {
+        let Some(entry) = self
+            .window
+            .as_ref()
+            .and_then(|window| window.peers.get(&peer))
+        else {
             return Vec::new();
         };
         let heights: Vec<usize> = entry
@@ -329,7 +341,10 @@ impl BlockDownloader {
         peer: crate::p2p_bounds::PeerId,
         now: std::time::Instant,
     ) -> Option<crate::net_processing::StallWarning> {
-        let entry = self.peers.get(&peer)?;
+        let entry = self
+            .window
+            .as_ref()
+            .and_then(|window| window.peers.get(&peer))?;
         match entry.timer {
             PeerBlockTimer::Warned(since) => {
                 assert!(since <= now);
@@ -343,10 +358,14 @@ impl BlockDownloader {
     }
 
     pub(crate) fn next_wake(&self) -> Option<std::time::Instant> {
-        let mut earliest = self
+        assert!(self.stalling_timeout >= BLOCK_STALLING_TIMEOUT_DEFAULT);
+        assert!(self.stalling_timeout <= BLOCK_STALLING_TIMEOUT_MAX);
+        let window = self.window.as_ref()?;
+        assert!(window.peers.len() <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+        let mut earliest = window
             .active_stall
             .map(|stall| stall.since + self.stalling_timeout);
-        for entry in self.peers.values() {
+        for entry in window.peers.values() {
             let wake = match entry.timer {
                 PeerBlockTimer::Waiting(since) => since + crate::net_processing::BLOCK_STALL_WARN,
                 PeerBlockTimer::Warned(since) => since + crate::net_processing::BLOCK_TIMEOUT,
@@ -362,13 +381,15 @@ impl BlockDownloader {
         peer: crate::p2p_bounds::PeerId,
         header: crate::block::BlockHeader,
     ) -> Option<crate::block::MatchedHeader> {
-        let entry = self.peers.get(&peer)?;
+        let window = self.window.as_ref()?;
+        let entry = window.peers.get(&peer)?;
         let hash = header.hash();
         let position = entry
             .positions
             .iter()
             .copied()
             .find(|position| position.hash() == hash)?;
+        assert!(position.height().get() > chain.connected_height());
         let matched = crate::block::MatchedHeader::new(position, header)?;
         assert_eq!(
             chain.block_position(matched.position().height()),
@@ -384,6 +405,12 @@ impl BlockDownloader {
         preferred: Option<crate::p2p_bounds::PeerId>,
         now: std::time::Instant,
     ) -> Vec<AssignedRequest> {
+        assert!(candidates.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        let mut seen_candidates = std::collections::BTreeSet::new();
+        for candidate in candidates {
+            assert!(seen_candidates.insert(candidate.peer));
+        }
+
         let connected_height = chain.connected_height();
         let tip = chain.tip();
         let tip_height = tip.height();
@@ -391,7 +418,9 @@ impl BlockDownloader {
         self.assert_invariants(connected_height);
 
         if connected_height >= tip_height || candidates.is_empty() {
-            self.active_stall = None;
+            if let Some(window) = self.window.as_mut() {
+                window.active_stall = None;
+            }
             self.assert_invariants(connected_height);
             return Vec::new();
         }
@@ -462,6 +491,7 @@ impl BlockDownloader {
             });
         }
 
+        assert!(requests.len() <= candidates.len());
         self.refresh_window_stall(
             connected_height,
             tip_height,
@@ -491,18 +521,31 @@ impl BlockDownloader {
         assert!(height < expected + crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
 
         let offset = height - expected;
+        {
+            let window = self.window.as_ref().expect("in-flight block has window");
+            assert!(matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            ));
+        }
         self.clear_peer_in_flight_position(peer, position, now);
         if height == expected {
-            self.active_stall = None;
+            let window = self.window.as_mut().expect("in-flight block has window");
+            window.active_stall = None;
         }
 
         if height > expected {
             let block_bytes = block.buffered_bytes();
-            let fits = self
-                .buffered_bytes
-                .checked_add(block_bytes)
-                .is_some_and(|next| next <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+            let fits = {
+                let window = self.window.as_ref().expect("in-flight block has window");
+                window
+                    .buffered_bytes
+                    .checked_add(block_bytes)
+                    .is_some_and(|next| next <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX)
+            };
             if !fits {
+                assert!(self.is_buffer_full());
                 let window = self.window.as_mut().expect("in-flight block has window");
                 window.slots[offset] = WindowSlot::Unassigned;
                 self.trim_window();
@@ -510,18 +553,13 @@ impl BlockDownloader {
                 return Ok(AcceptOutcome::ShedForBufferCap);
             }
             let window = self.window.as_mut().expect("in-flight block has window");
-            assert!(matches!(
-                window.slots.get(offset),
-                Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
-                    if *slot_pos == position && *slot_peer == peer
-            ));
             window.slots[offset] = WindowSlot::Buffered {
                 block: Box::new(block),
                 peer,
                 bytes: block_bytes,
             };
-            self.buffered_count += 1;
-            self.buffered_bytes += block_bytes;
+            window.buffered_count += 1;
+            window.buffered_bytes += block_bytes;
             self.assert_invariants(connected_before);
             return Ok(AcceptOutcome::Buffered);
         }
@@ -553,19 +591,24 @@ impl BlockDownloader {
                 self.assert_invariants(chain.connected_height());
                 Ok(AcceptOutcome::Connected(batch))
             }
-            Err((0, error)) => {
-                if let Some(window) = self.window.as_mut() {
-                    window.slots[0] = WindowSlot::Unassigned;
-                }
-                self.trim_window();
+            Err(crate::chain::ConnectBlocksError::Storage(error)) => {
+                self.recover_slot_zero_after_error(connected_before, chain.connected_height());
                 self.assert_invariants(chain.connected_height());
-                Err(Box::new(AcceptError {
-                    culprit: peer,
-                    error,
-                    connected_prefix: None,
-                }))
+                Err(Box::new(AcceptError::Storage(error)))
             }
-            Err((failed_index, error)) => {
+            Err(crate::chain::ConnectBlocksError::Block { index: 0, error }) => {
+                assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
+                assert_eq!(chain.connected_height(), connected_before);
+                self.recover_slot_zero_after_error(connected_before, chain.connected_height());
+                self.assert_invariants(chain.connected_height());
+                Err(Box::new(AcceptError::OldestInvalid(error)))
+            }
+            Err(crate::chain::ConnectBlocksError::Block {
+                index: failed_index,
+                error,
+            }) => {
+                assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
+                assert_eq!(chain.connected_height(), connected_before);
                 assert!(failed_index >= 1);
                 assert!(failed_index <= contiguous_len);
                 let culprit = {
@@ -576,18 +619,6 @@ impl BlockDownloader {
                     };
                     bad_peer
                 };
-                if matches!(error, crate::utxo::ConnectError::Storage(_)) {
-                    if let Some(window) = self.window.as_mut() {
-                        window.slots[0] = WindowSlot::Unassigned;
-                    }
-                    self.trim_window();
-                    self.assert_invariants(chain.connected_height());
-                    return Err(Box::new(AcceptError {
-                        culprit: peer,
-                        error,
-                        connected_prefix: None,
-                    }));
-                }
 
                 let valid_buffered_count = failed_index - 1;
                 let prefix_result = {
@@ -603,17 +634,29 @@ impl BlockDownloader {
                 };
                 let (first_connected, rest_connected) = match prefix_result {
                     Ok(connected) => connected,
-                    Err((_, prefix_error)) => {
-                        if let Some(window) = self.window.as_mut() {
-                            window.slots[0] = WindowSlot::Unassigned;
-                        }
-                        self.trim_window();
+                    Err(crate::chain::ConnectBlocksError::Storage(prefix_error)) => {
+                        self.recover_slot_zero_after_error(
+                            connected_before,
+                            chain.connected_height(),
+                        );
                         self.assert_invariants(chain.connected_height());
-                        return Err(Box::new(AcceptError {
-                            culprit: peer,
-                            error: prefix_error,
-                            connected_prefix: None,
-                        }));
+                        return Err(Box::new(AcceptError::Storage(prefix_error)));
+                    }
+                    Err(crate::chain::ConnectBlocksError::Block {
+                        error: prefix_error,
+                        ..
+                    }) => {
+                        assert!(!matches!(
+                            prefix_error,
+                            crate::utxo::ConnectError::Storage(_)
+                        ));
+                        assert_eq!(chain.connected_height(), connected_before);
+                        self.recover_slot_zero_after_error(
+                            connected_before,
+                            chain.connected_height(),
+                        );
+                        self.assert_invariants(chain.connected_height());
+                        return Err(Box::new(AcceptError::OldestInvalid(prefix_error)));
                     }
                 };
                 assert_eq!(rest_connected.len(), valid_buffered_count);
@@ -624,7 +667,7 @@ impl BlockDownloader {
                     chain.connected_height(),
                     chain.tip().height(),
                 );
-                let dropped_bytes = {
+                {
                     let window = self
                         .window
                         .as_mut()
@@ -633,18 +676,17 @@ impl BlockDownloader {
                     let WindowSlot::Buffered { bytes, .. } = bad_slot else {
                         unreachable!("bad buffered block must be at slot 0");
                     };
-                    bytes
-                };
-                assert!(self.buffered_count >= 1);
-                assert!(self.buffered_bytes >= dropped_bytes);
-                self.buffered_count -= 1;
-                self.buffered_bytes -= dropped_bytes;
+                    assert!(window.buffered_count >= 1);
+                    assert!(window.buffered_bytes >= bytes);
+                    window.buffered_count -= 1;
+                    window.buffered_bytes -= bytes;
+                }
                 self.trim_window();
                 self.assert_invariants(chain.connected_height());
-                Err(Box::new(AcceptError {
+                Err(Box::new(AcceptError::BufferedInvalid {
                     culprit,
                     error,
-                    connected_prefix: Some(connected_prefix),
+                    connected_prefix,
                 }))
             }
         }
@@ -652,28 +694,26 @@ impl BlockDownloader {
 
     pub(crate) fn remove_peer(&mut self, peer: crate::p2p_bounds::PeerId, connected_height: usize) {
         self.assert_invariants(connected_height);
-        if self.active_stall.is_some_and(|stall| stall.peer == peer) {
-            self.active_stall = None;
-        }
-        if let Some(entry) = self.peers.remove(&peer) {
-            let window = self
-                .window
-                .as_mut()
-                .expect("tracked peer requires active window");
-            for position in entry.positions {
-                let offset = position
-                    .height()
-                    .get()
-                    .checked_sub(window.base_height.get())
-                    .expect("in-flight height at or above base");
-                assert!(matches!(
-                    window.slots.get(offset),
-                    Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
-                        if *slot_pos == position && *slot_peer == peer
-                ));
-                window.slots[offset] = WindowSlot::Unassigned;
+        if let Some(window) = self.window.as_mut() {
+            if window.active_stall.is_some_and(|stall| stall.peer == peer) {
+                window.active_stall = None;
             }
-            self.trim_window();
+            if let Some(entry) = window.peers.remove(&peer) {
+                for position in entry.positions {
+                    let offset = position
+                        .height()
+                        .get()
+                        .checked_sub(window.base_height.get())
+                        .expect("in-flight height at or above base");
+                    assert!(matches!(
+                        window.slots.get(offset),
+                        Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
+                            if *slot_pos == position && *slot_peer == peer
+                    ));
+                    window.slots[offset] = WindowSlot::Unassigned;
+                }
+                self.trim_window();
+            }
         }
         self.assert_invariants(connected_height);
     }
@@ -682,10 +722,6 @@ impl BlockDownloader {
         assert!(fork_height < usize::MAX);
         assert!(connected_height <= fork_height);
         let Some(window) = self.window.as_mut() else {
-            assert!(self.peers.is_empty());
-            assert_eq!(self.buffered_count, 0);
-            assert_eq!(self.buffered_bytes, 0);
-            assert!(self.active_stall.is_none());
             return;
         };
 
@@ -706,7 +742,7 @@ impl BlockDownloader {
                 WindowSlot::Unassigned => {}
                 WindowSlot::InFlight { position, peer } => {
                     let remove_peer = {
-                        let entry = self
+                        let entry = window
                             .peers
                             .get_mut(&peer)
                             .expect("in-flight peer must exist");
@@ -719,19 +755,19 @@ impl BlockDownloader {
                         entry.positions.is_empty()
                     };
                     if remove_peer {
-                        self.peers.remove(&peer);
+                        window.peers.remove(&peer);
                     }
                 }
                 WindowSlot::Buffered { bytes, .. } => {
-                    assert!(self.buffered_count >= 1);
-                    assert!(self.buffered_bytes >= bytes);
-                    self.buffered_count -= 1;
-                    self.buffered_bytes -= bytes;
+                    assert!(window.buffered_count >= 1);
+                    assert!(window.buffered_bytes >= bytes);
+                    window.buffered_count -= 1;
+                    window.buffered_bytes -= bytes;
                 }
             }
         }
+        window.active_stall = None;
         self.trim_window();
-        self.active_stall = None;
         self.assert_invariants(connected_height);
     }
 
@@ -742,9 +778,12 @@ impl BlockDownloader {
     ) -> DownloaderTick {
         self.assert_invariants(connected_height);
         let mut tick = DownloaderTick::default();
+        let Some(window) = self.window.as_mut() else {
+            return tick;
+        };
         let mut stalled_peer = None;
 
-        if let Some(stall) = self.active_stall {
+        if let Some(stall) = window.active_stall {
             assert!(stall.since <= now);
             let deadline = stall.since + self.stalling_timeout;
             if now >= deadline {
@@ -753,7 +792,7 @@ impl BlockDownloader {
                     .stalling_timeout
                     .saturating_mul(2)
                     .min(BLOCK_STALLING_TIMEOUT_MAX);
-                self.active_stall = None;
+                window.active_stall = None;
                 stalled_peer = Some(stall.peer);
                 tick.disconnects.push((
                     stall.peer,
@@ -764,7 +803,7 @@ impl BlockDownloader {
             }
         }
 
-        for (&peer_id, entry) in &mut self.peers {
+        for (&peer_id, entry) in &mut window.peers {
             if stalled_peer == Some(peer_id) {
                 continue;
             }
@@ -821,6 +860,17 @@ impl BlockDownloader {
         tick
     }
 
+    fn recover_slot_zero_after_error(&mut self, connected_before: usize, connected_after: usize) {
+        if connected_after != connected_before {
+            assert!(connected_after > connected_before);
+            self.clear();
+        } else {
+            let window = self.window.as_mut().expect("oldest block is in window");
+            window.slots[0] = WindowSlot::Unassigned;
+            self.trim_window();
+        }
+    }
+
     fn is_slot_occupied(&self, connected_height: usize, height: usize) -> bool {
         let Some(window) = &self.window else {
             return false;
@@ -853,6 +903,10 @@ impl BlockDownloader {
         let window = self.window.get_or_insert_with(|| DownloadWindow {
             base_height,
             slots: std::collections::VecDeque::new(),
+            peers: std::collections::BTreeMap::new(),
+            buffered_count: 0,
+            buffered_bytes: 0,
+            active_stall: None,
         });
         assert_eq!(window.base_height, base_height);
         while window.slots.len() <= offset {
@@ -861,7 +915,7 @@ impl BlockDownloader {
         assert!(matches!(window.slots[offset], WindowSlot::Unassigned));
         window.slots[offset] = WindowSlot::InFlight { position, peer };
 
-        let entry = self.peers.entry(peer).or_insert_with(|| PeerInFlight {
+        let entry = window.peers.entry(peer).or_insert_with(|| PeerInFlight {
             positions: Vec::with_capacity(crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX),
             timer: PeerBlockTimer::Waiting(now),
         });
@@ -869,7 +923,7 @@ impl BlockDownloader {
         let insert_at = entry
             .positions
             .partition_point(|existing| existing.height() < position.height());
-        debug_assert!(
+        assert!(
             insert_at == entry.positions.len()
                 || entry.positions[insert_at].height() != position.height()
         );
@@ -882,17 +936,20 @@ impl BlockDownloader {
         position: crate::chain::BlockPosition,
         now: std::time::Instant,
     ) {
+        let window = self.window.as_mut().expect("in-flight block has window");
         let remove_peer = {
-            let entry = self
+            let entry = window
                 .peers
                 .get_mut(&peer)
                 .expect("accepted block must be in flight on peer");
+            assert!(entry.positions.len() <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
             let index = entry
                 .positions
                 .iter()
                 .position(|existing| *existing == position)
                 .expect("accepted block position must exist for peer");
             entry.positions.remove(index);
+            assert!(!entry.positions.contains(&position));
             if entry.positions.is_empty() {
                 true
             } else {
@@ -903,7 +960,7 @@ impl BlockDownloader {
             }
         };
         if remove_peer {
-            self.peers.remove(&peer);
+            window.peers.remove(&peer);
         }
     }
 
@@ -911,12 +968,15 @@ impl BlockDownloader {
         let Some(window) = &self.window else {
             return 0;
         };
-        window
+        let len = window
             .slots
             .iter()
             .skip(1)
             .take_while(|slot| matches!(slot, WindowSlot::Buffered { .. }))
-            .count()
+            .count();
+        assert!(len <= window.buffered_count);
+        assert!(len < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+        len
     }
 
     fn consume_connected_prefix(
@@ -927,34 +987,37 @@ impl BlockDownloader {
         new_connected_height: usize,
         tip_height: usize,
     ) -> ConnectedBatch {
-        let window = self
-            .window
-            .as_mut()
-            .expect("connected block must come from active window");
-        let oldest = window.slots.pop_front().expect("oldest slot present");
-        assert!(matches!(oldest, WindowSlot::InFlight { .. }));
+        let (connected_count, rest_entries) = {
+            let window = self
+                .window
+                .as_mut()
+                .expect("connected block must come from active window");
+            let oldest = window.slots.pop_front().expect("oldest slot present");
+            assert!(matches!(oldest, WindowSlot::InFlight { .. }));
 
-        let mut rest_entries = Vec::with_capacity(rest_connected.len());
-        for connected_block in rest_connected {
-            let slot = window.slots.pop_front().expect("buffered slot present");
-            let WindowSlot::Buffered { peer, bytes, .. } = slot else {
-                unreachable!("drained slot must be buffered");
-            };
-            assert!(self.buffered_count >= 1);
-            assert!(self.buffered_bytes >= bytes);
-            self.buffered_count -= 1;
-            self.buffered_bytes -= bytes;
-            rest_entries.push(ConnectedEntry {
-                block: connected_block,
-                peer,
-            });
-        }
+            let mut rest_entries = Vec::with_capacity(rest_connected.len());
+            for connected_block in rest_connected {
+                let slot = window.slots.pop_front().expect("buffered slot present");
+                let WindowSlot::Buffered { peer, bytes, .. } = slot else {
+                    unreachable!("drained slot must be buffered");
+                };
+                assert!(window.buffered_count >= 1);
+                assert!(window.buffered_bytes >= bytes);
+                window.buffered_count -= 1;
+                window.buffered_bytes -= bytes;
+                rest_entries.push(ConnectedEntry {
+                    block: connected_block,
+                    peer,
+                });
+            }
 
-        let connected_count = 1 + rest_entries.len();
-        window.base_height = std::num::NonZeroUsize::new(new_connected_height + 1)
-            .expect("new base height is at least 1");
+            let connected_count = 1 + rest_entries.len();
+            window.base_height = std::num::NonZeroUsize::new(new_connected_height + 1)
+                .expect("new base height is at least 1");
+            window.active_stall = None;
+            (connected_count, rest_entries)
+        };
         self.trim_window();
-        self.active_stall = None;
         if new_connected_height >= tip_height {
             self.stalling_timeout = BLOCK_STALLING_TIMEOUT_DEFAULT;
         } else {
@@ -975,7 +1038,15 @@ impl BlockDownloader {
             while matches!(window.slots.back(), Some(WindowSlot::Unassigned)) {
                 window.slots.pop_back();
             }
-            window.slots.is_empty()
+            if window.slots.is_empty() {
+                assert!(window.peers.is_empty());
+                assert_eq!(window.buffered_count, 0);
+                assert_eq!(window.buffered_bytes, 0);
+                assert!(window.active_stall.is_none());
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -985,7 +1056,12 @@ impl BlockDownloader {
     }
 
     fn is_buffer_full(&self) -> bool {
-        self.buffered_bytes > OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES
+        let buffered_bytes = self
+            .window
+            .as_ref()
+            .map_or(0, |window| window.buffered_bytes);
+        assert!(buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+        buffered_bytes > OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES
     }
 
     fn refresh_window_stall(
@@ -997,20 +1073,23 @@ impl BlockDownloader {
         has_tip_or_unknown: bool,
         now: std::time::Instant,
     ) {
-        let Some(window) = &self.window else {
-            self.active_stall = None;
+        let Some((holder, base_height)) = self.window.as_ref().and_then(|window| {
+            let WindowSlot::InFlight { peer, .. } = window.slots.front()? else {
+                return None;
+            };
+            Some((*peer, window.base_height))
+        }) else {
+            if let Some(window) = self.window.as_mut() {
+                window.active_stall = None;
+            }
             return;
         };
-        let Some(WindowSlot::InFlight { peer, .. }) = window.slots.front() else {
-            self.active_stall = None;
-            return;
-        };
-        let holder = *peer;
-        let base_height = window.base_height;
 
         let blocked_height = self.find_blocked_height(connected_height, tip_height);
         let Some(blocked_height) = blocked_height else {
-            self.active_stall = None;
+            if let Some(window) = self.window.as_mut() {
+                window.active_stall = None;
+            }
             return;
         };
 
@@ -1025,18 +1104,19 @@ impl BlockDownloader {
                     has_tip_or_unknown,
                 )
         });
+        let window = self.window.as_mut().expect("active window exists");
         if !has_waiting_peer {
-            self.active_stall = None;
+            window.active_stall = None;
             return;
         }
 
-        match self.active_stall {
+        match window.active_stall {
             Some(stall) => {
                 assert_eq!(stall.peer, holder);
                 assert_eq!(stall.blocking_height, base_height);
             }
             None => {
-                self.active_stall = Some(WindowStall {
+                window.active_stall = Some(WindowStall {
                     peer: holder,
                     blocking_height: base_height,
                     since: now,
@@ -1046,6 +1126,7 @@ impl BlockDownloader {
     }
 
     fn find_blocked_height(&self, connected_height: usize, tip_height: usize) -> Option<usize> {
+        assert!(connected_height < tip_height);
         let window_start = connected_height + 1;
         let window_limit =
             connected_height.saturating_add(crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
@@ -1054,6 +1135,8 @@ impl BlockDownloader {
             let scan_end = tip_height.min(window_limit.saturating_add(1));
             for height in (window_start + 1)..=scan_end {
                 if height > window_limit || !self.is_slot_occupied(connected_height, height) {
+                    assert!(height > window_start);
+                    assert!(height <= tip_height);
                     return Some(height);
                 }
             }
@@ -1075,7 +1158,10 @@ impl BlockDownloader {
         {
             return None;
         }
-        Some(window_limit + 1)
+        let blocked = window_limit + 1;
+        assert!(blocked > window_start);
+        assert!(blocked <= tip_height);
+        Some(blocked)
     }
 }
 
@@ -1093,6 +1179,7 @@ fn candidate_eligible_for_height(
     tip_work: crate::pow::Work,
     has_tip_or_unknown: bool,
 ) -> bool {
+    assert!(height >= 1);
     match candidate.best {
         Some(best) if best.work() >= tip_work => true,
         None => true,
@@ -1659,12 +1746,17 @@ mod tests {
         let err = downloader
             .accept_block(&mut chain, p_honest, b16, now)
             .unwrap_err();
-        assert_eq!(err.culprit, p_evil);
-        assert_eq!(err.error, crate::utxo::ConnectError::MissingInputs);
-        let prefix = err
-            .connected_prefix
-            .expect("honest blocks 16 and 17 connected");
-        assert_eq!(prefix.len(), 2);
+        let super::AcceptError::BufferedInvalid {
+            culprit,
+            error,
+            connected_prefix,
+        } = *err
+        else {
+            panic!("expected BufferedInvalid, got {err:?}");
+        };
+        assert_eq!(culprit, p_evil);
+        assert_eq!(error, crate::utxo::ConnectError::MissingInputs);
+        assert_eq!(connected_prefix.len(), 2);
         assert_eq!(chain.connected_height(), 17);
         assert_eq!(downloader.buffered_count(), 0);
         assert_eq!(downloader.buffered_bytes(), 0);
@@ -1991,6 +2083,145 @@ mod tests {
         assert!(downloader.peer_in_flight_heights(p2).is_empty());
 
         crate::net_processing::BlockReorg::reorg(&mut downloader, 5, 0);
+        assert_eq!(downloader.in_flight_count(), 0);
+        assert_eq!(downloader.buffered_count(), 0);
+    }
+
+    #[test]
+    fn post_commit_storage_error_clears_window_instead_of_panicking() {
+        #[derive(Debug)]
+        struct TargetedFailStorage {
+            inner: crate::storage::test_support::SharedSimStorage,
+            fail: std::sync::Arc<
+                std::sync::Mutex<Option<(crate::storage::FileId, crate::storage::Operation)>>,
+            >,
+        }
+
+        impl TargetedFailStorage {
+            fn maybe_fail(
+                &self,
+                file: crate::storage::FileId,
+                op: crate::storage::Operation,
+            ) -> Result<(), crate::storage::StorageError> {
+                if *self.fail.lock().unwrap() == Some((file, op)) {
+                    let io = std::io::Error::other("injected storage error");
+                    return Err(crate::storage::StorageError::from_io(file, op, &io));
+                }
+                Ok(())
+            }
+        }
+
+        impl crate::storage::Storage for TargetedFailStorage {
+            fn read_sectors(
+                &self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                out: &mut [crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Read)?;
+                self.inner.read_sectors(file, start_sector, out)
+            }
+
+            fn write_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                data: &[crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Write)?;
+                self.inner.write_sectors(file, start_sector, data)
+            }
+
+            fn sync(
+                &mut self,
+                file: crate::storage::FileId,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Sync)?;
+                self.inner.sync(file)
+            }
+
+            fn truncate_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                sector_count: u64,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.maybe_fail(file, crate::storage::Operation::Truncate)?;
+                self.inner.truncate_sectors(file, sector_count)
+            }
+
+            fn file_bytes(
+                &self,
+                file: crate::storage::FileId,
+            ) -> Result<u64, crate::storage::StorageError> {
+                self.inner.file_bytes(file)
+            }
+
+            fn remove_segments_above(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                max_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_above(kind, max_segment)
+            }
+        }
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let fail = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(TargetedFailStorage {
+                inner: shared,
+                fail: std::sync::Arc::clone(&fail),
+            }),
+            crate::fixtures::CLOCK,
+            std::num::NonZeroUsize::new(64).unwrap(),
+        )
+        .unwrap();
+        let mined = mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 4, 0);
+        extend_chain(&mut chain, &mined);
+
+        let mut downloader = super::BlockDownloader::new();
+        let now = std::time::Instant::now();
+        let p1 = crate::p2p_bounds::PeerId::new(1);
+        let _ = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
+        assert_eq!(downloader.peer_in_flight_heights(p1), vec![1, 2, 3, 4]);
+
+        let b1 = checked_block(&chain, 1, &mined[0]);
+        *fail.lock().unwrap() = Some((
+            crate::storage::FileId::UtxoGrid,
+            crate::storage::Operation::Write,
+        ));
+        let pre_err = downloader
+            .accept_block(&mut chain, p1, b1, now)
+            .unwrap_err();
+        assert!(matches!(*pre_err, super::AcceptError::Storage(_)));
+        assert_eq!(chain.connected_height(), 0);
+        assert_eq!(downloader.peer_in_flight_heights(p1), vec![2, 3, 4]);
+
+        *fail.lock().unwrap() = None;
+        let _ = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
+        let b1_retry = checked_block(&chain, 1, &mined[0]);
+        assert!(matches!(
+            downloader
+                .accept_block(&mut chain, p1, b1_retry, now)
+                .unwrap(),
+            super::AcceptOutcome::Connected(_)
+        ));
+        assert_eq!(chain.connected_height(), 1);
+        assert_eq!(downloader.peer_in_flight_heights(p1), vec![2, 3, 4]);
+
+        let b2 = checked_block(&chain, 2, &mined[1]);
+        *fail.lock().unwrap() = Some((
+            crate::storage::FileId::Superblock,
+            crate::storage::Operation::Write,
+        ));
+        let post_err = downloader
+            .accept_block(&mut chain, p1, b2, now)
+            .unwrap_err();
+        assert!(matches!(*post_err, super::AcceptError::Storage(_)));
+        assert_eq!(chain.connected_height(), 2);
         assert_eq!(downloader.in_flight_count(), 0);
         assert_eq!(downloader.buffered_count(), 0);
     }

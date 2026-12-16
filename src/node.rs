@@ -1598,29 +1598,30 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                                 PeerSync::Synced(state),
                                                 PeerMessageOutcome::Blocks(batch),
                                             )),
-                                            Err(accept_error) => {
-                                                if matches!(
-                                                    accept_error.error,
-                                                    crate::utxo::ConnectError::Storage(_)
-                                                ) || (accept_error.culprit == peer_id
-                                                    && accept_error.connected_prefix.is_none())
-                                                {
-                                                    Err(crate::net::RunError::from(
-                                                        crate::net_processing::PeerError::BlockConnect(
-                                                            accept_error.error,
-                                                        ),
-                                                    ))
-                                                } else {
-                                                    Ok((
-                                                        PeerSync::Synced(state),
-                                                        PeerMessageOutcome::ConnectedAndDropCulprit {
-                                                            prefix: accept_error.connected_prefix,
-                                                            culprit: accept_error.culprit,
-                                                            error: accept_error.error,
-                                                        },
-                                                    ))
-                                                }
-                                            }
+                                            Err(accept_error) => match *accept_error {
+                                                crate::block_download::AcceptError::Storage(
+                                                    error,
+                                                ) => Err(crate::net::RunError::Storage(error)),
+                                                crate::block_download::AcceptError::OldestInvalid(
+                                                    error,
+                                                ) => Err(crate::net::RunError::from(
+                                                    crate::net_processing::PeerError::BlockConnect(
+                                                        error,
+                                                    ),
+                                                )),
+                                                crate::block_download::AcceptError::BufferedInvalid {
+                                                    culprit,
+                                                    error,
+                                                    connected_prefix,
+                                                } => Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::ConnectedAndDropCulprit {
+                                                        prefix: connected_prefix,
+                                                        culprit,
+                                                        error,
+                                                    },
+                                                )),
+                                            },
                                         },
                                         Err(error) => Err(error),
                                     }
@@ -1681,6 +1682,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
         };
 
+        if let Some(fork_height) = reorg_fork_height {
+            for session in self.connected.values_mut() {
+                match &mut session.sync {
+                    PeerSync::Synced(other_state) => other_state.on_reorg(fork_height),
+                    PeerSync::Syncing(other_state) => other_state.on_reorg(fork_height),
+                    PeerSync::Waiting(_) => {}
+                }
+            }
+        }
+
         match result {
             Ok((next_sync, outcome)) => {
                 let sync_progress_to_log = match &outcome {
@@ -1691,13 +1702,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     }
                     _ => None,
                 };
-                if let Some(fork_height) = reorg_fork_height {
-                    for session in self.connected.values_mut() {
-                        if let PeerSync::Synced(other_state) = &mut session.sync {
-                            other_state.on_reorg(fork_height);
-                        }
-                    }
-                }
                 self.connected.insert(
                     peer_id,
                     ConnectedSession {
@@ -1796,15 +1800,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         culprit,
                         error,
                     } => {
-                        if let Some(batch) = prefix {
-                            self.record_connected_batch(
-                                batch,
-                                address,
-                                now_tokio,
-                                peer_manager_secs,
-                                on_log,
-                            )?;
-                        }
+                        self.record_connected_batch(
+                            prefix,
+                            address,
+                            now_tokio,
+                            peer_manager_secs,
+                            on_log,
+                        )?;
                         let run_error = crate::net::RunError::from(
                             crate::net_processing::PeerError::BlockConnect(error),
                         );
@@ -1903,6 +1905,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let mut notified = std::collections::BTreeSet::new();
         for entry in std::iter::once(first).chain(rest) {
             let height = entry.block.height().get();
+            assert!(height <= tip_height);
             if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&entry.peer) {
                 info.set_synced_blocks(height);
             }
@@ -2021,9 +2024,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let mut dropped_in_pass = false;
             for request in assigned {
                 let record_result = {
-                    let Some(session) = self.connected.get_mut(&request.peer) else {
-                        continue;
-                    };
+                    let session = self
+                        .connected
+                        .get_mut(&request.peer)
+                        .expect("assigned download peer must be connected");
                     let PeerSync::Synced(state) = &mut session.sync else {
                         unreachable!("assigned download peer must be synced");
                     };
@@ -2055,7 +2059,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 break;
             }
         }
-        self.refresh_metrics(now);
+        self.refresh_metrics(tokio::time::Instant::now().into_std());
         Ok(any_dropped)
     }
 
@@ -2078,13 +2082,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         let mut any_dropped = false;
         for (peer_id, error) in ticked.disconnects {
-            if self.connected.contains_key(&peer_id) {
-                let end = PeerEnd::Run(crate::net::RunError::from(error));
-                self.drop_connected_peer(peer_id, &end, on_log)?;
-                any_dropped = true;
-            }
+            assert!(self.connected.contains_key(&peer_id));
+            let end = PeerEnd::Run(crate::net::RunError::from(error));
+            self.drop_connected_peer(peer_id, &end, on_log)?;
+            any_dropped = true;
         }
-        self.refresh_metrics(now);
+        self.refresh_metrics(tokio::time::Instant::now().into_std());
         Ok(any_dropped)
     }
 
@@ -2426,7 +2429,7 @@ enum PeerMessageOutcome {
     Tip(crate::chain::Tip),
     Blocks(crate::block_download::ConnectedBatch),
     ConnectedAndDropCulprit {
-        prefix: Option<crate::block_download::ConnectedBatch>,
+        prefix: crate::block_download::ConnectedBatch,
         culprit: crate::peer_manager::PeerId,
         error: crate::utxo::ConnectError,
     },
