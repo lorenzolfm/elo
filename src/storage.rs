@@ -278,6 +278,8 @@ const SUPERBLOCK_UTXO_OFFSET: usize = 504;
 
 const LEGACY_SUPERBLOCK_USED_SIZE: usize = SUPERBLOCK_UTXO_OFFSET;
 
+const SUPERBLOCK_GRID_HEADER_SIZE: usize = 64;
+
 const SUPERBLOCK_FREE_SET_OFFSET: usize = SUPERBLOCK_UTXO_OFFSET + 72;
 
 const SUPERBLOCK_TXPOS_OFFSET: usize = SUPERBLOCK_FREE_SET_OFFSET
@@ -297,6 +299,12 @@ const _: () = assert!(SUPERBLOCK_TXID_OFFSET == 3416);
 const _: () = assert!(SUPERBLOCK_TXID_FREE_SET_OFFSET == 3608);
 const _: () = assert!(SUPERBLOCK_USED_SIZE == 3928);
 const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
+const _: () = assert!(
+    SUPERBLOCK_FREE_SET_OFFSET - (SUPERBLOCK_UTXO_OFFSET + 8) == SUPERBLOCK_GRID_HEADER_SIZE
+);
+const _: () = assert!(
+    SUPERBLOCK_TXID_FREE_SET_OFFSET - (SUPERBLOCK_TXID_OFFSET + 128) == SUPERBLOCK_GRID_HEADER_SIZE
+);
 
 const _: () = assert!((HEADERS_PER_SECTOR - 1) * crate::block::BLOCK_HEADER_SIZE <= SECTOR_SIZE);
 
@@ -2883,6 +2891,47 @@ fn encode_superblock_common(
     (meta, tail_sector, meta_tail_sector, filter_meta_tail_sector)
 }
 
+fn encode_superblock_grid_checkpoint(
+    out: &mut [u8],
+    grid: &crate::grid::GridCheckpoint,
+    max_pointers: usize,
+) {
+    assert_eq!(
+        out.len(),
+        SUPERBLOCK_GRID_HEADER_SIZE + max_pointers * crate::grid::BLOCK_POINTER_SIZE
+    );
+    assert!(out.iter().all(|&byte| byte == 0));
+    assert!(grid.free_set_pointers.len() <= max_pointers);
+    out[0..8].copy_from_slice(&grid.block_count_max.to_le_bytes());
+    out[8..16].copy_from_slice(&grid.allocated_count.to_le_bytes());
+    if let Some(root) = grid.user_root {
+        assert!(root.address.get() <= grid.block_count_max);
+        assert!(
+            !grid
+                .free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == root.address)
+        );
+        out[16..24].copy_from_slice(&root.address.get().to_le_bytes());
+        out[24..56].copy_from_slice(&root.checksum);
+    }
+    let free_set_count =
+        u32::try_from(grid.free_set_pointers.len()).expect("free set pointers fit in u32");
+    out[56..60].copy_from_slice(&free_set_count.to_le_bytes());
+    for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
+        assert!(pointer.address.get() <= grid.block_count_max);
+        assert!(
+            !grid.free_set_pointers[..index]
+                .iter()
+                .any(|existing| existing.address == pointer.address)
+        );
+        let offset = SUPERBLOCK_GRID_HEADER_SIZE + index * crate::grid::BLOCK_POINTER_SIZE;
+        out[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
+        out[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
+            .copy_from_slice(&pointer.checksum);
+    }
+}
+
 fn encode_superblock_utxo(meta: &mut Sector, utxo: &UtxoCheckpoint) {
     assert!(
         meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_TXPOS_OFFSET]
@@ -2895,40 +2944,11 @@ fn encode_superblock_utxo(meta: &mut Sector, utxo: &UtxoCheckpoint) {
         assert_eq!(utxo.coins_count, 0);
         return;
     };
-    assert!(grid.free_set_pointers.len() <= crate::grid::FREE_SET_POINTERS_MAX);
-    meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_UTXO_OFFSET + 16]
-        .copy_from_slice(&grid.block_count_max.to_le_bytes());
-    meta.0[SUPERBLOCK_UTXO_OFFSET + 16..SUPERBLOCK_UTXO_OFFSET + 24]
-        .copy_from_slice(&grid.allocated_count.to_le_bytes());
-    if let Some(root) = grid.user_root {
-        assert!(root.address.get() <= grid.block_count_max);
-        assert!(
-            !grid
-                .free_set_pointers
-                .iter()
-                .any(|pointer| pointer.address == root.address)
-        );
-        meta.0[SUPERBLOCK_UTXO_OFFSET + 24..SUPERBLOCK_UTXO_OFFSET + 32]
-            .copy_from_slice(&root.address.get().to_le_bytes());
-        meta.0[SUPERBLOCK_UTXO_OFFSET + 32..SUPERBLOCK_UTXO_OFFSET + 64]
-            .copy_from_slice(&root.checksum);
-    }
-    let free_set_count =
-        u32::try_from(grid.free_set_pointers.len()).expect("free set pointers fit in u32");
-    meta.0[SUPERBLOCK_UTXO_OFFSET + 64..SUPERBLOCK_UTXO_OFFSET + 68]
-        .copy_from_slice(&free_set_count.to_le_bytes());
-    for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
-        assert!(pointer.address.get() <= grid.block_count_max);
-        assert!(
-            !grid.free_set_pointers[..index]
-                .iter()
-                .any(|existing| existing.address == pointer.address)
-        );
-        let offset = SUPERBLOCK_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
-        meta.0[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
-        meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
-            .copy_from_slice(&pointer.checksum);
-    }
+    encode_superblock_grid_checkpoint(
+        &mut meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_TXPOS_OFFSET],
+        grid,
+        crate::grid::FREE_SET_POINTERS_MAX,
+    );
 }
 
 fn encode_legacy_v3_superblock(
@@ -3126,38 +3146,11 @@ fn encode_superblock(
     meta.0[SUPERBLOCK_TXID_OFFSET + 96..SUPERBLOCK_TXID_OFFSET + 128]
         .copy_from_slice(&superblock.txid.tip_block_hash());
     if let Some(grid) = superblock.txid.grid() {
-        meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_TXID_OFFSET + 136]
-            .copy_from_slice(&grid.block_count_max.to_le_bytes());
-        meta.0[SUPERBLOCK_TXID_OFFSET + 136..SUPERBLOCK_TXID_OFFSET + 144]
-            .copy_from_slice(&grid.allocated_count.to_le_bytes());
-        if let Some(root) = grid.user_root {
-            assert!(root.address.get() <= grid.block_count_max);
-            assert!(
-                !grid
-                    .free_set_pointers
-                    .iter()
-                    .any(|pointer| pointer.address == root.address)
-            );
-            meta.0[SUPERBLOCK_TXID_OFFSET + 144..SUPERBLOCK_TXID_OFFSET + 152]
-                .copy_from_slice(&root.address.get().to_le_bytes());
-            meta.0[SUPERBLOCK_TXID_OFFSET + 152..SUPERBLOCK_TXID_OFFSET + 184]
-                .copy_from_slice(&root.checksum);
-        }
-        let free_set_count = grid.free_set_pointers.len() as u32;
-        meta.0[SUPERBLOCK_TXID_OFFSET + 184..SUPERBLOCK_TXID_OFFSET + 188]
-            .copy_from_slice(&free_set_count.to_le_bytes());
-        for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
-            assert!(pointer.address.get() <= grid.block_count_max);
-            assert!(
-                !grid.free_set_pointers[..index]
-                    .iter()
-                    .any(|existing| existing.address == pointer.address)
-            );
-            let offset = SUPERBLOCK_TXID_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
-            meta.0[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
-            meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
-                .copy_from_slice(&pointer.checksum);
-        }
+        encode_superblock_grid_checkpoint(
+            &mut meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_USED_SIZE],
+            grid,
+            crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX,
+        );
     }
 
     let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
@@ -3179,6 +3172,95 @@ fn read_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     let mut out = [0; N];
     out.copy_from_slice(bytes);
     out
+}
+
+fn decode_superblock_grid_checkpoint(
+    bytes: &[u8],
+    block_count_max_limit: u64,
+    max_pointers: usize,
+    require_user_root: bool,
+) -> Option<Option<crate::grid::GridCheckpoint>> {
+    assert_eq!(
+        bytes.len(),
+        SUPERBLOCK_GRID_HEADER_SIZE + max_pointers * crate::grid::BLOCK_POINTER_SIZE
+    );
+    assert!(block_count_max_limit >= crate::grid::GRID_BLOCKS_MIN);
+    assert!(block_count_max_limit <= crate::grid::GRID_BLOCKS_MAX);
+    assert!(crate::grid::free_set_chunk_count(block_count_max_limit) <= max_pointers);
+
+    let block_count_max = u64::from_le_bytes(read_array(&bytes[0..8]));
+    if block_count_max == 0 {
+        if !bytes.iter().all(|&byte| byte == 0) {
+            return None;
+        }
+        return Some(None);
+    }
+    if !(crate::grid::GRID_BLOCKS_MIN..=block_count_max_limit).contains(&block_count_max) {
+        return None;
+    }
+    let allocated_count = u64::from_le_bytes(read_array(&bytes[8..16]));
+    let root_raw_addr = u64::from_le_bytes(read_array(&bytes[16..24]));
+    let root_checksum = read_array::<DIGEST_SIZE>(&bytes[24..56]);
+    let free_set_count = u32::from_le_bytes(read_array(&bytes[56..60])) as usize;
+    let expected_chunks = crate::grid::free_set_chunk_count(block_count_max);
+    assert!(expected_chunks <= max_pointers);
+    if free_set_count != expected_chunks {
+        return None;
+    }
+    let user_root = if root_raw_addr == 0 {
+        if require_user_root || root_checksum != [0; DIGEST_SIZE] {
+            return None;
+        }
+        None
+    } else {
+        let address = crate::grid::BlockAddress::new(root_raw_addr)?;
+        if address.get() > block_count_max {
+            return None;
+        }
+        Some(crate::grid::BlockPointer {
+            address,
+            checksum: root_checksum,
+        })
+    };
+    let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
+    let max_allocated = block_count_max - (expected_chunks as u64);
+    if allocated_count < min_allocated || allocated_count > max_allocated {
+        return None;
+    }
+    let mut free_set_pointers = Vec::with_capacity(expected_chunks);
+    for index in 0..expected_chunks {
+        let offset = SUPERBLOCK_GRID_HEADER_SIZE + index * crate::grid::BLOCK_POINTER_SIZE;
+        let raw_address = u64::from_le_bytes(read_array(&bytes[offset..offset + 8]));
+        let checksum =
+            read_array::<DIGEST_SIZE>(&bytes[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]);
+        let address = crate::grid::BlockAddress::new(raw_address)?;
+        if address.get() > block_count_max {
+            return None;
+        }
+        if let Some(root) = user_root
+            && root.address == address
+        {
+            return None;
+        }
+        if free_set_pointers
+            .iter()
+            .any(|existing: &crate::grid::BlockPointer| existing.address == address)
+        {
+            return None;
+        }
+        free_set_pointers.push(crate::grid::BlockPointer { address, checksum });
+    }
+    let unused_start =
+        SUPERBLOCK_GRID_HEADER_SIZE + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
+    if !bytes[unused_start..].iter().all(|&byte| byte == 0) {
+        return None;
+    }
+    Some(Some(crate::grid::GridCheckpoint {
+        block_count_max,
+        allocated_count,
+        user_root,
+        free_set_pointers,
+    }))
 }
 
 fn decode_superblock(
@@ -3319,108 +3401,21 @@ fn decode_superblock_inner(
     let utxo_coins_count = u64::from_le_bytes(read_array(
         &meta.0[SUPERBLOCK_UTXO_OFFSET..SUPERBLOCK_UTXO_OFFSET + 8],
     ));
-    let grid_block_count_max = u64::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_UTXO_OFFSET + 16],
-    ));
-    let grid_allocated_count = u64::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_UTXO_OFFSET + 16..SUPERBLOCK_UTXO_OFFSET + 24],
-    ));
-    let grid_root_raw_addr = u64::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_UTXO_OFFSET + 24..SUPERBLOCK_UTXO_OFFSET + 32],
-    ));
-    let grid_root_checksum = read_array::<DIGEST_SIZE>(
-        &meta.0[SUPERBLOCK_UTXO_OFFSET + 32..SUPERBLOCK_UTXO_OFFSET + 64],
-    );
-    let grid_free_set_count = u32::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_UTXO_OFFSET + 64..SUPERBLOCK_UTXO_OFFSET + 68],
-    )) as usize;
-
-    let utxo_grid = if grid_block_count_max == 0 {
-        if utxo_coins_count != 0
-            || grid_allocated_count != 0
-            || grid_root_raw_addr != 0
-            || grid_root_checksum != [0; DIGEST_SIZE]
-            || grid_free_set_count != 0
-            || !meta.0[SUPERBLOCK_FREE_SET_OFFSET..SUPERBLOCK_TXPOS_OFFSET]
-                .iter()
-                .all(|&byte| byte == 0)
-        {
-            return DecodedSuperblock::Corrupt;
-        }
-        None
-    } else {
-        if !(crate::grid::GRID_BLOCKS_MIN..=crate::grid::GRID_BLOCKS_MAX)
-            .contains(&grid_block_count_max)
-        {
-            return DecodedSuperblock::Corrupt;
-        }
-        let expected_chunks = crate::grid::free_set_chunk_count(grid_block_count_max);
-        if grid_free_set_count != expected_chunks {
-            return DecodedSuperblock::Corrupt;
-        }
-        let user_root = if grid_root_raw_addr == 0 {
-            if grid_root_checksum != [0; DIGEST_SIZE] || utxo_coins_count != 0 {
-                return DecodedSuperblock::Corrupt;
-            }
-            None
-        } else {
-            let Some(address) = crate::grid::BlockAddress::new(grid_root_raw_addr) else {
-                return DecodedSuperblock::Corrupt;
-            };
-            if address.get() > grid_block_count_max {
-                return DecodedSuperblock::Corrupt;
-            }
-            Some(crate::grid::BlockPointer {
-                address,
-                checksum: grid_root_checksum,
-            })
-        };
-        let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
-        let max_allocated = grid_block_count_max - (expected_chunks as u64);
-        if grid_allocated_count < min_allocated || grid_allocated_count > max_allocated {
-            return DecodedSuperblock::Corrupt;
-        }
-        let mut free_set_pointers = Vec::with_capacity(expected_chunks);
-        for index in 0..expected_chunks {
-            let offset = SUPERBLOCK_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
-            let raw_address = u64::from_le_bytes(read_array(&meta.0[offset..offset + 8]));
-            let checksum = read_array::<DIGEST_SIZE>(
-                &meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE],
-            );
-            let Some(address) = crate::grid::BlockAddress::new(raw_address) else {
-                return DecodedSuperblock::Corrupt;
-            };
-            if address.get() > grid_block_count_max {
-                return DecodedSuperblock::Corrupt;
-            }
-            if let Some(root) = user_root
-                && root.address == address
-            {
-                return DecodedSuperblock::Corrupt;
-            }
-            if free_set_pointers
-                .iter()
-                .any(|existing: &crate::grid::BlockPointer| existing.address == address)
-            {
-                return DecodedSuperblock::Corrupt;
-            }
-            free_set_pointers.push(crate::grid::BlockPointer { address, checksum });
-        }
-        let unused_start =
-            SUPERBLOCK_FREE_SET_OFFSET + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
-        if !meta.0[unused_start..SUPERBLOCK_TXPOS_OFFSET]
-            .iter()
-            .all(|&byte| byte == 0)
-        {
-            return DecodedSuperblock::Corrupt;
-        }
-        Some(crate::grid::GridCheckpoint {
-            block_count_max: grid_block_count_max,
-            allocated_count: grid_allocated_count,
-            user_root,
-            free_set_pointers,
-        })
+    let Some(utxo_grid) = decode_superblock_grid_checkpoint(
+        &meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_TXPOS_OFFSET],
+        crate::grid::GRID_BLOCKS_MAX,
+        crate::grid::FREE_SET_POINTERS_MAX,
+        false,
+    ) else {
+        return DecodedSuperblock::Corrupt;
     };
+    if utxo_coins_count != 0
+        && utxo_grid
+            .as_ref()
+            .is_none_or(|grid| grid.user_root.is_none())
+    {
+        return DecodedSuperblock::Corrupt;
+    }
 
     if header_count == 0 || header_count > HEADER_COUNT_MAX {
         return DecodedSuperblock::Corrupt;
@@ -3604,40 +3599,40 @@ fn decode_superblock_inner(
     {
         return DecodedSuperblock::Corrupt;
     }
+    let mut decoded = Box::new(Superblock {
+        state,
+        header_count,
+        full_sectors,
+        last_sector_digest,
+        tip_hash,
+        tip_work,
+        tail,
+        blocks: BlockCursor {
+            height: blocks_height,
+            blk_active_segment,
+            blk_active_sectors,
+            undo_active_segment,
+            undo_active_sectors,
+            meta_full_sectors,
+            meta_last_digest,
+            next_tx_num,
+            next_out_num,
+        },
+        block_meta_tail,
+        filters,
+        filter_meta_tail,
+        utxo: UtxoCheckpoint {
+            coins_count: utxo_coins_count,
+            grid: utxo_grid,
+        },
+        txpos: TxposCursor::Empty,
+        txpos_meta_tail: Vec::new(),
+        txpos_dir_tail: Vec::new(),
+        txpos_data_tail: TxposDataTail::empty(),
+        txid: TxidCursor::Empty,
+        txid_meta_tail: Vec::new(),
+    });
     if let Some(legacy_version) = version.as_legacy() {
-        let decoded = Box::new(Superblock {
-            state,
-            header_count,
-            full_sectors,
-            last_sector_digest,
-            tip_hash,
-            tip_work,
-            tail,
-            blocks: BlockCursor {
-                height: blocks_height,
-                blk_active_segment,
-                blk_active_sectors,
-                undo_active_segment,
-                undo_active_sectors,
-                meta_full_sectors,
-                meta_last_digest,
-                next_tx_num,
-                next_out_num,
-            },
-            block_meta_tail,
-            filters,
-            filter_meta_tail,
-            utxo: UtxoCheckpoint {
-                coins_count: utxo_coins_count,
-                grid: utxo_grid,
-            },
-            txpos: TxposCursor::Empty,
-            txpos_meta_tail: Vec::new(),
-            txpos_dir_tail: Vec::new(),
-            txpos_data_tail: TxposDataTail::empty(),
-            txid: TxidCursor::Empty,
-            txid_meta_tail: Vec::new(),
-        });
         return match legacy_version {
             LegacyFormatVersion::V3 => DecodedSuperblock::LegacyV3(decoded),
             LegacyFormatVersion::V4 => DecodedSuperblock::LegacyV4(decoded),
@@ -3806,21 +3801,6 @@ fn decode_superblock_inner(
     );
     let txid_tip_block_hash =
         read_array::<32>(&meta.0[SUPERBLOCK_TXID_OFFSET + 96..SUPERBLOCK_TXID_OFFSET + 128]);
-    let txid_grid_block_count_max = u64::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_TXID_OFFSET + 136],
-    ));
-    let txid_grid_allocated_count = u64::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_TXID_OFFSET + 136..SUPERBLOCK_TXID_OFFSET + 144],
-    ));
-    let txid_grid_root_raw_addr = u64::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_TXID_OFFSET + 144..SUPERBLOCK_TXID_OFFSET + 152],
-    ));
-    let txid_grid_root_checksum = read_array::<DIGEST_SIZE>(
-        &meta.0[SUPERBLOCK_TXID_OFFSET + 152..SUPERBLOCK_TXID_OFFSET + 184],
-    );
-    let txid_grid_free_set_count = u32::from_le_bytes(read_array(
-        &meta.0[SUPERBLOCK_TXID_OFFSET + 184..SUPERBLOCK_TXID_OFFSET + 188],
-    )) as usize;
 
     if txid_height_count > HEADER_COUNT_MAX
         || txid_tx_count > crate::txindex::TX_NUM_COUNT_MAX
@@ -3844,12 +3824,7 @@ fn decode_superblock_inner(
         None => {
             if txid_tx_count != 0
                 || txid_tip_block_hash != [0; 32]
-                || txid_grid_block_count_max != 0
-                || txid_grid_allocated_count != 0
-                || txid_grid_root_raw_addr != 0
-                || txid_grid_root_checksum != [0; DIGEST_SIZE]
-                || txid_grid_free_set_count != 0
-                || !meta.0[SUPERBLOCK_TXID_FREE_SET_OFFSET..SUPERBLOCK_USED_SIZE]
+                || !meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_USED_SIZE]
                     .iter()
                     .all(|&byte| byte == 0)
             {
@@ -3867,63 +3842,14 @@ fn decode_superblock_inner(
             const TXID_GRID_SUPERBLOCK_BLOCKS_MAX: u64 =
                 (crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX as u64)
                     * crate::grid::FREE_SET_CHUNK_BITS_MAX;
-            if !(crate::grid::GRID_BLOCKS_MIN..=TXID_GRID_SUPERBLOCK_BLOCKS_MAX)
-                .contains(&txid_grid_block_count_max)
-            {
-                return DecodedSuperblock::Corrupt;
-            }
-            let expected_chunks = crate::grid::free_set_chunk_count(txid_grid_block_count_max);
-            assert!(expected_chunks <= crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX);
-            if txid_grid_free_set_count != expected_chunks {
-                return DecodedSuperblock::Corrupt;
-            }
-            let Some(root_addr) = crate::grid::BlockAddress::new(txid_grid_root_raw_addr) else {
+            let Some(Some(grid)) = decode_superblock_grid_checkpoint(
+                &meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_USED_SIZE],
+                TXID_GRID_SUPERBLOCK_BLOCKS_MAX,
+                crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX,
+                true,
+            ) else {
                 return DecodedSuperblock::Corrupt;
             };
-            if root_addr.get() > txid_grid_block_count_max {
-                return DecodedSuperblock::Corrupt;
-            }
-            let user_root = crate::grid::BlockPointer {
-                address: root_addr,
-                checksum: txid_grid_root_checksum,
-            };
-            let min_allocated = (expected_chunks as u64) + 1;
-            let max_allocated = txid_grid_block_count_max - (expected_chunks as u64);
-            if txid_grid_allocated_count < min_allocated
-                || txid_grid_allocated_count > max_allocated
-            {
-                return DecodedSuperblock::Corrupt;
-            }
-            let mut free_set_pointers = Vec::with_capacity(expected_chunks);
-            for index in 0..expected_chunks {
-                let offset =
-                    SUPERBLOCK_TXID_FREE_SET_OFFSET + index * crate::grid::BLOCK_POINTER_SIZE;
-                let raw_address = u64::from_le_bytes(read_array(&meta.0[offset..offset + 8]));
-                let checksum = read_array::<DIGEST_SIZE>(
-                    &meta.0[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE],
-                );
-                let Some(address) = crate::grid::BlockAddress::new(raw_address) else {
-                    return DecodedSuperblock::Corrupt;
-                };
-                if address.get() > txid_grid_block_count_max || address == user_root.address {
-                    return DecodedSuperblock::Corrupt;
-                }
-                if free_set_pointers
-                    .iter()
-                    .any(|existing: &crate::grid::BlockPointer| existing.address == address)
-                {
-                    return DecodedSuperblock::Corrupt;
-                }
-                free_set_pointers.push(crate::grid::BlockPointer { address, checksum });
-            }
-            let unused_start =
-                SUPERBLOCK_TXID_FREE_SET_OFFSET + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
-            if !meta.0[unused_start..SUPERBLOCK_USED_SIZE]
-                .iter()
-                .all(|&byte| byte == 0)
-            {
-                return DecodedSuperblock::Corrupt;
-            }
             if let Some(last) = txid_meta_tail.last()
                 && (last.block_hash != txid_tip_block_hash || last.end_tx_num != tx_count.get())
             {
@@ -3935,49 +3861,18 @@ fn decode_superblock_inner(
                 meta_full_sectors: txid_meta_full_sectors,
                 meta_last_digest: txid_meta_last_digest,
                 tip_block_hash: txid_tip_block_hash,
-                grid: crate::grid::GridCheckpoint {
-                    block_count_max: txid_grid_block_count_max,
-                    allocated_count: txid_grid_allocated_count,
-                    user_root: Some(user_root),
-                    free_set_pointers,
-                },
+                grid,
             })
         }
     };
 
-    DecodedSuperblock::Valid(Box::new(Superblock {
-        state,
-        header_count,
-        full_sectors,
-        last_sector_digest,
-        tip_hash,
-        tip_work,
-        tail,
-        blocks: BlockCursor {
-            height: blocks_height,
-            blk_active_segment,
-            blk_active_sectors,
-            undo_active_segment,
-            undo_active_sectors,
-            meta_full_sectors,
-            meta_last_digest,
-            next_tx_num,
-            next_out_num,
-        },
-        block_meta_tail,
-        filters,
-        filter_meta_tail,
-        utxo: UtxoCheckpoint {
-            coins_count: utxo_coins_count,
-            grid: utxo_grid,
-        },
-        txpos,
-        txpos_meta_tail,
-        txpos_dir_tail,
-        txpos_data_tail,
-        txid,
-        txid_meta_tail,
-    }))
+    decoded.txpos = txpos;
+    decoded.txpos_meta_tail = txpos_meta_tail;
+    decoded.txpos_dir_tail = txpos_dir_tail;
+    decoded.txpos_data_tail = txpos_data_tail;
+    decoded.txid = txid;
+    decoded.txid_meta_tail = txid_meta_tail;
+    DecodedSuperblock::Valid(decoded)
 }
 
 fn encode_chained_sector(
@@ -16474,6 +16369,12 @@ mod tests {
             );
         }
 
+        let checksum_without_root = reseal(encoded_empty_root, &|b| b[u + 32] = 1);
+        assert!(matches!(
+            super::decode_superblock(network, 0, &checksum_without_root),
+            super::DecodedSuperblock::Corrupt
+        ));
+
         let bad_empty = reseal(encoded_empty_root, &|b| {
             b[u + 8..u + 16].copy_from_slice(&0u64.to_le_bytes());
             b[u + 16..u + 24].copy_from_slice(&0u64.to_le_bytes());
@@ -20622,6 +20523,7 @@ mod tests {
             }),
             Box::new(move |s| s[0].0[q + 184..q + 188].copy_from_slice(&1u32.to_le_bytes())),
             Box::new(move |s| s[0].0[q + 144..q + 152].copy_from_slice(&0u64.to_le_bytes())),
+            Box::new(move |s| s[0].0[q + 144..q + 184].fill(0)),
             Box::new(move |s| {
                 s[0].0[q + 144..q + 152].copy_from_slice(&(two_chunk_blocks + 1).to_le_bytes())
             }),
@@ -20810,6 +20712,8 @@ mod tests {
             super::DecodedSuperblock::Corrupt
         ));
 
+        let pointer_count = crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX as u64;
+        let max_address = pointer_count * crate::grid::FREE_SET_CHUNK_BITS_MAX;
         let free_set_max_addr_sb = super::Superblock {
             txid: super::TxidCursor::Populated(super::NonEmptyTxidCursor {
                 height_count: std::num::NonZeroU64::new(2).unwrap(),
@@ -20818,10 +20722,12 @@ mod tests {
                 meta_last_digest: [0; super::DIGEST_SIZE],
                 tip_block_hash: [0x33; 32],
                 grid: crate::grid::GridCheckpoint {
-                    block_count_max: two_chunk_blocks,
-                    allocated_count: 3,
-                    user_root: Some(ptr(two_chunk_blocks - 1, 0xaa)),
-                    free_set_pointers: vec![ptr(1, 0xbb), ptr(two_chunk_blocks, 0xcc)],
+                    block_count_max: max_address,
+                    allocated_count: pointer_count + 1,
+                    user_root: Some(ptr(1, 0xaa)),
+                    free_set_pointers: (1..=pointer_count)
+                        .map(|chunk| ptr(chunk * crate::grid::FREE_SET_CHUNK_BITS_MAX, 0xcc))
+                        .collect(),
                 },
             }),
             ..pop_sb.clone()
@@ -20829,7 +20735,7 @@ mod tests {
         let encoded_fs_max = super::encode_superblock(network, 0, &free_set_max_addr_sb);
         assert!(matches!(
             super::decode_superblock(network, 0, &encoded_fs_max),
-            super::DecodedSuperblock::Valid(_)
+            super::DecodedSuperblock::Valid(decoded) if *decoded == free_set_max_addr_sb
         ));
 
         let max_txpos_data_sectors = 1u64 << 32;

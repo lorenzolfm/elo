@@ -25,19 +25,21 @@ only a salted bit of one header in each run of about 600. The second time, each
 of those headers must match its bit, and a header goes on the chain when about
 15,000 headers are above it, or when the chain reaches the minimum. After the
 sync, elo stays connected and answers each `ping` with a `pong`. It also sends
-`sendheaders`, so the peer announces each new header with a `headers`, and asks
-the peer for each unconnected block (from height 1 on an empty state) with
-`getdata` (`MSG_WITNESS_BLOCK`), at
-most 16 in flight at once. On each `block` that it asked for, elo checks that its transactions match the
+`sendheaders`, so the peer announces each new header with a `headers`, and downloads
+unconnected blocks (from height 1 on an empty state) in parallel across synced peers with
+`getdata` (`MSG_WITNESS_BLOCK`) across a 1024-block moving window above the connected tip,
+with at most 16 blocks in flight per peer. On each `block` that it asked for, elo checks that its transactions match the
 merkle root and witness commitment of its header, and checks the transaction,
 size, coinbase, sigop, finality, BIP34 height and weight rules. It buffers
-out-of-order blocks up to the 16-block window and connects each block in order
+out-of-order blocks up to the 1024-block window and a 64 MiB byte cap and connects each block in order
 to its in-memory UTXO set, checking BIP30, input availability, coinbase
 maturity, value conservation, BIP68 relative lock-times, P2SH and witness
 sigops, input scripts (legacy, P2SH, segwit v0 and taproot, with DERSIG, CLTV,
 CSV and NULLDUMMY from their activation heights), and coinbase reward, while
 keeping undo data so a reorg disconnects blocks back to the fork. It then logs
-the `block`. Unsolicited blocks are skipped, and a mutated,
+the `block`. When one peer holds the oldest block in the window while another peer
+waits on the window or buffer, elo gives it a 2 s stall timeout (doubling at each stall up to 64 s),
+then disconnects it and reassigns its blocks. Unsolicited blocks are skipped (up to 16 per minute), and a mutated,
 invalid or unconnectable block or no block within 10 min ends the connection. elo puts
 those headers on its tip, as a batch of a sync, and logs the `tip` when it
 moves. After a reorg, the headers of an announcement are not on the tip of elo.
@@ -187,8 +189,8 @@ elo writes one line to stdout for each event, in logfmt. A collector of the log,
 container runtime, reads stdout and adds the time. elo sends nothing to a log server.
 
 ```text
-level=info event=dial destination=127.0.0.1:18444
-level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true
+level=info event=dial destination=127.0.0.1:18444 role=manual
+level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual
 level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
 level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
 level=info event=stop signal=SIGTERM
@@ -197,12 +199,13 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
-| `dial` | `info` | `destination`: elo starts a lookup and dial. When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
-| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
+| `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
+| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role`, and `asn` when ASMap maps the peer IP |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
+| `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
@@ -251,6 +254,15 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
+| `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, or `manual`) |
+| `elo_peer_outbound_groups` | gauge | The distinct network groups among automatic outbound peers |
+| `elo_peer_outbound_asns` | gauge | The distinct ASNs mapped by ASMap among automatic outbound peers |
+| `elo_peers_discouraged` | gauge | The distinct peer IP addresses currently discouraged for misbehavior |
+| `elo_peer_connects_total` | counter | The peers that completed handshake, by `role` |
+| `elo_peer_disconnects_total` | counter | The connected peers that disconnected, by `cause` (`remote`, `io`, `protocol`, `misbehavior`, `block_stall`, `stale_tip_eviction`, `feeler_complete`, `policy`, or `storage`) |
+| `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
+| `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
+| `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
 | `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
@@ -298,7 +310,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, Nix formatting, no comments, CI lint (not fuzz)
+nix flake check    # run the PR checks for the current system
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
@@ -326,6 +338,13 @@ nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
+
+On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the site container smoke test.
+
+Garimpo runs the flake checks on pull requests. Merging into `main` requires
+`garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
+push them to a branch in `lorenzolfm/elo`, and open a pull request from that branch so garimpo
+can run the checks.
 
 To audit dependencies in both lockfiles against the live RustSec advisory database:
 
@@ -410,9 +429,8 @@ A session does not start when its files take more than 1 GiB. Then remove files 
 
 ## Mutants
 
-CI runs `cargo mutants` on the lines that each pull request changes. A missed mutant fails the job.
-Then add a test, or add a class to `exclude_re` in `.cargo/mutants.toml`, with its reason. A test
-fails after 35 s, so a mutant that hangs a test reads as caught. To run the same check here:
+To run mutation tests locally on the lines your branch changes, use the diff against `main`.
+Scheduled mutation testing is tracked in [garimpo#257](https://github.com/lorenzolfm/garimpo/issues/257).
 
 ```sh
 git -c core.quotePath=false diff origin/main... > /tmp/elo.diff
@@ -420,10 +438,13 @@ nix develop -c cargo mutants --in-diff /tmp/elo.diff
 ```
 
 `nix develop -c cargo mutants` runs each mutant in the crate. `mutants.out/missed.txt` lists what the
-tests missed.
+tests missed. For a missed mutant, add a test, or add a class to `exclude_re` in
+`.cargo/mutants.toml`, with its reason. Nextest uses the per-test timeouts in
+`.config/nextest.toml`. If nextest terminates a hung test, cargo-mutants counts the mutant as
+caught. If the whole test run exceeds cargo-mutants' timeout, it reports a timeout separately.
 
 cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
-`impl` function named `new`. A change there passes the job with no mutant, so check those by hand.
+`impl` function named `new`. Check changes there by hand.
 
 ## Reproducibility
 
@@ -433,7 +454,3 @@ nix build --rebuild .#elo .#elo.cargoArtifacts    # builds both again, and fails
 ```
 
 `--rebuild` compares with an earlier build, so run the first command once.
-
-CI runs this check on every pull request. CI pulls from a Nix cache of the homelab over Tailscale,
-and pushes what it built there, so its first build can come from another machine. A pull request
-from a fork builds without the cache.
