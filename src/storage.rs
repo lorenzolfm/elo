@@ -4648,6 +4648,31 @@ impl SealedSegmentBytes {
     }
 }
 
+pub(crate) const TXID_WRITE_BUFFER_KEYS_DEFAULT: usize = 262_144;
+
+const _: () = {
+    assert!(TXID_WRITE_BUFFER_KEYS_DEFAULT >= 1);
+    assert!(TXID_WRITE_BUFFER_KEYS_DEFAULT <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
+};
+
+#[derive(Clone, Debug, Default)]
+struct TxidWriteBuffer {
+    metas: Vec<TxIndexHeightMeta>,
+    keys: Vec<crate::txindex::TxidKey>,
+}
+
+impl TxidWriteBuffer {
+    fn is_empty(&self) -> bool {
+        assert_eq!(self.metas.is_empty(), self.keys.is_empty());
+        self.metas.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.metas = Vec::new();
+        self.keys = Vec::new();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct HeaderStore {
     storage: Box<dyn Storage>,
@@ -4676,6 +4701,8 @@ pub(crate) struct HeaderStore {
     txid_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     txid_meta_tail: Vec<TxIndexHeightMeta>,
     txid_lsm: Option<crate::txindex::TxidLsm>,
+    txid_buffer: TxidWriteBuffer,
+    txid_buffer_keys_budget: usize,
     staged: StagedBlocks,
     segment_sectors_max: u32,
     needs_recovery: bool,
@@ -5106,6 +5133,8 @@ fn finish_migration_to_v5(
         txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
         txid_meta_tail: final_superblock.txid_meta_tail,
         txid_lsm: tx_indexes.txid_lsm,
+        txid_buffer: TxidWriteBuffer::default(),
+        txid_buffer_keys_budget: TXID_WRITE_BUFFER_KEYS_DEFAULT,
         staged,
         segment_sectors_max,
         needs_recovery: false,
@@ -5762,6 +5791,8 @@ impl HeaderStore {
                 txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
                 txid_meta_tail: active.txid_meta_tail,
                 txid_lsm: tx_indexes.txid_lsm,
+                txid_buffer: TxidWriteBuffer::default(),
+                txid_buffer_keys_budget: TXID_WRITE_BUFFER_KEYS_DEFAULT,
                 staged,
                 segment_sectors_max,
                 needs_recovery: false,
@@ -5956,6 +5987,8 @@ impl HeaderStore {
             txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
             txid_meta_tail: initial.txid_meta_tail,
             txid_lsm: tx_indexes.txid_lsm,
+            txid_buffer: TxidWriteBuffer::default(),
+            txid_buffer_keys_budget: TXID_WRITE_BUFFER_KEYS_DEFAULT,
             staged,
             segment_sectors_max,
             needs_recovery: false,
@@ -8695,19 +8728,57 @@ impl HeaderStore {
         Ok((cursor, new_meta_tail, new_dir_tail, new_data_tail))
     }
 
-    pub(crate) fn txid_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn set_txid_buffer_keys_budget(&mut self, budget: usize) {
+        assert!(budget >= 1);
+        assert!(budget <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
+        self.txid_buffer_keys_budget = budget;
+    }
+
+    fn persisted_txid_count(&self) -> usize {
         assert!(self.txid.height_count() <= HEADER_COUNT_MAX);
-        usize::try_from(self.txid.height_count()).expect("txid count fits in usize")
+        let Ok(count) = usize::try_from(self.txid.height_count()) else {
+            unreachable!();
+        };
+        count
+    }
+
+    fn txid_tx_count(&self) -> u64 {
+        if let Some(last) = self.txid_buffer.metas.last() {
+            last.end_tx_num
+        } else {
+            self.txid.tx_count()
+        }
+    }
+
+    pub(crate) fn txid_count(&self) -> usize {
+        let persisted = self.persisted_txid_count();
+        let Some(total) = persisted.checked_add(self.txid_buffer.metas.len()) else {
+            unreachable!();
+        };
+        assert!((total as u64) <= HEADER_COUNT_MAX);
+        total
     }
 
     pub(crate) fn txid_tip(&self) -> Option<TxIndexTip> {
+        if let Some(last) = self.txid_buffer.metas.last() {
+            let count = self.txid_count();
+            assert!(count >= 1);
+            return Some(TxIndexTip {
+                height: count - 1,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
+                tx_count: last.end_tx_num,
+            });
+        }
         match &self.txid {
             TxidCursor::Empty => None,
             TxidCursor::Populated(cursor) => {
                 assert!(cursor.height_count.get() <= HEADER_COUNT_MAX);
+                let Ok(height) = usize::try_from(cursor.height_count.get() - 1) else {
+                    unreachable!();
+                };
                 Some(TxIndexTip {
-                    height: usize::try_from(cursor.height_count.get() - 1)
-                        .expect("txid height fits in usize"),
+                    height,
                     block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(
                         cursor.tip_block_hash,
                     ),
@@ -8719,6 +8790,10 @@ impl HeaderStore {
 
     pub(crate) fn txid_meta(&self, height: usize) -> Result<TxIndexHeightMeta, ReadBlockError> {
         assert!(height < self.txid_count());
+        let persisted_count = self.persisted_txid_count();
+        if height >= persisted_count {
+            return Ok(self.txid_buffer.metas[height - persisted_count]);
+        }
         let full_count = self.txid_meta_sector_digests.len() * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
         if height >= full_count {
             return Ok(self.txid_meta_tail[height - full_count]);
@@ -8741,61 +8816,58 @@ impl HeaderStore {
         if self.needs_recovery {
             return Err(ReadBlockError::Io(StorageError::needs_recovery()));
         }
-        let Some(lsm) = &self.txid_lsm else {
-            return Ok(Vec::new());
+        let mut candidates = match &self.txid_lsm {
+            Some(lsm) => {
+                assert!(!lsm.needs_recovery());
+                lsm.find_candidates(self.storage.as_ref(), prefix)
+                    .map_err(|error| match error {
+                        crate::txindex::TxidError::Grid(crate::grid::GridError::Io(io)) => {
+                            ReadBlockError::Io(io)
+                        }
+                        _ => ReadBlockError::Corrupt,
+                    })?
+            }
+            None => Vec::new(),
         };
-        assert!(!lsm.needs_recovery());
-        lsm.find_candidates(self.storage.as_ref(), prefix)
-            .map_err(|error| match error {
-                crate::txindex::TxidError::Grid(crate::grid::GridError::Io(io)) => {
-                    ReadBlockError::Io(io)
+        for &key in &self.txid_buffer.keys {
+            if key.prefix() == prefix {
+                if candidates.len() >= crate::txindex::TXID_PREFIX_CANDIDATES_MAX {
+                    return Err(ReadBlockError::Corrupt);
                 }
-                _ => ReadBlockError::Corrupt,
-            })
+                candidates.push(key.tx_num());
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        Ok(candidates)
     }
 
-    pub(crate) fn append_txid(
-        &mut self,
-        records: &[TxidBlockRecord<'_>],
-    ) -> Result<(), StorageError> {
+    pub(crate) fn flush_txid(&mut self) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        assert!(!records.is_empty());
-        let added_heights = u64::try_from(records.len()).expect("txid batch fits in u64");
-        let new_height_count = self
-            .txid
-            .height_count()
-            .checked_add(added_heights)
-            .expect("txid height count fits in u64");
-        assert!(new_height_count <= HEADER_COUNT_MAX);
-        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
-        if matches!(self.txid, TxidCursor::Empty) {
-            assert_eq!(
-                records[0].block_hash,
-                *self.network.genesis().hash().as_byte_array()
-            );
-            assert_eq!(records[0].keys.len(), 1);
+        if self.txid_buffer.is_empty() {
+            return Ok(());
         }
         let next_sequence = self.sequence.next()?;
+        let Ok(added_heights) = u64::try_from(self.txid_buffer.metas.len()) else {
+            unreachable!();
+        };
+        let Some(new_height_count) = self.txid.height_count().checked_add(added_heights) else {
+            unreachable!();
+        };
+        assert!(new_height_count <= HEADER_COUNT_MAX);
+        let Some(last_meta) = self.txid_buffer.metas.last() else {
+            unreachable!();
+        };
+        let tx_count = last_meta.end_tx_num;
+        let tip_block_hash = last_meta.block_hash;
+        assert!(tx_count > self.txid.tx_count());
+        assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+        assert_eq!(
+            tx_count - self.txid.tx_count(),
+            self.txid_buffer.keys.len() as u64
+        );
 
-        let mut tx_count = self.txid.tx_count();
-        let mut all_keys = Vec::new();
-        let mut appended_metas = Vec::with_capacity(records.len());
-        let mut tip_block_hash = self.txid.tip_block_hash();
-        for record in records {
-            assert!(!record.keys.is_empty());
-            for &key in record.keys {
-                assert_eq!(key.tx_num().get(), tx_count);
-                all_keys.push(key);
-                tx_count = tx_count.checked_add(1).expect("txid tx count fits in u64");
-                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
-            }
-            appended_metas.push(TxIndexHeightMeta {
-                block_hash: record.block_hash,
-                end_tx_num: tx_count,
-            });
-            tip_block_hash = record.block_hash;
-        }
-
+        let all_keys = self.txid_buffer.keys.clone();
         let mut lsm = match self.txid_lsm.take() {
             Some(existing) => existing,
             None => crate::txindex::TxidLsm::new_empty(
@@ -8815,9 +8887,9 @@ impl HeaderStore {
         };
 
         let mut combined_meta =
-            Vec::with_capacity(self.txid_meta_tail.len() + appended_metas.len());
+            Vec::with_capacity(self.txid_meta_tail.len() + self.txid_buffer.metas.len());
         combined_meta.extend_from_slice(&self.txid_meta_tail);
-        combined_meta.extend_from_slice(&appended_metas);
+        combined_meta.extend_from_slice(&self.txid_buffer.metas);
         let old_meta_full_sectors = self.txid.meta_full_sectors();
         let new_meta_full_count = combined_meta.len() / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
         let new_meta_full_sectors = old_meta_full_sectors + new_meta_full_count as u64;
@@ -8853,11 +8925,15 @@ impl HeaderStore {
 
         let new_meta_tail =
             combined_meta[new_meta_full_count * TX_INDEX_HEIGHT_METAS_PER_SECTOR..].to_vec();
+        let Some(height_count_nz) = std::num::NonZeroU64::new(new_height_count) else {
+            unreachable!();
+        };
+        let Some(tx_count_nz) = std::num::NonZeroU64::new(tx_count) else {
+            unreachable!();
+        };
         let new_txid = TxidCursor::Populated(NonEmptyTxidCursor {
-            height_count: std::num::NonZeroU64::new(new_height_count)
-                .expect("appended txid height count is nonzero"),
-            tx_count: std::num::NonZeroU64::new(tx_count)
-                .expect("appended txid tx count is nonzero"),
+            height_count: height_count_nz,
+            tx_count: tx_count_nz,
             meta_full_sectors: new_meta_full_sectors,
             meta_last_digest: meta_prev_digest,
             tip_block_hash,
@@ -8907,10 +8983,72 @@ impl HeaderStore {
         self.txid_meta_sector_digests
             .extend_from_slice(&new_meta_digests);
         self.txid_meta_tail = new_meta_tail;
-        assert_eq!(
-            self.txid_count(),
-            usize::try_from(new_height_count).expect("txid height count fits in usize")
-        );
+        self.txid_buffer.clear();
+        let Ok(expected_count) = usize::try_from(new_height_count) else {
+            unreachable!();
+        };
+        assert_eq!(self.txid_count(), expected_count);
+        Ok(())
+    }
+
+    pub(crate) fn append_txid(
+        &mut self,
+        records: &[TxidBlockRecord<'_>],
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        assert!(!records.is_empty());
+        let current_height_count = self.txid_count() as u64;
+        let Ok(added_heights) = u64::try_from(records.len()) else {
+            unreachable!();
+        };
+        let Some(new_height_count) = current_height_count.checked_add(added_heights) else {
+            unreachable!();
+        };
+        assert!(new_height_count <= HEADER_COUNT_MAX);
+        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
+        if current_height_count == 0 {
+            assert_eq!(
+                records[0].block_hash,
+                *self.network.genesis().hash().as_byte_array()
+            );
+            assert_eq!(records[0].keys.len(), 1);
+        }
+
+        let old_metas_len = self.txid_buffer.metas.len();
+        let old_keys_len = self.txid_buffer.keys.len();
+        let mut tx_count = self.txid_tx_count();
+        self.txid_buffer.metas.reserve(records.len());
+        for record in records {
+            assert!(!record.keys.is_empty());
+            for &key in record.keys {
+                assert_eq!(key.tx_num().get(), tx_count);
+                self.txid_buffer.keys.push(key);
+                let Some(next_tx_count) = tx_count.checked_add(1) else {
+                    unreachable!();
+                };
+                tx_count = next_tx_count;
+                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+            }
+            self.txid_buffer.metas.push(TxIndexHeightMeta {
+                block_hash: record.block_hash,
+                end_tx_num: tx_count,
+            });
+        }
+
+        if self.txid_buffer.keys.len() >= self.txid_buffer_keys_budget
+            && let Err(error) = self.flush_txid()
+        {
+            if !self.needs_recovery {
+                self.txid_buffer.metas.truncate(old_metas_len);
+                self.txid_buffer.keys.truncate(old_keys_len);
+            }
+            return Err(error);
+        }
+
+        let Ok(expected_count) = usize::try_from(new_height_count) else {
+            unreachable!();
+        };
+        assert_eq!(self.txid_count(), expected_count);
         Ok(())
     }
 
@@ -8920,14 +9058,35 @@ impl HeaderStore {
         if target_count == self.txid_count() {
             return Ok(());
         }
+        let persisted_count = self.persisted_txid_count();
+        if target_count >= persisted_count {
+            let keep_buffered = target_count - persisted_count;
+            if keep_buffered == 0 {
+                self.txid_buffer.clear();
+            } else {
+                self.txid_buffer.metas.truncate(keep_buffered);
+                let keep_end_tx_num = self.txid_buffer.metas[keep_buffered - 1].end_tx_num;
+                let persisted_tx_count = self.txid.tx_count();
+                assert!(keep_end_tx_num > persisted_tx_count);
+                let Ok(keep_keys) = usize::try_from(keep_end_tx_num - persisted_tx_count) else {
+                    unreachable!();
+                };
+                assert!(keep_keys <= self.txid_buffer.keys.len());
+                self.txid_buffer.keys.truncate(keep_keys);
+            }
+            assert_eq!(self.txid_count(), target_count);
+            return Ok(());
+        }
+
         let next_sequence = self.sequence.next()?;
         let old_meta_full_sectors = self.txid.meta_full_sectors();
 
         let (new_txid, new_meta_tail, prepared_lsm) = if target_count == 0 {
             (TxidCursor::Empty, Vec::new(), None)
         } else {
-            let target_count_nz =
-                std::num::NonZeroU64::new(target_count as u64).expect("target_count is nonzero");
+            let Some(target_count_nz) = std::num::NonZeroU64::new(target_count as u64) else {
+                unreachable!();
+            };
             let last_meta = match self.txid_meta(target_count - 1) {
                 Ok(meta) => meta,
                 Err(ReadBlockError::Io(error)) => return Err(error),
@@ -8942,8 +9101,9 @@ impl HeaderStore {
                 }
             };
             let target_tx_num = last_meta.end_tx_num;
-            let target_tx_count_nz =
-                std::num::NonZeroU64::new(target_tx_num).expect("txid end_tx_num is nonzero");
+            let Some(target_tx_count_nz) = std::num::NonZeroU64::new(target_tx_num) else {
+                unreachable!();
+            };
             let new_meta_full_sectors_usize = target_count / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
             let new_meta_full_sectors = new_meta_full_sectors_usize as u64;
             let new_meta_tail_count = target_count % TX_INDEX_HEIGHT_METAS_PER_SECTOR;
@@ -8979,10 +9139,9 @@ impl HeaderStore {
             } else {
                 self.txid_meta_sector_digests[new_meta_full_sectors_usize - 1]
             };
-            let mut lsm = self
-                .txid_lsm
-                .take()
-                .expect("populated txid cursor has open lsm");
+            let Some(mut lsm) = self.txid_lsm.take() else {
+                unreachable!();
+            };
             let prepared = match lsm.prepare_rewind(self.storage.as_mut(), target_tx_num) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -9060,10 +9219,13 @@ impl HeaderStore {
         self.sequence = next_sequence;
         let new_meta_full_sectors = new_txid.meta_full_sectors();
         self.txid = new_txid;
-        self.txid_meta_sector_digests.truncate(
-            usize::try_from(new_meta_full_sectors).expect("txid meta full sectors fit usize"),
-        );
+        let Ok(new_meta_full_sectors_usize) = usize::try_from(new_meta_full_sectors) else {
+            unreachable!();
+        };
+        self.txid_meta_sector_digests
+            .truncate(new_meta_full_sectors_usize);
         self.txid_meta_tail = new_meta_tail;
+        self.txid_buffer.clear();
         assert_eq!(self.txid_count(), target_count);
 
         let cleanup = (|| -> Result<(), StorageError> {
@@ -19844,6 +20006,7 @@ mod tests {
                 keys: &key_storage[204],
             }])
             .unwrap();
+        store.flush_txid().unwrap();
         assert_eq!(store.txid_count(), 205);
         assert!(
             super::Storage::file_bytes(store.storage(), super::FileId::TxidMeta).unwrap()
@@ -19996,6 +20159,7 @@ mod tests {
             }
         )));
 
+        store.set_txid_buffer_keys_budget(1);
         shared.disk().set_fail_at(0, std::io::ErrorKind::Other);
         assert!(
             store
@@ -20006,6 +20170,7 @@ mod tests {
                 .is_err()
         );
         shared.disk().clear_fail();
+        assert_eq!(store.txid_count(), 149);
         assert_eq!(
             store.find_txid_candidates(prefix0).unwrap(),
             vec![crate::txindex::TxNum::new(0).unwrap()]
@@ -20024,6 +20189,7 @@ mod tests {
         let (mut probe_meta_store, _) =
             super::HeaderStore::open_with_segment_limit(Box::new(probe_meta.clone()), network, 64)
                 .unwrap();
+        probe_meta_store.set_txid_buffer_keys_budget(1);
         probe_meta.disk().clear_trace();
         probe_meta_store
             .append_txid(&[super::TxidBlockRecord {
@@ -20055,6 +20221,7 @@ mod tests {
                 64,
             )
             .unwrap();
+            try_store.set_txid_buffer_keys_budget(1);
             try_shared
                 .disk()
                 .set_fail_at(op_index, std::io::ErrorKind::Other);
@@ -21256,6 +21423,7 @@ mod tests {
             })
             .collect();
         store.append_txid(&txid_records).unwrap();
+        store.flush_txid().unwrap();
 
         let probe_txpos = super::test_support::SharedSimStorage::new(shared.disk().reboot());
         let (mut probe_txpos_store, _) =
@@ -21647,6 +21815,7 @@ mod tests {
             })
             .collect();
         store.append_txid(&txid_records_205).unwrap();
+        store.flush_txid().unwrap();
 
         let mut extra_disk = shared.disk().reboot();
         let req_txpos_data = extra_disk.durable_bytes(super::FileId::TxposData).len();
@@ -21741,6 +21910,7 @@ mod tests {
         exact_100_store
             .append_txid(&txid_records_205[..100])
             .unwrap();
+        exact_100_store.flush_txid().unwrap();
 
         let mut bad_tip_storage =
             super::test_support::SharedSimStorage::new(exact_100_shared.disk().reboot());
@@ -21844,5 +22014,480 @@ mod tests {
             super::Storage::file_bytes(store.storage(), super::FileId::TxposDir).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn txid_write_buffer_defers_disk_writes_and_handles_reorgs_budget_and_rollback() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(39);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 64)
+                .unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(9, 180);
+        let dummy_undo = synthetic_payload(10, 64);
+        let block_records: Vec<_> = (1..=39)
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: 2,
+                out_count: 1,
+            })
+            .collect();
+        store.append_blocks(&block_records).unwrap();
+
+        let mut next_tx_num = 0u64;
+        let mut hashes = Vec::new();
+        let mut key_storage: Vec<Vec<crate::txindex::TxidKey>> = Vec::new();
+        for (height, header) in headers.iter().enumerate().take(40) {
+            hashes.push(header.hash().to_byte_array());
+            let count = if height == 0 { 1 } else { 2 };
+            let mut keys = Vec::with_capacity(count);
+            for slot in 0..count {
+                let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
+                prefix.copy_from_slice(&((height as u64 + 1) * 100 + slot as u64).to_le_bytes());
+                keys.push(crate::txindex::TxidKey::new(
+                    prefix,
+                    crate::txindex::TxNum::new(next_tx_num).unwrap(),
+                ));
+                next_tx_num += 1;
+            }
+            key_storage.push(keys);
+        }
+
+        store.set_txid_buffer_keys_budget(20);
+        shared.disk().clear_trace();
+
+        for height in 0..8 {
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::TxidGrid).unwrap(),
+            0
+        );
+        assert_eq!(
+            super::Storage::file_bytes(store.storage(), super::FileId::TxidMeta).unwrap(),
+            0
+        );
+        assert_eq!(store.txid_count(), 8);
+        assert_eq!(
+            store.txid_tip(),
+            Some(super::TxIndexTip {
+                height: 7,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(hashes[7]),
+                tx_count: 15,
+            })
+        );
+        for height in 0..8 {
+            assert_eq!(store.txid_meta(height).unwrap().block_hash, hashes[height]);
+            for key in &key_storage[height] {
+                assert_eq!(
+                    store.find_txid_candidates(key.prefix()).unwrap(),
+                    vec![key.tx_num()]
+                );
+            }
+        }
+
+        store.truncate_txid_to(5).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 5);
+        assert_eq!(
+            store.txid_tip(),
+            Some(super::TxIndexTip {
+                height: 4,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(hashes[4]),
+                tx_count: 9,
+            })
+        );
+        assert!(
+            store
+                .find_txid_candidates(key_storage[5][0].prefix())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .find_txid_candidates(key_storage[4][1].prefix())
+                .unwrap(),
+            vec![key_storage[4][1].tx_num()]
+        );
+
+        store.truncate_txid_to(0).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 0);
+        assert_eq!(store.txid_tip(), None);
+
+        for height in 0..10 {
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 10);
+
+        store
+            .append_txid(&[super::TxidBlockRecord {
+                block_hash: hashes[10],
+                keys: &key_storage[10],
+            }])
+            .unwrap();
+        assert!(!shared.disk().ops().is_empty());
+        assert!(super::Storage::file_bytes(store.storage(), super::FileId::TxidGrid).unwrap() > 0);
+        assert_eq!(store.txid_count(), 11);
+
+        let (reopened_11, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(reopened_11.txid_count(), 11);
+        for height in 0..11 {
+            assert_eq!(
+                reopened_11.txid_meta(height).unwrap().block_hash,
+                hashes[height]
+            );
+            for key in &key_storage[height] {
+                assert_eq!(
+                    reopened_11.find_txid_candidates(key.prefix()).unwrap(),
+                    vec![key.tx_num()]
+                );
+            }
+        }
+
+        shared.disk().clear_trace();
+        for height in 11..15 {
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 15);
+        assert_eq!(
+            store
+                .find_txid_candidates(key_storage[14][1].prefix())
+                .unwrap(),
+            vec![key_storage[14][1].tx_num()]
+        );
+
+        store.truncate_txid_to(13).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 13);
+        assert!(
+            store
+                .find_txid_candidates(key_storage[13][0].prefix())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .find_txid_candidates(key_storage[12][1].prefix())
+                .unwrap(),
+            vec![key_storage[12][1].tx_num()]
+        );
+
+        store.truncate_txid_to(11).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 11);
+
+        for height in 11..14 {
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txid_count(), 14);
+
+        shared.disk().set_fail_at(0, std::io::ErrorKind::Other);
+        assert!(store.flush_txid().is_err());
+        shared.disk().clear_fail();
+        assert!(!store.needs_recovery());
+        assert_eq!(store.txid_count(), 14);
+        assert_eq!(
+            store
+                .find_txid_candidates(key_storage[13][1].prefix())
+                .unwrap(),
+            vec![key_storage[13][1].tx_num()]
+        );
+
+        shared.disk().set_fail_at(0, std::io::ErrorKind::Other);
+        assert!(store.truncate_txid_to(8).is_err());
+        shared.disk().clear_fail();
+        assert!(!store.needs_recovery());
+        assert_eq!(store.txid_count(), 14);
+        assert_eq!(
+            store
+                .find_txid_candidates(key_storage[13][1].prefix())
+                .unwrap(),
+            vec![key_storage[13][1].tx_num()]
+        );
+
+        store.truncate_txid_to(8).unwrap();
+        assert_eq!(store.txid_count(), 8);
+        assert!(
+            store
+                .find_txid_candidates(key_storage[8][0].prefix())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .find_txid_candidates(key_storage[7][1].prefix())
+                .unwrap(),
+            vec![key_storage[7][1].tx_num()]
+        );
+
+        for height in 8..11 {
+            store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        let probe_shared = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut probe_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(probe_shared.clone()),
+            network,
+            64,
+        )
+        .unwrap();
+        for height in 8..11 {
+            probe_store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        probe_shared.disk().clear_trace();
+        probe_store.flush_txid().unwrap();
+        let sb_write_op = probe_shared
+            .disk()
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Write {
+                        file: super::FileId::Superblock,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        shared.disk().clear_trace();
+        shared
+            .disk()
+            .set_fail_at(sb_write_op, std::io::ErrorKind::Other);
+        assert!(store.flush_txid().is_err());
+        assert!(store.needs_recovery());
+        assert_eq!(
+            store.find_txid_candidates(key_storage[0][0].prefix()),
+            Err(super::ReadBlockError::Io(
+                super::StorageError::needs_recovery()
+            ))
+        );
+    }
+
+    #[test]
+    fn txid_write_buffer_tip_benchmark_reduces_write_amplification_and_fsyncs() {
+        let network = crate::chainparams::Network::Regtest;
+        let l1_seed_blocks = 20usize;
+        let tip_blocks = 200usize;
+        let total_blocks = l1_seed_blocks + tip_blocks;
+        let txs_per_block = 50usize;
+        let headers = regtest_chain_headers(total_blocks - 1);
+        let seed_shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut seed_store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(seed_shared.clone()), network, 64)
+                .unwrap();
+        seed_store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(11, 180);
+        let dummy_undo = synthetic_payload(12, 64);
+        let block_records: Vec<_> = (1..total_blocks)
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: txs_per_block as u32,
+                out_count: 1,
+            })
+            .collect();
+        seed_store.append_blocks(&block_records).unwrap();
+
+        let mut next_tx_num = 0u64;
+        let mut hashes = Vec::with_capacity(total_blocks);
+        let mut key_storage: Vec<Vec<crate::txindex::TxidKey>> = Vec::with_capacity(total_blocks);
+        for (height, header) in headers.iter().enumerate() {
+            hashes.push(header.hash().to_byte_array());
+            let count = if height == 0 { 1 } else { txs_per_block };
+            let mut keys = Vec::with_capacity(count);
+            for slot in 0..count {
+                let mixed = ((height as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ ((slot as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                    ^ 0x94d0_49bb_1331_11eb;
+                keys.push(crate::txindex::TxidKey::new(
+                    mixed.to_le_bytes(),
+                    crate::txindex::TxNum::new(next_tx_num).unwrap(),
+                ));
+                next_tx_num += 1;
+            }
+            key_storage.push(keys);
+        }
+
+        for chunk in (0..l1_seed_blocks).collect::<Vec<_>>().chunks(5) {
+            let batch: Vec<_> = chunk
+                .iter()
+                .map(|&height| super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                })
+                .collect();
+            seed_store.append_txid(&batch).unwrap();
+            seed_store.flush_txid().unwrap();
+        }
+        assert_eq!(seed_store.txid_count(), l1_seed_blocks);
+
+        let measure_ops = |ops: &[super::test_support::RecordedOp]| -> (u64, u64, usize, usize) {
+            let mut grid_bytes = 0u64;
+            let mut total_bytes = 0u64;
+            let mut superblock_syncs = 0usize;
+            let mut total_syncs = 0usize;
+            for op in ops {
+                match op {
+                    super::test_support::RecordedOp::Write { file, data, .. } => {
+                        let bytes = (data.len() * super::SECTOR_SIZE) as u64;
+                        total_bytes += bytes;
+                        if *file == super::FileId::TxidGrid {
+                            grid_bytes += bytes;
+                        }
+                    }
+                    super::test_support::RecordedOp::Sync { file } => {
+                        total_syncs += 1;
+                        if *file == super::FileId::Superblock {
+                            superblock_syncs += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (grid_bytes, total_bytes, superblock_syncs, total_syncs)
+        };
+
+        let baseline_shared =
+            super::test_support::SharedSimStorage::new(seed_shared.disk().reboot());
+        let (mut baseline_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(baseline_shared.clone()),
+            network,
+            64,
+        )
+        .unwrap();
+        baseline_store.set_txid_buffer_keys_budget(1);
+        baseline_shared.disk().clear_trace();
+        let baseline_start = std::time::Instant::now();
+        for height in l1_seed_blocks..total_blocks {
+            baseline_store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        let (baseline_grid_bytes, baseline_total_bytes, baseline_sb_syncs, baseline_total_syncs) =
+            measure_ops(baseline_shared.disk().ops());
+
+        let buffered_shared =
+            super::test_support::SharedSimStorage::new(seed_shared.disk().reboot());
+        let (mut buffered_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(buffered_shared.clone()),
+            network,
+            64,
+        )
+        .unwrap();
+        buffered_shared.disk().clear_trace();
+        let buffered_start = std::time::Instant::now();
+        for height in l1_seed_blocks..total_blocks {
+            buffered_store
+                .append_txid(&[super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                }])
+                .unwrap();
+        }
+        let buffered_commit_elapsed = buffered_start.elapsed();
+        assert!(buffered_shared.disk().ops().is_empty());
+        buffered_store.flush_txid().unwrap();
+        let buffered_total_elapsed = buffered_start.elapsed();
+        let (buffered_grid_bytes, buffered_total_bytes, buffered_sb_syncs, buffered_total_syncs) =
+            measure_ops(buffered_shared.disk().ops());
+
+        println!(
+            "txid 200-block tip benchmark: baseline(grid_bytes={baseline_grid_bytes}, total_bytes={baseline_total_bytes}, sb_syncs={baseline_sb_syncs}, total_syncs={baseline_total_syncs}, time={baseline_elapsed:?}) vs buffered(grid_bytes={buffered_grid_bytes}, total_bytes={buffered_total_bytes}, sb_syncs={buffered_sb_syncs}, total_syncs={buffered_total_syncs}, commit_time={buffered_commit_elapsed:?}, with_flush_time={buffered_total_elapsed:?})"
+        );
+
+        assert!(baseline_grid_bytes > 0);
+        assert!(buffered_grid_bytes > 0);
+        assert!(buffered_grid_bytes * 10 <= baseline_grid_bytes);
+        assert!(buffered_total_bytes * 10 <= baseline_total_bytes);
+        assert!(buffered_sb_syncs * 10 <= baseline_sb_syncs);
+        assert!(buffered_total_syncs * 10 <= baseline_total_syncs);
+
+        let (reopened, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                buffered_shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(reopened.txid_count(), total_blocks);
+        for height in [l1_seed_blocks, total_blocks - 1] {
+            let key = key_storage[height][0];
+            assert!(
+                reopened
+                    .find_txid_candidates(key.prefix())
+                    .unwrap()
+                    .contains(&key.tx_num())
+            );
+        }
     }
 }

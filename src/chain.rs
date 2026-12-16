@@ -3402,7 +3402,11 @@ impl ChainInner {
 
     fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         self.checkpoint_utxo()?;
-        self.maybe_compact()
+        self.maybe_compact()?;
+        if let StoreState::Persistent(store) = &mut self.store {
+            store.flush_txid()?;
+        }
+        Ok(())
     }
 
     fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
