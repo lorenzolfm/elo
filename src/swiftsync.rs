@@ -1,4 +1,4 @@
-use crate::serialize::{Decode, Encode, read_compact_u64, write_compact_u64};
+use crate::serialize::{CompactSizeReadError, Decode, Encode, read_compact_u64, write_compact_u64};
 use bitcoin_hashes::HashEngine;
 
 const _: () = assert!(usize::BITS >= u32::BITS);
@@ -295,19 +295,21 @@ impl std::fmt::Display for SnapshotError {
 
 impl std::error::Error for SnapshotError {}
 
-fn map_compact_size_elias_fano(error: crate::serialize::Error) -> EliasFanoError {
-    match error {
-        crate::serialize::Error::UnexpectedEnd => EliasFanoError::UnexpectedEnd,
-        crate::serialize::Error::NonCanonicalCompactSize => EliasFanoError::NonCanonicalCompactSize,
-        _ => unreachable!("read_compact_u64 only returns UnexpectedEnd or NonCanonicalCompactSize"),
+impl From<CompactSizeReadError> for EliasFanoError {
+    fn from(error: CompactSizeReadError) -> Self {
+        match error {
+            CompactSizeReadError::UnexpectedEnd => Self::UnexpectedEnd,
+            CompactSizeReadError::NonCanonical => Self::NonCanonicalCompactSize,
+        }
     }
 }
 
-fn map_compact_size_snapshot(error: crate::serialize::Error) -> SnapshotError {
-    match error {
-        crate::serialize::Error::UnexpectedEnd => SnapshotError::UnexpectedEnd,
-        crate::serialize::Error::NonCanonicalCompactSize => SnapshotError::NonCanonicalCompactSize,
-        _ => unreachable!("read_compact_u64 only returns UnexpectedEnd or NonCanonicalCompactSize"),
+impl From<CompactSizeReadError> for SnapshotError {
+    fn from(error: CompactSizeReadError) -> Self {
+        match error {
+            CompactSizeReadError::UnexpectedEnd => Self::UnexpectedEnd,
+            CompactSizeReadError::NonCanonical => Self::NonCanonicalCompactSize,
+        }
     }
 }
 
@@ -519,7 +521,7 @@ impl EliasFano {
     }
 
     pub fn decode(input: &mut &[u8]) -> Result<EliasFano, EliasFanoError> {
-        let count_u64 = read_compact_u64(input).map_err(map_compact_size_elias_fano)?;
+        let count_u64 = read_compact_u64(input)?;
         if count_u64 == 0 {
             return Ok(EliasFano::empty());
         }
@@ -528,7 +530,7 @@ impl EliasFano {
         }
         let count = usize::try_from(count_u64).expect("bounded count fits in usize");
         let count_nz = std::num::NonZeroUsize::new(count).expect("count is nonzero");
-        let max_value = read_compact_u64(input).map_err(map_compact_size_elias_fano)?;
+        let max_value = read_compact_u64(input)?;
         let layout = elias_fano_bit_layouts(count, max_value);
         let low_byte_len = layout.low_bit_count.div_ceil(8);
         let high_byte_len = layout.high_bit_count.div_ceil(8);
@@ -1932,8 +1934,7 @@ impl<'a> SnapshotReader<'a> {
         {
             return Err(SnapshotError::UnsortedOrDuplicateTxid);
         }
-        let group_count_raw =
-            read_compact_u64(&mut self.input).map_err(map_compact_size_snapshot)?;
+        let group_count_raw = read_compact_u64(&mut self.input)?;
         let group_remaining =
             std::num::NonZeroU64::new(group_count_raw).ok_or(SnapshotError::EmptyTxidGroup)?;
         if group_remaining > coins_remaining {
@@ -1950,7 +1951,7 @@ impl<'a> SnapshotReader<'a> {
         coins_remaining: std::num::NonZeroU64,
     ) -> Result<(SnapshotCoin, SnapshotReaderState), SnapshotError> {
         assert!(group_remaining <= coins_remaining);
-        let vout_u64 = read_compact_u64(&mut self.input).map_err(map_compact_size_snapshot)?;
+        let vout_u64 = read_compact_u64(&mut self.input)?;
         let vout = u32::try_from(vout_u64).map_err(|_| SnapshotError::VoutOutOfRange(vout_u64))?;
         if let Some(prev_vout) = last_vout
             && vout_varint_order(vout, prev_vout) != std::cmp::Ordering::Greater
