@@ -1,4 +1,4 @@
-use crate::serialize::{Decode, Encode};
+use crate::serialize::Decode;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
@@ -109,18 +109,24 @@ const TXID_META_SECTOR_MAGIC: [u8; 4] = *b"ELOI";
 struct ChainedSectorLayout {
     magic: [u8; 4],
     entry_count: u32,
-    payload_len: usize,
+    row_size: usize,
 }
 
 impl ChainedSectorLayout {
     const fn new(magic: [u8; 4], entry_count: u32, row_size: usize) -> ChainedSectorLayout {
-        let payload_len = entry_count as usize * row_size;
-        assert!(HEADER_SECTOR_HEADER_SIZE + payload_len <= SECTOR_SIZE - DIGEST_SIZE);
-        ChainedSectorLayout {
+        assert!(entry_count > 0);
+        assert!(row_size > 0);
+        let layout = ChainedSectorLayout {
             magic,
             entry_count,
-            payload_len,
-        }
+            row_size,
+        };
+        assert!(layout.payload_end() <= SECTOR_SIZE - DIGEST_SIZE);
+        layout
+    }
+
+    const fn payload_end(self) -> usize {
+        HEADER_SECTOR_HEADER_SIZE + self.entry_count as usize * self.row_size
     }
 }
 
@@ -2360,90 +2366,82 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
 }
 
-fn encode_tail_sector(tail: &[crate::block::BlockHeader]) -> Sector {
-    assert!(tail.len() < HEADERS_PER_SECTOR);
-    let mut sector = Sector::ZERO;
-    let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
-    for (index, header) in tail.iter().enumerate() {
-        encoded.clear();
-        header.encode(&mut encoded);
-        assert_eq!(encoded.len(), crate::block::BLOCK_HEADER_SIZE);
-        let start = index * crate::block::BLOCK_HEADER_SIZE;
-        sector.0[start..start + crate::block::BLOCK_HEADER_SIZE].copy_from_slice(&encoded);
-    }
-    sector
+trait SectorRow: Sized {
+    const LAYOUT: ChainedSectorLayout;
+    const ROW_SIZE: usize = Self::LAYOUT.row_size;
+    const PER_SECTOR: usize = Self::LAYOUT.entry_count as usize;
+
+    fn encode_row(&self, out: &mut [u8]);
+    fn decode_row(bytes: &[u8]) -> Option<Self>;
 }
 
-fn decode_tail_sector(
-    sector: &Sector,
-    tail_count: usize,
-) -> Option<Vec<crate::block::BlockHeader>> {
-    assert!(tail_count < HEADERS_PER_SECTOR);
-    let used_bytes = tail_count * crate::block::BLOCK_HEADER_SIZE;
-    if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
-        return None;
+impl SectorRow for crate::block::BlockHeader {
+    const LAYOUT: ChainedSectorLayout = HEADER_SECTOR_LAYOUT;
+
+    fn encode_row(&self, out: &mut [u8]) {
+        assert_eq!(out.len(), Self::ROW_SIZE);
+        out.copy_from_slice(&self.to_bytes());
     }
-    let mut headers = Vec::with_capacity(tail_count);
-    let mut slice = &sector.0[..used_bytes];
-    for _ in 0..tail_count {
+
+    fn decode_row(bytes: &[u8]) -> Option<Self> {
+        assert_eq!(bytes.len(), Self::ROW_SIZE);
+        let mut slice = bytes;
         let header = crate::block::BlockHeader::decode(&mut slice).ok()?;
-        headers.push(header);
+        assert!(slice.is_empty());
+        Some(header)
     }
-    assert!(slice.is_empty());
-    assert_eq!(headers.len(), tail_count);
-    Some(headers)
 }
 
-fn encode_block_meta_tail_sector(tail: &[BlockMeta]) -> Sector {
-    assert!(tail.len() < BLOCK_METAS_PER_SECTOR);
-    let mut sector = Sector::ZERO;
-    for (index, meta) in tail.iter().enumerate() {
-        let start = index * BLOCK_META_ROW_SIZE;
-        meta.encode_into(&mut sector.0[start..start + BLOCK_META_ROW_SIZE]);
+impl SectorRow for BlockMeta {
+    const LAYOUT: ChainedSectorLayout = BLOCK_META_SECTOR_LAYOUT;
+
+    fn encode_row(&self, out: &mut [u8]) {
+        self.encode_into(out);
     }
+
+    fn decode_row(bytes: &[u8]) -> Option<Self> {
+        BlockMeta::decode(bytes)
+    }
+}
+
+impl SectorRow for FilterMeta {
+    const LAYOUT: ChainedSectorLayout = FILTER_META_SECTOR_LAYOUT;
+
+    fn encode_row(&self, out: &mut [u8]) {
+        self.encode_into(out);
+    }
+
+    fn decode_row(bytes: &[u8]) -> Option<Self> {
+        FilterMeta::decode(bytes)
+    }
+}
+
+fn encode_tail_sector<T: SectorRow>(tail: &[T]) -> Sector {
+    assert!(tail.len() < T::PER_SECTOR);
+    let mut sector = Sector::ZERO;
+    let used_bytes = tail.len() * T::ROW_SIZE;
+    let mut slots = sector.0[..used_bytes].chunks_exact_mut(T::ROW_SIZE);
+    for (row, slot) in tail.iter().zip(&mut slots) {
+        row.encode_row(slot);
+    }
+    assert!(slots.into_remainder().is_empty());
     sector
 }
 
-fn decode_block_meta_tail_sector(sector: &Sector, tail_count: usize) -> Option<Vec<BlockMeta>> {
-    assert!(tail_count < BLOCK_METAS_PER_SECTOR);
-    let used_bytes = tail_count * BLOCK_META_ROW_SIZE;
+fn decode_tail_sector<T: SectorRow>(sector: &Sector, tail_count: usize) -> Option<Vec<T>> {
+    assert!(tail_count < T::PER_SECTOR);
+    let used_bytes = tail_count * T::ROW_SIZE;
     if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
         return None;
     }
-    let mut metas = Vec::with_capacity(tail_count);
-    for index in 0..tail_count {
-        let start = index * BLOCK_META_ROW_SIZE;
-        let meta = BlockMeta::decode(&sector.0[start..start + BLOCK_META_ROW_SIZE])?;
-        metas.push(meta);
+    let mut rows = Vec::with_capacity(tail_count);
+    let chunks = sector.0[..used_bytes].chunks_exact(T::ROW_SIZE);
+    assert!(chunks.remainder().is_empty());
+    for chunk in chunks {
+        rows.push(T::decode_row(chunk)?);
     }
-    assert_eq!(metas.len(), tail_count);
-    Some(metas)
-}
-
-fn encode_filter_meta_tail_sector(tail: &[FilterMeta]) -> Sector {
-    assert!(tail.len() < FILTER_METAS_PER_SECTOR);
-    let mut sector = Sector::ZERO;
-    for (index, meta) in tail.iter().enumerate() {
-        let start = index * FILTER_META_ROW_SIZE;
-        meta.encode_into(&mut sector.0[start..start + FILTER_META_ROW_SIZE]);
-    }
-    sector
-}
-
-fn decode_filter_meta_tail_sector(sector: &Sector, tail_count: usize) -> Option<Vec<FilterMeta>> {
-    assert!(tail_count < FILTER_METAS_PER_SECTOR);
-    let used_bytes = tail_count * FILTER_META_ROW_SIZE;
-    if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
-        return None;
-    }
-    let mut metas = Vec::with_capacity(tail_count);
-    for index in 0..tail_count {
-        let start = index * FILTER_META_ROW_SIZE;
-        let meta = FilterMeta::decode(&sector.0[start..start + FILTER_META_ROW_SIZE])?;
-        metas.push(meta);
-    }
-    assert_eq!(metas.len(), tail_count);
-    Some(metas)
+    assert_eq!(rows.len(), tail_count);
+    Some(rows)
 }
 
 fn encode_tx_index_height_meta_tail_sector(tail: &[TxIndexHeightMeta]) -> Sector {
@@ -2710,9 +2708,9 @@ fn encode_superblock_common(
     }
     let tail_sector = encode_tail_sector(&superblock.tail);
     let tail_digest = sha256_bytes(tail_sector.as_bytes());
-    let meta_tail_sector = encode_block_meta_tail_sector(&superblock.block_meta_tail);
+    let meta_tail_sector = encode_tail_sector(&superblock.block_meta_tail);
     let meta_tail_digest = sha256_bytes(meta_tail_sector.as_bytes());
-    let filter_meta_tail_sector = encode_filter_meta_tail_sector(&superblock.filter_meta_tail);
+    let filter_meta_tail_sector = encode_tail_sector(&superblock.filter_meta_tail);
     let filter_meta_tail_digest = sha256_bytes(filter_meta_tail_sector.as_bytes());
 
     let mut meta = Sector::ZERO;
@@ -3481,7 +3479,9 @@ fn decode_superblock_inner(
     if sha256_bytes(tail_sector.as_bytes()) != tail_digest {
         return DecodedSuperblock::Corrupt;
     }
-    let Some(tail) = decode_tail_sector(tail_sector, tail_count as usize) else {
+    let Some(tail) =
+        decode_tail_sector::<crate::block::BlockHeader>(tail_sector, tail_count as usize)
+    else {
         return DecodedSuperblock::Corrupt;
     };
     if let Some(last) = tail.last()
@@ -3493,7 +3493,7 @@ fn decode_superblock_inner(
         return DecodedSuperblock::Corrupt;
     }
     let Some(block_meta_tail) =
-        decode_block_meta_tail_sector(meta_tail_sector, meta_tail_count as usize)
+        decode_tail_sector::<BlockMeta>(meta_tail_sector, meta_tail_count as usize)
     else {
         return DecodedSuperblock::Corrupt;
     };
@@ -3501,7 +3501,7 @@ fn decode_superblock_inner(
         return DecodedSuperblock::Corrupt;
     }
     let Some(filter_meta_tail) =
-        decode_filter_meta_tail_sector(filter_meta_tail_sector, filter_meta_tail_count as usize)
+        decode_tail_sector::<FilterMeta>(filter_meta_tail_sector, filter_meta_tail_count as usize)
     else {
         return DecodedSuperblock::Corrupt;
     };
@@ -3822,7 +3822,7 @@ fn encode_chained_sector_versioned(
     sector.0[12..16].copy_from_slice(&layout.entry_count.to_le_bytes());
     sector.0[16..24].copy_from_slice(&sector_index.to_le_bytes());
     sector.0[24..56].copy_from_slice(&prev_sector_digest);
-    let payload_end = HEADER_SECTOR_HEADER_SIZE + layout.payload_len;
+    let payload_end = layout.payload_end();
     write_payload(&mut sector.0[HEADER_SECTOR_HEADER_SIZE..payload_end]);
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     let digest = sha256_bytes(&sector.0[..body_end]);
@@ -3878,7 +3878,7 @@ fn decode_chained_sector_versioned(
     if prev_digest != expected_prev_digest {
         return None;
     }
-    let payload_end = HEADER_SECTOR_HEADER_SIZE + layout.payload_len;
+    let payload_end = layout.payload_end();
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     if !sector.0[56..HEADER_SECTOR_HEADER_SIZE]
         .iter()
@@ -3899,204 +3899,68 @@ fn decode_chained_sector_versioned(
     ))
 }
 
-#[cfg(any(test, fuzzing))]
-fn decode_header_sector(
-    network: crate::chainparams::Network,
-    expected_sector_index: u64,
-    expected_prev_digest: [u8; DIGEST_SIZE],
-    sector: &Sector,
-    out_headers: &mut Vec<crate::block::BlockHeader>,
-) -> Option<[u8; DIGEST_SIZE]> {
-    decode_header_sector_versioned(
-        FormatVersion::V5,
-        network,
-        expected_sector_index,
-        expected_prev_digest,
-        sector,
-        out_headers,
-    )
-}
-
-fn decode_header_sector_versioned(
-    expected_version: FormatVersion,
-    network: crate::chainparams::Network,
-    expected_sector_index: u64,
-    expected_prev_digest: [u8; DIGEST_SIZE],
-    sector: &Sector,
-    out_headers: &mut Vec<crate::block::BlockHeader>,
-) -> Option<[u8; DIGEST_SIZE]> {
-    let (mut slice, stored_digest) = decode_chained_sector_versioned(
-        expected_version,
-        HEADER_SECTOR_LAYOUT,
-        network,
-        expected_sector_index,
-        expected_prev_digest,
-        sector,
-    )?;
-    for _ in 0..HEADERS_PER_SECTOR {
-        let header = crate::block::BlockHeader::decode(&mut slice).ok()?;
-        out_headers.push(header);
-    }
-    assert!(slice.is_empty());
-    Some(stored_digest)
-}
-
-fn encode_header_sector(
+fn encode_chained_rows<T: SectorRow>(
     network: crate::chainparams::Network,
     sector_index: u64,
     prev_sector_digest: [u8; DIGEST_SIZE],
-    headers: &[crate::block::BlockHeader],
+    rows: &[T],
 ) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(headers.len(), HEADERS_PER_SECTOR);
+    assert_eq!(rows.len(), T::PER_SECTOR);
     encode_chained_sector(
-        HEADER_SECTOR_LAYOUT,
+        T::LAYOUT,
         network,
         sector_index,
         prev_sector_digest,
         |payload| {
-            let (slots, remainder) = payload.as_chunks_mut::<{ crate::block::BLOCK_HEADER_SIZE }>();
-            assert!(remainder.is_empty());
-            assert_eq!(slots.len(), headers.len());
-            let mut encoded = Vec::with_capacity(crate::block::BLOCK_HEADER_SIZE);
-            for (header, slot) in headers.iter().zip(slots) {
-                encoded.clear();
-                header.encode(&mut encoded);
-                assert_eq!(encoded.len(), crate::block::BLOCK_HEADER_SIZE);
-                slot.copy_from_slice(&encoded);
+            let mut slots = payload.chunks_exact_mut(T::ROW_SIZE);
+            assert_eq!(slots.len(), rows.len());
+            for (row, slot) in rows.iter().zip(&mut slots) {
+                row.encode_row(slot);
             }
-        },
-    )
-}
-
-fn encode_block_meta_sector(
-    network: crate::chainparams::Network,
-    sector_index: u64,
-    prev_sector_digest: [u8; DIGEST_SIZE],
-    metas: &[BlockMeta],
-) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(metas.len(), BLOCK_METAS_PER_SECTOR);
-    encode_chained_sector(
-        BLOCK_META_SECTOR_LAYOUT,
-        network,
-        sector_index,
-        prev_sector_digest,
-        |payload| {
-            let (slots, remainder) = payload.as_chunks_mut::<BLOCK_META_ROW_SIZE>();
-            assert!(remainder.is_empty());
-            assert_eq!(slots.len(), metas.len());
-            for (meta, slot) in metas.iter().zip(slots) {
-                meta.encode_into(slot);
-            }
+            assert!(slots.into_remainder().is_empty());
         },
     )
 }
 
 #[cfg(any(test, fuzzing))]
-fn decode_block_meta_sector(
+fn decode_chained_rows<T: SectorRow>(
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &Sector,
-    out_metas: &mut Vec<BlockMeta>,
+    out_rows: &mut Vec<T>,
 ) -> Option<[u8; DIGEST_SIZE]> {
-    decode_block_meta_sector_versioned(
+    decode_chained_rows_versioned(
         FormatVersion::V5,
         network,
         expected_sector_index,
         expected_prev_digest,
         sector,
-        out_metas,
+        out_rows,
     )
 }
 
-fn decode_block_meta_sector_versioned(
+fn decode_chained_rows_versioned<T: SectorRow>(
     expected_version: FormatVersion,
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &Sector,
-    out_metas: &mut Vec<BlockMeta>,
+    out_rows: &mut Vec<T>,
 ) -> Option<[u8; DIGEST_SIZE]> {
     let (payload, stored_digest) = decode_chained_sector_versioned(
         expected_version,
-        BLOCK_META_SECTOR_LAYOUT,
+        T::LAYOUT,
         network,
         expected_sector_index,
         expected_prev_digest,
         sector,
     )?;
-    let (rows, remainder) = payload.as_chunks::<BLOCK_META_ROW_SIZE>();
-    assert!(remainder.is_empty());
-    assert_eq!(rows.len(), BLOCK_METAS_PER_SECTOR);
+    let rows = payload.chunks_exact(T::ROW_SIZE);
+    assert!(rows.remainder().is_empty());
+    assert_eq!(rows.len(), T::PER_SECTOR);
     for row in rows {
-        let meta = BlockMeta::decode(row)?;
-        out_metas.push(meta);
-    }
-    Some(stored_digest)
-}
-
-fn encode_filter_meta_sector(
-    network: crate::chainparams::Network,
-    sector_index: u64,
-    prev_sector_digest: [u8; DIGEST_SIZE],
-    metas: &[FilterMeta],
-) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(metas.len(), FILTER_METAS_PER_SECTOR);
-    encode_chained_sector(
-        FILTER_META_SECTOR_LAYOUT,
-        network,
-        sector_index,
-        prev_sector_digest,
-        |payload| {
-            let (slots, remainder) = payload.as_chunks_mut::<FILTER_META_ROW_SIZE>();
-            assert!(remainder.is_empty());
-            assert_eq!(slots.len(), metas.len());
-            for (meta, slot) in metas.iter().zip(slots) {
-                meta.encode_into(slot);
-            }
-        },
-    )
-}
-
-fn decode_filter_meta_sector(
-    network: crate::chainparams::Network,
-    expected_sector_index: u64,
-    expected_prev_digest: [u8; DIGEST_SIZE],
-    sector: &Sector,
-    out_metas: &mut Vec<FilterMeta>,
-) -> Option<[u8; DIGEST_SIZE]> {
-    decode_filter_meta_sector_versioned(
-        FormatVersion::V5,
-        network,
-        expected_sector_index,
-        expected_prev_digest,
-        sector,
-        out_metas,
-    )
-}
-
-fn decode_filter_meta_sector_versioned(
-    expected_version: FormatVersion,
-    network: crate::chainparams::Network,
-    expected_sector_index: u64,
-    expected_prev_digest: [u8; DIGEST_SIZE],
-    sector: &Sector,
-    out_metas: &mut Vec<FilterMeta>,
-) -> Option<[u8; DIGEST_SIZE]> {
-    let (payload, stored_digest) = decode_chained_sector_versioned(
-        expected_version,
-        FILTER_META_SECTOR_LAYOUT,
-        network,
-        expected_sector_index,
-        expected_prev_digest,
-        sector,
-    )?;
-    let (rows, remainder) = payload.as_chunks::<FILTER_META_ROW_SIZE>();
-    assert!(remainder.is_empty());
-    assert_eq!(rows.len(), FILTER_METAS_PER_SECTOR);
-    for row in rows {
-        let meta = FilterMeta::decode(row)?;
-        out_metas.push(meta);
+        out_rows.push(T::decode_row(row)?);
     }
     Some(stored_digest)
 }
@@ -4777,43 +4641,69 @@ pub(crate) enum V3MigrationOutcome {
     ResetBlocks,
 }
 
-fn read_block_meta_sector_versioned(
+trait MetaSectorRow: SectorRow {
+    const FILE: FileId;
+
+    fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]];
+}
+
+impl MetaSectorRow for BlockMeta {
+    const FILE: FileId = FileId::BlockMeta;
+
+    fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]] {
+        let digests = &store.block_meta_sector_digests;
+        assert_eq!(digests.len() as u64, store.blocks.meta_full_sectors);
+        digests
+    }
+}
+
+impl MetaSectorRow for FilterMeta {
+    const FILE: FileId = FileId::FilterMeta;
+
+    fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]] {
+        let digests = &store.filter_meta_sector_digests;
+        assert_eq!(digests.len() as u64, store.filters.meta_full_sectors());
+        digests
+    }
+}
+
+fn read_verified_sector_versioned<T: MetaSectorRow>(
     format_version: FormatVersion,
     storage: &dyn Storage,
     network: crate::chainparams::Network,
-    meta_full_sectors: u64,
     digests: &[[u8; DIGEST_SIZE]],
-    sector_index: u64,
-) -> Result<Vec<BlockMeta>, ReadBlockError> {
-    assert!(sector_index < meta_full_sectors);
+    sector_index: usize,
+) -> Result<Vec<T>, ReadBlockError> {
+    assert!(sector_index < digests.len());
     let prev_digest = if sector_index == 0 {
         [0; DIGEST_SIZE]
     } else {
-        digests[(sector_index - 1) as usize]
+        digests[sector_index - 1]
     };
+    let sector_index_u64 = sector_index as u64;
     let mut buf = [Sector::ZERO; 1];
-    match storage.read_sectors(FileId::BlockMeta, sector_index, &mut buf) {
+    match storage.read_sectors(T::FILE, sector_index_u64, &mut buf) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
             return Err(ReadBlockError::Corrupt);
         }
         Err(error) => return Err(ReadBlockError::Io(error)),
     }
-    let mut metas = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
-    let Some(digest) = decode_block_meta_sector_versioned(
+    let mut rows = Vec::with_capacity(T::PER_SECTOR);
+    let Some(digest) = decode_chained_rows_versioned(
         format_version,
         network,
-        sector_index,
+        sector_index_u64,
         prev_digest,
         &buf[0],
-        &mut metas,
+        &mut rows,
     ) else {
         return Err(ReadBlockError::Corrupt);
     };
-    if digest != digests[sector_index as usize] {
+    if digest != digests[sector_index] {
         return Err(ReadBlockError::Corrupt);
     }
-    Ok(metas)
+    Ok(rows)
 }
 
 #[derive(Debug)]
@@ -4838,12 +4728,15 @@ impl LegacyV3Store {
         self.storage.as_mut()
     }
 
-    fn read_meta_sector(&self, sector_index: u64) -> Result<Vec<BlockMeta>, ReadBlockError> {
-        read_block_meta_sector_versioned(
+    fn read_meta_sector(&self, sector_index: usize) -> Result<Vec<BlockMeta>, ReadBlockError> {
+        assert_eq!(
+            self.block_meta_sector_digests.len() as u64,
+            self.active.blocks.meta_full_sectors
+        );
+        read_verified_sector_versioned(
             FormatVersion::V3,
             self.storage.as_ref(),
             self.network,
-            self.active.blocks.meta_full_sectors,
             &self.block_meta_sector_digests,
             sector_index,
         )
@@ -4856,7 +4749,7 @@ impl LegacyV3Store {
         if index >= full_count {
             return Ok(self.active.block_meta_tail[index - full_count]);
         }
-        let sector_index = (index / BLOCK_METAS_PER_SECTOR) as u64;
+        let sector_index = index / BLOCK_METAS_PER_SECTOR;
         let slot = index % BLOCK_METAS_PER_SECTOR;
         let metas = self.read_meta_sector(sector_index)?;
         Ok(metas[slot])
@@ -5279,7 +5172,7 @@ fn load_verified_store_files(
         FileId::Headers,
         active.full_sectors,
         |sector_index, sector| {
-            let Some(digest) = decode_header_sector_versioned(
+            let Some(digest) = decode_chained_rows_versioned(
                 format_version,
                 network,
                 sector_index,
@@ -5331,7 +5224,7 @@ fn load_verified_store_files(
         active.blocks.meta_full_sectors,
         |sector_index, sector| {
             scratch_metas.clear();
-            let Some(digest) = decode_block_meta_sector_versioned(
+            let Some(digest) = decode_chained_rows_versioned(
                 format_version,
                 network,
                 sector_index,
@@ -5417,7 +5310,7 @@ fn load_verified_store_files(
         active_filter_meta_full_sectors,
         |sector_index, sector| {
             scratch_filter_metas.clear();
-            let Some(digest) = decode_filter_meta_sector_versioned(
+            let Some(digest) = decode_chained_rows_versioned(
                 format_version,
                 network,
                 sector_index,
@@ -6204,7 +6097,7 @@ impl HeaderStore {
                 *header = header_at(base_height + slot);
             }
             let (sector, digest) =
-                encode_header_sector(self.network, sector_index, prev_digest, &batch);
+                encode_chained_rows(self.network, sector_index, prev_digest, &batch);
             new_sectors.push(sector);
             new_digests.push(digest);
             prev_digest = digest;
@@ -6688,7 +6581,7 @@ impl HeaderStore {
         for chunk_index in 0..new_full_count {
             let start = chunk_index * BLOCK_METAS_PER_SECTOR;
             let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_block_meta_sector(
+            let (sector, digest) = encode_chained_rows(
                 self.network,
                 sector_index,
                 prev_digest,
@@ -7080,7 +6973,7 @@ impl HeaderStore {
         for chunk_index in 0..new_full_count {
             let start = chunk_index * BLOCK_METAS_PER_SECTOR;
             let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_block_meta_sector(
+            let (sector, digest) = encode_chained_rows(
                 self.network,
                 sector_index,
                 prev_digest,
@@ -7184,9 +7077,9 @@ impl HeaderStore {
         if index >= full_count {
             return Ok(self.block_meta_tail[index - full_count]);
         }
-        let sector_index = (index / BLOCK_METAS_PER_SECTOR) as u64;
+        let sector_index = index / BLOCK_METAS_PER_SECTOR;
         let slot = index % BLOCK_METAS_PER_SECTOR;
-        let metas = self.read_meta_sector(sector_index)?;
+        let metas = self.read_verified_sector::<BlockMeta>(sector_index)?;
         Ok(metas[slot])
     }
 
@@ -7205,8 +7098,7 @@ impl HeaderStore {
         let from_full_sectors = committed_wanted.min(full_count);
         let sectors_needed = from_full_sectors.div_ceil(BLOCK_METAS_PER_SECTOR);
         for sector_index in 0..sectors_needed {
-            let sector_index_u64 = u64::try_from(sector_index).expect("usize fits in u64");
-            let metas = self.read_meta_sector(sector_index_u64)?;
+            let metas = self.read_verified_sector::<BlockMeta>(sector_index)?;
             let remaining = from_full_sectors - ranges.len();
             let take = remaining.min(metas.len());
             for meta in &metas[..take] {
@@ -7228,13 +7120,15 @@ impl HeaderStore {
         Ok(ranges)
     }
 
-    fn read_meta_sector(&self, sector_index: u64) -> Result<Vec<BlockMeta>, ReadBlockError> {
-        read_block_meta_sector_versioned(
+    fn read_verified_sector<T: MetaSectorRow>(
+        &self,
+        sector_index: usize,
+    ) -> Result<Vec<T>, ReadBlockError> {
+        read_verified_sector_versioned(
             FormatVersion::V5,
             self.storage.as_ref(),
             self.network,
-            self.blocks.meta_full_sectors,
-            &self.block_meta_sector_digests,
+            T::digests(self),
             sector_index,
         )
     }
@@ -7413,14 +7307,15 @@ impl HeaderStore {
                 ));
             }
         };
-        let new_meta_full_sectors = (target_height / BLOCK_METAS_PER_SECTOR) as u64;
+        let new_meta_full_sectors_usize = target_height / BLOCK_METAS_PER_SECTOR;
+        let new_meta_full_sectors = new_meta_full_sectors_usize as u64;
         let new_meta_tail_count = target_height % BLOCK_METAS_PER_SECTOR;
         let new_meta_tail = if new_meta_tail_count == 0 {
             Vec::new()
         } else if new_meta_full_sectors == self.blocks.meta_full_sectors {
             self.block_meta_tail[..new_meta_tail_count].to_vec()
         } else {
-            let metas = match self.read_meta_sector(new_meta_full_sectors) {
+            let metas = match self.read_verified_sector::<BlockMeta>(new_meta_full_sectors_usize) {
                 Ok(metas) => metas,
                 Err(ReadBlockError::Io(error)) => return Err(error),
                 Err(ReadBlockError::Corrupt) => {
@@ -7522,46 +7417,8 @@ impl HeaderStore {
         }
         let sector_index = height / FILTER_METAS_PER_SECTOR;
         let slot = height % FILTER_METAS_PER_SECTOR;
-        let metas = self.read_filter_meta_sector(sector_index)?;
+        let metas = self.read_verified_sector::<FilterMeta>(sector_index)?;
         Ok(metas[slot])
-    }
-
-    fn read_filter_meta_sector(
-        &self,
-        sector_index: usize,
-    ) -> Result<Vec<FilterMeta>, ReadBlockError> {
-        assert!(sector_index < self.filter_meta_sector_digests.len());
-        let prev_digest = if sector_index == 0 {
-            [0; DIGEST_SIZE]
-        } else {
-            self.filter_meta_sector_digests[sector_index - 1]
-        };
-        let sector_index_u64 = sector_index as u64;
-        let mut buf = [Sector::ZERO; 1];
-        match self
-            .storage
-            .read_sectors(FileId::FilterMeta, sector_index_u64, &mut buf)
-        {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(ReadBlockError::Corrupt);
-            }
-            Err(error) => return Err(ReadBlockError::Io(error)),
-        }
-        let mut metas = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
-        let Some(digest) = decode_filter_meta_sector(
-            self.network,
-            sector_index_u64,
-            prev_digest,
-            &buf[0],
-            &mut metas,
-        ) else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if digest != self.filter_meta_sector_digests[sector_index] {
-            return Err(ReadBlockError::Corrupt);
-        }
-        Ok(metas)
     }
 
     pub(crate) fn read_filter_payload(&self, meta: &FilterMeta) -> Result<Vec<u8>, ReadBlockError> {
@@ -7681,7 +7538,7 @@ impl HeaderStore {
         for chunk_index in 0..new_full_count {
             let start = chunk_index * FILTER_METAS_PER_SECTOR;
             let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_filter_meta_sector(
+            let (sector, digest) = encode_chained_rows(
                 self.network,
                 sector_index,
                 prev_digest,
@@ -7831,7 +7688,7 @@ impl HeaderStore {
         } else if new_meta_full_sectors == self.filters.meta_full_sectors() {
             self.filter_meta_tail[..new_meta_tail_count].to_vec()
         } else {
-            let metas = match self.read_filter_meta_sector(new_meta_full_sectors_usize) {
+            let metas = match self.read_verified_sector::<FilterMeta>(new_meta_full_sectors_usize) {
                 Ok(metas) => metas,
                 Err(ReadBlockError::Io(error)) => return Err(error),
                 Err(ReadBlockError::Corrupt) => {
@@ -9476,7 +9333,7 @@ fn verify_reorg_chunk_versioned(
     assert!(chunk.len() <= REORG_REPLAY_CHUNK_SECTORS_MAX);
     for (index, sector) in chunk.iter().enumerate() {
         scratch_headers.clear();
-        let digest = decode_header_sector_versioned(
+        let digest = decode_chained_rows_versioned(
             format_version,
             network,
             chunk_start_sector + index as u64,
@@ -9652,7 +9509,7 @@ fn stage_migrated_header_sectors(
     expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    let mut scratch = Vec::with_capacity(HEADERS_PER_SECTOR);
+    let mut scratch: Vec<crate::block::BlockHeader> = Vec::with_capacity(HEADERS_PER_SECTOR);
     stage_migrated_chained_sectors(
         storage,
         FileId::Headers,
@@ -9662,7 +9519,7 @@ fn stage_migrated_header_sectors(
         CorruptReason::HeaderSector,
         |sector_index, source_prev, v5_prev, sector| {
             scratch.clear();
-            let source_digest = decode_header_sector_versioned(
+            let source_digest = decode_chained_rows_versioned(
                 source_version.as_format_version(),
                 network,
                 sector_index,
@@ -9671,7 +9528,7 @@ fn stage_migrated_header_sectors(
                 &mut scratch,
             )?;
             let (encoded, v5_digest) =
-                encode_header_sector(network, sector_index, v5_prev, &scratch);
+                encode_chained_rows(network, sector_index, v5_prev, &scratch);
             Some((source_digest, encoded, v5_digest))
         },
     )
@@ -9685,7 +9542,7 @@ fn stage_migrated_block_meta_sectors(
     expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    let mut scratch = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
+    let mut scratch: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
     stage_migrated_chained_sectors(
         storage,
         FileId::BlockMeta,
@@ -9695,7 +9552,7 @@ fn stage_migrated_block_meta_sectors(
         CorruptReason::BlockMetaSector,
         |sector_index, source_prev, v5_prev, sector| {
             scratch.clear();
-            let source_digest = decode_block_meta_sector_versioned(
+            let source_digest = decode_chained_rows_versioned(
                 source_version.as_format_version(),
                 network,
                 sector_index,
@@ -9704,7 +9561,7 @@ fn stage_migrated_block_meta_sectors(
                 &mut scratch,
             )?;
             let (encoded, v5_digest) =
-                encode_block_meta_sector(network, sector_index, v5_prev, &scratch);
+                encode_chained_rows(network, sector_index, v5_prev, &scratch);
             Some((source_digest, encoded, v5_digest))
         },
     )
@@ -9718,7 +9575,7 @@ fn stage_migrated_filter_meta_sectors(
     expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    let mut scratch = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
+    let mut scratch: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
     stage_migrated_chained_sectors(
         storage,
         FileId::FilterMeta,
@@ -9728,7 +9585,7 @@ fn stage_migrated_filter_meta_sectors(
         CorruptReason::FilterMetaSector,
         |sector_index, source_prev, v5_prev, sector| {
             scratch.clear();
-            let source_digest = decode_filter_meta_sector_versioned(
+            let source_digest = decode_chained_rows_versioned(
                 source_version.as_format_version(),
                 network,
                 sector_index,
@@ -9737,7 +9594,7 @@ fn stage_migrated_filter_meta_sectors(
                 &mut scratch,
             )?;
             let (encoded, v5_digest) =
-                encode_filter_meta_sector(network, sector_index, v5_prev, &scratch);
+                encode_chained_rows(network, sector_index, v5_prev, &scratch);
             Some((source_digest, encoded, v5_digest))
         },
     )
@@ -9854,9 +9711,10 @@ fn replay_pending_migration_versioned(
 
     let buffer_sectors = reorg_replay_chunk_sectors(total_staged_sectors);
     let mut chunk = vec![Sector::ZERO; buffer_sectors];
-    let mut scratch_headers = Vec::with_capacity(HEADERS_PER_SECTOR);
-    let mut scratch_block_metas = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
-    let mut scratch_filter_metas = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
+    let mut scratch_headers: Vec<crate::block::BlockHeader> =
+        Vec::with_capacity(HEADERS_PER_SECTOR);
+    let mut scratch_block_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
+    let mut scratch_filter_metas: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
 
     verify_migration_stream(
         storage,
@@ -9866,7 +9724,7 @@ fn replay_pending_migration_versioned(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_headers.clear();
-            decode_header_sector_versioned(
+            decode_chained_rows_versioned(
                 target_version,
                 network,
                 sector_index,
@@ -9884,7 +9742,7 @@ fn replay_pending_migration_versioned(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_block_metas.clear();
-            decode_block_meta_sector_versioned(
+            decode_chained_rows_versioned(
                 target_version,
                 network,
                 sector_index,
@@ -9902,7 +9760,7 @@ fn replay_pending_migration_versioned(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_filter_metas.clear();
-            decode_filter_meta_sector_versioned(
+            decode_chained_rows_versioned(
                 target_version,
                 network,
                 sector_index,
@@ -9922,7 +9780,7 @@ fn replay_pending_migration_versioned(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_headers.clear();
-            decode_header_sector_versioned(
+            decode_chained_rows_versioned(
                 target_version,
                 network,
                 sector_index,
@@ -9941,7 +9799,7 @@ fn replay_pending_migration_versioned(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_block_metas.clear();
-            decode_block_meta_sector_versioned(
+            decode_chained_rows_versioned(
                 target_version,
                 network,
                 sector_index,
@@ -9960,7 +9818,7 @@ fn replay_pending_migration_versioned(
         &mut chunk,
         |sector_index, prev_digest, sector| {
             scratch_filter_metas.clear();
-            decode_filter_meta_sector_versioned(
+            decode_chained_rows_versioned(
                 target_version,
                 network,
                 sector_index,
@@ -10866,7 +10724,9 @@ pub(crate) mod fuzz {
             (data.len() / crate::block::BLOCK_HEADER_SIZE).min(super::HEADERS_PER_SECTOR - 1),
         ];
         for tail_count in header_counts {
-            if let Some(headers) = super::decode_tail_sector(&sector, tail_count) {
+            if let Some(headers) =
+                super::decode_tail_sector::<crate::block::BlockHeader>(&sector, tail_count)
+            {
                 assert_eq!(headers.len(), tail_count);
                 assert_eq!(super::encode_tail_sector(&headers), sector);
             }
@@ -10876,9 +10736,11 @@ pub(crate) mod fuzz {
             (data.len() / super::BLOCK_META_ROW_SIZE).min(super::BLOCK_METAS_PER_SECTOR - 1),
         ];
         for meta_tail_count in meta_counts {
-            if let Some(metas) = super::decode_block_meta_tail_sector(&sector, meta_tail_count) {
+            if let Some(metas) =
+                super::decode_tail_sector::<super::BlockMeta>(&sector, meta_tail_count)
+            {
                 assert_eq!(metas.len(), meta_tail_count);
-                assert_eq!(super::encode_block_meta_tail_sector(&metas), sector);
+                assert_eq!(super::encode_tail_sector(&metas), sector);
             }
         }
         let filter_counts = [
@@ -10886,9 +10748,11 @@ pub(crate) mod fuzz {
             (data.len() / super::FILTER_META_ROW_SIZE).min(super::FILTER_METAS_PER_SECTOR - 1),
         ];
         for filter_tail_count in filter_counts {
-            if let Some(metas) = super::decode_filter_meta_tail_sector(&sector, filter_tail_count) {
+            if let Some(metas) =
+                super::decode_tail_sector::<super::FilterMeta>(&sector, filter_tail_count)
+            {
                 assert_eq!(metas.len(), filter_tail_count);
-                assert_eq!(super::encode_filter_meta_tail_sector(&metas), sector);
+                assert_eq!(super::encode_tail_sector(&metas), sector);
             }
         }
         let tx_meta_counts = [
@@ -10932,30 +10796,32 @@ pub(crate) mod fuzz {
             super::read_array::<{ super::DIGEST_SIZE }>(&sector.0[24..56])
         };
 
-        let mut headers = Vec::with_capacity(super::HEADERS_PER_SECTOR);
+        let mut headers =
+            Vec::<crate::block::BlockHeader>::with_capacity(super::HEADERS_PER_SECTOR);
         if let Some(digest) =
-            super::decode_header_sector(network, sector_index, prev_digest, sector, &mut headers)
+            super::decode_chained_rows(network, sector_index, prev_digest, sector, &mut headers)
         {
             assert_eq!(headers.len(), super::HEADERS_PER_SECTOR);
             let (reencoded, reencoded_digest) =
-                super::encode_header_sector(network, sector_index, prev_digest, &headers);
+                super::encode_chained_rows(network, sector_index, prev_digest, &headers);
             assert_eq!(reencoded, *sector);
             assert_eq!(reencoded_digest, digest);
         }
 
-        let mut metas = Vec::with_capacity(super::BLOCK_METAS_PER_SECTOR);
+        let mut metas = Vec::<super::BlockMeta>::with_capacity(super::BLOCK_METAS_PER_SECTOR);
         if let Some(digest) =
-            super::decode_block_meta_sector(network, sector_index, prev_digest, sector, &mut metas)
+            super::decode_chained_rows(network, sector_index, prev_digest, sector, &mut metas)
         {
             assert_eq!(metas.len(), super::BLOCK_METAS_PER_SECTOR);
             let (reencoded, reencoded_digest) =
-                super::encode_block_meta_sector(network, sector_index, prev_digest, &metas);
+                super::encode_chained_rows(network, sector_index, prev_digest, &metas);
             assert_eq!(reencoded, *sector);
             assert_eq!(reencoded_digest, digest);
         }
 
-        let mut filter_metas = Vec::with_capacity(super::FILTER_METAS_PER_SECTOR);
-        if let Some(digest) = super::decode_filter_meta_sector(
+        let mut filter_metas =
+            Vec::<super::FilterMeta>::with_capacity(super::FILTER_METAS_PER_SECTOR);
+        if let Some(digest) = super::decode_chained_rows(
             network,
             sector_index,
             prev_digest,
@@ -10964,7 +10830,7 @@ pub(crate) mod fuzz {
         ) {
             assert_eq!(filter_metas.len(), super::FILTER_METAS_PER_SECTOR);
             let (reencoded, reencoded_digest) =
-                super::encode_filter_meta_sector(network, sector_index, prev_digest, &filter_metas);
+                super::encode_chained_rows(network, sector_index, prev_digest, &filter_metas);
             assert_eq!(reencoded, *sector);
             assert_eq!(reencoded_digest, digest);
         }
@@ -11778,9 +11644,8 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let headers = regtest_chain_headers(105);
         let work = work_of_chain(network, &headers);
-        let (sector0, digest0) = super::encode_header_sector(network, 0, [0; 32], &headers[..50]);
-        let (sector1, digest1) =
-            super::encode_header_sector(network, 1, digest0, &headers[50..100]);
+        let (sector0, digest0) = super::encode_chained_rows(network, 0, [0; 32], &headers[..50]);
+        let (sector1, digest1) = super::encode_chained_rows(network, 1, digest0, &headers[50..100]);
 
         let valid_meta_row = super::BlockMeta {
             blk_segment: 0,
@@ -11797,9 +11662,8 @@ mod tests {
             undo_digest: [0x22; 32],
         };
         let meta_rows = vec![valid_meta_row; super::BLOCK_METAS_PER_SECTOR];
-        let (msector0, mdigest0) = super::encode_block_meta_sector(network, 0, [0; 32], &meta_rows);
-        let (msector1, mdigest1) =
-            super::encode_block_meta_sector(network, 1, mdigest0, &meta_rows);
+        let (msector0, mdigest0) = super::encode_chained_rows(network, 0, [0; 32], &meta_rows);
+        let (msector1, mdigest1) = super::encode_chained_rows(network, 1, mdigest0, &meta_rows);
 
         let valid_sb = super::Superblock {
             state: super::SuperblockState::Clean {
@@ -12164,13 +12028,13 @@ mod tests {
         bad_row_pad[112] = 1;
         assert_eq!(super::BlockMeta::decode(&bad_row_pad), None);
 
-        let mut out = Vec::new();
+        let mut out = Vec::<crate::block::BlockHeader>::new();
         assert_eq!(
-            super::decode_header_sector(network, 0, [0; 32], &sector0, &mut out),
+            super::decode_chained_rows(network, 0, [0; 32], &sector0, &mut out),
             Some(digest0)
         );
         assert_eq!(
-            super::decode_header_sector(network, 1, digest0, &sector1, &mut out),
+            super::decode_chained_rows(network, 1, digest0, &sector1, &mut out),
             Some(digest1)
         );
         for mutate in [
@@ -12196,18 +12060,18 @@ mod tests {
             let mut bad_hdr = sector1;
             mutate(&mut bad_hdr.0);
             assert_eq!(
-                super::decode_header_sector(network, 1, digest0, &bad_hdr, &mut out),
+                super::decode_chained_rows(network, 1, digest0, &bad_hdr, &mut out),
                 None
             );
         }
 
-        let mut mout = Vec::new();
+        let mut mout = Vec::<super::BlockMeta>::new();
         assert_eq!(
-            super::decode_block_meta_sector(network, 0, [0; 32], &msector0, &mut mout),
+            super::decode_chained_rows(network, 0, [0; 32], &msector0, &mut mout),
             Some(mdigest0)
         );
         assert_eq!(
-            super::decode_block_meta_sector(network, 1, mdigest0, &msector1, &mut mout),
+            super::decode_chained_rows(network, 1, mdigest0, &msector1, &mut mout),
             Some(mdigest1)
         );
         for mutate in [
@@ -12246,7 +12110,7 @@ mod tests {
             let mut bad_m = msector1;
             mutate(&mut bad_m.0);
             assert_eq!(
-                super::decode_block_meta_sector(network, 1, mdigest0, &bad_m, &mut mout),
+                super::decode_chained_rows(network, 1, mdigest0, &bad_m, &mut mout),
                 None
             );
         }
@@ -13748,7 +13612,7 @@ mod tests {
         let shared = super::test_support::SharedSimStorage::new(disk.clone());
         let mut storage: Box<dyn super::Storage> = Box::new(shared.clone());
 
-        let (sector0, sector0_digest) = super::encode_header_sector(
+        let (sector0, sector0_digest) = super::encode_chained_rows(
             network,
             0,
             [0; super::DIGEST_SIZE],
@@ -13771,7 +13635,7 @@ mod tests {
             if offset + 1 == staged_sectors {
                 penultimate_digest = prev_digest;
             }
-            let (sector, digest) = super::encode_header_sector(
+            let (sector, digest) = super::encode_chained_rows(
                 network,
                 sector_index as u64,
                 prev_digest,
@@ -13835,7 +13699,7 @@ mod tests {
             ..total_full_sectors * super::HEADERS_PER_SECTOR]
             .to_vec();
         forged_last_headers[0].nonce ^= 1;
-        let (forged_last_sector, forged_last_digest) = super::encode_header_sector(
+        let (forged_last_sector, forged_last_digest) = super::encode_chained_rows(
             network,
             (total_full_sectors - 1) as u64,
             penultimate_digest,
@@ -13932,7 +13796,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let headers = regtest_chain_headers(49);
         let work = work_of_chain(network, &headers);
-        let (sector0, digest0) = super::encode_header_sector(network, 0, [0; 32], &headers);
+        let (sector0, digest0) = super::encode_chained_rows(network, 0, [0; 32], &headers);
 
         let pending_near_max = super::Superblock {
             state: super::SuperblockState::Pending(super::PendingReorg {
@@ -14760,15 +14624,15 @@ mod tests {
         assert_eq!(super::FilterMeta::decode(&row_bytes), Some(max_row));
 
         let rows = vec![valid_row; super::FILTER_METAS_PER_SECTOR];
-        let (fsector0, fdigest0) = super::encode_filter_meta_sector(network, 0, [0; 32], &rows);
-        let (fsector1, fdigest1) = super::encode_filter_meta_sector(network, 1, fdigest0, &rows);
-        let mut fout = Vec::new();
+        let (fsector0, fdigest0) = super::encode_chained_rows(network, 0, [0; 32], &rows);
+        let (fsector1, fdigest1) = super::encode_chained_rows(network, 1, fdigest0, &rows);
+        let mut fout = Vec::<super::FilterMeta>::new();
         assert_eq!(
-            super::decode_filter_meta_sector(network, 0, [0; 32], &fsector0, &mut fout),
+            super::decode_chained_rows(network, 0, [0; 32], &fsector0, &mut fout),
             Some(fdigest0)
         );
         assert_eq!(
-            super::decode_filter_meta_sector(network, 1, fdigest0, &fsector1, &mut fout),
+            super::decode_chained_rows(network, 1, fdigest0, &fsector1, &mut fout),
             Some(fdigest1)
         );
         for mutate in [
@@ -14812,7 +14676,7 @@ mod tests {
             let mut bad = fsector1;
             mutate(&mut bad.0);
             assert_eq!(
-                super::decode_filter_meta_sector(network, 1, fdigest0, &bad, &mut fout),
+                super::decode_chained_rows(network, 1, fdigest0, &bad, &mut fout),
                 None
             );
         }
@@ -14878,7 +14742,7 @@ mod tests {
         check_corrupt(bad, ftail);
 
         let make_filter_count_meta = |count: u64, tail_rows: &[super::FilterMeta]| {
-            let ftail_sector = super::encode_filter_meta_tail_sector(tail_rows);
+            let ftail_sector = super::encode_tail_sector(tail_rows);
             let ftail_digest = super::sha256_bytes(ftail_sector.as_bytes());
             let mut m = meta;
             m.0[344..352].copy_from_slice(&count.to_le_bytes());
@@ -17084,7 +16948,7 @@ mod tests {
         ));
 
         let headers = regtest_chain_headers(super::HEADERS_PER_SECTOR);
-        let (_, sector0_digest) = super::encode_header_sector(
+        let (_, sector0_digest) = super::encode_chained_rows(
             network,
             0,
             [0; super::DIGEST_SIZE],
@@ -17536,7 +17400,7 @@ mod tests {
             }
         }
 
-        let (v4_sector0, v4_digest0) = super::encode_header_sector(
+        let (v4_sector0, v4_digest0) = super::encode_chained_rows(
             network,
             0,
             [0; super::DIGEST_SIZE],
@@ -17708,6 +17572,9 @@ mod tests {
             })
             .collect();
         store.append_blocks(&records).unwrap();
+        store
+            .append_blocks(&records[..super::BLOCK_METAS_PER_SECTOR])
+            .unwrap();
         drop(store);
 
         let mut v3_disk = shared.disk().reboot();
@@ -17719,6 +17586,19 @@ mod tests {
         else {
             panic!("expected LegacyV3");
         };
+        for height in [
+            super::BLOCK_METAS_PER_SECTOR,
+            super::BLOCK_METAS_PER_SECTOR + 1,
+            2 * super::BLOCK_METAS_PER_SECTOR,
+            2 * super::BLOCK_METAS_PER_SECTOR + 1,
+        ] {
+            let (meta, block, undo) = legacy
+                .read_block_and_undo(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            assert_eq!(meta.first_tx_num, (height - 1) as u64);
+            assert_eq!(block, raw_block);
+            assert_eq!(undo, raw_undo);
+        }
         let height_1 = std::num::NonZeroUsize::new(1).unwrap();
         err_shared
             .disk()
