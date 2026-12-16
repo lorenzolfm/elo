@@ -790,7 +790,7 @@ impl TxidTableStorage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct TxidTableMeta {
     id: u64,
     storage: TxidTableStorage,
@@ -938,19 +938,19 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorr
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TxidManifest {
     next_table_id: u64,
-    levels: [Vec<TxidTableMeta>; TXID_LSM_LEVELS],
+    levels: [std::sync::Arc<Vec<std::sync::Arc<TxidTableMeta>>>; TXID_LSM_LEVELS],
 }
 
 impl TxidManifest {
     fn empty() -> TxidManifest {
         TxidManifest {
             next_table_id: 0,
-            levels: std::array::from_fn(|_| Vec::new()),
+            levels: std::array::from_fn(|_| std::sync::Arc::new(Vec::new())),
         }
     }
 
     fn table_count(&self) -> usize {
-        self.levels.iter().map(Vec::len).sum()
+        self.levels.iter().map(|level| level.len()).sum()
     }
 
     fn level_keys(&self, level: usize) -> usize {
@@ -973,7 +973,7 @@ impl TxidManifest {
                 }
             }
             usize_to_u32(level.len()).encode(&mut out);
-            for table in level {
+            for table in level.iter() {
                 assert!(table.id < self.next_table_id);
                 table.encode_record(&mut out)?;
             }
@@ -1114,7 +1114,8 @@ fn load_manifest_from_grid<G: GridReader>(
     if version != TXID_GRID_VERSION || level_count != TXID_LSM_LEVELS {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
     }
-    let mut levels: [Vec<TxidTableMeta>; TXID_LSM_LEVELS] = std::array::from_fn(|_| Vec::new());
+    let mut levels: [Vec<std::sync::Arc<TxidTableMeta>>; TXID_LSM_LEVELS] =
+        std::array::from_fn(|_| Vec::new());
     let mut seen_ids = std::collections::BTreeSet::new();
     for (level_index, level_vec) in levels.iter_mut().enumerate() {
         let table_count = u32_to_usize(decode_u32(
@@ -1135,7 +1136,7 @@ fn load_manifest_from_grid<G: GridReader>(
             }
             prev_max = Some(raw.max_key);
             let filter = read_filter_from_grid(grid, raw.filter_len, &raw.filter_blocks)?;
-            level_vec.push(TxidTableMeta {
+            level_vec.push(std::sync::Arc::new(TxidTableMeta {
                 id: raw.id,
                 storage: raw.storage,
                 entry_count: raw.entry_count,
@@ -1146,7 +1147,7 @@ fn load_manifest_from_grid<G: GridReader>(
                 filter_len: raw.filter_len,
                 filter_blocks: raw.filter_blocks,
                 filter,
-            });
+            }));
         }
     }
     if !input.is_empty() {
@@ -1154,7 +1155,7 @@ fn load_manifest_from_grid<G: GridReader>(
     }
     let manifest = TxidManifest {
         next_table_id,
-        levels,
+        levels: levels.map(std::sync::Arc::new),
     };
     if manifest.table_count() == 0 {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
@@ -1166,7 +1167,7 @@ fn write_table_to_grid<G: GridWriter>(
     grid: &mut G,
     id: u64,
     keys: &[TxidKey],
-) -> Result<TxidTableMeta, TxidError> {
+) -> Result<std::sync::Arc<TxidTableMeta>, TxidError> {
     assert!(!keys.is_empty());
     assert!(keys.len() <= TXID_TABLE_KEYS_MAX);
     let mut min_tx_num = u64::MAX;
@@ -1227,7 +1228,7 @@ fn write_table_to_grid<G: GridWriter>(
         }
     };
 
-    Ok(TxidTableMeta {
+    Ok(std::sync::Arc::new(TxidTableMeta {
         id,
         storage,
         entry_count,
@@ -1238,7 +1239,7 @@ fn write_table_to_grid<G: GridWriter>(
         filter_len,
         filter_blocks,
         filter,
-    })
+    }))
 }
 
 fn collect_table_block_addresses<G: GridReader>(
@@ -1501,8 +1502,9 @@ fn compact_manifest_once(
         }
     }
 
-    manifest.levels[source_level].drain(source_range);
-    manifest.levels[dest_level].splice(dest_start..dest_end, new_dest_tables);
+    std::sync::Arc::make_mut(&mut manifest.levels[source_level]).drain(source_range);
+    std::sync::Arc::make_mut(&mut manifest.levels[dest_level])
+        .splice(dest_start..dest_end, new_dest_tables);
     for pair in manifest.levels[dest_level].windows(2) {
         assert!(pair[0].max_key < pair[1].min_key);
     }
@@ -1582,7 +1584,7 @@ impl TxidLsm {
         let mut max_tx_num = 0u64;
         let mut found = false;
         for level in &self.manifest.levels {
-            for table in level {
+            for table in level.iter() {
                 min_tx_num = min_tx_num.min(table.min_tx_num);
                 max_tx_num = max_tx_num.max(table.max_tx_num);
                 found = true;
@@ -1615,7 +1617,7 @@ impl TxidLsm {
         }
         let reader = self.grid.as_reader(storage);
         let mut candidates = Vec::new();
-        for meta in &self.manifest.levels[0] {
+        for meta in self.manifest.levels[0].iter() {
             find_prefix_in_table(&reader, meta, prefix, &mut candidates)?;
         }
         let low = TxidKey::prefix_min(prefix);
@@ -1661,7 +1663,7 @@ impl TxidLsm {
                     next_manifest.next_table_id =
                         table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
                     let meta = write_table_to_grid(&mut writer, table_id, batch)?;
-                    next_manifest.levels[0].insert(0, meta);
+                    std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
                 }
             }
 
@@ -1731,17 +1733,21 @@ impl TxidLsm {
         assert!(!self.has_pending_checkpoint);
         assert!(target_tx_num <= TX_NUM_COUNT_MAX);
 
-        let mut next_manifest = TxidManifest {
-            next_table_id: self.manifest.next_table_id,
-            levels: std::array::from_fn(|_| Vec::new()),
-        };
+        let mut next_manifest = self.manifest.clone();
         let mut release_addresses = Vec::new();
 
         let outcome = (|| -> Result<(Option<crate::grid::BlockPointer>, Vec<crate::grid::BlockPointer>), TxidError> {
             for level_index in 0..TXID_LSM_LEVELS {
-                for table in &self.manifest.levels[level_index] {
+                if self.manifest.levels[level_index]
+                    .iter()
+                    .all(|table| table.max_tx_num < target_tx_num)
+                {
+                    continue;
+                }
+                let mut next_level = Vec::new();
+                for table in self.manifest.levels[level_index].iter() {
                     if table.max_tx_num < target_tx_num {
-                        next_manifest.levels[level_index].push(table.clone());
+                        next_level.push(std::sync::Arc::clone(table));
                     } else if table.min_tx_num >= target_tx_num {
                         let reader = self.grid.as_reader(storage);
                         collect_table_block_addresses(&reader, table, &mut release_addresses)?;
@@ -1761,15 +1767,16 @@ impl TxidLsm {
                             table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
                         let mut writer = self.grid.as_writer(storage);
                         let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
-                        next_manifest.levels[level_index].push(rebuilt);
+                        next_level.push(rebuilt);
                     }
                 }
                 assert!(
                     level_index == 0
-                        || next_manifest.levels[level_index]
+                        || next_level
                             .windows(2)
                             .all(|pair| pair[0].max_key < pair[1].min_key)
                 );
+                next_manifest.levels[level_index] = std::sync::Arc::new(next_level);
             }
 
             if next_manifest.table_count() == 0 {
@@ -1845,7 +1852,7 @@ impl TxidLsm {
             addresses.push(pointer.address);
         }
         for level in &self.manifest.levels {
-            for table in level {
+            for table in level.iter() {
                 collect_table_block_addresses(&reader, table, &mut addresses)?;
             }
         }
@@ -1894,6 +1901,21 @@ pub(crate) fn fuzz_codecs(data: &[u8]) {
 mod tests {
     use super::*;
     use crate::serialize::Encode;
+
+    fn clone_table_meta(meta: &TxidTableMeta) -> TxidTableMeta {
+        TxidTableMeta {
+            id: meta.id,
+            storage: meta.storage,
+            entry_count: meta.entry_count,
+            min_key: meta.min_key,
+            max_key: meta.max_key,
+            min_tx_num: meta.min_tx_num,
+            max_tx_num: meta.max_tx_num,
+            filter_len: meta.filter_len,
+            filter_blocks: meta.filter_blocks.clone(),
+            filter: meta.filter.clone(),
+        }
+    }
 
     #[test]
     fn txpos_delta_chunk_round_trips_single_and_multi_block_64_tx_chunks() {
@@ -2549,7 +2571,7 @@ mod tests {
 
         let filter = crate::utxo_forest::BinaryFuse8::build(&[1u64, 2u64]).unwrap();
         let (filter_len, filter_blocks) = write_filter_to_grid(&mut grid, &filter).unwrap();
-        let single_meta = TxidTableMeta {
+        let single_meta = std::sync::Arc::new(TxidTableMeta {
             id: 0,
             storage: TxidTableStorage::SingleBlock { root: ptr1 },
             entry_count: std::num::NonZeroU32::new(1).unwrap(),
@@ -2560,7 +2582,7 @@ mod tests {
             filter_len,
             filter_blocks: filter_blocks.clone(),
             filter: filter.clone(),
-        };
+        });
         let mut single_bytes = Vec::new();
         single_meta.encode_record(&mut single_bytes).unwrap();
         assert!(decode_raw_table_meta(&mut single_bytes.as_slice()).is_ok());
@@ -2858,7 +2880,7 @@ mod tests {
 
         let mut manifest = TxidManifest::empty();
         manifest.next_table_id = 2;
-        manifest.levels[0].push(single_meta.clone());
+        std::sync::Arc::make_mut(&mut manifest.levels[0]).push(std::sync::Arc::clone(&single_meta));
         let valid_manifest_bytes = manifest.encode_payload().unwrap();
         let m_root = grid.put(
             crate::grid::UserBlockKind::Manifest,
@@ -2900,8 +2922,10 @@ mod tests {
 
         let mut dup_manifest = TxidManifest::empty();
         dup_manifest.next_table_id = 2;
-        dup_manifest.levels[0].push(single_meta.clone());
-        dup_manifest.levels[0].push(single_meta.clone());
+        std::sync::Arc::make_mut(&mut dup_manifest.levels[0])
+            .push(std::sync::Arc::clone(&single_meta));
+        std::sync::Arc::make_mut(&mut dup_manifest.levels[0])
+            .push(std::sync::Arc::clone(&single_meta));
         let dup_bytes = dup_manifest.encode_payload().unwrap();
         grid.user_root = Some(grid.put(crate::grid::UserBlockKind::Manifest, dup_bytes));
         assert!(matches!(
@@ -2916,7 +2940,7 @@ mod tests {
         usize_to_u32(TXID_LSM_LEVELS).encode(&mut raw_l1_unsorted);
         0u32.encode(&mut raw_l1_unsorted);
         2u32.encode(&mut raw_l1_unsorted);
-        let mut second_l1 = single_meta.clone();
+        let mut second_l1 = clone_table_meta(&single_meta);
         second_l1.id = 1;
         single_meta.encode_record(&mut raw_l1_unsorted).unwrap();
         second_l1.encode_record(&mut raw_l1_unsorted).unwrap();
@@ -2993,31 +3017,31 @@ mod tests {
         };
         assert!(read_table_keys_and_blocks(&grid, &tbl_meta).is_ok());
 
-        let mut bad_cnt_meta = tbl_meta.clone();
+        let mut bad_cnt_meta = clone_table_meta(&tbl_meta);
         bad_cnt_meta.entry_count = std::num::NonZeroU32::new(5).unwrap();
         assert!(matches!(
             read_table_keys_and_blocks(&grid, &bad_cnt_meta),
             Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader))
         ));
-        let mut bad_max_meta = tbl_meta.clone();
+        let mut bad_max_meta = clone_table_meta(&tbl_meta);
         bad_max_meta.max_key = key(41, 6);
         assert!(matches!(
             read_table_keys_and_blocks(&grid, &bad_max_meta),
             Err(TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader))
         ));
-        let mut bad_min_tx_num = tbl_meta.clone();
+        let mut bad_min_tx_num = clone_table_meta(&tbl_meta);
         bad_min_tx_num.min_tx_num = 0;
         assert!(matches!(
             read_table_keys_and_blocks(&grid, &bad_min_tx_num),
             Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
         ));
-        let mut bad_max_tx_num = tbl_meta.clone();
+        let mut bad_max_tx_num = clone_table_meta(&tbl_meta);
         bad_max_tx_num.max_tx_num = TX_NUM_MAX - 1;
         assert!(matches!(
             read_table_keys_and_blocks(&grid, &bad_max_tx_num),
             Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
         ));
-        let mut bad_min_single = single_meta.clone();
+        let mut bad_min_single = clone_table_meta(&single_meta);
         let single_d = grid.put(
             crate::grid::UserBlockKind::TableData,
             encode_data_block(&[key(10, 5), key(11, 6)]),
@@ -3269,7 +3293,7 @@ mod tests {
             lsm.live_block_count(&storage).unwrap()
         );
         for level in &lsm.manifest.levels {
-            for tbl in level {
+            for tbl in level.iter() {
                 assert!(tbl.max_tx_num < target_rewind);
             }
         }
@@ -3437,19 +3461,19 @@ mod tests {
         let three_keys = vec![key(1, 0), key(2, 1), key(3, 2)];
         let table_meta = write_table_to_grid(&mut grid, 99, &three_keys).unwrap();
         assert!(read_table_keys_and_blocks(&grid, &table_meta).is_ok());
-        let mut bad_count = table_meta.clone();
+        let mut bad_count = clone_table_meta(&table_meta);
         bad_count.entry_count = std::num::NonZeroU32::new(4).unwrap();
         assert_eq!(
             read_table_keys_and_blocks(&grid, &bad_count),
             Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
         );
-        let mut bad_min = table_meta.clone();
+        let mut bad_min = clone_table_meta(&table_meta);
         bad_min.min_key = key(0, 0);
         assert_eq!(
             read_table_keys_and_blocks(&grid, &bad_min),
             Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder))
         );
-        let mut bad_max = table_meta.clone();
+        let mut bad_max = clone_table_meta(&table_meta);
         bad_max.max_key = key(4, 2);
         assert_eq!(
             read_table_keys_and_blocks(&grid, &bad_max),
@@ -3478,5 +3502,260 @@ mod tests {
         let prep_rw = lsm.prepare_rewind(&mut storage, 2).unwrap();
         lsm.finish_update(prep_rw);
         assert_eq!(lsm.tx_num_bounds(), Some((0, 1)));
+    }
+
+    #[test]
+    fn txid_lsm_manifest_shares_untouched_levels_and_tables_with_arc() {
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let file = crate::storage::FileId::TxidGrid;
+        let config = TxidLsmConfig {
+            target_table_keys: 4,
+            l0_compaction_trigger: 3,
+        };
+        let mut lsm = TxidLsm::new_empty(file, 1024, config);
+
+        let assert_unique_refs = |manifest: &TxidManifest| {
+            for level in &manifest.levels {
+                assert_eq!(std::sync::Arc::strong_count(level), 1);
+                for table in level.iter() {
+                    assert_eq!(std::sync::Arc::strong_count(table), 1);
+                }
+            }
+        };
+
+        let mut tx_num = 0u64;
+        for batch_idx in 0..18u64 {
+            let mut keys = Vec::new();
+            for j in 0..4u64 {
+                let prefix = ((batch_idx * 4 + j + 1) * 100).to_be_bytes();
+                keys.push(TxidKey::new(prefix, TxNum::new(tx_num).unwrap()));
+                tx_num += 1;
+            }
+            let prep = lsm.prepare_append(&mut storage, keys).unwrap();
+            lsm.finish_update(prep);
+            assert_unique_refs(&lsm.manifest);
+        }
+        assert!(lsm.manifest.levels[0].is_empty());
+        assert!(!lsm.manifest.levels[1].is_empty());
+        assert!(lsm.manifest.levels[2].len() >= 4);
+
+        let l1_before_append = std::sync::Arc::clone(&lsm.manifest.levels[1]);
+        let l2_before_append = std::sync::Arc::clone(&lsm.manifest.levels[2]);
+        let l3_before_append = std::sync::Arc::clone(&lsm.manifest.levels[3]);
+        let prep_l0 = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(
+                    900_000u64.to_be_bytes(),
+                    TxNum::new(tx_num).unwrap(),
+                )],
+            )
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &lsm.manifest.levels[0],
+            &prep_l0.next_manifest.levels[0]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l1_before_append,
+            &prep_l0.next_manifest.levels[1]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l2_before_append,
+            &prep_l0.next_manifest.levels[2]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l3_before_append,
+            &prep_l0.next_manifest.levels[3]
+        ));
+        tx_num += 1;
+        lsm.finish_update(prep_l0);
+        drop(l1_before_append);
+        drop(l2_before_append);
+        drop(l3_before_append);
+        assert_unique_refs(&lsm.manifest);
+
+        let l0_before_rb = std::sync::Arc::clone(&lsm.manifest.levels[0]);
+        let l0_table_before_rb = std::sync::Arc::clone(&lsm.manifest.levels[0][0]);
+        let l1_before_rb = std::sync::Arc::clone(&lsm.manifest.levels[1]);
+        let l2_before_rb = std::sync::Arc::clone(&lsm.manifest.levels[2]);
+        let prep_rb = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(
+                    900_100u64.to_be_bytes(),
+                    TxNum::new(tx_num).unwrap(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(prep_rb.next_manifest.levels[0].len(), 2);
+        assert!(std::sync::Arc::ptr_eq(
+            &l0_table_before_rb,
+            &prep_rb.next_manifest.levels[0][1]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l1_before_rb,
+            &prep_rb.next_manifest.levels[1]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l2_before_rb,
+            &prep_rb.next_manifest.levels[2]
+        ));
+        drop(prep_rb);
+        lsm.rollback_prepared();
+        assert!(std::sync::Arc::ptr_eq(
+            &l0_before_rb,
+            &lsm.manifest.levels[0]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l0_table_before_rb,
+            &lsm.manifest.levels[0][0]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l1_before_rb,
+            &lsm.manifest.levels[1]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l2_before_rb,
+            &lsm.manifest.levels[2]
+        ));
+        drop(l0_before_rb);
+        drop(l0_table_before_rb);
+        drop(l1_before_rb);
+        drop(l2_before_rb);
+        assert_unique_refs(&lsm.manifest);
+
+        let prep_l0_second = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(
+                    900_150u64.to_be_bytes(),
+                    TxNum::new(tx_num).unwrap(),
+                )],
+            )
+            .unwrap();
+        tx_num += 1;
+        lsm.finish_update(prep_l0_second);
+        assert_eq!(lsm.manifest.levels[0].len(), 2);
+        assert_unique_refs(&lsm.manifest);
+
+        let l2_before_compact = std::sync::Arc::clone(&lsm.manifest.levels[2]);
+        let l3_before_compact = std::sync::Arc::clone(&lsm.manifest.levels[3]);
+        let prep_compact = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(
+                    900_200u64.to_be_bytes(),
+                    TxNum::new(tx_num).unwrap(),
+                )],
+            )
+            .unwrap();
+        tx_num += 1;
+        assert!(prep_compact.next_manifest.levels[0].is_empty());
+        assert!(std::sync::Arc::ptr_eq(
+            &l3_before_compact,
+            &prep_compact.next_manifest.levels[3]
+        ));
+        if prep_compact.next_manifest.levels[2].len() == l2_before_compact.len() {
+            assert!(std::sync::Arc::ptr_eq(
+                &l2_before_compact,
+                &prep_compact.next_manifest.levels[2]
+            ));
+        } else {
+            assert!(std::sync::Arc::ptr_eq(
+                &l2_before_compact[0],
+                &prep_compact.next_manifest.levels[2][0]
+            ));
+        }
+        lsm.finish_update(prep_compact);
+        drop(l2_before_compact);
+        drop(l3_before_compact);
+        assert_unique_refs(&lsm.manifest);
+
+        let rewind_target = tx_num;
+        let prep_new_l0 = lsm
+            .prepare_append(
+                &mut storage,
+                vec![TxidKey::new(
+                    900_300u64.to_be_bytes(),
+                    TxNum::new(tx_num).unwrap(),
+                )],
+            )
+            .unwrap();
+        lsm.finish_update(prep_new_l0);
+        assert_eq!(lsm.manifest.levels[0].len(), 1);
+        assert_unique_refs(&lsm.manifest);
+
+        let l1_before_rw = std::sync::Arc::clone(&lsm.manifest.levels[1]);
+        let l2_before_rw = std::sync::Arc::clone(&lsm.manifest.levels[2]);
+        let l3_before_rw = std::sync::Arc::clone(&lsm.manifest.levels[3]);
+        let prep_rw_rb = lsm.prepare_rewind(&mut storage, rewind_target).unwrap();
+        assert!(prep_rw_rb.next_manifest.levels[0].is_empty());
+        assert!(std::sync::Arc::ptr_eq(
+            &l1_before_rw,
+            &prep_rw_rb.next_manifest.levels[1]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l2_before_rw,
+            &prep_rw_rb.next_manifest.levels[2]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l3_before_rw,
+            &prep_rw_rb.next_manifest.levels[3]
+        ));
+        drop(prep_rw_rb);
+        lsm.rollback_prepared();
+        assert_eq!(lsm.manifest.levels[0].len(), 1);
+        drop(l1_before_rw);
+        drop(l2_before_rw);
+        drop(l3_before_rw);
+        assert_unique_refs(&lsm.manifest);
+
+        let l1_before_rw = std::sync::Arc::clone(&lsm.manifest.levels[1]);
+        let l2_before_rw = std::sync::Arc::clone(&lsm.manifest.levels[2]);
+        let l3_before_rw = std::sync::Arc::clone(&lsm.manifest.levels[3]);
+        let prep_rw = lsm.prepare_rewind(&mut storage, rewind_target).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &l1_before_rw,
+            &prep_rw.next_manifest.levels[1]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l2_before_rw,
+            &prep_rw.next_manifest.levels[2]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l3_before_rw,
+            &prep_rw.next_manifest.levels[3]
+        ));
+        lsm.finish_update(prep_rw);
+        drop(l1_before_rw);
+        drop(l2_before_rw);
+        drop(l3_before_rw);
+        assert_unique_refs(&lsm.manifest);
+
+        let partial_target = lsm.manifest.levels[2][1].max_tx_num;
+        let retained_l2_0 = std::sync::Arc::clone(&lsm.manifest.levels[2][0]);
+        let l3_before_partial = std::sync::Arc::clone(&lsm.manifest.levels[3]);
+        let prep_partial = lsm.prepare_rewind(&mut storage, partial_target).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &retained_l2_0,
+            &prep_partial.next_manifest.levels[2][0]
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &l3_before_partial,
+            &prep_partial.next_manifest.levels[3]
+        ));
+        lsm.finish_update(prep_partial);
+        drop(retained_l2_0);
+        drop(l3_before_partial);
+        assert_unique_refs(&lsm.manifest);
+
+        let prep_empty = lsm.prepare_rewind(&mut storage, 0).unwrap();
+        assert_eq!(prep_empty.next_manifest.table_count(), 0);
+        lsm.finish_update(prep_empty);
+        assert_eq!(lsm.manifest.table_count(), 0);
+        assert!(lsm.manifest_blocks.is_empty());
+        assert_unique_refs(&lsm.manifest);
     }
 }
