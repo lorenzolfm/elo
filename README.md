@@ -331,6 +331,11 @@ nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 
 On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the site container smoke test.
 
+Garimpo runs the flake checks on pull requests. Merging into `main` requires
+`garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
+push them to a branch in `lorenzolfm/elo`, and open a pull request from that branch so garimpo
+can run the checks.
+
 To audit dependencies in both lockfiles against the live RustSec advisory database:
 
 ```sh
@@ -414,9 +419,8 @@ A session does not start when its files take more than 1 GiB. Then remove files 
 
 ## Mutants
 
-CI runs `cargo mutants` on the lines that each pull request changes. A missed mutant fails the job.
-Then add a test, or add a class to `exclude_re` in `.cargo/mutants.toml`, with its reason. A test
-fails after 35 s, so a mutant that hangs a test reads as caught. To run the same check here:
+To run mutation tests locally on the lines your branch changes, use the diff against `main`.
+Scheduled mutation testing is tracked in [garimpo#257](https://github.com/lorenzolfm/garimpo/issues/257).
 
 ```sh
 git -c core.quotePath=false diff origin/main... > /tmp/elo.diff
@@ -424,10 +428,12 @@ nix develop -c cargo mutants --in-diff /tmp/elo.diff
 ```
 
 `nix develop -c cargo mutants` runs each mutant in the crate. `mutants.out/missed.txt` lists what the
-tests missed.
+tests missed. For a missed mutant, add a test, or add a class to `exclude_re` in
+`.cargo/mutants.toml`, with its reason. A test fails after 35 s, so a mutant that hangs a test
+reads as caught.
 
 cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
-`impl` function named `new`. A change there passes the job with no mutant, so check those by hand.
+`impl` function named `new`. Check changes there by hand.
 
 ## Reproducibility
 
@@ -437,7 +443,3 @@ nix build --rebuild .#elo .#elo.cargoArtifacts    # builds both again, and fails
 ```
 
 `--rebuild` compares with an earlier build, so run the first command once.
-
-CI runs this check on every pull request. CI pulls from a Nix cache of the homelab over Tailscale,
-and pushes what it built there, so its first build can come from another machine. A pull request
-from a fork builds without the cache.
