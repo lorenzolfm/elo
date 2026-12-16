@@ -429,8 +429,9 @@ nix develop -c cargo mutants --in-diff /tmp/elo.diff
 
 `nix develop -c cargo mutants` runs each mutant in the crate. `mutants.out/missed.txt` lists what the
 tests missed. For a missed mutant, add a test, or add a class to `exclude_re` in
-`.cargo/mutants.toml`, with its reason. A test fails after 35 s, so a mutant that hangs a test
-reads as caught.
+`.cargo/mutants.toml`, with its reason. Nextest uses the per-test timeouts in
+`.config/nextest.toml`. If nextest terminates a hung test, cargo-mutants counts the mutant as
+caught. If the whole test run exceeds cargo-mutants' timeout, it reports a timeout separately.
 
 cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
 `impl` function named `new`. Check changes there by hand.
