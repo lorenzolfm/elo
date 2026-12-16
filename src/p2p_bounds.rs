@@ -14,6 +14,15 @@ pub(crate) const PENDING_GETDATA_MAX: usize = 1_000;
 
 pub(crate) const ADDR_COUNT_MAX: usize = 1_000;
 
+pub(crate) const UNCONNECTED_HEADERS_MESSAGES_MAX: u8 = 10;
+pub(crate) const UNSOLICITED_BLOCKS_MAX: u8 = 16;
+pub(crate) const UNSOLICITED_BLOCK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+const _: () = assert!(UNCONNECTED_HEADERS_MESSAGES_MAX == 10);
+const _: () = assert!(UNSOLICITED_BLOCKS_MAX == 16);
+const _: () = assert!(UNSOLICITED_BLOCK_INTERVAL.as_secs() == 60);
+
 pub(crate) const INV_COUNT_MAX: usize = 50_000;
 
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;

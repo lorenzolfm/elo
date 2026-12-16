@@ -91,6 +91,7 @@ impl PeerEnd {
                 | crate::net::HandshakeError::NetProcessing(
                     crate::net::PeerHandshakeError::Version(_)
                     | crate::net::PeerHandshakeError::SelfConnection
+                    | crate::net::PeerHandshakeError::PreHandshakeMessage
                     | crate::net::PeerHandshakeError::TooManyMessages,
                 ),
             ) => true,
@@ -1484,7 +1485,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let tip_before = self.chain.tip();
 
         let result: Result<(PeerSync, PeerMessageOutcome), crate::net::RunError> = match sync {
-            PeerSync::Waiting(state) => match state.receive(&message, now) {
+            PeerSync::Waiting(state) => match state.receive(&self.chain, &message, now) {
                 Ok((next, crate::net_processing::WaitingReceived::NoReply)) => {
                     Ok((PeerSync::Waiting(next), PeerMessageOutcome::None))
                 }
@@ -1869,6 +1870,25 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let candidates = self.block_candidates();
         let requests = self.block_scheduler.assign(&self.chain, &candidates, now);
         for req in requests {
+            let record_result =
+                self.connected
+                    .get_mut(&req.peer)
+                    .and_then(|session| match &mut session.sync {
+                        PeerSync::Synced(state) => Some(state.record_block_requests(&req.get_data)),
+                        PeerSync::Waiting(_) | PeerSync::Syncing(_) => None,
+                    });
+            if let Some(Err(error)) = record_result {
+                let end = PeerEnd::Run(crate::net::RunError::from(error));
+                if !end.retries(self.is_exclusive_single_peer()) {
+                    if let Some(session) = self.connected.remove(&req.peer) {
+                        session.meta.handle.abort();
+                    }
+                    return Err(RunStop::Fatal(end.to_string()));
+                }
+                self.drop_connected_peer(req.peer, &end, on_log)?;
+                any_dropped = true;
+                continue;
+            }
             self.update_rpc_stats(req.peer, now);
             if !self.send_to_peer(
                 req.peer,
@@ -6116,6 +6136,26 @@ mod tests {
                     <= before_h3 + std::time::Duration::from_mins(5)
             );
             node.block_scheduler.clear();
+            let checked: Vec<_> = mined
+                .iter()
+                .enumerate()
+                .map(|(index, block)| {
+                    let pos = node
+                        .chain
+                        .block_position(std::num::NonZeroUsize::new(index + 1).unwrap())
+                        .unwrap();
+                    let mut payload = Vec::new();
+                    block.encode(&mut payload);
+                    crate::block::MatchedHeader::new(pos, block.header)
+                        .unwrap()
+                        .decode_body(&mut payload[80..].as_ref())
+                        .unwrap()
+                        .check()
+                        .unwrap()
+                })
+                .collect();
+            let rest: Vec<_> = checked[1..].iter().collect();
+            node.chain.connect_blocks(&checked[0], &rest).unwrap();
 
             let mut lagging_got_getheaders = false;
             let mut recovering_got_getheaders = false;

@@ -887,7 +887,6 @@ impl<M: PeerManager> Simulation<M> {
                     })?;
                     if let SimMessage::Addr(batch) = message
                         && batch.is_oversized()
-                        && conn.getaddr_sent.is_some()
                         && self.connections.contains_key(&peer)
                     {
                         return Err(SimError::Invariant(InvariantViolation::OversizedAddrKept {
@@ -2111,6 +2110,11 @@ impl SkeletonPeerManager {
                         });
                     }
                     SimMessage::Addr(batch) => {
+                        if batch.is_oversized() {
+                            self.peers.remove(&peer);
+                            actions.push(PeerAction::Disconnect { peer });
+                            return;
+                        }
                         let Some(relay) = active.addr_relay.as_mut() else {
                             return;
                         };
@@ -4653,9 +4657,14 @@ mod tests {
         assert_eq!(accepted(&mgr), vec![(1, 1_002), (2, 0), (3, 0)]);
 
         assert_eq!(send(&mut mgr, 2, batch(0, 1_000), start), vec![]);
-        assert_eq!(send(&mut mgr, 2, batch(0, 1_001), start), vec![]);
+        assert_eq!(
+            send(&mut mgr, 2, batch(0, 1_001), start),
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(2)
+            }]
+        );
         assert_eq!(send(&mut mgr, 3, batch(0, 7), start), vec![]);
-        assert_eq!(accepted(&mgr), vec![(1, 1_002), (2, 0), (3, 7)]);
+        assert_eq!(accepted(&mgr), vec![(1, 1_002), (3, 7)]);
 
         assert_eq!(
             send(&mut mgr, 1, batch(0, 1_001), refilled),
@@ -4663,7 +4672,7 @@ mod tests {
                 peer: super::PeerId::new(1),
             }]
         );
-        assert_eq!(accepted(&mgr), vec![(2, 0), (3, 7)]);
+        assert_eq!(accepted(&mgr), vec![(3, 7)]);
     }
 
     #[test]
@@ -4892,29 +4901,32 @@ mod tests {
     }
 
     #[test]
-    fn address_invariants_catch_an_oversized_addr_kept_only_after_getaddr() {
-        let keep = |getaddr| AddrLiar {
-            keep_oversized: true,
-            ..AddrLiar::new(getaddr)
-        };
-        assert!(run_liar(AddrLiar::new(true), 10).is_ok());
-        let mut sim =
-            super::Simulation::new(4, base_config(vec![flood_node(1, 1)]), keep(false)).unwrap();
-        assert!(
+    fn address_invariants_catch_an_oversized_addr_with_or_without_getaddr() {
+        for getaddr in [true, false] {
+            let mut sim = super::Simulation::new(
+                4,
+                base_config(vec![flood_node(1, 1)]),
+                AddrLiar::new(getaddr),
+            )
+            .unwrap();
             sim.run_until(
                 super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(10)),
                 1_000_000,
             )
-            .is_ok()
-        );
-        assert_eq!(sim.manager().versions_seen, [true, true]);
-        match violation(run_liar(keep(true), 10)) {
-            super::InvariantViolation::OversizedAddrKept { peer, count } => {
-                assert_eq!(peer, super::PeerId::new(1));
-                assert!(count > 1_000);
-                assert!(count <= 2_000);
+            .unwrap();
+            assert_eq!(sim.manager().versions_seen, [true, true]);
+            let keep = AddrLiar {
+                keep_oversized: true,
+                ..AddrLiar::new(getaddr)
+            };
+            match violation(run_liar(keep, 10)) {
+                super::InvariantViolation::OversizedAddrKept { peer, count } => {
+                    assert_eq!(peer, super::PeerId::new(1));
+                    assert!(count > 1_000);
+                    assert!(count <= 2_000);
+                }
+                other => panic!("expected OversizedAddrKept, got {other:?}"),
             }
-            other => panic!("expected OversizedAddrKept, got {other:?}"),
         }
     }
 
