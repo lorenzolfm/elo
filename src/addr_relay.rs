@@ -185,51 +185,6 @@ impl AddrBucket {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PeerAddrKind {
-    BlockRelayOnly,
-    Outbound { bucket: AddrBucket },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PeerAddrRelay {
-    kind: PeerAddrKind,
-}
-
-impl PeerAddrRelay {
-    pub(crate) fn outbound_full(now: u64) -> Self {
-        Self {
-            kind: PeerAddrKind::Outbound {
-                bucket: AddrBucket::getaddr_sent(now),
-            },
-        }
-    }
-
-    pub(crate) const fn block_relay_only() -> Self {
-        Self {
-            kind: PeerAddrKind::BlockRelayOnly,
-        }
-    }
-
-    pub(crate) const fn should_send_getaddr(&self) -> bool {
-        matches!(self.kind, PeerAddrKind::Outbound { .. })
-    }
-
-    pub(crate) fn on_addr_payload(
-        &mut self,
-        format: AddrFormat,
-        payload: &[u8],
-        now: u64,
-    ) -> Result<Option<Received>, AddrError> {
-        match &mut self.kind {
-            PeerAddrKind::BlockRelayOnly => check_ignored_addr_count(payload).map(|()| None),
-            PeerAddrKind::Outbound { bucket } => {
-                bucket.receive_payload(format, payload, now).map(Some)
-            }
-        }
-    }
-}
-
 #[cfg(any(test, fuzzing))]
 pub(crate) fn encode(format: AddrFormat, addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     match format {
@@ -1260,27 +1215,15 @@ mod tests {
     }
 
     #[test]
-    fn peer_addr_relay_enforces_outbound_and_block_relay_rules() {
-        let now = 1_700_000_000_u64;
-
-        let mut outbound = super::PeerAddrRelay::outbound_full(now);
-        assert!(outbound.should_send_getaddr());
-        let got = outbound
-            .on_addr_payload(super::AddrFormat::V1, &v1_payload(&[v4(1), v4(2)]), now)
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.accepted().len(), 2);
-
-        let mut block_relay = super::PeerAddrRelay::block_relay_only();
-        assert!(!block_relay.should_send_getaddr());
+    fn check_ignored_addr_count_rejects_oversized_payloads() {
         assert_eq!(
-            block_relay.on_addr_payload(super::AddrFormat::V1, &v1_payload(&[v4(1)]), now),
-            Ok(None)
+            super::check_ignored_addr_count(&v1_payload(&[v4(1)])),
+            Ok(())
         );
         let mut over = Vec::new();
         crate::serialize::write_compact_size(&mut over, crate::p2p_bounds::ADDR_COUNT_MAX + 1);
         assert_eq!(
-            block_relay.on_addr_payload(super::AddrFormat::V1, &over, now),
+            super::check_ignored_addr_count(&over),
             Err(super::AddrError::TooMany(1_001))
         );
     }
