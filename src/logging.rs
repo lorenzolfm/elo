@@ -76,6 +76,11 @@ pub enum Event<'a> {
         hash: bitcoin_hashes::sha256d::Hash,
         reason: &'a dyn std::fmt::Display,
     },
+    PeerCache {
+        file: &'static str,
+        action: &'static str,
+        reason: &'a dyn std::fmt::Display,
+    },
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -116,6 +121,7 @@ impl Event<'_> {
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
             Event::ProofFailed { .. } => "proof_failed",
+            Event::PeerCache { .. } => "peer_cache",
             Event::End { .. } => "end",
         }
     }
@@ -135,6 +141,7 @@ impl Event<'_> {
             Event::Stall { .. }
             | Event::RpcFailure { .. }
             | Event::ProofFailed { .. }
+            | Event::PeerCache { .. }
             | Event::End { .. } => Level::Warn,
         }
     }
@@ -268,6 +275,15 @@ impl Event<'_> {
                 line.field("peer", peer);
                 line.field("height", height);
                 line.field("hash", crate::chain::hash_display(hash));
+                line.field("reason", reason);
+            }
+            Event::PeerCache {
+                file,
+                action,
+                reason,
+            } => {
+                line.field("file", file);
+                line.field("action", action);
                 line.field("reason", reason);
             }
             Event::End {
@@ -730,6 +746,22 @@ mod tests {
                     height: 7,
                 },
                 "level=info event=index name=blockfilter height=7",
+            ),
+            (
+                super::Event::PeerCache {
+                    file: "addrman.dat",
+                    action: "save",
+                    reason: &"disk full",
+                },
+                "level=warn event=peer_cache file=addrman.dat action=save reason=\"disk full\"",
+            ),
+            (
+                super::Event::PeerCache {
+                    file: "anchors.dat",
+                    action: "reset",
+                    reason: &"corrupt",
+                },
+                "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {

@@ -103,8 +103,11 @@ others. Accepted addresses go into the address manager's New and Tried tables
 keyed by a random per-node secret key. With `--datadir`, elo persists the
 secret key and both tables in a checksummed file at
 `<path>/<network>/addrman.dat` every 15 min when modified and on a clean stop.
-A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo starts
-with an empty table and a new secret key and falls back to seeds. When a
+A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo logs a
+`peer_cache` warning when a corrupt file is reset, starts with an empty table
+and a new secret key, and falls back to seeds. A failed periodic save of
+`addrman.dat` is also non-fatal: elo logs a `peer_cache` warning and retries on
+the next 15 min interval. When a
 connection ends, elo logs the reason, waits and dials
 again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
 the next wait, up to 60 s. A connection that completes the handshake sets the
@@ -164,7 +167,8 @@ the addresses of the connected block-relay-only peers (up to 2) to
 next start, elo reads that file, deletes it, and dials those addresses first
 into the block-relay-only slots, before it looks up a seed. A connection to an
 anchor relays blocks only: no addresses. A missing, torn, corrupt or too large
-file gives no anchors and is not an error. A crash leaves no file, so elo does
+file gives no anchors and is not an error; a torn, corrupt or too large file
+logs a `peer_cache` warning. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
 
@@ -175,8 +179,8 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-or write of `addrman.dat` hits an I/O fault, or the read or delete of
-`anchors.dat` at a start or its write at a stop fails. elo also exits with 1
+of `addrman.dat` at a start or its write at a stop hits an I/O fault, or the
+read or delete of `anchors.dat` at a start or its write at a stop fails. elo also exits with 1
 when the peer that you name is on a different network (wrong magic), has a
 protocol version that is too old, or does not serve witness blocks: a new dial
 cannot change these. A seed peer with these faults gives a new dial. A bug
@@ -211,6 +215,7 @@ level=info event=stop signal=SIGTERM
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`) |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
+| `peer_cache` | `warn` | `file` `action` `reason`: a peer cache file (`addrman.dat` or `anchors.dat`) failed a periodic save (`action` is `save`) or was reset on start because it was corrupt (`action` is `reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |

@@ -232,7 +232,18 @@ async fn run(options: Options) -> std::process::ExitCode {
     let addrman = match &addrman_dir {
         Some(dir) => match elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
         {
-            Ok((addrman, _outcome)) => addrman,
+            Ok((addrman, outcome)) => {
+                if outcome == elo::addrman::LoadOutcome::Corrupt
+                    && let Err(error) = log(&elo::logging::Event::PeerCache {
+                        file: "addrman.dat",
+                        action: "reset",
+                        reason: &"corrupt",
+                    })
+                {
+                    return exit_stdout(error);
+                }
+                addrman
+            }
             Err(error) => return exit(&format_args!("addrman: {error}")),
         },
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
@@ -240,7 +251,18 @@ async fn run(options: Options) -> std::process::ExitCode {
     let anchors_dir = anchors_dir(&options);
     let anchors = match &anchors_dir {
         Some(dir) => match elo::anchors::load(dir, options.network) {
-            Ok(anchors) => anchors,
+            Ok((anchors, outcome)) => {
+                if outcome == elo::anchors::LoadOutcome::Corrupt
+                    && let Err(error) = log(&elo::logging::Event::PeerCache {
+                        file: "anchors.dat",
+                        action: "reset",
+                        reason: &"corrupt",
+                    })
+                {
+                    return exit_stdout(error);
+                }
+                anchors
+            }
             Err(error) => return exit(&format_args!("anchors: {error}")),
         },
         None => Vec::new(),
@@ -333,11 +355,11 @@ async fn run(options: Options) -> std::process::ExitCode {
     .await;
     match done {
         Either::First(Err(elo::index::RunError::Index(error))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit(&format_args!("index: {error}"))
         }
         Either::First(Err(elo::index::RunError::Stdout(error))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit_stdout(error)
         }
         Either::First(Ok(never)) => match never {},
@@ -349,7 +371,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Either::Second(Either::First(Err(error))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit_stdout(error)
         }
         Either::Second(Either::Second(Err(signal))) => {
@@ -359,11 +381,15 @@ async fn run(options: Options) -> std::process::ExitCode {
             stop(signal)
         }
         Either::Second(Either::Second(Ok(elo::node::RunStop::Fatal(reason)))) => {
+            node.drain_and_flush().await;
+            exit(&reason)
+        }
+        Either::Second(Either::Second(Ok(elo::node::RunStop::Storage(reason)))) => {
             node.drain_background().await;
             exit(&reason)
         }
         Either::Second(Either::Second(Ok(elo::node::RunStop::Stdout(error)))) => {
-            node.drain_background().await;
+            node.drain_and_flush().await;
             exit_stdout(error)
         }
     }
