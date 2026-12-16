@@ -178,76 +178,83 @@ impl Bitcoind {
 #[test]
 fn handshake_with_bitcoind_returns_its_version() {
     let bitcoind = Bitcoind::start();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .unwrap();
-    let mut chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
-    let metrics = elo::metrics::Metrics::new(&chain);
-    let (_connection, version) = runtime
-        .block_on(elo::net::handshake(
-            &elo::net::Destination::Address(elo::net::PeerAddress::new(bitcoind.peer).unwrap()),
-            elo::net::Transport::V2FallbackV1,
-            None,
-            &mut chain,
-            &metrics,
-        ))
-        .unwrap();
-
-    assert_eq!(version.version(), 70016);
-    let user_agent = version.user_agent();
+    let elo = Elo::start(&bitcoind);
+    let version = elo.event("version", SYNC_TIMEOUT);
     assert!(
-        user_agent.as_bytes().starts_with(b"/Satoshi:31.1.0/"),
-        "{user_agent}"
+        version.contains(&format!("peer={}", bitcoind.peer)),
+        "{version}"
     );
-    assert_eq!(version.start_height(), 0);
+    assert!(version.contains("version=70016 "), "{version}");
+    assert!(version.contains("user_agent=/Satoshi:31.1.0/"), "{version}");
+    assert!(version.contains("start_height=0"), "{version}");
+    assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
 }
 
 #[test]
 fn v2_connection_to_bitcoind_uses_bip324_and_matches_session_id() {
     let bitcoind = Bitcoind::start_with(&["-v2transport=1"]);
-    let mined = bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
-    assert!(!mined.trim().is_empty());
+    let hashes = bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
+    let block_1 = hashes.split('"').nth(1).unwrap();
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-v2-session-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let peer = bitcoind.peer.to_string();
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    let elo = Elo::start_with(&[
+        "--datadir",
+        datadir_arg,
+        "--rpc",
+        "127.0.0.1:0",
+        "--peer",
+        &peer,
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .split_once(" cookie=")
+        .unwrap()
+        .0
+        .parse()
         .unwrap();
-    let mut chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
-    let metrics = elo::metrics::Metrics::new(&chain);
-    let (connection, version) = runtime
-        .block_on(elo::net::handshake(
-            &elo::net::Destination::Address(elo::net::PeerAddress::new(bitcoind.peer).unwrap()),
-            elo::net::Transport::V2FallbackV1,
-            None,
-            &mut chain,
-            &metrics,
-        ))
-        .unwrap();
-    assert_eq!(version.version(), 70016);
-    let session_id = connection.session_id().expect("expected v2 session id");
-    let mut expected_hex = String::with_capacity(64);
-    for byte in session_id {
-        use std::fmt::Write;
-        write!(expected_hex, "{byte:02x}").unwrap();
-    }
 
-    let peer_info = bitcoind.cli(&["getpeerinfo"]);
-    assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v2");
-    assert_eq!(string_field(&peer_info, "session_id"), expected_hex);
+    elo.tip_at(bitcoind.peer, 1, block_1);
+    assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
 
-    let (_synced, tip) = runtime.block_on(connection.sync()).unwrap();
-    let mut tip_line = Vec::new();
-    elo::logging::Event::Tip {
-        peer: bitcoind.peer,
-        tip: &tip,
-    }
-    .write(&mut tip_line)
-    .unwrap();
-    let tip_line = String::from_utf8(tip_line).unwrap();
-    assert!(tip_line.contains("height=1 "), "{tip_line}");
+    let elo_output = cli_command(
+        &[
+            "-regtest",
+            &format!("-datadir={}", datadir.0.display()),
+            &format!("-rpcport={}", rpc_address.port()),
+        ],
+        &["getpeerinfo"],
+    );
+    let stderr = String::from_utf8_lossy(&elo_output.stderr);
+    assert!(
+        elo_output.status.success(),
+        "bitcoin-cli getpeerinfo: {stderr}"
+    );
+    let elo_peers = String::from_utf8(elo_output.stdout).unwrap();
+    let core_peers = bitcoind.cli(&["getpeerinfo"]);
+
+    assert_eq!(raw_field(&elo_peers, "version"), "70016");
+    assert_eq!(string_field(&elo_peers, "transport_protocol_type"), "v2");
+    assert_eq!(string_field(&core_peers, "transport_protocol_type"), "v2");
+    let elo_session_id = string_field(&elo_peers, "session_id");
+    assert_eq!(elo_session_id.len(), 64, "{elo_session_id}");
+    assert!(
+        elo_session_id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{elo_session_id}"
+    );
+    assert_eq!(string_field(&core_peers, "session_id"), elo_session_id);
 }
 
 #[test]

@@ -1775,6 +1775,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         Ok((next, crate::net_processing::SyncedReceived::Tip(tip))) => {
                             Ok((PeerSync::Synced(next), PeerMessageOutcome::Tip(tip)))
                         }
+                        #[cfg(any(test, fuzzing))]
                         Ok((_, crate::net_processing::SyncedReceived::Blocks(_))) => {
                             unreachable!("non-block message cannot return connected blocks");
                         }

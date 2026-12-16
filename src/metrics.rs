@@ -479,17 +479,6 @@ impl Metrics {
         self.sent.count(msg_type, wire_length);
     }
 
-    pub(crate) fn addresses(&self, received: &crate::addr_relay::Received) {
-        const { assert!(usize::BITS <= u64::BITS) };
-        for (counter, count) in [
-            (&self.addresses_accepted, received.accepted().len()),
-            (&self.addresses_rate_limited, received.rate_limited()),
-        ] {
-            assert!(count <= crate::p2p_bounds::ADDR_COUNT_MAX);
-            counter.set(counter.get().saturating_add(count as u64));
-        }
-    }
-
     pub fn listen(
         address: std::net::SocketAddr,
     ) -> Result<tokio::net::TcpListener, std::io::Error> {
