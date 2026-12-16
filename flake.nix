@@ -427,7 +427,12 @@
           overlays = [(import rust-overlay)];
         };
 
-        checks = prGates;
+        checks =
+          prGates
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            inherit elo-fuzz elo-fuzz-image;
+            elo-site = pkgs.callPackage ./ci/site.nix {};
+          };
 
         packages =
           prGates

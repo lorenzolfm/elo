@@ -300,7 +300,7 @@ Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
-nix flake check    # PR checks: build, image (Linux), clippy, tests, rustfmt, Nix formatting, no comments, CI lint (not fuzz)
+nix flake check    # run the PR checks for the current system
 nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
 ```
 
@@ -328,6 +328,8 @@ nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
+
+On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the site container smoke test.
 
 To audit dependencies in both lockfiles against the live RustSec advisory database:
 
