@@ -2702,6 +2702,10 @@ pub(crate) mod sim {
             });
             Ok(())
         }
+
+        fn sector_reader(&self) -> crate::storage::SectorReader {
+            crate::storage::SectorReader::new(std::sync::Arc::new(self.clone()))
+        }
     }
 
     #[derive(Clone, Debug)]

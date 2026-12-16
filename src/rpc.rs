@@ -20,6 +20,11 @@ const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 const BATCH_REQUESTS_MAX: usize = 64;
 
+const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
+
+const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX > 0);
+const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX < crate::http::EXCHANGES_MAX);
+
 const PEERS_COUNT_MAX: usize = 128;
 
 const VERSION_PART_DIGITS_MAX: usize = 9;
@@ -437,12 +442,147 @@ impl PeerInfo {
     }
 }
 
+struct BlockReadLimiterState {
+    in_flight: usize,
+    next_waiter_id: u64,
+    waiters: std::collections::VecDeque<(u64, std::task::Waker)>,
+}
+
+impl BlockReadLimiterState {
+    fn remove_waiter(&mut self, id: u64) -> bool {
+        if let Some(position) = self
+            .waiters
+            .iter()
+            .position(|(waiter_id, _)| *waiter_id == id)
+        {
+            self.waiters.remove(position);
+            return true;
+        }
+        false
+    }
+}
+
+struct BlockReadLimiter {
+    limit: usize,
+    state: std::cell::RefCell<BlockReadLimiterState>,
+}
+
+impl BlockReadLimiter {
+    fn new(limit: usize) -> BlockReadLimiter {
+        assert!(limit > 0);
+        BlockReadLimiter {
+            limit,
+            state: std::cell::RefCell::new(BlockReadLimiterState {
+                in_flight: 0,
+                next_waiter_id: 0,
+                waiters: std::collections::VecDeque::new(),
+            }),
+        }
+    }
+
+    fn acquire(&self) -> BlockReadAcquire<'_> {
+        BlockReadAcquire {
+            limiter: self,
+            waiter_id: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.state.borrow().in_flight
+    }
+}
+
+struct BlockReadAcquire<'a> {
+    limiter: &'a BlockReadLimiter,
+    waiter_id: Option<u64>,
+}
+
+impl<'a> Future for BlockReadAcquire<'a> {
+    type Output = BlockReadPermit<'a>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self.limiter.state.borrow_mut();
+        if state.in_flight < self.limiter.limit {
+            if let Some(id) = self.waiter_id.take() {
+                state.remove_waiter(id);
+            }
+            state.in_flight += 1;
+            return std::task::Poll::Ready(BlockReadPermit {
+                limiter: self.limiter,
+            });
+        }
+        match self.waiter_id {
+            Some(id) => {
+                if let Some((_, existing)) = state
+                    .waiters
+                    .iter_mut()
+                    .find(|(waiter_id, _)| *waiter_id == id)
+                {
+                    existing.clone_from(context.waker());
+                } else {
+                    state.waiters.push_back((id, context.waker().clone()));
+                }
+            }
+            None => {
+                let id = state.next_waiter_id;
+                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+                self.waiter_id = Some(id);
+                state.waiters.push_back((id, context.waker().clone()));
+            }
+        }
+        std::task::Poll::Pending
+    }
+}
+
+impl Drop for BlockReadAcquire<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.waiter_id.take() else {
+            return;
+        };
+        let next_waker = {
+            let mut state = self.limiter.state.borrow_mut();
+            let was_queued = state.remove_waiter(id);
+            if !was_queued && state.in_flight < self.limiter.limit {
+                state.waiters.pop_front().map(|(_, waker)| waker)
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = next_waker {
+            waker.wake();
+        }
+    }
+}
+
+struct BlockReadPermit<'a> {
+    limiter: &'a BlockReadLimiter,
+}
+
+impl Drop for BlockReadPermit<'_> {
+    fn drop(&mut self) {
+        let next_waker = {
+            let mut state = self.limiter.state.borrow_mut();
+            assert!(state.in_flight > 0);
+            state.in_flight -= 1;
+            state.waiters.pop_front().map(|(_, waker)| waker)
+        };
+        if let Some(waker) = next_waker {
+            waker.wake();
+        }
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainView,
     cookie: CookieFile,
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stop: std::cell::Cell<bool>,
+    block_reads: BlockReadLimiter,
 }
 
 impl std::fmt::Debug for Server {
@@ -468,6 +608,7 @@ impl Server {
             started,
             peers: Box::new(peers),
             stop: std::cell::Cell::new(false),
+            block_reads: BlockReadLimiter::new(BLOCK_READ_CONCURRENCY_MAX),
         })
     }
 
@@ -518,10 +659,10 @@ impl Server {
             body_length_max: BODY_LENGTH_MAX,
             exchange_timeout: EXCHANGE_TIMEOUT,
         };
-        crate::http::serve_until(
+        crate::http::serve_until_async(
             listener,
             config,
-            |request| self.answer(request),
+            async |request| self.answer(request).await,
             failed,
             || self.stop.get(),
         )
@@ -544,7 +685,7 @@ impl Server {
         constant_time_eq(&decoded, self.cookie.credentials.as_bytes())
     }
 
-    fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Response {
+    async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Response {
         if request.target != "/" {
             return crate::http::Response::NotFound;
         }
@@ -568,8 +709,10 @@ impl Server {
         };
 
         match &mut value {
-            crate::json::Value::Object(entries) => self.handle_singleton(std::mem::take(entries)),
-            crate::json::Value::Array(items) => self.handle_batch(std::mem::take(items)),
+            crate::json::Value::Object(entries) => {
+                self.handle_singleton(std::mem::take(entries)).await
+            }
+            crate::json::Value::Array(items) => self.handle_batch(std::mem::take(items)).await,
             _ => legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Top-level object parse error"),
                 crate::json::Value::Null,
@@ -577,7 +720,7 @@ impl Server {
         }
     }
 
-    fn handle_singleton(
+    async fn handle_singleton(
         &self,
         entries: Vec<(String, crate::json::Value)>,
     ) -> crate::http::Response {
@@ -594,7 +737,7 @@ impl Server {
             }
         };
 
-        let result = self.dispatch(&request.method, request.params);
+        let result = self.dispatch(&request.method, request.params).await;
         match request.reply {
             ReplyMode::V2Notification => crate::http::Response::NoContent,
             ReplyMode::V2 { id } => {
@@ -617,7 +760,7 @@ impl Server {
         }
     }
 
-    fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
+    async fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
         if items.len() > BATCH_REQUESTS_MAX {
             return legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
@@ -651,7 +794,7 @@ impl Server {
                     continue;
                 }
             };
-            let result = self.dispatch(&request.method, request.params);
+            let result = self.dispatch(&request.method, request.params).await;
             let (version, id) = match request.reply {
                 ReplyMode::V2Notification => continue,
                 ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
@@ -673,7 +816,7 @@ impl Server {
         }
     }
 
-    fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
         let Some(method) = RpcMethod::parse(method) else {
             return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
         };
@@ -689,7 +832,7 @@ impl Server {
                 let hash = crate::chain::hash_display(self.chain.best_block_hash()).to_string();
                 Ok(crate::json::Value::String(hash))
             }
-            RpcMethod::GetBlock => self.get_block(params),
+            RpcMethod::GetBlock => self.get_block(params).await,
             RpcMethod::GetBlockHash => self.get_block_hash(params),
             RpcMethod::GetBlockHeader => self.get_block_header(params),
             RpcMethod::GetBlockchainInfo => {
@@ -729,7 +872,7 @@ impl Server {
         }
     }
 
-    fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbosity_value] =
             take_params(params, &[&["blockhash"], &["verbosity", "verbose"]])?;
         let hash_value = hash_value
@@ -742,108 +885,17 @@ impl Server {
         };
         let hash = parse_display_hash(hash_str)?;
         let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
-        match verbosity {
-            BlockVerbosity::Hex => {
-                let raw = self
-                    .chain
-                    .read_raw_block(hash)
-                    .map_err(read_stored_block_error)?;
-                return Ok(crate::json::Value::String(hex_lower(&raw)));
-            }
-            BlockVerbosity::Json => {}
-        }
-
-        let (info, raw) = self
+        let plan = self
             .chain
-            .read_block(hash)
+            .block_read_plan(hash)
             .map_err(read_stored_block_error)?;
-
-        let Some(block) = crate::block::Block::decode_exact(&raw) else {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "Block data could not be decoded",
-            ));
-        };
-        if block.header.hash() != hash {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "Block data hash mismatch",
-            ));
+        let _permit = self.block_reads.acquire().await;
+        match tokio::task::spawn_blocking(move || execute_get_block(plan, hash, verbosity)).await {
+            Ok(result) => result,
+            Err(_) => Err(read_stored_block_error(
+                crate::chain::ReadStoredBlockError::ReadFailed,
+            )),
         }
-        let Some(transactions) = &block.transactions else {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "Block data has no transactions",
-            ));
-        };
-        let Some(coinbase_in) = transactions.first.coinbase_input() else {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "Block data has no coinbase input",
-            ));
-        };
-        if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
-            && usize_to_u64(transactions.len()) != u64::from(tx_count.get())
-        {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                "Block data transaction count mismatch",
-            ));
-        }
-
-        let stripped_size = block.size_without_witness();
-        let size = block.size_with_witness();
-        let weight = block.weight();
-        assert_eq!(size, raw.len());
-
-        let mut coinbase_fields = Vec::with_capacity(5);
-        coinbase_fields.push((
-            String::from("version"),
-            crate::json::Value::unsigned(u64::from(transactions.first.version())),
-        ));
-        coinbase_fields.push((
-            String::from("locktime"),
-            crate::json::Value::unsigned(u64::from(transactions.first.lock_time().to_u32())),
-        ));
-        coinbase_fields.push((
-            String::from("sequence"),
-            crate::json::Value::unsigned(u64::from(coinbase_in.sequence)),
-        ));
-        coinbase_fields.push((
-            String::from("coinbase"),
-            crate::json::Value::String(hex_lower(&coinbase_in.script_sig)),
-        ));
-        if let Some(witness_item) = coinbase_in.witness.single_item() {
-            coinbase_fields.push((
-                String::from("witness"),
-                crate::json::Value::String(hex_lower(witness_item)),
-            ));
-        }
-
-        let txids: Vec<crate::json::Value> = transactions
-            .iter()
-            .map(|tx| crate::json::Value::String(crate::chain::hash_display(tx.txid()).to_string()))
-            .collect();
-
-        let mut fields = header_fields(info);
-        fields.push((
-            String::from("strippedsize"),
-            crate::json::Value::unsigned(usize_to_u64(stripped_size)),
-        ));
-        fields.push((
-            String::from("size"),
-            crate::json::Value::unsigned(usize_to_u64(size)),
-        ));
-        fields.push((
-            String::from("weight"),
-            crate::json::Value::unsigned(usize_to_u64(weight)),
-        ));
-        fields.push((
-            String::from("coinbase_tx"),
-            crate::json::Value::Object(coinbase_fields),
-        ));
-        fields.push((String::from("tx"), crate::json::Value::Array(txids)));
-        Ok(crate::json::Value::Object(fields))
     }
 
     fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -1289,6 +1341,106 @@ fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcErro
             RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be read")
         }
     }
+}
+
+fn execute_get_block(
+    plan: crate::chain::BlockReadPlan,
+    hash: bitcoin_hashes::sha256d::Hash,
+    verbosity: BlockVerbosity,
+) -> Result<crate::json::Value, RpcError> {
+    let raw = plan.read_raw().map_err(read_stored_block_error)?;
+    match verbosity {
+        BlockVerbosity::Hex => return Ok(crate::json::Value::String(hex_lower(&raw))),
+        BlockVerbosity::Json => {}
+    }
+
+    let info = plan.info();
+    let Some(block) = crate::block::Block::decode_exact(&raw) else {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "Block data could not be decoded",
+        ));
+    };
+    if block.header.hash() != hash {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "Block data hash mismatch",
+        ));
+    }
+    let Some(transactions) = &block.transactions else {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "Block data has no transactions",
+        ));
+    };
+    let Some(coinbase_in) = transactions.first.coinbase_input() else {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "Block data has no coinbase input",
+        ));
+    };
+    if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
+        && usize_to_u64(transactions.len()) != u64::from(tx_count.get())
+    {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "Block data transaction count mismatch",
+        ));
+    }
+
+    let stripped_size = block.size_without_witness();
+    let size = block.size_with_witness();
+    let weight = block.weight();
+    assert_eq!(size, raw.len());
+
+    let mut coinbase_fields = Vec::with_capacity(5);
+    coinbase_fields.push((
+        String::from("version"),
+        crate::json::Value::unsigned(u64::from(transactions.first.version())),
+    ));
+    coinbase_fields.push((
+        String::from("locktime"),
+        crate::json::Value::unsigned(u64::from(transactions.first.lock_time().to_u32())),
+    ));
+    coinbase_fields.push((
+        String::from("sequence"),
+        crate::json::Value::unsigned(u64::from(coinbase_in.sequence)),
+    ));
+    coinbase_fields.push((
+        String::from("coinbase"),
+        crate::json::Value::String(hex_lower(&coinbase_in.script_sig)),
+    ));
+    if let Some(witness_item) = coinbase_in.witness.single_item() {
+        coinbase_fields.push((
+            String::from("witness"),
+            crate::json::Value::String(hex_lower(witness_item)),
+        ));
+    }
+
+    let txids: Vec<crate::json::Value> = transactions
+        .iter()
+        .map(|tx| crate::json::Value::String(crate::chain::hash_display(tx.txid()).to_string()))
+        .collect();
+
+    let mut fields = header_fields(info);
+    fields.push((
+        String::from("strippedsize"),
+        crate::json::Value::unsigned(usize_to_u64(stripped_size)),
+    ));
+    fields.push((
+        String::from("size"),
+        crate::json::Value::unsigned(usize_to_u64(size)),
+    ));
+    fields.push((
+        String::from("weight"),
+        crate::json::Value::unsigned(usize_to_u64(weight)),
+    ));
+    fields.push((
+        String::from("coinbase_tx"),
+        crate::json::Value::Object(coinbase_fields),
+    ));
+    fields.push((String::from("tx"), crate::json::Value::Array(txids)));
+    Ok(crate::json::Value::Object(fields))
 }
 
 fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
@@ -1890,7 +2042,7 @@ pub(crate) mod fuzz {
         "__cookie__:0000000000000000000000000000000000000000000000000000000000000000";
 
     thread_local! {
-        static SERVER: (super::Server, String) = {
+        static SERVER: (super::Server, String, tokio::runtime::Runtime) = {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let server = super::Server {
                 chain: chain.view(),
@@ -1901,9 +2053,13 @@ pub(crate) mod fuzz {
                 started: std::time::Instant::now(),
                 peers: Box::new(Vec::new),
                 stop: std::cell::Cell::new(false),
+                block_reads: super::BlockReadLimiter::new(super::BLOCK_READ_CONCURRENCY_MAX),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
-            (server, auth)
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("rpc fuzz runtime");
+            (server, auth, runtime)
         };
     }
 
@@ -2062,7 +2218,7 @@ pub(crate) mod fuzz {
             }
         }
 
-        SERVER.with(|(server, auth)| {
+        SERVER.with(|(server, auth, runtime)| {
             server.stop.set(false);
             assert!(server.authorized(Some(auth.as_str())));
             assert!(!server.authorized(None));
@@ -2078,12 +2234,12 @@ pub(crate) mod fuzz {
                     Some(FUZZ_CREDENTIALS.as_bytes().to_vec())
                 );
             }
-            let response = server.answer(crate::http::Request {
+            let response = runtime.block_on(server.answer(crate::http::Request {
                 method: "POST",
                 target: "/",
                 authorization: Some(auth.as_str()),
                 body: data,
-            });
+            }));
             server.stop.set(false);
             if let Some(crate::json::Value::Array(items)) = &parsed
                 && items.len() > super::BATCH_REQUESTS_MAX
@@ -2217,13 +2373,26 @@ mod tests {
         super::Server::start(chain.view(), path, std::time::Instant::now(), Vec::new)
     }
 
+    fn block_on_answer(
+        server: &super::Server,
+        request: crate::http::Request<'_>,
+    ) -> crate::http::Response {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(server.answer(request))
+    }
+
     fn post(server: &super::Server, auth: Option<&str>, body: &str) -> crate::http::Response {
-        server.answer(crate::http::Request {
-            method: "POST",
-            target: "/",
-            authorization: auth,
-            body: body.as_bytes(),
-        })
+        block_on_answer(
+            server,
+            crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: auth,
+                body: body.as_bytes(),
+            },
+        )
     }
 
     fn ok_json(response: crate::http::Response) -> crate::json::Value {
@@ -2322,21 +2491,27 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
 
         assert_eq!(
-            server.answer(crate::http::Request {
-                method: "POST",
-                target: "/other",
-                authorization: None,
-                body: b"",
-            }),
+            block_on_answer(
+                &server,
+                crate::http::Request {
+                    method: "POST",
+                    target: "/other",
+                    authorization: None,
+                    body: b"",
+                },
+            ),
             crate::http::Response::NotFound
         );
         assert_eq!(
-            server.answer(crate::http::Request {
-                method: "GET",
-                target: "/",
-                authorization: None,
-                body: b"",
-            }),
+            block_on_answer(
+                &server,
+                crate::http::Request {
+                    method: "GET",
+                    target: "/",
+                    authorization: None,
+                    body: b"",
+                },
+            ),
             crate::http::Response::MethodNotAllowed { allow: "POST" }
         );
         for bad_auth in [
@@ -4333,5 +4508,561 @@ mod tests {
             field(field(&net_stalled, "result"), "warnings"),
             &expected_warnings
         );
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatedReadStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        gate: std::sync::Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)>,
+        delay: std::time::Duration,
+    }
+
+    #[derive(Debug)]
+    struct GateState {
+        armed: bool,
+        entered: usize,
+        released: bool,
+    }
+
+    impl GatedReadStorage {
+        fn new(
+            inner: crate::storage::test_support::SharedSimStorage,
+            armed: bool,
+            delay: std::time::Duration,
+        ) -> GatedReadStorage {
+            GatedReadStorage {
+                inner,
+                gate: std::sync::Arc::new((
+                    std::sync::Mutex::new(GateState {
+                        armed,
+                        entered: 0,
+                        released: false,
+                    }),
+                    std::sync::Condvar::new(),
+                )),
+                delay,
+            }
+        }
+
+        fn wait_until_entered(&self, count: usize) {
+            let (lock, condvar) = &*self.gate;
+            let mut state = lock.lock().unwrap();
+            while state.entered < count {
+                state = condvar.wait(state).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let (lock, condvar) = &*self.gate;
+            let mut state = lock.lock().unwrap();
+            state.released = true;
+            condvar.notify_all();
+        }
+    }
+
+    impl crate::storage::Storage for GatedReadStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::BlockSegment(_)) {
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                let (lock, condvar) = &*self.gate;
+                let mut state = lock.lock().unwrap();
+                if state.armed {
+                    state.entered += 1;
+                    condvar.notify_all();
+                    while !state.released {
+                        state = condvar.wait(state).unwrap();
+                    }
+                }
+            }
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn sector_reader(&self) -> crate::storage::SectorReader {
+            crate::storage::SectorReader::new(std::sync::Arc::new(self.clone()))
+        }
+    }
+
+    struct FlagWake(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for FlagWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn block_read_limiter_bounds_concurrency_wakes_fifo_and_handles_drops() {
+        let limiter = super::BlockReadLimiter::new(2);
+        let flag_1 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let flag_2 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let flag_3 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let flag_4 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
+        let waker_1 = std::task::Waker::from(std::sync::Arc::clone(&flag_1));
+        let waker_2 = std::task::Waker::from(std::sync::Arc::clone(&flag_2));
+        let waker_3 = std::task::Waker::from(std::sync::Arc::clone(&flag_3));
+        let waker_4 = std::task::Waker::from(std::sync::Arc::clone(&flag_4));
+        let mut cx_1 = std::task::Context::from_waker(&waker_1);
+        let mut cx_2 = std::task::Context::from_waker(&waker_2);
+        let mut cx_3 = std::task::Context::from_waker(&waker_3);
+        let mut cx_4 = std::task::Context::from_waker(&waker_4);
+
+        let mut a1 = Box::pin(limiter.acquire());
+        let mut a2 = Box::pin(limiter.acquire());
+        let std::task::Poll::Ready(p1) = a1.as_mut().poll(&mut cx_1) else {
+            panic!("first acquire should succeed");
+        };
+        let std::task::Poll::Ready(p2) = a2.as_mut().poll(&mut cx_1) else {
+            panic!("second acquire should succeed");
+        };
+        assert_eq!(limiter.in_flight(), 2);
+
+        let mut w1 = Box::pin(limiter.acquire());
+        let mut w2 = Box::pin(limiter.acquire());
+        let mut w3 = Box::pin(limiter.acquire());
+        assert!(w1.as_mut().poll(&mut cx_1).is_pending());
+        assert!(w1.as_mut().poll(&mut cx_2).is_pending());
+        assert!(w2.as_mut().poll(&mut cx_3).is_pending());
+        assert!(w3.as_mut().poll(&mut cx_4).is_pending());
+
+        drop(w2);
+        assert!(!flag_3.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(p1);
+        assert_eq!(limiter.in_flight(), 1);
+        assert!(flag_2.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!flag_4.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(w1);
+        assert!(flag_4.0.load(std::sync::atomic::Ordering::SeqCst));
+
+        let std::task::Poll::Ready(p3) = w3.as_mut().poll(&mut cx_4) else {
+            panic!("w3 should acquire after handoff");
+        };
+        assert_eq!(limiter.in_flight(), 2);
+        drop(p2);
+        drop(p3);
+        assert_eq!(limiter.in_flight(), 0);
+    }
+
+    fn connect_regtest_block_1(
+        chain: &mut crate::chain::Chain,
+        regtest: crate::chainparams::Network,
+    ) -> (crate::block::Block, Vec<u8>) {
+        let genesis = regtest.genesis();
+        let mut script_sig_1 = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig_1.extend_from_slice(&[0x01, 0x02]);
+        let coinbase_1 = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: script_sig_1,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: coinbase_1.txid().to_byte_array(),
+            time: genesis.time + 10,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header_1]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let (block_1, checked_1, raw_1) = build_checked_raw_block(
+            chain,
+            1,
+            genesis.hash(),
+            genesis.time + 10,
+            coinbase_1,
+            Vec::new(),
+        );
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+        (block_1, raw_1)
+    }
+
+    #[test]
+    fn dropping_in_flight_getblock_exchange_releases_permit_and_stop_flushes_reply() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let gated = GatedReadStorage::new(sim, true, std::time::Duration::ZERO);
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(gated.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let (block_1, _) = connect_regtest_block_1(&mut chain, regtest);
+
+        let path = temp_cookie("drop-permit");
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut serve = Box::pin(server.serve(listener, |_| Ok::<(), ()>(())));
+
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{hash_1}",0]}}"#
+            );
+            let request = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            use tokio::io::AsyncWriteExt;
+            client.write_all(request.as_bytes()).await.unwrap();
+
+            let gate_wait = gated.clone();
+            let entered = tokio::task::spawn_blocking(move || gate_wait.wait_until_entered(1));
+            let mut entered = std::pin::pin!(entered);
+            std::future::poll_fn(|context| {
+                let _ = serve.as_mut().poll(context);
+                if entered.as_mut().poll(context).is_ready() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+
+            assert_eq!(server.block_reads.in_flight(), 1);
+            drop(serve);
+            assert_eq!(server.block_reads.in_flight(), 0);
+            drop(client);
+            gated.release();
+
+            let listener_2 = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address_2 = listener_2.local_addr().unwrap();
+            let serve_2 = server.serve(listener_2, |_| Ok::<(), ()>(()));
+            let stop_client = async {
+                use tokio::io::AsyncReadExt;
+                let stop_body = r#"{"jsonrpc":"2.0","id":2,"method":"stop","params":[]}"#;
+                let stop_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{stop_body}",
+                    stop_body.len()
+                );
+                let mut stream = tokio::net::TcpStream::connect(address_2).await.unwrap();
+                stream.write_all(stop_req.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).await.unwrap();
+                reply
+            };
+            let mut serve_2 = std::pin::pin!(serve_2);
+            let mut stop_client = std::pin::pin!(stop_client);
+            let mut served = None;
+            let mut reply = None;
+            std::future::poll_fn(|context| {
+                if served.is_none()
+                    && let std::task::Poll::Ready(done) = serve_2.as_mut().poll(context)
+                {
+                    served = Some(done);
+                }
+                if reply.is_none()
+                    && let std::task::Poll::Ready(done) = stop_client.as_mut().poll(context)
+                {
+                    reply = Some(done);
+                }
+                if served.is_some() && reply.is_some() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(served, Some(Ok(())));
+            let reply = reply.unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+            assert!(reply.contains("elo stopping"), "{reply}");
+        });
+    }
+
+    #[test]
+    fn concurrent_getblock_batch_keeps_metrics_scrape_responsive_and_bounds_reactor_stall() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let sim = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let delayed = GatedReadStorage::new(sim, false, std::time::Duration::from_millis(8));
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(delayed),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let (block_1, raw_1) = connect_regtest_block_1(&mut chain, regtest);
+
+        let path = temp_cookie("concurrent-metrics");
+        let server = start_server(&chain, path).unwrap();
+        let metrics = crate::metrics::Metrics::new(&chain);
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let batch_items: Vec<String> = (0..super::BATCH_REQUESTS_MAX)
+            .map(|id| {
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{hash_1}",1]}}"#
+                )
+            })
+            .collect();
+        let batch_body = format!("[{}]", batch_items.join(","));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let rpc_listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let rpc_addr = rpc_listener.local_addr().unwrap();
+            let metrics_listener =
+                crate::metrics::Metrics::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let metrics_addr = metrics_listener.local_addr().unwrap();
+
+            let rpc_serve = server.serve(rpc_listener, |_| Ok::<(), ()>(()));
+            let metrics_serve = metrics.serve(metrics_listener);
+
+            let workload = async {
+                let batch_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch_body}",
+                    batch_body.len()
+                );
+                let mut rpc_stream = tokio::net::TcpStream::connect(rpc_addr).await.unwrap();
+                rpc_stream.write_all(batch_req.as_bytes()).await.unwrap();
+
+                let mut batch_reply = Vec::new();
+                let batch_read = rpc_stream.read_to_end(&mut batch_reply);
+
+                let metrics_scrape = async {
+                    let mut max_scrape = std::time::Duration::ZERO;
+                    for _ in 0..5 {
+                        let start = std::time::Instant::now();
+                        let mut m_stream =
+                            tokio::net::TcpStream::connect(metrics_addr).await.unwrap();
+                        m_stream
+                            .write_all(
+                                b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                            )
+                            .await
+                            .unwrap();
+                        let mut response = String::new();
+                        m_stream.read_to_string(&mut response).await.unwrap();
+                        let elapsed = start.elapsed();
+                        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                        assert!(elapsed < std::time::Duration::from_millis(500), "{elapsed:?}");
+                        max_scrape = max_scrape.max(elapsed);
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    max_scrape
+                };
+
+                let mut batch_read = std::pin::pin!(batch_read);
+                let mut metrics_scrape = std::pin::pin!(metrics_scrape);
+                let mut batch_done = None;
+                let mut scrape_done = None;
+                std::future::poll_fn(|context| {
+                    if batch_done.is_none()
+                        && let std::task::Poll::Ready(done) = batch_read.as_mut().poll(context)
+                    {
+                        batch_done = Some(done);
+                    }
+                    if scrape_done.is_none()
+                        && let std::task::Poll::Ready(done) = metrics_scrape.as_mut().poll(context)
+                    {
+                        scrape_done = Some(done);
+                    }
+                    if batch_done.is_some() && scrape_done.is_some() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                batch_done.unwrap().unwrap();
+                let max_scrape = scrape_done.unwrap();
+                assert!(max_scrape < crate::http::EXCHANGE_TIMEOUT);
+                String::from_utf8(batch_reply).unwrap()
+            };
+
+            let mut rpc_serve = std::pin::pin!(rpc_serve);
+            let mut metrics_serve = std::pin::pin!(metrics_serve);
+            let mut workload = std::pin::pin!(workload);
+            let batch_reply = std::future::poll_fn(|context| {
+                let _ = rpc_serve.as_mut().poll(context);
+                let _ = metrics_serve.as_mut().poll(context);
+                workload.as_mut().poll(context)
+            })
+            .await;
+            let (_, json_body) = batch_reply.split_once("\r\n\r\n").unwrap();
+            let parsed = crate::json::parse(json_body.as_bytes()).unwrap();
+            let crate::json::Value::Array(ref items) = parsed else {
+                panic!("expected batch array");
+            };
+            assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
+            for item in items {
+                assert_eq!(
+                    field(field(item, "result"), "size").as_i64(),
+                    Some(i64::try_from(raw_1.len()).unwrap())
+                );
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-rpc-posix-bench-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let posix = crate::storage::PosixStorage::open(&dir).unwrap();
+        let mut posix_chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(posix),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let _ = connect_regtest_block_1(&mut posix_chain, regtest);
+        let posix_server = start_server(&posix_chain, temp_cookie("posix-bench")).unwrap();
+        let posix_auth = format!(
+            "Basic {}",
+            encode_base64(posix_server.cookie.credentials.as_bytes())
+        );
+
+        runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serve = posix_server.serve(listener, |_| Ok::<(), ()>(()));
+
+            let max_tick_gap = std::cell::Cell::new(std::time::Duration::ZERO);
+            let ticker_done = std::cell::Cell::new(false);
+            let ticker = async {
+                let mut last = std::time::Instant::now();
+                while !ticker_done.get() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    let now = std::time::Instant::now();
+                    max_tick_gap.set(max_tick_gap.get().max(now.saturating_duration_since(last)));
+                    last = now;
+                }
+            };
+            let client = async {
+                let req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {posix_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch_body}",
+                    batch_body.len()
+                );
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).await.unwrap();
+                ticker_done.set(true);
+                reply
+            };
+
+            let mut serve = std::pin::pin!(serve);
+            let mut ticker = std::pin::pin!(ticker);
+            let mut client = std::pin::pin!(client);
+            let reply = std::future::poll_fn(|context| {
+                let _ = serve.as_mut().poll(context);
+                let _ = ticker.as_mut().poll(context);
+                client.as_mut().poll(context)
+            })
+            .await;
+            let (_, json_body) = reply.split_once("\r\n\r\n").unwrap();
+            let parsed = crate::json::parse(json_body.as_bytes()).unwrap();
+            let crate::json::Value::Array(ref items) = parsed else {
+                panic!("expected batch array");
+            };
+            assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
+            let observed_gap = max_tick_gap.get();
+            assert!(
+                observed_gap < std::time::Duration::from_millis(100),
+                "reactor stalled for {observed_gap:?}"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

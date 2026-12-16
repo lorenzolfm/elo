@@ -7295,6 +7295,10 @@ mod tests {
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
         }
+
+        fn sector_reader(&self) -> crate::storage::SectorReader {
+            self.inner.sector_reader()
+        }
     }
 
     fn small_test_config() -> super::ForestConfig {
@@ -10656,6 +10660,10 @@ mod tests {
             _max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             Ok(())
+        }
+
+        fn sector_reader(&self) -> crate::storage::SectorReader {
+            unimplemented!("ConcurrentCountingStorage does not support block sector_reader")
         }
     }
 
