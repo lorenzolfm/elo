@@ -422,9 +422,18 @@ async fn write_response(
         assert_eq!(connection, Connection::Close);
     }
     let (head, body) = response.parts(connection);
-    stream.write_all(&head).await?;
-    if !body.is_empty() {
-        stream.write_all(body).await?;
+    if body.is_empty() {
+        stream.write_all(&head).await?;
+    } else {
+        let mut buffers = [std::io::IoSlice::new(&head), std::io::IoSlice::new(body)];
+        let mut remaining = &mut buffers[..];
+        while !remaining.is_empty() {
+            let written = stream.write_vectored(remaining).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            std::io::IoSlice::advance_slices(&mut remaining, written);
+        }
     }
     if connection == Connection::Close {
         stream.shutdown().await?;
@@ -1864,9 +1873,12 @@ mod tests {
     }
 
     #[test]
-    fn write_response_splits_headers_and_body_for_empty_and_large_payloads() {
+    fn write_response_batches_headers_and_body_and_resumes_short_writes() {
+        #[derive(Default)]
         struct RecordingWriter {
-            writes: Vec<Vec<u8>>,
+            bytes: Vec<u8>,
+            writes: usize,
+            first_write_limit: Option<usize>,
             shutdowns: usize,
         }
 
@@ -1876,8 +1888,34 @@ mod tests {
                 _cx: &mut std::task::Context<'_>,
                 buf: &[u8],
             ) -> std::task::Poll<Result<usize, std::io::Error>> {
-                self.writes.push(buf.to_vec());
+                self.writes += 1;
+                self.bytes.extend_from_slice(buf);
                 std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buffers: &[std::io::IoSlice<'_>],
+            ) -> std::task::Poll<Result<usize, std::io::Error>> {
+                if self.writes == 0 {
+                    assert_eq!(buffers.len(), 2);
+                    assert!(buffers[0].ends_with(b"\r\n\r\n"));
+                    assert!(!buffers[1].is_empty());
+                }
+                self.writes += 1;
+                let limit = self.first_write_limit.take().unwrap_or(usize::MAX);
+                let mut written = 0;
+                for buffer in buffers {
+                    let count = buffer.len().min(limit - written);
+                    self.bytes.extend_from_slice(&buffer[..count]);
+                    written += count;
+                }
+                std::task::Poll::Ready(Ok(written))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
             }
 
             fn poll_flush(
@@ -1925,42 +1963,64 @@ mod tests {
                 assert!(body.is_empty());
                 assert_eq!(head, response.bytes(connection));
 
+                let mut writer = RecordingWriter::default();
+                super::write_response(&mut writer, &response, connection)
+                    .await
+                    .unwrap();
+                assert_eq!(writer.writes, 1);
+                assert_eq!(writer.bytes, head);
+                assert_eq!(writer.shutdowns, expect_shutdown);
+            }
+
+            let response = super::Response::Ok {
+                content_type: "application/json",
+                body: "a".repeat(256 * 1024),
+            };
+            let connection = super::Connection::Close;
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: 262144\r\nConnection: close\r\n\r\n";
+            let mut expected = head.to_vec();
+            expected.resize(head.len() + 256 * 1024, b'a');
+            for limit in [
+                1,
+                head.len() - 1,
+                head.len(),
+                head.len() + 1,
+                expected.len() - 1,
+                expected.len(),
+            ] {
                 let mut writer = RecordingWriter {
-                    writes: Vec::new(),
-                    shutdowns: 0,
+                    first_write_limit: Some(limit),
+                    ..RecordingWriter::default()
                 };
                 super::write_response(&mut writer, &response, connection)
                     .await
                     .unwrap();
-                assert_eq!(writer.writes.len(), 1);
-                assert_eq!(writer.writes[0], head);
-                assert_eq!(writer.shutdowns, expect_shutdown);
+                assert_eq!(writer.bytes, expected);
+                assert_eq!(writer.writes, if limit == expected.len() { 1 } else { 2 });
+                assert_eq!(writer.shutdowns, 1);
             }
 
-            let large_body = "a".repeat(256 * 1024);
-            let large_response = super::Response::Ok {
-                content_type: "application/json",
-                body: large_body.clone(),
-            };
-            let (head, body) = large_response.parts(super::Connection::KeepAlive);
-            assert_eq!(body, large_body.as_bytes());
-            assert!(head.ends_with(b"\r\n\r\n"));
-
-            let mut writer = RecordingWriter {
-                writes: Vec::new(),
-                shutdowns: 0,
-            };
-            super::write_response(&mut writer, &large_response, super::Connection::KeepAlive)
+            let mut persistent = RecordingWriter::default();
+            super::write_response(&mut persistent, &response, super::Connection::KeepAlive)
                 .await
                 .unwrap();
-            assert_eq!(writer.writes.len(), 2);
-            assert_eq!(writer.writes[0], head);
-            assert_eq!(writer.writes[1], large_body.as_bytes());
-            assert_eq!(writer.shutdowns, 0);
+            assert_eq!(persistent.writes, 1);
+            assert_eq!(persistent.shutdowns, 0);
+            assert_eq!(
+                persistent.bytes,
+                response.bytes(super::Connection::KeepAlive)
+            );
 
-            let mut combined = writer.writes[0].clone();
-            combined.extend_from_slice(&writer.writes[1]);
-            assert_eq!(combined, large_response.bytes(super::Connection::KeepAlive));
+            let mut stalled = RecordingWriter {
+                first_write_limit: Some(0),
+                ..RecordingWriter::default()
+            };
+            let error = super::write_response(&mut stalled, &response, connection)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+            assert_eq!(stalled.shutdowns, 0);
         });
     }
 }
