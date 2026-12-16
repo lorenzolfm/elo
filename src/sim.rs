@@ -21,7 +21,12 @@ const _: () = assert!(TOTAL_PEERS_MAX >= OUTBOUND_AUTOMATIC_MAX);
 
 pub(crate) const IN_FLIGHT_PER_PEER_MAX: usize = 16;
 
-const _: () = assert!(IN_FLIGHT_PER_PEER_MAX == 16);
+const _: () = assert!(IN_FLIGHT_PER_PEER_MAX == crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
+
+pub(crate) const BLOCK_DOWNLOAD_WINDOW: usize = crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW;
+
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW == 1_024);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW >= IN_FLIGHT_PER_PEER_MAX);
 
 pub(crate) const HEADERS_PER_MESSAGE_MAX: u16 = 2_000;
 
@@ -93,12 +98,40 @@ const ADDR_NETWORK: crate::chainparams::Network = crate::chainparams::Network::R
 const DEFAULT_PEER_TIMEOUT: SimDuration = SimDuration::from_secs(30);
 const DEFAULT_POLL_INTERVAL: SimDuration = SimDuration::from_secs(5);
 
+pub(crate) const HEADERS_TIMEOUT: SimDuration =
+    SimDuration::from_std(crate::net_processing::HEADERS_TIMEOUT);
+pub(crate) const BLOCK_TIMEOUT: SimDuration =
+    SimDuration::from_std(crate::net_processing::BLOCK_TIMEOUT);
+pub(crate) const BLOCK_STALLING_TIMEOUT_DEFAULT: SimDuration =
+    SimDuration::from_std(crate::block_download::BLOCK_STALLING_TIMEOUT_DEFAULT);
+pub(crate) const BLOCK_STALLING_TIMEOUT_MAX: SimDuration =
+    SimDuration::from_std(crate::block_download::BLOCK_STALLING_TIMEOUT_MAX);
+
+const _: () = assert!(HEADERS_TIMEOUT.as_millis() == 120_000);
+const _: () = assert!(BLOCK_TIMEOUT.as_millis() == 600_000);
+const _: () = assert!(BLOCK_STALLING_TIMEOUT_DEFAULT.as_millis() == 2_000);
+const _: () = assert!(BLOCK_STALLING_TIMEOUT_MAX.as_millis() == 64_000);
+const _: () =
+    assert!(BLOCK_STALLING_TIMEOUT_DEFAULT.as_millis() < BLOCK_STALLING_TIMEOUT_MAX.as_millis());
+const _: () = assert!(BLOCK_STALLING_TIMEOUT_MAX.as_millis() < BLOCK_TIMEOUT.as_millis());
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SimDuration(u64);
 
 impl SimDuration {
     pub(crate) const fn from_millis(millis: u64) -> Self {
         Self(millis)
+    }
+
+    pub(crate) const fn from_std(duration: std::time::Duration) -> Self {
+        assert!(duration.subsec_nanos().is_multiple_of(1_000_000));
+        let millis = duration.as_millis();
+        assert!(millis <= u64::MAX as u128);
+        Self(millis as u64)
+    }
+
+    pub(crate) const fn to_std(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.0)
     }
 
     pub(crate) const fn from_secs(secs: u64) -> Self {
@@ -119,6 +152,10 @@ impl SimDuration {
 
     pub(crate) const fn as_millis(self) -> u64 {
         self.0
+    }
+
+    pub(crate) const fn saturating_add(self, other: Self) -> Self {
+        Self(self.0.saturating_add(other.0))
     }
 }
 
@@ -272,9 +309,44 @@ pub(crate) fn netgroup_to_sim_group(group: crate::netgroup::NetGroup) -> NetGrou
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockRequest {
+    heights: [u64; IN_FLIGHT_PER_PEER_MAX],
+    count: u8,
+}
+
+impl BlockRequest {
+    pub(crate) fn new(heights: &[u64]) -> Self {
+        assert!(!heights.is_empty());
+        assert!(heights.len() <= IN_FLIGHT_PER_PEER_MAX);
+        let mut stored = [0_u64; IN_FLIGHT_PER_PEER_MAX];
+        let mut prev = 0_u64;
+        for (slot, &height) in stored.iter_mut().zip(heights.iter()) {
+            assert!(height > prev);
+            prev = height;
+            *slot = height;
+        }
+        let count = u8::try_from(heights.len()).expect("block request count fits in u8");
+        assert_eq!(usize::from(count), heights.len());
+        Self {
+            heights: stored,
+            count,
+        }
+    }
+
+    pub(crate) fn heights(&self) -> &[u64] {
+        let len = usize::from(self.count);
+        assert!(len >= 1);
+        assert!(len <= IN_FLIGHT_PER_PEER_MAX);
+        &self.heights[..len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimMessage {
     GetHeaders { from_height: u64 },
     Headers { tip_height: u64, count: u16 },
+    GetData(BlockRequest),
+    Block { height: u64 },
     Ping(u64),
     Pong(u64),
     GetAddr,
@@ -503,11 +575,19 @@ impl EclipseReachableFlood {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StallKind {
+    Headers,
+    Blocks,
+    HeadersAndBlocks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeBehavior {
     Honest,
     Silent,
     AddrFlood,
     Sybil,
+    Stall(StallKind),
     #[cfg(test)]
     EclipseFlood {
         prefixes: Option<EclipsePrefixFlood>,
@@ -612,6 +692,14 @@ pub(crate) enum InvariantViolation {
         limit: usize,
         eclipsed_for: SimDuration,
     },
+    HeadersStallKept {
+        peer: PeerId,
+        stalled_for: SimDuration,
+    },
+    BlockStallKept {
+        peer: PeerId,
+        stalled_for: SimDuration,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -687,10 +775,52 @@ impl std::cmp::PartialOrd for ScheduledEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingBlocks {
+    heights: std::collections::BTreeSet<u64>,
+    oldest_since: SimTime,
+}
+
+impl PendingBlocks {
+    fn record(slot: &mut Option<Self>, request: BlockRequest, now: SimTime) {
+        assert!(!request.heights().is_empty());
+        let pending = slot.get_or_insert_with(|| Self {
+            heights: std::collections::BTreeSet::new(),
+            oldest_since: now,
+        });
+        for &height in request.heights() {
+            pending.heights.insert(height);
+        }
+        assert!(!pending.heights.is_empty());
+    }
+
+    fn on_block(slot: &mut Option<Self>, height: u64, now: SimTime) {
+        let Some(pending) = slot.as_mut() else {
+            return;
+        };
+        assert!(!pending.heights.is_empty());
+        let was_oldest = pending.heights.first().copied() == Some(height);
+        if pending.heights.remove(&height) {
+            if pending.heights.is_empty() {
+                *slot = None;
+            } else if was_oldest {
+                pending.oldest_since = now;
+            }
+        }
+    }
+
+    fn oldest_since(&self) -> SimTime {
+        assert!(!self.heights.is_empty());
+        self.oldest_since
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LiveConnection {
     node_index: usize,
     getaddr_sent: Option<SimTime>,
+    headers_pending_since: Option<SimTime>,
+    pending_blocks: Option<PendingBlocks>,
 }
 
 #[derive(Default)]
@@ -865,11 +995,26 @@ impl<M: PeerManager> Simulation<M> {
             NetworkEvent::DeliverToManager { peer, message } => {
                 self.trace.mix_u8(3);
                 self.trace.mix_u64(peer.get());
-                if let Some(&conn) = self.connections.get(&peer) {
+                if let Some(conn) = self.connections.get_mut(&peer) {
+                    let node_index = conn.node_index;
+                    match message {
+                        SimMessage::Headers { .. } => {
+                            conn.headers_pending_since = None;
+                        }
+                        SimMessage::Block { height } => {
+                            PendingBlocks::on_block(&mut conn.pending_blocks, height, self.now);
+                        }
+                        SimMessage::GetHeaders { .. }
+                        | SimMessage::GetData(_)
+                        | SimMessage::Ping(_)
+                        | SimMessage::Pong(_)
+                        | SimMessage::GetAddr
+                        | SimMessage::Addr(_) => {}
+                    }
                     self.messages_delivered = self.messages_delivered.saturating_add(1);
                     if let SimMessage::Addr(batch) = message {
-                        assert!(conn.node_index < self.nodes.len());
-                        let source = sim_group_to_netgroup(self.nodes[conn.node_index].group);
+                        assert!(node_index < self.nodes.len());
+                        let source = sim_group_to_netgroup(self.nodes[node_index].group);
                         self.reachable_new_buckets.record(batch.group(), source);
                         for node in &self.nodes {
                             if let std::net::IpAddr::V4(v4) = node.addr.ip().to_canonical()
@@ -917,9 +1062,20 @@ impl<M: PeerManager> Simulation<M> {
             }
             NetworkEvent::MineHonestBlock => {
                 self.trace.mix_u8(6);
+                let mut honest_max: Option<u64> = None;
                 for node in &mut self.nodes {
                     if node.behavior == NodeBehavior::Honest {
                         node.chain_height = node.chain_height.saturating_add(1);
+                        honest_max = Some(
+                            honest_max.map_or(node.chain_height, |cur| cur.max(node.chain_height)),
+                        );
+                    }
+                }
+                if let Some(honest_tip) = honest_max {
+                    for node in &mut self.nodes {
+                        if node.behavior == NodeBehavior::Stall(StallKind::Blocks) {
+                            node.chain_height = node.chain_height.max(honest_tip);
+                        }
                     }
                 }
                 if let Some(block_interval) = self.config.block_interval {
@@ -1069,6 +1225,8 @@ impl<M: PeerManager> Simulation<M> {
             LiveConnection {
                 node_index,
                 getaddr_sent: None,
+                headers_pending_since: None,
+                pending_blocks: None,
             },
         );
         assert!(previous.is_none());
@@ -1087,30 +1245,33 @@ impl<M: PeerManager> Simulation<M> {
     }
 
     fn handle_node_message(&mut self, peer: PeerId, message: SimMessage) -> Result<(), SimError> {
-        let Some(&conn) = self.connections.get(&peer) else {
+        let Some(conn) = self.connections.get(&peer) else {
             return Ok(());
         };
-        assert!(conn.node_index < self.nodes.len());
-        let node = self.nodes[conn.node_index];
+        let node_index = conn.node_index;
+        assert!(node_index < self.nodes.len());
+        let node = self.nodes[node_index];
         if !node.reachable {
             return Ok(());
         }
         match node.behavior {
-            NodeBehavior::Honest | NodeBehavior::Sybil => {
-                let reply = match message {
-                    SimMessage::GetHeaders { from_height } => {
-                        Some(headers_reply(node.chain_height, from_height))
-                    }
-                    SimMessage::Ping(nonce) => Some(SimMessage::Pong(nonce)),
-                    SimMessage::Headers { .. }
-                    | SimMessage::Pong(_)
-                    | SimMessage::GetAddr
-                    | SimMessage::Addr(_) => None,
-                };
-                if let Some(reply_message) = reply {
-                    self.reply_to_manager(peer, reply_message)?;
+            NodeBehavior::Honest | NodeBehavior::Sybil => match message {
+                SimMessage::GetHeaders { from_height } => {
+                    let reply = headers_reply(node.chain_height, from_height);
+                    self.reply_to_manager(peer, reply)?;
                 }
-            }
+                SimMessage::GetData(request) => {
+                    self.reply_blocks(peer, node.chain_height, request)?;
+                }
+                SimMessage::Ping(nonce) => {
+                    self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
+                }
+                SimMessage::Headers { .. }
+                | SimMessage::Block { .. }
+                | SimMessage::Pong(_)
+                | SimMessage::GetAddr
+                | SimMessage::Addr(_) => {}
+            },
             NodeBehavior::Silent => {}
             NodeBehavior::AddrFlood => {
                 for _ in 0..ADDR_FLOOD_BURST {
@@ -1118,6 +1279,27 @@ impl<M: PeerManager> Simulation<M> {
                     self.reply_to_manager(peer, SimMessage::Addr(batch))?;
                 }
             }
+            NodeBehavior::Stall(kind) => match message {
+                SimMessage::Ping(nonce) => {
+                    self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
+                }
+                SimMessage::GetHeaders { from_height } => {
+                    if kind == StallKind::Blocks {
+                        let reply = headers_reply(node.chain_height, from_height);
+                        self.reply_to_manager(peer, reply)?;
+                    }
+                }
+                SimMessage::GetData(request) => {
+                    if kind == StallKind::Headers {
+                        self.reply_blocks(peer, node.chain_height, request)?;
+                    }
+                }
+                SimMessage::Headers { .. }
+                | SimMessage::Block { .. }
+                | SimMessage::Pong(_)
+                | SimMessage::GetAddr
+                | SimMessage::Addr(_) => {}
+            },
             #[cfg(test)]
             NodeBehavior::EclipseFlood {
                 prefixes,
@@ -1126,6 +1308,9 @@ impl<M: PeerManager> Simulation<M> {
                 SimMessage::GetHeaders { from_height } => {
                     let reply = headers_reply(node.chain_height, from_height);
                     self.reply_to_manager(peer, reply)?;
+                }
+                SimMessage::GetData(request) => {
+                    self.reply_blocks(peer, node.chain_height, request)?;
                 }
                 SimMessage::Ping(nonce) => {
                     self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
@@ -1141,8 +1326,27 @@ impl<M: PeerManager> Simulation<M> {
                         }
                     }
                 }
-                SimMessage::Headers { .. } | SimMessage::Pong(_) | SimMessage::Addr(_) => {}
+                SimMessage::Headers { .. }
+                | SimMessage::Block { .. }
+                | SimMessage::Pong(_)
+                | SimMessage::Addr(_) => {}
             },
+        }
+        Ok(())
+    }
+
+    fn reply_blocks(
+        &mut self,
+        peer: PeerId,
+        chain_height: u64,
+        request: BlockRequest,
+    ) -> Result<(), SimError> {
+        assert!(self.connections.contains_key(&peer));
+        assert!(!request.heights().is_empty());
+        for &height in request.heights() {
+            if height <= chain_height {
+                self.reply_to_manager(peer, SimMessage::Block { height })?;
+            }
         }
         Ok(())
     }
@@ -1229,10 +1433,23 @@ impl<M: PeerManager> Simulation<M> {
             PeerAction::Send { peer, message } => {
                 self.trace.mix_u8(11);
                 self.trace.mix_u64(peer.get());
-                if message == SimMessage::GetAddr
-                    && let Some(conn) = self.connections.get_mut(&peer)
-                {
-                    conn.getaddr_sent.get_or_insert(self.now);
+                if let Some(conn) = self.connections.get_mut(&peer) {
+                    match message {
+                        SimMessage::GetAddr => {
+                            conn.getaddr_sent.get_or_insert(self.now);
+                        }
+                        SimMessage::GetHeaders { .. } => {
+                            conn.headers_pending_since.get_or_insert(self.now);
+                        }
+                        SimMessage::GetData(request) => {
+                            PendingBlocks::record(&mut conn.pending_blocks, request, self.now);
+                        }
+                        SimMessage::Headers { .. }
+                        | SimMessage::Block { .. }
+                        | SimMessage::Ping(_)
+                        | SimMessage::Pong(_)
+                        | SimMessage::Addr(_) => {}
+                    }
                 }
                 if self.connections.contains_key(&peer)
                     && !self.rng.chance_bps(self.config.drop_bps)
@@ -1370,6 +1587,32 @@ impl<M: PeerManager> Simulation<M> {
                     accepted: accepted.count,
                     limit,
                 }));
+            }
+        }
+
+        let headers_stall_limit = HEADERS_TIMEOUT.saturating_add(self.config.tick_interval);
+        let block_stall_limit = BLOCK_TIMEOUT.saturating_add(self.config.tick_interval);
+        for (&peer, conn) in &self.connections {
+            if let Some(since) = conn.headers_pending_since {
+                assert!(since <= self.now);
+                let stalled_for = self.now.saturating_sub(since);
+                if stalled_for > headers_stall_limit {
+                    return Err(SimError::Invariant(InvariantViolation::HeadersStallKept {
+                        peer,
+                        stalled_for,
+                    }));
+                }
+            }
+            if let Some(pending) = &conn.pending_blocks {
+                let since = pending.oldest_since();
+                assert!(since <= self.now);
+                let stalled_for = self.now.saturating_sub(since);
+                if stalled_for > block_stall_limit {
+                    return Err(SimError::Invariant(InvariantViolation::BlockStallKept {
+                        peer,
+                        stalled_for,
+                    }));
+                }
             }
         }
 
@@ -1538,6 +1781,625 @@ struct SimPeerSync {
     last_activity: SimTime,
     last_poll: SimTime,
     next_poll: PollKind,
+    best_height: Option<u64>,
+    headers_requested_at: Option<SimTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimDownloadCandidate {
+    peer: PeerId,
+    best_height: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimWindowSlot {
+    Unassigned,
+    InFlight { peer: PeerId },
+    Buffered { peer: PeerId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimPeerInFlight {
+    heights: Vec<u64>,
+    oldest_since: SimTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimWindowStall {
+    peer: PeerId,
+    blocking_height: u64,
+    since: SimTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimDownloadWindow {
+    base_height: u64,
+    slots: std::collections::VecDeque<SimWindowSlot>,
+    peers: std::collections::BTreeMap<PeerId, SimPeerInFlight>,
+    buffered_count: usize,
+    active_stall: Option<SimWindowStall>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallDisconnect {
+    WindowStall(SimDuration),
+    BlockTimeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SimAcceptOutcome {
+    Ignored,
+    Buffered,
+    Connected {
+        new_connected: u64,
+        peers: Vec<PeerId>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SimCandidateTier {
+    AtTip,
+    Unknown,
+    Behind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SimBlockDownloader {
+    window: Option<SimDownloadWindow>,
+    stalling_timeout: SimDuration,
+    block_timeout: SimDuration,
+    released_heights: std::collections::BTreeSet<u64>,
+    blocks_reassigned: u64,
+}
+
+impl SimBlockDownloader {
+    fn new() -> Self {
+        Self {
+            window: None,
+            stalling_timeout: BLOCK_STALLING_TIMEOUT_DEFAULT,
+            block_timeout: BLOCK_TIMEOUT,
+            released_heights: std::collections::BTreeSet::new(),
+            blocks_reassigned: 0,
+        }
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_invariants(&self, connected_height: u64) {
+        assert!(self.stalling_timeout >= BLOCK_STALLING_TIMEOUT_DEFAULT);
+        assert!(self.stalling_timeout <= BLOCK_STALLING_TIMEOUT_MAX);
+        assert!(self.block_timeout.as_millis() > 0);
+        let window_limit = connected_height
+            .saturating_add(u64::try_from(BLOCK_DOWNLOAD_WINDOW).expect("window size fits in u64"));
+        assert!(self.released_heights.len() <= BLOCK_DOWNLOAD_WINDOW);
+        for &height in &self.released_heights {
+            assert!(height > connected_height);
+            assert!(height <= window_limit);
+            assert!(!self.is_slot_occupied(connected_height, height));
+        }
+        let Some(window) = &self.window else {
+            return;
+        };
+        assert_eq!(window.base_height, connected_height.saturating_add(1));
+        assert!(!window.slots.is_empty());
+        assert!(window.slots.len() <= BLOCK_DOWNLOAD_WINDOW);
+        assert!(!matches!(
+            window.slots.front(),
+            Some(SimWindowSlot::Buffered { .. })
+        ));
+        assert!(!matches!(
+            window.slots.back(),
+            Some(SimWindowSlot::Unassigned)
+        ));
+
+        let mut seen_buffered = 0_usize;
+        let mut seen_in_flight = 0_usize;
+        for (offset, &slot) in window.slots.iter().enumerate() {
+            let height = window
+                .base_height
+                .checked_add(u64::try_from(offset).expect("window offset fits in u64"))
+                .expect("window height overflow");
+            match slot {
+                SimWindowSlot::Unassigned => {}
+                SimWindowSlot::InFlight { peer } => {
+                    seen_in_flight += 1;
+                    let entry = window
+                        .peers
+                        .get(&peer)
+                        .expect("in-flight slot peer must be tracked");
+                    assert!(entry.heights.contains(&height));
+                }
+                SimWindowSlot::Buffered { .. } => {
+                    seen_buffered += 1;
+                }
+            }
+        }
+        assert_eq!(seen_buffered, window.buffered_count);
+
+        let mut peer_in_flight_sum = 0_usize;
+        for (&peer, entry) in &window.peers {
+            assert!(!entry.heights.is_empty());
+            assert!(entry.heights.len() <= IN_FLIGHT_PER_PEER_MAX);
+            let mut prev = 0_u64;
+            for &height in &entry.heights {
+                assert!(height > prev);
+                prev = height;
+                let offset = usize::try_from(
+                    height
+                        .checked_sub(window.base_height)
+                        .expect("in-flight height at or above base"),
+                )
+                .expect("window offset fits in usize");
+                assert_eq!(
+                    window.slots.get(offset),
+                    Some(&SimWindowSlot::InFlight { peer })
+                );
+            }
+            peer_in_flight_sum += entry.heights.len();
+        }
+        assert_eq!(peer_in_flight_sum, seen_in_flight);
+
+        if let Some(stall) = window.active_stall {
+            assert_eq!(stall.blocking_height, window.base_height);
+            assert!(window.peers.contains_key(&stall.peer));
+            assert_eq!(
+                window.slots.front(),
+                Some(&SimWindowSlot::InFlight { peer: stall.peer })
+            );
+        }
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_peers_tracked(&self, sync: &std::collections::BTreeMap<PeerId, SimPeerSync>) {
+        if let Some(window) = &self.window {
+            for peer in window.peers.keys() {
+                assert!(sync.contains_key(peer));
+            }
+        }
+    }
+
+    fn peer_in_flight_count(&self, peer: PeerId) -> usize {
+        let count = self
+            .window
+            .as_ref()
+            .and_then(|window| window.peers.get(&peer))
+            .map_or(0, |entry| entry.heights.len());
+        assert!(count <= IN_FLIGHT_PER_PEER_MAX);
+        count
+    }
+
+    #[cfg(test)]
+    fn buffered_count(&self) -> usize {
+        let count = self
+            .window
+            .as_ref()
+            .map_or(0, |window| window.buffered_count);
+        assert!(count < BLOCK_DOWNLOAD_WINDOW);
+        count
+    }
+
+    #[cfg(test)]
+    fn stalling_timeout(&self) -> SimDuration {
+        self.stalling_timeout
+    }
+
+    #[cfg(test)]
+    fn blocks_reassigned(&self) -> u64 {
+        self.blocks_reassigned
+    }
+
+    fn assign_blocks(
+        &mut self,
+        connected_height: u64,
+        tip_height: u64,
+        candidates: &[SimDownloadCandidate],
+        preferred: Option<PeerId>,
+        now: SimTime,
+    ) -> Vec<(PeerId, BlockRequest)> {
+        self.assert_invariants(connected_height);
+        if connected_height >= tip_height {
+            if let Some(window) = self.window.as_mut() {
+                window.active_stall = None;
+            }
+            self.assert_invariants(connected_height);
+            return Vec::new();
+        }
+
+        let has_tip_or_unknown = candidates.iter().any(|candidate| {
+            sim_candidate_tier(*candidate, tip_height) != SimCandidateTier::Behind
+        });
+
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by_key(|candidate| {
+            let tier = sim_candidate_tier(*candidate, tip_height);
+            let not_preferred = preferred != Some(candidate.peer);
+            let in_flight = self.peer_in_flight_count(candidate.peer);
+            (tier, not_preferred, in_flight, candidate.peer)
+        });
+
+        let window_start = connected_height.saturating_add(1);
+        let window_end = tip_height.min(connected_height.saturating_add(
+            u64::try_from(BLOCK_DOWNLOAD_WINDOW).expect("window size fits in u64"),
+        ));
+
+        let mut requests = Vec::new();
+        for candidate in &ordered {
+            let already = self.peer_in_flight_count(candidate.peer);
+            let free = IN_FLIGHT_PER_PEER_MAX - already;
+            if free == 0 {
+                continue;
+            }
+            let mut picked = Vec::with_capacity(free);
+            let mut height = window_start;
+            while height <= window_end && picked.len() < free {
+                if !self.is_slot_occupied(connected_height, height)
+                    && sim_candidate_eligible_for_height(*candidate, height, has_tip_or_unknown)
+                {
+                    picked.push(height);
+                }
+                let Some(next_height) = height.checked_add(1) else {
+                    break;
+                };
+                height = next_height;
+            }
+            if picked.is_empty() {
+                continue;
+            }
+            for &assigned_height in &picked {
+                self.mark_in_flight(connected_height, assigned_height, candidate.peer, now);
+            }
+            requests.push((candidate.peer, BlockRequest::new(&picked)));
+        }
+
+        assert!(requests.len() <= candidates.len());
+        self.refresh_window_stall(
+            connected_height,
+            tip_height,
+            &ordered,
+            has_tip_or_unknown,
+            now,
+        );
+        self.assert_invariants(connected_height);
+        requests
+    }
+
+    fn accept_block(
+        &mut self,
+        connected_height: u64,
+        tip_height: u64,
+        peer: PeerId,
+        height: u64,
+        now: SimTime,
+    ) -> SimAcceptOutcome {
+        self.assert_invariants(connected_height);
+        let expected = connected_height.saturating_add(1);
+        if height < expected {
+            return SimAcceptOutcome::Ignored;
+        }
+        let Ok(offset) = usize::try_from(height - expected) else {
+            return SimAcceptOutcome::Ignored;
+        };
+        let matches_slot = self.window.as_ref().is_some_and(|window| {
+            window.slots.get(offset) == Some(&SimWindowSlot::InFlight { peer })
+        });
+        if !matches_slot {
+            return SimAcceptOutcome::Ignored;
+        }
+
+        self.clear_peer_in_flight_height(peer, height, now);
+        if height > expected {
+            let window = self.window.as_mut().expect("in-flight block has window");
+            window.slots[offset] = SimWindowSlot::Buffered { peer };
+            window.buffered_count += 1;
+            self.assert_invariants(connected_height);
+            return SimAcceptOutcome::Buffered;
+        }
+
+        assert_eq!(height, expected);
+        let (new_connected, connected_peers) = {
+            let window = self.window.as_mut().expect("oldest block is in window");
+            let oldest = window.slots.pop_front().expect("oldest slot present");
+            assert_eq!(oldest, SimWindowSlot::InFlight { peer });
+            let mut connected_peers = vec![peer];
+            while let Some(&SimWindowSlot::Buffered {
+                peer: buffered_peer,
+            }) = window.slots.front()
+            {
+                let popped = window.slots.pop_front();
+                assert_eq!(
+                    popped,
+                    Some(SimWindowSlot::Buffered {
+                        peer: buffered_peer,
+                    })
+                );
+                assert!(window.buffered_count >= 1);
+                window.buffered_count -= 1;
+                connected_peers.push(buffered_peer);
+            }
+            let connected_count =
+                u64::try_from(connected_peers.len()).expect("connected batch fits in u64");
+            let new_connected = connected_height
+                .checked_add(connected_count)
+                .expect("connected height overflow");
+            window.base_height = new_connected.saturating_add(1);
+            window.active_stall = None;
+            (new_connected, connected_peers)
+        };
+        self.trim_window();
+        if new_connected >= tip_height {
+            self.stalling_timeout = BLOCK_STALLING_TIMEOUT_DEFAULT;
+        } else {
+            self.stalling_timeout =
+                SimDuration::from_std(crate::block_download::decay_stalling_timeout(
+                    self.stalling_timeout.to_std(),
+                    connected_peers.len(),
+                ));
+        }
+        self.assert_invariants(new_connected);
+        SimAcceptOutcome::Connected {
+            new_connected,
+            peers: connected_peers,
+        }
+    }
+
+    fn remove_peer(&mut self, peer: PeerId, connected_height: u64) {
+        self.assert_invariants(connected_height);
+        if let Some(window) = self.window.as_mut() {
+            if window.active_stall.is_some_and(|stall| stall.peer == peer) {
+                window.active_stall = None;
+            }
+            if let Some(entry) = window.peers.remove(&peer) {
+                for height in entry.heights {
+                    let offset = usize::try_from(
+                        height
+                            .checked_sub(window.base_height)
+                            .expect("in-flight height at or above base"),
+                    )
+                    .expect("window offset fits in usize");
+                    assert_eq!(
+                        window.slots.get(offset),
+                        Some(&SimWindowSlot::InFlight { peer })
+                    );
+                    window.slots[offset] = SimWindowSlot::Unassigned;
+                    self.released_heights.insert(height);
+                }
+                self.trim_window();
+            }
+        }
+        self.assert_invariants(connected_height);
+    }
+
+    fn tick(&mut self, now: SimTime, connected_height: u64) -> Vec<(PeerId, StallDisconnect)> {
+        self.assert_invariants(connected_height);
+        let mut disconnects = Vec::new();
+        let Some(window) = self.window.as_mut() else {
+            return disconnects;
+        };
+        let mut stalled_peer = None;
+
+        if let Some(stall) = window.active_stall {
+            assert!(stall.since <= now);
+            if now.saturating_sub(stall.since) >= self.stalling_timeout {
+                let used = self.stalling_timeout;
+                self.stalling_timeout =
+                    SimDuration::from_millis(self.stalling_timeout.as_millis().saturating_mul(2))
+                        .min(BLOCK_STALLING_TIMEOUT_MAX);
+                window.active_stall = None;
+                stalled_peer = Some(stall.peer);
+                disconnects.push((stall.peer, StallDisconnect::WindowStall(used)));
+            }
+        }
+
+        for (&peer, entry) in &window.peers {
+            if stalled_peer == Some(peer) {
+                continue;
+            }
+            assert!(entry.oldest_since <= now);
+            if now.saturating_sub(entry.oldest_since) >= self.block_timeout {
+                disconnects.push((peer, StallDisconnect::BlockTimeout));
+            }
+        }
+
+        self.assert_invariants(connected_height);
+        disconnects
+    }
+
+    fn is_slot_occupied(&self, connected_height: u64, height: u64) -> bool {
+        let Some(window) = &self.window else {
+            return false;
+        };
+        assert_eq!(window.base_height, connected_height.saturating_add(1));
+        let offset = usize::try_from(
+            height
+                .checked_sub(window.base_height)
+                .expect("height is within download window"),
+        )
+        .expect("window offset fits in usize");
+        matches!(
+            window.slots.get(offset),
+            Some(SimWindowSlot::InFlight { .. } | SimWindowSlot::Buffered { .. })
+        )
+    }
+
+    fn mark_in_flight(&mut self, connected_height: u64, height: u64, peer: PeerId, now: SimTime) {
+        let base_height = connected_height.saturating_add(1);
+        let offset = usize::try_from(
+            height
+                .checked_sub(base_height)
+                .expect("assigned block is above connected height"),
+        )
+        .expect("window offset fits in usize");
+        assert!(offset < BLOCK_DOWNLOAD_WINDOW);
+        let window = self.window.get_or_insert_with(|| SimDownloadWindow {
+            base_height,
+            slots: std::collections::VecDeque::new(),
+            peers: std::collections::BTreeMap::new(),
+            buffered_count: 0,
+            active_stall: None,
+        });
+        assert_eq!(window.base_height, base_height);
+        while window.slots.len() <= offset {
+            window.slots.push_back(SimWindowSlot::Unassigned);
+        }
+        assert_eq!(window.slots[offset], SimWindowSlot::Unassigned);
+        if self.released_heights.remove(&height) {
+            self.blocks_reassigned = self.blocks_reassigned.saturating_add(1);
+        }
+        window.slots[offset] = SimWindowSlot::InFlight { peer };
+
+        let entry = window.peers.entry(peer).or_insert_with(|| SimPeerInFlight {
+            heights: Vec::with_capacity(IN_FLIGHT_PER_PEER_MAX),
+            oldest_since: now,
+        });
+        assert!(entry.heights.len() < IN_FLIGHT_PER_PEER_MAX);
+        let insert_at = entry
+            .heights
+            .binary_search(&height)
+            .expect_err("duplicate in-flight height for peer");
+        entry.heights.insert(insert_at, height);
+    }
+
+    fn clear_peer_in_flight_height(&mut self, peer: PeerId, height: u64, now: SimTime) {
+        let window = self.window.as_mut().expect("in-flight block has window");
+        let remove_peer = {
+            let entry = window
+                .peers
+                .get_mut(&peer)
+                .expect("accepted block must be in flight on peer");
+            assert!(entry.heights.len() <= IN_FLIGHT_PER_PEER_MAX);
+            let index = entry
+                .heights
+                .iter()
+                .position(|&existing| existing == height)
+                .expect("accepted block height must exist for peer");
+            entry.heights.remove(index);
+            assert!(!entry.heights.contains(&height));
+            if entry.heights.is_empty() {
+                true
+            } else {
+                if index == 0 {
+                    entry.oldest_since = now;
+                }
+                false
+            }
+        };
+        if remove_peer {
+            window.peers.remove(&peer);
+        }
+    }
+
+    fn trim_window(&mut self) {
+        let is_empty = if let Some(window) = self.window.as_mut() {
+            while matches!(window.slots.back(), Some(SimWindowSlot::Unassigned)) {
+                window.slots.pop_back();
+            }
+            if window.slots.is_empty() {
+                assert!(window.peers.is_empty());
+                assert_eq!(window.buffered_count, 0);
+                assert!(window.active_stall.is_none());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_empty {
+            self.window = None;
+        }
+    }
+
+    fn refresh_window_stall(
+        &mut self,
+        connected_height: u64,
+        tip_height: u64,
+        candidates: &[SimDownloadCandidate],
+        has_tip_or_unknown: bool,
+        now: SimTime,
+    ) {
+        let Some((holder, base_height)) = self.window.as_ref().and_then(|window| {
+            let SimWindowSlot::InFlight { peer } = *window.slots.front()? else {
+                return None;
+            };
+            Some((peer, window.base_height))
+        }) else {
+            if let Some(window) = self.window.as_mut() {
+                window.active_stall = None;
+            }
+            return;
+        };
+
+        let window_limit = connected_height
+            .saturating_add(u64::try_from(BLOCK_DOWNLOAD_WINDOW).expect("window size fits in u64"));
+        if tip_height <= window_limit {
+            let window = self.window.as_mut().expect("active window exists");
+            window.active_stall = None;
+            return;
+        }
+        let blocked_height = window_limit.saturating_add(1);
+        assert!(blocked_height > base_height);
+        assert!(blocked_height <= tip_height);
+
+        let has_waiting_peer = candidates.iter().any(|candidate| {
+            candidate.peer != holder
+                && self.peer_in_flight_count(candidate.peer) < IN_FLIGHT_PER_PEER_MAX
+                && sim_candidate_eligible_for_height(*candidate, blocked_height, has_tip_or_unknown)
+        });
+        let window = self.window.as_mut().expect("active window exists");
+        if !has_waiting_peer {
+            window.active_stall = None;
+            return;
+        }
+        assert_eq!(window.slots.len(), BLOCK_DOWNLOAD_WINDOW);
+        assert!(
+            !window
+                .slots
+                .iter()
+                .any(|slot| matches!(slot, SimWindowSlot::Unassigned))
+        );
+
+        match window.active_stall {
+            Some(stall) => {
+                assert_eq!(stall.peer, holder);
+                assert_eq!(stall.blocking_height, base_height);
+            }
+            None => {
+                window.active_stall = Some(SimWindowStall {
+                    peer: holder,
+                    blocking_height: base_height,
+                    since: now,
+                });
+            }
+        }
+    }
+}
+
+fn sim_candidate_tier(candidate: SimDownloadCandidate, tip_height: u64) -> SimCandidateTier {
+    match candidate.best_height {
+        Some(best) if best >= tip_height => SimCandidateTier::AtTip,
+        None => SimCandidateTier::Unknown,
+        Some(_) => SimCandidateTier::Behind,
+    }
+}
+
+fn sim_candidate_eligible_for_height(
+    candidate: SimDownloadCandidate,
+    height: u64,
+    has_tip_or_unknown: bool,
+) -> bool {
+    assert!(height >= 1);
+    match candidate.best_height {
+        None => true,
+        Some(best) => height <= best || !has_tip_or_unknown,
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StallStats {
+    pub(crate) headers_timeouts: u64,
+    pub(crate) block_timeouts: u64,
+    pub(crate) window_stall_timeouts: u64,
+    pub(crate) blocks_reassigned: u64,
 }
 
 #[cfg(test)]
@@ -1573,11 +2435,16 @@ pub(crate) struct SimPeerManager {
     inner: crate::peer_manager::PeerManager<SimGroupMapper>,
     sync: std::collections::BTreeMap<PeerId, SimPeerSync>,
     peer_timeout: SimDuration,
+    headers_timeout: SimDuration,
     poll_interval: SimDuration,
-    best_tip_height: u64,
+    headers_tip_height: u64,
+    connected_height: u64,
+    downloader: SimBlockDownloader,
     next_ping_nonce: u64,
     #[cfg(test)]
     feeler: Option<FeelerSchedule>,
+    #[cfg(test)]
+    stall_stats: StallStats,
 }
 
 impl SimPeerManager {
@@ -1607,11 +2474,16 @@ impl SimPeerManager {
                 inner: crate::peer_manager::PeerManager::new(config, addrman),
                 sync: std::collections::BTreeMap::new(),
                 peer_timeout: DEFAULT_PEER_TIMEOUT,
+                headers_timeout: HEADERS_TIMEOUT,
                 poll_interval: DEFAULT_POLL_INTERVAL,
-                best_tip_height: 0,
+                headers_tip_height: 0,
+                connected_height: 0,
+                downloader: SimBlockDownloader::new(),
                 next_ping_nonce: 1,
                 #[cfg(test)]
                 feeler: None,
+                #[cfg(test)]
+                stall_stats: StallStats::default(),
             },
             seeded_groups,
         )
@@ -1626,10 +2498,14 @@ impl SimPeerManager {
             inner: crate::peer_manager::PeerManager::new(config, addrman),
             sync: std::collections::BTreeMap::new(),
             peer_timeout: DEFAULT_PEER_TIMEOUT,
+            headers_timeout: HEADERS_TIMEOUT,
             poll_interval: DEFAULT_POLL_INTERVAL,
-            best_tip_height: 0,
+            headers_tip_height: 0,
+            connected_height: 0,
+            downloader: SimBlockDownloader::new(),
             next_ping_nonce: 1,
             feeler: None,
+            stall_stats: StallStats::default(),
         }
     }
 
@@ -1642,6 +2518,82 @@ impl SimPeerManager {
     #[cfg(test)]
     pub(crate) fn inner(&self) -> &crate::peer_manager::PeerManager<SimGroupMapper> {
         &self.inner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_stats(&self) -> StallStats {
+        StallStats {
+            blocks_reassigned: self.downloader.blocks_reassigned(),
+            ..self.stall_stats
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headers_tip_height(&self) -> u64 {
+        self.headers_tip_height
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stalling_timeout(&self) -> SimDuration {
+        self.downloader.stalling_timeout()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_blocks(&self) -> usize {
+        self.downloader.buffered_count()
+    }
+
+    fn assign_blocks(
+        &mut self,
+        preferred: Option<PeerId>,
+        now: SimTime,
+        actions: &mut Vec<PeerAction>,
+    ) {
+        let candidates: Vec<SimDownloadCandidate> = self
+            .sync
+            .iter()
+            .map(|(&peer, sync)| SimDownloadCandidate {
+                peer,
+                best_height: sync.best_height,
+            })
+            .collect();
+        let requests = self.downloader.assign_blocks(
+            self.connected_height,
+            self.headers_tip_height,
+            &candidates,
+            preferred,
+            now,
+        );
+        for (peer, request) in requests {
+            actions.push(PeerAction::Send {
+                peer,
+                message: SimMessage::GetData(request),
+            });
+        }
+    }
+
+    fn disconnect_peer(
+        &mut self,
+        peer: PeerId,
+        now: SimTime,
+        rng: &mut SimRng,
+        pm_actions: &mut Vec<crate::peer_manager::PeerAction>,
+        actions: &mut Vec<PeerAction>,
+    ) {
+        let removed = self.sync.remove(&peer);
+        assert!(removed.is_some());
+        self.downloader.remove_peer(peer, self.connected_height);
+        self.inner.handle(
+            crate::peer_manager::PeerEvent::Disconnected {
+                peer,
+                now_secs: now.as_secs(),
+            },
+            rng,
+            pm_actions,
+        );
+        assert!(self.inner.peer(peer).is_none());
+        assert_eq!(self.downloader.peer_in_flight_count(peer), 0);
+        actions.push(PeerAction::Disconnect { peer });
     }
 
     fn translate_actions(
@@ -1663,6 +2615,7 @@ impl SimPeerManager {
                 }
                 crate::peer_manager::PeerAction::Disconnect { peer, .. } => {
                     self.sync.remove(&peer);
+                    self.downloader.remove_peer(peer, self.connected_height);
                     actions.push(PeerAction::Disconnect { peer });
                 }
             }
@@ -1698,18 +2651,21 @@ impl PeerManager for SimPeerManager {
                         SimPeerSync {
                             last_activity: now,
                             last_poll: now,
-                            next_poll: PollKind::GetHeaders,
+                            next_poll: PollKind::Ping,
+                            best_height: None,
+                            headers_requested_at: Some(now),
                         },
                     );
                     assert!(previous.is_none());
                     actions.push(PeerAction::Send {
                         peer,
                         message: SimMessage::GetHeaders {
-                            from_height: self.best_tip_height,
+                            from_height: self.headers_tip_height,
                         },
                     });
                 }
                 self.translate_actions(&pm_actions, actions);
+                self.assign_blocks(None, now, actions);
             }
             PeerEvent::DialFailed { addr, role, now } => {
                 self.inner.handle(
@@ -1741,12 +2697,63 @@ impl PeerManager for SimPeerManager {
                                 &mut pm_actions,
                             );
                             self.translate_actions(&pm_actions, actions);
-                            return;
-                        }
-                        if count > 0 {
-                            self.best_tip_height = self.best_tip_height.max(tip_height);
+                            self.assign_blocks(None, now, actions);
+                        } else {
+                            sync.headers_requested_at = None;
+                            let preferred = if count > 0 {
+                                sync.best_height = Some(
+                                    sync.best_height
+                                        .map_or(tip_height, |prev| prev.max(tip_height)),
+                                );
+                                self.headers_tip_height = self.headers_tip_height.max(tip_height);
+                                if count == HEADERS_PER_MESSAGE_MAX {
+                                    sync.headers_requested_at = Some(now);
+                                    actions.push(PeerAction::Send {
+                                        peer,
+                                        message: SimMessage::GetHeaders {
+                                            from_height: self.headers_tip_height,
+                                        },
+                                    });
+                                }
+                                Some(peer)
+                            } else {
+                                None
+                            };
+                            self.assign_blocks(preferred, now, actions);
                         }
                     }
+                    SimMessage::Block { height } => match self.downloader.accept_block(
+                        self.connected_height,
+                        self.headers_tip_height,
+                        peer,
+                        height,
+                        now,
+                    ) {
+                        SimAcceptOutcome::Ignored => {}
+                        SimAcceptOutcome::Buffered => {
+                            self.assign_blocks(Some(peer), now, actions);
+                        }
+                        SimAcceptOutcome::Connected {
+                            new_connected,
+                            peers: connected_peers,
+                        } => {
+                            assert!(new_connected > self.connected_height);
+                            assert!(new_connected <= self.headers_tip_height);
+                            self.connected_height = new_connected;
+                            for block_peer in connected_peers {
+                                self.inner.handle(
+                                    crate::peer_manager::PeerEvent::NewBlock {
+                                        peer: block_peer,
+                                        now_secs: now.as_secs(),
+                                    },
+                                    rng,
+                                    &mut pm_actions,
+                                );
+                            }
+                            self.translate_actions(&pm_actions, actions);
+                            self.assign_blocks(Some(peer), now, actions);
+                        }
+                    },
                     SimMessage::Ping(nonce) => {
                         actions.push(PeerAction::Send {
                             peer,
@@ -1767,10 +2774,50 @@ impl PeerManager for SimPeerManager {
                         );
                         self.translate_actions(&pm_actions, actions);
                     }
-                    SimMessage::GetHeaders { .. } | SimMessage::Pong(_) | SimMessage::GetAddr => {}
+                    SimMessage::GetHeaders { .. }
+                    | SimMessage::GetData(_)
+                    | SimMessage::Pong(_)
+                    | SimMessage::GetAddr => {}
                 }
             }
             PeerEvent::Tick { now } => {
+                let headers_stalled: Vec<PeerId> = self
+                    .sync
+                    .iter()
+                    .filter_map(|(&peer, sync)| {
+                        sync.headers_requested_at
+                            .is_some_and(|since| now.saturating_sub(since) >= self.headers_timeout)
+                            .then_some(peer)
+                    })
+                    .collect();
+                for peer in headers_stalled {
+                    #[cfg(test)]
+                    {
+                        self.stall_stats.headers_timeouts =
+                            self.stall_stats.headers_timeouts.saturating_add(1);
+                    }
+                    self.disconnect_peer(peer, now, rng, &mut pm_actions, actions);
+                }
+
+                let block_disconnects = self.downloader.tick(now, self.connected_height);
+                for (peer, reason) in block_disconnects {
+                    assert!(self.sync.contains_key(&peer));
+                    #[cfg(test)]
+                    match reason {
+                        StallDisconnect::WindowStall(_) => {
+                            self.stall_stats.window_stall_timeouts =
+                                self.stall_stats.window_stall_timeouts.saturating_add(1);
+                        }
+                        StallDisconnect::BlockTimeout => {
+                            self.stall_stats.block_timeouts =
+                                self.stall_stats.block_timeouts.saturating_add(1);
+                        }
+                    }
+                    #[cfg(not(test))]
+                    let _ = reason;
+                    self.disconnect_peer(peer, now, rng, &mut pm_actions, actions);
+                }
+
                 let stale: Vec<PeerId> = self
                     .sync
                     .iter()
@@ -1780,17 +2827,7 @@ impl PeerManager for SimPeerManager {
                     })
                     .collect();
                 for peer in stale {
-                    let removed = self.sync.remove(&peer);
-                    assert!(removed.is_some());
-                    self.inner.handle(
-                        crate::peer_manager::PeerEvent::Disconnected {
-                            peer,
-                            now_secs: now.as_secs(),
-                        },
-                        rng,
-                        &mut pm_actions,
-                    );
-                    actions.push(PeerAction::Disconnect { peer });
+                    self.disconnect_peer(peer, now, rng, &mut pm_actions, actions);
                 }
 
                 let poll_peers: Vec<(PeerId, PollKind)> = self
@@ -1804,6 +2841,12 @@ impl PeerManager for SimPeerManager {
                                 PollKind::GetHeaders => PollKind::Ping,
                                 PollKind::Ping => PollKind::GetHeaders,
                             };
+                            if kind == PollKind::GetHeaders {
+                                if sync.headers_requested_at.is_some() {
+                                    return None;
+                                }
+                                sync.headers_requested_at = Some(now);
+                            }
                             Some((peer, kind))
                         } else {
                             None
@@ -1813,7 +2856,7 @@ impl PeerManager for SimPeerManager {
                 for (peer, kind) in poll_peers {
                     let message = match kind {
                         PollKind::GetHeaders => SimMessage::GetHeaders {
-                            from_height: self.best_tip_height,
+                            from_height: self.headers_tip_height,
                         },
                         PollKind::Ping => {
                             let nonce = self.next_ping_nonce;
@@ -1835,6 +2878,7 @@ impl PeerManager for SimPeerManager {
                     &mut pm_actions,
                 );
                 self.translate_actions(&pm_actions, actions);
+                self.assign_blocks(None, now, actions);
 
                 #[cfg(test)]
                 if let Some(feeler) = self.feeler.as_mut()
@@ -1849,6 +2893,7 @@ impl PeerManager for SimPeerManager {
             }
             PeerEvent::Disconnected { peer, now } => {
                 self.sync.remove(&peer);
+                self.downloader.remove_peer(peer, self.connected_height);
                 self.inner.handle(
                     crate::peer_manager::PeerEvent::Disconnected {
                         peer,
@@ -1858,8 +2903,12 @@ impl PeerManager for SimPeerManager {
                     &mut pm_actions,
                 );
                 self.translate_actions(&pm_actions, actions);
+                self.assign_blocks(None, now, actions);
             }
         }
+        self.downloader.assert_invariants(self.connected_height);
+        self.downloader.assert_peers_tracked(&self.sync);
+        assert!(self.connected_height <= self.headers_tip_height);
         assert_eq!(self.sync.len(), self.inner.slot_counts().total());
         assert!(actions.len().saturating_sub(start_actions) <= ACTIONS_PER_STEP_MAX);
     }
@@ -1872,12 +2921,12 @@ impl PeerManager for SimPeerManager {
                 peer: peer.peer(),
                 group: netgroup_to_sim_group(peer.group()),
                 role: peer.role(),
-                in_flight: 0,
+                in_flight: self.downloader.peer_in_flight_count(peer.peer()),
             })
             .collect();
         ManagerSnapshot {
             peers,
-            best_tip_height: self.best_tip_height,
+            best_tip_height: self.connected_height,
         }
     }
 
@@ -1942,6 +2991,7 @@ struct ActivePeer {
     last_activity: SimTime,
     last_poll: SimTime,
     next_poll: PollKind,
+    headers_requested_at: Option<SimTime>,
     addr_relay: Option<AddrRelay>,
 }
 
@@ -2070,6 +3120,7 @@ impl SkeletonPeerManager {
                         last_activity: now,
                         last_poll: now,
                         next_poll: PollKind::GetHeaders,
+                        headers_requested_at: Some(now),
                         addr_relay,
                     },
                 );
@@ -2099,6 +3150,7 @@ impl SkeletonPeerManager {
                             actions.push(PeerAction::Disconnect { peer });
                             return;
                         }
+                        active.headers_requested_at = None;
                         if count > 0 {
                             self.best_tip_height = self.best_tip_height.max(tip_height);
                         }
@@ -2143,7 +3195,11 @@ impl SkeletonPeerManager {
                             );
                         }
                     }
-                    SimMessage::GetHeaders { .. } | SimMessage::Pong(_) | SimMessage::GetAddr => {}
+                    SimMessage::GetHeaders { .. }
+                    | SimMessage::GetData(_)
+                    | SimMessage::Block { .. }
+                    | SimMessage::Pong(_)
+                    | SimMessage::GetAddr => {}
                 }
             }
             PeerEvent::Tick { now } => {
@@ -2151,8 +3207,12 @@ impl SkeletonPeerManager {
                     .peers
                     .iter()
                     .filter_map(|(&peer, active)| {
-                        (now.saturating_sub(active.last_activity) >= self.peer_timeout)
-                            .then_some(peer)
+                        let inactive =
+                            now.saturating_sub(active.last_activity) >= self.peer_timeout;
+                        let headers_stalled = active
+                            .headers_requested_at
+                            .is_some_and(|since| now.saturating_sub(since) >= HEADERS_TIMEOUT);
+                        (inactive || headers_stalled).then_some(peer)
                     })
                     .collect();
                 for peer in stale {
@@ -2171,6 +3231,9 @@ impl SkeletonPeerManager {
                                 PollKind::GetHeaders => PollKind::Ping,
                                 PollKind::Ping => PollKind::GetHeaders,
                             };
+                            if kind == PollKind::GetHeaders {
+                                active.headers_requested_at.get_or_insert(now);
+                            }
                             Some((peer, kind))
                         } else {
                             None
@@ -2388,10 +3451,28 @@ pub(crate) mod fuzz {
         let manual_byte = data.get(cursor).copied().unwrap_or(0);
         cursor = cursor.saturating_add(1);
         let anchor_byte = data.get(cursor).copied().unwrap_or(0);
+        cursor = cursor.saturating_add(1);
+        let stall_headers_mask = data.get(cursor).copied().unwrap_or(0);
+        cursor = cursor.saturating_add(1);
+        let stall_blocks_mask = data.get(cursor).copied().unwrap_or(0);
 
         for (index, node) in nodes.iter_mut().enumerate().take(u8::BITS as usize) {
             if flood_mask & (1 << index) != 0 {
                 node.behavior = super::NodeBehavior::AddrFlood;
+            }
+            let stall_headers = stall_headers_mask & (1 << index) != 0;
+            let stall_blocks = stall_blocks_mask & (1 << index) != 0;
+            match (stall_headers, stall_blocks) {
+                (true, true) => {
+                    node.behavior = super::NodeBehavior::Stall(super::StallKind::HeadersAndBlocks);
+                }
+                (true, false) => {
+                    node.behavior = super::NodeBehavior::Stall(super::StallKind::Headers);
+                }
+                (false, true) => {
+                    node.behavior = super::NodeBehavior::Stall(super::StallKind::Blocks);
+                }
+                (false, false) => {}
             }
         }
         assert!(sybil_count <= nodes.len());
@@ -2565,6 +3646,10 @@ pub(crate) mod fuzz {
             (
                 "full-slots-manual-anchors",
                 include_bytes!("../fuzz/corpus/simulator/full-slots-manual-anchors").as_slice(),
+            ),
+            (
+                "stalling-peers",
+                include_bytes!("../fuzz/corpus/simulator/stalling-peers").as_slice(),
             ),
         ];
 
@@ -3667,6 +4752,8 @@ mod tests {
                             self.got_pongs.push(nonce);
                         }
                         super::SimMessage::GetHeaders { .. }
+                        | super::SimMessage::GetData(_)
+                        | super::SimMessage::Block { .. }
                         | super::SimMessage::Ping(_)
                         | super::SimMessage::GetAddr
                         | super::SimMessage::Addr(_) => {}
@@ -5778,6 +6865,7 @@ mod tests {
             &mut actions,
         );
         assert!(actions.is_empty());
+        assert_eq!(mgr.headers_tip_height(), 0);
         assert_eq!(mgr.snapshot().best_tip_height, 0);
 
         actions.clear();
@@ -5793,8 +6881,48 @@ mod tests {
             &mut rng,
             &mut actions,
         );
-        assert!(actions.is_empty());
-        assert_eq!(mgr.snapshot().best_tip_height, 2_000);
+        let expected_heights: Vec<u64> =
+            (1..=u64::try_from(super::IN_FLIGHT_PER_PEER_MAX).unwrap()).collect();
+        assert_eq!(
+            actions,
+            vec![
+                super::PeerAction::Send {
+                    peer: super::PeerId::new(1),
+                    message: super::SimMessage::GetHeaders { from_height: 2_000 },
+                },
+                super::PeerAction::Send {
+                    peer: super::PeerId::new(1),
+                    message: super::SimMessage::GetData(super::BlockRequest::new(
+                        &expected_heights
+                    )),
+                },
+            ]
+        );
+        assert_eq!(mgr.headers_tip_height(), 2_000);
+        assert_eq!(mgr.snapshot().best_tip_height, 0);
+        assert_eq!(
+            mgr.snapshot().peers[0].in_flight,
+            super::IN_FLIGHT_PER_PEER_MAX
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::Block { height: 1 },
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.snapshot().best_tip_height, 1);
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Send {
+                peer: super::PeerId::new(1),
+                message: super::SimMessage::GetData(super::BlockRequest::new(&[17])),
+            }]
+        );
 
         actions.clear();
         mgr.handle(
@@ -6399,5 +7527,1212 @@ mod tests {
         ));
         assert!(dead_entry.attempts >= 1);
         assert_eq!(final_addrman.tried_collisions_len(), 0);
+    }
+
+    fn stalling_node(
+        octet: u8,
+        asn: u32,
+        kind: super::StallKind,
+        height: u64,
+    ) -> super::SimNodeConfig {
+        super::SimNodeConfig {
+            addr: v4(198, 51, 101, octet),
+            group: super::NetGroup::Asn(asn),
+            behavior: super::NodeBehavior::Stall(kind),
+            reachable: true,
+            initial_height: height,
+        }
+    }
+
+    #[test]
+    fn stalling_headers_peer_answers_pings_times_out_and_reaches_honest_tip() {
+        let mut nodes = Vec::new();
+        for i in 1_u8..=4 {
+            nodes.push(stalling_node(
+                i,
+                30_000 + u32::from(i),
+                super::StallKind::Headers,
+                20,
+            ));
+        }
+        let honest = honest_node(1, 40_001, 20);
+        nodes.push(honest);
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 4,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut config = base_config(nodes.clone());
+        config.bounds = super::PeerBounds {
+            max_full_outbound: 4,
+            max_block_relay_only: 0,
+            max_manual_peers: 0,
+            max_automatic_outbound: 4,
+            max_total_peers: 4,
+            max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
+        };
+        config.block_interval = Some(super::SimDuration::from_mins(10));
+        config.liveness_bound = super::SimDuration::from_mins(10);
+
+        let run = |seed: u64| {
+            let mut sim = build_peer_manager_sim(seed, config.clone(), pm_config.clone(), &nodes);
+            sim.schedule_reachability(super::SimTime::ZERO, honest.addr, false)
+                .unwrap();
+            let before_timeout = super::SimTime::ZERO
+                .saturating_add(super::DEFAULT_PEER_TIMEOUT)
+                .saturating_add(super::SimDuration::from_secs(30));
+            let mid = sim.run_until(before_timeout, 100_000).unwrap();
+            assert_eq!(mid.connections_closed, 0);
+            assert_eq!(mid.best_tip_height, 0);
+            assert_eq!(sim.manager().snapshot().peers.len(), 4);
+            assert_eq!(sim.manager().stall_stats().headers_timeouts, 0);
+
+            sim.schedule_reachability(
+                before_timeout.saturating_add(super::SimDuration::from_secs(1)),
+                honest.addr,
+                true,
+            )
+            .unwrap();
+            let outcome = sim
+                .run_until(
+                    super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(1)),
+                    1_000_000,
+                )
+                .unwrap();
+            (outcome, sim.manager().stall_stats())
+        };
+
+        let (first, stats) = run(182_001);
+        let (replay, replay_stats) = run(182_001);
+        assert_eq!(first, replay);
+        assert_eq!(stats, replay_stats);
+        assert!(stats.headers_timeouts >= 4);
+        assert_eq!(stats.block_timeouts, 0);
+        assert!(first.connections_closed >= 4);
+        assert!(first.best_tip_height >= 25);
+    }
+
+    #[test]
+    fn stalling_blocks_peer_times_out_disconnects_and_reassigns_to_honest_peer() {
+        let staller = stalling_node(1, 31_001, super::StallKind::Blocks, 24);
+        let mut honest = honest_node(2, 41_001, 24);
+        honest.reachable = false;
+        let nodes = vec![staller, honest];
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 2,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut config = base_config(nodes.clone());
+        config.bounds = super::PeerBounds {
+            max_full_outbound: 2,
+            max_block_relay_only: 0,
+            max_manual_peers: 0,
+            max_automatic_outbound: 2,
+            max_total_peers: 2,
+            max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
+        };
+        config.block_interval = None;
+        config.liveness_bound = super::SimDuration::from_mins(15);
+
+        let mut sim = build_peer_manager_sim(182_002, config, pm_config, &nodes);
+        sim.schedule_reachability(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(3)),
+            honest.addr,
+            true,
+        )
+        .unwrap();
+
+        let past_headers_timeout = super::SimTime::ZERO
+            .saturating_add(super::HEADERS_TIMEOUT)
+            .saturating_add(super::SimDuration::from_secs(30));
+        let mid = sim.run_until(past_headers_timeout, 100_000).unwrap();
+        assert_eq!(mid.best_tip_height, 0);
+        assert_eq!(sim.manager().headers_tip_height(), 24);
+        assert_eq!(sim.manager().buffered_blocks(), 8);
+        assert_eq!(sim.manager().stall_stats().headers_timeouts, 0);
+        assert_eq!(sim.manager().stall_stats().block_timeouts, 0);
+        assert_eq!(sim.manager().snapshot().peers.len(), 2);
+
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(12)),
+                200_000,
+            )
+            .unwrap();
+        let stats = sim.manager().stall_stats();
+        assert_eq!(outcome.best_tip_height, 24);
+        assert_eq!(sim.manager().buffered_blocks(), 0);
+        assert_eq!(stats.headers_timeouts, 0);
+        assert_eq!(stats.block_timeouts, 1);
+        assert_eq!(stats.window_stall_timeouts, 0);
+        assert_eq!(
+            stats.blocks_reassigned,
+            u64::try_from(super::IN_FLIGHT_PER_PEER_MAX).unwrap()
+        );
+        assert!(outcome.connections_closed >= 1);
+    }
+
+    #[test]
+    fn stalling_blocks_peer_window_stall_reassigns_quickly_and_reaches_honest_tip() {
+        let chain_height =
+            u64::try_from(super::BLOCK_DOWNLOAD_WINDOW + super::IN_FLIGHT_PER_PEER_MAX).unwrap();
+        let staller = stalling_node(1, 32_001, super::StallKind::Blocks, chain_height);
+        let mut honest = honest_node(2, 42_001, chain_height);
+        honest.reachable = false;
+        let nodes = vec![staller, honest];
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 2,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut config = base_config(nodes.clone());
+        config.latency_min = super::SimDuration::from_millis(5);
+        config.latency_max = super::SimDuration::from_millis(15);
+        config.tick_interval = super::SimDuration::from_millis(500);
+        config.block_interval = None;
+        config.liveness_bound = super::SimDuration::from_secs(30);
+
+        let mut sim = build_peer_manager_sim(182_003, config, pm_config, &nodes);
+        sim.schedule_reachability(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(1)),
+            honest.addr,
+            true,
+        )
+        .unwrap();
+
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(20)),
+                500_000,
+            )
+            .unwrap();
+        let stats = sim.manager().stall_stats();
+        assert_eq!(outcome.best_tip_height, chain_height);
+        assert_eq!(sim.manager().buffered_blocks(), 0);
+        assert_eq!(stats.headers_timeouts, 0);
+        assert_eq!(stats.block_timeouts, 0);
+        assert!(stats.window_stall_timeouts >= 1);
+        assert!(stats.blocks_reassigned >= u64::try_from(super::IN_FLIGHT_PER_PEER_MAX).unwrap());
+        assert_eq!(
+            sim.manager().stalling_timeout(),
+            super::BLOCK_STALLING_TIMEOUT_DEFAULT
+        );
+    }
+
+    #[test]
+    fn sim_peer_manager_stall_timeout_boundaries_backoff_decay_and_reassignment() {
+        let mut nodes = Vec::new();
+        for i in 1_u8..=12 {
+            nodes.push(honest_node(i, u32::from(i), 0));
+        }
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: super::OUTBOUND_FULL_MAX,
+                block_relay_slots: super::BLOCK_RELAY_ONLY_MAX,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut rng = super::SimRng::new(182_004);
+        let (mut mgr, _) = super::SimPeerManager::new(pm_config, &nodes, &[], [0x42; 32], &mut rng);
+        let mut actions = Vec::new();
+
+        let t0 = super::SimTime::from_millis(1_000);
+        let p_headers = super::PeerId::new(1);
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: p_headers,
+                addr: nodes[0].addr,
+                group: nodes[0].group,
+                role: super::PeerRole::OutboundFull,
+                now: t0,
+            },
+            &mut rng,
+            &mut actions,
+        );
+
+        let before_headers =
+            super::SimTime::from_millis(t0.saturating_add(super::HEADERS_TIMEOUT).as_millis() - 1);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_headers,
+                message: super::SimMessage::Pong(1),
+                now: before_headers,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: before_headers,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.inner().peer(p_headers).is_some());
+        assert_eq!(mgr.stall_stats().headers_timeouts, 0);
+
+        let at_headers = t0.saturating_add(super::HEADERS_TIMEOUT);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now: at_headers },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.inner().peer(p_headers).is_none());
+        assert_eq!(mgr.stall_stats().headers_timeouts, 1);
+        assert!(actions.contains(&super::PeerAction::Disconnect { peer: p_headers }));
+
+        let p_block = super::PeerId::new(2);
+        let p_honest = super::PeerId::new(1_000);
+        let t1 = at_headers.saturating_add(super::SimDuration::from_secs(1));
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: p_block,
+                addr: nodes[1].addr,
+                group: nodes[1].group,
+                role: super::PeerRole::OutboundFull,
+                now: t1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: p_honest,
+                addr: nodes[2].addr,
+                group: nodes[2].group,
+                role: super::PeerRole::OutboundFull,
+                now: t1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_block,
+                message: super::SimMessage::Headers {
+                    tip_height: 4,
+                    count: 4,
+                },
+                now: t1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Send {
+                peer: p_block,
+                message: super::SimMessage::GetData(super::BlockRequest::new(&[1, 2, 3, 4])),
+            }]
+        );
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_honest,
+                message: super::SimMessage::Headers {
+                    tip_height: 4,
+                    count: 4,
+                },
+                now: t1,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        let t_out_of_order = t1.saturating_add(super::SimDuration::from_secs(10));
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_block,
+                message: super::SimMessage::Block { height: 2 },
+                now: t_out_of_order,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.buffered_blocks(), 1);
+
+        let before_block_timeout =
+            super::SimTime::from_millis(t1.saturating_add(super::BLOCK_TIMEOUT).as_millis() - 1);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_block,
+                message: super::SimMessage::Pong(2),
+                now: before_block_timeout,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_honest,
+                message: super::SimMessage::Pong(3),
+                now: before_block_timeout,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: before_block_timeout,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.inner().peer(p_block).is_some());
+        assert_eq!(mgr.stall_stats().block_timeouts, 0);
+
+        let at_block_timeout = t1.saturating_add(super::BLOCK_TIMEOUT);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick {
+                now: at_block_timeout,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.inner().peer(p_block).is_none());
+        assert_eq!(mgr.stall_stats().block_timeouts, 1);
+        assert_eq!(mgr.stall_stats().blocks_reassigned, 3);
+        assert!(actions.contains(&super::PeerAction::Disconnect { peer: p_block }));
+        assert!(actions.contains(&super::PeerAction::Send {
+            peer: p_honest,
+            message: super::SimMessage::GetData(super::BlockRequest::new(&[1, 3, 4])),
+        }));
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_honest,
+                message: super::SimMessage::Block { height: 999 },
+                now: at_block_timeout,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.snapshot().best_tip_height, 0);
+        for height in [1_u64, 3, 4] {
+            actions.clear();
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: p_honest,
+                    message: super::SimMessage::Block { height },
+                    now: at_block_timeout,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(mgr.snapshot().best_tip_height, 4);
+        assert_eq!(mgr.buffered_blocks(), 0);
+
+        let mut now = at_block_timeout.saturating_add(super::SimDuration::from_secs(1));
+        let tip = 4 + u64::try_from(super::BLOCK_DOWNLOAD_WINDOW).unwrap() + 16;
+        let first_staller = super::PeerId::new(10);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: first_staller,
+                addr: nodes[3].addr,
+                group: nodes[3].group,
+                role: super::PeerRole::OutboundFull,
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: first_staller,
+                message: super::SimMessage::Headers {
+                    tip_height: tip,
+                    count: u16::try_from(tip - 4).unwrap(),
+                },
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: p_honest,
+                message: super::SimMessage::Headers {
+                    tip_height: tip,
+                    count: u16::try_from(tip - 4).unwrap(),
+                },
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        loop {
+            let mut delivered = false;
+            let sent = std::mem::take(&mut actions);
+            for action in sent {
+                if let super::PeerAction::Send {
+                    peer,
+                    message: super::SimMessage::GetData(request),
+                } = action
+                    && peer == p_honest
+                {
+                    for &height in request.heights() {
+                        delivered = true;
+                        mgr.handle(
+                            super::PeerEvent::Message {
+                                peer: p_honest,
+                                message: super::SimMessage::Block { height },
+                                now,
+                            },
+                            &mut rng,
+                            &mut actions,
+                        );
+                    }
+                }
+            }
+            if !delivered {
+                break;
+            }
+        }
+        assert_eq!(
+            mgr.buffered_blocks(),
+            super::BLOCK_DOWNLOAD_WINDOW - super::IN_FLIGHT_PER_PEER_MAX
+        );
+        assert_eq!(
+            mgr.stalling_timeout(),
+            super::BLOCK_STALLING_TIMEOUT_DEFAULT
+        );
+
+        let before_stall = super::SimTime::from_millis(
+            now.saturating_add(super::BLOCK_STALLING_TIMEOUT_DEFAULT)
+                .as_millis()
+                - 1,
+        );
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now: before_stall },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(mgr.inner().peer(first_staller).is_some());
+        assert_eq!(mgr.stall_stats().window_stall_timeouts, 0);
+
+        let expected_secs = [2_u64, 4, 8, 16, 32, 64, 64];
+        let mut current_staller = first_staller;
+        for (step, &secs) in expected_secs.iter().enumerate() {
+            assert_eq!(mgr.stalling_timeout(), super::SimDuration::from_secs(secs));
+            now = now.saturating_add(super::SimDuration::from_secs(secs));
+            actions.clear();
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: current_staller,
+                    message: super::SimMessage::Pong(100 + u64::try_from(step).unwrap()),
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: p_honest,
+                    message: super::SimMessage::Pong(200 + u64::try_from(step).unwrap()),
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: current_staller,
+                    message: super::SimMessage::Headers {
+                        tip_height: tip,
+                        count: 0,
+                    },
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: p_honest,
+                    message: super::SimMessage::Headers {
+                        tip_height: tip,
+                        count: 0,
+                    },
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            actions.clear();
+            let next_staller = super::PeerId::new(20 + u64::try_from(step).unwrap());
+            let node_idx = 4 + (step % 8);
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer: next_staller,
+                    addr: nodes[node_idx].addr,
+                    group: nodes[node_idx].group,
+                    role: super::PeerRole::OutboundFull,
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: next_staller,
+                    message: super::SimMessage::Headers {
+                        tip_height: tip,
+                        count: 1,
+                    },
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            let old_staller = current_staller;
+            actions.clear();
+            mgr.handle(super::PeerEvent::Tick { now }, &mut rng, &mut actions);
+            assert!(mgr.inner().peer(old_staller).is_none());
+            assert_eq!(
+                mgr.stall_stats().window_stall_timeouts,
+                u64::try_from(step + 1).unwrap()
+            );
+            assert!(actions.contains(&super::PeerAction::Disconnect { peer: old_staller }));
+            let assigned_to_next = actions.iter().any(|action| {
+                matches!(
+                    action,
+                    super::PeerAction::Send {
+                        peer,
+                        message: super::SimMessage::GetData(_),
+                    } if *peer == next_staller
+                )
+            });
+            assert!(assigned_to_next);
+            current_staller = next_staller;
+        }
+        assert_eq!(mgr.stalling_timeout(), super::BLOCK_STALLING_TIMEOUT_MAX);
+        assert_eq!(mgr.stall_stats().window_stall_timeouts, 7);
+
+        let before_decay = mgr.stalling_timeout();
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Message {
+                peer: current_staller,
+                message: super::SimMessage::Block { height: 5 },
+                now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(mgr.snapshot().best_tip_height, 5);
+        assert!(mgr.stalling_timeout() < before_decay);
+        assert!(mgr.stalling_timeout() > super::BLOCK_STALLING_TIMEOUT_DEFAULT);
+
+        for height in 6..=20_u64 {
+            actions.clear();
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: current_staller,
+                    message: super::SimMessage::Block { height },
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(
+            mgr.snapshot().best_tip_height,
+            4 + u64::try_from(super::BLOCK_DOWNLOAD_WINDOW).unwrap()
+        );
+        for height in (5 + u64::try_from(super::BLOCK_DOWNLOAD_WINDOW).unwrap())..=tip {
+            actions.clear();
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: p_honest,
+                    message: super::SimMessage::Block { height },
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            mgr.handle(
+                super::PeerEvent::Message {
+                    peer: current_staller,
+                    message: super::SimMessage::Block { height },
+                    now,
+                },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(mgr.snapshot().best_tip_height, tip);
+        assert_eq!(
+            mgr.stalling_timeout(),
+            super::BLOCK_STALLING_TIMEOUT_DEFAULT
+        );
+    }
+
+    #[test]
+    fn stall_invariants_catch_manager_keeping_headers_or_block_staller() {
+        struct StallKeeper {
+            request_headers: bool,
+            request_blocks: Option<super::BlockRequest>,
+            dialed: bool,
+            peer: Option<super::PeerId>,
+            pongs: u64,
+            headers: u64,
+            blocks: Vec<u64>,
+        }
+
+        impl super::PeerManager for StallKeeper {
+            fn handle(
+                &mut self,
+                event: super::PeerEvent,
+                _rng: &mut super::SimRng,
+                actions: &mut Vec<super::PeerAction>,
+            ) {
+                match event {
+                    super::PeerEvent::Tick { .. } => {
+                        if !self.dialed {
+                            self.dialed = true;
+                            actions.push(super::PeerAction::Dial {
+                                addr: v4(198, 51, 101, 1),
+                                role: super::PeerRole::OutboundFull,
+                            });
+                        } else if let Some(peer) = self.peer {
+                            actions.push(super::PeerAction::Send {
+                                peer,
+                                message: super::SimMessage::Ping(7),
+                            });
+                        }
+                    }
+                    super::PeerEvent::Connected { peer, .. } => {
+                        self.peer = Some(peer);
+                        if self.request_headers {
+                            actions.push(super::PeerAction::Send {
+                                peer,
+                                message: super::SimMessage::GetHeaders { from_height: 0 },
+                            });
+                        }
+                        if let Some(request) = self.request_blocks {
+                            actions.push(super::PeerAction::Send {
+                                peer,
+                                message: super::SimMessage::GetData(request),
+                            });
+                        }
+                    }
+                    super::PeerEvent::Message { message, .. } => match message {
+                        super::SimMessage::Pong(_) => self.pongs += 1,
+                        super::SimMessage::Headers { .. } => self.headers += 1,
+                        super::SimMessage::Block { height } => self.blocks.push(height),
+                        super::SimMessage::GetHeaders { .. }
+                        | super::SimMessage::GetData(_)
+                        | super::SimMessage::Ping(_)
+                        | super::SimMessage::GetAddr
+                        | super::SimMessage::Addr(_) => {}
+                    },
+                    super::PeerEvent::DialFailed { .. } | super::PeerEvent::Disconnected { .. } => {
+                    }
+                }
+            }
+
+            fn snapshot(&self) -> super::ManagerSnapshot {
+                super::ManagerSnapshot {
+                    peers: Vec::new(),
+                    best_tip_height: 0,
+                }
+            }
+
+            fn addresses(&self) -> super::AddressView {
+                super::AddressView::default()
+            }
+        }
+
+        let make_cfg = |kind: super::StallKind| {
+            let mut cfg = base_config(vec![stalling_node(1, 1, kind, 5)]);
+            cfg.latency_min = super::SimDuration::from_millis(10);
+            cfg.latency_max = super::SimDuration::from_millis(10);
+            cfg.tick_interval = super::SimDuration::from_secs(1);
+            cfg.block_interval = None;
+            cfg
+        };
+
+        let mut hdr_sim = super::Simulation::new(
+            1,
+            make_cfg(super::StallKind::Headers),
+            StallKeeper {
+                request_headers: true,
+                request_blocks: Some(super::BlockRequest::new(&[1, 2])),
+                dialed: false,
+                peer: None,
+                pongs: 0,
+                headers: 0,
+                blocks: Vec::new(),
+            },
+        )
+        .unwrap();
+        let connected_at = super::SimTime::from_millis(1_010);
+        let at_hdr_limit = connected_at
+            .saturating_add(super::HEADERS_TIMEOUT)
+            .saturating_add(super::SimDuration::from_secs(1));
+        assert!(hdr_sim.run_until(at_hdr_limit, 10_000).is_ok());
+        assert!(hdr_sim.manager().pongs > 0);
+        assert_eq!(hdr_sim.manager().headers, 0);
+        assert_eq!(hdr_sim.manager().blocks, vec![1, 2]);
+        let hdr_err = violation(hdr_sim.run_until(
+            at_hdr_limit.saturating_add(super::SimDuration::from_secs(2)),
+            10_000,
+        ));
+        assert!(matches!(
+            hdr_err,
+            super::InvariantViolation::HeadersStallKept {
+                peer,
+                stalled_for,
+            } if peer == super::PeerId::new(1)
+                && stalled_for > super::HEADERS_TIMEOUT.saturating_add(super::SimDuration::from_secs(1))
+        ));
+
+        let mut blk_sim = super::Simulation::new(
+            2,
+            make_cfg(super::StallKind::Blocks),
+            StallKeeper {
+                request_headers: true,
+                request_blocks: Some(super::BlockRequest::new(&[1, 2])),
+                dialed: false,
+                peer: None,
+                pongs: 0,
+                headers: 0,
+                blocks: Vec::new(),
+            },
+        )
+        .unwrap();
+        let at_blk_limit = connected_at
+            .saturating_add(super::BLOCK_TIMEOUT)
+            .saturating_add(super::SimDuration::from_secs(1));
+        assert!(blk_sim.run_until(at_blk_limit, 10_000).is_ok());
+        assert!(blk_sim.manager().pongs > 0);
+        assert_eq!(blk_sim.manager().headers, 1);
+        assert!(blk_sim.manager().blocks.is_empty());
+        let blk_err = violation(blk_sim.run_until(
+            at_blk_limit.saturating_add(super::SimDuration::from_secs(2)),
+            10_000,
+        ));
+        assert!(matches!(
+            blk_err,
+            super::InvariantViolation::BlockStallKept {
+                peer,
+                stalled_for,
+            } if peer == super::PeerId::new(1)
+                && stalled_for > super::BLOCK_TIMEOUT.saturating_add(super::SimDuration::from_secs(1))
+        ));
+
+        let mut both_sim = super::Simulation::new(
+            3,
+            make_cfg(super::StallKind::HeadersAndBlocks),
+            StallKeeper {
+                request_headers: true,
+                request_blocks: Some(super::BlockRequest::new(&[1])),
+                dialed: false,
+                peer: None,
+                pongs: 0,
+                headers: 0,
+                blocks: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(
+            both_sim
+                .run_until(super::SimTime::from_millis(5_000), 1_000)
+                .is_ok()
+        );
+        assert!(both_sim.manager().pongs > 0);
+        assert_eq!(both_sim.manager().headers, 0);
+        assert!(both_sim.manager().blocks.is_empty());
+
+        struct OldestResetKeeper {
+            dialed: bool,
+            requested_oldest: bool,
+            peer: Option<super::PeerId>,
+            blocks: Vec<u64>,
+        }
+
+        impl super::PeerManager for OldestResetKeeper {
+            fn handle(
+                &mut self,
+                event: super::PeerEvent,
+                _rng: &mut super::SimRng,
+                actions: &mut Vec<super::PeerAction>,
+            ) {
+                match event {
+                    super::PeerEvent::Tick { now } => {
+                        if !self.dialed {
+                            self.dialed = true;
+                            actions.push(super::PeerAction::Dial {
+                                addr: addr(1),
+                                role: super::PeerRole::OutboundFull,
+                            });
+                        } else if !self.requested_oldest
+                            && now >= super::SimTime::from_millis(10_000)
+                            && let Some(peer) = self.peer
+                        {
+                            self.requested_oldest = true;
+                            actions.push(super::PeerAction::Send {
+                                peer,
+                                message: super::SimMessage::GetData(super::BlockRequest::new(&[1])),
+                            });
+                        }
+                    }
+                    super::PeerEvent::Connected { peer, .. } => {
+                        self.peer = Some(peer);
+                        actions.push(super::PeerAction::Send {
+                            peer,
+                            message: super::SimMessage::GetData(super::BlockRequest::new(&[2, 3])),
+                        });
+                    }
+                    super::PeerEvent::Message {
+                        message: super::SimMessage::Block { height },
+                        ..
+                    } => {
+                        self.blocks.push(height);
+                    }
+                    super::PeerEvent::Message { .. }
+                    | super::PeerEvent::DialFailed { .. }
+                    | super::PeerEvent::Disconnected { .. } => {}
+                }
+            }
+
+            fn snapshot(&self) -> super::ManagerSnapshot {
+                super::ManagerSnapshot {
+                    peers: self
+                        .peer
+                        .iter()
+                        .map(|&peer| super::ConnectedPeerView {
+                            peer,
+                            group: super::NetGroup::Asn(1),
+                            role: super::PeerRole::OutboundFull,
+                            in_flight: 0,
+                        })
+                        .collect(),
+                    best_tip_height: 1,
+                }
+            }
+
+            fn addresses(&self) -> super::AddressView {
+                super::AddressView::default()
+            }
+        }
+
+        let mut oldest_cfg = base_config(vec![honest_node(1, 1, 1)]);
+        oldest_cfg.latency_min = super::SimDuration::from_millis(10);
+        oldest_cfg.latency_max = super::SimDuration::from_millis(10);
+        oldest_cfg.tick_interval = super::SimDuration::from_secs(1);
+        oldest_cfg.block_interval = None;
+        let mut oldest_sim = super::Simulation::new(
+            4,
+            oldest_cfg,
+            OldestResetKeeper {
+                dialed: false,
+                requested_oldest: false,
+                peer: None,
+                blocks: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(
+            oldest_sim
+                .run_until(
+                    at_blk_limit.saturating_add(super::SimDuration::from_secs(5)),
+                    10_000,
+                )
+                .is_ok()
+        );
+        assert_eq!(oldest_sim.manager().blocks, vec![1]);
+        assert!(matches!(
+            violation(oldest_sim.run_until(
+                at_blk_limit.saturating_add(super::SimDuration::from_secs(15)),
+                10_000,
+            )),
+            super::InvariantViolation::BlockStallKept { .. }
+        ));
+    }
+
+    #[test]
+    fn mixed_stalling_fleet_over_hours_reaches_honest_tip_and_replays_deterministically() {
+        let mut nodes = Vec::new();
+        for i in 1_u8..=4 {
+            nodes.push(stalling_node(
+                i,
+                33_000 + u32::from(i),
+                super::StallKind::Headers,
+                20,
+            ));
+        }
+        for i in 5_u8..=8 {
+            nodes.push(stalling_node(
+                i,
+                33_000 + u32::from(i),
+                super::StallKind::Blocks,
+                20,
+            ));
+        }
+        for i in 9_u8..=12 {
+            nodes.push(stalling_node(
+                i,
+                33_000 + u32::from(i),
+                super::StallKind::HeadersAndBlocks,
+                20,
+            ));
+        }
+        for i in 13_u8..=14 {
+            nodes.push(super::SimNodeConfig {
+                addr: v4(198, 51, 101, i),
+                group: super::NetGroup::Asn(33_000 + u32::from(i)),
+                behavior: super::NodeBehavior::Silent,
+                reachable: true,
+                initial_height: 20,
+            });
+        }
+        nodes.push(honest_node(1, 43_001, 20));
+        nodes.push(honest_node(2, 43_002, 20));
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::default_automatic();
+        let mut config = base_config(nodes.clone());
+        config.tick_interval = super::SimDuration::from_secs(5);
+        config.block_interval = Some(super::SimDuration::from_mins(10));
+        config.liveness_bound = super::SimDuration::from_mins(30);
+
+        let run = |seed: u64| {
+            let mut sim = build_peer_manager_sim(seed, config.clone(), pm_config.clone(), &nodes);
+            let outcome = sim
+                .run_until(
+                    super::SimTime::ZERO.saturating_add(super::SimDuration::from_hours(4)),
+                    2_000_000,
+                )
+                .unwrap();
+            let stall_blocks_height = sim.nodes[4].chain_height;
+            (outcome, sim.manager().stall_stats(), stall_blocks_height)
+        };
+
+        let (first, stats, stall_blocks_height) = run(182_005);
+        let (replay, replay_stats, replay_height) = run(182_005);
+        assert_eq!(first, replay);
+        assert_eq!(stats, replay_stats);
+        assert_eq!(stall_blocks_height, replay_height);
+        assert!(first.best_tip_height >= 43);
+        assert_eq!(stall_blocks_height, 44);
+        assert!(stats.headers_timeouts >= 1);
+        assert!(stats.block_timeouts >= 1);
+        assert!(stats.blocks_reassigned >= 1);
+        assert!(first.connections_closed >= stats.headers_timeouts + stats.block_timeouts);
+    }
+
+    #[test]
+    fn skeleton_manager_disconnects_headers_staller_at_headers_timeout() {
+        let staller = stalling_node(1, 34_001, super::StallKind::Headers, 5);
+        let honest = honest_node(2, 44_001, 5);
+        let nodes = vec![staller, honest];
+        let candidates = candidates_of(&nodes);
+        let mut config = base_config(nodes);
+        config.block_interval = None;
+        config.liveness_bound = super::SimDuration::from_mins(5);
+
+        let mgr = super::SkeletonPeerManager::new(candidates, 2);
+        let mut sim = super::Simulation::new(182_006, config, mgr).unwrap();
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_mins(5)),
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(outcome.best_tip_height, 5);
+        assert!(outcome.connections_closed >= 2);
+    }
+
+    #[test]
+    fn sim_block_downloader_tiers_eligibility_and_bystander_disconnect() {
+        let p_low = super::PeerId::new(1);
+        let p_unknown = super::PeerId::new(2);
+        let p_tip = super::PeerId::new(3);
+        let p_bystander = super::PeerId::new(4);
+        let t0 = super::SimTime::from_millis(1_000);
+
+        let mut downloader = super::SimBlockDownloader::new();
+        let candidates = [
+            super::SimDownloadCandidate {
+                peer: p_low,
+                best_height: Some(5),
+            },
+            super::SimDownloadCandidate {
+                peer: p_unknown,
+                best_height: None,
+            },
+            super::SimDownloadCandidate {
+                peer: p_tip,
+                best_height: Some(20),
+            },
+        ];
+        let reqs = downloader.assign_blocks(0, 20, &candidates, None, t0);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, p_tip);
+        assert_eq!(reqs[0].1.heights(), &(1..=16).collect::<Vec<_>>());
+        assert_eq!(reqs[1].0, p_unknown);
+        assert_eq!(reqs[1].1.heights(), &[17, 18, 19, 20]);
+        assert_eq!(downloader.peer_in_flight_count(p_low), 0);
+
+        let mut tier2_only = super::SimBlockDownloader::new();
+        let reqs_low_with_tip = tier2_only.assign_blocks(
+            0,
+            20,
+            &[
+                super::SimDownloadCandidate {
+                    peer: p_tip,
+                    best_height: Some(20),
+                },
+                super::SimDownloadCandidate {
+                    peer: p_low,
+                    best_height: Some(5),
+                },
+            ],
+            None,
+            t0,
+        );
+        assert_eq!(reqs_low_with_tip.len(), 1);
+        assert_eq!(reqs_low_with_tip[0].0, p_tip);
+        assert_eq!(tier2_only.peer_in_flight_count(p_low), 0);
+
+        let mut fallback = super::SimBlockDownloader::new();
+        let reqs_fallback = fallback.assign_blocks(
+            0,
+            20,
+            &[super::SimDownloadCandidate {
+                peer: p_low,
+                best_height: Some(5),
+            }],
+            None,
+            t0,
+        );
+        assert_eq!(reqs_fallback.len(), 1);
+        assert_eq!(reqs_fallback[0].0, p_low);
+        assert_eq!(reqs_fallback[0].1.heights(), &(1..=16).collect::<Vec<_>>());
+
+        let mut mixed_low = super::SimBlockDownloader::new();
+        let _ = mixed_low.assign_blocks(
+            0,
+            20,
+            &[super::SimDownloadCandidate {
+                peer: p_tip,
+                best_height: Some(20),
+            }],
+            None,
+            t0,
+        );
+        let reqs_mixed_low = mixed_low.assign_blocks(
+            0,
+            20,
+            &[
+                super::SimDownloadCandidate {
+                    peer: p_tip,
+                    best_height: Some(20),
+                },
+                super::SimDownloadCandidate {
+                    peer: p_low,
+                    best_height: Some(18),
+                },
+            ],
+            None,
+            t0,
+        );
+        assert_eq!(reqs_mixed_low.len(), 1);
+        assert_eq!(reqs_mixed_low[0].0, p_low);
+        assert_eq!(reqs_mixed_low[0].1.heights(), &[17, 18]);
+
+        let tip = u64::try_from(super::BLOCK_DOWNLOAD_WINDOW + 16).unwrap();
+        let mut stall_dl = super::SimBlockDownloader::new();
+        let stall_candidates = [
+            super::SimDownloadCandidate {
+                peer: p_low,
+                best_height: Some(tip),
+            },
+            super::SimDownloadCandidate {
+                peer: p_tip,
+                best_height: Some(tip),
+            },
+            super::SimDownloadCandidate {
+                peer: p_bystander,
+                best_height: Some(tip),
+            },
+        ];
+        let mut reqs = stall_dl.assign_blocks(0, tip, &stall_candidates, Some(p_low), t0);
+        loop {
+            let mut progressed = false;
+            for (peer, req) in reqs {
+                if peer != p_low {
+                    for &height in req.heights() {
+                        progressed = true;
+                        let out = stall_dl.accept_block(0, tip, peer, height, t0);
+                        assert_eq!(out, super::SimAcceptOutcome::Buffered);
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+            reqs = stall_dl.assign_blocks(0, tip, &stall_candidates, Some(p_low), t0);
+        }
+        assert_eq!(
+            stall_dl.accept_block(0, tip, p_low, 0, t0),
+            super::SimAcceptOutcome::Ignored
+        );
+        assert_eq!(
+            stall_dl.accept_block(0, tip, p_tip, 1, t0),
+            super::SimAcceptOutcome::Ignored
+        );
+        assert_eq!(
+            stall_dl.accept_block(0, tip, p_low, tip + 1, t0),
+            super::SimAcceptOutcome::Ignored
+        );
+        stall_dl.remove_peer(p_bystander, 0);
+        let disconnected =
+            stall_dl.tick(t0.saturating_add(super::BLOCK_STALLING_TIMEOUT_DEFAULT), 0);
+        assert_eq!(
+            disconnected,
+            vec![(
+                p_low,
+                super::StallDisconnect::WindowStall(super::BLOCK_STALLING_TIMEOUT_DEFAULT),
+            )]
+        );
     }
 }
