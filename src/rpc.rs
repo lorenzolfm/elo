@@ -20,6 +20,8 @@ const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 const BATCH_REQUESTS_MAX: usize = 64;
 
+const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
+
 const PEERS_COUNT_MAX: usize = 128;
 
 const VERSION_PART_DIGITS_MAX: usize = 9;
@@ -609,7 +611,7 @@ impl Server {
             }
         };
 
-        let result = self.dispatch(&request.method, request.params);
+        let result = self.dispatch(&request.method, request.params, &self.stop);
         match request.reply {
             ReplyMode::V2Notification => crate::http::Response::NoContent,
             ReplyMode::V2 { id } => {
@@ -633,62 +635,94 @@ impl Server {
     }
 
     fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
+        self.handle_batch_with_limit(items, BATCH_RESPONSE_BYTES_MAX)
+    }
+
+    fn handle_batch_with_limit(
+        &self,
+        items: Vec<crate::json::Value>,
+        response_bytes_max: usize,
+    ) -> crate::http::Response {
         if items.len() > BATCH_REQUESTS_MAX {
             return legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
                 crate::json::Value::Null,
             );
         }
-        if items.is_empty() {
-            return crate::http::Response::Ok {
-                content_type: CONTENT_TYPE_JSON,
-                body: String::from("[]\n"),
-            };
+        let stop = std::cell::Cell::new(false);
+        let mut body = crate::json::Writer::new(response_bytes_max);
+        if self.write_batch(items, &mut body, &stop).is_err() {
+            return legacy_error_response(
+                RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
+                crate::json::Value::Null,
+            );
         }
-
-        let mut replies = Vec::with_capacity(items.len());
-        for mut item in items {
-            let entries = match &mut item {
-                crate::json::Value::Object(entries) => std::mem::take(entries),
-                _ => {
-                    replies.push(reply_error(
-                        JsonRpcVersion::V1,
-                        RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
-                        crate::json::Value::Null,
-                    ));
-                    continue;
-                }
-            };
-            let request = match parse_rpc_request(entries) {
-                Ok(request) => request,
-                Err((version, id, error)) => {
-                    replies.push(reply_error(version, error, id));
-                    continue;
-                }
-            };
-            let result = self.dispatch(&request.method, request.params);
-            let (version, id) = match request.reply {
-                ReplyMode::V2Notification => continue,
-                ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
-                ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
-            };
-            let reply = match result {
-                Ok(value) => reply_ok(version, value, id),
-                Err(error) => reply_error(version, error, id),
-            };
-            replies.push(reply);
+        if stop.get() {
+            self.stop.set(true);
         }
-
-        if replies.is_empty() {
+        if body.as_str().is_empty() {
             return crate::http::Response::NoContent;
         }
         crate::http::Response::Ok {
             content_type: CONTENT_TYPE_JSON,
-            body: json_line(&crate::json::Value::Array(replies)),
+            body: body.into_string(),
         }
     }
 
-    fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+    fn write_batch(
+        &self,
+        items: Vec<crate::json::Value>,
+        body: &mut crate::json::Writer,
+        stop: &std::cell::Cell<bool>,
+    ) -> std::fmt::Result {
+        const END: &str = "]\n";
+        assert!(items.len() <= BATCH_REQUESTS_MAX);
+        assert!(body.as_str().is_empty());
+        if items.is_empty() {
+            return body.write_str("[]\n");
+        }
+        for mut item in items {
+            let reply = match &mut item {
+                crate::json::Value::Object(entries) => {
+                    match parse_rpc_request(std::mem::take(entries)) {
+                        Ok(request) => {
+                            let result = self.dispatch(&request.method, request.params, stop);
+                            let (version, id) = match request.reply {
+                                ReplyMode::V2Notification => continue,
+                                ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+                                ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
+                            };
+                            match result {
+                                Ok(value) => reply_ok(version, value, id),
+                                Err(error) => reply_error(version, error, id),
+                            }
+                        }
+                        Err((version, id, error)) => reply_error(version, error, id),
+                    }
+                }
+                _ => reply_error(
+                    JsonRpcVersion::V1,
+                    RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
+                    crate::json::Value::Null,
+                ),
+            };
+            body.write_char(if body.as_str().is_empty() { '[' } else { ',' })?;
+            reply.write_to(body)?;
+            body.reserve(END.len())?;
+        }
+
+        if !body.as_str().is_empty() {
+            body.write_str(END)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &self,
+        method: &str,
+        params: Params,
+        stop: &std::cell::Cell<bool>,
+    ) -> Result<crate::json::Value, RpcError> {
         let Some(method) = RpcMethod::parse(method) else {
             return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
         };
@@ -738,7 +772,7 @@ impl Server {
             RpcMethod::Help => self.help(params),
             RpcMethod::Stop => {
                 require_no_params(params)?;
-                self.stop.set(true);
+                stop.set(true);
                 Ok(crate::json::Value::String(String::from(STOP_RESULT)))
             }
         }
@@ -4234,6 +4268,265 @@ mod tests {
         drop(server);
         drop(chain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_response_size_limit_enforces_exact_boundary_aborts_early_and_rolls_back_stop() {
+        let path = temp_cookie("batch-limit");
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mut server = start_server(&chain, path).unwrap();
+        server.peers = Box::new(|| {
+            panic!("batch dispatched getconnectioncount after exceeding the byte limit")
+        });
+
+        let parse_items = |json: &str| {
+            let mut value = crate::json::parse(json.as_bytes()).unwrap();
+            match &mut value {
+                crate::json::Value::Array(items) => std::mem::take(items),
+                _ => panic!("expected array"),
+            }
+        };
+
+        let two_items = r#"[{"jsonrpc":"2.0","id":1,"method":"getblockcount"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
+        let baseline = server.handle_batch_with_limit(parse_items(two_items), 1024);
+        let crate::http::Response::Ok {
+            body: baseline_body,
+            ..
+        } = baseline
+        else {
+            panic!("expected ok response");
+        };
+        let exact_len = baseline_body.len();
+
+        let at_exact = server.handle_batch_with_limit(parse_items(two_items), exact_len);
+        assert_eq!(
+            at_exact,
+            crate::http::Response::Ok {
+                content_type: super::CONTENT_TYPE_JSON,
+                body: baseline_body,
+            }
+        );
+
+        let over_by_one = server.handle_batch_with_limit(parse_items(two_items), exact_len - 1);
+        match over_by_one {
+            crate::http::Response::JsonError { status, body } => {
+                assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                assert!(body.ends_with('\n'));
+                let parsed = crate::json::parse(body.as_bytes()).unwrap();
+                assert_eq!(
+                    field(field(&parsed, "error"), "code").as_i64(),
+                    Some(super::RPC_INVALID_REQUEST)
+                );
+                assert_eq!(
+                    field(field(&parsed, "error"), "message").as_str(),
+                    Some("Batch response too large")
+                );
+                assert!(field(&parsed, "id").is_null());
+            }
+            other => panic!("expected JsonError, got {other:?}"),
+        }
+
+        let mut with_trailing_notification = parse_items(two_items);
+        with_trailing_notification.push(
+            crate::json::parse(br#"{"jsonrpc":"2.0","method":"getconnectioncount"}"#).unwrap(),
+        );
+        let aborted = server.handle_batch_with_limit(with_trailing_notification, exact_len - 1);
+        assert!(matches!(
+            aborted,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(!server.stop.get());
+
+        let stop_then_overflow = r#"[{"jsonrpc":"2.0","id":1,"method":"stop"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
+        let rolled_back =
+            server.handle_batch_with_limit(parse_items(stop_then_overflow), exact_len);
+        assert!(matches!(
+            rolled_back,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(!server.stop.get());
+
+        let stop_notif_then_overflow = r#"[{"jsonrpc":"2.0","method":"stop"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
+        let rolled_back_notif =
+            server.handle_batch_with_limit(parse_items(stop_notif_then_overflow), 10);
+        assert!(matches!(
+            rolled_back_notif,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(!server.stop.get());
+
+        let notification = r#"[{"jsonrpc":"2.0","method":"stop"}]"#;
+        assert_eq!(
+            server.handle_batch_with_limit(parse_items(notification), 0),
+            crate::http::Response::NoContent
+        );
+        assert!(server.stop.get());
+        server.stop.set(false);
+        assert!(matches!(
+            server.handle_batch_with_limit(parse_items(stop_then_overflow), 1024),
+            crate::http::Response::Ok { .. }
+        ));
+        assert!(server.stop.get());
+
+        let preserves_existing_stop =
+            server.handle_batch_with_limit(parse_items(two_items), exact_len - 1);
+        assert!(matches!(
+            preserves_existing_stop,
+            crate::http::Response::JsonError {
+                status: crate::http::ErrorStatus::BadRequest,
+                ..
+            }
+        ));
+        assert!(server.stop.get());
+    }
+
+    #[test]
+    fn getblock_batch_response_exceeding_max_bytes_returns_bounded_error() {
+        let path = temp_cookie("getblock-batch-cap");
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+
+        let mut script_sig = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig.push(0x01);
+        let mut padding_script = vec![0x6a];
+        padding_script.resize(300_000, 0xaa);
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: padding_script,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: coinbase.txid().to_byte_array(),
+            time: genesis.time + 10,
+            ..genesis
+        });
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let (block, checked, raw) = build_checked_raw_block(
+            &chain,
+            1,
+            genesis.hash(),
+            genesis.time + 10,
+            coinbase,
+            Vec::new(),
+        );
+        chain.connect_blocks(&checked, &[]).unwrap();
+
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let block_hash = crate::chain::hash_display(block.header.hash()).to_string();
+        let expected_hex = super::hex_lower(&raw);
+
+        let single = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{block_hash}",0]}}"#
+            ),
+        ));
+        assert_eq!(
+            field(&single, "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+
+        let small_batch = ok_json(post(
+            &server,
+            Some(&auth),
+            &format!(
+                r#"[{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{block_hash}",0]}},{{"jsonrpc":"2.0","id":2,"method":"getblock","params":["{block_hash}",0]}}]"#
+            ),
+        ));
+        let crate::json::Value::Array(ref small_items) = small_batch else {
+            panic!("expected array");
+        };
+        assert_eq!(small_items.len(), 2);
+        assert_eq!(
+            field(&small_items[0], "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+        assert_eq!(
+            field(&small_items[1], "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+
+        let large_batch_body = format!(
+            "[{}]",
+            (1..=32)
+                .map(|id| format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{block_hash}",0]}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let oversized = post(&server, Some(&auth), &large_batch_body);
+        match oversized {
+            crate::http::Response::JsonError { status, body } => {
+                assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                assert!(
+                    body.len() < 256,
+                    "unexpected error body size: {}",
+                    body.len()
+                );
+                let parsed = crate::json::parse(body.as_bytes()).unwrap();
+                assert_eq!(
+                    field(field(&parsed, "error"), "code").as_i64(),
+                    Some(super::RPC_INVALID_REQUEST)
+                );
+                assert_eq!(
+                    field(field(&parsed, "error"), "message").as_str(),
+                    Some("Batch response too large")
+                );
+            }
+            other => panic!("expected JsonError, got {other:?}"),
+        }
     }
 
     #[test]
