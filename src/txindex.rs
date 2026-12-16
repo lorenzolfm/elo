@@ -3657,16 +3657,10 @@ mod tests {
             &l3_before_compact,
             &prep_compact.next_manifest.levels[3]
         ));
-        if prep_compact.next_manifest.levels[2].len() == l2_before_compact.len() {
-            assert!(std::sync::Arc::ptr_eq(
-                &l2_before_compact,
-                &prep_compact.next_manifest.levels[2]
-            ));
-        } else {
-            assert!(std::sync::Arc::ptr_eq(
-                &l2_before_compact[0],
-                &prep_compact.next_manifest.levels[2][0]
-            ));
+        let compacted = &prep_compact.next_manifest.levels[2];
+        assert_eq!(compacted.len(), l2_before_compact.len() + 1);
+        for (before, after) in l2_before_compact.iter().zip(compacted.iter()) {
+            assert!(std::sync::Arc::ptr_eq(before, after));
         }
         lsm.finish_update(prep_compact);
         drop(l2_before_compact);
@@ -3734,21 +3728,25 @@ mod tests {
         drop(l3_before_rw);
         assert_unique_refs(&lsm.manifest);
 
-        let partial_target = lsm.manifest.levels[2][1].max_tx_num;
-        let retained_l2_0 = std::sync::Arc::clone(&lsm.manifest.levels[2][0]);
-        let l3_before_partial = std::sync::Arc::clone(&lsm.manifest.levels[3]);
+        let partial_target = lsm.manifest.levels[2].last().unwrap().max_tx_num;
         let prep_partial = lsm.prepare_rewind(&mut storage, partial_target).unwrap();
+        let before = &lsm.manifest.levels[2];
+        let (last, retained) = before.split_last().unwrap();
+        assert!(last.min_tx_num < partial_target);
+        let after = &prep_partial.next_manifest.levels[2];
+        assert_eq!(after.len(), before.len());
+        for (original, kept) in retained.iter().zip(after.iter()) {
+            assert!(std::sync::Arc::ptr_eq(original, kept));
+        }
+        let rebuilt = after.last().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(last, rebuilt));
+        assert_eq!(rebuilt.min_tx_num, last.min_tx_num);
+        assert_eq!(rebuilt.max_tx_num, partial_target - 1);
         assert!(std::sync::Arc::ptr_eq(
-            &retained_l2_0,
-            &prep_partial.next_manifest.levels[2][0]
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            &l3_before_partial,
+            &lsm.manifest.levels[3],
             &prep_partial.next_manifest.levels[3]
         ));
         lsm.finish_update(prep_partial);
-        drop(retained_l2_0);
-        drop(l3_before_partial);
         assert_unique_refs(&lsm.manifest);
 
         let prep_empty = lsm.prepare_rewind(&mut storage, 0).unwrap();
