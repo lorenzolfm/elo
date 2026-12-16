@@ -17572,6 +17572,9 @@ mod tests {
             })
             .collect();
         store.append_blocks(&records).unwrap();
+        store
+            .append_blocks(&records[..super::BLOCK_METAS_PER_SECTOR])
+            .unwrap();
         drop(store);
 
         let mut v3_disk = shared.disk().reboot();
@@ -17583,6 +17586,19 @@ mod tests {
         else {
             panic!("expected LegacyV3");
         };
+        for height in [
+            super::BLOCK_METAS_PER_SECTOR,
+            super::BLOCK_METAS_PER_SECTOR + 1,
+            2 * super::BLOCK_METAS_PER_SECTOR,
+            2 * super::BLOCK_METAS_PER_SECTOR + 1,
+        ] {
+            let (meta, block, undo) = legacy
+                .read_block_and_undo(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            assert_eq!(meta.first_tx_num, (height - 1) as u64);
+            assert_eq!(block, raw_block);
+            assert_eq!(undo, raw_undo);
+        }
         let height_1 = std::num::NonZeroUsize::new(1).unwrap();
         err_shared
             .disk()
