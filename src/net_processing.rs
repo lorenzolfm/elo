@@ -17,7 +17,7 @@ const PING_STALL_WARN: std::time::Duration = std::time::Duration::from_secs(60);
 const _: () = assert!(!PING_STALL_WARN.is_zero());
 const _: () = assert!(PING_STALL_WARN.as_secs() < PING_TIMEOUT.as_secs());
 
-const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+pub(crate) const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
 const _: () = assert!(!HEADERS_TIMEOUT.is_zero());
 
