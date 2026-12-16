@@ -1,6 +1,7 @@
 pub(crate) const NODES_MAX: usize = 256;
 
 const _: () = assert!(NODES_MAX >= 1);
+const _: () = assert!(NODES_MAX <= crate::misbehavior::DISCOURAGED_MAX);
 
 pub(crate) const EVENTS_QUEUE_MAX: usize = 4_096;
 
@@ -625,6 +626,16 @@ pub(crate) enum InvalidDataKind {
     OversizedFrame,
 }
 
+impl InvalidDataKind {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::InvalidHeaders,
+        Self::InvalidBlock,
+        Self::MutatedBlock,
+        Self::PreHandshakeMessage,
+        Self::OversizedFrame,
+    ];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NodeBehavior {
     Honest,
@@ -1129,20 +1140,22 @@ impl<M: PeerManager> Simulation<M> {
                         }));
                     }
                     if let Some((violation, was_discouraged, tip_before)) = invalid_before {
-                        if self.connections.contains_key(&peer) {
+                        let snapshot_after = self.manager.snapshot();
+                        if self.connections.contains_key(&peer)
+                            || snapshot_after.peers.iter().any(|entry| entry.peer == peer)
+                        {
                             return Err(SimError::Invariant(InvariantViolation::InvalidDataKept {
                                 peer,
                                 violation,
                             }));
                         }
-                        let tip_after = self.manager.snapshot().best_tip_height;
-                        if tip_after > tip_before {
+                        if snapshot_after.best_tip_height > tip_before {
                             return Err(SimError::Invariant(
                                 InvariantViolation::InvalidDataAdvancedTip {
                                     peer,
                                     violation,
                                     before: tip_before,
-                                    after: tip_after,
+                                    after: snapshot_after.best_tip_height,
                                 },
                             ));
                         }
@@ -1333,12 +1346,12 @@ impl<M: PeerManager> Simulation<M> {
                 now: self.now,
             });
         }
+        let canonical_ip = node.addr.ip().to_canonical();
         if node.behavior == NodeBehavior::InvalidData(InvalidDataKind::PreHandshakeMessage) {
             self.trace.mix_u8(13);
             self.trace
                 .mix_u64(u64::try_from(node_index).expect("node index fits in u64"));
             let violation = crate::misbehavior::Violation::PreHandshakeMessage;
-            let canonical_ip = node.addr.ip().to_canonical();
             let was_discouraged = self.manager.is_discouraged(canonical_ip);
             if should_discourage_violation(role, violation) {
                 self.discouraged_ips.insert(canonical_ip);
@@ -1350,6 +1363,8 @@ impl<M: PeerManager> Simulation<M> {
             })?;
             return self.verify_discourage_policy(canonical_ip, role, violation, was_discouraged);
         }
+        let ip_was_discouraged = self.discouraged_ips.contains(&canonical_ip)
+            || self.manager.is_discouraged(canonical_ip);
         let peer = PeerId::new(self.next_peer_id);
         self.next_peer_id = self.next_peer_id.checked_add(1).expect("peer id overflow");
         let previous = self.connections.insert(
@@ -1374,7 +1389,25 @@ impl<M: PeerManager> Simulation<M> {
             group: node.group,
             role,
             now: self.now,
-        })
+        })?;
+        if role != PeerRole::Manual && ip_was_discouraged {
+            let kept = self.connections.contains_key(&peer)
+                || self
+                    .manager
+                    .snapshot()
+                    .peers
+                    .iter()
+                    .any(|entry| entry.peer == peer);
+            if kept {
+                return Err(SimError::Invariant(
+                    InvariantViolation::DiscouragedPeerConnected {
+                        peer,
+                        ip: canonical_ip,
+                    },
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn handle_node_message(&mut self, peer: PeerId, message: SimMessage) -> Result<(), SimError> {
@@ -1409,8 +1442,10 @@ impl<M: PeerManager> Simulation<M> {
                 | SimMessage::GetAddr
                 | SimMessage::Addr(_) => {}
             },
-            NodeBehavior::Silent
-            | NodeBehavior::InvalidData(InvalidDataKind::PreHandshakeMessage) => {}
+            NodeBehavior::Silent => {}
+            NodeBehavior::InvalidData(InvalidDataKind::PreHandshakeMessage) => {
+                unreachable!("pre-handshake node never establishes a connection");
+            }
             NodeBehavior::AddrFlood => {
                 for _ in 0..ADDR_FLOOD_BURST {
                     let batch = self.flood_batch();
@@ -1659,10 +1694,12 @@ impl<M: PeerManager> Simulation<M> {
         violation: crate::misbehavior::Violation,
         was_discouraged: bool,
     ) -> Result<(), SimError> {
+        assert!(self.discouraged_ips.len() <= NODES_MAX);
         let canonical = ip.to_canonical();
         let should_discourage = should_discourage_violation(role, violation);
         let now_discouraged = self.manager.is_discouraged(canonical);
         if should_discourage {
+            assert!(self.discouraged_ips.contains(&canonical));
             if !now_discouraged {
                 return Err(SimError::Invariant(
                     InvariantViolation::MisbehavingPeerNotDiscouraged {
@@ -1671,8 +1708,16 @@ impl<M: PeerManager> Simulation<M> {
                     },
                 ));
             }
-            assert!(self.discouraged_ips.contains(&canonical));
-        } else if !was_discouraged && now_discouraged {
+        } else if was_discouraged {
+            if !now_discouraged {
+                return Err(SimError::Invariant(
+                    InvariantViolation::MisbehavingPeerNotDiscouraged {
+                        ip: canonical,
+                        violation,
+                    },
+                ));
+            }
+        } else if now_discouraged {
             return Err(SimError::Invariant(
                 InvariantViolation::PeerImproperlyDiscouraged {
                     ip: canonical,
@@ -1686,8 +1731,10 @@ impl<M: PeerManager> Simulation<M> {
     fn apply_action(&mut self, action: PeerAction) -> Result<(), SimError> {
         match action {
             PeerAction::Dial { addr, role } => {
+                let canonical_ip = addr.ip().to_canonical();
                 if role != PeerRole::Manual
-                    && self.discouraged_ips.contains(&addr.ip().to_canonical())
+                    && (self.discouraged_ips.contains(&canonical_ip)
+                        || self.manager.is_discouraged(canonical_ip))
                 {
                     return Err(SimError::Invariant(
                         InvariantViolation::DiscouragedPeerDialed { addr, role },
@@ -1760,20 +1807,6 @@ impl<M: PeerManager> Simulation<M> {
         let mut seen_groups: std::collections::BTreeMap<NetGroup, PeerId> =
             std::collections::BTreeMap::new();
         for peer in &snapshot.peers {
-            if peer.role != PeerRole::Manual
-                && let Some(conn) = self.connections.get(&peer.peer)
-            {
-                assert!(conn.node_index < self.nodes.len());
-                let ip = self.nodes[conn.node_index].addr.ip().to_canonical();
-                if self.discouraged_ips.contains(&ip) {
-                    return Err(SimError::Invariant(
-                        InvariantViolation::DiscouragedPeerConnected {
-                            peer: peer.peer,
-                            ip,
-                        },
-                    ));
-                }
-            }
             if peer.in_flight > self.config.bounds.max_in_flight_per_peer {
                 return Err(SimError::Invariant(InvariantViolation::TooManyInFlight {
                     peer: peer.peer,
@@ -2006,10 +2039,14 @@ fn validate_frame_payload_len(payload_len: u32) -> Result<(), crate::misbehavior
     header[16..20].copy_from_slice(&payload_len.to_le_bytes());
     match crate::transport::decode_header(ADDR_NETWORK, &header) {
         Ok(decoded) => {
-            assert_eq!(decoded.payload_length(), payload_len as usize);
+            assert!(payload_len <= crate::transport::PAYLOAD_LENGTH_MAX);
+            let expected_len =
+                usize::try_from(payload_len).expect("valid payload length fits in usize");
+            assert_eq!(decoded.payload_length(), expected_len);
             Ok(())
         }
         Err(error) => {
+            assert!(payload_len > crate::transport::PAYLOAD_LENGTH_MAX);
             let violation =
                 crate::misbehavior::Violation::of_run(&crate::net::RunError::Transport(error))
                     .expect("oversized v1 header maps to OversizedMessage");
@@ -2017,6 +2054,13 @@ fn validate_frame_payload_len(payload_len: u32) -> Result<(), crate::misbehavior
             Err(violation)
         }
     }
+}
+
+fn classify_oversized_frame(payload_len: OversizedPayloadLen) -> crate::misbehavior::Violation {
+    let violation = validate_frame_payload_len(payload_len.get())
+        .expect_err("oversized frame payload exceeds transport bound");
+    assert_eq!(violation, crate::misbehavior::Violation::OversizedMessage);
+    violation
 }
 
 fn check_pre_handshake_message(
@@ -3021,19 +3065,19 @@ impl SimPeerManager {
         violation: crate::misbehavior::Violation,
         now: SimTime,
         rng: &mut SimRng,
-        pm_actions: &mut Vec<crate::peer_manager::PeerAction>,
         actions: &mut Vec<PeerAction>,
     ) {
         assert!(self.sync.contains_key(&peer));
         #[cfg(test)]
         self.record_invalid_data_violation(violation);
+        let mut pm_actions = Vec::new();
         self.inner.handle(
             crate::peer_manager::PeerEvent::Misbehavior { peer, violation },
             rng,
-            pm_actions,
+            &mut pm_actions,
         );
         assert!(self.inner.peer(peer).is_none());
-        self.translate_actions(pm_actions, actions);
+        self.translate_actions(&pm_actions, actions);
         assert!(!self.sync.contains_key(&peer));
         assert_eq!(self.downloader.peer_in_flight_count(peer), 0);
         self.assign_blocks(None, now, actions);
@@ -3176,7 +3220,6 @@ impl PeerManager for SimPeerManager {
                                 crate::misbehavior::Violation::OversizedHeadersMessage,
                                 now,
                                 rng,
-                                &mut pm_actions,
                                 actions,
                             );
                         } else {
@@ -3205,14 +3248,7 @@ impl PeerManager for SimPeerManager {
                     }
                     SimMessage::InvalidHeaders => {
                         let violation = classify_invalid_header();
-                        self.report_misbehavior(
-                            peer,
-                            violation,
-                            now,
-                            rng,
-                            &mut pm_actions,
-                            actions,
-                        );
+                        self.report_misbehavior(peer, violation, now, rng, actions);
                     }
                     SimMessage::Block { height } => match self.downloader.accept_block(
                         self.connected_height,
@@ -3248,37 +3284,15 @@ impl PeerManager for SimPeerManager {
                     },
                     SimMessage::InvalidBlock { .. } => {
                         let violation = classify_invalid_block();
-                        self.report_misbehavior(
-                            peer,
-                            violation,
-                            now,
-                            rng,
-                            &mut pm_actions,
-                            actions,
-                        );
+                        self.report_misbehavior(peer, violation, now, rng, actions);
                     }
                     SimMessage::MutatedBlock { .. } => {
                         let violation = classify_mutated_block();
-                        self.report_misbehavior(
-                            peer,
-                            violation,
-                            now,
-                            rng,
-                            &mut pm_actions,
-                            actions,
-                        );
+                        self.report_misbehavior(peer, violation, now, rng, actions);
                     }
                     SimMessage::OversizedFrame(payload_len) => {
-                        let violation = validate_frame_payload_len(payload_len.get())
-                            .expect_err("oversized frame payload exceeds transport bound");
-                        self.report_misbehavior(
-                            peer,
-                            violation,
-                            now,
-                            rng,
-                            &mut pm_actions,
-                            actions,
-                        );
+                        let violation = classify_oversized_frame(payload_len);
+                        self.report_misbehavior(peer, violation, now, rng, actions);
                     }
                     SimMessage::Ping(nonce) => {
                         actions.push(PeerAction::Send {
@@ -4016,14 +4030,10 @@ pub(crate) mod fuzz {
                 (false, false) => {}
             }
             if invalid_data_mask & (1 << index) != 0 {
-                let kind = match (usize::from(invalid_data_kind_byte) + index) % 5 {
-                    0 => super::InvalidDataKind::InvalidHeaders,
-                    1 => super::InvalidDataKind::InvalidBlock,
-                    2 => super::InvalidDataKind::MutatedBlock,
-                    3 => super::InvalidDataKind::PreHandshakeMessage,
-                    _ => super::InvalidDataKind::OversizedFrame,
-                };
-                node.behavior = super::NodeBehavior::InvalidData(kind);
+                let kind_index = (usize::from(invalid_data_kind_byte) + index)
+                    % super::InvalidDataKind::ALL.len();
+                node.behavior =
+                    super::NodeBehavior::InvalidData(super::InvalidDataKind::ALL[kind_index]);
             }
         }
         assert!(sybil_count <= nodes.len());
@@ -9366,6 +9376,10 @@ mod tests {
             super::classify_mutated_block(),
             crate::misbehavior::Violation::MutatedBlock
         );
+        assert_eq!(
+            super::classify_oversized_frame(super::OversizedPayloadLen::MIN),
+            crate::misbehavior::Violation::OversizedMessage
+        );
 
         assert_eq!(
             super::message_invalid_data_violation(super::SimMessage::InvalidHeaders),
@@ -9688,15 +9702,8 @@ mod tests {
 
     #[test]
     fn mixed_invalid_data_fleet_over_hours_reaches_honest_tip_and_replays_deterministically() {
-        let kinds = [
-            super::InvalidDataKind::InvalidHeaders,
-            super::InvalidDataKind::InvalidBlock,
-            super::InvalidDataKind::MutatedBlock,
-            super::InvalidDataKind::PreHandshakeMessage,
-            super::InvalidDataKind::OversizedFrame,
-        ];
         let mut nodes = Vec::new();
-        for (idx, kind) in kinds.iter().copied().enumerate() {
+        for (idx, kind) in super::InvalidDataKind::ALL.iter().copied().enumerate() {
             let octet = u8::try_from(idx + 1).unwrap();
             let asn = 54_001 + u32::try_from(idx).unwrap();
             nodes.push(invalid_data_node(octet, asn, kind, 30));
@@ -9775,11 +9782,17 @@ mod tests {
         #[derive(Clone, Copy)]
         enum BugMode {
             KeepConnected,
+            KeepInSnapshotAfterDisconnect,
             AdvanceTip,
             ForgetDiscourage,
+            ClearPreviousDiscourage,
             ImproperlyDiscourage,
             RedialDiscouraged,
+            DialManagerDiscouragedOnly,
             ConnectDiscouraged,
+            ConnectDiscouragedHiddenFromSnapshot,
+            ConnectDiscouragedKeptInSnapshotOnly,
+            ConnectManagerDiscouragedOnly,
         }
 
         struct InvalidDataBuggyManager {
@@ -9788,6 +9801,7 @@ mod tests {
             mode: BugMode,
             dialed: bool,
             second_dialed: bool,
+            first_connected: bool,
             peer: Option<super::PeerId>,
             second_peer: Option<super::PeerId>,
             discouraged: std::collections::BTreeSet<std::net::IpAddr>,
@@ -9802,15 +9816,23 @@ mod tests {
                 mode: BugMode,
                 trigger: super::SimMessage,
             ) -> Self {
+                let mut discouraged = std::collections::BTreeSet::new();
+                if matches!(
+                    mode,
+                    BugMode::ClearPreviousDiscourage | BugMode::DialManagerDiscouragedOnly
+                ) {
+                    discouraged.insert(target.ip().to_canonical());
+                }
                 Self {
                     target,
                     role,
                     mode,
                     dialed: false,
                     second_dialed: false,
+                    first_connected: false,
                     peer: None,
                     second_peer: None,
-                    discouraged: std::collections::BTreeSet::new(),
+                    discouraged,
                     tip: 0,
                     trigger,
                 }
@@ -9832,8 +9854,14 @@ mod tests {
                                 addr: self.target,
                                 role: self.role,
                             });
-                        } else if matches!(self.mode, BugMode::ConnectDiscouraged)
-                            && !self.second_dialed
+                        } else if matches!(self.mode, BugMode::ConnectManagerDiscouragedOnly) {
+                            self.discouraged.insert(self.target.ip().to_canonical());
+                        } else if matches!(
+                            self.mode,
+                            BugMode::ConnectDiscouraged
+                                | BugMode::ConnectDiscouragedHiddenFromSnapshot
+                                | BugMode::ConnectDiscouragedKeptInSnapshotOnly
+                        ) && !self.second_dialed
                         {
                             self.second_dialed = true;
                             actions.push(super::PeerAction::Dial {
@@ -9852,29 +9880,53 @@ mod tests {
                         }
                     }
                     super::PeerEvent::Connected { peer, .. } => {
-                        if self.peer.is_none() {
+                        if !self.first_connected {
+                            self.first_connected = true;
                             self.peer = Some(peer);
                             actions.push(super::PeerAction::Send {
                                 peer,
                                 message: self.trigger,
                             });
                         } else {
-                            self.second_peer = Some(peer);
+                            match self.mode {
+                                BugMode::ConnectDiscouragedHiddenFromSnapshot => {}
+                                BugMode::ConnectDiscouragedKeptInSnapshotOnly => {
+                                    self.second_peer = Some(peer);
+                                    actions.push(super::PeerAction::Disconnect { peer });
+                                }
+                                _ => {
+                                    self.second_peer = Some(peer);
+                                }
+                            }
                         }
                     }
                     super::PeerEvent::PreHandshakeMessage { addr, .. } => match self.mode {
                         BugMode::ForgetDiscourage => {}
+                        BugMode::ClearPreviousDiscourage => {
+                            self.discouraged.remove(&addr.ip().to_canonical());
+                        }
                         BugMode::ImproperlyDiscourage | BugMode::RedialDiscouraged => {
                             self.discouraged.insert(addr.ip().to_canonical());
                         }
                         BugMode::KeepConnected
+                        | BugMode::KeepInSnapshotAfterDisconnect
                         | BugMode::AdvanceTip
-                        | BugMode::ConnectDiscouraged => {}
+                        | BugMode::DialManagerDiscouragedOnly
+                        | BugMode::ConnectDiscouraged
+                        | BugMode::ConnectDiscouragedHiddenFromSnapshot
+                        | BugMode::ConnectDiscouragedKeptInSnapshotOnly
+                        | BugMode::ConnectManagerDiscouragedOnly => {}
                     },
                     super::PeerEvent::Message { peer, message, .. } => {
                         if let Some(violation) = super::message_invalid_data_violation(message) {
                             match self.mode {
                                 BugMode::KeepConnected => {}
+                                BugMode::KeepInSnapshotAfterDisconnect => {
+                                    if super::should_discourage_violation(self.role, violation) {
+                                        self.discouraged.insert(self.target.ip().to_canonical());
+                                    }
+                                    actions.push(super::PeerAction::Disconnect { peer });
+                                }
                                 BugMode::AdvanceTip => {
                                     self.peer = None;
                                     if super::should_discourage_violation(self.role, violation) {
@@ -9887,12 +9939,22 @@ mod tests {
                                     self.peer = None;
                                     actions.push(super::PeerAction::Disconnect { peer });
                                 }
+                                BugMode::ClearPreviousDiscourage => {
+                                    self.peer = None;
+                                    self.discouraged.remove(&self.target.ip().to_canonical());
+                                    actions.push(super::PeerAction::Disconnect { peer });
+                                }
                                 BugMode::ImproperlyDiscourage => {
                                     self.peer = None;
                                     self.discouraged.insert(self.target.ip().to_canonical());
                                     actions.push(super::PeerAction::Disconnect { peer });
                                 }
-                                BugMode::RedialDiscouraged | BugMode::ConnectDiscouraged => {
+                                BugMode::RedialDiscouraged
+                                | BugMode::DialManagerDiscouragedOnly
+                                | BugMode::ConnectDiscouraged
+                                | BugMode::ConnectDiscouragedHiddenFromSnapshot
+                                | BugMode::ConnectDiscouragedKeptInSnapshotOnly
+                                | BugMode::ConnectManagerDiscouragedOnly => {
                                     self.peer = None;
                                     if super::should_discourage_violation(self.role, violation) {
                                         self.discouraged.insert(self.target.ip().to_canonical());
@@ -10019,6 +10081,19 @@ mod tests {
             run_case(
                 super::InvalidDataKind::InvalidHeaders,
                 super::PeerRole::OutboundFull,
+                BugMode::KeepInSnapshotAfterDisconnect,
+                super::SimMessage::GetHeaders { from_height: 0 },
+            ),
+            super::InvariantViolation::InvalidDataKept {
+                peer: super::PeerId::new(1),
+                violation: crate::misbehavior::Violation::InvalidHeader,
+            }
+        );
+
+        assert_eq!(
+            run_case(
+                super::InvalidDataKind::InvalidHeaders,
+                super::PeerRole::OutboundFull,
                 BugMode::AdvanceTip,
                 super::SimMessage::GetHeaders { from_height: 0 },
             ),
@@ -10050,6 +10125,19 @@ mod tests {
                 super::InvalidDataKind::PreHandshakeMessage,
                 super::PeerRole::Feeler,
                 BugMode::ForgetDiscourage,
+                super::SimMessage::GetHeaders { from_height: 0 },
+            ),
+            super::InvariantViolation::MisbehavingPeerNotDiscouraged {
+                ip: node_ip,
+                violation: crate::misbehavior::Violation::PreHandshakeMessage,
+            }
+        );
+
+        assert_eq!(
+            run_case(
+                super::InvalidDataKind::PreHandshakeMessage,
+                super::PeerRole::Manual,
+                BugMode::ClearPreviousDiscourage,
                 super::SimMessage::GetHeaders { from_height: 0 },
             ),
             super::InvariantViolation::MisbehavingPeerNotDiscouraged {
@@ -10121,26 +10209,71 @@ mod tests {
             }
         );
 
-        let node_connect = invalid_data_node(1, 1, super::InvalidDataKind::InvalidHeaders, 5);
-        let mut connect_config = base_config(vec![node_connect]);
-        connect_config.tick_interval = super::SimDuration::from_millis(250);
-        connect_config.latency_min = super::SimDuration::from_millis(100);
-        connect_config.latency_max = super::SimDuration::from_millis(100);
-        connect_config.block_interval = None;
-        let connect_mgr = InvalidDataBuggyManager::new(
-            node_connect.addr,
-            super::PeerRole::OutboundFull,
+        assert_eq!(
+            run_case(
+                super::InvalidDataKind::InvalidHeaders,
+                super::PeerRole::OutboundFull,
+                BugMode::DialManagerDiscouragedOnly,
+                super::SimMessage::GetHeaders { from_height: 0 },
+            ),
+            super::InvariantViolation::DiscouragedPeerDialed {
+                addr: target_addr,
+                role: super::PeerRole::OutboundFull,
+            }
+        );
+
+        for mode in [
             BugMode::ConnectDiscouraged,
+            BugMode::ConnectDiscouragedHiddenFromSnapshot,
+            BugMode::ConnectDiscouragedKeptInSnapshotOnly,
+        ] {
+            let node_connect = invalid_data_node(1, 1, super::InvalidDataKind::InvalidHeaders, 5);
+            let mut connect_config = base_config(vec![node_connect]);
+            connect_config.tick_interval = super::SimDuration::from_millis(250);
+            connect_config.latency_min = super::SimDuration::from_millis(100);
+            connect_config.latency_max = super::SimDuration::from_millis(100);
+            connect_config.block_interval = None;
+            let connect_mgr = InvalidDataBuggyManager::new(
+                node_connect.addr,
+                super::PeerRole::OutboundFull,
+                mode,
+                super::SimMessage::GetHeaders { from_height: 0 },
+            );
+            let mut connect_sim =
+                super::Simulation::new(183_101, connect_config, connect_mgr).unwrap();
+            let connected_violation =
+                violation(connect_sim.run_until(super::SimTime::from_millis(10_000), 10_000));
+            assert_eq!(
+                connected_violation,
+                super::InvariantViolation::DiscouragedPeerConnected {
+                    peer: super::PeerId::new(2),
+                    ip: node_connect.addr.ip(),
+                }
+            );
+        }
+
+        let node_mgr_discouraged =
+            invalid_data_node(1, 1, super::InvalidDataKind::InvalidHeaders, 5);
+        let mut mgr_discouraged_config = base_config(vec![node_mgr_discouraged]);
+        mgr_discouraged_config.tick_interval = super::SimDuration::from_millis(100);
+        mgr_discouraged_config.latency_min = super::SimDuration::from_millis(250);
+        mgr_discouraged_config.latency_max = super::SimDuration::from_millis(250);
+        mgr_discouraged_config.block_interval = None;
+        let mgr_discouraged = InvalidDataBuggyManager::new(
+            node_mgr_discouraged.addr,
+            super::PeerRole::OutboundFull,
+            BugMode::ConnectManagerDiscouragedOnly,
             super::SimMessage::GetHeaders { from_height: 0 },
         );
-        let mut connect_sim = super::Simulation::new(183_101, connect_config, connect_mgr).unwrap();
-        let connected_violation =
-            violation(connect_sim.run_until(super::SimTime::from_millis(10_000), 10_000));
+        let mut mgr_discouraged_sim =
+            super::Simulation::new(183_102, mgr_discouraged_config, mgr_discouraged).unwrap();
+        let mgr_discouraged_violation =
+            violation(mgr_discouraged_sim.run_until(super::SimTime::from_millis(10_000), 10_000));
         assert_eq!(
-            connected_violation,
+            mgr_discouraged_violation,
             super::InvariantViolation::DiscouragedPeerConnected {
-                peer: super::PeerId::new(2),
-                ip: node_connect.addr.ip(),
+                peer: super::PeerId::new(1),
+                ip: node_mgr_discouraged.addr.ip(),
             }
         );
     }
@@ -10333,5 +10466,80 @@ mod tests {
         assert!(stats.pre_handshake_messages >= 2);
         assert!(sim.manager().is_discouraged(auto_node.addr.ip()));
         assert_eq!(outcome.best_tip_height, 5);
+    }
+
+    #[test]
+    fn shared_ip_feeler_discouragement_allows_preexisting_honest_outbound_connection() {
+        let honest_port = super::SimNodeConfig {
+            addr: std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 104, 1)),
+                8333,
+            ),
+            group: super::NetGroup::Asn(57_001),
+            behavior: super::NodeBehavior::Honest,
+            reachable: true,
+            initial_height: 8,
+        };
+        let feeler_bad_port = super::SimNodeConfig {
+            addr: std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 104, 1)),
+                8334,
+            ),
+            group: super::NetGroup::Asn(57_001),
+            behavior: super::NodeBehavior::InvalidData(super::InvalidDataKind::PreHandshakeMessage),
+            reachable: false,
+            initial_height: 8,
+        };
+        let nodes = vec![honest_port, feeler_bad_port];
+
+        let pm_config = crate::peer_manager::PeerManagerConfig::new(
+            crate::peer_manager::PeerPolicy::Automatic {
+                full_slots: 1,
+                block_relay_slots: 0,
+                manual_peers: Vec::new(),
+                anchors: Vec::new(),
+            },
+            crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut config = base_config(nodes.clone());
+        config.bounds = super::PeerBounds {
+            max_full_outbound: 1,
+            max_block_relay_only: 0,
+            max_manual_peers: 0,
+            max_automatic_outbound: 1,
+            max_total_peers: 1,
+            max_in_flight_per_peer: super::IN_FLIGHT_PER_PEER_MAX,
+        };
+        config.block_interval = None;
+        config.liveness_bound = super::SimDuration::from_mins(2);
+
+        let mut rng = super::SimRng::new(183_301);
+        let (manager, seeded_groups) =
+            super::SimPeerManager::new(pm_config, &nodes, &nodes, [184; 32], &mut rng);
+        let manager = manager.with_feeler_interval(super::SimDuration::from_secs(5));
+        let mut sim = super::Simulation::new(183_301, config, manager).unwrap();
+        for (addr_group, source_group) in seeded_groups {
+            sim.record_seeded_address(addr_group, source_group);
+        }
+        sim.schedule_reachability(
+            super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(4)),
+            feeler_bad_port.addr,
+            true,
+        )
+        .unwrap();
+
+        let outcome = sim
+            .run_until(
+                super::SimTime::ZERO.saturating_add(super::SimDuration::from_secs(30)),
+                100_000,
+            )
+            .unwrap();
+
+        let stats = sim.manager().invalid_data_stats();
+        assert_eq!(stats.pre_handshake_messages, 1);
+        assert!(sim.manager().is_discouraged(honest_port.addr.ip()));
+        assert_eq!(sim.manager().snapshot().peers.len(), 1);
+        assert_eq!(outcome.best_tip_height, 8);
     }
 }
