@@ -6599,7 +6599,14 @@ mod tests {
             assert_eq!(node.block_scheduler.buffered_count(), heights_b.len());
             assert_eq!(node.block_scheduler.peer_in_flight_count(peer_a), 0);
 
+            let far_wake = tokio::time::Instant::now() + std::time::Duration::from_secs(3_600);
+            node.connected.get_mut(&peer_b).unwrap().meta.wake = Some(far_wake);
+
             node.recover_after_peer_drop(&mut on_log).await.unwrap();
+            assert_eq!(
+                node.connected.get(&peer_b).unwrap().meta.wake,
+                Some(far_wake)
+            );
             assert_eq!(node.block_scheduler.buffered_count(), heights_b.len());
             assert_eq!(
                 node.block_scheduler.peer_in_flight_heights(peer_b),

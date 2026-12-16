@@ -9601,4 +9601,141 @@ mod tests {
         };
         assert!(!not_ready.is_ready_for_blocks());
     }
+
+    #[test]
+    fn receive_step_scheduled_dispatches_all_message_types() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let batch = crate::fixtures::headers_batch(&headers);
+        let clock = u64::from(headers.last().unwrap().time);
+        chain.extend(batch, clock).unwrap();
+
+        let start = std::time::Instant::now();
+        let work_min = crate::pow::Work::from_be_bytes([0u8; 32]);
+        let syncing = super::SyncingState::new(
+            &chain,
+            work_min,
+            crate::headerssync::Salt::new([11, 12], 0),
+            0,
+        );
+        let (syncing, _, _) = syncing.tick(&chain, start, 1).unwrap();
+        let empty = headers_payload_message(&[0]);
+        let mut scheduler = crate::block_scheduler::BlockScheduler::new();
+        let peer = crate::peer_manager::PeerId::new(1);
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(synced, _)) = syncing
+            .receive_step(&mut chain, Some(&mut scheduler), &empty, clock, start)
+            .unwrap()
+        else {
+            panic!("expected Synced");
+        };
+
+        let mut ping_payload = Vec::new();
+        crate::serialize::Encode::encode(&42u64, &mut ping_payload);
+        let ping_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::PING,
+            &ping_payload,
+        ));
+        let super::SyncedStateStep::Done(synced, super::SyncedReceived::Pong(42)) = synced
+            .receive_step_scheduled(&mut chain, &mut scheduler, peer, &ping_msg, clock, start)
+            .unwrap()
+        else {
+            panic!("expected Pong(42)");
+        };
+
+        let mut pong_payload = Vec::new();
+        crate::serialize::Encode::encode(&1u64, &mut pong_payload);
+        let pong_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::PONG,
+            &pong_payload,
+        ));
+        let pong_at = start + std::time::Duration::from_millis(25);
+        let super::SyncedStateStep::Done(synced, super::SyncedReceived::NoReply) = synced
+            .receive_step_scheduled(&mut chain, &mut scheduler, peer, &pong_msg, clock, pong_at)
+            .unwrap()
+        else {
+            panic!("expected NoReply for PONG");
+        };
+        assert_eq!(
+            synced.ping_time(),
+            Some(std::time::Duration::from_millis(25))
+        );
+
+        let sendheaders_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDHEADERS,
+            &[],
+        ));
+        let super::SyncedStateStep::Done(synced, super::SyncedReceived::NoReply) = synced
+            .receive_step_scheduled(
+                &mut chain,
+                &mut scheduler,
+                peer,
+                &sendheaders_msg,
+                clock,
+                pong_at,
+            )
+            .unwrap()
+        else {
+            panic!("expected NoReply for SENDHEADERS");
+        };
+
+        let inv_msg = inv_message(&[2]);
+        let super::SyncedStateStep::Done(synced_after_inv, super::SyncedReceived::NoReply) = synced
+            .receive_step_scheduled(&mut chain, &mut scheduler, peer, &inv_msg, clock, pong_at)
+            .unwrap()
+        else {
+            panic!("expected NoReply for INV");
+        };
+        assert!(!synced_after_inv.is_ready_for_blocks());
+
+        let wtxid_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::WTXIDRELAY,
+            &[],
+        ));
+        assert!(matches!(
+            synced_after_inv.receive_step_scheduled(
+                &mut chain,
+                &mut scheduler,
+                peer,
+                &wtxid_msg,
+                clock,
+                pong_at,
+            ),
+            Err(super::PeerError::LateWtxidRelay)
+        ));
+
+        let syncing2 = super::SyncingState::new(
+            &chain,
+            work_min,
+            crate::headerssync::Salt::new([13, 14], 0),
+            0,
+        );
+        let (syncing2, _, _) = syncing2.tick(&chain, start, 2).unwrap();
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(synced2, _)) =
+            syncing2
+                .receive_step(&mut chain, Some(&mut scheduler), &empty, clock, start)
+                .unwrap()
+        else {
+            panic!("expected Synced");
+        };
+        let sendaddrv2_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::SENDADDRV2,
+            &[],
+        ));
+        assert!(matches!(
+            synced2.receive_step_scheduled(
+                &mut chain,
+                &mut scheduler,
+                peer,
+                &sendaddrv2_msg,
+                clock,
+                pong_at,
+            ),
+            Err(super::PeerError::LateSendAddrV2)
+        ));
+    }
 }
