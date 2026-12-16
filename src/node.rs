@@ -473,6 +473,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     next_peer_id: u64,
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     inbox_rx: tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
+    receive_budget: crate::net::ReceiveBudget,
     addrman_dir: Option<std::path::PathBuf>,
     in_flight_addrman_save: Option<AddrmanSaveHandle>,
     next_addrman_save: Option<tokio::time::Instant>,
@@ -528,6 +529,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             })
             .collect();
         let (inbox_tx, inbox_rx) = tokio::sync::mpsc::channel(crate::net::OWNER_INBOX_CAPACITY);
+        let receive_budget = crate::net::ReceiveBudget::new();
         let next_addrman_save = addrman_dir
             .as_ref()
             .map(|_| now_instant + crate::addrman::SAVE_INTERVAL);
@@ -551,6 +553,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             next_peer_id: 0,
             inbox_tx,
             inbox_rx,
+            receive_budget,
             addrman_dir,
             in_flight_addrman_save: None,
             next_addrman_save,
@@ -582,6 +585,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
     pub fn connected_count(&self) -> usize {
         self.connected.len()
+    }
+
+    #[cfg(test)]
+    fn receive_budget(&self) -> &crate::net::ReceiveBudget {
+        &self.receive_budget
     }
 
     fn abort_all_tasks(&mut self) {
@@ -1111,6 +1119,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             self.chain.network(),
             self.transport,
             self.inbox_tx.clone(),
+            self.receive_budget.clone(),
         );
         if let Some(idx) = manual_index {
             assert!(self.manual_targets[idx].is_idle());
@@ -1493,6 +1502,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 peer_id,
                 message,
                 traffic,
+                permit: _permit,
             } => {
                 self.metrics
                     .received(message.msg_type(), message.wire_length());
@@ -8533,6 +8543,244 @@ mod tests {
             );
             assert_eq!(find_field(&no_asmap_json[0], "mapped_as"), None);
             node_no_asmap.drain_background().await;
+        });
+    }
+
+    #[test]
+    fn flooding_4mb_noop_frames_respects_receive_bound_and_does_not_starve_other_peer_ping() {
+        let dir = TempDir::new("flood-noop-bounds");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let blocks = mine_regtest_chain(network.genesis(), 1, 20, 77);
+            let headers: Vec<crate::block::BlockHeader> =
+                blocks.iter().map(|block| block.header).collect();
+            let headers_payload = encode_headers_payload(&headers);
+
+            let flood_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let flood_addr = flood_listener.local_addr().unwrap();
+            let flood_task = tokio::spawn(async move {
+                let (mut stream, _) = flood_listener.accept().await.unwrap();
+                let (msg_type, _) = read_v1_frame(&mut stream).await.unwrap();
+                assert_eq!(msg_type, crate::protocol::VERSION);
+                let version = crate::protocol::Version {
+                    version: crate::protocol::PROTOCOL_VERSION,
+                    services: crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                    timestamp: 1_700_000_000,
+                    addr_recv: crate::protocol::Address::new(
+                        crate::protocol::ServiceFlags::NONE,
+                        stream.peer_addr().unwrap(),
+                    ),
+                    addr_from: crate::protocol::Address::new(
+                        crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                        stream.local_addr().unwrap(),
+                    ),
+                    nonce: 901,
+                    user_agent: crate::protocol::UserAgent::elo(),
+                    start_height: 0,
+                    relay: false,
+                };
+                let mut payload = Vec::new();
+                version.encode(&mut payload);
+                write_v1_frame(&mut stream, network, crate::protocol::VERSION, &payload)
+                    .await
+                    .unwrap();
+                write_v1_frame(&mut stream, network, crate::protocol::SENDADDRV2, &[])
+                    .await
+                    .unwrap();
+                write_v1_frame(&mut stream, network, crate::protocol::VERACK, &[])
+                    .await
+                    .unwrap();
+                loop {
+                    let (cmd, _) = read_v1_frame(&mut stream).await.unwrap();
+                    if cmd == crate::protocol::VERACK {
+                        break;
+                    }
+                }
+                loop {
+                    let (cmd, _) = read_v1_frame(&mut stream).await.unwrap();
+                    if cmd == crate::protocol::GETHEADERS {
+                        break;
+                    }
+                }
+                write_v1_frame(
+                    &mut stream,
+                    network,
+                    crate::protocol::HEADERS,
+                    &headers_payload,
+                )
+                .await
+                .unwrap();
+                let noop = crate::protocol::MessageType::from_name("noop");
+                let noop_frame = crate::transport::encode(
+                    network,
+                    noop,
+                    &vec![0u8; crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize],
+                );
+                for _ in 0..6 {
+                    if stream.write_all(&noop_frame).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.flush().await;
+                let mut sink = [0u8; 64];
+                while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+            });
+
+            let ping_nonce = 0x1122_3344_5566_7788_u64;
+            let (pong_tx, mut pong_rx) = tokio::sync::oneshot::channel();
+            let honest_listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+            let honest_addr = honest_listener.local_addr().unwrap();
+            let honest_task = tokio::spawn(async move {
+                let (mut stream, _) = honest_listener.accept().await.unwrap();
+                let (msg_type, _) = read_v1_frame(&mut stream).await.unwrap();
+                assert_eq!(msg_type, crate::protocol::VERSION);
+                let version = crate::protocol::Version {
+                    version: crate::protocol::PROTOCOL_VERSION,
+                    services: crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                    timestamp: 1_700_000_000,
+                    addr_recv: crate::protocol::Address::new(
+                        crate::protocol::ServiceFlags::NONE,
+                        stream.peer_addr().unwrap(),
+                    ),
+                    addr_from: crate::protocol::Address::new(
+                        crate::protocol::ServiceFlags::NETWORK_WITNESS,
+                        stream.local_addr().unwrap(),
+                    ),
+                    nonce: 902,
+                    user_agent: crate::protocol::UserAgent::elo(),
+                    start_height: 0,
+                    relay: false,
+                };
+                let mut payload = Vec::new();
+                version.encode(&mut payload);
+                write_v1_frame(&mut stream, network, crate::protocol::VERSION, &payload)
+                    .await
+                    .unwrap();
+                write_v1_frame(&mut stream, network, crate::protocol::SENDADDRV2, &[])
+                    .await
+                    .unwrap();
+                write_v1_frame(&mut stream, network, crate::protocol::VERACK, &[])
+                    .await
+                    .unwrap();
+                loop {
+                    let (cmd, _) = read_v1_frame(&mut stream).await.unwrap();
+                    if cmd == crate::protocol::VERACK {
+                        break;
+                    }
+                }
+                let mut ping_payload = Vec::new();
+                ping_nonce.encode(&mut ping_payload);
+                write_v1_frame(&mut stream, network, crate::protocol::PING, &ping_payload)
+                    .await
+                    .unwrap();
+                loop {
+                    let (cmd, body) = read_v1_frame(&mut stream).await.unwrap();
+                    if cmd == crate::protocol::PONG {
+                        let _ = pong_tx.send(body);
+                        break;
+                    }
+                }
+            });
+
+            let chain = crate::chain::Chain::open(
+                network,
+                dir.path(),
+                crate::net::clock(),
+                crate::chainparams::AssumeValid::parse("0").unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let metrics = crate::metrics::Metrics::new(&chain);
+            let rpc_peers = super::RpcPeers::default();
+            let mode = super::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::PeerTarget::Address(crate::net::PeerAddress::new(flood_addr).unwrap()),
+                    super::PeerTarget::Address(crate::net::PeerAddress::new(honest_addr).unwrap()),
+                ],
+            };
+            let policy = mode.build_policy(Vec::new()).unwrap();
+            let addrman =
+                crate::addrman::AddrMan::new([204u8; 32], network, LoopbackOctetGroup::distinct());
+            let mut node = super::Node::new(
+                chain,
+                crate::peer_manager::PeerManager::new(policy, addrman),
+                DetRng(2040),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                None,
+            );
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            assert_eq!(
+                node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut got_pong = None;
+            while got_pong.is_none() || node.chain.tip().height() < 20 {
+                assert!(tokio::time::Instant::now() < deadline);
+                if let Ok(body) = pong_rx.try_recv() {
+                    got_pong = Some(body);
+                    if node.chain.tip().height() >= 20 {
+                        break;
+                    }
+                }
+                for &peer_id in node.connected.keys() {
+                    assert!(
+                        node.receive_budget().peer_receive_bytes(peer_id)
+                            <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX
+                    );
+                }
+                assert!(
+                    node.receive_budget().global_receive_bytes()
+                        <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX
+                );
+                let next_wake = node
+                    .next_wake()
+                    .min(tokio::time::Instant::now() + std::time::Duration::from_millis(50));
+                match super::next_owner_event(
+                    &mut node.inbox_rx,
+                    &mut node.in_flight_addrman_save,
+                    next_wake,
+                )
+                .await
+                {
+                    super::OwnerLoopEvent::Inbox(message) => {
+                        node.handle_conn_event(*message, &mut on_log).await.unwrap();
+                    }
+                    super::OwnerLoopEvent::Timer => {
+                        node.handle_timers(&mut on_log).await.unwrap();
+                    }
+                    super::OwnerLoopEvent::AddrmanSaved(result) => {
+                        node.handle_addrman_saved(result).unwrap();
+                    }
+                }
+            }
+            let mut expected_pong = Vec::new();
+            ping_nonce.encode(&mut expected_pong);
+            assert_eq!(got_pong, Some(expected_pong));
+            assert_eq!(node.chain.tip().height(), 20);
+
+            let receive_budget = node.receive_budget().clone();
+            node.drain_background().await;
+            drop(node);
+            for _ in 0..8 {
+                if receive_budget.tracked_peers() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(receive_budget.global_receive_bytes(), 0);
+            assert_eq!(receive_budget.tracked_peers(), 0);
+
+            flood_task.abort();
+            honest_task.abort();
         });
     }
 }

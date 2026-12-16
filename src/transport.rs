@@ -788,6 +788,15 @@ impl V2Transport {
         self.packet.next_read_len()
     }
 
+    pub(crate) fn pending_wire_length(&self) -> Option<usize> {
+        match self.packet {
+            PartialV2Packet::Length { .. } => None,
+            PartialV2Packet::Payload { contents_len, .. } => {
+                Some(contents_len + crate::bip324::PACKET_EXPANSION)
+            }
+        }
+    }
+
     pub(crate) fn next_message(&mut self) -> Result<Option<Message>, Error> {
         let Unread::Buffered { bytes, pos } = &mut self.unread else {
             return Ok(None);

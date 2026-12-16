@@ -927,23 +927,39 @@ impl PartialFrame {
         }
     }
 
-    fn cut(
-        &mut self,
+    fn decoded_header(
+        &self,
         network: crate::chainparams::Network,
-    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
+    ) -> Result<Option<crate::transport::MessageHeader>, crate::transport::Error> {
         if let PartialFrame::Header {
             bytes,
             filled: crate::transport::MESSAGE_HEADER_SIZE,
         } = self
         {
-            let header = crate::transport::decode_header(network, bytes)?;
-            let payload = vec![0; header.payload_length()];
-            *self = PartialFrame::Payload {
-                header,
-                payload,
-                filled: 0,
-            };
+            return crate::transport::decode_header(network, bytes).map(Some);
         }
+        Ok(None)
+    }
+
+    fn begin_payload(&mut self, header: crate::transport::MessageHeader) {
+        assert!(matches!(
+            self,
+            PartialFrame::Header {
+                filled: crate::transport::MESSAGE_HEADER_SIZE,
+                ..
+            }
+        ));
+        let payload = vec![0; header.payload_length()];
+        *self = PartialFrame::Payload {
+            header,
+            payload,
+            filled: 0,
+        };
+    }
+
+    fn finish_payload(
+        &mut self,
+    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
         if let PartialFrame::Payload {
             header,
             payload,
@@ -957,6 +973,16 @@ impl PartialFrame {
             return crate::transport::check_payload(header, payload).map(Some);
         }
         Ok(None)
+    }
+
+    fn cut(
+        &mut self,
+        network: crate::chainparams::Network,
+    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
+        if let Some(header) = self.decoded_header(network)? {
+            self.begin_payload(header);
+        }
+        self.finish_payload()
     }
 }
 
@@ -1033,10 +1059,224 @@ fn salt_words() -> std::io::Result<([u64; 2], usize)> {
 
 pub(crate) const OWNER_INBOX_CAPACITY: usize = 256;
 
+pub(crate) const PEER_INBOX_MESSAGES_MAX: usize = 2;
+
 pub(crate) const PEER_OUTBOX_CAPACITY: usize = 64;
 
 const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * 4);
+const _: () = assert!(PEER_INBOX_MESSAGES_MAX >= 1);
+const _: () = assert!(
+    crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * PEER_INBOX_MESSAGES_MAX
+        < OWNER_INBOX_CAPACITY
+);
 const _: () = assert!(PEER_OUTBOX_CAPACITY >= 16);
+
+struct PeerReceiveSlot {
+    in_flight_messages: usize,
+    connection_alive: bool,
+}
+
+struct ReceiveBudgetState {
+    tracker: crate::p2p_bounds::ResourceTracker,
+    peers: std::collections::BTreeMap<crate::peer_manager::PeerId, PeerReceiveSlot>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReceiveBudget {
+    state: std::sync::Arc<std::sync::Mutex<ReceiveBudgetState>>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl ReceiveBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(ReceiveBudgetState {
+                tracker: crate::p2p_bounds::ResourceTracker::new(),
+                peers: std::collections::BTreeMap::new(),
+            })),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ReceiveBudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn register_peer(&self, peer_id: crate::peer_manager::PeerId) -> PeerReceiveBudget {
+        loop {
+            let mut notified = std::pin::pin!(self.notify.notified());
+            notified.as_mut().enable();
+            {
+                let mut state = self.lock_state();
+                match state.tracker.register(peer_id) {
+                    Ok(()) => {
+                        let previous = state.peers.insert(
+                            peer_id,
+                            PeerReceiveSlot {
+                                in_flight_messages: 0,
+                                connection_alive: true,
+                            },
+                        );
+                        assert!(previous.is_none());
+                        return PeerReceiveBudget {
+                            budget: self.clone(),
+                            peer_id,
+                        };
+                    }
+                    Err(crate::p2p_bounds::RegisterError::TooManyPeers) => {}
+                    Err(crate::p2p_bounds::RegisterError::AlreadyTracked(id)) => {
+                        unreachable!("peer {} registered twice", id.get());
+                    }
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn try_acquire(
+        &self,
+        peer_id: crate::peer_manager::PeerId,
+        bytes: usize,
+    ) -> Option<ReceivePermit> {
+        assert!(bytes <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
+        let mut state = self.lock_state();
+        let slot = state.peers.get(&peer_id)?;
+        assert!(slot.connection_alive);
+        if slot.in_flight_messages >= PEER_INBOX_MESSAGES_MAX {
+            return None;
+        }
+        let usage = state.tracker.peer_usage(peer_id)?;
+        let peer_fits = usage
+            .receive_buffer_bytes()
+            .checked_add(bytes)
+            .is_some_and(|total| total <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
+        let global_fits = state
+            .tracker
+            .global_memory_bytes()
+            .checked_add(bytes)
+            .is_some_and(|total| total <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+        if !peer_fits || !global_fits {
+            return None;
+        }
+        let charged = state.tracker.charge_receive_buffer(peer_id, bytes);
+        assert_eq!(charged, Ok(()));
+        let Some(slot) = state.peers.get_mut(&peer_id) else {
+            unreachable!("peer slot exists");
+        };
+        slot.in_flight_messages += 1;
+        assert!(slot.in_flight_messages <= PEER_INBOX_MESSAGES_MAX);
+        Some(ReceivePermit {
+            budget: self.clone(),
+            peer_id,
+            bytes,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_receive_bytes(&self, peer_id: crate::peer_manager::PeerId) -> usize {
+        self.lock_state()
+            .tracker
+            .peer_usage(peer_id)
+            .map_or(0, crate::p2p_bounds::PeerUsage::receive_buffer_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn global_receive_bytes(&self) -> usize {
+        self.lock_state().tracker.global_memory_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_peers(&self) -> usize {
+        self.lock_state().tracker.peer_count()
+    }
+}
+
+struct PeerReceiveBudget {
+    budget: ReceiveBudget,
+    peer_id: crate::peer_manager::PeerId,
+}
+
+impl PeerReceiveBudget {
+    async fn acquire(&self, bytes: usize) -> ReceivePermit {
+        assert!(bytes <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
+        loop {
+            let mut notified = std::pin::pin!(self.budget.notify.notified());
+            notified.as_mut().enable();
+            if let Some(permit) = self.budget.try_acquire(self.peer_id, bytes) {
+                return permit;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for PeerReceiveBudget {
+    fn drop(&mut self) {
+        let mut state = self.budget.lock_state();
+        let remove_peer = if let Some(slot) = state.peers.get_mut(&self.peer_id) {
+            slot.connection_alive = false;
+            slot.in_flight_messages == 0
+        } else {
+            false
+        };
+        if remove_peer {
+            let removed = state.tracker.remove(self.peer_id);
+            assert_eq!(removed, Some(crate::p2p_bounds::PeerUsage::default()));
+            let slot = state.peers.remove(&self.peer_id);
+            assert!(slot.is_some());
+        }
+        drop(state);
+        self.budget.notify.notify_waiters();
+    }
+}
+
+pub(crate) struct ReceivePermit {
+    budget: ReceiveBudget,
+    peer_id: crate::peer_manager::PeerId,
+    bytes: usize,
+}
+
+impl ReceivePermit {
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl std::fmt::Debug for ReceivePermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceivePermit")
+            .field("peer_id", &self.peer_id)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl Drop for ReceivePermit {
+    fn drop(&mut self) {
+        let mut state = self.budget.lock_state();
+        let released = state
+            .tracker
+            .release_receive_buffer(self.peer_id, self.bytes);
+        assert_eq!(released, Ok(()));
+        let remove_peer = if let Some(slot) = state.peers.get_mut(&self.peer_id) {
+            assert!(slot.in_flight_messages > 0);
+            slot.in_flight_messages -= 1;
+            !slot.connection_alive && slot.in_flight_messages == 0
+        } else {
+            false
+        };
+        if remove_peer {
+            let removed = state.tracker.remove(self.peer_id);
+            assert_eq!(removed, Some(crate::p2p_bounds::PeerUsage::default()));
+            let slot = state.peers.remove(&self.peer_id);
+            assert!(slot.is_some());
+        }
+        drop(state);
+        self.budget.notify.notify_waiters();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConnTraffic {
@@ -1102,6 +1342,7 @@ pub(crate) enum ConnToOwner {
         peer_id: crate::peer_manager::PeerId,
         message: crate::transport::Message,
         traffic: ConnTraffic,
+        permit: ReceivePermit,
     },
     Disconnected {
         peer_id: crate::peer_manager::PeerId,
@@ -1121,6 +1362,7 @@ pub(crate) fn spawn_connection(
     network: crate::chainparams::Network,
     transport: Transport,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
+    receive_budget: ReceiveBudget,
 ) -> (
     tokio::sync::mpsc::Sender<OwnerToConn>,
     tokio::task::JoinHandle<()>,
@@ -1134,6 +1376,7 @@ pub(crate) fn spawn_connection(
         transport,
         to_owner,
         from_owner_rx,
+        receive_budget,
     ));
     (from_owner_tx, handle)
 }
@@ -1155,6 +1398,8 @@ struct PeerSocket {
     stream: tokio::net::TcpStream,
     framing: Framing,
     traffic: PeerTraffic,
+    in_progress_permit: Option<ReceivePermit>,
+    pending_v2_message: Option<crate::transport::Message>,
 }
 
 impl PeerSocket {
@@ -1166,6 +1411,8 @@ impl PeerSocket {
                 frame: PartialFrame::new(),
             },
             traffic: PeerTraffic::default(),
+            in_progress_permit: None,
+            pending_v2_message: None,
         }
     }
 
@@ -1177,6 +1424,8 @@ impl PeerSocket {
             stream,
             framing: Framing::V2(transport),
             traffic: PeerTraffic::default(),
+            in_progress_permit: None,
+            pending_v2_message: None,
         }
     }
 
@@ -1308,6 +1557,112 @@ impl PeerSocket {
         self.traffic.record_recv(message.wire_length(), clock());
         Ok(message)
     }
+
+    async fn receive_bounded(
+        &mut self,
+        budget: &PeerReceiveBudget,
+    ) -> Result<(crate::transport::Message, ReceivePermit), ReceiveError> {
+        let (message, permit) = match &mut self.framing {
+            Framing::V1 { network, frame } => {
+                let network = *network;
+                loop {
+                    if let Some(header) = frame
+                        .decoded_header(network)
+                        .map_err(ReceiveError::Transport)?
+                    {
+                        let wire_length =
+                            crate::transport::MESSAGE_HEADER_SIZE + header.payload_length();
+                        assert!(self.in_progress_permit.is_none());
+                        let permit = budget.acquire(wire_length).await;
+                        frame.begin_payload(header);
+                        self.in_progress_permit = Some(permit);
+                    }
+                    if let Some(message) = frame.finish_payload().map_err(|error| {
+                        self.in_progress_permit = None;
+                        ReceiveError::Transport(error)
+                    })? {
+                        assert!(matches!(frame, PartialFrame::Header { filled: 0, .. }));
+                        let Some(permit) = self.in_progress_permit.take() else {
+                            unreachable!("v1 payload read holds receive permit");
+                        };
+                        assert_eq!(permit.bytes(), message.wire_length());
+                        break (message, permit);
+                    }
+                    let (missing, filled) = frame.missing();
+                    assert!(!missing.is_empty());
+                    let count = self.stream.read(missing).await.map_err(ReceiveError::Io)?;
+                    if count == 0 {
+                        return Err(ReceiveError::Closed);
+                    }
+                    *filled += count;
+                }
+            }
+            Framing::V2(transport) => {
+                let mut buf = [0u8; V2_READ_BUF_LEN];
+                loop {
+                    if let Some(wire_length) = self
+                        .pending_v2_message
+                        .as_ref()
+                        .map(crate::transport::Message::wire_length)
+                    {
+                        let permit = budget.acquire(wire_length).await;
+                        let Some(message) = self.pending_v2_message.take() else {
+                            unreachable!("pending v2 message present");
+                        };
+                        assert_eq!(permit.bytes(), message.wire_length());
+                        break (message, permit);
+                    }
+                    if let Some(message) = transport.next_message().map_err(|error| {
+                        self.in_progress_permit = None;
+                        ReceiveError::Transport(error)
+                    })? {
+                        if let Some(permit) = self.in_progress_permit.take() {
+                            assert_eq!(permit.bytes(), message.wire_length());
+                            break (message, permit);
+                        }
+                        self.pending_v2_message = Some(message);
+                        continue;
+                    }
+                    if let Some(wire_length) = transport.pending_wire_length() {
+                        if self.in_progress_permit.is_none() {
+                            let permit = budget.acquire(wire_length).await;
+                            self.in_progress_permit = Some(permit);
+                        }
+                    } else {
+                        self.in_progress_permit = None;
+                    }
+                    let want = transport.next_read_len().min(buf.len());
+                    assert!(want > 0);
+                    let count = self
+                        .stream
+                        .read(&mut buf[..want])
+                        .await
+                        .map_err(ReceiveError::Io)?;
+                    if count == 0 {
+                        return Err(ReceiveError::Closed);
+                    }
+                    let mut slice = &buf[..count];
+                    if let Some(message) = transport.feed(&mut slice).map_err(|error| {
+                        self.in_progress_permit = None;
+                        ReceiveError::Transport(error)
+                    })? {
+                        assert!(slice.is_empty());
+                        let Some(permit) = self.in_progress_permit.take() else {
+                            unreachable!("v2 payload read holds receive permit");
+                        };
+                        assert_eq!(permit.bytes(), message.wire_length());
+                        break (message, permit);
+                    }
+                    assert!(slice.is_empty());
+                    if transport.pending_wire_length().is_none() {
+                        self.in_progress_permit = None;
+                    }
+                }
+            }
+        };
+        self.traffic.record_recv(message.wire_length(), clock());
+        Ok((message, permit))
+    }
 }
 
 async fn connect_first_for_task(
@@ -1419,18 +1774,19 @@ async fn exchange_handshake(
 
 enum ConnLoopEvent {
     Command(Option<OwnerToConn>),
-    Incoming(Result<crate::transport::Message, ReceiveError>),
+    Incoming(Result<(crate::transport::Message, ReceivePermit), ReceiveError>),
 }
 
 async fn next_conn_event(
     from_owner: &mut tokio::sync::mpsc::Receiver<OwnerToConn>,
     socket: &mut PeerSocket,
+    budget: &PeerReceiveBudget,
 ) -> ConnLoopEvent {
     if let Ok(command) = from_owner.try_recv() {
         return ConnLoopEvent::Command(Some(command));
     }
     let mut cmd_fut = std::pin::pin!(from_owner.recv());
-    let mut recv_fut = std::pin::pin!(socket.receive());
+    let mut recv_fut = std::pin::pin!(socket.receive_bounded(budget));
     std::future::poll_fn(|context| {
         if let std::task::Poll::Ready(command) = cmd_fut.as_mut().poll(context) {
             return std::task::Poll::Ready(ConnLoopEvent::Command(command));
@@ -1443,6 +1799,10 @@ async fn next_conn_event(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection task owns peer metadata, transport config, owner channels, and receive byte budget"
+)]
 async fn run_connection(
     peer_id: crate::peer_manager::PeerId,
     destination: Destination,
@@ -1451,6 +1811,7 @@ async fn run_connection(
     transport: Transport,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
     mut from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
+    receive_budget: ReceiveBudget,
 ) {
     let resolved = match addresses(&destination, None).await {
         Ok(resolved) => resolved,
@@ -1533,8 +1894,10 @@ async fn run_connection(
         return;
     }
 
+    let peer_budget = receive_budget.register_peer(peer_id).await;
+
     loop {
-        match next_conn_event(&mut from_owner, &mut socket).await {
+        match next_conn_event(&mut from_owner, &mut socket, &peer_budget).await {
             ConnLoopEvent::Command(Some(OwnerToConn::Disconnect) | None) => return,
             ConnLoopEvent::Command(Some(OwnerToConn::Send(outbound))) => {
                 match socket.send_peer_outbound(&outbound).await {
@@ -1560,12 +1923,13 @@ async fn run_connection(
                     }
                 }
             }
-            ConnLoopEvent::Incoming(Ok(message)) => {
+            ConnLoopEvent::Incoming(Ok((message, permit))) => {
                 if to_owner
                     .send(ConnToOwner::Message {
                         peer_id,
                         message,
                         traffic: ConnTraffic::from(socket.traffic),
+                        permit,
                     })
                     .await
                     .is_err()
@@ -3261,5 +3625,213 @@ mod tests {
             }
         });
         accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn receive_budget_enforces_per_peer_byte_and_message_bounds() {
+        block_on(async {
+            let budget = super::ReceiveBudget::new();
+            let peer_a = crate::peer_manager::PeerId::new(1);
+            let peer_b = crate::peer_manager::PeerId::new(2);
+            let budget_a = budget.register_peer(peer_a).await;
+            let budget_b = budget.register_peer(peer_b).await;
+            assert_eq!(budget.tracked_peers(), 2);
+
+            let frame_4mb = crate::transport::MESSAGE_HEADER_SIZE
+                + crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+            let permit_a1 = budget_a.acquire(frame_4mb).await;
+            assert_eq!(budget.peer_receive_bytes(peer_a), frame_4mb);
+            assert_eq!(budget.global_receive_bytes(), frame_4mb);
+            assert!(budget.try_acquire(peer_a, frame_4mb).is_none());
+
+            let permit_a2 = budget_a.acquire(100).await;
+            assert_eq!(budget.peer_receive_bytes(peer_a), frame_4mb + 100);
+            assert!(budget.try_acquire(peer_a, 24).is_none());
+
+            let permit_b1 = budget_b.acquire(frame_4mb).await;
+            assert_eq!(budget.peer_receive_bytes(peer_b), frame_4mb);
+            assert_eq!(budget.global_receive_bytes(), frame_4mb * 2 + 100);
+
+            let waiter_budget = budget.clone();
+            let waiting = tokio::spawn(async move {
+                let mut notified = std::pin::pin!(waiter_budget.notify.notified());
+                notified.as_mut().enable();
+                loop {
+                    if let Some(permit) = waiter_budget.try_acquire(peer_a, frame_4mb) {
+                        return permit;
+                    }
+                    notified.as_mut().await;
+                    notified.set(waiter_budget.notify.notified());
+                    notified.as_mut().enable();
+                }
+            });
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished());
+
+            drop(permit_a1);
+            drop(permit_a2);
+            let permit_a3 = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(budget.peer_receive_bytes(peer_a), frame_4mb);
+
+            drop(budget_b);
+            assert_eq!(budget.tracked_peers(), 2);
+            assert_eq!(budget.peer_receive_bytes(peer_b), frame_4mb);
+
+            drop(permit_b1);
+            assert_eq!(budget.tracked_peers(), 1);
+            assert_eq!(budget.peer_receive_bytes(peer_b), 0);
+            assert_eq!(budget.global_receive_bytes(), frame_4mb);
+
+            drop(permit_a3);
+            drop(budget_a);
+            assert_eq!(budget.tracked_peers(), 0);
+            assert_eq!(budget.global_receive_bytes(), 0);
+        });
+    }
+
+    #[test]
+    fn receive_budget_enforces_global_memory_bound_across_peers() {
+        block_on(async {
+            let budget = super::ReceiveBudget::new();
+            let mut peer_budgets = Vec::new();
+            let mut permits = Vec::new();
+            let mut remaining = crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX;
+            let mut next_id = 1_u64;
+            while remaining > 0 {
+                let peer = crate::peer_manager::PeerId::new(next_id);
+                next_id += 1;
+                let peer_budget = budget.register_peer(peer).await;
+                let chunk = remaining.min(crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
+                let permit = peer_budget.acquire(chunk).await;
+                remaining -= chunk;
+                peer_budgets.push(peer_budget);
+                permits.push(permit);
+            }
+            assert_eq!(
+                budget.global_receive_bytes(),
+                crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX
+            );
+
+            let extra_peer = crate::peer_manager::PeerId::new(next_id);
+            let extra_budget = budget.register_peer(extra_peer).await;
+            assert!(budget.try_acquire(extra_peer, 1).is_none());
+
+            let waiter = tokio::spawn(async move {
+                let permit = extra_budget.acquire(1).await;
+                (extra_budget, permit)
+            });
+            tokio::task::yield_now().await;
+            assert!(!waiter.is_finished());
+
+            let _ = permits.pop();
+            let (extra_budget, extra_permit) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(budget.global_receive_bytes() <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+
+            drop(extra_permit);
+            drop(extra_budget);
+            drop(permits);
+            drop(peer_budgets);
+            assert_eq!(budget.global_receive_bytes(), 0);
+            assert_eq!(budget.tracked_peers(), 0);
+        });
+    }
+
+    #[test]
+    fn spawn_connection_bounds_queued_4mb_frames_and_releases_on_abort() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_handshake(&listener);
+            let noop = crate::protocol::MessageType::from_name("noop");
+            let frame = crate::transport::encode(
+                crate::chainparams::Network::Regtest,
+                noop,
+                &vec![0u8; crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize],
+            );
+            for _ in 0..4 {
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+            let _ = stream.flush();
+            let mut sink = [0u8; 64];
+            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+        });
+
+        block_on(async {
+            let budget = super::ReceiveBudget::new();
+            let (to_owner_tx, mut to_owner_rx) =
+                tokio::sync::mpsc::channel(super::OWNER_INBOX_CAPACITY);
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let (_from_owner_tx, handle) = super::spawn_connection(
+                peer_id,
+                destination(peer_addr),
+                crate::peer_manager::PeerRole::Manual,
+                crate::chainparams::Network::Regtest,
+                super::Transport::V1Only,
+                to_owner_tx,
+                budget.clone(),
+            );
+
+            match tokio::time::timeout(std::time::Duration::from_secs(5), to_owner_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                super::ConnToOwner::Connected { .. } => {}
+                other => panic!("expected Connected, got {other:?}"),
+            }
+
+            let expected_wire = crate::transport::MESSAGE_HEADER_SIZE
+                + crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while budget.peer_receive_bytes(peer_id) < expected_wire {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(budget.peer_receive_bytes(peer_id), expected_wire);
+            assert!(budget.global_receive_bytes() <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
+
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), to_owner_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match first {
+                super::ConnToOwner::Message {
+                    message, permit, ..
+                } => {
+                    assert_eq!(
+                        message.payload().len(),
+                        crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize
+                    );
+                    assert_eq!(permit.bytes(), expected_wire);
+                    drop(permit);
+                }
+                other => panic!("expected Message, got {other:?}"),
+            }
+
+            let second =
+                tokio::time::timeout(std::time::Duration::from_secs(5), to_owner_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(second, super::ConnToOwner::Message { .. }));
+            drop(second);
+
+            handle.abort();
+            let _ = handle.await;
+            drop(to_owner_rx);
+            assert_eq!(budget.global_receive_bytes(), 0);
+            assert_eq!(budget.tracked_peers(), 0);
+        });
+        peer_thread.join().unwrap();
     }
 }
