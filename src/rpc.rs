@@ -711,7 +711,7 @@ impl Server {
                 return match version {
                     JsonRpcVersion::V2 => crate::http::Response::Ok {
                         content_type: CONTENT_TYPE_JSON,
-                        body: format!("{}\n", reply_error(version, error, id).to_json()),
+                        body: json_line(&reply_error(version, error, id)),
                     },
                     JsonRpcVersion::V1 => legacy_error_response(error, id),
                 };
@@ -728,13 +728,13 @@ impl Server {
                 };
                 crate::http::Response::Ok {
                     content_type: CONTENT_TYPE_JSON,
-                    body: format!("{}\n", body.to_json()),
+                    body: json_line(&body),
                 }
             }
             ReplyMode::V1 { id } => match result {
                 Ok(value) => crate::http::Response::Ok {
                     content_type: CONTENT_TYPE_JSON,
-                    body: format!("{}\n", reply_ok(JsonRpcVersion::V1, value, id).to_json()),
+                    body: json_line(&reply_ok(JsonRpcVersion::V1, value, id)),
                 },
                 Err(error) => legacy_error_response(error, id),
             },
@@ -793,7 +793,7 @@ impl Server {
         }
         crate::http::Response::Ok {
             content_type: CONTENT_TYPE_JSON,
-            body: format!("{}\n", crate::json::Value::Array(replies).to_json()),
+            body: json_line(&crate::json::Value::Array(replies)),
         }
     }
 
@@ -1893,6 +1893,12 @@ fn reply_error(
     crate::json::Value::Object(fields)
 }
 
+fn json_line(value: &crate::json::Value) -> String {
+    let mut text = value.to_json();
+    text.push('\n');
+    text
+}
+
 fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http::Response {
     let status = match error.code {
         RPC_INVALID_REQUEST => crate::http::ErrorStatus::BadRequest,
@@ -1901,7 +1907,7 @@ fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http
     };
     crate::http::Response::JsonError {
         status,
-        body: format!("{}\n", reply_error(JsonRpcVersion::V1, error, id).to_json()),
+        body: json_line(&reply_error(JsonRpcVersion::V1, error, id)),
     }
 }
 
@@ -1944,21 +1950,24 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        let written = write!(out, "{byte:02x}");
-        assert!(written.is_ok());
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0_u8; bytes.len() * 2];
+    let (pairs, remainder) = out.as_chunks_mut::<2>();
+    assert!(remainder.is_empty());
+    for (&byte, pair) in bytes.iter().zip(pairs) {
+        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
+        pair[1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
-    out
+    match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(_) => unreachable!(),
+    }
 }
 
 fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for &byte in bytes.iter().rev() {
-        let written = write!(out, "{byte:02x}");
-        assert!(written.is_ok());
-    }
-    out
+    let mut reversed = *bytes;
+    reversed.reverse();
+    hex_lower(&reversed)
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -4482,5 +4491,26 @@ mod tests {
             field(field(&net_stalled, "result"), "warnings"),
             &expected_warnings
         );
+    }
+
+    #[test]
+    fn hex_lower_encodes_all_byte_values_and_reversed_hashes() {
+        assert_eq!(super::hex_lower(&[]), "");
+        assert_eq!(super::hex_lower(&[0x00]), "00");
+        assert_eq!(super::hex_lower(&[0x0a, 0xf5, 0xff]), "0af5ff");
+
+        let all_bytes: Vec<u8> = (0_u8..=u8::MAX).collect();
+        let encoded = super::hex_lower(&all_bytes);
+        let expected: String = all_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(encoded, expected);
+
+        let mut raw = [0_u8; 32];
+        for (index, slot) in raw.iter_mut().enumerate() {
+            *slot = u8::try_from(index).unwrap();
+        }
+        let reversed = super::hex_lower_reversed(&raw);
+        let expected_reversed: String =
+            raw.iter().rev().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(reversed, expected_reversed);
     }
 }

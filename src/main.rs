@@ -146,18 +146,6 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(asmap) => asmap,
         Err(error) => return exit(&format_args!("asmap: {error}")),
     };
-    let listener = match options.metrics {
-        None => None,
-        Some(address) => match listen(address) {
-            Ok((listener, address)) => {
-                if let Err(error) = log(&elo::logging::Event::Metrics { address }) {
-                    return exit_stdout(error);
-                }
-                Some(listener)
-            }
-            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
-        },
-    };
     let script_pool = match elo::script_pool::ScriptPool::new(options.script_threads) {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
@@ -255,15 +243,15 @@ async fn run(options: Options) -> std::process::ExitCode {
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
     };
     let anchors_dir = anchors_dir(&options);
-    let anchors = match &anchors_dir {
-        Some(dir) => match elo::anchors::load(dir, options.network) {
+    let (anchors, anchor_removal) = match &anchors_dir {
+        Some(dir) => match elo::anchors::prepare(dir, options.network) {
             Ok(anchors) => anchors,
             Err(error) => {
                 let _ = chain_owner.shutdown().await;
                 return exit(&format_args!("anchors: {error}"));
             }
         },
-        None => Vec::new(),
+        None => Default::default(),
     };
     let peer_config = match options.peers.build_policy(anchors) {
         Ok(config) => config,
@@ -274,6 +262,19 @@ async fn run(options: Options) -> std::process::ExitCode {
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
 
+    if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
+        return stop(signal);
+    }
+    let metrics_listener = match options.metrics {
+        None => None,
+        Some(address) => match listen(address) {
+            Ok(bound) => Some(bound),
+            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
+        },
+    };
+    if let Err(error) = anchor_removal.commit() {
+        return exit(&format_args!("anchors: {error}"));
+    }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     let rpc = match options.rpc {
@@ -302,9 +303,24 @@ async fn run(options: Options) -> std::process::ExitCode {
                     ));
                 }
             };
+            Some((server, rpc_listener, address, rpc_options.cookie))
+        }
+    };
+    let listener = match metrics_listener {
+        None => None,
+        Some((listener, address)) => {
+            if let Err(error) = log(&elo::logging::Event::Metrics { address }) {
+                return exit_stdout(error);
+            }
+            Some(listener)
+        }
+    };
+    let rpc = match rpc {
+        None => None,
+        Some((server, rpc_listener, address, cookie)) => {
             if let Err(error) = log(&elo::logging::Event::Rpc {
                 address,
-                cookie: &rpc_options.cookie,
+                cookie: &cookie,
             }) {
                 let _ = chain_owner.shutdown().await;
                 return exit_stdout(error);

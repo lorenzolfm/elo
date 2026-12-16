@@ -1178,7 +1178,7 @@ fn candidate_eligible_for_height(
     }
 }
 
-fn decay_stalling_timeout(
+pub(crate) fn decay_stalling_timeout(
     current: std::time::Duration,
     connected_count: usize,
 ) -> std::time::Duration {
