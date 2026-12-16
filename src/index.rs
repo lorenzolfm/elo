@@ -35,6 +35,10 @@ pub(crate) enum IndexErrorKind {
 pub struct IndexError(IndexErrorKind);
 
 impl IndexError {
+    pub const fn is_storage(self) -> bool {
+        matches!(self.0, IndexErrorKind::Storage(_))
+    }
+
     pub(crate) const fn new(kind: IndexErrorKind) -> IndexError {
         IndexError(kind)
     }
@@ -197,36 +201,25 @@ pub(crate) trait IndexConsumer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CommittedFilterTip {
+pub(crate) struct CommittedState<S> {
     tip: ConsumerTip,
-    filter_header: bitcoin_hashes::sha256d::Hash,
+    state: S,
 }
 
-fn committed_from_store(store: &crate::storage::HeaderStore) -> Option<CommittedFilterTip> {
-    store.filter_tip().map(|tip| CommittedFilterTip {
-        tip: ConsumerTip {
-            height: tip.height,
-            block_hash: tip.block_hash,
-        },
-        filter_header: tip.filter_header,
-    })
-}
-
-struct PendingFilter {
+pub(crate) struct PendingBlock<P> {
     block_hash: [u8; 32],
-    filter_hash: [u8; 32],
-    filter_header: [u8; 32],
-    raw_filter: Vec<u8>,
+    payload: P,
 }
 
-struct PendingAppend {
+pub(crate) struct PendingAppend<P, S> {
     start_height: usize,
-    first: PendingFilter,
-    rest: Vec<PendingFilter>,
+    first: PendingBlock<P>,
+    rest: Vec<PendingBlock<P>>,
+    end_state: S,
 }
 
-impl PendingAppend {
-    fn last(&self) -> &PendingFilter {
+impl<P, S> PendingAppend<P, S> {
+    fn last(&self) -> &PendingBlock<P> {
         self.rest.last().unwrap_or(&self.first)
     }
 
@@ -237,31 +230,70 @@ impl PendingAppend {
         }
     }
 
-    fn tip_filter_header(&self) -> bitcoin_hashes::sha256d::Hash {
-        bitcoin_hashes::sha256d::Hash::from_byte_array(self.last().filter_header)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &PendingFilter> {
+    fn iter(&self) -> impl Iterator<Item = &PendingBlock<P>> {
         std::iter::once(&self.first).chain(&self.rest)
     }
 }
 
-enum PendingAction {
+enum PendingAction<P, S> {
     None,
-    Append(PendingAppend),
+    Append(PendingAppend<P, S>),
     Rewind { target_height: usize },
 }
 
-pub(crate) struct BlockFilterConsumer {
-    committed: Option<CommittedFilterTip>,
-    pending: PendingAction,
+pub(crate) trait IndexBackend {
+    type State: Copy + Eq + std::fmt::Debug;
+    type Payload;
+
+    const NAME: &'static str;
+    const INITIAL_STATE: Self::State;
+
+    fn committed_from_store(
+        store: &crate::storage::HeaderStore,
+    ) -> Option<CommittedState<Self::State>>;
+
+    fn count(store: &crate::storage::HeaderStore) -> usize;
+
+    fn meta_block_hash(
+        store: &crate::storage::HeaderStore,
+        height: usize,
+    ) -> Result<[u8; 32], crate::storage::ReadBlockError>;
+
+    fn corrupt_meta_error(height: usize) -> IndexError;
+
+    fn build_genesis(
+        network: crate::chainparams::Network,
+        prev_state: Self::State,
+    ) -> (Self::Payload, Self::State);
+
+    fn build_block(
+        block: &ConnectedBlock<'_>,
+        prev_state: Self::State,
+    ) -> Result<(Self::Payload, Self::State), IndexError>;
+
+    fn append(
+        store: &mut crate::storage::HeaderStore,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<(), crate::storage::StorageError>;
+
+    fn truncate_to(
+        store: &mut crate::storage::HeaderStore,
+        target_count: usize,
+    ) -> Result<(), crate::storage::StorageError>;
 }
 
-impl BlockFilterConsumer {
-    pub(crate) fn open(store: &crate::storage::HeaderStore) -> BlockFilterConsumer {
-        BlockFilterConsumer {
-            committed: committed_from_store(store),
+pub(crate) struct LaggingConsumer<B: IndexBackend> {
+    committed: Option<CommittedState<B::State>>,
+    pending: PendingAction<B::Payload, B::State>,
+    _backend: std::marker::PhantomData<B>,
+}
+
+impl<B: IndexBackend> LaggingConsumer<B> {
+    pub(crate) fn open(store: &crate::storage::HeaderStore) -> Self {
+        LaggingConsumer {
+            committed: B::committed_from_store(store),
             pending: PendingAction::None,
+            _backend: std::marker::PhantomData,
         }
     }
 
@@ -269,50 +301,54 @@ impl BlockFilterConsumer {
         match &self.pending {
             PendingAction::None => self.committed.map(|committed| committed.tip),
             PendingAction::Append(append) => Some(append.tip()),
-            PendingAction::Rewind { .. } => panic!("effective_tip called during pending rewind"),
-        }
-    }
-
-    fn effective_filter_header(&self) -> bitcoin_hashes::sha256d::Hash {
-        match &self.pending {
-            PendingAction::None => self.committed.map_or(
-                crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
-                |committed| committed.filter_header,
-            ),
-            PendingAction::Append(append) => append.tip_filter_header(),
             PendingAction::Rewind { .. } => {
-                panic!("effective_filter_header called during pending rewind")
+                panic!("effective_tip called during pending rewind")
             }
         }
     }
 
-    fn push_filter(&mut self, height: usize, filter: &crate::blockfilter::BasicFilter) {
+    fn effective_state(&self) -> B::State {
+        match &self.pending {
+            PendingAction::None => self
+                .committed
+                .map_or(B::INITIAL_STATE, |committed| committed.state),
+            PendingAction::Append(append) => append.end_state,
+            PendingAction::Rewind { .. } => {
+                panic!("effective_state called during pending rewind")
+            }
+        }
+    }
+
+    fn push_pending(
+        &mut self,
+        height: usize,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        payload: B::Payload,
+        end_state: B::State,
+    ) {
         assert!(!matches!(self.pending, PendingAction::Rewind { .. }));
-        let block_hash = filter.block_hash();
-        let filter_hash = filter.filter_hash();
-        let filter_header = filter.filter_header(self.effective_filter_header());
-        let pending_filter = PendingFilter {
+        let block = PendingBlock {
             block_hash: *block_hash.as_byte_array(),
-            filter_hash: *filter_hash.as_byte_array(),
-            filter_header: *filter_header.as_byte_array(),
-            raw_filter: filter.as_bytes().to_vec(),
+            payload,
         };
         if let PendingAction::Append(append) = &mut self.pending {
             assert_eq!(height, append.start_height + append.rest.len() + 1);
-            append.rest.push(pending_filter);
+            append.rest.push(block);
+            append.end_state = end_state;
         } else {
             self.pending = PendingAction::Append(PendingAppend {
                 start_height: height,
-                first: pending_filter,
+                first: block,
                 rest: Vec::new(),
+                end_state,
             });
         }
     }
 }
 
-impl IndexConsumer for BlockFilterConsumer {
+impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
     fn name(&self) -> &'static str {
-        "blockfilter"
+        B::NAME
     }
 
     fn committed_tip(&self) -> Option<ConsumerTip> {
@@ -324,37 +360,32 @@ impl IndexConsumer for BlockFilterConsumer {
         store: &crate::storage::HeaderStore,
         height: usize,
     ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, IndexError> {
-        if height >= store.filter_count() {
+        if height >= B::count(store) {
             return Ok(None);
         }
-        let meta = match store.filter_meta(height) {
-            Ok(meta) => meta,
+        let block_hash = match B::meta_block_hash(store, height) {
+            Ok(block_hash) => block_hash,
             Err(crate::storage::ReadBlockError::Io(error)) => {
                 return Err(IndexError::new(IndexErrorKind::Storage(error)));
             }
             Err(crate::storage::ReadBlockError::Corrupt) => {
-                return Err(IndexError::new(IndexErrorKind::CorruptFilterMeta {
-                    height,
-                }));
+                return Err(B::corrupt_meta_error(height));
             }
         };
         Ok(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
-            meta.block_hash,
+            block_hash,
         )))
     }
 
     fn corrupt_meta_error(&self, height: usize) -> IndexError {
-        IndexError::new(IndexErrorKind::CorruptFilterMeta { height })
+        B::corrupt_meta_error(height)
     }
 
     fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError> {
         assert_eq!(self.effective_tip(), None);
         let genesis_hash = network.genesis().hash();
-        let filter = crate::blockfilter::BasicFilter::from_elements(
-            genesis_hash,
-            [network.genesis_output_script()],
-        );
-        self.push_filter(0, &filter);
+        let (payload, end_state) = B::build_genesis(network, self.effective_state());
+        self.push_pending(0, genesis_hash, payload, end_state);
         Ok(())
     }
 
@@ -362,17 +393,11 @@ impl IndexConsumer for BlockFilterConsumer {
         let prev = self
             .effective_tip()
             .expect("on_genesis runs before on_connect");
-        assert_eq!(block.height.get(), prev.height + 1);
+        let height = block.height.get();
+        assert_eq!(height, prev.height + 1);
         assert_eq!(block.block.header.hash(), block.block_hash);
-        let filter =
-            crate::blockfilter::BasicFilter::from_block_and_undo(block.block, block.raw_undo)
-                .map_err(|error| {
-                    IndexError::new(IndexErrorKind::CorruptUndo {
-                        height: block.height.get(),
-                        error,
-                    })
-                })?;
-        self.push_filter(block.height.get(), &filter);
+        let (payload, end_state) = B::build_block(block, self.effective_state())?;
+        self.push_pending(height, block.block_hash, payload, end_state);
         Ok(())
     }
 
@@ -388,7 +413,7 @@ impl IndexConsumer for BlockFilterConsumer {
         } else {
             let committed = self
                 .committed
-                .expect("on_disconnect requires committed filter tip");
+                .expect("on_disconnect requires committed tip");
             assert_eq!(committed.tip.height, block.height.get());
             assert_eq!(committed.tip.block_hash, block.block_hash);
             self.pending = PendingAction::Rewind { target_height };
@@ -402,31 +427,25 @@ impl IndexConsumer for BlockFilterConsumer {
             PendingAction::None => Ok(()),
             PendingAction::Append(append) => {
                 let tip = append.tip();
-                let tip_filter_header = append.tip_filter_header();
-                let raw_records: Vec<crate::storage::FilterRecord<'_>> = append
-                    .iter()
-                    .map(|record| crate::storage::FilterRecord {
-                        block_hash: record.block_hash,
-                        filter_hash: record.filter_hash,
-                        filter_header: record.filter_header,
-                        raw_filter: &record.raw_filter,
+                let end_state = append.end_state;
+                let result = B::append(store, &append);
+                self.committed = B::committed_from_store(store);
+                result?;
+                assert_eq!(B::count(store), tip.height + 1);
+                assert_eq!(
+                    self.committed,
+                    Some(CommittedState {
+                        tip,
+                        state: end_state,
                     })
-                    .collect();
-                store.append_filters(&raw_records)?;
-                self.committed = Some(CommittedFilterTip {
-                    tip,
-                    filter_header: tip_filter_header,
-                });
-                assert_eq!(store.filter_count(), tip.height + 1);
+                );
                 Ok(())
             }
             PendingAction::Rewind { target_height } => {
-                let result = store.truncate_filters_to(target_height + 1);
-                self.committed = committed_from_store(store);
+                let result = B::truncate_to(store, target_height + 1);
+                self.committed = B::committed_from_store(store);
                 result?;
-                let committed = self
-                    .committed
-                    .expect("rewound filter store retains genesis tip");
+                let committed = self.committed.expect("rewound store retains genesis tip");
                 assert_eq!(committed.tip.height, target_height);
                 Ok(())
             }
@@ -438,150 +457,162 @@ impl IndexConsumer for BlockFilterConsumer {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CommittedTxIndexTip {
-    tip: ConsumerTip,
-    tx_count: u64,
+pub(crate) struct PendingFilter {
+    filter_hash: [u8; 32],
+    filter_header: [u8; 32],
+    raw_filter: Vec<u8>,
 }
 
-fn txpos_committed_from_store(store: &crate::storage::HeaderStore) -> Option<CommittedTxIndexTip> {
-    store.txpos_tip().map(|tip| CommittedTxIndexTip {
-        tip: ConsumerTip {
-            height: tip.height,
-            block_hash: tip.block_hash,
-        },
-        tx_count: tip.tx_count,
-    })
-}
+pub(crate) struct BlockFilterBackend;
 
-struct PendingTxposBlock {
-    block_hash: [u8; 32],
-    positions: Vec<crate::txindex::TxPos>,
-}
-
-struct PendingTxposAppend {
-    start_height: usize,
-    blocks: Vec<PendingTxposBlock>,
-    end_tx_count: u64,
-}
-
-impl PendingTxposAppend {
-    fn tip(&self) -> ConsumerTip {
-        let last = self.blocks.last().expect("pending txpos append non-empty");
-        ConsumerTip {
-            height: self.start_height + self.blocks.len() - 1,
-            block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
-        }
-    }
-}
-
-enum PendingTxposAction {
-    None,
-    Append(PendingTxposAppend),
-    Rewind { target_height: usize },
-}
-
-pub(crate) struct TxposConsumer {
-    committed: Option<CommittedTxIndexTip>,
-    pending: PendingTxposAction,
-}
-
-impl TxposConsumer {
-    pub(crate) fn open(store: &crate::storage::HeaderStore) -> TxposConsumer {
-        TxposConsumer {
-            committed: txpos_committed_from_store(store),
-            pending: PendingTxposAction::None,
-        }
-    }
-
-    fn effective_tip(&self) -> Option<ConsumerTip> {
-        match &self.pending {
-            PendingTxposAction::None => self.committed.map(|committed| committed.tip),
-            PendingTxposAction::Append(append) => Some(append.tip()),
-            PendingTxposAction::Rewind { .. } => {
-                panic!("effective_tip called during pending txpos rewind")
-            }
-        }
-    }
-
-    fn effective_tx_count(&self) -> u64 {
-        match &self.pending {
-            PendingTxposAction::None => self.committed.map_or(0, |committed| committed.tx_count),
-            PendingTxposAction::Append(append) => append.end_tx_count,
-            PendingTxposAction::Rewind { .. } => {
-                panic!("effective_tx_count called during pending txpos rewind")
-            }
-        }
-    }
-
-    fn push_block(
-        &mut self,
-        height: usize,
+impl BlockFilterBackend {
+    fn build_payload(
         block_hash: bitcoin_hashes::sha256d::Hash,
-        positions: Vec<crate::txindex::TxPos>,
-    ) {
-        assert!(!matches!(self.pending, PendingTxposAction::Rewind { .. }));
-        assert!(!positions.is_empty());
-        let end_tx_count = self
-            .effective_tx_count()
-            .checked_add(u64::try_from(positions.len()).expect("tx count fits u64"))
-            .expect("txpos total fits u64");
-        assert!(end_tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
-        let record = PendingTxposBlock {
-            block_hash: *block_hash.as_byte_array(),
-            positions,
+        filter: &crate::blockfilter::BasicFilter,
+        prev_filter_header: bitcoin_hashes::sha256d::Hash,
+    ) -> (PendingFilter, bitcoin_hashes::sha256d::Hash) {
+        assert_eq!(filter.block_hash(), block_hash);
+        let filter_hash = filter.filter_hash();
+        let filter_header = filter.filter_header(prev_filter_header);
+        let payload = PendingFilter {
+            filter_hash: *filter_hash.as_byte_array(),
+            filter_header: *filter_header.as_byte_array(),
+            raw_filter: filter.as_bytes().to_vec(),
         };
-        if let PendingTxposAction::Append(append) = &mut self.pending {
-            assert_eq!(height, append.start_height + append.blocks.len());
-            append.blocks.push(record);
-            append.end_tx_count = end_tx_count;
-        } else {
-            self.pending = PendingTxposAction::Append(PendingTxposAppend {
-                start_height: height,
-                blocks: vec![record],
-                end_tx_count,
-            });
-        }
+        (payload, filter_header)
     }
 }
 
-impl IndexConsumer for TxposConsumer {
-    fn name(&self) -> &'static str {
-        "txpos"
+impl IndexBackend for BlockFilterBackend {
+    type State = bitcoin_hashes::sha256d::Hash;
+    type Payload = PendingFilter;
+
+    const NAME: &'static str = "blockfilter";
+    const INITIAL_STATE: Self::State = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
+
+    fn committed_from_store(
+        store: &crate::storage::HeaderStore,
+    ) -> Option<CommittedState<Self::State>> {
+        store.filter_tip().map(|tip| CommittedState {
+            tip: ConsumerTip {
+                height: tip.height,
+                block_hash: tip.block_hash,
+            },
+            state: tip.filter_header,
+        })
     }
 
-    fn committed_tip(&self) -> Option<ConsumerTip> {
-        self.committed.map(|committed| committed.tip)
+    fn count(store: &crate::storage::HeaderStore) -> usize {
+        store.filter_count()
     }
 
-    fn block_hash_at(
-        &self,
+    fn meta_block_hash(
         store: &crate::storage::HeaderStore,
         height: usize,
-    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, IndexError> {
-        if height >= store.txpos_count() {
-            return Ok(None);
-        }
-        let meta = match store.txpos_meta(height) {
-            Ok(meta) => meta,
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(IndexError::new(IndexErrorKind::Storage(error)));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => {
-                return Err(IndexError::new(IndexErrorKind::CorruptTxposMeta { height }));
-            }
-        };
-        Ok(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
-            meta.block_hash,
-        )))
+    ) -> Result<[u8; 32], crate::storage::ReadBlockError> {
+        store.filter_meta(height).map(|meta| meta.block_hash)
     }
 
-    fn corrupt_meta_error(&self, height: usize) -> IndexError {
+    fn corrupt_meta_error(height: usize) -> IndexError {
+        IndexError::new(IndexErrorKind::CorruptFilterMeta { height })
+    }
+
+    fn build_genesis(
+        network: crate::chainparams::Network,
+        prev_state: Self::State,
+    ) -> (Self::Payload, Self::State) {
+        let genesis_hash = network.genesis().hash();
+        let filter = crate::blockfilter::BasicFilter::from_elements(
+            genesis_hash,
+            [network.genesis_output_script()],
+        );
+        BlockFilterBackend::build_payload(genesis_hash, &filter, prev_state)
+    }
+
+    fn build_block(
+        block: &ConnectedBlock<'_>,
+        prev_state: Self::State,
+    ) -> Result<(Self::Payload, Self::State), IndexError> {
+        let filter =
+            crate::blockfilter::BasicFilter::from_block_and_undo(block.block, block.raw_undo)
+                .map_err(|error| {
+                    IndexError::new(IndexErrorKind::CorruptUndo {
+                        height: block.height.get(),
+                        error,
+                    })
+                })?;
+        Ok(BlockFilterBackend::build_payload(
+            block.block_hash,
+            &filter,
+            prev_state,
+        ))
+    }
+
+    fn append(
+        store: &mut crate::storage::HeaderStore,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let raw_records: Vec<crate::storage::FilterRecord<'_>> = append
+            .iter()
+            .map(|record| crate::storage::FilterRecord {
+                block_hash: record.block_hash,
+                filter_hash: record.payload.filter_hash,
+                filter_header: record.payload.filter_header,
+                raw_filter: &record.payload.raw_filter,
+            })
+            .collect();
+        store.append_filters(&raw_records)
+    }
+
+    fn truncate_to(
+        store: &mut crate::storage::HeaderStore,
+        target_count: usize,
+    ) -> Result<(), crate::storage::StorageError> {
+        store.truncate_filters_to(target_count)
+    }
+}
+
+pub(crate) struct TxposBackend;
+
+impl IndexBackend for TxposBackend {
+    type State = u64;
+    type Payload = Vec<crate::txindex::TxPos>;
+
+    const NAME: &'static str = "txpos";
+    const INITIAL_STATE: Self::State = 0;
+
+    fn committed_from_store(
+        store: &crate::storage::HeaderStore,
+    ) -> Option<CommittedState<Self::State>> {
+        store.txpos_tip().map(|tip| CommittedState {
+            tip: ConsumerTip {
+                height: tip.height,
+                block_hash: tip.block_hash,
+            },
+            state: tip.tx_count,
+        })
+    }
+
+    fn count(store: &crate::storage::HeaderStore) -> usize {
+        store.txpos_count()
+    }
+
+    fn meta_block_hash(
+        store: &crate::storage::HeaderStore,
+        height: usize,
+    ) -> Result<[u8; 32], crate::storage::ReadBlockError> {
+        store.txpos_meta(height).map(|meta| meta.block_hash)
+    }
+
+    fn corrupt_meta_error(height: usize) -> IndexError {
         IndexError::new(IndexErrorKind::CorruptTxposMeta { height })
     }
 
-    fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError> {
-        assert_eq!(self.effective_tip(), None);
+    fn build_genesis(
+        network: crate::chainparams::Network,
+        prev_state: Self::State,
+    ) -> (Self::Payload, Self::State) {
+        assert_eq!(prev_state, 0);
         let raw_genesis = network.genesis_block_bytes();
         let spans = crate::txindex::tx_spans_from_raw_block(&raw_genesis)
             .expect("network genesis block encodes one transaction");
@@ -593,17 +624,14 @@ impl IndexConsumer for TxposConsumer {
             len,
         };
         assert!(pos.is_valid());
-        self.push_block(0, network.genesis().hash(), vec![pos]);
-        Ok(())
+        (vec![pos], 1)
     }
 
-    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
-        let prev = self
-            .effective_tip()
-            .expect("on_genesis runs before on_connect");
+    fn build_block(
+        block: &ConnectedBlock<'_>,
+        prev_state: Self::State,
+    ) -> Result<(Self::Payload, Self::State), IndexError> {
         let height = block.height.get();
-        assert_eq!(height, prev.height + 1);
-        assert_eq!(block.block.header.hash(), block.block_hash);
         let block_height = u32::try_from(height).expect("block height fits in u32");
         let Some(spans) = crate::txindex::tx_spans_from_raw_block(block.raw_block) else {
             return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
@@ -625,233 +653,93 @@ impl IndexConsumer for TxposConsumer {
                 len,
             })
             .collect();
-        self.push_block(height, block.block_hash, positions);
-        Ok(())
-    }
-
-    fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError> {
-        assert!(!matches!(self.pending, PendingTxposAction::Append(_)));
-        let target_height = block.height.get() - 1;
-        if let PendingTxposAction::Rewind {
-            target_height: current_target,
-        } = &mut self.pending
-        {
-            assert_eq!(*current_target, block.height.get());
-            *current_target = target_height;
-        } else {
-            let committed = self
-                .committed
-                .expect("on_disconnect requires committed txpos tip");
-            assert_eq!(committed.tip.height, block.height.get());
-            assert_eq!(committed.tip.block_hash, block.block_hash);
-            self.pending = PendingTxposAction::Rewind { target_height };
-        }
-        Ok(())
-    }
-
-    fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError> {
-        let action = std::mem::replace(&mut self.pending, PendingTxposAction::None);
-        match action {
-            PendingTxposAction::None => Ok(()),
-            PendingTxposAction::Append(append) => {
-                let tip = append.tip();
-                let end_tx_count = append.end_tx_count;
-                let raw_records: Vec<crate::storage::TxposBlockRecord<'_>> = append
-                    .blocks
-                    .iter()
-                    .map(|record| crate::storage::TxposBlockRecord {
-                        block_hash: record.block_hash,
-                        positions: &record.positions,
-                    })
-                    .collect();
-                let result = store.append_txpos(&raw_records);
-                self.committed = txpos_committed_from_store(store);
-                result?;
-                assert_eq!(store.txpos_count(), tip.height + 1);
-                assert_eq!(
-                    self.committed.map(|committed| committed.tx_count),
-                    Some(end_tx_count)
-                );
-                Ok(())
-            }
-            PendingTxposAction::Rewind { target_height } => {
-                let result = store.truncate_txpos_to(target_height + 1);
-                self.committed = txpos_committed_from_store(store);
-                result?;
-                let committed = self
-                    .committed
-                    .expect("rewound txpos store retains genesis tip");
-                assert_eq!(committed.tip.height, target_height);
-                Ok(())
-            }
-        }
-    }
-
-    fn rollback(&mut self) {
-        self.pending = PendingTxposAction::None;
-    }
-}
-
-fn txid_committed_from_store(store: &crate::storage::HeaderStore) -> Option<CommittedTxIndexTip> {
-    store.txid_tip().map(|tip| CommittedTxIndexTip {
-        tip: ConsumerTip {
-            height: tip.height,
-            block_hash: tip.block_hash,
-        },
-        tx_count: tip.tx_count,
-    })
-}
-
-struct PendingTxidBlock {
-    block_hash: [u8; 32],
-    keys: Vec<crate::txindex::TxidKey>,
-}
-
-struct PendingTxidAppend {
-    start_height: usize,
-    blocks: Vec<PendingTxidBlock>,
-    end_tx_count: u64,
-}
-
-impl PendingTxidAppend {
-    fn tip(&self) -> ConsumerTip {
-        let last = self.blocks.last().expect("pending txid append non-empty");
-        ConsumerTip {
-            height: self.start_height + self.blocks.len() - 1,
-            block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
-        }
-    }
-}
-
-enum PendingTxidAction {
-    None,
-    Append(PendingTxidAppend),
-    Rewind { target_height: usize },
-}
-
-pub(crate) struct TxidConsumer {
-    committed: Option<CommittedTxIndexTip>,
-    pending: PendingTxidAction,
-}
-
-impl TxidConsumer {
-    pub(crate) fn open(store: &crate::storage::HeaderStore) -> TxidConsumer {
-        TxidConsumer {
-            committed: txid_committed_from_store(store),
-            pending: PendingTxidAction::None,
-        }
-    }
-
-    fn effective_tip(&self) -> Option<ConsumerTip> {
-        match &self.pending {
-            PendingTxidAction::None => self.committed.map(|committed| committed.tip),
-            PendingTxidAction::Append(append) => Some(append.tip()),
-            PendingTxidAction::Rewind { .. } => {
-                panic!("effective_tip called during pending txid rewind")
-            }
-        }
-    }
-
-    fn effective_tx_count(&self) -> u64 {
-        match &self.pending {
-            PendingTxidAction::None => self.committed.map_or(0, |committed| committed.tx_count),
-            PendingTxidAction::Append(append) => append.end_tx_count,
-            PendingTxidAction::Rewind { .. } => {
-                panic!("effective_tx_count called during pending txid rewind")
-            }
-        }
-    }
-
-    fn push_block(
-        &mut self,
-        height: usize,
-        block_hash: bitcoin_hashes::sha256d::Hash,
-        keys: Vec<crate::txindex::TxidKey>,
-        end_tx_count: u64,
-    ) {
-        assert!(!matches!(self.pending, PendingTxidAction::Rewind { .. }));
-        assert!(!keys.is_empty());
+        assert!(!positions.is_empty());
+        let end_tx_count = prev_state
+            .checked_add(u64::try_from(positions.len()).expect("tx count fits u64"))
+            .expect("txpos total fits u64");
         assert!(end_tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
-        let record = PendingTxidBlock {
-            block_hash: *block_hash.as_byte_array(),
-            keys,
-        };
-        if let PendingTxidAction::Append(append) = &mut self.pending {
-            assert_eq!(height, append.start_height + append.blocks.len());
-            append.blocks.push(record);
-            append.end_tx_count = end_tx_count;
-        } else {
-            self.pending = PendingTxidAction::Append(PendingTxidAppend {
-                start_height: height,
-                blocks: vec![record],
-                end_tx_count,
-            });
-        }
+        Ok((positions, end_tx_count))
+    }
+
+    fn append(
+        store: &mut crate::storage::HeaderStore,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let raw_records: Vec<crate::storage::TxposBlockRecord<'_>> = append
+            .iter()
+            .map(|record| crate::storage::TxposBlockRecord {
+                block_hash: record.block_hash,
+                positions: &record.payload,
+            })
+            .collect();
+        store.append_txpos(&raw_records)
+    }
+
+    fn truncate_to(
+        store: &mut crate::storage::HeaderStore,
+        target_count: usize,
+    ) -> Result<(), crate::storage::StorageError> {
+        store.truncate_txpos_to(target_count)
     }
 }
 
-impl IndexConsumer for TxidConsumer {
-    fn name(&self) -> &'static str {
-        "txid"
+pub(crate) struct TxidBackend;
+
+impl IndexBackend for TxidBackend {
+    type State = u64;
+    type Payload = Vec<crate::txindex::TxidKey>;
+
+    const NAME: &'static str = "txid";
+    const INITIAL_STATE: Self::State = 0;
+
+    fn committed_from_store(
+        store: &crate::storage::HeaderStore,
+    ) -> Option<CommittedState<Self::State>> {
+        store.txid_tip().map(|tip| CommittedState {
+            tip: ConsumerTip {
+                height: tip.height,
+                block_hash: tip.block_hash,
+            },
+            state: tip.tx_count,
+        })
     }
 
-    fn committed_tip(&self) -> Option<ConsumerTip> {
-        self.committed.map(|committed| committed.tip)
+    fn count(store: &crate::storage::HeaderStore) -> usize {
+        store.txid_count()
     }
 
-    fn block_hash_at(
-        &self,
+    fn meta_block_hash(
         store: &crate::storage::HeaderStore,
         height: usize,
-    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, IndexError> {
-        if height >= store.txid_count() {
-            return Ok(None);
-        }
-        let meta = match store.txid_meta(height) {
-            Ok(meta) => meta,
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(IndexError::new(IndexErrorKind::Storage(error)));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => {
-                return Err(IndexError::new(IndexErrorKind::CorruptTxidMeta { height }));
-            }
-        };
-        Ok(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
-            meta.block_hash,
-        )))
+    ) -> Result<[u8; 32], crate::storage::ReadBlockError> {
+        store.txid_meta(height).map(|meta| meta.block_hash)
     }
 
-    fn corrupt_meta_error(&self, height: usize) -> IndexError {
+    fn corrupt_meta_error(height: usize) -> IndexError {
         IndexError::new(IndexErrorKind::CorruptTxidMeta { height })
     }
 
-    fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError> {
-        assert_eq!(self.effective_tip(), None);
+    fn build_genesis(
+        network: crate::chainparams::Network,
+        prev_state: Self::State,
+    ) -> (Self::Payload, Self::State) {
+        assert_eq!(prev_state, 0);
         let genesis = network.genesis();
         let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(genesis.merkle_root);
         let tx_num = crate::txindex::TxNum::new(0).expect("tx_num 0 is valid");
-        self.push_block(
-            0,
-            genesis.hash(),
-            vec![crate::txindex::TxidKey::from_txid(txid, tx_num)],
-            1,
-        );
-        Ok(())
+        (vec![crate::txindex::TxidKey::from_txid(txid, tx_num)], 1)
     }
 
-    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
-        let prev = self
-            .effective_tip()
-            .expect("on_genesis runs before on_connect");
-        let height = block.height.get();
-        assert_eq!(height, prev.height + 1);
-        assert_eq!(block.block.header.hash(), block.block_hash);
+    fn build_block(
+        block: &ConnectedBlock<'_>,
+        prev_state: Self::State,
+    ) -> Result<(Self::Payload, Self::State), IndexError> {
         let transactions = block
             .block
             .transactions
             .as_ref()
             .expect("connected block has transactions");
-        let mut next_tx_num = self.effective_tx_count();
+        let mut next_tx_num = prev_state;
         let mut keys = Vec::with_capacity(transactions.len());
         for tx in transactions.iter() {
             let tx_num = crate::txindex::TxNum::new(next_tx_num)
@@ -861,72 +749,36 @@ impl IndexConsumer for TxidConsumer {
                 .checked_add(1)
                 .expect("transaction count fits in u64");
         }
-        self.push_block(height, block.block_hash, keys, next_tx_num);
-        Ok(())
+        assert!(!keys.is_empty());
+        assert!(next_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
+        Ok((keys, next_tx_num))
     }
 
-    fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError> {
-        assert!(!matches!(self.pending, PendingTxidAction::Append(_)));
-        let target_height = block.height.get() - 1;
-        if let PendingTxidAction::Rewind {
-            target_height: current_target,
-        } = &mut self.pending
-        {
-            assert_eq!(*current_target, block.height.get());
-            *current_target = target_height;
-        } else {
-            let committed = self
-                .committed
-                .expect("on_disconnect requires committed txid tip");
-            assert_eq!(committed.tip.height, block.height.get());
-            assert_eq!(committed.tip.block_hash, block.block_hash);
-            self.pending = PendingTxidAction::Rewind { target_height };
-        }
-        Ok(())
+    fn append(
+        store: &mut crate::storage::HeaderStore,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let raw_records: Vec<crate::storage::TxidBlockRecord<'_>> = append
+            .iter()
+            .map(|record| crate::storage::TxidBlockRecord {
+                block_hash: record.block_hash,
+                keys: &record.payload,
+            })
+            .collect();
+        store.append_txid(&raw_records)
     }
 
-    fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError> {
-        let action = std::mem::replace(&mut self.pending, PendingTxidAction::None);
-        match action {
-            PendingTxidAction::None => Ok(()),
-            PendingTxidAction::Append(append) => {
-                let tip = append.tip();
-                let end_tx_count = append.end_tx_count;
-                let raw_records: Vec<crate::storage::TxidBlockRecord<'_>> = append
-                    .blocks
-                    .iter()
-                    .map(|record| crate::storage::TxidBlockRecord {
-                        block_hash: record.block_hash,
-                        keys: &record.keys,
-                    })
-                    .collect();
-                let result = store.append_txid(&raw_records);
-                self.committed = txid_committed_from_store(store);
-                result?;
-                assert_eq!(store.txid_count(), tip.height + 1);
-                assert_eq!(
-                    self.committed.map(|committed| committed.tx_count),
-                    Some(end_tx_count)
-                );
-                Ok(())
-            }
-            PendingTxidAction::Rewind { target_height } => {
-                let result = store.truncate_txid_to(target_height + 1);
-                self.committed = txid_committed_from_store(store);
-                result?;
-                let committed = self
-                    .committed
-                    .expect("rewound txid store retains genesis tip");
-                assert_eq!(committed.tip.height, target_height);
-                Ok(())
-            }
-        }
-    }
-
-    fn rollback(&mut self) {
-        self.pending = PendingTxidAction::None;
+    fn truncate_to(
+        store: &mut crate::storage::HeaderStore,
+        target_count: usize,
+    ) -> Result<(), crate::storage::StorageError> {
+        store.truncate_txid_to(target_count)
     }
 }
+
+pub(crate) type BlockFilterConsumer = LaggingConsumer<BlockFilterBackend>;
+pub(crate) type TxposConsumer = LaggingConsumer<TxposBackend>;
+pub(crate) type TxidConsumer = LaggingConsumer<TxidBackend>;
 
 pub(crate) fn step_consumer(
     chain: &crate::chain::ChainView,
@@ -1843,6 +1695,10 @@ mod tests {
             crate::storage::FileId::FilterMeta,
             crate::storage::Operation::Write,
             &std::io::Error::new(std::io::ErrorKind::StorageFull, "full"),
+        );
+        assert!(super::IndexError::from(io_err).is_storage());
+        assert!(
+            !super::IndexError::new(super::IndexErrorKind::CorruptBlock { height: 1 }).is_storage()
         );
         for kind in [
             super::IndexErrorKind::NoStore,

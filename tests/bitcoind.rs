@@ -3206,10 +3206,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert_eq!(raw_field(&elo_peers, "relaytxes"), "false");
     assert_eq!(raw_field(&elo_peers, "synced_headers"), "5");
     assert_eq!(raw_field(&elo_peers, "synced_blocks"), "5");
-    assert_eq!(
-        string_field(&elo_peers, "connection_type"),
-        "outbound-full-relay"
-    );
+    assert_eq!(string_field(&elo_peers, "connection_type"), "manual");
     assert_eq!(
         string_field(&elo_peers, "transport_protocol_type"),
         string_field(&core_peers, "transport_protocol_type")
@@ -4776,8 +4773,15 @@ fn addrman_persists_secret_key_and_recovers_from_corrupt_file() {
     );
 
     std::fs::write(&addrman_path, b"corrupt addrman data").unwrap();
+    std::fs::write(datadir.0.join("regtest/anchors.dat"), b"corrupt").unwrap();
     {
         let mut elo = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
+        for file in ["addrman.dat", "anchors.dat"] {
+            assert_eq!(
+                elo.event("peer_cache", SYNC_TIMEOUT),
+                format!("level=warn event=peer_cache file={file} action=reset reason=corrupt")
+            );
+        }
         let _ = elo.event("tip", SYNC_TIMEOUT);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
@@ -5395,7 +5399,11 @@ fn connect_multiple_bitcoind_peers_syncs_and_fails_over_on_disconnect() {
     assert!(peers_json.contains(&peer_a), "{peers_json}");
     assert!(peers_json.contains(&peer_b), "{peers_json}");
     assert!(
-        peers_json.contains("\"connection_type\": \"block-relay-only\""),
+        peers_json.contains("\"connection_type\": \"manual\""),
+        "{peers_json}"
+    );
+    assert!(
+        !peers_json.contains("\"connection_type\": \"block-relay-only\""),
         "{peers_json}"
     );
     assert!(
