@@ -611,7 +611,7 @@ impl Server {
             }
         };
 
-        let result = self.dispatch(&request.method, request.params);
+        let result = self.dispatch(&request.method, request.params, &self.stop);
         match request.reply {
             ReplyMode::V2Notification => crate::http::Response::NoContent,
             ReplyMode::V2 { id } => {
@@ -649,21 +649,44 @@ impl Server {
                 crate::json::Value::Null,
             );
         }
-        if items.is_empty() {
-            return crate::http::Response::Ok {
-                content_type: CONTENT_TYPE_JSON,
-                body: String::from("[]\n"),
-            };
+        let stop = std::cell::Cell::new(false);
+        let mut body = crate::json::Writer::new(response_bytes_max);
+        if self.write_batch(items, &mut body, &stop).is_err() {
+            return legacy_error_response(
+                RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
+                crate::json::Value::Null,
+            );
         }
+        if stop.get() {
+            self.stop.set(true);
+        }
+        if body.as_str().is_empty() {
+            return crate::http::Response::NoContent;
+        }
+        crate::http::Response::Ok {
+            content_type: CONTENT_TYPE_JSON,
+            body: body.into_string(),
+        }
+    }
 
-        let was_stopped = self.stop.get();
-        let mut body = String::from("[");
+    fn write_batch(
+        &self,
+        items: Vec<crate::json::Value>,
+        body: &mut crate::json::Writer,
+        stop: &std::cell::Cell<bool>,
+    ) -> std::fmt::Result {
+        const END: &str = "]\n";
+        assert!(items.len() <= BATCH_REQUESTS_MAX);
+        assert!(body.as_str().is_empty());
+        if items.is_empty() {
+            return body.write_str("[]\n");
+        }
         for mut item in items {
             let reply = match &mut item {
                 crate::json::Value::Object(entries) => {
                     match parse_rpc_request(std::mem::take(entries)) {
                         Ok(request) => {
-                            let result = self.dispatch(&request.method, request.params);
+                            let result = self.dispatch(&request.method, request.params, stop);
                             let (version, id) = match request.reply {
                                 ReplyMode::V2Notification => continue,
                                 ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
@@ -683,31 +706,23 @@ impl Server {
                     crate::json::Value::Null,
                 ),
             };
-            if body.len() > 1 {
-                body.push(',');
-            }
-            reply.write_to(&mut body);
-            if body.len() + 2 > response_bytes_max {
-                self.stop.set(was_stopped);
-                return legacy_error_response(
-                    RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
-                    crate::json::Value::Null,
-                );
-            }
+            body.write_char(if body.as_str().is_empty() { '[' } else { ',' })?;
+            reply.write_to(body)?;
+            body.reserve(END.len())?;
         }
 
-        if body.len() == 1 {
-            return crate::http::Response::NoContent;
+        if !body.as_str().is_empty() {
+            body.write_str(END)?;
         }
-        body.push_str("]\n");
-        assert!(body.len() <= response_bytes_max);
-        crate::http::Response::Ok {
-            content_type: CONTENT_TYPE_JSON,
-            body,
-        }
+        Ok(())
     }
 
-    fn dispatch(&self, method: &str, params: Params) -> Result<crate::json::Value, RpcError> {
+    fn dispatch(
+        &self,
+        method: &str,
+        params: Params,
+        stop: &std::cell::Cell<bool>,
+    ) -> Result<crate::json::Value, RpcError> {
         let Some(method) = RpcMethod::parse(method) else {
             return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found"));
         };
@@ -757,7 +772,7 @@ impl Server {
             RpcMethod::Help => self.help(params),
             RpcMethod::Stop => {
                 require_no_params(params)?;
-                self.stop.set(true);
+                stop.set(true);
                 Ok(crate::json::Value::String(String::from(STOP_RESULT)))
             }
         }
@@ -4259,7 +4274,10 @@ mod tests {
     fn batch_response_size_limit_enforces_exact_boundary_aborts_early_and_rolls_back_stop() {
         let path = temp_cookie("batch-limit");
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-        let server = start_server(&chain, path).unwrap();
+        let mut server = start_server(&chain, path).unwrap();
+        server.peers = Box::new(|| {
+            panic!("batch dispatched getconnectioncount after exceeding the byte limit")
+        });
 
         let parse_items = |json: &str| {
             let mut value = crate::json::parse(json.as_bytes()).unwrap();
@@ -4308,8 +4326,11 @@ mod tests {
             other => panic!("expected JsonError, got {other:?}"),
         }
 
-        let abort_before_stop = r#"[{"jsonrpc":"2.0","id":1,"method":"getblockcount"},{"jsonrpc":"2.0","id":2,"method":"stop"}]"#;
-        let aborted = server.handle_batch_with_limit(parse_items(abort_before_stop), 10);
+        let mut with_trailing_notification = parse_items(two_items);
+        with_trailing_notification.push(
+            crate::json::parse(br#"{"jsonrpc":"2.0","method":"getconnectioncount"}"#).unwrap(),
+        );
+        let aborted = server.handle_batch_with_limit(with_trailing_notification, exact_len - 1);
         assert!(matches!(
             aborted,
             crate::http::Response::JsonError {
@@ -4343,7 +4364,19 @@ mod tests {
         ));
         assert!(!server.stop.get());
 
-        server.stop.set(true);
+        let notification = r#"[{"jsonrpc":"2.0","method":"stop"}]"#;
+        assert_eq!(
+            server.handle_batch_with_limit(parse_items(notification), 0),
+            crate::http::Response::NoContent
+        );
+        assert!(server.stop.get());
+        server.stop.set(false);
+        assert!(matches!(
+            server.handle_batch_with_limit(parse_items(stop_then_overflow), 1024),
+            crate::http::Response::Ok { .. }
+        ));
+        assert!(server.stop.get());
+
         let preserves_existing_stop =
             server.handle_batch_with_limit(parse_items(two_items), exact_len - 1);
         assert!(matches!(
