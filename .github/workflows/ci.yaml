@@ -8,9 +8,6 @@ on:
       - ".github/workflows/site.yml"
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "site/**"
-      - ".github/workflows/site.yml"
 
 permissions:
   contents: read
@@ -23,8 +20,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_ci: ${{ steps.detect.outputs.run_ci }}
+    steps:
+      - if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - id: detect
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            echo "run_ci=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mapfile -d '' changed < <(git -c core.quotePath=false diff --name-only -z HEAD^1 HEAD)
+          wait "$!"
+          run_ci=false
+          for path in "${changed[@]}"; do
+            case "$path" in
+              site/*|.github/workflows/site.yml) ;;
+              *) run_ci=true; break ;;
+            esac
+          done
+          echo "run_ci=$run_ci" >> "$GITHUB_OUTPUT"
+
   build:
     name: build
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -129,6 +161,8 @@ jobs:
 
   test:
     name: elo-test
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -184,6 +218,8 @@ jobs:
 
   fuzz:
     name: fuzz
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -205,6 +241,8 @@ jobs:
 
   audit:
     name: audit
+    needs: changes
+    if: ${{ github.event_name == 'push' || needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -226,7 +264,8 @@ jobs:
 
   mutants-plan:
     name: mutants plan
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.run_ci == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -408,19 +447,66 @@ jobs:
   mutants-all:
     name: mutants
     if: ${{ always() && github.event_name == 'pull_request' }}
-    needs: [mutants-plan, mutants]
+    needs: [changes, mutants-plan, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
           PLAN_RESULT: ${{ needs.mutants-plan.result }}
           PLAN_SHARDS: ${{ needs.mutants-plan.outputs.shards }}
           MUTANTS_RESULT: ${{ needs.mutants.result }}
         run: |
-          test "$PLAN_RESULT" = success
-          case "$PLAN_SHARDS" in
-            '[]') test "$MUTANTS_RESULT" = skipped ;;
-            '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]') test "$MUTANTS_RESULT" = success ;;
+          test "$CHANGES_RESULT" = success
+          case "$RUN_CI" in
+            false)
+              test "$PLAN_RESULT" = skipped
+              test "$MUTANTS_RESULT" = skipped
+              ;;
+            true)
+              test "$PLAN_RESULT" = success
+              case "$PLAN_SHARDS" in
+                '[]') test "$MUTANTS_RESULT" = skipped ;;
+                '[0,1]'|'[0,1,2,3]'|'[0,1,2,3,4,5]'|'[0,1,2,3,4,5,6,7,8,9]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]'|'[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]') test "$MUTANTS_RESULT" = success ;;
+                *) exit 1 ;;
+              esac
+              ;;
+            *) exit 1 ;;
+          esac
+
+  ci-required:
+    name: ci
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [changes, build, test, fuzz, audit, mutants-all]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUN_CI: ${{ needs.changes.outputs.run_ci }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          FUZZ_RESULT: ${{ needs.fuzz.result }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          MUTANTS_RESULT: ${{ needs.mutants-all.result }}
+        run: |
+          test "$CHANGES_RESULT" = success
+          test "$MUTANTS_RESULT" = success
+          case "$RUN_CI" in
+            true)
+              test "$BUILD_RESULT" = success
+              test "$TEST_RESULT" = success
+              test "$FUZZ_RESULT" = success
+              test "$AUDIT_RESULT" = success
+              ;;
+            false)
+              test "$BUILD_RESULT" = skipped
+              test "$TEST_RESULT" = skipped
+              test "$FUZZ_RESULT" = skipped
+              test "$AUDIT_RESULT" = skipped
+              ;;
             *) exit 1 ;;
           esac
 
