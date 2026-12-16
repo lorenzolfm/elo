@@ -207,6 +207,7 @@ pub enum HandshakeError {
     Obsolete(i32),
     SelfConnection,
     MissingServices(crate::protocol::ServiceFlags),
+    PreHandshakeMessage,
     TooManyMessages,
 }
 
@@ -245,6 +246,9 @@ impl std::fmt::Display for HandshakeError {
                     ),
                 }
             }
+            HandshakeError::PreHandshakeMessage => {
+                write!(f, "unexpected message before handshake completion")
+            }
             HandshakeError::TooManyMessages => {
                 write!(
                     f,
@@ -269,6 +273,9 @@ pub enum PeerError {
     Extend(crate::chain::ExtendError),
     HeadersSync(crate::headerssync::HeadersSyncError),
     UnsolicitedHeaders,
+    UnconnectedHeaders,
+    UnsolicitedBlockFlood,
+    TooManyPendingBlockReplies,
     HeadersTimeout,
     HeadersSyncTimeout,
     ChainWorkTooLow,
@@ -297,6 +304,18 @@ impl std::fmt::Display for PeerError {
             PeerError::Headers(error) => write!(f, "{error}"),
             PeerError::Extend(error) => write!(f, "{error}"),
             PeerError::HeadersSync(error) => write!(f, "low-work sync: {error}"),
+            PeerError::UnconnectedHeaders => {
+                write!(f, "too many headers messages with unknown parents")
+            }
+            PeerError::UnsolicitedBlockFlood => {
+                write!(f, "too many unsolicited blocks in one minute")
+            }
+            PeerError::TooManyPendingBlockReplies => {
+                write!(
+                    f,
+                    "too many block requests still awaiting replies after reorganization"
+                )
+            }
             PeerError::UnsolicitedHeaders => write!(f, "headers before our due getheaders"),
             PeerError::HeadersTimeout => {
                 write!(f, "no headers within {} s", HEADERS_TIMEOUT.as_secs())
@@ -352,19 +371,18 @@ fn our_version(peer: std::net::SocketAddr, timestamp: i64, nonce: u64) -> crate:
 
 #[derive(Debug)]
 enum State {
-    AwaitingVersion,
+    AwaitingVersion {
+        nonce: u64,
+    },
     AwaitingVerack {
         theirs: crate::protocol::Version,
         addr_format: crate::addr_relay::AddrFormat,
+        messages_left: std::num::NonZeroU32,
     },
 }
 
 #[derive(Debug)]
-pub(crate) struct HandshakeMachine {
-    state: State,
-    nonce: u64,
-    message_count: u32,
-}
+pub(crate) struct HandshakeMachine(State);
 
 #[derive(Debug)]
 pub(crate) enum HandshakeMachineStep {
@@ -386,11 +404,7 @@ impl HandshakeMachine {
         assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
         assert!(input.is_empty());
         (
-            HandshakeMachine {
-                state: State::AwaitingVersion,
-                nonce,
-                message_count: 0,
-            },
+            HandshakeMachine(State::AwaitingVersion { nonce }),
             HandshakeOutbound::Version(payload),
         )
     }
@@ -399,72 +413,46 @@ impl HandshakeMachine {
         self,
         message: &crate::transport::Message,
     ) -> Result<HandshakeMachineStep, HandshakeError> {
-        assert!(self.message_count < MESSAGE_COUNT_MAX);
-        let message_count = self.message_count + 1;
-
-        match self.state {
-            State::AwaitingVersion => {
-                if message.msg_type() == crate::protocol::VERSION {
-                    let theirs = receive_version(message, self.nonce)?;
-                    let state = State::AwaitingVerack {
-                        theirs,
-                        addr_format: crate::addr_relay::AddrFormat::V1,
-                    };
-                    let machine = next_machine(state, self.nonce, message_count)?;
-                    Ok(HandshakeMachineStep::Reply(
-                        machine,
-                        HandshakeOutbound::SendAddrV2AndVerack,
-                    ))
-                } else {
-                    let machine = next_machine(State::AwaitingVersion, self.nonce, message_count)?;
-                    Ok(HandshakeMachineStep::Wait(machine))
+        match self.0 {
+            State::AwaitingVersion { nonce } => {
+                if message.msg_type() != crate::protocol::VERSION {
+                    return Err(HandshakeError::PreHandshakeMessage);
                 }
+                let theirs = receive_version(message, nonce)?;
+                let machine = HandshakeMachine(State::AwaitingVerack {
+                    theirs,
+                    addr_format: crate::addr_relay::AddrFormat::V1,
+                    messages_left: const { std::num::NonZeroU32::new(MESSAGE_COUNT_MAX - 1).unwrap() },
+                });
+                Ok(HandshakeMachineStep::Reply(
+                    machine,
+                    HandshakeOutbound::SendAddrV2AndVerack,
+                ))
             }
             State::AwaitingVerack {
                 theirs,
                 addr_format,
+                messages_left,
             } => {
-                assert!(theirs.version >= PROTOCOL_VERSION_MIN);
-                assert_ne!(theirs.nonce, self.nonce);
-                assert!(
-                    theirs
-                        .services
-                        .has(crate::protocol::ServiceFlags::NETWORK_WITNESS)
-                );
-
-                if message.msg_type() == crate::protocol::VERACK {
-                    Ok(HandshakeMachineStep::Done(theirs, addr_format))
-                } else {
-                    let addr_format = if message.msg_type() == crate::protocol::SENDADDRV2 {
-                        crate::addr_relay::AddrFormat::V2
-                    } else {
-                        addr_format
-                    };
-                    let state = State::AwaitingVerack {
+                let addr_format = match message.msg_type() {
+                    crate::protocol::VERACK => {
+                        return Ok(HandshakeMachineStep::Done(theirs, addr_format));
+                    }
+                    crate::protocol::SENDADDRV2 => crate::addr_relay::AddrFormat::V2,
+                    crate::protocol::WTXIDRELAY => addr_format,
+                    _ => return Err(HandshakeError::PreHandshakeMessage),
+                };
+                let messages_left = std::num::NonZeroU32::new(messages_left.get() - 1)
+                    .ok_or(HandshakeError::TooManyMessages)?;
+                Ok(HandshakeMachineStep::Wait(HandshakeMachine(
+                    State::AwaitingVerack {
                         theirs,
                         addr_format,
-                    };
-                    let machine = next_machine(state, self.nonce, message_count)?;
-                    Ok(HandshakeMachineStep::Wait(machine))
-                }
+                        messages_left,
+                    },
+                )))
             }
         }
-    }
-}
-
-fn next_machine(
-    state: State,
-    nonce: u64,
-    message_count: u32,
-) -> Result<HandshakeMachine, HandshakeError> {
-    if message_count < MESSAGE_COUNT_MAX {
-        Ok(HandshakeMachine {
-            state,
-            nonce,
-            message_count,
-        })
-    } else {
-        Err(HandshakeError::TooManyMessages)
     }
 }
 
@@ -553,9 +541,51 @@ pub(crate) enum WaitingReceived {
     Pong(u64),
 }
 
+#[derive(Debug, Default)]
+struct PeerActivity {
+    ping: PingState,
+    unconnected_headers: u8,
+    unsolicited_blocks: Option<(std::time::Instant, u8)>,
+}
+
+impl PeerActivity {
+    fn check_headers(
+        &mut self,
+        chain: &impl crate::chain::ChainAccess,
+        headers: &crate::protocol::Headers,
+        other_parents: &[Option<bitcoin_hashes::sha256d::Hash>],
+    ) -> Result<(), PeerError> {
+        if let Some(first) = headers.first() {
+            if chain.contains_header(first.prev) || other_parents.contains(&Some(first.prev)) {
+                self.unconnected_headers = 0;
+            } else if self.unconnected_headers
+                == crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX
+            {
+                return Err(PeerError::UnconnectedHeaders);
+            } else {
+                self.unconnected_headers += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn unsolicited_block(&mut self, now: std::time::Instant) -> Result<(), PeerError> {
+        let (start, count) = self.unsolicited_blocks.get_or_insert((now, 0));
+        if now.duration_since(*start) >= crate::p2p_bounds::UNSOLICITED_BLOCK_INTERVAL {
+            *start = now;
+            *count = 0;
+        }
+        if *count == crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+            return Err(PeerError::UnsolicitedBlockFlood);
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WaitingState {
-    ping: PingState,
+    activity: PeerActivity,
     salt: crate::headerssync::Salt,
     timestamp: i64,
 }
@@ -563,18 +593,19 @@ pub(crate) struct WaitingState {
 impl WaitingState {
     pub(crate) fn new(salt: crate::headerssync::Salt, timestamp: i64) -> WaitingState {
         WaitingState {
-            ping: PingState::Unsent,
+            activity: PeerActivity::default(),
             salt,
             timestamp,
         }
     }
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
-        self.ping.last_rtt()
+        self.activity.ping.last_rtt()
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
-        self.ping
+        self.activity
+            .ping
             .stall_elapsed(now)
             .map(|elapsed| StallWarning::new(StallKind::Ping, elapsed))
     }
@@ -584,11 +615,12 @@ impl WaitingState {
         chain: &impl crate::chain::ChainAccess,
         work_min: crate::pow::Work,
     ) -> SyncingState {
-        SyncingState::with_ping(self.ping, chain, work_min, self.salt, self.timestamp)
+        SyncingState::with_activity(self.activity, chain, work_min, self.salt, self.timestamp)
     }
 
     pub(crate) fn receive(
-        self,
+        mut self,
+        chain: &impl crate::chain::ChainAccess,
         message: &crate::transport::Message,
         now: std::time::Instant,
     ) -> Result<(WaitingState, WaitingReceived), PeerError> {
@@ -598,11 +630,17 @@ impl WaitingState {
             let nonce = u64::decode(&mut input).map_err(PeerError::Ping)?;
             Ok((self, WaitingReceived::Pong(nonce)))
         } else if msg_type == crate::protocol::PONG {
-            let ping = self.ping.receive_pong(message, now)?;
-            Ok((WaitingState { ping, ..self }, WaitingReceived::NoReply))
+            self.activity.ping = self.activity.ping.receive_pong(message, now)?;
+            Ok((self, WaitingReceived::NoReply))
+        } else if msg_type == crate::protocol::HEADERS {
+            let headers = crate::protocol::Headers::decode(&mut message.payload())
+                .map_err(PeerError::Headers)?;
+            self.activity.check_headers(chain, &headers, &[])?;
+            Ok((self, WaitingReceived::NoReply))
         } else if msg_type == crate::protocol::BLOCK {
             let mut input = message.payload();
             crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
+            self.activity.unsolicited_block(now)?;
             Ok((self, WaitingReceived::NoReply))
         } else if msg_type == crate::protocol::INV {
             let mut input = message.payload();
@@ -618,7 +656,7 @@ impl WaitingState {
     }
 
     pub(crate) fn tick(
-        self,
+        mut self,
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<
@@ -630,9 +668,10 @@ impl WaitingState {
         ),
         PeerError,
     > {
-        let (ping, ping_nonce, wake, stall) = self.ping.tick(now, nonce)?;
+        let (ping, ping_nonce, wake, stall) = self.activity.ping.tick(now, nonce)?;
+        self.activity.ping = ping;
         assert!(wake > now);
-        Ok((WaitingState { ping, ..self }, ping_nonce, wake, stall))
+        Ok((self, ping_nonce, wake, stall))
     }
 }
 
@@ -683,7 +722,7 @@ enum SyncingCommitKind {
 
 #[derive(Debug)]
 pub(crate) struct PendingSyncingStateCommit {
-    ping: PingState,
+    activity: PeerActivity,
     sync_timer: HeadersSyncTimer,
     work_min: crate::pow::Work,
     salt: Option<crate::headerssync::Salt>,
@@ -744,7 +783,7 @@ impl PendingSyncingStateCommit {
         };
         let best = best_after(self.best, self.last, chain.tip());
         Ok(finish_syncing_state_headers(
-            self.ping,
+            self.activity,
             self.sync_timer,
             chain,
             self.work_min,
@@ -833,7 +872,7 @@ enum SyncedCommitKind {
 
 #[derive(Debug)]
 pub(crate) struct PendingSyncedStateCommit {
-    ping: PingState,
+    activity: PeerActivity,
     send_headers: SendHeadersState,
     work_min: crate::pow::Work,
     salt: Option<crate::headerssync::Salt>,
@@ -873,7 +912,7 @@ impl PendingSyncedStateCommit {
             ..self.chain_sync
         };
         Ok(finish_synced_state_headers(
-            self.ping,
+            self.activity,
             self.send_headers,
             synced_chain.chain(),
             self.work_min,
@@ -1075,7 +1114,7 @@ fn receive_version(
 
 #[derive(Debug)]
 pub(crate) struct SyncingState {
-    ping: PingState,
+    activity: PeerActivity,
     sync: InitialSync,
     sync_timer: HeadersSyncTimer,
     work_min: crate::pow::Work,
@@ -1086,7 +1125,7 @@ pub(crate) struct SyncingState {
 
 #[derive(Debug)]
 pub(crate) struct SyncedState {
-    ping: PingState,
+    activity: PeerActivity,
     sync: PostSyncState,
     send_headers: SendHeadersState,
     work_min: crate::pow::Work,
@@ -1150,8 +1189,9 @@ enum BlockTimer {
     Warned(std::time::Instant),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum PingState {
+    #[default]
     Unsent,
     Outstanding {
         nonce: u64,
@@ -1219,10 +1259,51 @@ enum Answer<D> {
     Skipped(D),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum SendHeadersState {
     Unsent,
-    Sent,
+    Sent {
+        pending_replies: Vec<bitcoin_hashes::sha256d::Hash>,
+    },
+}
+
+const PENDING_BLOCK_REPLIES_MAX: usize = 2 * BLOCKS_WINDOW_MAX;
+
+impl SendHeadersState {
+    fn request(
+        self,
+        get_data: Option<crate::protocol::GetData>,
+    ) -> Result<(Self, SyncedAction), PeerError> {
+        let first = matches!(self, Self::Unsent);
+        let mut pending_replies = match self {
+            Self::Unsent => Vec::new(),
+            Self::Sent { pending_replies } => pending_replies,
+        };
+        if let Some(request) = &get_data {
+            if pending_replies.len() + request.count() > PENDING_BLOCK_REPLIES_MAX {
+                return Err(PeerError::TooManyPendingBlockReplies);
+            }
+            pending_replies.extend(request.hashes().copied());
+        }
+        let action = if first {
+            SyncedAction::SendHeaders(get_data)
+        } else {
+            get_data.map_or(SyncedAction::None, SyncedAction::GetData)
+        };
+        Ok((Self::Sent { pending_replies }, action))
+    }
+
+    fn take_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        let Self::Sent { pending_replies } = self else {
+            return false;
+        };
+        if let Some(index) = pending_replies.iter().position(|pending| *pending == hash) {
+            pending_replies.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1447,13 +1528,17 @@ impl PostSyncDownload {
         &self,
         chain: &impl crate::chain::ChainAccess,
     ) -> Vec<bitcoin_hashes::sha256d::Hash> {
-        let last = match self {
-            PostSyncDownload::Chain => return chain.locator(),
-            PostSyncDownload::Branch(branch) => branch.last_hash(),
-            PostSyncDownload::BranchPresync(sync) => sync.presync.last_hash(),
-            PostSyncDownload::BranchRedownload(sync) => sync.redownload.last_hash(),
-        };
-        hash_locator(chain, last)
+        self.branch_hash()
+            .map_or_else(|| chain.locator(), |last| hash_locator(chain, last))
+    }
+
+    fn branch_hash(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        match self {
+            PostSyncDownload::Chain => None,
+            PostSyncDownload::Branch(branch) => Some(branch.last_hash()),
+            PostSyncDownload::BranchPresync(sync) => Some(sync.presync.last_hash()),
+            PostSyncDownload::BranchRedownload(sync) => Some(sync.redownload.last_hash()),
+        }
     }
 
     fn low_work_download(&self, chain: &impl crate::chain::ChainAccess) -> Option<LowWorkDownload> {
@@ -1500,11 +1585,16 @@ impl InitialDownload {
         &self,
         chain: &impl crate::chain::ChainAccess,
     ) -> Vec<bitcoin_hashes::sha256d::Hash> {
+        self.branch_hash()
+            .map_or_else(|| chain.locator(), |last| hash_locator(chain, last))
+    }
+
+    fn branch_hash(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
         match self {
-            InitialDownload::Genesis(_) => chain.locator(),
-            InitialDownload::Presync(presync) => hash_locator(chain, presync.last_hash()),
-            InitialDownload::Redownload(redownload) => hash_locator(chain, redownload.last_hash()),
-            InitialDownload::PostSync(download) => download.locator(chain),
+            InitialDownload::Genesis(_) => None,
+            InitialDownload::Presync(presync) => Some(presync.last_hash()),
+            InitialDownload::Redownload(redownload) => Some(redownload.last_hash()),
+            InitialDownload::PostSync(download) => download.branch_hash(),
         }
     }
 
@@ -1898,11 +1988,11 @@ impl SyncingState {
         salt: crate::headerssync::Salt,
         timestamp: i64,
     ) -> SyncingState {
-        Self::with_ping(PingState::Unsent, chain, work_min, salt, timestamp)
+        Self::with_activity(PeerActivity::default(), chain, work_min, salt, timestamp)
     }
 
-    fn with_ping(
-        ping: PingState,
+    fn with_activity(
+        activity: PeerActivity,
         chain: &impl crate::chain::ChainAccess,
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
@@ -1919,7 +2009,7 @@ impl SyncingState {
         let sync_timer =
             HeadersSyncTimer::Unstarted(headers_sync_timeout(timestamp, chain.tip_time()));
         SyncingState {
-            ping,
+            activity,
             sync: InitialSync::Due(download),
             sync_timer,
             work_min,
@@ -1957,17 +2047,18 @@ impl SyncingState {
     }
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
-        self.ping.last_rtt()
+        self.activity.ping.last_rtt()
     }
 
     pub(crate) fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
-        self.ping
+        self.activity
+            .ping
             .stall_elapsed(now)
             .map(|elapsed| StallWarning::new(StallKind::Ping, elapsed))
     }
 
     pub(crate) fn receive_step<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
-        self,
+        mut self,
         chain: &mut C,
         blocks: Option<&mut Blocks>,
         message: &crate::transport::Message,
@@ -1982,15 +2073,14 @@ impl SyncingState {
                 self, nonce,
             )))
         } else if msg_type == crate::protocol::PONG {
-            let ping = self.ping.receive_pong(message, now)?;
-            Ok(SyncingStateStep::Done(SyncingStateReceived::NoReply(
-                SyncingState { ping, ..self },
-            )))
+            self.activity.ping = self.activity.ping.receive_pong(message, now)?;
+            Ok(SyncingStateStep::Done(SyncingStateReceived::NoReply(self)))
         } else if msg_type == crate::protocol::HEADERS {
             self.receive_headers(chain, blocks, message, clock)
         } else if msg_type == crate::protocol::BLOCK {
             let mut input = message.payload();
             crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
+            self.activity.unsolicited_block(now)?;
             Ok(SyncingStateStep::Done(SyncingStateReceived::NoReply(self)))
         } else if msg_type == crate::protocol::INV {
             let mut input = message.payload();
@@ -2018,7 +2108,7 @@ impl SyncingState {
         let headers = crate::protocol::Headers::decode(&mut input).map_err(PeerError::Headers)?;
         let last = headers.last().map(crate::block::BlockHeader::hash);
         let SyncingState {
-            ping,
+            mut activity,
             sync,
             sync_timer,
             work_min,
@@ -2032,6 +2122,15 @@ impl SyncingState {
                 sent,
                 tip,
             } => {
+                activity.check_headers(
+                    chain,
+                    &headers,
+                    &[
+                        Some(tip),
+                        branch_tip.map(|t| t.hash()),
+                        download.branch_hash(),
+                    ],
+                )?;
                 if chain.tip().hash() != tip {
                     match download {
                         InitialDownload::PostSync(post_download) => {
@@ -2057,7 +2156,7 @@ impl SyncingState {
                                 PostSyncAnswer::Pending(token, commit) => {
                                     return Ok(SyncingStateStep::Commit(
                                         PendingSyncingStateCommit {
-                                            ping,
+                                            activity,
                                             sync_timer,
                                             work_min,
                                             salt,
@@ -2093,7 +2192,7 @@ impl SyncingState {
                         InitialAnswer::Ready(Answer::Skipped(download)) => {
                             let best = best_after(best, last, chain.tip());
                             let state = SyncingState {
-                                ping,
+                                activity,
                                 sync: InitialSync::Outstanding {
                                     download,
                                     sent,
@@ -2112,7 +2211,7 @@ impl SyncingState {
                         InitialAnswer::Pending(kind, commit) => {
                             return Ok(SyncingStateStep::Commit(
                                 PendingSyncingStateCommit {
-                                    ping,
+                                    activity,
                                     sync_timer,
                                     work_min,
                                     salt,
@@ -2131,7 +2230,7 @@ impl SyncingState {
         };
         let best = best_after(best, last, chain.tip());
         Ok(SyncingStateStep::Done(finish_syncing_state_headers(
-            ping, sync_timer, chain, work_min, salt, branch_tip, best, next,
+            activity, sync_timer, chain, work_min, salt, branch_tip, best, next,
         )))
     }
 
@@ -2142,7 +2241,7 @@ impl SyncingState {
         nonce: u64,
     ) -> Result<(SyncingState, SyncingOutbound, std::time::Instant), PeerError> {
         let SyncingState {
-            ping,
+            mut activity,
             sync,
             sync_timer,
             work_min,
@@ -2150,7 +2249,8 @@ impl SyncingState {
             branch_tip,
             best,
         } = self;
-        let (ping, ping_nonce, ping_wake, ping_stall) = ping.tick(now, nonce)?;
+        let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
+        activity.ping = ping;
         let (sync_timer, sync_wake) = sync_timer.tick(now)?;
         let (sync, get_headers, headers_wake) = match sync {
             InitialSync::Due(download) => {
@@ -2181,7 +2281,7 @@ impl SyncingState {
             stall: ping_stall,
         };
         let state = SyncingState {
-            ping,
+            activity,
             sync,
             sync_timer,
             work_min,
@@ -2314,7 +2414,7 @@ impl SyncedState {
     }
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
-        self.ping.last_rtt()
+        self.activity.ping.last_rtt()
     }
 
     pub(crate) fn active_stall(
@@ -2326,7 +2426,8 @@ impl SyncedState {
             blocks
                 .and_then(|blocks| blocks.stall_elapsed(now))
                 .map(|elapsed| StallWarning::new(StallKind::Block, elapsed)),
-            self.ping
+            self.activity
+                .ping
                 .stall_elapsed(now)
                 .map(|elapsed| StallWarning::new(StallKind::Ping, elapsed)),
             self.chain_sync
@@ -2340,7 +2441,7 @@ impl SyncedState {
     }
 
     pub(crate) fn receive_step<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
-        self,
+        mut self,
         chain: &mut C,
         blocks: &mut Blocks,
         accept_blocks: bool,
@@ -2354,15 +2455,19 @@ impl SyncedState {
             let nonce = u64::decode(&mut input).map_err(PeerError::Ping)?;
             Ok(SyncedStateStep::Done(self, SyncedReceived::Pong(nonce)))
         } else if msg_type == crate::protocol::PONG {
-            let ping = self.ping.receive_pong(message, now)?;
-            Ok(SyncedStateStep::Done(
-                SyncedState { ping, ..self },
-                SyncedReceived::NoReply,
-            ))
+            self.activity.ping = self.activity.ping.receive_pong(message, now)?;
+            Ok(SyncedStateStep::Done(self, SyncedReceived::NoReply))
         } else if msg_type == crate::protocol::HEADERS {
             self.receive_headers(chain, blocks, message, clock)
         } else if msg_type == crate::protocol::BLOCK {
-            let received = receive_block_message(chain, blocks, accept_blocks, message)?;
+            let received = receive_block_message(
+                chain,
+                accept_blocks.then_some(blocks),
+                message,
+                &mut self.send_headers,
+                &mut self.activity,
+                now,
+            )?;
             Ok(SyncedStateStep::Done(self, received))
         } else if msg_type == crate::protocol::INV {
             let state = self.receive_inv(chain, message)?;
@@ -2408,7 +2513,7 @@ impl SyncedState {
         let headers = crate::protocol::Headers::decode(&mut input).map_err(PeerError::Headers)?;
         let last = headers.last().map(crate::block::BlockHeader::hash);
         let SyncedState {
-            ping,
+            mut activity,
             sync,
             send_headers,
             work_min,
@@ -2423,6 +2528,15 @@ impl SyncedState {
                 sent,
                 tip,
             } => {
+                activity.check_headers(
+                    synced_chain.chain(),
+                    &headers,
+                    &[
+                        Some(tip),
+                        branch_tip.map(|t| t.hash()),
+                        download.branch_hash(),
+                    ],
+                )?;
                 let answer = if synced_chain.chain().tip().hash() != tip {
                     receive_stale_post_sync_answer(
                         &mut synced_chain,
@@ -2448,7 +2562,7 @@ impl SyncedState {
                         chain_sync.best =
                             best_after(chain_sync.best, last, synced_chain.chain().tip());
                         let state = SyncedState {
-                            ping,
+                            activity,
                             sync: PostSyncState::Outstanding {
                                 download,
                                 sent,
@@ -2465,7 +2579,7 @@ impl SyncedState {
                     PostSyncAnswer::Pending(token, commit) => {
                         return Ok(SyncedStateStep::Commit(
                             PendingSyncedStateCommit {
-                                ping,
+                                activity,
                                 send_headers,
                                 work_min,
                                 salt,
@@ -2480,6 +2594,11 @@ impl SyncedState {
                 }
             }
             PostSyncState::Synced => {
+                activity.check_headers(
+                    synced_chain.chain(),
+                    &headers,
+                    &[branch_tip.map(|t| t.hash())],
+                )?;
                 match receive_announcement(
                     synced_chain.chain,
                     work_min,
@@ -2495,7 +2614,7 @@ impl SyncedState {
                     } => {
                         return Ok(SyncedStateStep::Commit(
                             PendingSyncedStateCommit {
-                                ping,
+                                activity,
                                 send_headers,
                                 work_min,
                                 salt,
@@ -2513,7 +2632,7 @@ impl SyncedState {
         };
         chain_sync.best = best_after(chain_sync.best, last, synced_chain.chain().tip());
         let (state, received) = finish_synced_state_headers(
-            ping,
+            activity,
             send_headers,
             synced_chain.chain(),
             work_min,
@@ -2533,7 +2652,7 @@ impl SyncedState {
         nonce: u64,
     ) -> Result<(SyncedState, SyncedOutbound, std::time::Instant), PeerError> {
         let SyncedState {
-            ping,
+            mut activity,
             sync,
             send_headers,
             work_min,
@@ -2542,7 +2661,8 @@ impl SyncedState {
             chain_sync,
         } = self;
         let mut stalls = StallWarnings::default();
-        let (ping, ping_nonce, ping_wake, ping_stall) = ping.tick(now, nonce)?;
+        let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
+        activity.ping = ping;
         if let Some(stall) = ping_stall {
             stalls.push(stall);
         }
@@ -2607,15 +2727,7 @@ impl SyncedState {
                     Some(blocks) => blocks.tick_request(now, chain)?,
                     None => (None, None, None),
                 };
-                let (send_headers, action) = match send_headers {
-                    SendHeadersState::Unsent => {
-                        (SendHeadersState::Sent, SyncedAction::SendHeaders(get_data))
-                    }
-                    SendHeadersState::Sent => (
-                        SendHeadersState::Sent,
-                        get_data.map_or(SyncedAction::None, SyncedAction::GetData),
-                    ),
-                };
+                let (send_headers, action) = send_headers.request(get_data)?;
                 (
                     PostSyncState::Synced,
                     send_headers,
@@ -2646,7 +2758,7 @@ impl SyncedState {
             stalls,
         };
         let state = SyncedState {
-            ping,
+            activity,
             sync,
             send_headers,
             work_min,
@@ -2660,17 +2772,23 @@ impl SyncedState {
 
 fn receive_block_message(
     chain: &mut impl crate::chain::ChainAccess,
-    blocks: &mut Blocks,
-    accept_blocks: bool,
+    blocks: Option<&mut Blocks>,
     message: &crate::transport::Message,
+    requests: &mut SendHeadersState,
+    activity: &mut PeerActivity,
+    now: std::time::Instant,
 ) -> Result<SyncedReceived, PeerError> {
     assert_eq!(message.msg_type(), crate::protocol::BLOCK);
 
     let mut input = message.payload();
     let header = crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-    if !accept_blocks {
+    if !requests.take_reply(header.hash()) {
+        activity.unsolicited_block(now)?;
         return Ok(SyncedReceived::NoReply);
     }
+    let Some(blocks) = blocks else {
+        return Ok(SyncedReceived::NoReply);
+    };
     let Some(matched) = blocks.match_block(chain, header) else {
         return Ok(SyncedReceived::NoReply);
     };
@@ -3506,7 +3624,7 @@ fn locator_below_tip(chain: &impl crate::chain::ChainAccess) -> Vec<bitcoin_hash
     reason = "one argument per field of the peer"
 )]
 fn finish_syncing_state_headers(
-    ping: PingState,
+    activity: PeerActivity,
     sync_timer: HeadersSyncTimer,
     chain: &impl crate::chain::ChainAccess,
     work_min: crate::pow::Work,
@@ -3518,7 +3636,7 @@ fn finish_syncing_state_headers(
     match next {
         Some(download) => {
             let state = SyncingState {
-                ping,
+                activity,
                 sync: InitialSync::Due(download),
                 sync_timer,
                 work_min,
@@ -3532,7 +3650,7 @@ fn finish_syncing_state_headers(
             let tip = chain.tip();
             assert!(tip.work() >= work_min);
             let state = SyncedState {
-                ping,
+                activity,
                 sync: PostSyncState::Synced,
                 send_headers: SendHeadersState::Unsent,
                 work_min,
@@ -3553,7 +3671,7 @@ fn finish_syncing_state_headers(
     reason = "one argument per field of the peer"
 )]
 fn finish_synced_state_headers(
-    ping: PingState,
+    activity: PeerActivity,
     send_headers: SendHeadersState,
     chain: &impl crate::chain::ChainAccess,
     work_min: crate::pow::Work,
@@ -3565,7 +3683,7 @@ fn finish_synced_state_headers(
     match next {
         Some(download) => {
             let state = SyncedState {
-                ping,
+                activity,
                 sync: PostSyncState::Due(download),
                 send_headers,
                 work_min,
@@ -3579,7 +3697,7 @@ fn finish_synced_state_headers(
             let tip = chain.tip();
             assert!(tip.work() >= work_min);
             let state = SyncedState {
-                ping,
+                activity,
                 sync: PostSyncState::Synced,
                 send_headers,
                 work_min,
@@ -4008,12 +4126,10 @@ impl ChainStore for SyncedChainInner<'_> {
 
 #[derive(Debug)]
 pub(crate) struct OwnerHandshake {
-    state: State,
+    machine: HandshakeMachine,
     work_min: crate::pow::Work,
     salt: crate::headerssync::Salt,
-    nonce: u64,
     timestamp: i64,
-    message_count: u32,
 }
 
 #[derive(Debug)]
@@ -4096,14 +4212,7 @@ impl OwnerPeer {
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
     ) -> Result<(OwnerPeer, HandshakeOutbound, Progress), crate::storage::StorageError> {
-        let ours = our_version(peer, timestamp, nonce);
-        let mut payload = Vec::new();
-        ours.encode(&mut payload);
-        let mut input = payload.as_slice();
-        assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
-        assert!(input.is_empty());
-
-        let outbound = HandshakeOutbound::Version(payload);
+        let (machine, outbound) = HandshakeMachine::begin(peer, timestamp, nonce);
         if let Some(commit) = chain.prepare_restart_if_below(work_min)? {
             let completed = commit.run();
             chain.finish_restart(completed)?;
@@ -4114,12 +4223,10 @@ impl OwnerPeer {
         let progress = Progress::from_chain_access(chain, None, 0, None);
         Ok((
             OwnerPeer::Handshake(Box::new(OwnerHandshake {
-                state: State::AwaitingVersion,
+                machine,
                 work_min,
                 salt,
-                nonce,
                 timestamp,
-                message_count: 0,
             })),
             outbound,
             progress,
@@ -4131,83 +4238,55 @@ impl OwnerPeer {
         chain: &mut crate::chain::ChainInner,
         message: &crate::transport::Message,
     ) -> Result<(OwnerPeer, OwnerHandshakeReply), HandshakeError> {
-        let OwnerPeer::Handshake(mut handshake) = self else {
+        let OwnerPeer::Handshake(handshake) = self else {
             return Err(HandshakeError::TooManyMessages);
         };
-        assert!(handshake.message_count < MESSAGE_COUNT_MAX);
-        handshake.message_count += 1;
-        match handshake.state {
-            State::AwaitingVersion => {
-                if message.msg_type() == crate::protocol::VERSION {
-                    let theirs = receive_version(message, handshake.nonce)?;
-                    if handshake.message_count >= MESSAGE_COUNT_MAX {
-                        return Err(HandshakeError::TooManyMessages);
-                    }
-                    handshake.state = State::AwaitingVerack {
-                        theirs,
-                        addr_format: crate::addr_relay::AddrFormat::V1,
-                    };
-                    Ok((
-                        OwnerPeer::Handshake(handshake),
-                        OwnerHandshakeReply::Reply(HandshakeOutbound::SendAddrV2AndVerack),
-                    ))
-                } else {
-                    if handshake.message_count >= MESSAGE_COUNT_MAX {
-                        return Err(HandshakeError::TooManyMessages);
-                    }
-                    Ok((OwnerPeer::Handshake(handshake), OwnerHandshakeReply::Wait))
-                }
-            }
-            State::AwaitingVerack {
-                theirs,
-                addr_format,
-            } => {
-                if message.msg_type() == crate::protocol::VERACK {
-                    let (download, salt) =
-                        if crate::chain::ChainAccess::tip(chain).work() < handshake.work_min {
-                            (InitialDownload::Genesis(handshake.salt), None)
-                        } else {
-                            (
-                                InitialDownload::PostSync(PostSyncDownload::on_tip(
-                                    chain,
-                                    handshake.work_min,
-                                )),
-                                Some(handshake.salt),
-                            )
-                        };
-                    let sync_timer = HeadersSyncTimer::Unstarted(headers_sync_timeout(
-                        handshake.timestamp,
-                        chain.tip_time(),
-                    ));
-                    let low_work = download.low_work_download(chain);
-                    let progress = Progress::from_chain_access(chain, low_work, 0, None);
-                    let syncing = OwnerSyncing {
-                        sync: InitialSync::Due(download),
-                        sync_timer,
-                        work_min: handshake.work_min,
-                        salt,
-                        branch_tip: None,
-                        best: None,
-                    };
-                    Ok((
-                        OwnerPeer::Syncing(Box::new(syncing)),
-                        OwnerHandshakeReply::Done(Box::new((theirs, addr_format, progress))),
-                    ))
-                } else {
-                    if handshake.message_count >= MESSAGE_COUNT_MAX {
-                        return Err(HandshakeError::TooManyMessages);
-                    }
-                    let addr_format = if message.msg_type() == crate::protocol::SENDADDRV2 {
-                        crate::addr_relay::AddrFormat::V2
+        match handshake.machine.receive(message)? {
+            HandshakeMachineStep::Wait(machine) => Ok((
+                OwnerPeer::Handshake(Box::new(OwnerHandshake {
+                    machine,
+                    ..*handshake
+                })),
+                OwnerHandshakeReply::Wait,
+            )),
+            HandshakeMachineStep::Reply(machine, outbound) => Ok((
+                OwnerPeer::Handshake(Box::new(OwnerHandshake {
+                    machine,
+                    ..*handshake
+                })),
+                OwnerHandshakeReply::Reply(outbound),
+            )),
+            HandshakeMachineStep::Done(theirs, addr_format) => {
+                let (download, salt) =
+                    if crate::chain::ChainAccess::tip(chain).work() < handshake.work_min {
+                        (InitialDownload::Genesis(handshake.salt), None)
                     } else {
-                        addr_format
+                        (
+                            InitialDownload::PostSync(PostSyncDownload::on_tip(
+                                chain,
+                                handshake.work_min,
+                            )),
+                            Some(handshake.salt),
+                        )
                     };
-                    handshake.state = State::AwaitingVerack {
-                        theirs,
-                        addr_format,
-                    };
-                    Ok((OwnerPeer::Handshake(handshake), OwnerHandshakeReply::Wait))
-                }
+                let sync_timer = HeadersSyncTimer::Unstarted(headers_sync_timeout(
+                    handshake.timestamp,
+                    chain.tip_time(),
+                ));
+                let low_work = download.low_work_download(chain);
+                let progress = Progress::from_chain_access(chain, low_work, 0, None);
+                let syncing = OwnerSyncing {
+                    sync: InitialSync::Due(download),
+                    sync_timer,
+                    work_min: handshake.work_min,
+                    salt,
+                    branch_tip: None,
+                    best: None,
+                };
+                Ok((
+                    OwnerPeer::Syncing(Box::new(syncing)),
+                    OwnerHandshakeReply::Done(Box::new((theirs, addr_format, progress))),
+                ))
             }
         }
     }
@@ -4452,7 +4531,7 @@ impl OwnerPeer {
         if let Some(stall) = chain_sync_stall {
             stalls.push(stall);
         }
-        let (next_sync, send_headers, action, sync_wake) = match sync {
+        let (next_sync, action, sync_wake) = match sync {
             PostSyncState::Due(download) => {
                 let locator = locator.unwrap_or_else(|| download.locator(chain));
                 let get_headers = crate::protocol::GetHeaders::new(locator);
@@ -4469,7 +4548,6 @@ impl OwnerPeer {
                         sent: now,
                         tip: crate::chain::ChainAccess::tip(chain).hash(),
                     },
-                    synced.send_headers,
                     SyncedAction::GetHeaders(get_headers),
                     Some(wake),
                 )
@@ -4496,7 +4574,6 @@ impl OwnerPeer {
                         sent,
                         tip,
                     },
-                    synced.send_headers,
                     SyncedAction::None,
                     Some(wake),
                 )
@@ -4508,20 +4585,14 @@ impl OwnerPeer {
                 if let Some(stall) = block_stall {
                     stalls.push(stall);
                 }
-                let (send_headers, action) = match synced.send_headers {
-                    SendHeadersState::Unsent => {
-                        (SendHeadersState::Sent, SyncedAction::SendHeaders(get_data))
-                    }
-                    SendHeadersState::Sent => (
-                        SendHeadersState::Sent,
-                        get_data.map_or(SyncedAction::None, SyncedAction::GetData),
-                    ),
-                };
-                (PostSyncState::Synced, send_headers, action, blocks_wake)
+                let current_send_headers =
+                    std::mem::replace(&mut synced.send_headers, SendHeadersState::Unsent);
+                let (send_headers, action) = current_send_headers.request(get_data)?;
+                synced.send_headers = send_headers;
+                (PostSyncState::Synced, action, blocks_wake)
             }
         };
         synced.sync = next_sync;
-        synced.send_headers = send_headers;
         let wake = match (sync_wake, synced.chain_sync.wake(now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -4673,6 +4744,10 @@ impl OwnerPeer {
         } else if msg_type == crate::protocol::BLOCK {
             let mut input = message.payload();
             let header = crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
+            if !synced.send_headers.take_reply(header.hash()) {
+                let progress = synced.progress(chain, now);
+                return Ok(OwnerSyncedEvent::NoReply(progress));
+            }
             let Some(matched) = synced.blocks.match_header(header) else {
                 let progress = synced.progress(chain, now);
                 return Ok(OwnerSyncedEvent::NoReply(progress));
@@ -5007,11 +5082,11 @@ pub(crate) mod fuzz {
         seed!("fork-our-headers-full-then-tip", "PeerOpen { height: 2010, synced: true }"),
         seed!("fork-our-headers-then-branch", "PeerOpen { height: 2006, synced: true }"),
         seed!("fork-same-work-kept", "PeerOpen { height: 3, synced: true }"),
-        seed!("handshake-15th-is-version", "PeerOpen { height: 0, synced: false }"),
+        seed!("handshake-15th-is-version", "HandshakeRefused(PreHandshakeMessage)"),
         seed!("handshake-16th-is-other", "HandshakeRefused(TooManyMessages)"),
-        seed!("handshake-16th-is-other-no-version", "HandshakeRefused(TooManyMessages)"),
+        seed!("handshake-16th-is-other-no-version", "HandshakeRefused(PreHandshakeMessage)"),
         seed!("handshake-16th-is-verack", "PeerOpen { height: 0, synced: false }"),
-        seed!("handshake-16th-is-version", "HandshakeRefused(TooManyMessages)"),
+        seed!("handshake-16th-is-version", "HandshakeRefused(PreHandshakeMessage)"),
         seed!("handshake-bytes-after-relay", "PeerOpen { height: 0, synced: false }"),
         seed!("handshake-empty-version", "HandshakeRefused(Version(UnexpectedEnd))"),
         seed!("handshake-missing-services", "HandshakeRefused(MissingServices(ServiceFlags(0)))"),
@@ -5020,12 +5095,12 @@ pub(crate) mod fuzz {
         seed!("handshake-no-relay", "PeerOpen { height: 0, synced: false }"),
         seed!("handshake-no-start-height", "HandshakeRefused(Version(UnexpectedEnd))"),
         seed!("handshake-obsolete-and-self-connection", "HandshakeRefused(Obsolete(70015))"),
-        seed!("handshake-peer-messages-skipped", "PeerOpen { height: 0, synced: false }"),
+        seed!("handshake-peer-messages-skipped", "HandshakeRefused(PreHandshakeMessage)"),
         seed!("handshake-protocol-above-min", "PeerOpen { height: 0, synced: false }"),
         seed!("handshake-protocol-below-min", "HandshakeRefused(Obsolete(70015))"),
-        seed!("handshake-second-version-is-skipped", "PeerOpen { height: 0, synced: false }"),
+        seed!("handshake-second-version-is-skipped", "HandshakeRefused(PreHandshakeMessage)"),
         seed!("handshake-self-connection", "HandshakeRefused(SelfConnection)"),
-        seed!("handshake-skips-before-and-after-version", "PeerOpen { height: 0, synced: false }"),
+        seed!("handshake-skips-before-and-after-version", "HandshakeRefused(PreHandshakeMessage)"),
         seed!("handshake-version-verack", "PeerOpen { height: 0, synced: false }"),
         seed!("headers-above-full", "PeerRefused(Headers(TooMany(2001)))"),
         seed!("headers-after-sync", "PeerOpen { height: 0, synced: true }"),
@@ -5238,7 +5313,7 @@ pub(crate) mod fuzz {
             ping_nonce: 0,
             last: (bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]), 0),
             locator_below: Vec::new(),
-            in_flight: Vec::new(),
+            pending_blocks: Vec::new(),
         };
         let mut model = HandshakeModel {
             nonce,
@@ -5302,7 +5377,7 @@ pub(crate) mod fuzz {
                 ping_nonce: model.ping_nonce,
                 last: model.download_last(),
                 locator_below: model.locator_below(),
-                in_flight: model.in_flight_hashes(),
+                pending_blocks: model.pending_block_hashes(),
             };
             if let Some(message) = script.message(&base) {
                 peer = match peer_receive(peer, &mut model, &message, clock, now) {
@@ -5462,7 +5537,7 @@ pub(crate) mod fuzz {
                 .receive_at(message, clock, now)
                 .map(|(peer, received)| (FuzzPeer::Synced(peer), received)),
         };
-        let received = match (actual, model.receive(message)) {
+        let received = match (actual, model.receive(message, now)) {
             (Ok((peer, super::SyncedReceived::NoReply)), Ok(ReceivedExpected::NoReply)) => Ok(peer),
             (
                 Ok((peer, super::SyncedReceived::Pong(nonce))),
@@ -5620,10 +5695,10 @@ pub(crate) mod fuzz {
         fn block_payload(&mut self, base: &MessageBase, slot: usize) -> Vec<u8> {
             let mode = self.byte();
             let (header, height, tag, valid) = if mode & 1 == 0
-                && !base.in_flight.is_empty()
+                && !base.pending_blocks.is_empty()
                 && let Some(entry) = self
                     .header_by_hash
-                    .get(&base.in_flight[slot % base.in_flight.len()])
+                    .get(&base.pending_blocks[slot % base.pending_blocks.len()])
             {
                 *entry
             } else {
@@ -5758,7 +5833,7 @@ pub(crate) mod fuzz {
         ping_nonce: u64,
         last: (bitcoin_hashes::sha256d::Hash, usize),
         locator_below: Vec<(bitcoin_hashes::sha256d::Hash, usize)>,
-        in_flight: Vec<bitcoin_hashes::sha256d::Hash>,
+        pending_blocks: Vec<bitcoin_hashes::sha256d::Hash>,
     }
 
     impl MessageBase {
@@ -5855,7 +5930,8 @@ pub(crate) mod fuzz {
                     self.addr_format = crate::addr_relay::AddrFormat::V2;
                     HandshakeExpected::Wait
                 }
-                _ => HandshakeExpected::Wait,
+                Some(_) if msg_type == crate::protocol::WTXIDRELAY => HandshakeExpected::Wait,
+                _ => return Err(super::HandshakeError::PreHandshakeMessage),
             };
             if self.message_count < super::MESSAGE_COUNT_MAX {
                 Ok(expected)
@@ -5866,6 +5942,10 @@ pub(crate) mod fuzz {
     }
 
     struct PeerModel {
+        unconnected_headers: u8,
+        cancelled_block_requests: Vec<bitcoin_hashes::sha256d::Hash>,
+        unsolicited_block_deadline: Option<std::time::Instant>,
+        unsolicited_blocks: u8,
         ping_deadline: std::time::Instant,
         ping_nonce: u64,
         ping_outstanding: bool,
@@ -5983,6 +6063,10 @@ pub(crate) mod fuzz {
             let behind_ms = u64::try_from(behind_count.min(i128::from(u32::MAX))).unwrap();
             let sync_timeout = std::time::Duration::from_millis(900_000 + behind_ms);
             PeerModel {
+                unconnected_headers: 0,
+                cancelled_block_requests: Vec::new(),
+                unsolicited_block_deadline: None,
+                unsolicited_blocks: 0,
                 ping_deadline: now,
                 ping_nonce: 0,
                 ping_outstanding: false,
@@ -6007,10 +6091,11 @@ pub(crate) mod fuzz {
             }
         }
 
-        fn in_flight_hashes(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
+        fn pending_block_hashes(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
             self.blocks_in_flight
                 .iter()
                 .map(|(_, hash)| *hash)
+                .chain(self.cancelled_block_requests.iter().copied())
                 .collect()
         }
 
@@ -6162,6 +6247,11 @@ pub(crate) mod fuzz {
                 self.block_deadline = Some(now + super::BLOCK_TIMEOUT);
                 self.block_warned = false;
             }
+            if self.blocks_in_flight.len() + self.cancelled_block_requests.len()
+                > super::PENDING_BLOCK_REPLIES_MAX
+            {
+                return Err(super::PeerError::TooManyPendingBlockReplies);
+            }
             let get_data = (!asked.is_empty()).then_some(asked);
 
             if ping {
@@ -6277,6 +6367,7 @@ pub(crate) mod fuzz {
         fn receive(
             &mut self,
             message: &crate::transport::Message,
+            now: std::time::Instant,
         ) -> Result<ReceivedExpected, super::PeerError> {
             let msg_type = message.msg_type();
             if msg_type == crate::protocol::PING {
@@ -6318,6 +6409,23 @@ pub(crate) mod fuzz {
                     .iter()
                     .position(|(_, pending)| *pending == hash)
                 else {
+                    if let Some(index) = self
+                        .cancelled_block_requests
+                        .iter()
+                        .position(|request| *request == hash)
+                    {
+                        self.cancelled_block_requests.swap_remove(index);
+                        return Ok(ReceivedExpected::NoReply);
+                    }
+                    if self.unsolicited_block_deadline.is_none_or(|end| now >= end) {
+                        self.unsolicited_block_deadline =
+                            Some(now + crate::p2p_bounds::UNSOLICITED_BLOCK_INTERVAL);
+                        self.unsolicited_blocks = 0;
+                    }
+                    self.unsolicited_blocks += 1;
+                    if self.unsolicited_blocks > crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+                        return Err(super::PeerError::UnsolicitedBlockFlood);
+                    }
                     return Ok(ReceivedExpected::NoReply);
                 };
                 let (height, _) = self.blocks_in_flight.remove(index);
@@ -6395,6 +6503,23 @@ pub(crate) mod fuzz {
                 .into_vec();
             assert!(headers.len() <= HEADERS_FULL_COUNT);
             let announced = matches!(self.get_headers, GetHeadersModel::Ended);
+            if let Some(first) = headers.first() {
+                if self.chain.contains(&first.prev)
+                    || self.download_last().0 == first.prev
+                    || self
+                        .branch_tip
+                        .is_some_and(|(hash, _, _)| hash == first.prev)
+                {
+                    self.unconnected_headers = 0;
+                } else {
+                    self.unconnected_headers += 1;
+                    if self.unconnected_headers
+                        > crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX
+                    {
+                        return Err(super::PeerError::UnconnectedHeaders);
+                    }
+                }
+            }
             let mut fork = None;
             match self.get_headers {
                 GetHeadersModel::Outstanding(_) => {
@@ -6605,6 +6730,12 @@ pub(crate) mod fuzz {
             self.chain.extend(hashes);
             self.connected_height = self.connected_height.min(fork);
             self.next_block_height = self.next_block_height.min(fork + 1);
+            self.cancelled_block_requests.extend(
+                self.blocks_in_flight
+                    .iter()
+                    .filter(|(height, _)| *height > fork)
+                    .map(|(_, hash)| *hash),
+            );
             self.blocks_in_flight.retain(|(height, _)| *height <= fork);
             self.ready_blocks.retain(|(height, _, _)| *height <= fork);
             if self.blocks_in_flight.is_empty() {
@@ -7219,7 +7350,15 @@ mod tests {
         peer: super::SyncedPeer<'a>,
         message: &crate::transport::Message,
     ) -> super::SyncedPeer<'a> {
-        match peer.receive(message, crate::fixtures::CLOCK) {
+        accept_at(peer, message, std::time::Instant::now())
+    }
+
+    fn accept_at<'a>(
+        peer: super::SyncedPeer<'a>,
+        message: &crate::transport::Message,
+        now: std::time::Instant,
+    ) -> super::SyncedPeer<'a> {
+        match peer.receive_at(message, crate::fixtures::CLOCK, now) {
             Ok((peer, super::SyncedReceived::NoReply)) => peer,
             other => panic!("{other:?}"),
         }
@@ -7230,48 +7369,51 @@ mod tests {
     const SALT: crate::headerssync::Salt = crate::headerssync::Salt::new([1, 2], 3);
 
     #[test]
-    fn handshake_skips_until_their_version_and_then_until_their_verack() {
+    fn handshake_rejects_messages_out_of_order() {
         let mut chain = regtest();
-        let handshake =
-            wait(start(&mut chain).receive(&core_message(crate::fixtures::VERACK_FRAME)));
-        let (mut handshake, outbound) =
-            reply(handshake.receive(&core_message(crate::fixtures::VERSION_FRAME)));
-        assert!(
-            matches!(outbound, super::HandshakeOutbound::SendAddrV2AndVerack),
-            "{outbound:?}"
-        );
-
+        let version = core_message(crate::fixtures::VERSION_FRAME);
+        let ping = core_message(crate::fixtures::PING_FRAME);
         for message in [
-            core_message(crate::fixtures::WTXIDRELAY_FRAME),
-            core_message(crate::fixtures::SENDADDRV2_FRAME),
-            version_message(Vec::clear),
+            &core_message(crate::fixtures::VERACK_FRAME),
+            &core_message(crate::fixtures::SENDADDRV2_FRAME),
+            &ping,
         ] {
-            handshake = wait(handshake.receive(&message));
+            assert_eq!(
+                start(&mut chain).receive(message).err(),
+                Some(super::HandshakeError::PreHandshakeMessage)
+            );
         }
-
-        let theirs =
-            crate::protocol::Version::decode(&mut crate::fixtures::version_payload().as_slice());
-        match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
-            Ok(super::Step::Done(_, version, addr_format)) => {
-                assert_eq!(Ok(version), theirs);
-                assert_eq!(addr_format, crate::addr_relay::AddrFormat::V2);
-            }
-            other => panic!("{other:?}"),
+        for message in [&version, &ping] {
+            let (handshake, _) = reply(start(&mut chain).receive(&version));
+            assert_eq!(
+                handshake.receive(message).err(),
+                Some(super::HandshakeError::PreHandshakeMessage)
+            );
         }
     }
 
     #[test]
-    fn handshake_negotiates_v1_without_sendaddrv2_or_when_sent_before_version() {
+    fn handshake_negotiates_features_between_version_and_verack() {
         let mut chain = regtest();
-        let handshake =
-            wait(start(&mut chain).receive(&core_message(crate::fixtures::SENDADDRV2_FRAME)));
-        let (handshake, _) =
-            reply(handshake.receive(&core_message(crate::fixtures::VERSION_FRAME)));
-        match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
-            Ok(super::Step::Done(_, _, addr_format)) => {
-                assert_eq!(addr_format, crate::addr_relay::AddrFormat::V1);
+        for (features, expected) in [
+            (vec![], crate::addr_relay::AddrFormat::V1),
+            (
+                vec![
+                    crate::fixtures::WTXIDRELAY_FRAME,
+                    crate::fixtures::SENDADDRV2_FRAME,
+                ],
+                crate::addr_relay::AddrFormat::V2,
+            ),
+        ] {
+            let (mut handshake, _) =
+                reply(start(&mut chain).receive(&core_message(crate::fixtures::VERSION_FRAME)));
+            for feature in features {
+                handshake = wait(handshake.receive(&core_message(feature)));
             }
-            other => panic!("{other:?}"),
+            match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
+                Ok(super::Step::Done(_, _, format)) => assert_eq!(format, expected),
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -8674,6 +8816,54 @@ mod tests {
     }
 
     #[test]
+    fn unconnected_header_messages_are_bounded_across_sync_transitions() {
+        let now = std::time::Instant::now();
+        let mut chain = regtest();
+        let headers = crate::fixtures::headers_on_genesis(2);
+        let unknown = headers_message(&headers[1..]);
+        let mut waiting = super::WaitingState::new(SALT, 0);
+        for _ in 0..crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX - 1 {
+            (waiting, _) = waiting.receive(&chain, &unknown, now).unwrap();
+        }
+        let syncing = waiting.into_syncing(&chain, chain.tip().work());
+        let peer = asked_from(
+            super::SyncingPeer {
+                state: syncing,
+                chain: &mut chain,
+            },
+            now,
+            7,
+        );
+        let peer = accept_syncing(peer, &unknown);
+        let peer = synced(peer, &[]);
+        assert_eq!(
+            peer.receive(&unknown, crate::fixtures::CLOCK).err(),
+            Some(super::PeerError::UnconnectedHeaders)
+        );
+    }
+
+    #[test]
+    fn a_known_parent_resets_the_unconnected_headers_count() {
+        let now = std::time::Instant::now();
+        let mut chain = regtest();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let unknown = headers_message(&headers[2..]);
+        let mut peer = asked(&mut chain, now, 7);
+        for _ in 0..crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX {
+            peer = accept_syncing(peer, &unknown);
+        }
+        let peer = synced(peer, &headers[..1]);
+        let (mut peer, _) = synced_batch_then_tick(peer, &headers[2..], now);
+        for _ in 1..crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX {
+            peer = accept(peer, &unknown);
+        }
+        assert_eq!(
+            peer.receive(&unknown, crate::fixtures::CLOCK).err(),
+            Some(super::PeerError::UnconnectedHeaders)
+        );
+    }
+
+    #[test]
     fn headers_on_a_header_in_a_gap_of_our_locator_are_skipped() {
         let mut chain = regtest();
         let start = std::time::Instant::now();
@@ -8685,7 +8875,11 @@ mod tests {
             )
             .unwrap();
         let branch = crate::fixtures::branch_on(&headers[1], 20);
-        let peer = accept_syncing(asked(&mut chain, start, 7), &headers_message(&branch));
+        let mut peer = asked(&mut chain, start, 7);
+        let batch = headers_message(&branch);
+        for _ in 0..=crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX {
+            peer = accept_syncing(peer, &batch);
+        }
         assert_eq!(peer.chain.tip(), tip_after(&headers));
     }
 
@@ -9068,6 +9262,66 @@ mod tests {
     }
 
     #[test]
+    fn unsolicited_blocks_share_one_allowance_across_sync_transitions() {
+        let now = std::time::Instant::now();
+        let mut chain = regtest();
+        let genesis = chain.network().genesis();
+        let blocks = blocks_on(&genesis, 1, 2, 0);
+        let unsolicited = block_message(&blocks[1]);
+        let mut waiting = super::WaitingState::new(SALT, 0);
+        for _ in 0..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX - 2 {
+            (waiting, _) = waiting.receive(&chain, &unsolicited, now).unwrap();
+        }
+        let syncing = waiting.into_syncing(&chain, chain.tip().work());
+        let peer = asked_from(
+            super::SyncingPeer {
+                state: syncing,
+                chain: &mut chain,
+            },
+            now,
+            7,
+        );
+        let peer = match peer.receive_at(&unsolicited, crate::fixtures::CLOCK, now) {
+            Ok(super::SyncingReceived::NoReply(peer)) => peer,
+            other => panic!("{other:?}"),
+        };
+        let peer = synced(peer, &[blocks[0].header]);
+        let (peer, _, _) = tick_get_data(peer, now);
+        let peer = accept_at(peer, &unsolicited, now);
+        let (peer, _) = receive_block(peer, &blocks[0]);
+        assert_eq!(
+            peer.receive_at(&unsolicited, crate::fixtures::CLOCK, now)
+                .err(),
+            Some(super::PeerError::UnsolicitedBlockFlood)
+        );
+        assert_eq!(chain.connected_height(), 1);
+    }
+
+    #[test]
+    fn unsolicited_block_allowance_renews_at_the_start_of_the_next_minute() {
+        let start = std::time::Instant::now();
+        let chain = regtest();
+        let block = block_message(&crate::fixtures::block(
+            crate::fixtures::REGTEST_GENESIS_BLOCK,
+        ));
+        let mut waiting = super::WaitingState::new(SALT, 0);
+        for elapsed in [0, 60] {
+            let now = start + std::time::Duration::from_secs(elapsed);
+            (waiting, _) = waiting.receive(&chain, &block, now).unwrap();
+            for _ in 1..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+                (waiting, _) = waiting
+                    .receive(&chain, &block, now + std::time::Duration::from_secs(59))
+                    .unwrap();
+            }
+        }
+        let end = start + std::time::Duration::from_secs(120);
+        assert_eq!(
+            waiting.receive(&chain, &block, end - NANOSECOND).err(),
+            Some(super::PeerError::UnsolicitedBlockFlood)
+        );
+    }
+
+    #[test]
     fn unsolicited_block_is_skipped_and_malformed_or_mutated_block_ends_the_connection() {
         let mut chain = regtest();
         let start = std::time::Instant::now();
@@ -9229,7 +9483,33 @@ mod tests {
         let (peer, get_data, wake) = tick_get_data(peer, later);
         assert_eq!(get_data, get_data_for(&branch));
         assert_eq!(wake, later + super::BLOCK_STALL_WARN);
-        let _ = accept(peer, &block_message(&first[0]));
+        let stale = block_message(&first[0]);
+        let mut peer = accept_at(peer, &stale, later);
+        for _ in 0..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+            peer = accept_at(peer, &stale, later);
+        }
+        assert_eq!(
+            peer.receive_at(&stale, crate::fixtures::CLOCK, later).err(),
+            Some(super::PeerError::UnsolicitedBlockFlood)
+        );
+    }
+
+    #[test]
+    fn unanswered_block_requests_are_bounded_across_download_windows() {
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let headers = crate::fixtures::headers_on(&genesis, super::BLOCKS_WINDOW_MAX);
+        let request = get_data_for_headers(&headers);
+        let (requests, _) = super::SendHeadersState::Unsent
+            .request(Some(request.clone()))
+            .unwrap();
+        let (mut requests, _) = requests.request(Some(request)).unwrap();
+        assert!(requests.take_reply(headers[0].hash()));
+        let one = get_data_for_headers(&headers[..1]);
+        let (requests, _) = requests.request(Some(one.clone())).unwrap();
+        assert_eq!(
+            requests.request(Some(one)).err(),
+            Some(super::PeerError::TooManyPendingBlockReplies)
+        );
     }
 
     fn get_data_for_headers(headers: &[crate::block::BlockHeader]) -> crate::protocol::GetData {
@@ -9934,7 +10214,7 @@ mod tests {
             crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         );
-        let (mut peer, _, _) = super::OwnerPeer::begin_handshake(
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
             &mut inner,
             peer_addr,
             clock_i64,
@@ -9944,13 +10224,34 @@ mod tests {
         )
         .unwrap();
         let ping_msg = make_msg(crate::protocol::PING, &1u64.to_le_bytes());
-        for _ in 0..(super::MESSAGE_COUNT_MAX - 1) {
-            let (next, reply) = peer.handshake_receive(&mut inner, &ping_msg).unwrap();
+        assert_eq!(
+            peer.handshake_receive(&mut inner, &ping_msg).unwrap_err(),
+            super::HandshakeError::PreHandshakeMessage
+        );
+
+        let (peer, _, _) = super::OwnerPeer::begin_handshake(
+            &mut inner,
+            peer_addr,
+            clock_i64,
+            7,
+            genesis_work,
+            salt(),
+        )
+        .unwrap();
+        let their_ver = version_message(|_| {});
+        let (mut peer, reply) = peer.handshake_receive(&mut inner, &their_ver).unwrap();
+        assert!(matches!(
+            reply,
+            super::OwnerHandshakeReply::Reply(super::HandshakeOutbound::SendAddrV2AndVerack)
+        ));
+        let wtxid_msg = make_msg(crate::protocol::WTXIDRELAY, &[]);
+        for _ in 0..(super::MESSAGE_COUNT_MAX - 2) {
+            let (next, reply) = peer.handshake_receive(&mut inner, &wtxid_msg).unwrap();
             assert!(matches!(reply, super::OwnerHandshakeReply::Wait));
             peer = next;
         }
         assert_eq!(
-            peer.handshake_receive(&mut inner, &ping_msg).unwrap_err(),
+            peer.handshake_receive(&mut inner, &wtxid_msg).unwrap_err(),
             super::HandshakeError::TooManyMessages
         );
 
@@ -10629,6 +10930,7 @@ mod tests {
                 payload,
             ))
         };
+        let mut chain = regtest();
         let start = std::time::Instant::now();
         let state = super::WaitingState::new(crate::headerssync::Salt::new([1, 2], 0), 0);
         assert_eq!(state.ping_time(), None);
@@ -10644,11 +10946,11 @@ mod tests {
         assert_eq!(stall_warn.kind(), super::StallKind::Ping);
 
         let ping_msg = make_msg(crate::protocol::PING, &88_u64.to_le_bytes());
-        let (state, received) = state.receive(&ping_msg, start).unwrap();
+        let (state, received) = state.receive(&chain, &ping_msg, start).unwrap();
         assert!(matches!(received, super::WaitingReceived::Pong(88)));
 
         let pong_at = start + std::time::Duration::from_millis(25);
-        let (state, received) = state.receive(&pong(77), pong_at).unwrap();
+        let (state, received) = state.receive(&chain, &pong(77), pong_at).unwrap();
         assert!(matches!(received, super::WaitingReceived::NoReply));
         assert_eq!(
             state.ping_time(),
@@ -10658,29 +10960,29 @@ mod tests {
         let bad_block = make_msg(crate::protocol::BLOCK, &[0u8; 4]);
         let fresh = || super::WaitingState::new(crate::headerssync::Salt::new([1, 2], 0), 0);
         assert!(matches!(
-            fresh().receive(&bad_block, pong_at),
+            fresh().receive(&chain, &bad_block, pong_at),
             Err(super::PeerError::Block(_))
         ));
         let bad_inv = inv_payload_message(&[0xff]);
         assert!(matches!(
-            fresh().receive(&bad_inv, pong_at),
+            fresh().receive(&chain, &bad_inv, pong_at),
             Err(super::PeerError::Inv(_))
         ));
         let late_wtxid = make_msg(crate::protocol::WTXIDRELAY, &[]);
         assert!(matches!(
-            fresh().receive(&late_wtxid, pong_at),
+            fresh().receive(&chain, &late_wtxid, pong_at),
             Err(super::PeerError::LateWtxidRelay)
         ));
         let late_addrv2 = make_msg(crate::protocol::SENDADDRV2, &[]);
         assert!(matches!(
-            fresh().receive(&late_addrv2, pong_at),
+            fresh().receive(&chain, &late_addrv2, pong_at),
             Err(super::PeerError::LateSendAddrV2)
         ));
         let empty_inv = inv_payload_message(&[0]);
-        let (state, received) = state.receive(&empty_inv, pong_at).unwrap();
+        let (state, received) = state.receive(&chain, &empty_inv, pong_at).unwrap();
         assert!(matches!(received, super::WaitingReceived::NoReply));
         let other_msg = make_msg(crate::protocol::GETADDR, &[]);
-        let (state, received) = state.receive(&other_msg, pong_at).unwrap();
+        let (state, received) = state.receive(&chain, &other_msg, pong_at).unwrap();
         assert!(matches!(received, super::WaitingReceived::NoReply));
 
         let encode_headers = |headers: &[crate::block::BlockHeader]| {
@@ -10693,7 +10995,6 @@ mod tests {
             }
             out
         };
-        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let fork_base = crate::chainparams::Network::Regtest.genesis();
         let short_headers = crate::fixtures::headers_on_genesis(2);
         let clock = u64::from(short_headers.last().unwrap().time);

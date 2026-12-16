@@ -83,6 +83,14 @@ impl std::error::Error for ChainShutdownError {}
 type SyncedTickResult =
     Result<crate::net_processing::OwnerSyncedTick, crate::net_processing::PeerError>;
 
+type NodeWaitingReceiveResult = Result<
+    (
+        crate::net_processing::WaitingState,
+        crate::net_processing::WaitingReceived,
+    ),
+    crate::net_processing::PeerError,
+>;
+
 type NodeSyncingReceiveResult = (
     crate::net_processing::Blocks,
     Result<
@@ -185,6 +193,12 @@ enum ChainCommand {
         waiting: crate::net_processing::WaitingState,
         work_min: crate::pow::Work,
         reply: tokio::sync::oneshot::Sender<crate::net_processing::SyncingState>,
+    },
+    NodeWaitingReceive {
+        waiting: crate::net_processing::WaitingState,
+        message: crate::transport::Message,
+        now: std::time::Instant,
+        reply: tokio::sync::oneshot::Sender<NodeWaitingReceiveResult>,
     },
     NodeSyncingReceive {
         state: Box<crate::net_processing::SyncingState>,
@@ -600,6 +614,21 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn node_waiting_receive(
+        &self,
+        waiting: crate::net_processing::WaitingState,
+        message: crate::transport::Message,
+        now: std::time::Instant,
+    ) -> Result<NodeWaitingReceiveResult, ChainCallError> {
+        self.call(|reply| ChainCommand::NodeWaitingReceive {
+            waiting,
+            message,
+            now,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn node_syncing_receive(
         &self,
         state: crate::net_processing::SyncingState,
@@ -978,6 +1007,15 @@ fn owner_loop(
             } => {
                 let state = waiting.into_syncing(&inner, work_min);
                 let _ = reply.send(state);
+            }
+            ChainCommand::NodeWaitingReceive {
+                waiting,
+                message,
+                now,
+                reply,
+            } => {
+                let result = waiting.receive(&inner, &message, now);
+                let _ = reply.send(result);
             }
             ChainCommand::NodeSyncingReceive {
                 state,
