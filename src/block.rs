@@ -262,13 +262,13 @@ pub(crate) struct DownloadedBlock<'a> {
 
 impl DownloadedBlock<'_> {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
-        let checked = Unmutated::check_mutation(self.block, self.position.position())
+        let (checked, raw_len) = Unmutated::check_mutation(self.block, self.position.position())
             .map_err(CheckError::Mutated)?
             .check_consensus()
             .map_err(CheckError::Invalid)?;
         assert_eq!(checked.header().hash(), self.position.hash());
         assert!(checked.header().time > self.position.prev_median_time_past());
-        let raw_len = BLOCK_HEADER_SIZE + self.body.len();
+        assert_eq!(raw_len, BLOCK_HEADER_SIZE + self.body.len());
         assert!(raw_len > BLOCK_HEADER_SIZE);
         assert!(raw_len <= crate::transaction::BLOCK_WEIGHT_MAX);
         let mut raw = Vec::with_capacity(raw_len);
@@ -398,7 +398,7 @@ impl PositionedBlock {
     }
 
     pub(crate) fn check(self) -> Result<Checked, CheckError> {
-        let checked = Unmutated::check_mutation(self.block, self.position)
+        let (checked, _) = Unmutated::check_mutation(self.block, self.position)
             .map_err(CheckError::Mutated)?
             .check_consensus()
             .map_err(CheckError::Invalid)?;
@@ -582,7 +582,12 @@ impl Unmutated {
                 .witness
                 .reserved_value()
                 .ok_or(MutationError::WitnessReservedValue)?;
-            let witness_root = witness_merkle_root(&transactions.rest);
+            let witness_root = witness_merkle_root(
+                transactions
+                    .rest
+                    .iter()
+                    .map(crate::transaction::HashedTransaction::wtxid),
+            );
             let committed =
                 bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
             return if committed.as_byte_array() == commitment {
@@ -609,7 +614,7 @@ impl Unmutated {
         })
     }
 
-    fn check_consensus(self) -> Result<Checked, BlockError> {
+    fn check_consensus(self) -> Result<(Checked, usize), BlockError> {
         assert_eq!(self.header.hash(), self.position.hash());
         let Some(transactions) = self.transactions else {
             return Err(BlockError::Empty);
@@ -681,11 +686,12 @@ impl Unmutated {
         if weight_from_base(base_size, witness_bytes) > crate::transaction::BLOCK_WEIGHT_MAX {
             return Err(BlockError::WeightTooLarge);
         }
-        Ok(Checked {
+        let checked = Checked {
             header: self.header,
             coinbase,
             rest: std::sync::Arc::from(rest),
-        })
+        };
+        Ok((checked, base_size + witness_bytes))
     }
 }
 
@@ -748,13 +754,11 @@ pub(crate) fn encode_bip34_height(height: std::num::NonZeroUsize) -> Bip34Height
     }
 }
 
-fn witness_merkle_root<'a>(
-    after_coinbase: impl IntoIterator<Item = &'a crate::transaction::HashedTransaction>,
+fn witness_merkle_root(
+    after_coinbase: impl Iterator<Item = bitcoin_hashes::sha256d::Hash>,
 ) -> [u8; 32] {
     let coinbase_wtxid = [0; 32];
-    let wtxids = after_coinbase
-        .into_iter()
-        .map(|transaction| transaction.wtxid().to_byte_array());
+    let wtxids = after_coinbase.map(|hash| hash.to_byte_array());
     crate::merkle::root(std::iter::once(coinbase_wtxid).chain(wtxids).collect()).hash
 }
 
@@ -1074,13 +1078,12 @@ mod tests {
     fn with_commitment(mut block: super::Block) -> super::Block {
         let reserved_value = [0_u8; 32];
         let transactions = block.transactions.as_mut().unwrap();
-        let hashed: Vec<_> = transactions
-            .rest
-            .iter()
-            .cloned()
-            .map(crate::transaction::HashedTransaction::new)
-            .collect();
-        let witness_root = super::witness_merkle_root(&hashed);
+        let witness_root = super::witness_merkle_root(
+            transactions
+                .rest
+                .iter()
+                .map(crate::transaction::Transaction::wtxid),
+        );
         let committed =
             bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
         let mut script_pubkey = super::WITNESS_COMMITMENT_HEADER.to_vec();
@@ -2002,6 +2005,7 @@ mod tests {
         let trailing = [0xde_u8, 0xad, 0xbe, 0xef];
         let mut with_trailing = bytes;
         with_trailing.extend_from_slice(&trailing);
+        assert!(super::CheckedBlock::decode_raw(block_position, &with_trailing).is_none());
         let mut trailing_input = with_trailing.as_slice();
         let header = super::BlockHeader::decode(&mut trailing_input).unwrap();
         let matched = super::MatchedHeader::new(block_position, header).unwrap();
