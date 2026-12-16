@@ -1084,14 +1084,15 @@ impl<M: PeerManager> Simulation<M> {
                 self.connections_closed = self.connections_opened;
                 self.connections.clear();
                 self.discouraged_ips.clear();
-                self.queue.retain(|item| {
-                    matches!(
-                        item.0.event,
-                        NetworkEvent::ManagerTick
-                            | NetworkEvent::MineHonestBlock
-                            | NetworkEvent::SetNodeReachable { .. }
-                            | NetworkEvent::ForceRestart
-                    )
+                self.queue.retain(|item| match item.0.event {
+                    NetworkEvent::ManagerTick
+                    | NetworkEvent::MineHonestBlock
+                    | NetworkEvent::SetNodeReachable { .. }
+                    | NetworkEvent::ForceRestart => true,
+                    NetworkEvent::DropPeer { peer } => peer.get() >= self.next_peer_id,
+                    NetworkEvent::DialResult { .. }
+                    | NetworkEvent::DeliverToManager { .. }
+                    | NetworkEvent::DeliverToNode { .. } => false,
                 });
             }
             NetworkEvent::ManagerTick => {
@@ -3148,14 +3149,6 @@ impl SimPeerManager {
 impl PeerManager for SimPeerManager {
     fn restart(&mut self, nodes: &[SimNodeConfig]) {
         let anchors = self.inner.block_relay_only_addrs();
-        let encoded = crate::anchors::encode(ADDR_NETWORK, &anchors);
-        let recovered: Vec<_> = crate::anchors::decode(ADDR_NETWORK, &encoded)
-            .expect("saved anchors decode")
-            .into_iter()
-            .map(crate::net::PeerAddress::socket_addr)
-            .collect();
-        assert_eq!(recovered, anchors);
-
         let saved = self.inner.addrman().encode();
         let addrman = crate::addrman::AddrMan::decode(
             ADDR_NETWORK,
@@ -3164,7 +3157,10 @@ impl PeerManager for SimPeerManager {
         )
         .expect("saved address table decodes");
         assert_eq!(addrman.encode(), saved);
-        let config = self.config.clone().with_recovered_anchors(recovered);
+        let config = self
+            .config
+            .clone()
+            .with_recovered_anchors(ADDR_NETWORK, &anchors);
         self.inner = crate::peer_manager::PeerManager::new(config, addrman);
         self.sync.clear();
         self.headers_tip_height = self.connected_height;
@@ -7383,6 +7379,8 @@ mod tests {
             let mut sim = build_peer_manager_sim(184, config, pm, &[honest, staller]);
             let at = super::SimTime::from_millis;
             sim.schedule_restart(at(1_550)).unwrap();
+            sim.schedule_disconnect(at(1_600), super::PeerId::new(1))
+                .unwrap();
             sim.schedule_restart(at(16_500)).unwrap();
             sim.schedule_reachability(at(16_600), staller.addr, false)
                 .unwrap();
@@ -7404,7 +7402,8 @@ mod tests {
             assert!(table.new_len() > 0);
             let saved = table.encode();
 
-            let restarted = sim.run_until(at(1_550), 1).unwrap();
+            let restarted = sim.run_until(at(1_600), 100).unwrap();
+            assert_eq!(restarted.end_time, at(1_550));
             assert_eq!(restarted.connections_closed, before.connections_opened);
             assert_eq!(restarted.best_tip_height, before.best_tip_height);
             assert_eq!(sim.manager().headers_tip_height(), before.best_tip_height);
@@ -7451,25 +7450,35 @@ mod tests {
     }
 
     #[test]
-    fn forced_restart_discards_pending_dials_and_preserves_connect_only() {
+    fn forced_restart_cancels_pending_dials_but_keeps_future_disconnects_in_connect_only() {
         let honest = honest_node(1, 101, 12);
-        let mut config = base_config(vec![honest]);
+        let second = honest_node(2, 102, 12);
+        let mut config = base_config(vec![honest, second]);
         config.latency_min = super::SimDuration::from_millis(100);
         config.latency_max = config.latency_min;
-        let policy = crate::peer_manager::PeerPolicy::connect_only(vec![honest.addr]);
+        let policy = crate::peer_manager::PeerPolicy::connect_only(vec![honest.addr, second.addr]);
         let pm = crate::peer_manager::PeerManagerConfig::new(policy, 30).unwrap();
         let mut sim = build_peer_manager_sim(185, config, pm, &[]);
         let at = super::SimTime::from_millis;
         sim.schedule_restart(at(1_050)).unwrap();
+        sim.schedule_disconnect(at(3_100), super::PeerId::new(1))
+            .unwrap();
+        sim.schedule_disconnect(at(3_200), super::PeerId::new(2))
+            .unwrap();
         sim.run_until(at(1_000), 10).unwrap();
-        assert_eq!(sim.manager().inner().pending_dial_count(), 1);
+        assert_eq!(sim.manager().inner().pending_dial_count(), 2);
         let restarted = sim.run_until(at(1_999), 10).unwrap();
         assert_eq!(restarted.connections_opened, 0);
         assert_eq!(sim.manager().inner().pending_dial_count(), 0);
         let outcome = sim.run_until(at(3_000), 100).unwrap();
-        assert_eq!(outcome.connections_opened, 1);
+        assert_eq!(outcome.connections_opened, 2);
         assert_eq!(outcome.best_tip_height, 12);
         assert!(sim.manager().inner().is_connect_only());
+        let disconnected = sim.run_until(at(3_100), 100).unwrap();
+        assert_eq!(disconnected.connections_closed, 1);
+        let both_disconnected = sim.run_until(at(3_200), 100).unwrap();
+        assert_eq!(both_disconnected.connections_closed, 2);
+        assert!(sim.manager().snapshot().peers.is_empty());
     }
 
     #[test]

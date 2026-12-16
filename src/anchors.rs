@@ -19,7 +19,7 @@ const _: () = assert!(FILE_BYTES_MAX == HEADER_LEN + ANCHORS_MAX * 19 + CHECKSUM
 const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecodeError {
+enum DecodeError {
     TooShort,
     TooLarge,
     BadMagic,
@@ -69,10 +69,22 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(bytes)
 }
 
-pub(crate) fn encode(
+#[cfg(any(test, fuzzing))]
+pub(crate) fn round_trip(
     network: crate::chainparams::Network,
     anchors: &[std::net::SocketAddr],
-) -> Vec<u8> {
+) -> Vec<std::net::SocketAddr> {
+    let encoded = encode(network, anchors);
+    let recovered: Vec<_> = decode(network, &encoded)
+        .expect("saved anchors decode")
+        .into_iter()
+        .map(crate::net::PeerAddress::socket_addr)
+        .collect();
+    assert_eq!(recovered, anchors);
+    recovered
+}
+
+fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]) -> Vec<u8> {
     let mut unique: Vec<std::net::SocketAddr> = Vec::with_capacity(ANCHORS_MAX);
     for &address in anchors {
         if unique.len() == ANCHORS_MAX {
@@ -110,7 +122,7 @@ pub(crate) fn encode(
     out
 }
 
-pub(crate) fn decode(
+fn decode(
     network: crate::chainparams::Network,
     bytes: &[u8],
 ) -> Result<Vec<crate::net::PeerAddress>, DecodeError> {
