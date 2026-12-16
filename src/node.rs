@@ -1374,15 +1374,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     seed.fallback.on_connected();
                 }
 
-                let mapped_as = self.peer_manager.group(address.ip()).asn();
+                let peer = self.peer_manager.peer(peer_id).expect("accepted peer");
+                assert_eq!(peer.role(), role);
+                let asn = peer.group().asn();
                 let rpc_info = crate::rpc::PeerInfo::outbound(
                     peer_id.get(),
                     address,
                     &version,
                     now_secs,
                     session_id,
-                    crate::rpc::ConnectionType::from_peer_role(role),
-                    mapped_as,
+                    crate::rpc::ConnectionType::from(peer),
+                    asn,
                 );
                 let previous_rpc = self.rpc_peers.borrow_mut().insert(peer_id, rpc_info);
                 assert!(previous_rpc.is_none());
@@ -1433,7 +1435,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let now = tokio::time::Instant::now().into_std();
                 self.update_rpc_stats(peer_id, now);
                 self.refresh_metrics(now);
-                let asn = self.peer_manager.group(address.ip()).asn();
                 on_log(&crate::logging::Event::Version {
                     peer: address,
                     role,
@@ -3836,14 +3837,15 @@ mod tests {
                 .any(|a| matches!(a, crate::peer_manager::PeerAction::Disconnect { .. })),
             "unexpected disconnect inserting synthetic peer: {actions:?}"
         );
+        let peer = node.peer_manager.peer(peer_id).unwrap();
         let mut rpc_info = crate::rpc::PeerInfo::outbound(
             peer_id.get(),
             addr,
             &fake_version(),
             now_secs,
             None,
-            crate::rpc::ConnectionType::from_peer_role(role),
-            node.peer_manager.group(addr.ip()).asn(),
+            crate::rpc::ConnectionType::from(peer),
+            peer.group().asn(),
         );
         if matches!(sync, super::PeerSync::Synced(_)) {
             rpc_info.set_synced_headers(node.chain.tip().height());

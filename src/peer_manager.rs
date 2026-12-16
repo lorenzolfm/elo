@@ -79,7 +79,7 @@ impl PeerRole {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum AutomaticRole {
+pub(crate) enum AutomaticRole {
     OutboundFull,
     BlockRelayOnly,
 }
@@ -94,7 +94,7 @@ impl AutomaticRole {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ActiveRole {
+pub(crate) enum ActiveRole {
     Automatic(AutomaticRole),
     Manual,
     NamedManual,
@@ -456,7 +456,7 @@ pub struct ConnectedPeer {
     peer: PeerId,
     addr: std::net::SocketAddr,
     group: crate::netgroup::NetGroup,
-    role: PeerRole,
+    role: ActiveRole,
     connected_at_secs: u64,
     last_block_at_secs: Option<u64>,
     addr_accepted: u64,
@@ -477,6 +477,10 @@ impl ConnectedPeer {
     }
 
     pub const fn role(self) -> PeerRole {
+        self.role.to_peer_role()
+    }
+
+    pub(crate) const fn active_role(self) -> ActiveRole {
         self.role
     }
 
@@ -528,6 +532,7 @@ struct ActivePeer {
 struct TipStaleness {
     last_tip_update_secs: u64,
     next_check_secs: u64,
+    stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -544,7 +549,6 @@ enum ExtraOutboundState {
 struct StaleTipState {
     staleness: Option<TipStaleness>,
     extra: ExtraOutboundState,
-    stale: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -774,7 +778,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     }
 
     pub fn is_stale_tip(&self) -> bool {
-        self.stale_tip.stale
+        self.stale_tip.staleness.is_some_and(|tip| tip.stale)
     }
 
     pub fn needs_automatic_peer(&self) -> bool {
@@ -1033,7 +1037,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             peer,
             addr: active.addr,
             group: active.group,
-            role: active.role.to_peer_role(),
+            role: active.role,
             connected_at_secs: active.connected_at_secs,
             last_block_at_secs: active.last_block_at_secs,
             addr_accepted: active.addr_relay.map_or(0, |relay| relay.accepted),
@@ -1413,8 +1417,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.stale_tip.staleness = Some(TipStaleness {
             last_tip_update_secs: tip_updated,
             next_check_secs,
+            stale: false,
         });
-        self.stale_tip.stale = false;
         if self.stale_tip.extra == ExtraOutboundState::Trying {
             self.stale_tip.extra = ExtraOutboundState::Idle;
             self.trim_pending_role(AutomaticRole::OutboundFull);
@@ -1435,37 +1439,32 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         if can_try_extra {
             self.evict_extra_outbound_if_due(now_secs, actions);
         }
-        let Some(staleness) = self.stale_tip.staleness else {
+        let Some(staleness) = self.stale_tip.staleness.as_mut() else {
             self.stale_tip.staleness = Some(TipStaleness {
                 last_tip_update_secs: now_secs,
                 next_check_secs: now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS),
+                stale: false,
             });
             return;
         };
         let max_next_check = now_secs.saturating_add(STALE_CHECK_INTERVAL_SECS);
         if now_secs < staleness.next_check_secs {
-            self.stale_tip.staleness = Some(TipStaleness {
-                last_tip_update_secs: staleness.last_tip_update_secs.min(now_secs),
-                next_check_secs: staleness.next_check_secs.min(max_next_check),
-            });
+            staleness.last_tip_update_secs = staleness.last_tip_update_secs.min(now_secs);
+            staleness.next_check_secs = staleness.next_check_secs.min(max_next_check);
             return;
         }
-        self.stale_tip.staleness = Some(TipStaleness {
-            last_tip_update_secs: staleness.last_tip_update_secs,
-            next_check_secs: max_next_check,
-        });
+        staleness.next_check_secs = max_next_check;
         let silent_secs = now_secs.saturating_sub(staleness.last_tip_update_secs);
         let tip_age_secs = now_secs.saturating_sub(tip_time_secs);
         let tip_is_old =
             silent_secs >= STALE_CHECK_INTERVAL_SECS && tip_age_secs >= STALE_TIP_AGE_SECS;
         let tip_is_silent = silent_secs >= STALE_TIP_AGE_SECS;
-        let stale = blocks_in_flight == 0 && (tip_is_old || tip_is_silent);
-        self.stale_tip.stale = stale;
+        staleness.stale = blocks_in_flight == 0 && (tip_is_old || tip_is_silent);
         if !can_try_extra {
             assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
             return;
         }
-        if stale {
+        if staleness.stale {
             if self.slot_counts().full_outbound == self.full_slots_limit() {
                 self.stale_tip.extra = ExtraOutboundState::Trying;
                 self.fill_automatic_slots(AutomaticRole::OutboundFull, now_secs, rng, actions);
@@ -1737,8 +1736,6 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
         if let Some(staleness) = self.stale_tip.staleness {
             assert!(staleness.next_check_secs >= staleness.last_tip_update_secs);
-        } else {
-            assert!(!self.stale_tip.stale);
         }
         match self.stale_tip.extra {
             ExtraOutboundState::Idle => {
@@ -3545,6 +3542,10 @@ mod tests {
         );
         assert!(actions.is_empty());
         assert!(!connect_mgr.peer_relays_addrs(super::PeerId::new(1)));
+        assert_eq!(
+            crate::rpc::ConnectionType::from(connect_mgr.peer(super::PeerId::new(1)).unwrap()),
+            crate::rpc::ConnectionType::Manual
+        );
         assert_eq!(connect_mgr.slot_counts().manual, 1);
         actions.clear();
         connect_mgr.handle(
@@ -4450,6 +4451,7 @@ mod tests {
             &mut actions,
         );
         assert!(actions.is_empty());
+        assert!(zero_full.is_stale_tip());
         assert!(!zero_full.is_trying_extra_outbound());
     }
 

@@ -334,18 +334,18 @@ pub enum ConnectionType {
     Manual,
 }
 
-impl ConnectionType {
-    pub fn from_peer_role(role: crate::peer_manager::PeerRole) -> ConnectionType {
-        match role {
-            crate::peer_manager::PeerRole::OutboundFull => ConnectionType::OutboundFullRelay,
-            crate::peer_manager::PeerRole::BlockRelayOnly => ConnectionType::BlockRelayOnly,
-            crate::peer_manager::PeerRole::Manual => ConnectionType::Manual,
-            crate::peer_manager::PeerRole::Feeler => {
-                unreachable!("feeler peers disconnect before rpc registration")
-            }
+impl From<crate::peer_manager::ConnectedPeer> for ConnectionType {
+    fn from(peer: crate::peer_manager::ConnectedPeer) -> Self {
+        use crate::peer_manager::{ActiveRole, AutomaticRole};
+        match peer.active_role() {
+            ActiveRole::Automatic(AutomaticRole::OutboundFull) => Self::OutboundFullRelay,
+            ActiveRole::Automatic(AutomaticRole::BlockRelayOnly) => Self::BlockRelayOnly,
+            ActiveRole::Manual | ActiveRole::NamedManual => Self::Manual,
         }
     }
+}
 
+impl ConnectionType {
     fn as_str(self) -> &'static str {
         match self {
             ConnectionType::BlockRelayOnly => "block-relay-only",
@@ -499,16 +499,15 @@ impl Server {
             warnings.push(crate::json::Value::String(String::from(
                 "No peers connected",
             )));
-        } else {
-            for peer in peers {
-                if let Some(stall) = peer.stall {
-                    warnings.push(crate::json::Value::String(format!(
-                        "Peer {} stalled on {} for {}s",
-                        peer.address,
-                        stall.kind().name(),
-                        stall.elapsed_at(now).as_secs()
-                    )));
-                }
+        }
+        for peer in peers {
+            if let Some(stall) = peer.stall {
+                warnings.push(crate::json::Value::String(format!(
+                    "Peer {} stalled on {} for {}s",
+                    peer.address,
+                    stall.kind().name(),
+                    stall.elapsed_at(now).as_secs()
+                )));
             }
         }
         if (self.stale_tip)() {
@@ -4272,7 +4271,7 @@ mod tests {
             &version,
             1_700_000_000,
             None,
-            super::ConnectionType::from_peer_role(crate::peer_manager::PeerRole::BlockRelayOnly),
+            super::ConnectionType::BlockRelayOnly,
             None,
         );
         peer.update_stats(crate::net::PeerStats {
@@ -4331,7 +4330,7 @@ mod tests {
             &version,
             1_700_000_020,
             Some(session_id),
-            super::ConnectionType::from_peer_role(crate::peer_manager::PeerRole::OutboundFull),
+            super::ConnectionType::OutboundFullRelay,
             std::num::NonZeroU32::new(64512),
         );
         full_relay.update_stats_at(
@@ -4411,7 +4410,7 @@ mod tests {
             &version,
             1_700_000_040,
             None,
-            super::ConnectionType::from_peer_role(crate::peer_manager::PeerRole::Manual),
+            super::ConnectionType::Manual,
             None,
         );
         *peers_cell.borrow_mut() = vec![manual_peer];
