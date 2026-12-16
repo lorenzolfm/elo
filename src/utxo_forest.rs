@@ -825,6 +825,7 @@ pub(crate) struct NurseryBlockUndo {
 }
 
 struct PlannedFlush {
+    #[cfg(any(test, fuzzing))]
     exact_bytes: usize,
     entries: Vec<TableEntry>,
 }
@@ -1205,6 +1206,7 @@ impl Nursery {
                     || current.len() >= entries_max_usize)
             {
                 batches.push(PlannedFlush {
+                    #[cfg(any(test, fuzzing))]
                     exact_bytes: current_bytes,
                     entries: current,
                 });
@@ -1222,6 +1224,7 @@ impl Nursery {
         }
         if !current.is_empty() {
             batches.push(PlannedFlush {
+                #[cfg(any(test, fuzzing))]
                 exact_bytes: current_bytes,
                 entries: current,
             });
@@ -1309,6 +1312,7 @@ impl Nursery {
             assert!(pair[0].outpoint() < pair[1].outpoint());
         }
         Some(PlannedFlush {
+            #[cfg(any(test, fuzzing))]
             exact_bytes: extracted_bytes,
             entries,
         })
@@ -1684,6 +1688,7 @@ pub(crate) enum CompactionMode {
     BottomLevel,
 }
 
+#[cfg(any(test, fuzzing))]
 pub(crate) fn compact_tables(tables: &[&Table], mode: CompactionMode) -> Result<Table, TableError> {
     compact_tables_with_entries_max(tables, mode, TABLE_ENTRIES_MAX)
 }
@@ -1775,6 +1780,7 @@ fn compact_entry_slices_with_entries_max(
     Ok(merged)
 }
 
+#[cfg(any(test, fuzzing))]
 fn compact_tables_with_entries_max(
     tables: &[&Table],
     mode: CompactionMode,
@@ -3442,6 +3448,7 @@ fn read_table_entries_with_blocks<G: GridReader>(
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn read_table_meta_with_blocks<G: GridReader>(
     grid: &G,
     meta: &TableMeta,
@@ -3531,6 +3538,7 @@ fn split_entries_by_target_bytes(
     Ok(output)
 }
 
+#[cfg(any(test, fuzzing))]
 fn split_table_by_target_bytes(
     table: Table,
     target_table_bytes: usize,
@@ -3719,11 +3727,8 @@ impl ForestConfig {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to chainstate in #133")
-)]
 pub(crate) struct FlushReport {
     pub(crate) flushed_entries: usize,
     pub(crate) flushed_nursery_bytes: usize,
@@ -3743,11 +3748,8 @@ pub(crate) struct CompactionReport {
     pub(crate) released_blocks: usize,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Debug)]
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to chainstate in #133")
-)]
 pub(crate) struct CoinForest<S: crate::storage::Storage> {
     grid: crate::grid::Grid<S>,
     nursery: Nursery,
@@ -3756,10 +3758,7 @@ pub(crate) struct CoinForest<S: crate::storage::Storage> {
     config: ForestConfig,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to chainstate in #133")
-)]
+#[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> CoinForest<S> {
     pub(crate) fn open(
         storage: S,
@@ -3793,12 +3792,12 @@ impl<S: crate::storage::Storage> CoinForest<S> {
         &self.grid
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
+    #[cfg(test)]
     pub(crate) fn needs_recovery(&self) -> bool {
         self.grid.needs_recovery()
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
+    #[cfg(test)]
     pub(crate) fn needs_flush(&self) -> bool {
         self.nursery.needs_flush()
     }
