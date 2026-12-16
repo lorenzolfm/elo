@@ -9,7 +9,10 @@ pub(crate) enum Penalty {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Violation {
+pub enum Violation {
+    UnconnectedHeaders,
+    UnsolicitedBlockFlood,
+    OversizedAddrMessage,
     InvalidHeader,
     InvalidBlock,
     MutatedBlock,
@@ -22,7 +25,10 @@ pub(crate) enum Violation {
 impl Violation {
     pub(crate) fn penalty(self) -> Penalty {
         match self {
-            Violation::InvalidHeader
+            Violation::UnconnectedHeaders
+            | Violation::UnsolicitedBlockFlood
+            | Violation::OversizedAddrMessage
+            | Violation::InvalidHeader
             | Violation::InvalidBlock
             | Violation::PreHandshakeMessage
             | Violation::OversizedMessage
@@ -36,7 +42,8 @@ impl Violation {
         match error {
             crate::net::HandshakeError::Transport(error) => Violation::of_transport(*error),
             crate::net::HandshakeError::NetProcessing(
-                crate::net_processing::HandshakeError::TooManyMessages,
+                crate::net_processing::HandshakeError::PreHandshakeMessage
+                | crate::net_processing::HandshakeError::TooManyMessages,
             ) => Some(Violation::PreHandshakeMessage),
             crate::net::HandshakeError::NetProcessing(
                 crate::net_processing::HandshakeError::Version(_)
@@ -59,11 +66,22 @@ impl Violation {
         match error {
             crate::net::RunError::Transport(error) => Violation::of_transport(*error),
             crate::net::RunError::NetProcessing(error) => Violation::of_peer(*error),
+            crate::net::RunError::Addr(error) => Violation::of_addr(*error),
             crate::net::RunError::SendTimeout
             | crate::net::RunError::Io(_)
             | crate::net::RunError::Closed
-            | crate::net::RunError::Addr(_)
+            | crate::net::RunError::Evicted
             | crate::net::RunError::Storage(_) => None,
+        }
+    }
+
+    pub(crate) fn of_addr(error: crate::addr_relay::AddrError) -> Option<Violation> {
+        match error {
+            crate::addr_relay::AddrError::TooMany(_) => Some(Violation::OversizedAddrMessage),
+            crate::addr_relay::AddrError::AddressLength { .. }
+            | crate::addr_relay::AddrError::AddressTooLong(_)
+            | crate::addr_relay::AddrError::Payload(_)
+            | crate::addr_relay::AddrError::TrailingBytes(_) => None,
         }
     }
 
@@ -83,6 +101,12 @@ impl Violation {
 
     fn of_peer(error: crate::net_processing::PeerError) -> Option<Violation> {
         match error {
+            crate::net_processing::PeerError::UnconnectedHeaders => {
+                Some(Violation::UnconnectedHeaders)
+            }
+            crate::net_processing::PeerError::UnsolicitedBlockFlood => {
+                Some(Violation::UnsolicitedBlockFlood)
+            }
             crate::net_processing::PeerError::Headers(crate::protocol::HeadersError::TooMany(
                 _,
             )) => Some(Violation::OversizedHeadersMessage),
@@ -147,7 +171,9 @@ impl Violation {
             | crate::net_processing::PeerError::ChainSyncTimeout
             | crate::net_processing::PeerError::ChainWorkTooLow
             | crate::net_processing::PeerError::SecondLowWorkSync
+            | crate::net_processing::PeerError::TooManyPendingBlockReplies
             | crate::net_processing::PeerError::BlockTimeout
+            | crate::net_processing::PeerError::BlockStallTimeout(_)
             | crate::net_processing::PeerError::LateWtxidRelay
             | crate::net_processing::PeerError::LateSendAddrV2 => None,
         }
@@ -180,15 +206,14 @@ impl Discouraged {
         assert_eq!(self.order.len(), self.members.len());
         assert!(self.order.len() <= DISCOURAGED_MAX);
         let canonical = ip.to_canonical();
-        if !self.members.insert(canonical) {
+        if self.members.contains(&canonical) {
             return;
         }
-        if self.order.len() == DISCOURAGED_MAX
-            && let Some(oldest) = self.order.pop_front()
-        {
-            let removed = self.members.remove(&oldest);
-            assert!(removed);
+        if self.order.len() == DISCOURAGED_MAX {
+            let oldest = self.order.pop_front().expect("full discouraged set");
+            assert!(self.members.remove(&oldest));
         }
+        assert!(self.members.insert(canonical));
         self.order.push_back(canonical);
         assert_eq!(self.order.len(), self.members.len());
         assert!(self.order.len() <= DISCOURAGED_MAX);
@@ -204,6 +229,18 @@ mod tests {
     #[test]
     fn each_violation_but_a_mutated_block_discourages() {
         for (violation, penalty) in [
+            (
+                super::Violation::UnconnectedHeaders,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::UnsolicitedBlockFlood,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
+            (
+                super::Violation::OversizedAddrMessage,
+                super::Penalty::DisconnectAndDiscourage,
+            ),
             (
                 super::Violation::InvalidHeader,
                 super::Penalty::DisconnectAndDiscourage,
@@ -281,15 +318,22 @@ mod tests {
             super::Violation::of_run(&crate::net::RunError::SendTimeout),
             None
         );
+        assert_eq!(
+            super::Violation::of_run(&crate::net::RunError::Evicted),
+            None
+        );
         for error in [
             crate::net_processing::PeerError::Extend(crate::chain::ExtendError::TimeTooNew),
             crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotOnTip),
             crate::net_processing::PeerError::HeadersSync(
                 crate::headerssync::HeadersSyncError::WorkTooLow,
             ),
+            crate::net_processing::PeerError::TooManyPendingBlockReplies,
             crate::net_processing::PeerError::BlockTimeout,
+            crate::net_processing::PeerError::BlockStallTimeout(std::time::Duration::from_secs(2)),
             crate::net_processing::PeerError::HeadersTimeout,
             crate::net_processing::PeerError::HeadersSyncTimeout,
+            crate::net_processing::PeerError::ChainSyncTimeout,
             crate::net_processing::PeerError::PingTimeout,
         ] {
             assert_eq!(
@@ -340,7 +384,27 @@ mod tests {
 
     #[test]
     fn each_violation_comes_from_its_error() {
+        assert_eq!(
+            super::Violation::of_run(&crate::net::RunError::Addr(
+                crate::addr_relay::AddrError::TooMany(1001)
+            )),
+            Some(super::Violation::OversizedAddrMessage)
+        );
+        assert_eq!(
+            super::Violation::of_handshake(&crate::net::HandshakeError::NetProcessing(
+                crate::net_processing::HandshakeError::PreHandshakeMessage
+            )),
+            Some(super::Violation::PreHandshakeMessage)
+        );
         for (error, violation) in [
+            (
+                crate::net_processing::PeerError::UnconnectedHeaders,
+                super::Violation::UnconnectedHeaders,
+            ),
+            (
+                crate::net_processing::PeerError::UnsolicitedBlockFlood,
+                super::Violation::UnsolicitedBlockFlood,
+            ),
             (
                 crate::net_processing::PeerError::Headers(crate::protocol::HeadersError::TooMany(
                     2_001,

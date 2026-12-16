@@ -658,7 +658,7 @@ fn site_drift_checks_detect_stale_claims() {
     assert_ne!(missing_rpc_method, html);
     assert!(check_rpc_parity(&missing_rpc_method, &rpc_rs).is_err());
 
-    let stale_metrics = html.replacen("GET /metrics (22 metrics)", "GET /metrics (17 metrics)", 1);
+    let stale_metrics = html.replacen("GET /metrics (25 metrics)", "GET /metrics (17 metrics)", 1);
     assert_ne!(stale_metrics, html);
     assert!(check_metrics_parity(&stale_metrics, live_count).is_err());
 

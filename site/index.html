@@ -87,7 +87,7 @@
           <figure class="pipeline-figure">
             <svg class="pipeline-svg" viewBox="0 0 540 124" role="img" aria-labelledby="pipeline-title pipeline-desc">
               <title id="pipeline-title">elo sync and validation pipeline</title>
-              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 22 Prometheus metrics.</desc>
+              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 25 Prometheus metrics.</desc>
               <line x1="88" y1="42" x2="132" y2="42" class="pipe-line"/>
               <line x1="216" y1="42" x2="260" y2="42" class="pipe-line"/>
               <line x1="344" y1="42" x2="388" y2="42" class="pipe-line"/>
@@ -121,7 +121,7 @@
               </g>
               <g class="pipe-pill">
                 <rect x="184" y="86" width="166" height="28" rx="5"/>
-                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (22 metrics)</text>
+                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (25 metrics)</text>
               </g>
               <g class="pipe-pill">
                 <rect x="362" y="86" width="170" height="28" rx="5"/>
@@ -185,7 +185,7 @@
           <article class="card">
             <h3>Logfmt stdout &amp; Prometheus metrics</h3>
             <p>
-              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 22 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins and Coin Forest flushes/compactions, peer state, address relay, and per-command P2P traffic.
+              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 25 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins and Coin Forest flushes/compactions, peer state, address relay, and per-command P2P traffic.
             </p>
           </article>
 
@@ -270,12 +270,12 @@
               <h3>Working today</h3>
             </div>
             <ul class="status-list">
-              <li>Single outbound peer over BIP324 v2 encrypted transport with automatic v1 fallback (<code>--v1</code> to force v1), DNS seed discovery (<code>mainnet</code>, <code>testnet4</code>, <code>signet</code>), or explicit peer (<code>regtest</code>)</li>
+              <li>Multi-peer outbound manager (8 full + 2 block-relay-only) over BIP324 v2 encrypted transport with automatic v1 fallback (<code>--v1</code>), DNS/fixed seeds, persistent <code>addrman.dat</code>, and explicit peers (<code>--peer</code> / <code>--connect</code>)</li>
               <li>Header chain sync, two-pass anti-DoS low-work presync/redownload, and branch reorgs</li>
-              <li>Block download (16 in flight), parallel script validation (legacy, P2SH, SegWit v0, Taproot) with <code>--assumevalid</code> and <code>--script-threads</code></li>
-              <li>Crash-safe <code>--datadir</code> storage: headers, raw blocks, undo, mirrored A/B superblock, persistent UTXO Coin Forest (<code>--nursery-bytes</code>), and optional BIP158 compact block filters (<code>--blockfilterindex</code>)</li>
+              <li>Parallel block download across peers (16 in flight per peer), parallel script validation (legacy, P2SH, SegWit v0, Taproot) with <code>--assumevalid</code> and <code>--script-threads</code></li>
+              <li>Crash-safe <code>--datadir</code> storage: headers, raw blocks, undo, mirrored A/B superblock, persistent UTXO Coin Forest (<code>--nursery-bytes</code>), optional BIP158 compact block filters (<code>--blockfilterindex</code>), and optional transaction indexes (<code>--txindex</code>)</li>
               <li>Embedded or custom ASMap (<code>--asmap</code> / <code>--no-asmap</code>) for network-group bucketing</li>
-              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 22 Prometheus metrics</li>
+              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 25 Prometheus metrics</li>
               <li>GHCR images for <code>elo</code> and <code>elo-fuzz</code>, tested against regtest <code>bitcoind</code></li>
             </ul>
           </article>
@@ -298,8 +298,7 @@
               <h3>Not built yet</h3>
             </div>
             <ul class="status-list">
-              <li>Multi-peer outbound connection manager, inbound connections, peer scoring, and parallel block download across peers</li>
-              <li>Peer address manager (<code>addr</code>/<code>addrv2</code>) table persistence and outbound peer selection</li>
+              <li>Inbound P2P listener and inbound peer slot management</li>
               <li>Mempool and unconfirmed transaction relay</li>
               <li>Wiring Utreexo and SwiftSync into the live sync loop</li>
               <li>Wallet or mining RPCs (RPC is read-only chain and network queries plus <code>stop</code>)</li>
@@ -355,7 +354,7 @@ nix flake check</code></pre>
               <div class="code-group">
                 <p class="code-label">Regtest</p>
                 <div class="code-wrap" data-copy-label="Run the daemon (regtest)">
-                  <pre tabindex="0" role="region" aria-label="Run the daemon on regtest command"><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 regtest 127.0.0.1:18444</code></pre>
+                  <pre tabindex="0" role="region" aria-label="Run the daemon on regtest command"><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 --connect 127.0.0.1:18444 regtest</code></pre>
                 </div>
               </div>
             </div>
@@ -369,7 +368,7 @@ nix flake check</code></pre>
             <p class="step-desc">Build and load the rootless OCI image (UID <code>65534</code>) or pull <code>ghcr.io/lorenzolfm/elo:main</code>.</p>
             <div class="code-wrap" data-copy-label="Run the hardened image">
               <pre tabindex="0" role="region" aria-label="Run the hardened container image commands"><code>nix build .#elo-image &amp;&amp; docker load --input result
-docker run --rm --read-only --cap-drop ALL --network host elo:local regtest 127.0.0.1</code></pre>
+docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 127.0.0.1 regtest</code></pre>
             </div>
           </article>
 
@@ -389,10 +388,10 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
         <div class="usage-box">
           <h3>CLI synopsis</h3>
           <div class="code-wrap" data-copy-label="CLI synopsis">
-            <pre tabindex="0" role="region" aria-label="CLI synopsis"><code>elo [--datadir &lt;path&gt;] [--blockfilterindex] [--nursery-bytes &lt;bytes&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid &lt;hash|0&gt;] [--v1] [--script-threads &lt;count&gt;] [--asmap &lt;path&gt; | --no-asmap] &lt;mainnet|testnet4|signet|regtest&gt; [&lt;ip|name&gt;[:port]]</code></pre>
+            <pre tabindex="0" role="region" aria-label="CLI synopsis"><code>elo [--datadir &lt;path&gt;] [--blockfilterindex] [--txindex] [--nursery-bytes &lt;bytes&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid &lt;hash|0&gt;] [--v1] [--script-threads &lt;count&gt;] [--asmap &lt;path&gt; | --no-asmap] [--peer &lt;host[:port]&gt; | --connect &lt;host[:port]&gt;] &lt;mainnet|testnet4|signet|regtest&gt;</code></pre>
           </div>
           <p class="usage-note">
-            IPv6 peers use brackets such as <code>[::1]:8333</code>. <code>regtest</code> has no DNS seeds so it requires a peer; <code>--rpc</code> requires <code>--datadir</code> or <code>--rpc-cookie</code>; <code>--blockfilterindex</code> and <code>--nursery-bytes</code> require <code>--datadir</code>. Run <code>elo --help</code> or <code>elo --version</code> for full usage and version details.
+            IPv6 peers use brackets such as <code>[::1]:8333</code>. <code>regtest</code> has no DNS seeds so it requires <code>--peer</code> or <code>--connect</code>; <code>--rpc</code> requires <code>--datadir</code> or <code>--rpc-cookie</code>; <code>--blockfilterindex</code>, <code>--txindex</code>, and <code>--nursery-bytes</code> require <code>--datadir</code>. Run <code>elo --help</code> or <code>elo --version</code> for full usage and version details.
           </p>
         </div>
 

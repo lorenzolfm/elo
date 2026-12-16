@@ -8,9 +8,24 @@ pub(crate) const SEND_QUEUE_BYTES_MAX: usize = 5_000_000;
 
 pub(crate) const BLOCKS_IN_FLIGHT_MAX: usize = 16;
 
+pub(crate) const BLOCK_DOWNLOAD_WINDOW: usize = 1_024;
+
+pub(crate) const OUT_OF_ORDER_BUFFER_BLOCKS_MAX: usize = BLOCK_DOWNLOAD_WINDOW - 1;
+
+pub(crate) const OUT_OF_ORDER_BUFFER_BYTES_MAX: usize = 64 * 1024 * 1024;
+
 pub(crate) const PENDING_GETDATA_MAX: usize = 1_000;
 
 pub(crate) const ADDR_COUNT_MAX: usize = 1_000;
+
+pub(crate) const UNCONNECTED_HEADERS_MESSAGES_MAX: u8 = 10;
+pub(crate) const UNSOLICITED_BLOCKS_MAX: u8 = 16;
+pub(crate) const UNSOLICITED_BLOCK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+const _: () = assert!(UNCONNECTED_HEADERS_MESSAGES_MAX == 10);
+const _: () = assert!(UNSOLICITED_BLOCKS_MAX == 16);
+const _: () = assert!(UNSOLICITED_BLOCK_INTERVAL.as_secs() == 60);
 
 pub(crate) const INV_COUNT_MAX: usize = 50_000;
 
@@ -66,6 +81,19 @@ const _: () = assert!(BLOCKS_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= PENDING_GETDATA_MAX);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= INV_COUNT_MAX);
 
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW == 1_024);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW >= BLOCKS_IN_FLIGHT_MAX);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW.is_multiple_of(BLOCKS_IN_FLIGHT_MAX));
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BLOCKS_MAX == BLOCK_DOWNLOAD_WINDOW - 1);
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX == 64 * 1024 * 1024);
+const _: () =
+    assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX >= BLOCKS_IN_FLIGHT_MAX * (PAYLOAD_LENGTH_MAX as usize));
+const _: () = assert!(
+    OUT_OF_ORDER_BUFFER_BYTES_MAX
+        >= OUT_OF_ORDER_BUFFER_BLOCKS_MAX * crate::block::BLOCK_HEADER_SIZE
+);
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX <= GLOBAL_MEMORY_BYTES_MAX);
+
 const _: () = assert!(PENDING_GETDATA_MAX == 1_000);
 const _: () = assert!(PENDING_GETDATA_MAX >= 1);
 const _: () = assert!(PENDING_GETDATA_MAX <= INV_COUNT_MAX);
@@ -102,29 +130,15 @@ const _: () = assert!(
 );
 const _: () = assert!(PEER_MEMORY_BYTES_MAX.checked_mul(PEERS_COUNT_MAX).is_some());
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct PeerId(u64);
+pub struct PeerId(u64);
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 impl PeerId {
-    pub(crate) const fn new(id: u64) -> Self {
+    pub const fn new(id: u64) -> Self {
         Self(id)
     }
 
-    pub(crate) const fn get(self) -> u64 {
+    pub const fn get(self) -> u64 {
         self.0
     }
 }
