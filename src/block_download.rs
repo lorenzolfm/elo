@@ -922,11 +922,8 @@ impl BlockDownloader {
         assert!(entry.positions.len() < crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
         let insert_at = entry
             .positions
-            .partition_point(|existing| existing.height() < position.height());
-        assert!(
-            insert_at == entry.positions.len()
-                || entry.positions[insert_at].height() != position.height()
-        );
+            .binary_search_by_key(&position.height(), |existing| existing.height())
+            .expect_err("duplicate in-flight height for peer");
         entry.positions.insert(insert_at, position);
     }
 
@@ -1109,6 +1106,14 @@ impl BlockDownloader {
             window.active_stall = None;
             return;
         }
+        assert!(
+            window.buffered_bytes > OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES
+                || (window.slots.len() == crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
+                    && !window
+                        .slots
+                        .iter()
+                        .any(|slot| matches!(slot, WindowSlot::Unassigned)))
+        );
 
         match window.active_stall {
             Some(stall) => {
@@ -1127,39 +1132,25 @@ impl BlockDownloader {
 
     fn find_blocked_height(&self, connected_height: usize, tip_height: usize) -> Option<usize> {
         assert!(connected_height < tip_height);
-        let window_start = connected_height + 1;
+        let window = self.window.as_ref()?;
+        let base_height = window.base_height.get();
         let window_limit =
             connected_height.saturating_add(crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
 
         if self.is_buffer_full() {
             let scan_end = tip_height.min(window_limit.saturating_add(1));
-            for height in (window_start + 1)..=scan_end {
-                if height > window_limit || !self.is_slot_occupied(connected_height, height) {
-                    assert!(height > window_start);
-                    assert!(height <= tip_height);
-                    return Some(height);
-                }
-            }
-            return None;
+            let blocked = (base_height..=scan_end)
+                .find(|&height| !self.is_slot_occupied(connected_height, height));
+            assert!(blocked.is_none_or(|height| height > base_height && height <= tip_height));
+            return blocked;
         }
 
         if tip_height <= window_limit {
             return None;
         }
 
-        let window = self.window.as_ref()?;
-        if window.slots.len() < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW {
-            return None;
-        }
-        if window
-            .slots
-            .iter()
-            .any(|slot| matches!(slot, WindowSlot::Unassigned))
-        {
-            return None;
-        }
         let blocked = window_limit + 1;
-        assert!(blocked > window_start);
+        assert!(blocked > base_height);
         assert!(blocked <= tip_height);
         Some(blocked)
     }
@@ -2224,5 +2215,216 @@ mod tests {
         assert_eq!(chain.connected_height(), 2);
         assert_eq!(downloader.in_flight_count(), 0);
         assert_eq!(downloader.buffered_count(), 0);
+    }
+
+    fn mine_block_with_exact_bytes(
+        prev: crate::block::BlockHeader,
+        height: usize,
+        target_bytes: usize,
+    ) -> MinedBlock {
+        let height_nz = std::num::NonZeroUsize::new(height).unwrap();
+        let mut script_sig = crate::block::encode_bip34_height(height_nz)
+            .as_slice()
+            .to_vec();
+        script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+
+        let mut prefix = Vec::new();
+        1_i32.encode(&mut prefix);
+        prefix.extend_from_slice(crate::serialize::encode_compact_size(1).as_slice());
+        prefix.extend_from_slice(&[0u8; 32]);
+        u32::MAX.encode(&mut prefix);
+        prefix
+            .extend_from_slice(crate::serialize::encode_compact_size(script_sig.len()).as_slice());
+        prefix.extend_from_slice(&script_sig);
+        u32::MAX.encode(&mut prefix);
+        prefix.extend_from_slice(crate::serialize::encode_compact_size(1).as_slice());
+        0_i64.encode(&mut prefix);
+
+        let fixed_overhead = crate::block::BLOCK_HEADER_SIZE + 1 + prefix.len() + 4;
+        let script_field_bytes = target_bytes.checked_sub(fixed_overhead).unwrap();
+        let script_len = [1_usize, 3, 5]
+            .into_iter()
+            .find_map(|varint_len| {
+                let len = script_field_bytes.checked_sub(varint_len)?;
+                (crate::serialize::encode_compact_size(len).as_slice().len() == varint_len)
+                    .then_some(len)
+            })
+            .unwrap();
+        assert!(script_len >= 1);
+
+        let mut script_pubkey = vec![0x00u8; script_len];
+        script_pubkey[0] = 0x6a;
+
+        let mut coinbase = prefix;
+        coinbase.extend_from_slice(
+            crate::serialize::encode_compact_size(script_pubkey.len()).as_slice(),
+        );
+        coinbase.extend_from_slice(&script_pubkey);
+        0_u32.encode(&mut coinbase);
+
+        let merkle_root = bitcoin_hashes::sha256d::Hash::hash(&coinbase).to_byte_array();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: 4,
+            prev: prev.hash(),
+            merkle_root,
+            time: prev.time + 1,
+            bits: prev.bits,
+            nonce: 0,
+        });
+        let block = MinedBlock {
+            header,
+            coinbase_bytes: coinbase,
+            extra_tx_bytes: Vec::new(),
+        };
+        assert_eq!(
+            crate::block::BLOCK_HEADER_SIZE + encode_block_body(&block).len(),
+            target_bytes
+        );
+        block
+    }
+
+    #[test]
+    fn buffer_high_water_boundary_occupied_tip_and_out_of_order_stall_preservation() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mut mined =
+            mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 16, 0);
+        let chunk_bytes = 990_000_usize;
+        let large_count = 63_usize;
+        for offset in 0..large_count {
+            let prev = mined.last().unwrap().header;
+            mined.push(mine_block_with_exact_bytes(prev, 17 + offset, chunk_bytes));
+        }
+        let remainder_bytes =
+            super::OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES - large_count * chunk_bytes;
+        mined.push(mine_block_with_exact_bytes(
+            mined.last().unwrap().header,
+            80,
+            remainder_bytes,
+        ));
+        mined.push(mine_block_with_exact_bytes(
+            mined.last().unwrap().header,
+            81,
+            200,
+        ));
+        extend_chain(&mut chain, &mined);
+
+        let mut downloader = super::BlockDownloader::new();
+        let t0 = std::time::Instant::now();
+        let p1 = crate::p2p_bounds::PeerId::new(1);
+        let p2 = crate::p2p_bounds::PeerId::new(2);
+        let candidates = [candidate_unknown(1), candidate_unknown(2)];
+
+        let reqs = downloader.assign_blocks(&chain, &candidates, None, t0);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            downloader.peer_in_flight_heights(p1),
+            (1..=16).collect::<Vec<_>>()
+        );
+
+        for _ in 0..4 {
+            let heights = downloader.peer_in_flight_heights(p2);
+            assert_eq!(heights.len(), 16);
+            for height in heights {
+                let blk = checked_block(&chain, height, &mined[height - 1]);
+                assert!(matches!(
+                    downloader.accept_block(&mut chain, p2, blk, t0).unwrap(),
+                    super::AcceptOutcome::Buffered
+                ));
+            }
+            if downloader.buffered_bytes() < super::OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES {
+                let refill = downloader.assign_blocks(&chain, &candidates, None, t0);
+                assert_eq!(refill.len(), 1);
+                assert_eq!(refill[0].peer, p2);
+            }
+        }
+
+        assert_eq!(
+            downloader.buffered_bytes(),
+            super::OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES
+        );
+        assert!(downloader.peer_in_flight_heights(p2).is_empty());
+
+        let at_high_water = downloader.assign_blocks(&chain, &candidates, None, t0);
+        assert_eq!(at_high_water.len(), 1);
+        assert_eq!(at_high_water[0].peer, p2);
+        assert_eq!(downloader.peer_in_flight_heights(p2), vec![81]);
+        assert_eq!(downloader.active_stalling_peer(), None);
+
+        let b81 = checked_block(&chain, 81, &mined[80]);
+        assert!(matches!(
+            downloader.accept_block(&mut chain, p2, b81, t0).unwrap(),
+            super::AcceptOutcome::Buffered
+        ));
+        assert_eq!(
+            downloader.buffered_bytes(),
+            super::OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES + 200
+        );
+
+        let occupied_tip = downloader.assign_blocks(&chain, &candidates, None, t0);
+        assert!(occupied_tip.is_empty());
+        assert_eq!(downloader.active_stalling_peer(), None);
+
+        let extra = mine_regtest_blocks(mined.last().unwrap().header, 82, 2, 0);
+        extend_chain(&mut chain, &extra);
+        let tip_work = chain.tip().work();
+        let c_p1_tip = super::DownloadCandidate {
+            peer: p1,
+            best: Some(crate::net_processing::PeerBest::for_test(tip_work, 83)),
+        };
+        let c_p2_behind = super::DownloadCandidate {
+            peer: p2,
+            best: Some(crate::net_processing::PeerBest::for_test(
+                crate::pow::Work::ZERO,
+                81,
+            )),
+        };
+        let behind_while_full =
+            downloader.assign_blocks(&chain, &[c_p1_tip, c_p2_behind], None, t0);
+        assert!(behind_while_full.is_empty());
+        assert_eq!(downloader.active_stalling_peer(), None);
+
+        let c_p2_tip = super::DownloadCandidate {
+            peer: p2,
+            best: Some(crate::net_processing::PeerBest::for_test(tip_work, 83)),
+        };
+        let stalled = downloader.assign_blocks(&chain, &[c_p1_tip, c_p2_tip], None, t0);
+        assert!(stalled.is_empty());
+        assert_eq!(downloader.active_stalling_peer(), Some(p1));
+        let stall_deadline = t0 + super::BLOCK_STALLING_TIMEOUT_DEFAULT;
+        assert_eq!(downloader.next_wake(), Some(stall_deadline));
+
+        let t1 = t0 + std::time::Duration::from_millis(500);
+        let b2 = checked_block(&chain, 2, &mined[1]);
+        assert!(matches!(
+            downloader.accept_block(&mut chain, p1, b2, t1).unwrap(),
+            super::AcceptOutcome::Buffered
+        ));
+        assert_eq!(downloader.active_stalling_peer(), Some(p1));
+        assert_eq!(downloader.next_wake(), Some(stall_deadline));
+    }
+
+    #[test]
+    fn peer_meeting_tip_work_with_lower_reported_height_is_eligible_beyond_height() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mined = mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 20, 0);
+        extend_chain(&mut chain, &mined);
+
+        let mut downloader = super::BlockDownloader::new();
+        let now = std::time::Instant::now();
+        let p1 = crate::p2p_bounds::PeerId::new(1);
+        let candidate = super::DownloadCandidate {
+            peer: p1,
+            best: Some(crate::net_processing::PeerBest::for_test(
+                chain.tip().work(),
+                5,
+            )),
+        };
+
+        let reqs = downloader.assign_blocks(&chain, &[candidate], None, now);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            downloader.peer_in_flight_heights(p1),
+            (1..=16).collect::<Vec<_>>()
+        );
     }
 }

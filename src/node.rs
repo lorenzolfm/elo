@@ -1909,26 +1909,32 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             if let Some(info) = self.rpc_peers.borrow_mut().get_mut(&entry.peer) {
                 info.set_synced_blocks(height);
             }
-            if notified.insert(entry.peer) && self.connected.contains_key(&entry.peer) {
-                let mut actions = Vec::new();
-                self.peer_manager.handle(
-                    crate::peer_manager::PeerEvent::NewBlock {
-                        peer: entry.peer,
-                        now_secs: peer_manager_secs,
-                    },
-                    &mut self.rng,
-                    &mut actions,
-                );
-                assert!(actions.is_empty());
-            }
+            let peer_address = match self
+                .connected
+                .get(&entry.peer)
+                .map(|session| session.meta.address)
+            {
+                Some(peer_address) => {
+                    if notified.insert(entry.peer) {
+                        let mut actions = Vec::new();
+                        self.peer_manager.handle(
+                            crate::peer_manager::PeerEvent::NewBlock {
+                                peer: entry.peer,
+                                now_secs: peer_manager_secs,
+                            },
+                            &mut self.rng,
+                            &mut actions,
+                        );
+                        assert!(actions.is_empty());
+                    }
+                    peer_address
+                }
+                None => fallback_address,
+            };
             if self
                 .block_throttle
                 .should_emit(height, tip_height, now_tokio)
             {
-                let peer_address = self
-                    .connected
-                    .get(&entry.peer)
-                    .map_or(fallback_address, |session| session.meta.address);
                 on_log(&crate::logging::Event::Block {
                     peer: peer_address,
                     block: &entry.block,
