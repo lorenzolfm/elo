@@ -414,14 +414,18 @@ async fn exchange_once(
 }
 
 async fn write_response(
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
     response: &Response,
     connection: Connection,
 ) -> Result<(), std::io::Error> {
     if response.is_error() {
         assert_eq!(connection, Connection::Close);
     }
-    stream.write_all(&response.bytes(connection)).await?;
+    let (head, body) = response.parts(connection);
+    stream.write_all(&head).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
     if connection == Connection::Close {
         stream.shutdown().await?;
     }
@@ -635,7 +639,7 @@ impl Response {
         }
     }
 
-    fn bytes(&self, connection: Connection) -> Vec<u8> {
+    fn parts(&self, connection: Connection) -> (Vec<u8>, &[u8]) {
         if self.is_error() {
             assert_eq!(connection, Connection::Close);
         }
@@ -650,44 +654,51 @@ impl Response {
                 (
                     "200 OK",
                     format!("Content-Type: {content_type}\r\n"),
-                    body.as_str(),
+                    body.as_bytes(),
                 )
             }
             Response::NoContent => {
-                return format!("HTTP/1.1 204 No Content\r\n{connection}\r\n").into_bytes();
+                return (
+                    format!("HTTP/1.1 204 No Content\r\n{connection}\r\n").into_bytes(),
+                    b"",
+                );
             }
             Response::BadRequest => (
                 "400 Bad Request",
                 String::from("Content-Type: text/plain\r\n"),
-                "bad request\n",
+                b"bad request\n".as_slice(),
             ),
             Response::Unauthorized { authenticate } => {
                 assert!(!authenticate.contains(['\r', '\n']), "{authenticate:?}");
                 (
                     "401 Unauthorized",
                     format!("WWW-Authenticate: {authenticate}\r\n"),
-                    "",
+                    b"".as_slice(),
                 )
             }
-            Response::NotFound => ("404 Not Found", String::new(), ""),
+            Response::NotFound => ("404 Not Found", String::new(), b"".as_slice()),
             Response::MethodNotAllowed { allow } => {
                 assert!(!allow.contains(['\r', '\n']), "{allow:?}");
-                ("405 Method Not Allowed", format!("Allow: {allow}\r\n"), "")
+                (
+                    "405 Method Not Allowed",
+                    format!("Allow: {allow}\r\n"),
+                    b"".as_slice(),
+                )
             }
             Response::PayloadTooLarge => (
                 "413 Payload Too Large",
                 String::from("Content-Type: text/plain\r\n"),
-                "payload too large\n",
+                b"payload too large\n".as_slice(),
             ),
             Response::RequestHeaderFieldsTooLarge => (
                 "431 Request Header Fields Too Large",
                 String::from("Content-Type: text/plain\r\n"),
-                "request headers too large\n",
+                b"request headers too large\n".as_slice(),
             ),
             Response::NotImplemented => (
                 "501 Not Implemented",
                 String::from("Content-Type: text/plain\r\n"),
-                "transfer-encoding is not supported\n",
+                b"transfer-encoding is not supported\n".as_slice(),
             ),
             Response::JsonError { status, body } => {
                 let status_text = match status {
@@ -698,15 +709,23 @@ impl Response {
                 (
                     status_text,
                     String::from("Content-Type: application/json\r\n"),
-                    body.as_str(),
+                    body.as_bytes(),
                 )
             }
         };
-        format!(
-            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n{connection}\r\n{body}",
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n{connection}\r\n",
             body.len()
         )
-        .into_bytes()
+        .into_bytes();
+        (head, body)
+    }
+
+    #[cfg(test)]
+    fn bytes(&self, connection: Connection) -> Vec<u8> {
+        let (mut head, body) = self.parts(connection);
+        head.extend_from_slice(body);
+        head
     }
 }
 
@@ -1842,5 +1861,106 @@ mod tests {
                 super::Failure::Evicted,
             ]
         );
+    }
+
+    #[test]
+    fn write_response_splits_headers_and_body_for_empty_and_large_payloads() {
+        struct RecordingWriter {
+            writes: Vec<Vec<u8>>,
+            shutdowns: usize,
+        }
+
+        impl tokio::io::AsyncWrite for RecordingWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<Result<usize, std::io::Error>> {
+                self.writes.push(buf.to_vec());
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), std::io::Error>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), std::io::Error>> {
+                self.shutdowns += 1;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        block_on(async {
+            for (response, connection, expect_shutdown) in [
+                (super::Response::NoContent, super::Connection::KeepAlive, 0),
+                (
+                    super::Response::Unauthorized {
+                        authenticate: "Basic realm=\"jsonrpc\"",
+                    },
+                    super::Connection::Close,
+                    1,
+                ),
+                (super::Response::NotFound, super::Connection::Close, 1),
+                (
+                    super::Response::MethodNotAllowed { allow: "POST" },
+                    super::Connection::Close,
+                    1,
+                ),
+                (
+                    super::Response::Ok {
+                        content_type: "application/json",
+                        body: String::new(),
+                    },
+                    super::Connection::KeepAlive,
+                    0,
+                ),
+            ] {
+                let (head, body) = response.parts(connection);
+                assert!(body.is_empty());
+                assert_eq!(head, response.bytes(connection));
+
+                let mut writer = RecordingWriter {
+                    writes: Vec::new(),
+                    shutdowns: 0,
+                };
+                super::write_response(&mut writer, &response, connection)
+                    .await
+                    .unwrap();
+                assert_eq!(writer.writes.len(), 1);
+                assert_eq!(writer.writes[0], head);
+                assert_eq!(writer.shutdowns, expect_shutdown);
+            }
+
+            let large_body = "a".repeat(256 * 1024);
+            let large_response = super::Response::Ok {
+                content_type: "application/json",
+                body: large_body.clone(),
+            };
+            let (head, body) = large_response.parts(super::Connection::KeepAlive);
+            assert_eq!(body, large_body.as_bytes());
+            assert!(head.ends_with(b"\r\n\r\n"));
+
+            let mut writer = RecordingWriter {
+                writes: Vec::new(),
+                shutdowns: 0,
+            };
+            super::write_response(&mut writer, &large_response, super::Connection::KeepAlive)
+                .await
+                .unwrap();
+            assert_eq!(writer.writes.len(), 2);
+            assert_eq!(writer.writes[0], head);
+            assert_eq!(writer.writes[1], large_body.as_bytes());
+            assert_eq!(writer.shutdowns, 0);
+
+            let mut combined = writer.writes[0].clone();
+            combined.extend_from_slice(&writer.writes[1]);
+            assert_eq!(combined, large_response.bytes(super::Connection::KeepAlive));
+        });
     }
 }
