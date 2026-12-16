@@ -246,7 +246,7 @@ impl Metrics {
             }
             std::cmp::Ordering::Greater => {
                 let delta = next_height - before_height;
-                assert!(delta <= crate::net_processing::BLOCKS_WINDOW_MAX);
+                assert!(delta <= crate::p2p_bounds::BLOCKS_DOWNLOAD_WINDOW_MAX);
                 assert_eq!(progress.tip(), before.tip());
                 assert_eq!(progress.low_work_download(), before.low_work_download());
                 let delta = u64::try_from(delta).expect("usize fits in u64");
@@ -1429,7 +1429,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let mut over_window_chain = chain_at(0);
         let mut over_window_blocks = Vec::new();
         let mut prev = genesis;
-        for height in 1..=crate::net_processing::BLOCKS_WINDOW_MAX + 1 {
+        for height in 1..=crate::p2p_bounds::BLOCKS_DOWNLOAD_WINDOW_MAX + 1 {
             let block = regtest_block(height, prev, 1, 1);
             prev = block.header;
             over_window_blocks.push(block);

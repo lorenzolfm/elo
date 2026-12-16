@@ -8,6 +8,8 @@ pub(crate) const SEND_QUEUE_BYTES_MAX: usize = 5_000_000;
 
 pub(crate) const BLOCKS_IN_FLIGHT_MAX: usize = 16;
 
+pub(crate) const BLOCKS_DOWNLOAD_WINDOW_MAX: usize = 128;
+
 pub(crate) const PENDING_GETDATA_MAX: usize = 1_000;
 
 pub(crate) const ADDR_COUNT_MAX: usize = 1_000;
@@ -65,6 +67,15 @@ const _: () = assert!(BLOCKS_IN_FLIGHT_MAX == 16);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= PENDING_GETDATA_MAX);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= INV_COUNT_MAX);
+
+const _: () = assert!(BLOCKS_DOWNLOAD_WINDOW_MAX == 128);
+const _: () = assert!(BLOCKS_DOWNLOAD_WINDOW_MAX >= BLOCKS_IN_FLIGHT_MAX);
+const _: () = assert!(BLOCKS_DOWNLOAD_WINDOW_MAX <= PENDING_GETDATA_MAX);
+const _: () = assert!(BLOCKS_DOWNLOAD_WINDOW_MAX <= INV_COUNT_MAX);
+const _: () = assert!(
+    BLOCKS_DOWNLOAD_WINDOW_MAX * size_of::<crate::chain::BlockPosition>()
+        <= GLOBAL_MEMORY_BYTES_MAX
+);
 
 const _: () = assert!(PENDING_GETDATA_MAX == 1_000);
 const _: () = assert!(PENDING_GETDATA_MAX >= 1);

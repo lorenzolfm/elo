@@ -424,7 +424,7 @@ impl PeerInfo {
     fn update_stats_at(&mut self, stats: crate::net::PeerStats, now: std::time::Instant) {
         assert!(stats.bytes_sent >= self.bytes_sent);
         assert!(stats.bytes_recv >= self.bytes_recv);
-        assert!(stats.in_flight.len() <= crate::net_processing::BLOCKS_WINDOW_MAX);
+        assert!(stats.in_flight.len() <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
         self.last_send = stats.last_send;
         self.last_recv = stats.last_recv;
         self.bytes_sent = stats.bytes_sent;
