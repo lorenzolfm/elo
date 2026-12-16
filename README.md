@@ -189,8 +189,8 @@ elo writes one line to stdout for each event, in logfmt. A collector of the log,
 container runtime, reads stdout and adds the time. elo sends nothing to a log server.
 
 ```text
-level=info event=dial destination=127.0.0.1:18444
-level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true
+level=info event=dial destination=127.0.0.1:18444 role=manual
+level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual
 level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
 level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
 level=info event=stop signal=SIGTERM
@@ -199,12 +199,13 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
-| `dial` | `info` | `destination`: elo starts a lookup and dial. When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
-| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` |
+| `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
+| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role`, and `asn` when ASMap maps the peer IP |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
+| `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
@@ -253,6 +254,15 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
+| `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, or `manual`) |
+| `elo_peer_outbound_groups` | gauge | The distinct network groups among automatic outbound peers |
+| `elo_peer_outbound_asns` | gauge | The distinct ASNs mapped by ASMap among automatic outbound peers |
+| `elo_peers_discouraged` | gauge | The distinct peer IP addresses currently discouraged for misbehavior |
+| `elo_peer_connects_total` | counter | The peers that completed handshake, by `role` |
+| `elo_peer_disconnects_total` | counter | The connected peers that disconnected, by `cause` (`remote`, `io`, `protocol`, `misbehavior`, `block_stall`, `stale_tip_eviction`, `feeler_complete`, `policy`, or `storage`) |
+| `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
+| `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
+| `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
 | `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
