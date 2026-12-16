@@ -51,14 +51,36 @@ pub fn load(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
 ) -> Result<Vec<crate::net::PeerAddress>, std::io::Error> {
+    let (anchors, removal) = prepare(dir, network)?;
+    removal.commit()?;
+    Ok(anchors)
+}
+
+#[derive(Default)]
+#[must_use]
+pub struct PendingRemoval(Option<std::path::PathBuf>);
+
+impl PendingRemoval {
+    pub fn commit(self) -> std::io::Result<()> {
+        if let Some(path) = self.0 {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn prepare(
+    dir: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> std::io::Result<(Vec<crate::net::PeerAddress>, PendingRemoval)> {
     let path = dir.join(FILENAME);
     let bytes = match read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
-    std::fs::remove_file(&path)?;
-    Ok(decode(network, &bytes).unwrap_or_default())
+    let anchors = decode(network, &bytes).unwrap_or_default();
+    Ok((anchors, PendingRemoval(Some(path))))
 }
 
 fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
@@ -67,6 +89,21 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
     assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
     Ok(bytes)
+}
+
+#[cfg(any(test, fuzzing))]
+pub(crate) fn round_trip(
+    network: crate::chainparams::Network,
+    anchors: &[std::net::SocketAddr],
+) -> Vec<std::net::SocketAddr> {
+    let encoded = encode(network, anchors);
+    let recovered: Vec<_> = decode(network, &encoded)
+        .expect("saved anchors decode")
+        .into_iter()
+        .map(crate::net::PeerAddress::socket_addr)
+        .collect();
+    assert_eq!(recovered, anchors);
+    recovered
 }
 
 fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]) -> Vec<u8> {

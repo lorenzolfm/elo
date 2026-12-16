@@ -546,7 +546,8 @@ pub fn encode_v2(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
 }
 
 fn read_count(input: &mut &[u8]) -> Result<usize, AddrError> {
-    let count = crate::serialize::read_compact_u64(input).map_err(AddrError::Payload)?;
+    let count = crate::serialize::read_compact_u64(input)
+        .map_err(|error| AddrError::Payload(error.into()))?;
     let count = usize::try_from(count).unwrap_or(usize::MAX);
     crate::p2p_bounds::check_addr_count(count).map_err(|_| AddrError::TooMany(count))?;
     Ok(count)
@@ -590,7 +591,8 @@ pub fn decode_v2(input: &mut &[u8]) -> Result<Vec<WireAddr>, AddrError> {
     let mut addresses = Vec::with_capacity(count);
     for _ in 0..count {
         let time = u32::decode(input).map_err(AddrError::Payload)?;
-        let services = crate::serialize::read_compact_u64(input).map_err(AddrError::Payload)?;
+        let services = crate::serialize::read_compact_u64(input)
+            .map_err(|error| AddrError::Payload(error.into()))?;
         let network = u8::decode(input).map_err(AddrError::Payload)?;
         let length = crate::serialize::read_compact_size(input).map_err(AddrError::Payload)?;
         if length > BIP155_ADDRESS_LENGTH_MAX {

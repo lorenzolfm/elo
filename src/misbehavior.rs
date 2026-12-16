@@ -22,6 +22,24 @@ pub enum Violation {
     OversizedInvMessage,
 }
 
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Violation::UnconnectedHeaders => "unconnected headers",
+            Violation::UnsolicitedBlockFlood => "unsolicited block flood",
+            Violation::OversizedAddrMessage => "oversized addr message",
+            Violation::InvalidHeader => "invalid header",
+            Violation::InvalidBlock => "invalid block",
+            Violation::MutatedBlock => "mutated block",
+            Violation::PreHandshakeMessage => "pre-handshake message",
+            Violation::OversizedMessage => "oversized message",
+            Violation::OversizedHeadersMessage => "oversized headers message",
+            Violation::OversizedInvMessage => "oversized inv message",
+        };
+        f.write_str(text)
+    }
+}
+
 impl Violation {
     pub(crate) fn penalty(self) -> Penalty {
         match self {
@@ -173,6 +191,7 @@ impl Violation {
             | crate::net_processing::PeerError::SecondLowWorkSync
             | crate::net_processing::PeerError::TooManyPendingBlockReplies
             | crate::net_processing::PeerError::BlockTimeout
+            | crate::net_processing::PeerError::BlockStallTimeout(_)
             | crate::net_processing::PeerError::LateWtxidRelay
             | crate::net_processing::PeerError::LateSendAddrV2 => None,
         }
@@ -192,6 +211,15 @@ impl Discouraged {
 
     pub fn contains(&self, ip: std::net::IpAddr) -> bool {
         self.members.contains(&ip.to_canonical())
+    }
+
+    pub fn len(&self) -> usize {
+        assert_eq!(self.order.len(), self.members.len());
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub(crate) fn punish(&mut self, ip: std::net::IpAddr, violation: Option<Violation>) {
@@ -329,6 +357,7 @@ mod tests {
             ),
             crate::net_processing::PeerError::TooManyPendingBlockReplies,
             crate::net_processing::PeerError::BlockTimeout,
+            crate::net_processing::PeerError::BlockStallTimeout(std::time::Duration::from_secs(2)),
             crate::net_processing::PeerError::HeadersTimeout,
             crate::net_processing::PeerError::HeadersSyncTimeout,
             crate::net_processing::PeerError::ChainSyncTimeout,
@@ -460,5 +489,37 @@ mod tests {
             )),
             Some(super::Violation::PreHandshakeMessage)
         );
+    }
+
+    #[test]
+    fn discouraged_len_and_violation_display_are_distinct() {
+        let mut discouraged = super::Discouraged::new();
+        assert!(discouraged.is_empty());
+        assert_eq!(discouraged.len(), 0);
+        discouraged.discourage(ip(1));
+        discouraged.discourage(ip(1));
+        assert!(!discouraged.is_empty());
+        assert_eq!(discouraged.len(), 1);
+        discouraged.discourage(ip(2));
+        assert_eq!(discouraged.len(), 2);
+
+        let all = [
+            super::Violation::UnconnectedHeaders,
+            super::Violation::UnsolicitedBlockFlood,
+            super::Violation::OversizedAddrMessage,
+            super::Violation::InvalidHeader,
+            super::Violation::InvalidBlock,
+            super::Violation::MutatedBlock,
+            super::Violation::PreHandshakeMessage,
+            super::Violation::OversizedMessage,
+            super::Violation::OversizedHeadersMessage,
+            super::Violation::OversizedInvMessage,
+        ];
+        let mut texts = std::collections::BTreeSet::new();
+        for violation in all {
+            let text = violation.to_string();
+            assert!(!text.is_empty());
+            assert!(texts.insert(text));
+        }
     }
 }
