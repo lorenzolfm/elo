@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-pub mod addr_relay;
+mod addr_relay;
 pub mod addrman;
 pub mod anchors;
 pub mod asmap;
 mod bip324;
 mod block;
+mod block_download;
 mod blockfilter;
 pub mod chain;
 pub mod chainparams;

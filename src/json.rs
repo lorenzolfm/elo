@@ -47,6 +47,52 @@ impl Drop for Value {
     }
 }
 
+pub(crate) struct Writer {
+    text: String,
+    bytes_max: usize,
+}
+
+impl Writer {
+    pub(crate) fn new(bytes_max: usize) -> Self {
+        Self {
+            text: String::new(),
+            bytes_max,
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) -> std::fmt::Result {
+        let len = self.text.len();
+        if additional > self.bytes_max - len {
+            return Err(std::fmt::Error);
+        }
+        let capacity = self.text.capacity();
+        if len + additional > capacity {
+            let target = (len + additional)
+                .max(capacity.saturating_mul(2))
+                .min(self.bytes_max);
+            self.text.reserve_exact(target - len);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        assert!(self.text.len() <= self.bytes_max);
+        self.text
+    }
+}
+
+impl std::fmt::Write for Writer {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.reserve(text.len())?;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
 enum WriteFrame<'a> {
     Array {
         items: &'a [Value],
@@ -111,28 +157,28 @@ impl Value {
     }
 
     pub(crate) fn to_json(&self) -> String {
-        let mut out = String::new();
-        self.write_to(&mut out);
-        out
+        let mut out = Writer::new(usize::MAX);
+        self.write_to(&mut out).expect("unlimited JSON output");
+        out.into_string()
     }
 
-    fn write_to(&self, out: &mut String) {
+    pub(crate) fn write_to(&self, out: &mut Writer) -> std::fmt::Result {
         let mut stack: Vec<WriteFrame<'_>> = Vec::new();
         let mut current = Some(self);
         loop {
             if let Some(value) = current.take() {
                 match value {
-                    Value::Null => out.push_str("null"),
-                    Value::Bool(true) => out.push_str("true"),
-                    Value::Bool(false) => out.push_str("false"),
-                    Value::Number(number) => out.push_str(number.as_str()),
-                    Value::String(text) => write_escaped_string(text, out),
+                    Value::Null => out.write_str("null")?,
+                    Value::Bool(true) => out.write_str("true")?,
+                    Value::Bool(false) => out.write_str("false")?,
+                    Value::Number(number) => out.write_str(number.as_str())?,
+                    Value::String(text) => write_escaped_string(text, out)?,
                     Value::Array(items) => {
-                        out.push('[');
+                        out.write_char('[')?;
                         stack.push(WriteFrame::Array { items, next: 0 });
                     }
                     Value::Object(entries) => {
-                        out.push('{');
+                        out.write_char('{')?;
                         stack.push(WriteFrame::Object { entries, next: 0 });
                     }
                 }
@@ -144,54 +190,62 @@ impl Value {
                     WriteFrame::Array { items, next } => {
                         if let Some(item) = items.get(*next) {
                             if *next > 0 {
-                                out.push(',');
+                                out.write_char(',')?;
                             }
                             *next += 1;
                             current = Some(item);
                         } else {
-                            out.push(']');
+                            out.write_char(']')?;
                             stack.pop();
                         }
                     }
                     WriteFrame::Object { entries, next } => {
                         if let Some((key, value)) = entries.get(*next) {
                             if *next > 0 {
-                                out.push(',');
+                                out.write_char(',')?;
                             }
                             *next += 1;
-                            write_escaped_string(key, out);
-                            out.push(':');
+                            write_escaped_string(key, out)?;
+                            out.write_char(':')?;
                             current = Some(value);
                         } else {
-                            out.push('}');
+                            out.write_char('}')?;
                             stack.pop();
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
-fn write_escaped_string(text: &str, out: &mut String) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if u32::from(ch) < 0x20 || ch == '\u{007f}' => {
-                let written = write!(out, "\\u{:04x}", u32::from(ch));
-                assert!(written.is_ok());
-            }
-            ch => out.push(ch),
+fn write_escaped_string(text: &str, out: &mut Writer) -> std::fmt::Result {
+    out.reserve(text.len() + 2)?;
+    out.write_char('"')?;
+    let mut start = 0;
+    for (index, &byte) in text.as_bytes().iter().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' && byte != 0x7f {
+            continue;
         }
+        out.write_str(&text[start..index])?;
+        match byte {
+            b'"' => out.write_str("\\\"")?,
+            b'\\' => out.write_str("\\\\")?,
+            0x08 => out.write_str("\\b")?,
+            0x0c => out.write_str("\\f")?,
+            b'\n' => out.write_str("\\n")?,
+            b'\r' => out.write_str("\\r")?,
+            b'\t' => out.write_str("\\t")?,
+            _ => {
+                write!(out, "\\u{byte:04x}")?;
+            }
+        }
+        start = index + 1;
     }
-    out.push('"');
+    out.write_str(&text[start..])?;
+    out.write_char('"')?;
+    Ok(())
 }
 
 pub(crate) fn parse(input: &[u8]) -> Result<Value, ParseError> {
@@ -749,5 +803,71 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn writer_limits_reservations_and_escaped_output_in_bytes() {
+        use std::fmt::Write;
+
+        let mut writer = super::Writer::new(11);
+        writer.write_str("prefix").unwrap();
+        let capacity = writer.text.capacity();
+        let large = super::Value::String("x".repeat(1024));
+        assert!(large.write_to(&mut writer).is_err());
+        assert_eq!(writer.as_str(), "prefix");
+        assert_eq!(writer.text.capacity(), capacity);
+
+        let escaped = super::Value::String(String::from("é\0"));
+        let mut exact = super::Writer::new(10);
+        escaped.write_to(&mut exact).unwrap();
+        assert_eq!(exact.as_str(), r#""é\u0000""#);
+        assert_eq!(exact.text.capacity(), 10);
+        let mut short = super::Writer::new(9);
+        assert!(escaped.write_to(&mut short).is_err());
+        assert!(short.text.len() <= 9);
+        assert!(short.text.capacity() <= 9);
+    }
+
+    #[test]
+    fn write_escaped_string_handles_controls_utf8_boundaries_and_reserves_capacity() {
+        assert_eq!(super::Value::String(String::new()).to_json(), "\"\"");
+        assert_eq!(
+            super::Value::String(String::from("\"\\")).to_json(),
+            "\"\\\"\\\\\""
+        );
+
+        let mut all_controls = String::new();
+        for code in 0x00_u8..=0x1f_u8 {
+            all_controls.push(char::from(code));
+        }
+        all_controls.push('\u{007f}');
+        let encoded_controls = super::Value::String(all_controls.clone()).to_json();
+        assert_eq!(
+            encoded_controls,
+            "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\
+             \\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\
+             \\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\""
+        );
+        assert_eq!(
+            super::parse(encoded_controls.as_bytes()),
+            Ok(super::Value::String(all_controls))
+        );
+
+        let mixed = String::from("\n \u{00e9}\"\u{20bf}\\\u{1f680}\t\u{007f}\u{1d161}\u{0000}");
+        let encoded_mixed = super::Value::String(mixed.clone()).to_json();
+        assert_eq!(
+            encoded_mixed,
+            "\"\\n \u{00e9}\\\"\u{20bf}\\\\\u{1f680}\\t\\u007f\u{1d161}\\u0000\""
+        );
+        assert_eq!(
+            super::parse(encoded_mixed.as_bytes()),
+            Ok(super::Value::String(mixed))
+        );
+
+        let mut reserved = super::Writer::new(usize::MAX);
+        super::write_escaped_string(&"a".repeat(1024), &mut reserved).unwrap();
+        let reserved = reserved.into_string();
+        assert_eq!(reserved.len(), 1026);
+        assert!(reserved.capacity() >= 1026 && reserved.capacity() < 2048);
     }
 }

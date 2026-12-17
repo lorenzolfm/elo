@@ -8,9 +8,24 @@ pub(crate) const SEND_QUEUE_BYTES_MAX: usize = 5_000_000;
 
 pub(crate) const BLOCKS_IN_FLIGHT_MAX: usize = 16;
 
+pub(crate) const BLOCK_DOWNLOAD_WINDOW: usize = 1_024;
+
+pub(crate) const OUT_OF_ORDER_BUFFER_BLOCKS_MAX: usize = BLOCK_DOWNLOAD_WINDOW - 1;
+
+pub(crate) const OUT_OF_ORDER_BUFFER_BYTES_MAX: usize = 64 * 1024 * 1024;
+
 pub(crate) const PENDING_GETDATA_MAX: usize = 1_000;
 
 pub(crate) const ADDR_COUNT_MAX: usize = 1_000;
+
+pub(crate) const UNCONNECTED_HEADERS_MESSAGES_MAX: u8 = 10;
+pub(crate) const UNSOLICITED_BLOCKS_MAX: u8 = 16;
+pub(crate) const UNSOLICITED_BLOCK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+const _: () = assert!(UNCONNECTED_HEADERS_MESSAGES_MAX == 10);
+const _: () = assert!(UNSOLICITED_BLOCKS_MAX == 16);
+const _: () = assert!(UNSOLICITED_BLOCK_INTERVAL.as_secs() == 60);
 
 pub(crate) const INV_COUNT_MAX: usize = 50_000;
 
@@ -65,6 +80,19 @@ const _: () = assert!(BLOCKS_IN_FLIGHT_MAX == 16);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= PENDING_GETDATA_MAX);
 const _: () = assert!(BLOCKS_IN_FLIGHT_MAX <= INV_COUNT_MAX);
+
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW == 1_024);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW >= BLOCKS_IN_FLIGHT_MAX);
+const _: () = assert!(BLOCK_DOWNLOAD_WINDOW.is_multiple_of(BLOCKS_IN_FLIGHT_MAX));
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BLOCKS_MAX == BLOCK_DOWNLOAD_WINDOW - 1);
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX == 64 * 1024 * 1024);
+const _: () =
+    assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX >= BLOCKS_IN_FLIGHT_MAX * (PAYLOAD_LENGTH_MAX as usize));
+const _: () = assert!(
+    OUT_OF_ORDER_BUFFER_BYTES_MAX
+        >= OUT_OF_ORDER_BUFFER_BLOCKS_MAX * crate::block::BLOCK_HEADER_SIZE
+);
+const _: () = assert!(OUT_OF_ORDER_BUFFER_BYTES_MAX <= GLOBAL_MEMORY_BYTES_MAX);
 
 const _: () = assert!(PENDING_GETDATA_MAX == 1_000);
 const _: () = assert!(PENDING_GETDATA_MAX >= 1);
@@ -184,13 +212,6 @@ impl std::fmt::Display for BoundViolation {
 
 impl std::error::Error for BoundViolation {}
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegisterError {
     AlreadyTracked(PeerId),
@@ -210,13 +231,6 @@ impl std::fmt::Display for RegisterError {
 
 impl std::error::Error for RegisterError {}
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerBoundError {
     UnknownPeer(PeerId),
@@ -234,13 +248,6 @@ impl std::fmt::Display for PeerBoundError {
 
 impl std::error::Error for PeerBoundError {}
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleaseError {
     UnknownPeer(PeerId),
@@ -284,13 +291,6 @@ pub(crate) const fn check_headers_count(count: usize) -> Result<(), BoundViolati
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PeerUsage {
     receive_buffer_bytes: usize,
@@ -299,29 +299,43 @@ pub(crate) struct PeerUsage {
     pending_getdata: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 impl PeerUsage {
     pub(crate) const fn receive_buffer_bytes(self) -> usize {
         assert!(self.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         self.receive_buffer_bytes
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) const fn send_queue_bytes(self) -> usize {
         assert!(self.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
         self.send_queue_bytes
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) const fn blocks_in_flight(self) -> usize {
         assert!(self.blocks_in_flight <= BLOCKS_IN_FLIGHT_MAX);
         self.blocks_in_flight
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) const fn pending_getdata(self) -> usize {
         assert!(self.pending_getdata <= PENDING_GETDATA_MAX);
         self.pending_getdata
@@ -340,26 +354,12 @@ impl PeerUsage {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResourceTracker {
     peers: std::collections::BTreeMap<PeerId, PeerUsage>,
     global_memory_bytes: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 impl ResourceTracker {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -413,6 +413,13 @@ impl ResourceTracker {
         self.peers.get(&peer).copied()
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn peer_count(&self) -> usize {
         assert!(self.peers.len() <= PEERS_COUNT_MAX);
         self.peers.len()
@@ -430,6 +437,13 @@ impl ResourceTracker {
         Err(PeerBoundError::Cut(violation))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     fn check_message_bound(
         &mut self,
         peer: PeerId,
@@ -512,6 +526,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn charge_send_queue(
         &mut self,
         peer: PeerId,
@@ -554,6 +575,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn release_send_queue(
         &mut self,
         peer: PeerId,
@@ -578,6 +606,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn add_blocks_in_flight(
         &mut self,
         peer: PeerId,
@@ -607,6 +642,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn release_blocks_in_flight(
         &mut self,
         peer: PeerId,
@@ -629,6 +671,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn add_pending_getdata(
         &mut self,
         peer: PeerId,
@@ -672,6 +721,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn release_pending_getdata(
         &mut self,
         peer: PeerId,
@@ -697,6 +753,13 @@ impl ResourceTracker {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn check_message_addrs(
         &mut self,
         peer: PeerId,
@@ -705,6 +768,13 @@ impl ResourceTracker {
         self.check_message_bound(peer, check_addr_count(count))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn check_message_inv(
         &mut self,
         peer: PeerId,
@@ -713,6 +783,13 @@ impl ResourceTracker {
         self.check_message_bound(peer, check_inv_count(count))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "wired to peer manager and address relay in follow-up slices of #171"
+        )
+    )]
     pub(crate) fn check_message_headers(
         &mut self,
         peer: PeerId,

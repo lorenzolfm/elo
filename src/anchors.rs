@@ -19,6 +19,13 @@ const _: () = assert!(FILE_BYTES_MAX == HEADER_LEN + ANCHORS_MAX * 19 + CHECKSUM
 const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadOutcome {
+    Loaded,
+    Missing,
+    Corrupt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodeError {
     TooShort,
     TooLarge,
@@ -50,15 +57,54 @@ pub fn save(
 pub fn load(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
-) -> Result<Vec<crate::net::PeerAddress>, std::io::Error> {
+) -> std::io::Result<Vec<crate::net::PeerAddress>> {
+    let (anchors, removal) = prepare(dir, network)?;
+    removal.commit()?;
+    Ok(anchors)
+}
+
+#[derive(Default)]
+#[must_use]
+pub struct PendingRemoval(Removal);
+
+#[derive(Default)]
+enum Removal {
+    #[default]
+    Missing,
+    Loaded(std::path::PathBuf),
+    Corrupt(std::path::PathBuf),
+}
+
+impl PendingRemoval {
+    pub fn commit(self) -> std::io::Result<()> {
+        self.commit_with_outcome().map(|_| ())
+    }
+
+    pub fn commit_with_outcome(self) -> std::io::Result<LoadOutcome> {
+        let (path, outcome) = match self.0 {
+            Removal::Missing => return Ok(LoadOutcome::Missing),
+            Removal::Loaded(path) => (path, LoadOutcome::Loaded),
+            Removal::Corrupt(path) => (path, LoadOutcome::Corrupt),
+        };
+        std::fs::remove_file(path)?;
+        Ok(outcome)
+    }
+}
+
+pub fn prepare(
+    dir: &std::path::Path,
+    network: crate::chainparams::Network,
+) -> std::io::Result<(Vec<crate::net::PeerAddress>, PendingRemoval)> {
     let path = dir.join(FILENAME);
     let bytes = match read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error),
     };
-    std::fs::remove_file(&path)?;
-    Ok(decode(network, &bytes).unwrap_or_default())
+    Ok(match decode(network, &bytes) {
+        Ok(anchors) => (anchors, PendingRemoval(Removal::Loaded(path))),
+        Err(_) => (Vec::new(), PendingRemoval(Removal::Corrupt(path))),
+    })
 }
 
 fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
@@ -67,6 +113,21 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
     assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
     Ok(bytes)
+}
+
+#[cfg(any(test, fuzzing))]
+pub(crate) fn round_trip(
+    network: crate::chainparams::Network,
+    anchors: &[std::net::SocketAddr],
+) -> Vec<std::net::SocketAddr> {
+    let encoded = encode(network, anchors);
+    let recovered: Vec<_> = decode(network, &encoded)
+        .expect("saved anchors decode")
+        .into_iter()
+        .map(crate::net::PeerAddress::socket_addr)
+        .collect();
+    assert_eq!(recovered, anchors);
+    recovered
 }
 
 fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]) -> Vec<u8> {
@@ -378,38 +439,64 @@ mod tests {
 
     #[test]
     fn load_reads_a_saved_file_once_and_treats_a_bad_file_as_empty() {
+        fn load(
+            dir: &std::path::Path,
+            network: crate::chainparams::Network,
+        ) -> (Vec<crate::net::PeerAddress>, super::LoadOutcome) {
+            let (anchors, removal) = super::prepare(dir, network).unwrap();
+            let outcome = removal.commit_with_outcome().unwrap();
+            (anchors, outcome)
+        }
+
         let dir = temp_dir("load");
         let net = crate::chainparams::Network::Regtest;
         let path = dir.join(super::FILENAME);
-        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert_eq!(load(&dir, net), (Vec::new(), super::LoadOutcome::Missing));
 
         let anchors = [v4(10, 18444), v6(2, 18444)];
         super::save(&dir, net, &anchors).unwrap();
         assert!(path.exists());
         assert!(!dir.join(super::FILENAME_TMP).exists());
-        assert_eq!(super::load(&dir, net).unwrap(), peers(&anchors));
+        assert_eq!(
+            load(&dir, net),
+            (peers(&anchors), super::LoadOutcome::Loaded)
+        );
         assert!(!path.exists());
-        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert_eq!(load(&dir, net), (Vec::new(), super::LoadOutcome::Missing));
 
         super::save(&dir, net, &anchors).unwrap();
         assert_eq!(
-            super::load(&dir, crate::chainparams::Network::Testnet4).unwrap(),
-            Vec::new()
+            load(&dir, crate::chainparams::Network::Testnet4),
+            (Vec::new(), super::LoadOutcome::Corrupt)
         );
         assert!(!path.exists());
 
         std::fs::write(&path, b"corrupt").unwrap();
-        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert_eq!(load(&dir, net), (Vec::new(), super::LoadOutcome::Corrupt));
         assert!(!path.exists());
 
         let mut oversized = super::encode(net, &anchors);
         oversized.resize(1 << 20, 0);
         std::fs::write(&path, &oversized).unwrap();
-        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert_eq!(load(&dir, net), (Vec::new(), super::LoadOutcome::Corrupt));
         assert!(!path.exists());
 
         super::save(&dir, net, &[]).unwrap();
-        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert_eq!(load(&dir, net), (Vec::new(), super::LoadOutcome::Loaded));
+
+        super::save(&dir, net, &anchors).unwrap();
+        assert_eq!(super::load(&dir, net).unwrap(), peers(&anchors));
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"corrupt").unwrap();
+        let (empty, removal) = super::prepare(&dir, net).unwrap();
+        assert!(empty.is_empty());
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            removal.commit_with_outcome().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
 
         std::fs::create_dir(&path).unwrap();
         assert!(super::load(&dir, net).is_err());

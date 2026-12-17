@@ -6,7 +6,9 @@ const _: () = assert!(crate::net::DESTINATION_LENGTH_MAX <= VALUE_LENGTH_MAX);
 
 const CUT_MARK: &str = "...";
 
-const FIELDS_COUNT_MAX: usize = 8;
+const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback address";
+
+const FIELDS_COUNT_MAX: usize = 12;
 
 const KEY_LENGTH_MAX: usize = 16;
 
@@ -15,7 +17,9 @@ const ESCAPE_LENGTH_MAX: usize = 6;
 const FIELD_LENGTH_MAX: usize =
     1 + KEY_LENGTH_MAX + 1 + 2 + ESCAPE_LENGTH_MAX * VALUE_LENGTH_MAX + CUT_MARK.len();
 
-const LINE_LENGTH_MAX: usize = FIELDS_COUNT_MAX * FIELD_LENGTH_MAX;
+const PREFIX_LENGTH_MAX: usize = 32;
+
+const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIELD_LENGTH_MAX + 1;
 
 const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
 
@@ -26,6 +30,13 @@ pub enum AsmapSource<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub enum PeerCacheWarning<'a> {
+    AddrManSave(&'a std::io::Error),
+    AddrManReset,
+    AnchorsReset,
+}
+
+#[derive(Clone, Copy)]
 pub enum Event<'a> {
     Asmap {
         source: AsmapSource<'a>,
@@ -33,11 +44,19 @@ pub enum Event<'a> {
     },
     Dial {
         destination: &'a crate::net::Destination,
+        role: Option<crate::peer_manager::PeerRole>,
+        asn: Option<std::num::NonZeroU32>,
         failure: Option<crate::net::DialAttempt<'a>>,
     },
     Version {
         peer: std::net::SocketAddr,
+        role: crate::peer_manager::PeerRole,
+        asn: Option<std::num::NonZeroU32>,
         version: &'a crate::protocol::Version,
+        session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+    },
+    V2Fallback {
+        peer: std::net::SocketAddr,
     },
     Sync {
         peer: std::net::SocketAddr,
@@ -55,12 +74,19 @@ pub enum Event<'a> {
         peer: std::net::SocketAddr,
         stall: crate::net::StallWarning,
     },
+    StaleTip {
+        height: usize,
+        tip_age_secs: u64,
+    },
     Metrics {
         address: std::net::SocketAddr,
     },
     Rpc {
         address: std::net::SocketAddr,
         cookie: &'a std::path::Path,
+    },
+    RpcExposed {
+        address: std::net::SocketAddr,
     },
     RpcFailure {
         kind: crate::rpc::Failure,
@@ -76,6 +102,7 @@ pub enum Event<'a> {
         hash: bitcoin_hashes::sha256d::Hash,
         reason: &'a dyn std::fmt::Display,
     },
+    PeerCache(PeerCacheWarning<'a>),
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -106,16 +133,20 @@ impl Event<'_> {
             Event::Asmap { .. } => "asmap",
             Event::Dial { .. } => "dial",
             Event::Version { .. } => "version",
+            Event::V2Fallback { .. } => "v2_fallback",
             Event::Sync { .. } => "sync",
             Event::Tip { .. } => "tip",
             Event::Block { .. } => "block",
             Event::Stall { .. } => "stall",
+            Event::StaleTip { .. } => "stale_tip",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
+            Event::RpcExposed { .. } => "rpc_exposed",
             Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
             Event::ProofFailed { .. } => "proof_failed",
+            Event::PeerCache(_) => "peer_cache",
             Event::End { .. } => "end",
         }
     }
@@ -132,17 +163,19 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Index { .. }
             | Event::Migrate(_) => Level::Info,
-            Event::Stall { .. }
+            Event::V2Fallback { .. }
+            | Event::Stall { .. }
+            | Event::StaleTip { .. }
+            | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
             | Event::ProofFailed { .. }
+            | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
         }
     }
 
     fn line(&self) -> String {
-        let mut line = Line::default();
-        line.field("level", self.level().name());
-        line.field("event", self.name());
+        let mut line = Line::new(self.level(), self.name());
         match *self {
             Event::Asmap { source, asmap } => {
                 match source {
@@ -154,9 +187,17 @@ impl Event<'_> {
             }
             Event::Dial {
                 destination,
+                role,
+                asn,
                 failure,
             } => {
                 line.field("destination", destination);
+                if let Some(role) = role {
+                    line.field("role", role.name());
+                }
+                if let Some(asn) = asn {
+                    line.field("asn", asn);
+                }
                 if let Some(failure) = failure {
                     line.field("address", failure.address);
                     line.field("attempt", failure.attempt);
@@ -164,14 +205,32 @@ impl Event<'_> {
                     line.field("reason", failure.error);
                 }
             }
-            Event::Version { peer, version } => {
+            Event::Version {
+                peer,
+                role,
+                asn,
+                version,
+                session_id,
+            } => {
                 line.field("peer", peer);
                 line.field("version", version.version());
                 line.field("services", format_args!("{:016x}", version.services()));
                 line.field("user_agent", version.user_agent());
                 line.field("start_height", version.start_height());
                 line.field("relay", version.relay());
+                line.field("role", role.name());
+                if let Some(asn) = asn {
+                    line.field("asn", asn);
+                }
+                match session_id {
+                    Some(session_id) => {
+                        line.field("transport", "v2");
+                        line.field("session_id", SessionIdDisplay(session_id));
+                    }
+                    None => line.field("transport", "v1"),
+                }
             }
+            Event::V2Fallback { peer } => line.field("peer", peer),
             Event::Sync { peer, progress } => {
                 line.field("peer", peer);
                 line.field("phase", progress.phase.name());
@@ -199,10 +258,21 @@ impl Event<'_> {
                 line.field("kind", stall.kind().name());
                 line.field("elapsed_s", stall.elapsed().as_secs());
             }
+            Event::StaleTip {
+                height,
+                tip_age_secs,
+            } => {
+                line.field("height", height);
+                line.field("tip_age_s", tip_age_secs);
+            }
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address, cookie } => {
                 line.field("address", address);
                 line.field("cookie", cookie.display());
+            }
+            Event::RpcExposed { address } => {
+                line.field("address", address);
+                line.field("reason", RPC_EXPOSED_REASON);
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
@@ -270,6 +340,16 @@ impl Event<'_> {
                 line.field("hash", crate::chain::hash_display(hash));
                 line.field("reason", reason);
             }
+            Event::PeerCache(warning) => {
+                let (file, action, reason): (_, _, &dyn std::fmt::Display) = match warning {
+                    PeerCacheWarning::AddrManSave(error) => ("addrman.dat", "save", error),
+                    PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
+                    PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
+                };
+                line.field("file", file);
+                line.field("action", action);
+                line.field("reason", reason);
+            }
             Event::End {
                 destination,
                 reason,
@@ -312,9 +392,7 @@ impl Last<'_> {
     }
 
     fn line(&self) -> String {
-        let mut line = Line::default();
-        line.field("level", self.level().name());
-        line.field("event", self.name());
+        let mut line = Line::new(self.level(), self.name());
         match *self {
             Last::Exit { reason } | Last::Panic { reason } => line.field("reason", reason),
             Last::Stdout { error } => line.field("reason", format_args!("stdout: {error}")),
@@ -342,13 +420,23 @@ impl Level {
     }
 }
 
-#[derive(Default)]
 struct Line {
     text: String,
     fields_count: usize,
 }
 
 impl Line {
+    fn new(level: Level, event: &'static str) -> Self {
+        let mut line = Self {
+            text: String::new(),
+            fields_count: 0,
+        };
+        line.field("level", level.name());
+        line.field("event", event);
+        assert!(line.text.len() <= PREFIX_LENGTH_MAX, "{event}");
+        line
+    }
+
     fn field(&mut self, key: &'static str, value: impl std::fmt::Display) {
         assert!(
             self.fields_count < FIELDS_COUNT_MAX,
@@ -414,6 +502,17 @@ fn quotes(character: char) -> bool {
     match character {
         ' ' | '=' | '"' => true,
         character => character.is_control(),
+    }
+}
+
+struct SessionIdDisplay([u8; crate::bip324::SESSION_ID_LEN]);
+
+impl std::fmt::Display for SessionIdDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
     }
 }
 
@@ -604,6 +703,17 @@ mod tests {
             (
                 super::Event::Dial {
                     destination: &destination,
+                    role: Some(crate::peer_manager::PeerRole::OutboundFull),
+                    asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
+                    failure: None,
+                },
+                "level=info event=dial destination=127.0.0.1:18444 role=outbound_full asn=13335",
+            ),
+            (
+                super::Event::Dial {
+                    destination: &destination,
+                    role: None,
+                    asn: None,
                     failure: None,
                 },
                 "level=info event=dial destination=127.0.0.1:18444",
@@ -611,6 +721,8 @@ mod tests {
             (
                 super::Event::Dial {
                     destination: &destination,
+                    role: Some(crate::peer_manager::PeerRole::Manual),
+                    asn: None,
                     failure: Some(crate::net::DialAttempt {
                         address: PEER,
                         attempt: 1,
@@ -618,16 +730,60 @@ mod tests {
                         error: &crate::net::ConnectError::Timeout,
                     }),
                 },
-                "level=info event=dial destination=127.0.0.1:18444 address=127.0.0.1:18444 \
-                 attempt=1 addresses=3 reason=\"took longer than 5 s\"",
+                "level=info event=dial destination=127.0.0.1:18444 role=manual \
+                 address=127.0.0.1:18444 attempt=1 addresses=3 reason=\"took longer than 5 s\"",
             ),
             (
                 super::Event::Version {
                     peer: PEER,
+                    role: crate::peer_manager::PeerRole::OutboundFull,
+                    asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
                     version: &version,
+                    session_id: None,
                 },
                 "level=info event=version peer=127.0.0.1:18444 version=70016 \
-                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true",
+                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
+                 role=outbound_full asn=13335 transport=v1",
+            ),
+            (
+                super::Event::Version {
+                    peer: PEER,
+                    role: crate::peer_manager::PeerRole::BlockRelayOnly,
+                    asn: None,
+                    version: &version,
+                    session_id: None,
+                },
+                "level=info event=version peer=127.0.0.1:18444 version=70016 \
+                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
+                 role=block_relay_only transport=v1",
+            ),
+            (
+                super::Event::Version {
+                    peer: PEER,
+                    role: crate::peer_manager::PeerRole::OutboundFull,
+                    asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
+                    version: &version,
+                    session_id: Some([
+                        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40,
+                        0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0xff,
+                        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                    ]),
+                },
+                "level=info event=version peer=127.0.0.1:18444 version=70016 \
+                 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true \
+                 role=outbound_full asn=13335 transport=v2 \
+                 session_id=0123456789abcdef102030405060708090a0b0c0d0e0f0ff0011223344556677",
+            ),
+            (
+                super::Event::V2Fallback { peer: PEER },
+                "level=warn event=v2_fallback peer=127.0.0.1:18444",
+            ),
+            (
+                super::Event::StaleTip {
+                    height: 840_000,
+                    tip_age_secs: 2_100,
+                },
+                "level=warn event=stale_tip height=840000 tip_age_s=2100",
             ),
             (
                 super::Event::Sync {
@@ -701,6 +857,18 @@ mod tests {
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
             ),
             (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 8332)),
+                },
+                "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
+            ),
+            (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 18443)),
+                },
+                "level=warn event=rpc_exposed address=[::]:18443 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
+            ),
+            (
                 super::Event::RpcFailure {
                     kind: crate::rpc::Failure::Accept,
                 },
@@ -730,6 +898,16 @@ mod tests {
                     height: 7,
                 },
                 "level=info event=index name=blockfilter height=7",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::AddrManSave(
+                    &std::io::Error::other("disk full"),
+                )),
+                "level=warn event=peer_cache file=addrman.dat action=save reason=\"disk full\"",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::AnchorsReset),
+                "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {
@@ -811,8 +989,8 @@ mod tests {
     #[test]
     fn the_longest_line_is_the_maximum() {
         let value = "\u{1}".repeat(super::VALUE_LENGTH_MAX + 1);
-        let mut line = super::Line::default();
-        for _ in 0..super::FIELDS_COUNT_MAX {
+        let mut line = super::Line::new(super::Level::Error, "abcdefghijklmn");
+        for _ in 2..super::FIELDS_COUNT_MAX {
             line.field("abcdefghijklmnop", &value);
         }
         let line = line.end();
@@ -820,8 +998,11 @@ mod tests {
             "abcdefghijklmnop=\"{}...\"",
             r"\u0001".repeat(super::VALUE_LENGTH_MAX)
         );
-        let fields = vec![field; super::FIELDS_COUNT_MAX];
-        assert_eq!(line, format!("{}\n", fields.join(" ")));
+        let fields = vec![field; super::FIELDS_COUNT_MAX - 2];
+        assert_eq!(
+            line,
+            format!("level=error event=abcdefghijklmn {}\n", fields.join(" "))
+        );
         assert_eq!(line.len(), super::LINE_LENGTH_MAX);
     }
 
@@ -893,6 +1074,8 @@ mod tests {
         ));
         let dial_line = line(super::Event::Dial {
             destination: &destination,
+            role: Some(crate::peer_manager::PeerRole::OutboundFull),
+            asn: Some(std::num::NonZeroU32::new(u32::MAX).unwrap()),
             failure: Some(crate::net::DialAttempt {
                 address: std::net::SocketAddr::from((
                     std::net::Ipv6Addr::new(
