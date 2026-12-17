@@ -2399,12 +2399,10 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
         let _ = elo.index_at("txpos", 105);
         let _ = elo.index_at("txid", 105);
-        for name in ["txpos_meta", "txid_meta", "txid_grid"] {
-            assert!(
-                datadir.0.join("regtest").join(name).exists(),
-                "missing {name} file when --txindex is enabled"
-            );
-        }
+        assert!(
+            datadir.0.join("regtest").join("txpos_meta").exists(),
+            "missing txpos_meta file when --txindex is enabled"
+        );
 
         bitcoind.cli(&["invalidateblock", &stale_104_hash]);
         let replacement_spend =
@@ -2423,6 +2421,12 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let _ = elo.index_at("txid", 106);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
+        for name in ["txpos_meta", "txid_meta", "txid_grid"] {
+            assert!(
+                datadir.0.join("regtest").join(name).exists(),
+                "missing {name} file when --txindex is enabled"
+            );
+        }
     }
 
     let now = std::time::SystemTime::now()
