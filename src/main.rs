@@ -1,3 +1,5 @@
+use elo::config::peer_target;
+
 const USAGE: &str = "usage: elo [OPTIONS] <mainnet|testnet4|signet|regtest>";
 
 const VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
@@ -77,10 +79,11 @@ Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, metrics, rpc,
 rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap, peer, connect).
-Use single-line or multi-line string arrays for peer and connect. Precedence
-from highest to lowest: CLI flags, active network section, global section,
-built-in defaults. An active network section's peer or connect replaces the
-global setting, and CLI --peer or --connect replaces the configuration file.
+Use a single-line or multi-line string array for peer or connect, up to 8
+targets per section. An empty peer array clears inherited targets. A connect
+array must have at least one target. CLI flags override the active network
+section, then global settings, then built-in defaults. Each peer or connect
+setting replaces the entire list and selects the corresponding mode.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -1308,7 +1311,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 AsmapConfig::File(path) => AsmapOption::File(path.into()),
             })
         });
-        config_peers = section.peers.map(|entry| entry.value);
+        config_peers = section.peers.map(|entry| (config, entry));
     }
 
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
@@ -1389,31 +1392,17 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             elo::node::PeerMode::ConnectOnly { peers }
         }
         None => match config_peers {
-            Some(elo::config::PeerConfig::Peer(entries)) => {
-                if entries.len() > elo::peer_manager::MANUAL_PEERS_MAX {
-                    return Err(ParseError::TooManyPeers {
-                        flag: "--peer",
-                        limit: elo::peer_manager::MANUAL_PEERS_MAX,
-                    });
+            Some((config, entry)) => {
+                let mode = entry
+                    .value
+                    .into_mode(network)
+                    .map_err(|err| ParseError::Config(config.error(err.line, err.value)))?;
+                if mode.targets().is_empty() && network == elo::chainparams::Network::Regtest {
+                    return Err(ParseError::Config(
+                        config.error(entry.line, ConfigErrorKind::MissingRegtestPeer),
+                    ));
                 }
-                let raw: Vec<&std::ffi::OsStr> = entries.iter().map(std::ffi::OsStr::new).collect();
-                let manual_peers = parse_peer_targets("--peer", &raw, network)?;
-                if manual_peers.is_empty() && network == elo::chainparams::Network::Regtest {
-                    return Err(ParseError::MissingRegtestPeer);
-                }
-                elo::node::PeerMode::Automatic { manual_peers }
-            }
-            Some(elo::config::PeerConfig::Connect(entries)) => {
-                assert!(!entries.is_empty());
-                if entries.len() > elo::peer_manager::MANUAL_PEERS_MAX {
-                    return Err(ParseError::TooManyPeers {
-                        flag: "--connect",
-                        limit: elo::peer_manager::MANUAL_PEERS_MAX,
-                    });
-                }
-                let raw: Vec<&std::ffi::OsStr> = entries.iter().map(std::ffi::OsStr::new).collect();
-                let peers = parse_peer_targets("--connect", &raw, network)?;
-                elo::node::PeerMode::ConnectOnly { peers }
+                mode
             }
             None => {
                 if network == elo::chainparams::Network::Regtest {
@@ -1449,38 +1438,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         asmap,
         proxy: proxy_config,
     })))
-}
-
-fn peer_target(peer: &str, network: elo::chainparams::Network) -> Option<elo::node::PeerTarget> {
-    let target = if let Some(address) = address(peer, network.default_port()) {
-        let canonical = std::net::SocketAddr::new(address.ip().to_canonical(), address.port());
-        elo::node::PeerTarget::Address(elo::net::PeerAddress::new(canonical)?)
-    } else {
-        let (host, port) = match peer.split_once(':') {
-            Some((host, port)) => (host, port.parse().ok()?),
-            None => (peer, network.default_port()),
-        };
-        if let Some(pubkey) = elo::net::decode_tor_v3_host(host) {
-            elo::node::PeerTarget::Address(elo::net::PeerAddress::from_tor_v3(pubkey, port.get())?)
-        } else {
-            elo::node::PeerTarget::Name {
-                name: elo::net::Name::new(host)?,
-                port,
-            }
-        }
-    };
-    Some(target)
-}
-
-fn address(peer: &str, default_port: std::num::NonZeroU16) -> Option<std::net::SocketAddr> {
-    if let Ok(address) = peer.parse() {
-        return Some(address);
-    }
-    let ip = match peer.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')) {
-        Some(ip) => std::net::IpAddr::V6(ip.parse().ok()?),
-        None => std::net::IpAddr::V4(peer.parse().ok()?),
-    };
-    Some(std::net::SocketAddr::from((ip, default_port.get())))
 }
 
 #[cfg(test)]
@@ -3725,7 +3682,11 @@ peer = []
         .unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "regtest"]),
-            Err(super::ParseError::MissingRegtestPeer)
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(4),
+                kind: elo::config::ConfigErrorKind::MissingRegtestPeer,
+            }))
         );
 
         let autoload_dir = temp_dir("regtest-autoload");
@@ -3761,49 +3722,62 @@ peer = [
         let conf_path = dir.join("elo.toml");
         let conf_str = conf_path.to_str().unwrap();
 
+        use elo::config::ConfigErrorKind;
+        let config_error = |line, kind| {
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(line),
+                kind,
+            }))
+        };
         let nine_peers = (1..=9)
             .map(|i| format!("\"127.0.0.{i}:18444\""))
             .collect::<Vec<_>>()
             .join(", ");
-        std::fs::write(&conf_path, format!("peer = [{nine_peers}]\n")).unwrap();
-        assert_eq!(
-            parse_result(&["--conf", conf_str, "regtest"]),
-            Err(super::ParseError::TooManyPeers {
-                flag: "--peer",
-                limit: elo::peer_manager::MANUAL_PEERS_MAX,
-            })
-        );
-
-        std::fs::write(&conf_path, format!("connect = [{nine_peers}]\n")).unwrap();
-        assert_eq!(
-            parse_result(&["--conf", conf_str, "regtest"]),
-            Err(super::ParseError::TooManyPeers {
-                flag: "--connect",
-                limit: elo::peer_manager::MANUAL_PEERS_MAX,
-            })
-        );
+        for key in ["peer", "connect"] {
+            std::fs::write(&conf_path, format!("{key} = [{nine_peers}]\n")).unwrap();
+            assert_eq!(
+                parse_result(&["--conf", conf_str, "regtest"]),
+                config_error(1, ConfigErrorKind::TooManyPeers(key))
+            );
+        }
 
         std::fs::write(&conf_path, "peer = [\"127.0.0.1:0\"]\n").unwrap();
-        assert_eq!(
-            parse_result(&["--conf", conf_str, "regtest"]),
-            Err(super::ParseError::InvalidPeer {
-                flag: "--peer",
-                value: "127.0.0.1:0".to_owned(),
-            })
-        );
+        for args in [
+            &["--conf", conf_str, "regtest"][..],
+            &["--conf", conf_str, "regtest", "--connect", "127.0.0.1"],
+        ] {
+            assert_eq!(
+                parse_result(args),
+                config_error(
+                    1,
+                    ConfigErrorKind::InvalidPeer {
+                        key: "peer",
+                        value: "127.0.0.1:0".to_owned(),
+                    }
+                )
+            );
+        }
 
         std::fs::write(
             &conf_path,
-            "connect = [\"127.0.0.1:18444\", \"127.0.0.1\"]\n",
+            "connect = [\"127.0.0.1:18444\",\n \"127.0.0.1\"]\n",
         )
         .unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "regtest"]),
-            Err(super::ParseError::DuplicatePeer {
-                flag: "--connect",
-                value: "127.0.0.1".to_owned(),
-            })
+            config_error(
+                2,
+                ConfigErrorKind::DuplicatePeer {
+                    key: "connect",
+                    value: "127.0.0.1".to_owned(),
+                }
+            )
         );
+        let options =
+            parse_options(&["--conf", conf_str, "regtest", "--peer", "localhost"]).unwrap();
+        assert!(!options.peers.is_connect_only());
+        assert_eq!(options.peers.targets().len(), 1);
 
         std::fs::write(&conf_path, "connect = []\n").unwrap();
         assert!(matches!(

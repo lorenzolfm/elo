@@ -137,14 +137,20 @@ multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths, hashes, and addresses that include a host. Use integers
 for `nursery-bytes` and `script-threads`. A port alone and `assumevalid = 0`
-can be integers. Use arrays of strings for `peer` and `connect` (at most 8
-entries, mutually exclusive in the same section). `peer = []` clears inherited
-global peers, while `connect` requires at least one target. An active network
-section's `peer` or `connect` replaces the global setting, and any CLI `--peer`
-or `--connect` replaces the configuration file setting.
+can be integers.
+
+Use either `peer` or `connect` in each section. Each takes an array of up to 8
+distinct targets in the same format as its CLI flag. The loader checks every
+section, including inactive sections. Omitted ports use the network default,
+so a global list can contain a duplicate on one network and be valid on another.
+The active network's list replaces the global list. CLI `--peer` or `--connect`
+replaces the entire configured list and selects the corresponding mode.
+`peer = []` clears inherited targets and restores automatic discovery.
+`connect` requires at least one target and disables automatic discovery.
+
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 Only use trusted data directories because an auto-loaded file can change
-listener addresses and file paths.
+listener addresses, file paths, and outbound peers.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
@@ -187,7 +193,7 @@ addresses, in a random order, and dials them in that order until one takes the
 connect. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-Without `--connect`, elo fills its 8 full outbound and 2 block-relay-only slots
+In automatic mode, elo fills its 8 full outbound and 2 block-relay-only slots
 from its address table (enforcing at most one automatic outbound connection per
 netgroup). It queries DNS seeds
 only when the table has fewer than 1000 addresses or after 60 s with no
@@ -198,7 +204,7 @@ seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
 `--connect` (or `peer` or `connect` in `elo.toml`).
 
-Without `--connect` and with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
+In automatic mode with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the addresses of the connected block-relay-only peers (up to 2) to
 `<path>/<network>/anchors.dat`. On the
 next start, elo reads that file, deletes it, and dials those addresses first
