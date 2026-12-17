@@ -124,8 +124,8 @@ elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-bl
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
-automatically loads `<path>/elo.toml` if present and ignores a missing file;
-pass `--no-conf` to disable automatic loading.
+automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Pass `--no-conf` to disable automatic loading.
 Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
 `v1`, `script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
@@ -150,6 +150,9 @@ replaces the entire configured list and selects the corresponding mode.
 `connect` requires at least one target and disables automatic discovery.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+elo checks for collisions only with a loaded configuration. With `--no-conf`,
+pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
+and deletes it on clean shutdown.
 Only use trusted data directories because an auto-loaded file can change
 listener addresses, file paths, and outbound peers.
 
@@ -171,7 +174,7 @@ existing directory permissions unchanged.
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
-`--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`;
+`--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,

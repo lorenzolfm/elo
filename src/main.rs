@@ -20,6 +20,7 @@ Options:
       Default: <datadir>/elo.toml if present.
   --no-conf
       Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
+      The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
       Store chain state, blocks, undo data, address table, and anchors under <path>/<network>/.
       Default: in-memory only.
@@ -843,6 +844,25 @@ fn take_value<'a>(
     Ok(value.as_os_str())
 }
 
+fn parse_switch(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<bool>,
+    [positive, negative]: [&'static str; 2],
+) -> Result<bool, ParseError> {
+    let enabled = name == positive.as_bytes();
+    let flag = if enabled { positive } else { negative };
+    assert_eq!(name, flag.as_bytes());
+    if inline.is_some() {
+        return Err(ParseError::UnexpectedValue(flag));
+    }
+    match previous {
+        None => Ok(enabled),
+        Some(value) if value == enabled => Err(ParseError::DuplicateFlag(flag)),
+        Some(_) => Err(ParseError::ConflictingFlags(positive, negative)),
+    }
+}
+
 fn parse_path(
     flag: &'static str,
     value: &std::ffi::OsStr,
@@ -1109,81 +1129,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--datadir", inline, args, &mut index)?;
                         datadir = Some(parse_path("--datadir", value)?);
                     }
-                    b"--blockfilterindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--blockfilterindex"));
-                        }
-                        match blockfilterindex {
-                            Some(true) => {
-                                return Err(ParseError::DuplicateFlag("--blockfilterindex"));
-                            }
-                            Some(false) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--blockfilterindex",
-                                    "--no-blockfilterindex",
-                                ));
-                            }
-                            None => {
-                                blockfilterindex = Some(true);
-                            }
-                        }
+                    b"--blockfilterindex" | b"--no-blockfilterindex" => {
+                        blockfilterindex = Some(parse_switch(
+                            name,
+                            inline,
+                            blockfilterindex,
+                            ["--blockfilterindex", "--no-blockfilterindex"],
+                        )?);
                     }
-                    b"--no-blockfilterindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-blockfilterindex"));
-                        }
-                        match blockfilterindex {
-                            Some(false) => {
-                                return Err(ParseError::DuplicateFlag("--no-blockfilterindex"));
-                            }
-                            Some(true) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--blockfilterindex",
-                                    "--no-blockfilterindex",
-                                ));
-                            }
-                            None => {
-                                blockfilterindex = Some(false);
-                            }
-                        }
-                    }
-                    b"--txindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--txindex"));
-                        }
-                        match txindex {
-                            Some(true) => {
-                                return Err(ParseError::DuplicateFlag("--txindex"));
-                            }
-                            Some(false) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--txindex",
-                                    "--no-txindex",
-                                ));
-                            }
-                            None => {
-                                txindex = Some(true);
-                            }
-                        }
-                    }
-                    b"--no-txindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-txindex"));
-                        }
-                        match txindex {
-                            Some(false) => {
-                                return Err(ParseError::DuplicateFlag("--no-txindex"));
-                            }
-                            Some(true) => {
-                                return Err(ParseError::ConflictingFlags(
-                                    "--txindex",
-                                    "--no-txindex",
-                                ));
-                            }
-                            None => {
-                                txindex = Some(false);
-                            }
-                        }
+                    b"--txindex" | b"--no-txindex" => {
+                        txindex = Some(parse_switch(
+                            name,
+                            inline,
+                            txindex,
+                            ["--txindex", "--no-txindex"],
+                        )?);
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -1220,37 +1180,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--assumevalid", inline, args, &mut index)?;
                         assume_valid = Some(parse_assume_valid(value)?);
                     }
-                    b"--v1" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--v1"));
-                        }
-                        match force_v1 {
-                            Some(true) => {
-                                return Err(ParseError::DuplicateFlag("--v1"));
-                            }
-                            Some(false) => {
-                                return Err(ParseError::ConflictingFlags("--v1", "--no-v1"));
-                            }
-                            None => {
-                                force_v1 = Some(true);
-                            }
-                        }
-                    }
-                    b"--no-v1" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--no-v1"));
-                        }
-                        match force_v1 {
-                            Some(false) => {
-                                return Err(ParseError::DuplicateFlag("--no-v1"));
-                            }
-                            Some(true) => {
-                                return Err(ParseError::ConflictingFlags("--v1", "--no-v1"));
-                            }
-                            None => {
-                                force_v1 = Some(false);
-                            }
-                        }
+                    b"--v1" | b"--no-v1" => {
+                        force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
                     }
                     b"--script-threads" => {
                         if script_threads.is_some() {
@@ -1429,11 +1360,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         elo::config::LoadError::Io { path, message } => ParseError::ConfigIo { path, message },
         elo::config::LoadError::Parse(error) => ParseError::Config(error),
     })?;
+
     let mut datadir = datadir.map(|path| (path, OptionSource::Cli));
-    let cli_blockfilterindex = blockfilterindex;
-    let mut blockfilterindex = (cli_blockfilterindex == Some(true)).then_some(OptionSource::Cli);
-    let cli_txindex = txindex;
-    let mut txindex = (cli_txindex == Some(true)).then_some(OptionSource::Cli);
+    let mut blockfilterindex = blockfilterindex.map(|enabled| (enabled, OptionSource::Cli));
+    let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
@@ -1446,18 +1376,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .datadir
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
-        if cli_blockfilterindex.is_none() {
-            blockfilterindex = section
-                .blockfilterindex
-                .filter(|entry| entry.value)
-                .map(|entry| source(entry.line));
-        }
-        if cli_txindex.is_none() {
-            txindex = section
-                .txindex
-                .filter(|entry| entry.value)
-                .map(|entry| source(entry.line));
-        }
+        blockfilterindex = blockfilterindex.or(section
+            .blockfilterindex
+            .map(|entry| (entry.value, source(entry.line))));
+        txindex = txindex.or(section
+            .txindex
+            .map(|entry| (entry.value, source(entry.line))));
         nursery_bytes = nursery_bytes.or(section
             .nursery_bytes
             .map(|entry| (entry.value, source(entry.line))));
@@ -1480,7 +1404,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         });
         config_peers = section.peers.map(|entry| (config, entry));
     }
-    let force_v1 = force_v1.unwrap_or(false);
+
+    let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
+    let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let storage = match datadir {
         Some((datadir, source)) => Some((
@@ -1581,10 +1507,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             }
         },
     };
-    let transport = if force_v1 {
-        elo::net::Transport::V1Only
-    } else {
-        elo::net::Transport::V2FallbackV1
+    let transport = match force_v1 {
+        Some(true) => elo::net::Transport::V1Only,
+        Some(false) | None => elo::net::Transport::V2FallbackV1,
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
     let proxy_config = elo::net::ProxyConfig {
@@ -3804,6 +3729,34 @@ no-asmap = true
         assert_eq!(no_datadir_opts.transport, elo::net::Transport::V2FallbackV1);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn negating_one_index_preserves_the_other_index_and_its_source() {
+        let dir = temp_dir("index-overrides");
+        let path = dir.join("elo.toml");
+        std::fs::write(&path, "txindex = true\n[main]\nblockfilterindex = true\n").unwrap();
+
+        for (flag, blockfilterindex, txindex, key, line) in [
+            ("--no-blockfilterindex", false, true, "txindex", 1),
+            ("--no-txindex", true, false, "blockfilterindex", 3),
+        ] {
+            let options =
+                parse_options(&["--datadir", dir.to_str().unwrap(), "mainnet", flag]).unwrap();
+            let storage = options.storage.unwrap();
+            assert_eq!(storage.blockfilterindex, blockfilterindex);
+            assert_eq!(storage.txindex, txindex);
+            assert_eq!(
+                parse_result(&["--conf", path.to_str().unwrap(), "mainnet", flag]),
+                Err(super::ParseError::Config(elo::config::ConfigError {
+                    path: path.clone(),
+                    line: Some(line),
+                    kind: elo::config::ConfigErrorKind::RequiresDatadir(key),
+                }))
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
