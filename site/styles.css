@@ -795,6 +795,7 @@ h3 code {
   display: flex;
   justify-content: flex-end;
   padding: 0.45rem 0.55rem;
+  background: var(--code-surface);
   background: color-mix(in srgb, var(--code-surface) 50%, var(--code-bg));
   border-bottom: 1px solid var(--code-border);
   border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
@@ -808,10 +809,10 @@ h3 code {
   scrollbar-width: thin;
   font-size: 0.82rem;
   line-height: 1.65;
-  border-radius: var(--radius);
+  border-radius: calc(var(--radius) - 1px);
 }
 
-.code-wrap.has-copy pre {
+.code-wrap > .code-toolbar + pre {
   border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px);
 }
 
