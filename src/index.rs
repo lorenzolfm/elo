@@ -16,6 +16,9 @@ pub enum IndexName {
 impl IndexName {
     pub const COUNT: usize = 3;
 
+    pub const ALL: [IndexName; IndexName::COUNT] =
+        [IndexName::BlockFilter, IndexName::Txpos, IndexName::Txid];
+
     pub const fn name(self) -> &'static str {
         match self {
             IndexName::BlockFilter => "blockfilter",
@@ -225,7 +228,7 @@ impl StoredTransaction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexConfig {
     pub blockfilterindex: bool,
     pub txindex: bool,
@@ -1550,6 +1553,33 @@ impl IndexRunner {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_all_to_height(&mut self, height: usize) {
+        let mut caught_up = [false; IndexName::COUNT];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.run(|progress| {
+                assert!(progress.height <= height);
+                caught_up[progress.name.slot()] = progress.height == height;
+                if caught_up.iter().all(|&ready| ready) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }),
+        )
+        .await
+        .expect("all indexes must reach the requested height");
+        assert!(
+            matches!(
+                result,
+                Err(RunError::Stdout(ref error)) if error.kind() == std::io::ErrorKind::Interrupted
+            ),
+            "{result:?}"
+        );
+        assert!(caught_up.iter().all(|&ready| ready));
+        self.drain().await.unwrap();
     }
 
     pub async fn run(

@@ -2212,10 +2212,41 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
             "--datadir",
             datadir_arg,
             "--blockfilterindex",
+            "--rpc",
+            "127.0.0.1:0",
+            "--metrics",
+            "127.0.0.1:0",
             "--peer",
             &peer,
             "regtest",
         ]);
+        let metrics_event = elo.event("metrics", SYNC_TIMEOUT);
+        let metrics_address: std::net::SocketAddr = metrics_event
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+        let (rpc_addr, _) = rpc_event
+            .strip_prefix("level=info event=rpc address=")
+            .unwrap()
+            .split_once(" cookie=")
+            .unwrap();
+        let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
+        let elo_cli = |args: &[&str]| {
+            let output = cli_command(
+                &[
+                    "-regtest",
+                    &format!("-datadir={}", datadir.0.display()),
+                    &format!("-rpcport={}", rpc_address.port()),
+                ],
+                args,
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+
         let _ = elo.tip_at(bitcoind.peer, 105, hash_105);
         let _ = elo.index_at("blockfilter", 105);
         assert!(datadir.0.join("regtest").join("filter_meta").exists());
@@ -2236,6 +2267,46 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
         let _ = elo.tip_at(bitcoind.peer, 106, hash_106);
         let _ = elo.block_at(bitcoind.peer, 106);
         let _ = elo.index_at("blockfilter", 106);
+
+        let index_info = elo_cli(&["getindexinfo"]);
+        assert!(
+            index_info.contains("\"basic block filter index\""),
+            "{index_info}"
+        );
+        assert!(index_info.contains("\"synced\": true"), "{index_info}");
+        assert!(
+            index_info.contains("\"best_block_height\": 106"),
+            "{index_info}"
+        );
+
+        let body = scrape(metrics_address);
+        for expected in [
+            "elo_index_enabled{name=\"blockfilter\"} 1\n",
+            "elo_index_enabled{name=\"txpos\"} 0\n",
+            "elo_index_enabled{name=\"txid\"} 0\n",
+            "elo_index_height{name=\"blockfilter\"} 106\n",
+            "elo_index_lag_blocks{name=\"blockfilter\"} 0\n",
+        ] {
+            assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
+
+        for height in 0..=106 {
+            let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+            let block_hash = block_hash.trim_end();
+            let expected = bitcoind.cli(&["getblockfilter", block_hash, "basic"]);
+            let actual = elo_cli(&["getblockfilter", block_hash, "basic"]);
+            assert_eq!(
+                string_field(&actual, "filter"),
+                string_field(&expected, "filter"),
+                "live RPC filter mismatch at height {height}"
+            );
+            assert_eq!(
+                string_field(&actual, "header"),
+                string_field(&expected, "header"),
+                "live RPC filter header mismatch at height {height}"
+            );
+        }
+
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
@@ -2390,10 +2461,44 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
             "--datadir",
             datadir_arg,
             "--txindex",
+            "--rpc",
+            "127.0.0.1:0",
+            "--metrics",
+            "127.0.0.1:0",
             "--peer",
             &peer,
             "regtest",
         ]);
+        let metrics_event = elo.event("metrics", SYNC_TIMEOUT);
+        let metrics_address: std::net::SocketAddr = metrics_event
+            .strip_prefix("level=info event=metrics address=")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+        let (rpc_addr, _) = rpc_event
+            .strip_prefix("level=info event=rpc address=")
+            .unwrap()
+            .split_once(" cookie=")
+            .unwrap();
+        let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
+        let elo_rpc = |args: &[&str]| {
+            cli_command(
+                &[
+                    "-regtest",
+                    &format!("-datadir={}", datadir.0.display()),
+                    &format!("-rpcport={}", rpc_address.port()),
+                ],
+                args,
+            )
+        };
+        let elo_cli = |args: &[&str]| {
+            let output = elo_rpc(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+
         let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
         let _ = elo.index_at("txpos", 105);
         let _ = elo.index_at("txid", 105);
@@ -2417,6 +2522,84 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let _ = elo.block_at(bitcoind.peer, 106);
         let _ = elo.index_at("txpos", 106);
         let _ = elo.index_at("txid", 106);
+
+        let index_info = elo_cli(&["getindexinfo"]);
+        assert!(index_info.contains("\"txindex\""), "{index_info}");
+        assert!(index_info.contains("\"synced\": true"), "{index_info}");
+        assert!(
+            index_info.contains("\"best_block_height\": 106"),
+            "{index_info}"
+        );
+
+        let body = scrape(metrics_address);
+        for expected in [
+            "elo_index_enabled{name=\"blockfilter\"} 0\n",
+            "elo_index_enabled{name=\"txpos\"} 1\n",
+            "elo_index_enabled{name=\"txid\"} 1\n",
+            "elo_index_height{name=\"txpos\"} 106\n",
+            "elo_index_height{name=\"txid\"} 106\n",
+            "elo_index_lag_blocks{name=\"txpos\"} 0\n",
+            "elo_index_lag_blocks{name=\"txid\"} 0\n",
+        ] {
+            assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
+
+        assert_eq!(elo_cli(&["getindexinfo", ""]), index_info);
+        let genesis_hash = bitcoind.cli(&["getblockhash", "0"]);
+        let genesis = bitcoind.cli(&["getblock", genesis_hash.trim_end(), "1"]);
+        let genesis_txid = array_string(&genesis, "tx", 0);
+        let excluded = elo_rpc(&["getrawtransaction", genesis_txid]);
+        assert!(!excluded.status.success());
+        assert!(String::from_utf8_lossy(&excluded.stderr).contains("error code: -5"));
+
+        let live_hex = elo_cli(&["getrawtransaction", legacy_txid, "false"]);
+        assert_eq!(
+            live_hex.trim_end(),
+            bitcoind
+                .cli(&["getrawtransaction", legacy_txid, "false"])
+                .trim_end()
+        );
+        let live_json = elo_cli(&["getrawtransaction", legacy_txid, "true"]);
+        assert_eq!(string_field(&live_json, "txid"), legacy_txid);
+        assert_eq!(string_field(&live_json, "blockhash"), block_103_hash);
+        assert!(!live_json.contains("\"in_active_chain\""));
+        let args = ["getrawtransaction", cb1_txid, "true", hash_1.trim_end()];
+        let expected = bitcoind.cli(&args);
+        let actual = elo_cli(&args);
+        for field in [
+            "in_active_chain",
+            "blockhash",
+            "confirmations",
+            "time",
+            "blocktime",
+            "txid",
+            "hash",
+            "version",
+            "size",
+            "vsize",
+            "weight",
+            "locktime",
+            "hex",
+            "coinbase",
+        ] {
+            assert_eq!(
+                raw_field(&actual, field),
+                raw_field(&expected, field),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            array_strings(&actual, "txinwitness"),
+            array_strings(&expected, "txinwitness")
+        );
+        for stale_txid in stale_104_txids.iter().chain(stale_105_txids.iter()) {
+            let out = elo_rpc(&["getrawtransaction", stale_txid, "false"]);
+            assert!(
+                !out.status.success(),
+                "stale tx {stale_txid} should fail live RPC after reorg"
+            );
+        }
+
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
         for name in ["txpos_meta", "txid_meta", "txid_grid"] {

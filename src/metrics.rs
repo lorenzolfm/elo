@@ -97,6 +97,21 @@ const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
     "The blocks waiting on a utreexo proof before they can be verified and connected.",
 );
 
+const INDEX_ENABLED: Definition = Definition::gauge(
+    "elo_index_enabled",
+    "Whether each background index is enabled: 1 when enabled, 0 when disabled.",
+);
+
+const INDEX_HEIGHT: Definition = Definition::gauge(
+    "elo_index_height",
+    "The active tip height of each background index, or 0 when disabled, empty or awaiting rewind.",
+);
+
+const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
+    "elo_index_lag_blocks",
+    "The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.",
+);
+
 const PEER_STATE: Definition = Definition::gauge(
     "elo_peer_state",
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
@@ -201,11 +216,18 @@ const RPC_FAILURES: Definition = Definition::counter(
 );
 
 #[derive(Debug)]
+enum MetricsSource {
+    Local(std::cell::Cell<crate::chain::ActiveIndexHeights>),
+    Handle(tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>),
+}
+
+#[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
-    snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+    source: MetricsSource,
+    indexes: crate::index::IndexConfig,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     peer_transport: std::cell::Cell<Option<PeerTransport>>,
@@ -345,25 +367,54 @@ impl PeerState {
 
 impl Metrics {
     pub fn new(chain: &crate::chain::Chain) -> Metrics {
+        Self::new_with_indexes(chain, crate::index::IndexConfig::default())
+    }
+
+    pub fn new_with_indexes(
+        chain: &crate::chain::Chain,
+        indexes: crate::index::IndexConfig,
+    ) -> Metrics {
         let progress = crate::net_processing::Progress::on_chain(chain);
-        Self::from_progress(progress, None)
+        let heights = if indexes.blockfilterindex || indexes.txindex {
+            chain
+                .view()
+                .index_status()
+                .map(|(_, heights)| heights)
+                .unwrap_or_default()
+        } else {
+            crate::chain::ActiveIndexHeights::default()
+        };
+        Self::from_progress(
+            progress,
+            MetricsSource::Local(std::cell::Cell::new(heights)),
+            indexes,
+        )
     }
 
     pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
+        Self::from_handle_with_indexes(handle, crate::index::IndexConfig::default())
+    }
+
+    pub fn from_handle_with_indexes(
+        handle: &crate::chain::ChainHandle,
+        indexes: crate::index::IndexConfig,
+    ) -> Metrics {
         let snapshot = handle.watch_receiver();
         let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
-        Self::from_progress(progress, Some(snapshot))
+        Self::from_progress(progress, MetricsSource::Handle(snapshot), indexes)
     }
 
     fn from_progress(
         progress: crate::net_processing::Progress,
-        snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+        source: MetricsSource,
+        indexes: crate::index::IndexConfig,
     ) -> Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
-            snapshot,
+            source,
+            indexes,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             peer_transport: std::cell::Cell::new(None),
@@ -448,6 +499,28 @@ impl Metrics {
     pub fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
         let count = u64::try_from(count).expect("usize fits in u64");
         self.utreexo_blocks_waiting_proof.set(count);
+    }
+
+    pub fn set_index_height(&self, name: crate::index::IndexName, height: usize) {
+        let MetricsSource::Local(heights) = &self.source else {
+            return;
+        };
+        let mut active = heights.get();
+        match name {
+            crate::index::IndexName::BlockFilter => {
+                assert!(self.indexes.blockfilterindex);
+                active.blockfilter = Some(height);
+            }
+            crate::index::IndexName::Txpos => {
+                assert!(self.indexes.txindex);
+                active.txpos = Some(height);
+            }
+            crate::index::IndexName::Txid => {
+                assert!(self.indexes.txindex);
+                active.txid = Some(height);
+            }
+        }
+        heights.set(active);
     }
 
     pub fn peer_dial(&self) {
@@ -611,14 +684,18 @@ impl Metrics {
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
         let stored_progress = self.progress.get();
-        let progress = match &self.snapshot {
-            Some(snapshot) => crate::net_processing::Progress::from_snapshot_with_peer(
-                *snapshot.borrow(),
-                stored_progress.low_work_download(),
-                stored_progress.blocks_in_flight(),
-                stored_progress.peer_stall(),
-            ),
-            None => stored_progress,
+        let (progress, heights) = match &self.source {
+            MetricsSource::Handle(receiver) => {
+                let snapshot = *receiver.borrow();
+                let progress = crate::net_processing::Progress::from_snapshot_with_peer(
+                    snapshot,
+                    stored_progress.low_work_download(),
+                    stored_progress.blocks_in_flight(),
+                    stored_progress.peer_stall(),
+                );
+                (progress, snapshot.indexes)
+            }
+            MetricsSource::Local(heights) => (stored_progress, heights.get()),
         };
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
@@ -660,6 +737,29 @@ impl Metrics {
             .sample(forest.compaction_bytes_total);
         text.family(UTREEXO_BLOCKS_WAITING_PROOF)
             .sample(self.utreexo_blocks_waiting_proof.get());
+        let indexes = crate::index::IndexName::ALL.map(|name| {
+            let (enabled, height) = match name {
+                crate::index::IndexName::BlockFilter => {
+                    (self.indexes.blockfilterindex, heights.blockfilter)
+                }
+                crate::index::IndexName::Txpos => (self.indexes.txindex, heights.txpos),
+                crate::index::IndexName::Txid => (self.indexes.txindex, heights.txid),
+            };
+            (name.name(), enabled.then_some(height.unwrap_or(0)))
+        });
+        let mut family = text.family(INDEX_ENABLED);
+        for (name, height) in indexes {
+            family.sample_labelled("name", name, u8::from(height.is_some()));
+        }
+        let mut family = text.family(INDEX_HEIGHT);
+        for (name, height) in indexes {
+            family.sample_labelled("name", name, height.unwrap_or(0));
+        }
+        let mut family = text.family(INDEX_LAG_BLOCKS);
+        for (name, height) in indexes {
+            let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
+            family.sample_labelled("name", name, lag);
+        }
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
         for state in PeerState::ALL {
@@ -1005,6 +1105,21 @@ elo_utxo_compaction_bytes_total 0
 # HELP elo_utreexo_blocks_waiting_proof The blocks waiting on a utreexo proof before they can be verified and connected.
 # TYPE elo_utreexo_blocks_waiting_proof gauge
 elo_utreexo_blocks_waiting_proof 0
+# HELP elo_index_enabled Whether each background index is enabled: 1 when enabled, 0 when disabled.
+# TYPE elo_index_enabled gauge
+elo_index_enabled{name=\"blockfilter\"} 0
+elo_index_enabled{name=\"txpos\"} 0
+elo_index_enabled{name=\"txid\"} 0
+# HELP elo_index_height The active tip height of each background index, or 0 when disabled, empty or awaiting rewind.
+# TYPE elo_index_height gauge
+elo_index_height{name=\"blockfilter\"} 0
+elo_index_height{name=\"txpos\"} 0
+elo_index_height{name=\"txid\"} 0
+# HELP elo_index_lag_blocks The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.
+# TYPE elo_index_lag_blocks gauge
+elo_index_lag_blocks{name=\"blockfilter\"} 0
+elo_index_lag_blocks{name=\"txpos\"} 0
+elo_index_lag_blocks{name=\"txid\"} 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
@@ -2345,5 +2460,189 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         ] {
             assert!(text.contains(expected), "missing {expected} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn index_metrics_default_to_disabled_and_zero() {
+        let chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
+        let text = metrics.text();
+        assert!(text.len() <= super::BODY_LENGTH_MAX);
+        for expected in [
+            "elo_index_enabled{name=\"blockfilter\"} 0\n",
+            "elo_index_enabled{name=\"txpos\"} 0\n",
+            "elo_index_enabled{name=\"txid\"} 0\n",
+            "elo_index_height{name=\"blockfilter\"} 0\n",
+            "elo_index_height{name=\"txpos\"} 0\n",
+            "elo_index_height{name=\"txid\"} 0\n",
+            "elo_index_lag_blocks{name=\"blockfilter\"} 0\n",
+            "elo_index_lag_blocks{name=\"txpos\"} 0\n",
+            "elo_index_lag_blocks{name=\"txid\"} 0\n",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn index_metrics_initialize_from_chain_and_track_lag_across_updates() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let dir = std::env::temp_dir().join(format!(
+            "elo-metrics-index-{}-{}",
+            std::process::id(),
+            crate::net::clock()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = crate::net::clock();
+        let mut chain = crate::chain::Chain::open(
+            regtest,
+            &dir,
+            now,
+            regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+
+        let genesis = regtest.genesis();
+        let mut prev = genesis;
+        for height in 1..=2usize {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x00);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: *coinbase.txid().as_byte_array(),
+                time: prev.time + 1,
+                bits: genesis.bits,
+                nonce: 0,
+            });
+            let block = crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            };
+            chain
+                .extend(crate::fixtures::headers_batch(&[header]), now)
+                .unwrap();
+            let pos = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(&block, &mut raw);
+            let checked = crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap();
+            chain.connect_blocks(&checked, &[]).unwrap();
+            prev = header;
+        }
+
+        let only_filter = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: false,
+        };
+        let metrics = super::Metrics::new_with_indexes(&chain, only_filter);
+        let initial = metrics.text();
+        for expected in [
+            "elo_index_enabled{name=\"blockfilter\"} 1\n",
+            "elo_index_enabled{name=\"txpos\"} 0\n",
+            "elo_index_enabled{name=\"txid\"} 0\n",
+            "elo_index_height{name=\"blockfilter\"} 0\n",
+            "elo_index_lag_blocks{name=\"blockfilter\"} 2\n",
+            "elo_index_lag_blocks{name=\"txpos\"} 0\n",
+            "elo_index_lag_blocks{name=\"txid\"} 0\n",
+        ] {
+            assert!(
+                initial.contains(expected),
+                "missing {expected} in:\n{initial}"
+            );
+        }
+
+        metrics.set_index_height(crate::index::IndexName::BlockFilter, 2);
+        let caught_up = metrics.text();
+        assert!(
+            caught_up.contains("elo_index_height{name=\"blockfilter\"} 2\n"),
+            "{caught_up}"
+        );
+        assert!(
+            caught_up.contains("elo_index_lag_blocks{name=\"blockfilter\"} 0\n"),
+            "{caught_up}"
+        );
+
+        metrics.set_index_height(crate::index::IndexName::BlockFilter, 5);
+        let ahead = metrics.text();
+        assert!(
+            ahead.contains("elo_index_lag_blocks{name=\"blockfilter\"} 0\n"),
+            "{ahead}"
+        );
+
+        let all_enabled = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: true,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut runner = crate::index::IndexRunner::open(chain.view(), all_enabled).unwrap();
+            runner.run_all_to_height(2).await;
+        });
+
+        let reopened_metrics = super::Metrics::new_with_indexes(&chain, all_enabled);
+        let synced = reopened_metrics.text();
+        for expected in [
+            "elo_index_enabled{name=\"blockfilter\"} 1\n",
+            "elo_index_enabled{name=\"txpos\"} 1\n",
+            "elo_index_enabled{name=\"txid\"} 1\n",
+            "elo_index_height{name=\"blockfilter\"} 2\n",
+            "elo_index_height{name=\"txpos\"} 2\n",
+            "elo_index_height{name=\"txid\"} 2\n",
+            "elo_index_lag_blocks{name=\"blockfilter\"} 0\n",
+            "elo_index_lag_blocks{name=\"txpos\"} 0\n",
+            "elo_index_lag_blocks{name=\"txid\"} 0\n",
+        ] {
+            assert!(
+                synced.contains(expected),
+                "missing {expected} in:\n{synced}"
+            );
+        }
+
+        let only_tx = crate::index::IndexConfig {
+            blockfilterindex: false,
+            txindex: true,
+        };
+        for (config, filter_height, tx_height) in [(only_filter, 2, 0), (only_tx, 0, 2)] {
+            let text = super::Metrics::new_with_indexes(&chain, config).text();
+            for (name, height) in [
+                ("blockfilter", filter_height),
+                ("txpos", tx_height),
+                ("txid", tx_height),
+            ] {
+                let expected = format!("elo_index_height{{name=\"{name}\"}} {height}\n");
+                assert!(text.contains(&expected), "missing {expected} in:\n{text}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
