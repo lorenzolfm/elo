@@ -4392,8 +4392,10 @@ impl<S: crate::storage::Storage> CoinForest<S> {
                         .drain(source_range.clone());
                 }
             }
-            std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
-                .splice(effective_dest_range.clone(), new_dest_metas);
+            if !effective_dest_range.is_empty() || !new_dest_metas.is_empty() {
+                std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
+                    .splice(effective_dest_range.clone(), new_dest_metas);
+            }
             for pair in next_manifest.levels[dest_level].windows(2) {
                 assert!(pair[0].max_key < pair[1].min_key);
             }
@@ -5802,8 +5804,10 @@ impl ExternalCoinForest {
                         .drain(source_range.clone());
                 }
             }
-            std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
-                .splice(effective_dest_range.clone(), new_dest_metas);
+            if !effective_dest_range.is_empty() || !new_dest_metas.is_empty() {
+                std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
+                    .splice(effective_dest_range.clone(), new_dest_metas);
+            }
             for pair in next_manifest.levels[dest_level].windows(2) {
                 assert!(pair[0].max_key < pair[1].min_key);
             }
@@ -12349,11 +12353,17 @@ mod tests {
             let _ = forest.finish_flush(prep);
             assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
             assert_unique_refs(&forest.manifest);
-            while let Some(prep_compact) = forest.prepare_compact_step(&mut storage).unwrap() {
+            let mut compacted_all = false;
+            for _ in 0..64 {
+                let Some(prep_compact) = forest.prepare_compact_step(&mut storage).unwrap() else {
+                    compacted_all = true;
+                    break;
+                };
                 let _ = forest.finish_compact_step(prep_compact);
                 assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
                 assert_unique_refs(&forest.manifest);
             }
+            assert!(compacted_all);
         }
         assert!(!forest.manifest.levels[0].is_empty());
         assert!(!forest.manifest.levels[1].is_empty());
@@ -12404,7 +12414,10 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
         assert_unique_refs(&forest.manifest);
 
-        while forest.manifest.levels[0].len() <= cfg.l0_tables_max {
+        for _ in 0..=cfg.l0_tables_max {
+            if forest.manifest.levels[0].len() > cfg.l0_tables_max {
+                break;
+            }
             let _ = forest.nursery_mut().apply_block(super::BlockChanges {
                 created: vec![(
                     make_outpoint(next_tag, 0),
@@ -12422,6 +12435,7 @@ mod tests {
             assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
             assert_unique_refs(&forest.manifest);
         }
+        assert!(forest.manifest.levels[0].len() > cfg.l0_tables_max);
 
         let levels_before_compact: Vec<_> = forest
             .manifest
@@ -12571,5 +12585,273 @@ mod tests {
         let report = coin_forest.compact_step().unwrap();
         assert!(report.compacted);
         assert_unique_refs(coin_forest.manifest());
+
+        let mut sorted_ops: Vec<_> = (0..64u64)
+            .map(|tag| make_outpoint(200_000 + tag, 0))
+            .collect();
+        sorted_ops.sort();
+        let partial_cfg = super::ForestConfig {
+            nursery_bytes_budget: 512,
+            flush_bytes_max: 4_096,
+            compaction_bytes_max: 64 * 1024,
+            target_table_bytes: 120,
+            l0_tables_max: 2,
+            l1_bytes_max: 250,
+            level_size_multiplier: 2,
+        };
+        let mut partial_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut partial_forest =
+            super::ExternalCoinForest::new_empty(file, 2048, partial_cfg).unwrap();
+        for batch in 0..3usize {
+            let base = batch * 10;
+            let created: Vec<_> = (0..3usize)
+                .map(|offset| {
+                    let index = base + offset;
+                    (
+                        sorted_ops[index],
+                        make_coin(
+                            6_000 + i64::try_from(index).unwrap(),
+                            vec![0x51; 20],
+                            1 + u32::try_from(batch).unwrap(),
+                            false,
+                            u64::try_from(index).unwrap(),
+                        ),
+                    )
+                })
+                .collect();
+            let _ = partial_forest
+                .nursery_mut()
+                .apply_block(super::BlockChanges {
+                    created,
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prep = partial_forest
+                .prepare_flush_all(&mut partial_storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = partial_forest.finish_flush(prep);
+        }
+        let prep_l0_to_l1 = partial_forest
+            .prepare_compact_step(&mut partial_storage)
+            .unwrap()
+            .unwrap();
+        let _ = partial_forest.finish_compact_step(prep_l0_to_l1);
+        assert!(partial_forest.manifest.levels[1].len() >= 3);
+
+        let levels_before_l1_to_l2: Vec<_> = partial_forest
+            .manifest
+            .levels
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let prep_l1_to_l2 = partial_forest
+            .prepare_compact_step(&mut partial_storage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep_l1_to_l2.report.source_level, 1);
+        assert_eq!(prep_l1_to_l2.report.dest_level, 2);
+        let mut shared_src_tables = 0usize;
+        for table_after in prep_l1_to_l2.next_manifest.levels[1].iter() {
+            let table_before = levels_before_l1_to_l2[1]
+                .iter()
+                .find(|t| t.id() == table_after.id())
+                .unwrap();
+            assert!(std::sync::Arc::ptr_eq(table_before, table_after));
+            shared_src_tables += 1;
+        }
+        assert!(shared_src_tables >= 2);
+        let _ = partial_forest.finish_compact_step(prep_l1_to_l2);
+        drop(levels_before_l1_to_l2);
+        assert_unique_refs(&partial_forest.manifest);
+
+        for offset in 0..3usize {
+            let index = 40 + offset;
+            let _ = partial_forest
+                .nursery_mut()
+                .apply_block(super::BlockChanges {
+                    created: vec![(
+                        sorted_ops[index],
+                        make_coin(
+                            7_000 + i64::try_from(offset).unwrap(),
+                            vec![0x51; 20],
+                            10 + u32::try_from(offset).unwrap(),
+                            false,
+                            u64::try_from(index).unwrap(),
+                        ),
+                    )],
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prep = partial_forest
+                .prepare_flush_all(&mut partial_storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = partial_forest.finish_flush(prep);
+        }
+        let levels_before_partial_dst: Vec<_> = partial_forest
+            .manifest
+            .levels
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let prep_partial_dst = partial_forest
+            .prepare_compact_step(&mut partial_storage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep_partial_dst.report.source_level, 0);
+        assert_eq!(prep_partial_dst.report.dest_level, 1);
+        let mut shared_dst_tables = 0usize;
+        for table_after in prep_partial_dst.next_manifest.levels[1].iter() {
+            if let Some(table_before) = levels_before_partial_dst[1]
+                .iter()
+                .find(|t| t.id() == table_after.id())
+            {
+                assert!(std::sync::Arc::ptr_eq(table_before, table_after));
+                shared_dst_tables += 1;
+            }
+        }
+        assert!(shared_dst_tables >= 1);
+        let _ = partial_forest.finish_compact_step(prep_partial_dst);
+        drop(levels_before_partial_dst);
+        assert_unique_refs(&partial_forest.manifest);
+
+        let tombstone_cfg = super::ForestConfig {
+            nursery_bytes_budget: 512,
+            flush_bytes_max: 4_096,
+            compaction_bytes_max: 64 * 1024,
+            target_table_bytes: 1_024,
+            l0_tables_max: 2,
+            l1_bytes_max: 64 * 1024,
+            level_size_multiplier: 2,
+        };
+        let mut ext_tomb_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut ext_tomb_forest =
+            super::ExternalCoinForest::new_empty(file, 2048, tombstone_cfg).unwrap();
+        for (i, outpoint) in sorted_ops.iter().copied().enumerate().take(3) {
+            let _ = ext_tomb_forest
+                .nursery_mut()
+                .apply_block(super::BlockChanges {
+                    created: vec![(
+                        outpoint,
+                        make_coin(
+                            8_000,
+                            vec![0x51; 20],
+                            1 + u32::try_from(i).unwrap(),
+                            false,
+                            u64::try_from(i).unwrap(),
+                        ),
+                    )],
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prep = ext_tomb_forest
+                .prepare_flush_all(&mut ext_tomb_storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = ext_tomb_forest.finish_flush(prep);
+        }
+        let prep_seed = ext_tomb_forest
+            .prepare_compact_step(&mut ext_tomb_storage)
+            .unwrap()
+            .unwrap();
+        let _ = ext_tomb_forest.finish_compact_step(prep_seed);
+        assert_eq!(ext_tomb_forest.manifest.levels[1].len(), 1);
+        for i in 0..3usize {
+            let _ = ext_tomb_forest
+                .nursery_mut()
+                .apply_block(super::BlockChanges {
+                    created: Vec::new(),
+                    spent: vec![(
+                        sorted_ops[50 + i],
+                        make_coin(
+                            8_000,
+                            vec![0x51; 20],
+                            1,
+                            false,
+                            100 + u64::try_from(i).unwrap(),
+                        ),
+                    )],
+                    overwritten: Vec::new(),
+                });
+            let prep = ext_tomb_forest
+                .prepare_flush_all(&mut ext_tomb_storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = ext_tomb_forest.finish_flush(prep);
+        }
+        let l1_before_tomb = std::sync::Arc::clone(&ext_tomb_forest.manifest.levels[1]);
+        let prep_tomb = ext_tomb_forest
+            .prepare_compact_step(&mut ext_tomb_storage)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prep_tomb.report.source_level, 0);
+        assert_eq!(prep_tomb.report.dest_level, 1);
+        assert_eq!(prep_tomb.report.output_tables, 0);
+        assert!(std::sync::Arc::ptr_eq(
+            &l1_before_tomb,
+            &prep_tomb.next_manifest.levels[1]
+        ));
+        let _ = ext_tomb_forest.finish_compact_step(prep_tomb);
+        drop(l1_before_tomb);
+        assert_unique_refs(&ext_tomb_forest.manifest);
+
+        let mut coin_tomb_forest = super::CoinForest::open(
+            crate::grid::sim::SimStorage::new(),
+            file,
+            2048,
+            tombstone_cfg,
+        )
+        .unwrap();
+        for (i, outpoint) in sorted_ops.iter().copied().enumerate().take(3) {
+            let _ = coin_tomb_forest.apply_block(super::BlockChanges {
+                created: vec![(
+                    outpoint,
+                    make_coin(
+                        8_000,
+                        vec![0x51; 20],
+                        1 + u32::try_from(i).unwrap(),
+                        false,
+                        u64::try_from(i).unwrap(),
+                    ),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let _ = coin_tomb_forest.flush_step().unwrap();
+        }
+        assert!(coin_tomb_forest.compact_step().unwrap().compacted);
+        assert_eq!(coin_tomb_forest.manifest().levels()[1].len(), 1);
+        for i in 0..3usize {
+            let _ = coin_tomb_forest.apply_block(super::BlockChanges {
+                created: Vec::new(),
+                spent: vec![(
+                    sorted_ops[50 + i],
+                    make_coin(
+                        8_000,
+                        vec![0x51; 20],
+                        1,
+                        false,
+                        100 + u64::try_from(i).unwrap(),
+                    ),
+                )],
+                overwritten: Vec::new(),
+            });
+            let _ = coin_tomb_forest.flush_step().unwrap();
+        }
+        let coin_l1_before_tomb = std::sync::Arc::clone(&coin_tomb_forest.manifest().levels()[1]);
+        let coin_tomb_report = coin_tomb_forest.compact_step().unwrap();
+        assert!(coin_tomb_report.compacted);
+        assert_eq!(coin_tomb_report.output_tables, 0);
+        assert!(std::sync::Arc::ptr_eq(
+            &coin_l1_before_tomb,
+            &coin_tomb_forest.manifest().levels()[1]
+        ));
+        drop(coin_l1_before_tomb);
+        assert_unique_refs(coin_tomb_forest.manifest());
     }
 }
