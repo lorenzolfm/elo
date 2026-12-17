@@ -183,6 +183,12 @@ const PORT_REGTEST: std::num::NonZeroU16 = std::num::NonZeroU16::new(18444).expe
 
 const BIP34_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(227_931).expect("not 0");
+pub(crate) const BIP34_IMPLIES_BIP30_LIMIT: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(1_983_702).expect("not 0");
+const BIP34_HASH_MAINNET: [u8; 32] = [
+    0xb8, 0x08, 0x08, 0x9c, 0x75, 0x6a, 0xdd, 0x15, 0x91, 0xb1, 0xd1, 0x7b, 0xab, 0x44, 0xbb, 0xa3,
+    0xfe, 0xd9, 0xe0, 0x2f, 0x94, 0x2a, 0xb4, 0x89, 0x4b, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
 const BIP66_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(363_725).expect("not 0");
 const BIP65_HEIGHT_MAINNET: std::num::NonZeroUsize =
@@ -190,6 +196,8 @@ const BIP65_HEIGHT_MAINNET: std::num::NonZeroUsize =
 const CSV_HEIGHT_MAINNET: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(419_328).expect("not 0");
 
+const _: () = assert!(!matches!(BIP34_HASH_MAINNET, ZERO_HASH));
+const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP34_IMPLIES_BIP30_LIMIT.get());
 const _: () = assert!(BIP34_HEIGHT_MAINNET.get() < BIP66_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP66_HEIGHT_MAINNET.get() < BIP65_HEIGHT_MAINNET.get());
 const _: () = assert!(BIP65_HEIGHT_MAINNET.get() < CSV_HEIGHT_MAINNET.get());
@@ -606,6 +614,24 @@ impl Network {
         match self {
             Network::Mainnet => BIP34_HEIGHT_MAINNET,
             Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+        }
+    }
+
+    pub(crate) fn bip34_implies_bip30(
+        self,
+        height: std::num::NonZeroUsize,
+        ancestor_hash: impl FnOnce(std::num::NonZeroUsize) -> bitcoin_hashes::sha256d::Hash,
+    ) -> bool {
+        match self {
+            Network::Mainnet => {
+                height > BIP34_HEIGHT_MAINNET
+                    && height < BIP34_IMPLIES_BIP30_LIMIT
+                    && *ancestor_hash(BIP34_HEIGHT_MAINNET).as_byte_array() == BIP34_HASH_MAINNET
+            }
+            Network::Testnet4 | Network::Signet | Network::Regtest => {
+                assert_eq!(self.bip34_height(), std::num::NonZeroUsize::MIN);
+                true
+            }
         }
     }
 
@@ -1047,6 +1073,45 @@ mod tests {
                     "{network:?}"
                 );
             }
+        }
+
+        let bip34_hash = crate::fixtures::hash_from_display_hex(
+            "000000000000024b89b42a942fe0d9fea3bb44ab7bd1b19115dd6a759c0808b8",
+        );
+        let mut wrong_bip34_hash = bip34_hash.to_byte_array();
+        wrong_bip34_hash[0] ^= 1;
+        let wrong_bip34_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(wrong_bip34_hash);
+        let bip34_h = super::Network::Mainnet.bip34_height().get();
+        let limit_h = super::BIP34_IMPLIES_BIP30_LIMIT.get();
+        let nz = |h| std::num::NonZeroUsize::new(h).unwrap();
+        assert!(!super::Network::Mainnet.bip34_implies_bip30(nz(bip34_h - 1), |_| bip34_hash));
+        assert!(!super::Network::Mainnet.bip34_implies_bip30(nz(bip34_h), |_| bip34_hash));
+        assert!(
+            super::Network::Mainnet.bip34_implies_bip30(nz(bip34_h + 1), |ancestor| {
+                assert_eq!(ancestor, super::Network::Mainnet.bip34_height());
+                bip34_hash
+            })
+        );
+        assert!(
+            !super::Network::Mainnet.bip34_implies_bip30(nz(bip34_h + 1), |_| wrong_bip34_hash)
+        );
+        assert!(super::Network::Mainnet.bip34_implies_bip30(nz(limit_h - 1), |_| bip34_hash));
+        assert!(!super::Network::Mainnet.bip34_implies_bip30(nz(limit_h), |_| bip34_hash));
+        assert!(!super::Network::Mainnet.bip34_implies_bip30(nz(limit_h + 1), |_| bip34_hash));
+        for network in [
+            super::Network::Testnet4,
+            super::Network::Signet,
+            super::Network::Regtest,
+        ] {
+            assert!(
+                network.bip34_implies_bip30(nz(1), |_| unreachable!("unused for non-mainnet")),
+                "{network:?}"
+            );
+            assert!(
+                network
+                    .bip34_implies_bip30(nz(limit_h), |_| unreachable!("unused for non-mainnet")),
+                "{network:?}"
+            );
         }
     }
 
