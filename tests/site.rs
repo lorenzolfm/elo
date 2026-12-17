@@ -298,10 +298,10 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
         "</code></pre>",
     )?;
     let synopsis = unescape_html(raw_synopsis);
-    let readme = extract_cli_synopsis(&manifest_file("README.md"))?;
-    if synopsis != readme {
+    let reference = extract_cli_synopsis(&manifest_file("docs/reference.md"))?;
+    if synopsis != reference {
         return Err(format!(
-            "site CLI synopsis differs from README.md: expected '{readme}', found '{synopsis}'"
+            "site CLI synopsis differs from docs/reference.md: expected '{reference}', found '{synopsis}'"
         ));
     }
     let positionals = help_positionals(help);

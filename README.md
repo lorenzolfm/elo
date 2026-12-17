@@ -1,557 +1,119 @@
 # elo
 
-A Bitcoin node daemon. Work in progress: by default, the binary runs 8 full
-outbound and 2 block-relay-only connections concurrently (one owner task holding
-the chain, UTXO set, and peer manager; one task per connection over bounded
-channels). For each peer, elo tries the
-BIP324 v2 transport first and falls back to v1 (unless `--v1` is set), does the
-`version`/`verack` handshake (requiring `NODE_NETWORK` and `NODE_WITNESS`)
-and logs the peer's `version`. Then it syncs
-the header chain from genesis (or from the stored tip with `--datadir`) to the
-peer's tip and logs the tip: its height,
-its hash and its work. The work is the sum of the work of each header, in 64
-hex digits. For each header, elo checks that it
-is on the one before it, has proof of work, has the `bits` that the network
-requires and has a time above the median of the 11 headers before it. On
-testnet4, the first header of a period also has a time at most 10 min below the
-header before it. Each time is also at most 2 h after the local clock. On
-testnet4, signet and regtest, each header above genesis has a version of at
-least 4. On mainnet, a header needs a version of at least 2 from height 227931,
-3 from 363725 and 4 from 388381. When the sync ends, the work of the chain must
-be at least the minimum of the network, or elo drops the peer. On regtest the
-minimum is zero. Below the minimum, a peer can make cheap headers for as long
-as it wants, so elo gets the chain twice. The first time, it keeps no header,
-only a salted bit of one header in each run of about 600. The second time, each
-of those headers must match its bit, and a header goes on the chain when about
-15,000 headers are above it, or when the chain reaches the minimum. After the
-sync, elo stays connected and answers each `ping` with a `pong`. It also sends
-`sendheaders`, so the peer announces each new header with a `headers`, and downloads
-unconnected blocks (from height 1 on an empty state) in parallel across synced peers with
-`getdata` (`MSG_WITNESS_BLOCK`) across a 1024-block moving window above the connected tip,
-with at most 16 blocks in flight per peer. On each `block` that it asked for, elo checks that its transactions match the
-merkle root and witness commitment of its header, and checks the transaction,
-size, coinbase, sigop, finality, BIP34 height and weight rules. It buffers
-out-of-order blocks up to the 1024-block window and a 64 MiB byte cap and connects each block in order
-to its in-memory UTXO set, checking BIP30, input availability, coinbase
-maturity, value conservation, BIP68 relative lock-times, P2SH and witness
-sigops, input scripts (legacy, P2SH, segwit v0 and taproot, with DERSIG, CLTV,
-CSV and NULLDUMMY from their activation heights), and coinbase reward, while
-keeping undo data so a reorg disconnects blocks back to the fork. It then logs
-the `block`. When one peer holds the oldest block in the window while another peer
-waits on the window or buffer, elo gives it a 2 s stall timeout (doubling at each stall up to 64 s),
-then disconnects it and reassigns its blocks. Unsolicited blocks are skipped (up to 16 per minute), and a mutated,
-invalid or unconnectable block or no block within 10 min ends the connection. elo puts
-those headers on its tip, as a batch of a sync, and logs the `tip` when it
-moves. After a reorg, the headers of an announcement are not on the tip of elo.
-Then elo asks for the headers again, with the hashes of its tip and of the 11
-headers below it, then of headers further down in steps that double, then of
-genesis. The peer sends the headers after the highest of them on its chain.
-When they are on a header below the tip of elo, elo skips the headers that it
-has, and the rest is a branch. elo takes it only when it has more work than the
-headers above the header that it is on. On the same work, the branch that elo
-had first stays. After a full batch of a branch with no more work, elo asks for
-the headers after the last header of the branch, and keeps the branch in memory
-until it has more work or ends. elo keeps a branch only while its chain from
-genesis has at least the minimum work, and at least the work of elo less the
-work of 144 headers at the difficulty of the tip. For a full batch of a branch
-below that, elo gets the branch twice in a low-work sync from the header that it
-is on, as from genesis, and the minimum of that sync is the work of elo less the
-144 headers. Then the branch goes on as one that elo kept. A connection has at
-most one low-work sync, so a second one ends it, and the next connection gets a
-new salt. Each `getheaders` of a low-work sync or of a branch has only the hash
-of the last header that elo got. When a branch ends with no more work, elo keeps
-the hash and the work of its last header, and the height and hash of its own
-tip. It drops them when that tip leaves its chain, or when the connection ends.
-For a branch below the margin, the work that elo keeps can be more than the true
-work, but not less: the true work needs the work of each header of elo above the
-fork. Headers that the peer announces on that header do not make elo ask. elo
-adds the work of each one that has its proof of work. It asks when the branch
-has more work, or when the announcement is a full batch.
-A peer announces a block with an `inv` when its headers do not connect to the
-last header it sent, so an `inv` of a block makes elo ask too. While a
-`getheaders` of elo is out, a `headers` that does not start on one of its hashes
-is an announcement. elo skips it, and the answer or the next `getheaders` gets
-those headers again. After 10 consecutive nonempty headers messages with an
-unknown parent, the next such message disconnects the peer and discourages its
-IP. A parent on the active chain or at a tracked sync or branch tip resets
-the count. A peer may send up to 16
-unsolicited blocks in a 60-second interval starting at the first such block.
-The next unsolicited block in that interval also triggers discouragement.
-A reply to an earlier block request is still solicited after a reorganization.
-If another request would leave more than 32 block replies outstanding on one
-connection, elo disconnects the peer and keeps its IP eligible for dialing.
+An unapologetically opinionated Bitcoin node daemon written from scratch in Rust.
 
-elo expects `version` first, then allows `wtxidrelay` and `sendaddrv2` until
-`verack`. An unexpected message during the handshake disconnects the peer and
-discourages its IP. elo remembers up to 50,000 discouraged IPs in memory and
-evicts the oldest when it adds a new one. Manual peers are exempt from IP
-discouragement. From the handshake on, elo pings the peer every 2 min.
-It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
-within 2 min. It drops a peer whose header sync does not end within 15 min plus
-1 ms for each 10 min from the tip of elo to the local clock. After the header
-sync, a peer shows elo a tip when a `headers` of the peer ends on that tip. When
-the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
-`getheaders` from the parent of its tip. It drops the peer if the peer then
-shows no such tip within 2 min. A tip at genesis never starts this timer. It
-also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
-elo sends `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
-the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4,
-IPv6, and Tor v3 addresses. It ignores the addresses from an anchor. It disconnects and
-discourages a peer that sends more than 1000 addresses in one message. It accepts 1 address each 10 s
-from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
-others. Accepted addresses go into the address manager's New and Tried tables
-keyed by a random per-node secret key. With `--datadir`, elo persists the
-secret key and both tables in a checksummed file at
-`<path>/<network>/addrman.dat` every 15 min when modified and on a clean stop.
-A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo logs a
-`peer_cache` warning when a corrupt file is reset, starts with an empty table
-and a new secret key, and falls back to seeds. A failed periodic save of
-`addrman.dat` is also non-fatal: elo logs a `peer_cache` warning and retries on
-the next 15 min interval. If a periodic save fails during shutdown, elo
-still attempts the final write. When a connection ends, elo logs the reason,
-waits and dials again. The first wait is 5 s. Each failed lookup, dial or
-handshake doubles the next wait, up to 60 s. A connection that completes the
-handshake sets the next wait back to 5 s. Each connection logs the `version` and the `tip` again. The
-chain stays across connections (and on disk with `--datadir`), so the next
-connection syncs from its tip. A chain below
-the minimum work starts again from genesis.
+`elo` trades decades of legacy configuration knobs for a small, fast, auditable validating
+node with safe modern defaults. It is built in the spirit of **TigerStyle** — safety first,
+performance second, developer experience third — on top of a **purpose-built storage engine**
+inspired by TigerBeetle rather than a generic embedded key-value store.
+
+> **Status:** Active development, not a drop-in replacement for Bitcoin Core. `elo` syncs
+> headers, validates full witness and Taproot blocks into a persistent UTXO set, and serves
+> read-only JSON-RPC, Prometheus metrics, and structured logs across `mainnet`, `testnet4`,
+> `signet`, and `regtest`. Inbound P2P, mempool, wallet, and mining are not built yet.
+
+## Quickstart
 
 ```sh
-elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+nix build
+./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet
+nix flake check
 ```
 
-With `--conf <path>`, elo loads runtime options from a TOML configuration file
-(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
-automatically loads `<path>/elo.toml` if present and ignores a missing file.
-Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
-`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
-defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
-sections. CLI arguments override the active network section, which overrides
-global settings. Omitted settings use built-in defaults.
+Run `./result/bin/elo --help` for options, pull the rootless OCI image at
+`ghcr.io/lorenzolfm/elo:main`, or read [docs/reference.md](docs/reference.md) for the full
+CLI, TOML config, RPC, metrics, and build documentation.
 
-The loader accepts bare keys, single-line quoted strings, booleans, non-negative
-decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
-addresses that include a host. Use integers for `nursery-bytes` and
-`script-threads`. A port alone and `assumevalid = 0` can be integers.
-Keep the configuration file separate from the RPC cookie and its `.tmp` file.
-Only use trusted data directories because an auto-loaded file can change
-listener addresses and file paths.
+## Why elo
 
-With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
-and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
-sectors with a mirrored A/B superblock and atomic reorg staging, locked to one
-process at a time. On start, elo checks every stored header, truncates any torn
-tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
-block so a peer can resend it. Without `--datadir`, state stays only in memory.
+### Opinionated Bitcoin node
 
-For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
-`127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
-JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
-`--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
-and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`.
-elo creates missing cookie directories with owner-only access and leaves
-existing directory permissions unchanged.
-`--assumevalid <hash|0>` skips script checks up to that block hash (default: the
-network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
-v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
-`--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
-`--script-threads <count>` sets the script verification thread count, and
-`--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap.
-`--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
-randomized RFC 1929 credentials for stream isolation and disables OS DNS
-resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
-routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
-`--proxy` if set). `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
-to the specified network(s) and may be repeated. Value
-options accept both `--flag value` and `--flag=value`. For paths starting with
-`--` or a dash followed by an ASCII letter, use `--flag=value` (for example,
-`--datadir=-data`). Run `elo --help` for the full list of options.
+General-purpose nodes accumulate flags, compatibility shims, and external dependencies over
+decades. `elo` starts from a narrow, modern baseline and avoids exposing dials for unsafe
+behavior:
 
-`--peer <host[:port]>` adds a manual peer (repeatable up to 8, exempt from the
-automatic slot and netgroup limits) alongside the 8 full outbound and 2
-block-relay-only automatic connections. `--connect <host[:port]>` runs in
-exclusive mode (repeatable up to 8, mutually exclusive with `--peer`), dialing
-only those peers with no automatic outbound, DNS seeds, or anchors. Each peer
-target is an IP address or a name. Before each dial, elo looks up a name
-with the resolver of the OS, within 30 s. It takes at most 256 of its
-addresses, in a random order, and dials them in that order until one takes the
-connect. A failed lookup is an `end`, and elo looks up the name again
-after the wait.
+- **Modern, safe defaults:** Connections negotiate BIP324 v2 encrypted transport first (with
+  automatic v1 fallback unless `--v1` is forced), enforce two-pass anti-DoS header presync
+  against low-work floods, and diversify outbound peers across full and block-relay-only
+  slots using an embedded ASMap plus optional SOCKS5 / Tor v3 stream isolation.
+- **Minimal, auditable attack surface:** `Cargo.toml` has only three direct dependencies
+  (`bitcoin_hashes`, `secp256k1`, and `tokio`, all with `default-features = false`) under
+  `#![forbid(unsafe_code)]`. Wire framing, Taproot script execution, HTTP, JSON-RPC, and
+  disk storage live in-tree so every byte path can be read and audited.
+- **Operational hygiene out of the box:** Loopback-first JSON-RPC with atomic `0600` cookie
+  auth, bounded `logfmt` events on stdout, pull-only Prometheus metrics, and a rootless
+  `--read-only` PID 1 container that exits cleanly on `SIGTERM`/`SIGINT`.
 
-Without `--connect`, elo fills its 8 full outbound and 2 block-relay-only slots
-from its address table (enforcing at most one automatic outbound connection per
-netgroup). It queries DNS seeds
-only when the table has fewer than 1000 addresses or after 60 s with no
-connection, looking up `x9.<seed>` first (nodes serving blocks and witness
-data) and falling back to `<seed>`, taking at most 32 routable addresses into
-the table. A lookup that times out ends that seed query at once. If all DNS
-seeds fail or yield no dialable peer, elo falls back to the network's fixed
-seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
-`--connect`.
+### TigerStyle engineering
 
-Without `--connect` and with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
-the addresses of the connected block-relay-only peers (up to 2) to
-`<path>/<network>/anchors.dat`. On the
-next start, elo reads that file, deletes it, and dials those addresses first
-into the block-relay-only slots, before it looks up a seed. A connection to an
-anchor relays blocks only: no addresses. A missing, torn, corrupt or too large
-file gives no anchors. elo logs a `peer_cache` warning for a torn, corrupt or
-too large file. A crash leaves no file, so elo does
-not dial the same anchors again after each crash. `--connect` mode does not
-use anchors.
+`elo` follows TigerBeetle's **TigerStyle** priorities: **safety first, performance second,
+developer experience third**.
 
-SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
-dial. It logs the signal and exits with 0. The `stop` RPC also stops elo,
-logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
-this host: its async runtime or its signal handlers do not start, it cannot
-listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
-file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
-script pool or index fails, its storage fails or is locked or corrupt, the read
-of `addrman.dat` at a start or its write at a stop hits an I/O fault, or the
-read or delete of `anchors.dat` at a start or its write at a stop fails. elo
-also exits with 1 when the peer that you name is on a different network
-(wrong magic), has a protocol version that is too old, or does not serve
-witness blocks. A new dial cannot change these. A seed peer with these faults
-gives a new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits with 2.
-`-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
+- **Bounded everything:** Channels, block windows, out-of-order buffers, script worker
+  queues, RPC request and batch sizes, log line lengths, peer discouragement tables, and
+  disk I/O all carry explicit static upper bounds.
+- **High assertion density:** Compile-time `const` assertions and runtime preconditions and
+  postconditions verify invariants continuously so bugs fail loudly instead of silently
+  corrupting state.
+- **Deterministic simulation & crash testing:** State machines run under a deterministic
+  simulator (`src/sim.rs`) alongside live `SIGKILL` crash-recovery tests against `bitcoind`.
+- **Zero comments in source:** An `ast-grep` CI gate (`elo-comments`) forbids comments across
+  tracked source and config files. Intent lives in explicit types, narrow visibility,
+  assertions, and automated parity tests that cannot rot.
 
-## Log
+### Purpose-built database inspired by TigerStyle & TigerBeetle
 
-elo writes one line to stdout for each event, in logfmt. A collector of the log, such as the
-container runtime, reads stdout and adds the time. elo sends nothing to a log server.
+Most nodes bolt Bitcoin onto a general-purpose embedded KV store (LevelDB, RocksDB, SQLite)
+and inherit write amplification, unpredictable compaction stalls, and opaque crash semantics.
+`elo` implements its own storage engine specifically for Bitcoin's append-heavy, reorg-capable,
+UTXO-dominated access patterns:
 
-```text
-level=info event=dial destination=127.0.0.1:18444 role=manual
-level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual transport=v1
-level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
-level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
-level=info event=stop signal=SIGTERM
-```
+- **Crash-safe sector storage:** Headers, raw blocks, undo data, and per-height metadata are
+  laid out in 4 KiB-aligned, checksummed sectors governed by a mirrored A/B superblock,
+  single-process locking, and atomic reorg staging. On restart, `elo` verifies stored
+  headers, truncates torn tails, and unwinds corrupted blocks automatically.
+- **Persistent UTXO Coin Forest:** Unspent outputs buffer in a bounded in-memory nursery
+  (`--nursery-bytes`) and flush into immutable, checksummed, compacted tables built for
+  Bitcoin's short-lived UTXO churn and batched prefetching.
+- **Copy-on-Write block Grid & sync foundations:** A 64 KiB Copy-on-Write block grid with
+  explicit free-set tracking and scrubbing (`src/grid.rs`) underpins the disk architecture,
+  alongside in-tree, fuzzed Utreexo and SwiftSync modules.
 
-| `event` | `level` | Fields after `event` |
-| --- | --- | --- |
-| `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
-| `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
-| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |
-| `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |
-| `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
-| `tip` | `info` | `peer` `height` `hash` `work` |
-| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
-| `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
-| `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
-| `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
-| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
-| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
-| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
-| `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
-| `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
-| `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
-| `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
+### Reproducible & verified
 
-The names of the events and of the fields are an interface, so a rename breaks the dashboards and
-alerts that match on them. `src/logging.rs` holds all of them. A value with a space, a `=`, a `"` or
-a control character is in quotes, with escapes. A value is at most 260 bytes, so a line is at most
-16 KiB, whatever the peer sends. When a write to stdout fails, elo writes the `exit` line to stderr
-only, because the write that failed can leave part of its line on stdout. When the write of a
-`stop`, `exit` or `panic` line fails, elo writes that line to stderr, and the exit code stays. When
-stdout is closed before elo starts, Rust opens `/dev/null` in its place, so each line is lost and
-no write fails. Only the exit code then tells why elo ended.
+Consensus software earns trust through verification, not promises:
 
-## Metrics
+- **Byte-for-byte reproducible Nix builds:** `flake.lock` and `rust-toolchain.toml` pin every
+  input and compiler version. CI runs `nix build --rebuild` on both `elo` and its dependency
+  artifacts and fails if the output differs by a single byte.
+- **Signed build provenance:** Published OCI images (`elo`, `elo-fuzz`, and the static site)
+  ship with GitHub build provenance attestations verifiable via `gh attestation verify`.
+- **Continuous fuzzing & mutation testing:** Every PR replays committed corpora across the
+  libFuzzer target suite (framing, BIP324, scripts, blocks, UTXO forest, storage, grid, RPC,
+  TOML config, and the simulator), backed by dedicated `elo-fuzz` and `elo-mutants` images
+  for continuous fuzzing and `cargo-mutants` runs.
 
-With `--metrics`, elo serves its metrics at `GET /metrics`, in the Prometheus text format. A
-scraper, such as Prometheus or Grafana Alloy, pulls them, and elo pushes nothing. The flag takes a
-port on 127.0.0.1, or an address and a port, such as `0.0.0.0:9332` for a scraper in another
-container. Port 0 takes a free port. elo logs the address in a `metrics` line before it dials.
+## Architecture at a glance
 
-| Metric | Type | Value |
-| --- | --- | --- |
-| `elo_header_tip_height` | gauge | The height of the tip of the header chain at the end of the last sync, or at the last new tip after it |
-| `elo_header_tip_work` | gauge | The work of the chain up to that tip, in decimal with all its digits. Prometheus keeps each value as a 64-bit float, so it rounds a work above 2^53 |
-| `elo_header_chain_height` | gauge | The height of the header chain after the last message from the peer, the start of the last handshake or the start of the last wait, also in a sync |
-| `elo_header_presync_height` | gauge | The height of the last header that the first download of a low-work sync checked. These headers are not in the chain yet. 0 when no such download runs |
-| `elo_header_redownload_height` | gauge | The height of the last header that the second download of a low-work sync checked, or the height where the sync starts before its first header. 0 when no such download runs, and `elo_header_low_work_download` tells that 0 from a start at height 0 |
-| `elo_header_low_work_download` | gauge | 1 for the download of a low-work sync that runs, and 0 for each other. The `download` label is `presync` or `redownload`. Both are 0 when no such download runs |
-| `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
-| `elo_blocks_connected_total` | counter | The blocks that passed all checks and connected to the UTXO set |
-| `elo_blocks_scripts_skipped_total` | counter | The blocks that connected with script checks skipped under `--assumevalid` |
-| `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |
-| `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
-| `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
-| `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
-| `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
-| `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
-| `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
-| `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
-| `elo_peer_transport` | gauge | 1 for `version="v2"` if any peer uses v2, `version="v1"` if all connected peers use v1, or `version="none"` if disconnected. Other versions read 0 |
-| `elo_peer_v2_fallbacks_total` | counter | Plaintext v1 retries after a BIP324 v2 handshake, including failed retries |
-| `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
-| `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
-| `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, or `manual`) |
-| `elo_peer_outbound_groups` | gauge | The distinct network groups among automatic outbound peers |
-| `elo_peer_outbound_asns` | gauge | The distinct ASNs mapped by ASMap among automatic outbound peers |
-| `elo_peers_discouraged` | gauge | The distinct peer IP addresses currently discouraged for misbehavior |
-| `elo_peer_connects_total` | counter | The peers that completed handshake, by `role` |
-| `elo_peer_disconnects_total` | counter | The connected peers that disconnected, by `cause` (`remote`, `io`, `protocol`, `misbehavior`, `block_stall`, `stale_tip_eviction`, `feeler_complete`, `policy`, or `storage`) |
-| `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
-| `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
-| `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
-| `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
-| `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
-| `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
-| `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
-| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `evicted` for newer connections before the answer |
-| `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for 8 newer connections before the answer |
+| Layer | Responsibility |
+| --- | --- |
+| **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
+| **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation (`--assumevalid`, `--script-threads`), atomic reorgs |
+| **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
+| **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, cookie-authenticated JSON-RPC (`POST /`) |
 
-The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received
-message counts when elo has all of its frame and the frame is valid, and a sent message counts when
-its write ends. The four counters of the messages have the same `command` values, also for the
-commands that elo does not send. They count each connection, and do not go back to 0 at a reconnect.
-As for the log, the names are an interface, and `src/metrics.rs` holds them. elo accepts each
-connection when it comes and answers at most 8 at the same time, each in at most 1 s. It closes each
-connection after its answer, and also closes a connection when 8 newer connections come before its
-answer, so idle clients cannot hold a scrape. A scrape gets its answer in at most 1 s, unless 8
-newer connections come before its answer. The scrape timeout of Prometheus is 10 s by default. A
-request head is at most 8 KiB. Another path gets 404, and another method gets 405.
+## Reference
 
-The chain height and the heights of the two downloads move with each message from the peer after the
-handshake, so they show the progress of a long sync. On mainnet, a sync from genesis is a low-work
-sync: the presync height goes up until its headers have the minimum work, then goes to 0. Then the
-redownload height goes up, and the chain height follows it, at most 15,218 headers behind. On a
-branch, the second download keeps its headers out of the chain until it ends, so only the redownload
-height moves. A second download from genesis starts at height 0, so its height is 0 until its first
-headers come. `elo_header_low_work_download` tells that start from no download. The chain height
-goes down when elo takes a branch with more work and fewer headers. When a connection ends, the
-heights of the two downloads go to 0, because each download ends with the connection. The chain
-stays, and the chain height takes its height: this includes the headers that the chain took from a
-message that then failed. At the start of the next handshake, elo starts the chain again from
-genesis if it is below the minimum work, and then the chain height goes to 0.
+Exhaustive schemas, tables, and operational workflows live in
+**[docs/reference.md](docs/reference.md)** and are checked against the binary by automated
+parity tests:
 
-`elo_block_height` and `elo_utxo_coins` move whenever a `block` message connects one or more blocks
-to the UTXO set, or a reorg disconnects blocks back to the fork. A single `block` message can also
-connect buffered blocks above it, and `elo_blocks_connected_total` adds each block that connected.
-On a reorg, `elo_block_height` goes down to the fork if it was above it, `elo_utxo_coins` reflects
-the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go down. The counter
-does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay with the chain.
-With `--datadir`, elo replays stored blocks on start, so `elo_block_height`, `elo_utxo_coins` and
-`elo_blocks_connected_total` start at the replayed state.
-
-## RPC
-
-With `--rpc`, elo serves JSON-RPC at `POST /`. The flag takes a port on `127.0.0.1`, or an address
-and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bound address and
-cookie path in an `rpc` line before it dials. Another path gets `404`, and another method gets
-`405` with `Allow: POST`.
-
-Keep RPC on loopback. HTTP Basic sends the cookie credentials over unencrypted HTTP.
-Each `POST /` requires credentials from the cookie file in
-`__cookie__:<hex>` format (32 random bytes from `/dev/urandom` encoded as 64 lowercase hex digits).
-Missing or invalid credentials return `401` with `WWW-Authenticate: Basic realm="jsonrpc"`. By
-default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
-`<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`, or to the path passed to
-`--rpc-cookie <path>`. elo creates the cookie file atomically with mode `0600` and deletes it on a
-clean stop.
-
-```sh
-curl --config - \
-  --header 'content-type: application/json' \
-  --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
-  http://127.0.0.1:8332/ <<EOF
-user = "$(cat /path/to/datadir/.cookie)"
-EOF
-```
-
-elo accepts JSON-RPC 1.0 (when `jsonrpc` is omitted, `null`, or `"1.0"`) and JSON-RPC 2.0
-(`"jsonrpc": "2.0"`), with either positional array or named object `params`. JSON-RPC 2.0
-notifications (requests without `id`) return `204 No Content`. Batch requests (JSON arrays of
-request objects) return a JSON array of replies, `[]` for an empty batch, or `204 No Content` when
-every item in the batch is a JSON-RPC 2.0 notification. For single requests, JSON-RPC 2.0 errors
-return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP status codes
-(`400` for invalid requests, `404` for unknown methods, and `500` for other RPC errors).
-
-Request bodies are capped at 64 KiB. Batches exceeding 64 requests or 16 MiB of serialized replies
-return HTTP `400`. Each request/response exchange times out after 30 s. Call `help "<command>"`
-for argument types, defaults, parameter aliases, and return schemas.
-
-| Category | Synopsis | Summary |
-| --- | --- | --- |
-| `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
-| `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |
-| `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
-| `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
-| `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
-| `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
-| `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
-| `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
-| `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
-| `Control` | `stop` | Request a graceful shutdown of elo. |
-| `Control` | `uptime` | Returns the total uptime of the server in seconds. |
-| `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
-| `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
-| `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
-
-## Build
-
-Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
-`rust-toolchain.toml` pins the compiler.
-
-```sh
-nix build          # the binary, at ./result/bin/elo
-nix flake check    # run the PR checks for the current system
-nix develop        # a shell with the pinned toolchain (direnv: `direnv allow`)
-```
-
-Entering `nix develop` (or `direnv allow`) automatically runs
-`git config --local core.hooksPath .githooks` in local git worktrees. It skips this when `CI` is
-set, when `core.hooksPath` is already set, or when the repository hooks directory already has an
-executable hook, so it never turns off hooks you already have. In that case, run the
-`git config` command yourself to use the tracked hooks.
-On `git commit`, `.githooks/pre-commit` runs the comment scan, `rustfmt`, `clippy` (including
-fuzz targets when Rust sources, tests, manifests, lockfiles, or the toolchain change),
-`alejandra --check` on staged `.nix` files, `actionlint` (with `shellcheck`) on staged files
-under `.github/workflows/`, and `shellcheck --norc --shell=bash` on staged files under
-`.githooks/`.
-
-Run the pre-commit hook or individual checks manually inside `nix develop`:
-
-```sh
-.githooks/pre-commit                 # run all pre-commit checks locally
-elo-check-comments                   # ast-grep comment scan and unread-file check
-nix fmt                              # format Nix files with alejandra
-nix build --no-link .#elo-comments   # comment gate
-nix build --no-link .#elo-fmt        # rustfmt gate
-nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate
-nix build --no-link .#elo-clippy     # clippy gate
-nix build --no-link .#elo-test       # nextest gate
-nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
-```
-
-On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the site container smoke test.
-
-Garimpo runs the flake checks on pull requests. Merging into `main` requires
-`garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
-push them to a branch in `lorenzolfm/elo`, and open a pull request from that branch so garimpo
-can run the checks.
-
-To audit dependencies in both lockfiles against the live RustSec advisory database:
-
-```sh
-nix develop -c cargo audit --deny yanked --file Cargo.lock
-nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
-```
-
-## Image
-
-Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main` and
-`:sha-<commit>`. CI runs one push at a time and drops a push that waits when a newer one comes, so
-a burst of merges gets an image for its last commit only. Before the push, CI runs the image against
-a regtest `bitcoind` until it prints the `tip`. The arguments of the image are the arguments of
-elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
-volume or writable path (unless you give `--datadir`, or a writable directory for the cookie
-file with `--rpc`):
-
-```sh
-nix build .#elo-image && docker load --input result
-docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 127.0.0.1 regtest
-```
-
-elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has a handler for
-SIGTERM. So a stop ends elo at once, and the container exits with 0.
-
-CI attaches a GitHub build provenance attestation to each pushed digest. To verify a published
-image (using `:main`, `:sha-<commit>`, or `@sha256:<digest>`):
-
-```sh
-gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo
-```
-
-The static site deploy workflow also pushes `docker.io/lorenzolfm/elo-site:<commit>` tags (not
-`:main`) with a signed GitHub build provenance attestation. To verify a published site image
-(using `:<commit>` or `@sha256:<digest>`):
-
-```sh
-gh attestation verify oci://docker.io/lorenzolfm/elo-site:<commit> --repo lorenzolfm/elo
-```
-
-## Fuzz
-
-Each target in `fuzz/fuzz_targets/` calls a function that only a build with
-`--cfg fuzzing` has. The compiler is stable, so the targets run with no sanitizer.
-
-```sh
-nix develop -c cargo fuzz run --sanitizer none frame    # Ctrl-C stops it
-```
-
-A run writes new inputs to `fuzz/corpus/<target>/` and crashes to
-`fuzz/artifacts/<target>/`, and git ignores both. CI replays each committed input
-once and does no random run. To keep a crash fixed, copy it to the corpus and run
-`git add -f`. The committed corpus is at most 1 MiB. A seed of `machines` also needs
-a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
-`RUSTFLAGS="--cfg fuzzing" cargo test --lib`. It also fails on the new inputs of a
-random run, because they have no row. `nix build .#elo-fuzz` sees only tracked files.
-
-Each commit on `main` also pushes the targets of the gate to GHCR, as
-`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation
-and the commit SHA in the `org.opencontainers.image.revision` label. To verify a published image:
-
-```sh
-gh attestation verify oci://ghcr.io/lorenzolfm/elo-fuzz:main --repo lorenzolfm/elo
-```
-
-The image runs one session of `fuzz/session.sh`, on at most two cores, for the seconds that you
-give it, up to one day. It needs no network and writes only to `/data`:
-
-```sh
-nix build .#elo-fuzz-image && docker load --input result
-mkdir --parents /tmp/elo-fuzz
-docker run --rm --read-only --network none --user "$(id -u):$(id -g)" \
-  --volume /tmp/elo-fuzz:/data elo-fuzz:local 3600
-```
-
-A session fails if a target crashes, and each later session fails until you remove the file. The
-crash is at `/tmp/elo-fuzz/crashes/<target>-<commit>-*`. To read it, check out that commit and run
-the target with the limits of the session:
-
-```sh
-cargo fuzz build --sanitizer none <target>
-(ulimit -v 1048576; fuzz/target/*/release/<target> -timeout=30 -runs=10000 <file>)
-```
-
-The input runs many times, so a leak reaches the limit.
-
-A session does not start when its files take more than 1 GiB. Then remove files from
-`/tmp/elo-fuzz/corpus` by hand.
-
-## Mutants
-
-To run mutation tests locally on the lines your branch changes, use the diff against `main`.
-Scheduled mutation testing is tracked in [garimpo#257](https://github.com/lorenzolfm/garimpo/issues/257).
-
-```sh
-git -c core.quotePath=false diff origin/main... > /tmp/elo.diff
-nix develop -c cargo mutants --in-diff /tmp/elo.diff
-```
-
-`nix develop -c cargo mutants` runs each mutant in the crate. `mutants.out/missed.txt` lists what the
-tests missed. For a missed mutant, add a test, or add a class to `exclude_re` in
-`.cargo/mutants.toml`, with its reason. Nextest uses the per-test timeouts in
-`.config/nextest.toml`. If nextest terminates a hung test, cargo-mutants counts the mutant as
-caught. If the whole test run exceeds cargo-mutants' timeout, it reports a timeout separately.
-
-cargo-mutants does not mutate inside a macro call, such as `assert!` or `matches!`, or inside an
-`impl` function named `new`. Check changes there by hand.
-
-## Reproducibility
-
-```sh
-nix build .#elo .#elo.cargoArtifacts              # the package and its dependencies
-nix build --rebuild .#elo .#elo.cargoArtifacts    # builds both again, and fails if the bytes differ
-```
-
-`--rebuild` compares with an earlier build, so run the first command once.
+- [CLI flags, TOML config, storage & protocol behavior](docs/reference.md)
+- [Structured logfmt events](docs/reference.md#log)
+- [Prometheus metrics](docs/reference.md#metrics)
+- [JSON-RPC methods & cookie authentication](docs/reference.md#rpc)
+- [Building, CI gates & git hooks](docs/reference.md#build)
+- [Container images & attestations](docs/reference.md#image)
+- [Fuzzing](docs/reference.md#fuzz)
+- [Mutation testing](docs/reference.md#mutants)
+- [Reproducibility](docs/reference.md#reproducibility)

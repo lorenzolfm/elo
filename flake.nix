@@ -62,7 +62,8 @@
           src = ./.;
           filter = path: type:
             asmapFilter path type
-            || baseNameOf path == "README.md"
+            || (type == "directory" && baseNameOf path == "docs")
+            || pkgs.lib.hasSuffix "/docs/reference.md" path
             || (type == "directory" && baseNameOf path == "site")
             || pkgs.lib.hasSuffix "/site/index.html" path
             || (type == "directory" && baseNameOf path == "fuzz")
@@ -98,7 +99,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*" "./tests/fixtures/format4/*"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./docs/reference.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*" "./tests/fixtures/format4/*"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasInfix "/" glob
@@ -1150,7 +1151,7 @@
             ./Cargo.toml
             ./Cargo.lock
             ./build.rs
-            ./README.md
+            ./docs/reference.md
             ./src
             ./tests
             ./data/ip_asn.dat

@@ -4,15 +4,15 @@ pub(super) fn manifest_file(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
-pub(super) fn readme_intro(readme: &str) -> &str {
-    match readme.find("\n## ") {
-        Some(end) => &readme[..end],
-        None => readme,
+pub(super) fn reference_intro(reference: &str) -> &str {
+    match reference.find("\n## ") {
+        Some(end) => &reference[..end],
+        None => reference,
     }
 }
 
-pub(super) fn extract_cli_synopsis(readme: &str) -> Result<String, String> {
-    let intro = readme_intro(readme);
+pub(super) fn extract_cli_synopsis(reference: &str) -> Result<String, String> {
+    let intro = reference_intro(reference);
     let mut in_sh = false;
     for line in intro.lines() {
         let trimmed = line.trim();
@@ -31,7 +31,7 @@ pub(super) fn extract_cli_synopsis(readme: &str) -> Result<String, String> {
             }
         }
     }
-    Err("missing CLI synopsis in README.md".to_owned())
+    Err("missing CLI synopsis in docs/reference.md".to_owned())
 }
 
 pub(super) fn find_block<'a>(source: &'a str, marker: &str) -> &'a str {

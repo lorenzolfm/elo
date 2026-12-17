@@ -5,25 +5,25 @@ use parity::*;
 
 type Events = std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>;
 
-fn readme_section<'a>(readme: &'a str, heading: &str) -> &'a str {
+fn reference_section<'a>(reference: &'a str, heading: &str) -> &'a str {
     let marker = format!("\n## {heading}\n");
-    let start = readme
+    let start = reference
         .find(&marker)
         .map(|index| index + marker.len())
-        .unwrap_or_else(|| panic!("missing section '## {heading}' in README.md"));
-    let rest = &readme[start..];
+        .unwrap_or_else(|| panic!("missing section '## {heading}' in docs/reference.md"));
+    let rest = &reference[start..];
     match rest.find("\n## ") {
         Some(end) => &rest[..end],
         None => rest,
     }
 }
 
-fn check_cli_parity(readme: &str, main_rs: &str, help: &str) -> Result<(), String> {
-    let synopsis = extract_cli_synopsis(readme)?;
+fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), String> {
+    let synopsis = extract_cli_synopsis(reference)?;
     let positionals = help_positionals(help);
     if !synopsis.ends_with(&format!(" {positionals}")) {
         return Err(format!(
-            "README.md CLI synopsis does not end with the --help positionals {positionals}"
+            "docs/reference.md CLI synopsis does not end with the --help positionals {positionals}"
         ));
     }
 
@@ -35,29 +35,33 @@ fn check_cli_parity(readme: &str, main_rs: &str, help: &str) -> Result<(), Strin
         ));
     }
 
-    let mut readme_flags = extract_long_flags(&synopsis);
-    let intro = readme_intro(readme);
+    let mut reference_flags = extract_long_flags(&synopsis);
+    let intro = reference_intro(reference);
     for meta_flag in ["--help", "--version"] {
         if intro.contains(&format!("`{meta_flag}`")) {
-            readme_flags.insert(meta_flag.to_owned());
+            reference_flags.insert(meta_flag.to_owned());
         }
     }
 
-    if readme_flags != parse_flags {
-        let missing: Vec<&String> = parse_flags.difference(&readme_flags).collect();
-        let extra: Vec<&String> = readme_flags.difference(&parse_flags).collect();
+    if reference_flags != parse_flags {
+        let missing: Vec<&String> = parse_flags.difference(&reference_flags).collect();
+        let extra: Vec<&String> = reference_flags.difference(&parse_flags).collect();
         return Err(format!(
-            "README.md CLI flags drifted from src/main.rs: missing={missing:?}, extra={extra:?}"
+            "docs/reference.md CLI flags drifted from src/main.rs: missing={missing:?}, extra={extra:?}"
         ));
     }
 
     if !intro.contains("BIP324 v2") {
-        return Err("README.md intro does not document BIP324 v2 default transport".to_owned());
+        return Err(
+            "docs/reference.md intro does not document BIP324 v2 default transport".to_owned(),
+        );
     }
     if !intro.contains("`--rpc`") || !intro.contains("`--rpc-cookie`") {
-        return Err("README.md intro does not document --rpc and --rpc-cookie rules".to_owned());
+        return Err(
+            "docs/reference.md intro does not document --rpc and --rpc-cookie rules".to_owned(),
+        );
     }
-    check_cookie_paths("README.md intro", intro)?;
+    check_cookie_paths("docs/reference.md intro", intro)?;
     check_cookie_paths("elo --help", help)?;
     Ok(())
 }
@@ -133,7 +137,7 @@ fn field_key_from_token(token: &str) -> Option<String> {
     }
 }
 
-fn extract_readme_log_fields(cell: &str) -> std::collections::BTreeSet<String> {
+fn extract_reference_log_fields(cell: &str) -> std::collections::BTreeSet<String> {
     let mut fields = std::collections::BTreeSet::new();
     let (prefix, description) = match cell.split_once(':') {
         Some((prefix, description)) => (prefix, Some(description)),
@@ -161,11 +165,11 @@ fn extract_readme_log_fields(cell: &str) -> std::collections::BTreeSet<String> {
     fields
 }
 
-fn parse_readme_log_table(readme: &str) -> Result<Events, String> {
-    let section = readme_section(readme, "Log");
+fn parse_reference_log_table(reference: &str) -> Result<Events, String> {
+    let section = reference_section(reference, "Log");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
-        return Err("missing Log table in README.md".to_owned());
+        return Err("missing Log table in docs/reference.md".to_owned());
     }
     let mut map = std::collections::BTreeMap::new();
     for row in rows {
@@ -182,9 +186,11 @@ fn parse_readme_log_table(readme: &str) -> Result<Events, String> {
             .next()
             .ok_or_else(|| format!("missing level in Log row: {row:?}"))?
             .to_owned();
-        let fields = extract_readme_log_fields(&row[2]);
+        let fields = extract_reference_log_fields(&row[2]);
         if map.insert(event.clone(), (level, fields)).is_some() {
-            return Err(format!("duplicate event '{event}' in README.md Log table"));
+            return Err(format!(
+                "duplicate event '{event}' in docs/reference.md Log table"
+            ));
         }
     }
     Ok(map)
@@ -379,22 +385,22 @@ fn parse_logging_rs(logging_rs: &str) -> Events {
     events
 }
 
-fn check_log_parity(readme: &str, logging_rs: &str) -> Result<(), String> {
+fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
     let expected = parse_logging_rs(logging_rs);
-    let actual = parse_readme_log_table(readme)?;
+    let actual = parse_reference_log_table(reference)?;
     if actual != expected {
         return Err(format!(
-            "README.md Log table drifted from src/logging.rs:\nexpected: {expected:#?}\nactual: {actual:#?}"
+            "docs/reference.md Log table drifted from src/logging.rs:\nexpected: {expected:#?}\nactual: {actual:#?}"
         ));
     }
     Ok(())
 }
 
-fn parse_readme_metrics_table(readme: &str) -> Result<Vec<(String, String)>, String> {
-    let section = readme_section(readme, "Metrics");
+fn parse_reference_metrics_table(reference: &str) -> Result<Vec<(String, String)>, String> {
+    let section = reference_section(reference, "Metrics");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
-        return Err("missing Metrics table in README.md".to_owned());
+        return Err("missing Metrics table in docs/reference.md".to_owned());
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut metrics = Vec::new();
@@ -410,7 +416,7 @@ fn parse_readme_metrics_table(readme: &str) -> Result<Vec<(String, String)>, Str
         let kind = row[1].clone();
         if !seen.insert(name.clone()) {
             return Err(format!(
-                "duplicate metric '{name}' in README.md Metrics table"
+                "duplicate metric '{name}' in docs/reference.md Metrics table"
             ));
         }
         metrics.push((name, kind));
@@ -418,11 +424,11 @@ fn parse_readme_metrics_table(readme: &str) -> Result<Vec<(String, String)>, Str
     Ok(metrics)
 }
 
-fn check_metrics_parity(readme: &str, live: &[(String, String)]) -> Result<(), String> {
-    let documented = parse_readme_metrics_table(readme)?;
+fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<(), String> {
+    let documented = parse_reference_metrics_table(reference)?;
     if documented != live {
         return Err(format!(
-            "README.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {live:#?}\nactual: {documented:#?}"
+            "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {live:#?}\nactual: {documented:#?}"
         ));
     }
     Ok(())
@@ -577,11 +583,11 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
     })
 }
 
-fn parse_readme_rpc_table(readme: &str) -> Result<Vec<RpcRow>, String> {
-    let section = readme_section(readme, "RPC");
+fn parse_reference_rpc_table(reference: &str) -> Result<Vec<RpcRow>, String> {
+    let section = reference_section(reference, "RPC");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
-        return Err("missing RPC table in README.md".to_owned());
+        return Err("missing RPC table in docs/reference.md".to_owned());
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut methods = Vec::new();
@@ -608,7 +614,7 @@ fn parse_readme_rpc_table(readme: &str) -> Result<Vec<RpcRow>, String> {
         }
         if !seen.insert(name.clone()) {
             return Err(format!(
-                "duplicate RPC method '{name}' in README.md RPC table"
+                "duplicate RPC method '{name}' in docs/reference.md RPC table"
             ));
         }
         methods.push(RpcRow {
@@ -620,8 +626,8 @@ fn parse_readme_rpc_table(readme: &str) -> Result<Vec<RpcRow>, String> {
     Ok(methods)
 }
 
-fn check_rpc_parity(readme: &str, live: &[RpcRow]) -> Result<(), String> {
-    let section = readme_section(readme, "RPC");
+fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
+    let section = reference_section(reference, "RPC");
     for required in [
         "POST /",
         "__cookie__:<hex>",
@@ -633,98 +639,100 @@ fn check_rpc_parity(readme: &str, live: &[RpcRow]) -> Result<(), String> {
         "16 MiB",
     ] {
         if !section.contains(required) {
-            return Err(format!("README.md RPC section missing '{required}'"));
+            return Err(format!(
+                "docs/reference.md RPC section missing '{required}'"
+            ));
         }
     }
-    check_cookie_paths("README.md RPC section", section)?;
-    let documented = parse_readme_rpc_table(readme)?;
+    check_cookie_paths("docs/reference.md RPC section", section)?;
+    let documented = parse_reference_rpc_table(reference)?;
     if documented != live {
         return Err(format!(
-            "README.md RPC table drifted from elo::rpc::Server:\nexpected: {live:#?}\nactual: {documented:#?}"
+            "docs/reference.md RPC table drifted from elo::rpc::Server:\nexpected: {live:#?}\nactual: {documented:#?}"
         ));
     }
     Ok(())
 }
 
 #[test]
-fn readme_cli_matches_main() {
-    let readme = manifest_file("README.md");
+fn reference_cli_matches_main() {
+    let reference = manifest_file("docs/reference.md");
     let main_rs = manifest_file("src/main.rs");
     let help = run_help();
-    check_cli_parity(&readme, &main_rs, &help).unwrap();
+    check_cli_parity(&reference, &main_rs, &help).unwrap();
 }
 
 #[test]
-fn readme_log_table_matches_logging() {
-    let readme = manifest_file("README.md");
+fn reference_log_table_matches_logging() {
+    let reference = manifest_file("docs/reference.md");
     let logging_rs = manifest_file("src/logging.rs");
-    check_log_parity(&readme, &logging_rs).unwrap();
+    check_log_parity(&reference, &logging_rs).unwrap();
 }
 
 #[test]
-fn readme_metrics_table_matches_metrics() {
-    let readme = manifest_file("README.md");
+fn reference_metrics_table_matches_metrics() {
+    let reference = manifest_file("docs/reference.md");
     let live = scrape_live_metrics_families();
-    check_metrics_parity(&readme, &live).unwrap();
+    check_metrics_parity(&reference, &live).unwrap();
 }
 
 #[test]
-fn readme_rpc_table_matches_rpc() {
-    let readme = manifest_file("README.md");
+fn reference_rpc_table_matches_rpc() {
+    let reference = manifest_file("docs/reference.md");
     let live = scrape_live_rpc_methods();
-    check_rpc_parity(&readme, &live).unwrap();
+    check_rpc_parity(&reference, &live).unwrap();
 }
 
 #[test]
 fn drift_checks_detect_removed_interfaces() {
-    let readme = manifest_file("README.md");
+    let reference = manifest_file("docs/reference.md");
     let main_rs = manifest_file("src/main.rs");
     let logging_rs = manifest_file("src/logging.rs");
     let help = run_help();
     let live = scrape_live_metrics_families();
     let live_rpc = scrape_live_rpc_methods();
 
-    let missing_flag = readme.replacen("[--v1] ", "", 1);
-    assert_ne!(missing_flag, readme);
+    let missing_flag = reference.replacen("[--v1] ", "", 1);
+    assert_ne!(missing_flag, reference);
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
 
-    let missing_cookie_rule = readme.replacen("`<datadir>/.cookie`", "`<datadir>/cookie`", 1);
-    assert_ne!(missing_cookie_rule, readme);
+    let missing_cookie_rule = reference.replacen("`<datadir>/.cookie`", "`<datadir>/cookie`", 1);
+    assert_ne!(missing_cookie_rule, reference);
     assert!(check_cli_parity(&missing_cookie_rule, &main_rs, &help).is_err());
 
     let swapped = help.replace("on mainnet", "on signet");
     assert_ne!(swapped, help);
-    assert!(check_cli_parity(&readme, &main_rs, &swapped).is_err());
+    assert!(check_cli_parity(&reference, &main_rs, &swapped).is_err());
 
-    let missing_event = readme.replacen(
+    let missing_event = reference.replacen(
         "| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |\n",
         "",
         1,
     );
-    assert_ne!(missing_event, readme);
+    assert_ne!(missing_event, reference);
     assert!(check_log_parity(&missing_event, &logging_rs).is_err());
 
-    let missing_field = readme.replacen("also `scripts=skipped`", "", 1);
-    assert_ne!(missing_field, readme);
+    let missing_field = reference.replacen("also `scripts=skipped`", "", 1);
+    assert_ne!(missing_field, reference);
     assert!(check_log_parity(&missing_field, &logging_rs).is_err());
 
-    let missing_metric = readme.replacen(
+    let missing_metric = reference.replacen(
         "| `elo_blocks_scripts_skipped_total` | counter | The blocks that connected with script checks skipped under `--assumevalid` |\n",
         "",
         1,
     );
-    assert_ne!(missing_metric, readme);
+    assert_ne!(missing_metric, reference);
     assert!(check_metrics_parity(&missing_metric, &live).is_err());
 
-    let wrong_summary = readme.replacen("Returns a connected block", "Returns a header", 1);
-    assert_ne!(wrong_summary, readme);
+    let wrong_summary = reference.replacen("Returns a connected block", "Returns a header", 1);
+    assert_ne!(wrong_summary, reference);
     assert!(check_rpc_parity(&wrong_summary, &live_rpc).is_err());
 
-    let missing_rpc = readme.replacen(
+    let missing_rpc = reference.replacen(
         "| `Blockchain` | `getblock \"blockhash\" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |\n",
         "",
         1,
     );
-    assert_ne!(missing_rpc, readme);
+    assert_ne!(missing_rpc, reference);
     assert!(check_rpc_parity(&missing_rpc, &live_rpc).is_err());
 }
