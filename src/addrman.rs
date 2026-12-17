@@ -53,10 +53,18 @@ const FILE_MAGIC: [u8; 8] = *b"ELOADDR2";
 const KIND_IPV4: u8 = 4;
 const KIND_IPV6: u8 = 6;
 const KIND_TORV3: u8 = 8;
+const ENCODED_IPV4_BYTES: usize = 1 + 4;
+const ENCODED_IPV6_BYTES: usize = 1 + 16;
+const ENCODED_TORV3_BYTES: usize = 1 + crate::net::TORV3_PUBKEY_LEN;
 const CHECKSUM_LEN: usize = 32;
 const HEADER_BYTES_MIN: usize = 8 + 4 + 32 + 1 + 4 + 4;
 const HEADER_BYTES_MAX: usize = HEADER_BYTES_MIN + 8;
-const ENTRY_COMMON_BYTES_MAX: usize = 35 + 8 + 33 + 8 + 1 + 24 + 4;
+const ENTRY_COMMON_FIXED_BYTES: usize =
+    size_of::<u16>() + size_of::<u64>() + size_of::<u64>() + 1 + size_of::<u32>();
+const ENTRY_COMMON_BYTES_MIN: usize =
+    ENCODED_IPV4_BYTES + ENCODED_IPV4_BYTES + ENTRY_COMMON_FIXED_BYTES;
+const ENTRY_COMMON_BYTES_MAX: usize =
+    ENCODED_TORV3_BYTES + ENCODED_TORV3_BYTES + ENTRY_COMMON_FIXED_BYTES + 3 * size_of::<u64>();
 const NEW_ENTRY_FIXED_BYTES_MAX: usize = ENTRY_COMMON_BYTES_MAX + 1;
 const FILE_BYTES_MIN: usize = HEADER_BYTES_MIN + CHECKSUM_LEN;
 const FILE_BYTES_MAX: usize = HEADER_BYTES_MAX
@@ -89,6 +97,11 @@ const _: () = assert!(TRIED_COLLISIONS_MAX == 10);
 const _: () = assert!(SELECT_ITERS_MAX >= NEW_BUCKET_COUNT);
 const _: () = assert!(HEADER_BYTES_MIN == 53);
 const _: () = assert!(HEADER_BYTES_MAX == 61);
+const _: () = assert!(ENCODED_IPV4_BYTES == 5);
+const _: () = assert!(ENCODED_IPV6_BYTES == 17);
+const _: () = assert!(ENCODED_TORV3_BYTES == 33);
+const _: () = assert!(ENTRY_COMMON_FIXED_BYTES == 23);
+const _: () = assert!(ENTRY_COMMON_BYTES_MIN == 33);
 const _: () = assert!(ENTRY_COMMON_BYTES_MAX == 113);
 const _: () = assert!(FILE_BYTES_MIN == 85);
 const _: () = assert!(FILE_BYTES_MAX == 9_453_661);
@@ -371,20 +384,218 @@ pub enum LoadOutcome {
     Corrupt,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BucketRefCount(std::num::NonZeroU8);
+
+impl BucketRefCount {
+    fn new(refs: std::num::NonZeroU8) -> Self {
+        assert!(usize::from(refs.get()) <= NEW_BUCKETS_PER_ADDRESS);
+        Self(refs)
+    }
+
+    fn get(self) -> u8 {
+        self.0.get()
+    }
+
+    fn as_usize(self) -> usize {
+        let count = usize::from(self.0.get());
+        assert!(count <= NEW_BUCKETS_PER_ADDRESS);
+        count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotEntry {
+    addr: crate::net::NetSocketAddr,
+    services: u64,
+    source: crate::net::NetAddr,
+    last_seen: u64,
+    last_try: Option<u64>,
+    last_count_attempt: Option<u64>,
+    last_success: Option<u64>,
+    attempts: u32,
+}
+
+impl From<&AddrEntry> for SnapshotEntry {
+    fn from(entry: &AddrEntry) -> Self {
+        Self {
+            addr: entry.addr,
+            services: entry.services,
+            source: entry.source,
+            last_seen: entry.last_seen,
+            last_try: entry.last_try,
+            last_count_attempt: entry.last_count_attempt,
+            last_success: entry.last_success,
+            attempts: entry.attempts,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnapshotNewEntry {
+    id: AddrId,
+    refs: BucketRefCount,
+    entry: SnapshotEntry,
+}
+
+#[derive(Clone, Copy)]
+struct MergedNewEntry<'a> {
+    entry: &'a SnapshotEntry,
+    buckets: [u16; NEW_BUCKETS_PER_ADDRESS],
+    refs: BucketRefCount,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    bytes: Vec<u8>,
+    network: crate::chainparams::Network,
+    secret_key: [u8; 32],
+    last_good: Option<u64>,
     generation: u64,
+    tried_entries: Vec<SnapshotEntry>,
+    new_entries: Vec<SnapshotNewEntry>,
+    new_buckets: Vec<[Option<AddrId>; BUCKET_SIZE]>,
 }
 
 impl Snapshot {
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    fn merge_new_entries(&self, total_bucket_refs: usize) -> Vec<MergedNewEntry<'_>> {
+        assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
+        assert!(total_bucket_refs <= NEW_CAPACITY);
+
+        let mut bucket_refs: Vec<(AddrId, u16)> = Vec::with_capacity(total_bucket_refs);
+        for (bucket_index, bucket) in self.new_buckets.iter().enumerate() {
+            let bucket_u16 = u16::try_from(bucket_index).expect("NEW_BUCKET_COUNT fits in u16");
+            for &id in bucket.iter().flatten() {
+                assert!(bucket_refs.len() < total_bucket_refs);
+                bucket_refs.push((id, bucket_u16));
+            }
+        }
+        assert_eq!(bucket_refs.len(), total_bucket_refs);
+        bucket_refs.sort_unstable();
+
+        let mut merged_new = Vec::with_capacity(self.new_entries.len());
+        let mut remaining = bucket_refs.into_iter();
+        for new_entry in &self.new_entries {
+            let mut buckets = [0_u16; NEW_BUCKETS_PER_ADDRESS];
+            let active = &mut buckets[..new_entry.refs.as_usize()];
+            for slot in active.iter_mut() {
+                let (id, bucket) = remaining.next().expect("each reference has a bucket");
+                assert_eq!(id, new_entry.id);
+                *slot = bucket;
+            }
+            assert!(active.windows(2).all(|pair| pair[0] < pair[1]));
+            merged_new.push(MergedNewEntry {
+                entry: &new_entry.entry,
+                buckets,
+                refs: new_entry.refs,
+            });
+        }
+        assert_eq!(remaining.len(), 0);
+        assert_eq!(merged_new.len(), self.new_entries.len());
+        merged_new
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        assert!(self.tried_entries.len() <= TRIED_CAPACITY);
+        assert!(self.new_entries.len() <= NEW_CAPACITY);
+        assert!(
+            self.new_entries
+                .windows(2)
+                .all(|pair| pair[0].id < pair[1].id)
+        );
+
+        let mut total_bucket_refs = 0_usize;
+        let mut exact_len = HEADER_BYTES_MIN + CHECKSUM_LEN;
+        if self.last_good.is_some() {
+            exact_len += size_of::<u64>();
+        }
+        for entry in &self.tried_entries {
+            exact_len += encoded_entry_common_len(entry);
+        }
+        for new_entry in &self.new_entries {
+            let ref_count = new_entry.refs.as_usize();
+            total_bucket_refs += ref_count;
+            exact_len +=
+                encoded_entry_common_len(&new_entry.entry) + 1 + ref_count * size_of::<u16>();
+        }
+        assert!(total_bucket_refs <= NEW_CAPACITY);
+        assert!(exact_len >= FILE_BYTES_MIN, "{exact_len}");
+        assert!(exact_len <= FILE_BYTES_MAX, "{exact_len}");
+
+        let mut merged_new = self.merge_new_entries(total_bucket_refs);
+        let mut sorted_tried: Vec<&SnapshotEntry> = self.tried_entries.iter().collect();
+        sorted_tried.sort_unstable_by_key(|entry| entry.addr);
+        merged_new.sort_unstable_by_key(|merged| merged.entry.addr);
+        assert_addrs_unique_and_disjoint(&sorted_tried, &merged_new);
+
+        let mut out = Vec::with_capacity(exact_len);
+        out.extend_from_slice(&FILE_MAGIC);
+        out.extend_from_slice(&self.network.magic());
+        out.extend_from_slice(&self.secret_key);
+        match self.last_good {
+            None => out.push(0),
+            Some(ts) => {
+                out.push(1);
+                out.extend_from_slice(&ts.to_le_bytes());
+            }
+        }
+        let tried_u32 = u32::try_from(sorted_tried.len()).expect("TRIED_CAPACITY fits in u32");
+        let new_u32 = u32::try_from(merged_new.len()).expect("NEW_CAPACITY fits in u32");
+        out.extend_from_slice(&tried_u32.to_le_bytes());
+        out.extend_from_slice(&new_u32.to_le_bytes());
+
+        for entry in sorted_tried {
+            assert!(is_acceptable(entry.addr, self.network));
+            assert!(is_acceptable_services(entry.services));
+            encode_entry_common(&mut out, entry);
+        }
+        for merged in merged_new {
+            assert!(is_acceptable(merged.entry.addr, self.network));
+            assert!(is_acceptable_services(merged.entry.services));
+            encode_entry_common(&mut out, merged.entry);
+            out.push(merged.refs.get());
+            for &bucket in &merged.buckets[..merged.refs.as_usize()] {
+                out.extend_from_slice(&bucket.to_le_bytes());
+            }
+        }
+
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
+        out.extend_from_slice(checksum.as_byte_array());
+        assert_eq!(out.len(), exact_len);
+        assert!(out.len() >= FILE_BYTES_MIN, "{}", out.len());
+        assert!(out.len() <= FILE_BYTES_MAX, "{}", out.len());
+        out
     }
 
     pub fn write(&self, dir: &std::path::Path) -> Result<SavedGeneration, std::io::Error> {
-        write_encoded(dir, &self.bytes)?;
+        assert!(self.generation > 0);
+        let encoded = self.encode();
+        write_encoded(dir, &encoded)?;
         Ok(SavedGeneration(self.generation))
+    }
+}
+
+fn assert_addrs_unique_and_disjoint(
+    mut sorted_tried: &[&SnapshotEntry],
+    mut merged_new: &[MergedNewEntry<'_>],
+) {
+    assert!(
+        sorted_tried
+            .windows(2)
+            .all(|pair| pair[0].addr < pair[1].addr)
+    );
+    assert!(
+        merged_new
+            .windows(2)
+            .all(|pair| pair[0].entry.addr < pair[1].entry.addr)
+    );
+    while let ([tried, rest_tried @ ..], [new, rest_new @ ..]) = (sorted_tried, merged_new) {
+        match tried.addr.cmp(&new.entry.addr) {
+            std::cmp::Ordering::Less => sorted_tried = rest_tried,
+            std::cmp::Ordering::Greater => merged_new = rest_new,
+            std::cmp::Ordering::Equal => {
+                panic!("duplicate address across tried and new tables");
+            }
+        }
     }
 }
 
@@ -502,14 +713,53 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.generation != self.saved_generation
     }
 
+    fn snapshot(&self) -> Snapshot {
+        assert!(self.tried_count <= TRIED_CAPACITY);
+        assert!(self.new_count <= NEW_CAPACITY);
+        assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
+        assert_eq!(self.entries.len(), self.addr_to_id.len());
+        assert_eq!(self.len(), self.entries.len());
+        assert!(self.saved_generation <= self.generation);
+
+        let mut tried_entries = Vec::with_capacity(self.tried_count);
+        let mut new_entries = Vec::with_capacity(self.new_count);
+        for (&id, entry) in &self.entries {
+            let snapshot_entry = SnapshotEntry::from(entry);
+            match entry.table {
+                Table::Tried => {
+                    assert!(tried_entries.len() < self.tried_count);
+                    tried_entries.push(snapshot_entry);
+                }
+                Table::New { refs } => {
+                    assert!(new_entries.len() < self.new_count);
+                    new_entries.push(SnapshotNewEntry {
+                        id,
+                        refs: BucketRefCount::new(refs),
+                        entry: snapshot_entry,
+                    });
+                }
+            }
+        }
+        assert_eq!(tried_entries.len(), self.tried_count);
+        assert_eq!(new_entries.len(), self.new_count);
+
+        Snapshot {
+            network: self.network,
+            secret_key: self.secret_key,
+            last_good: self.last_good,
+            generation: self.generation,
+            tried_entries,
+            new_entries,
+            new_buckets: self.new_buckets.clone(),
+        }
+    }
+
     pub fn snapshot_if_dirty(&self) -> Option<Snapshot> {
+        assert!(self.saved_generation <= self.generation);
         if !self.is_dirty() {
             return None;
         }
-        Some(Snapshot {
-            bytes: self.encode(),
-            generation: self.generation,
-        })
+        Some(self.snapshot())
     }
 
     pub fn mark_saved(&mut self, saved: SavedGeneration) {
@@ -518,77 +768,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        assert!(self.tried_count <= TRIED_CAPACITY);
-        assert!(self.new_count <= NEW_CAPACITY);
-        assert_eq!(self.entries.len(), self.addr_to_id.len());
-        assert_eq!(self.len(), self.entries.len());
-
-        let mut new_entry_buckets: std::collections::BTreeMap<AddrId, Vec<u16>> =
-            std::collections::BTreeMap::new();
-        for (bucket_idx, bucket) in self.new_buckets.iter().enumerate() {
-            let bucket_u16 = u16::try_from(bucket_idx).expect("NEW_BUCKET_COUNT fits in u16");
-            for id in bucket.iter().flatten() {
-                new_entry_buckets.entry(*id).or_default().push(bucket_u16);
-            }
-        }
-
-        let mut tried_entries: Vec<&AddrEntry> = Vec::with_capacity(self.tried_count);
-        let mut new_entries: Vec<(&AddrEntry, Vec<u16>)> = Vec::with_capacity(self.new_count);
-        for id in self.addr_to_id.values() {
-            let entry = self.entries.get(id).expect("addr_to_id matches entries");
-            match entry.table {
-                Table::Tried => tried_entries.push(entry),
-                Table::New { refs } => {
-                    let buckets = new_entry_buckets
-                        .remove(id)
-                        .expect("new entry appears in new_buckets");
-                    assert_eq!(buckets.len(), usize::from(refs.get()));
-                    new_entries.push((entry, buckets));
-                }
-            }
-        }
-        assert_eq!(tried_entries.len(), self.tried_count);
-        assert_eq!(new_entries.len(), self.new_count);
-        assert!(new_entry_buckets.is_empty());
-
-        let mut out = Vec::with_capacity(HEADER_BYTES_MAX + CHECKSUM_LEN);
-        out.extend_from_slice(&FILE_MAGIC);
-        out.extend_from_slice(&self.network.magic());
-        out.extend_from_slice(&self.secret_key);
-        match self.last_good {
-            None => out.push(0),
-            Some(ts) => {
-                out.push(1);
-                out.extend_from_slice(&ts.to_le_bytes());
-            }
-        }
-        let tried_u32 = u32::try_from(self.tried_count).expect("TRIED_CAPACITY fits in u32");
-        let new_u32 = u32::try_from(self.new_count).expect("NEW_CAPACITY fits in u32");
-        out.extend_from_slice(&tried_u32.to_le_bytes());
-        out.extend_from_slice(&new_u32.to_le_bytes());
-
-        for entry in tried_entries {
-            assert!(is_acceptable(entry.addr, self.network));
-            assert!(is_acceptable_services(entry.services));
-            encode_entry_common(&mut out, entry);
-        }
-        for (entry, buckets) in new_entries {
-            assert!(is_acceptable(entry.addr, self.network));
-            assert!(is_acceptable_services(entry.services));
-            assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
-            encode_entry_common(&mut out, entry);
-            let refs = u8::try_from(buckets.len()).expect("refs fits in u8");
-            out.push(refs);
-            for bucket in buckets {
-                out.extend_from_slice(&bucket.to_le_bytes());
-            }
-        }
-
-        let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
-        out.extend_from_slice(checksum.as_byte_array());
-        assert!(out.len() >= FILE_BYTES_MIN, "{}", out.len());
-        assert!(out.len() <= FILE_BYTES_MAX, "{}", out.len());
-        out
+        self.snapshot().encode()
     }
 
     pub fn decode(
@@ -1475,8 +1655,35 @@ fn read_file(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(bytes)
 }
 
+fn encoded_ip_len(addr: crate::net::NetAddr) -> usize {
+    match addr {
+        crate::net::NetAddr::V4(_) => ENCODED_IPV4_BYTES,
+        crate::net::NetAddr::V6(_) => ENCODED_IPV6_BYTES,
+        crate::net::NetAddr::TorV3(_) => ENCODED_TORV3_BYTES,
+    }
+}
+
+fn encoded_entry_common_len(entry: &SnapshotEntry) -> usize {
+    let mut len =
+        encoded_ip_len(entry.addr.addr()) + encoded_ip_len(entry.source) + ENTRY_COMMON_FIXED_BYTES;
+    if entry.last_try.is_some() {
+        len += size_of::<u64>();
+    }
+    if entry.last_count_attempt.is_some() {
+        len += size_of::<u64>();
+    }
+    if entry.last_success.is_some() {
+        len += size_of::<u64>();
+    }
+    assert!(len >= ENTRY_COMMON_BYTES_MIN);
+    assert!(len <= ENTRY_COMMON_BYTES_MAX);
+    len
+}
+
 fn encode_ip(out: &mut Vec<u8>, addr: crate::net::NetAddr) {
-    match addr.to_canonical() {
+    assert_eq!(addr, addr.to_canonical());
+    let start_len = out.len();
+    match addr {
         crate::net::NetAddr::V4(v4) => {
             out.push(KIND_IPV4);
             out.extend_from_slice(&v4.octets());
@@ -1490,9 +1697,11 @@ fn encode_ip(out: &mut Vec<u8>, addr: crate::net::NetAddr) {
             out.extend_from_slice(&pubkey);
         }
     }
+    assert_eq!(out.len() - start_len, encoded_ip_len(addr));
 }
 
-fn encode_entry_common(out: &mut Vec<u8>, entry: &AddrEntry) {
+fn encode_entry_common(out: &mut Vec<u8>, entry: &SnapshotEntry) {
+    let start_len = out.len();
     encode_ip(out, entry.addr.addr());
     out.extend_from_slice(&entry.addr.port().to_be_bytes());
     out.extend_from_slice(&entry.services.to_le_bytes());
@@ -1520,6 +1729,7 @@ fn encode_entry_common(out: &mut Vec<u8>, entry: &AddrEntry) {
         out.extend_from_slice(&ts.to_le_bytes());
     }
     out.extend_from_slice(&entry.attempts.to_le_bytes());
+    assert_eq!(out.len() - start_len, encoded_entry_common_len(entry));
 }
 
 fn take_array<const N: usize>(cursor: &mut &[u8]) -> Result<[u8; N], DecodeError> {
@@ -3171,7 +3381,9 @@ mod tests {
         for bucket in 0..u16::try_from(super::NEW_BUCKETS_PER_ADDRESS).unwrap() {
             max_refs.extend_from_slice(&bucket.to_le_bytes());
         }
-        let decoded_max_refs = super::AddrMan::decode(net, mapper, &sign_body(max_refs)).unwrap();
+        let max_refs = sign_body(max_refs);
+        let decoded_max_refs = super::AddrMan::decode(net, mapper, &max_refs).unwrap();
+        assert_eq!(decoded_max_refs.encode(), max_refs);
         assert_eq!(
             decoded_max_refs.get(a2).unwrap().table,
             super::Table::New {
@@ -3397,7 +3609,7 @@ mod tests {
         let dir = temp_dir("dirty");
         assert!(am.is_dirty());
         let snap1 = am.snapshot_if_dirty().unwrap();
-        assert_eq!(snap1.bytes().len(), super::FILE_BYTES_MIN);
+        assert_eq!(snap1.encode().len(), super::FILE_BYTES_MIN);
         let gen1 = snap1.write(&dir).unwrap();
         am.mark_saved(gen1);
         assert!(!am.is_dirty());
@@ -3749,5 +3961,151 @@ mod tests {
         let (fallback, _) = super::AddrMan::load(&dir, net, mapper, [0x11_u8; 32]).unwrap();
         assert!(fallback.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_preserves_legacy_encoding_and_isolates_mutations() {
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = TestPrefixMapper;
+        let secret = [0x5c_u8; 32];
+        let now = 50_000_000_u64;
+        let mut am = super::AddrMan::new(secret, net, mapper);
+        let mut rng = ConstRng(0);
+
+        let src_a = v4_ip(70, 1, 1, 1);
+        let src_b = v4_ip(80, 2, 2, 2);
+        let src_c = std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db9, 1, 2, 3, 4, 5, 6));
+        let tor_src = crate::net::NetAddr::TorV3([0x33_u8; crate::net::TORV3_PUBKEY_LEN]);
+
+        let tried_v6_hi = crate::net::NetSocketAddr::from(std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db9, 9, 9, 1, 2, 3, 4)),
+            8333,
+        ));
+        let tried_v4_hi = v4_addr(90, 9, 9, 9, 8333);
+        let tried_v4_lo = v4_addr(44, 1, 1, 1, 8333);
+        let tried_tor =
+            crate::net::NetSocketAddr::tor_v3([0x22_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+
+        let new_v6_hi = crate::net::NetSocketAddr::from(std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db9, 8, 8, 1, 2, 3, 4)),
+            8333,
+        ));
+        let new_v4_hi = v4_addr(88, 8, 8, 8, 8333);
+        let new_v4_lo = v4_addr(45, 2, 2, 2, 8333);
+        let new_tor =
+            crate::net::NetSocketAddr::tor_v3([0x99_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+
+        assert!(am.add(tried_v6_hi, 1, now - 5_000, src_c, 0, now, &mut rng));
+        assert!(am.add(tried_v4_hi, 9, now - 4_000, src_a, 0, now, &mut rng));
+        assert!(am.add(tried_v4_lo, 1, now - 3_000, src_b, 0, now, &mut rng));
+        assert!(am.add(tried_tor, 1, now - 2_000, tor_src, 0, now, &mut rng));
+        assert!(am.good(tried_v6_hi, true, now));
+        assert!(am.good(tried_v4_hi, true, now + 1));
+        assert!(am.good(tried_v4_lo, true, now + 2));
+        assert!(am.good(tried_tor, true, now + 3));
+        am.attempt(tried_v4_hi, true, now + 4);
+        am.attempt(tried_v4_lo, false, now + 5);
+
+        assert!(am.add(new_v6_hi, 1, now - 1_500, src_a, 0, now, &mut rng));
+        assert!(am.add(new_v6_hi, 1, now - 1_300, src_c, 0, now, &mut rng));
+        assert!(am.add(new_v4_hi, 1, now - 1_200, src_b, 0, now, &mut rng));
+        assert!(am.add(new_v4_hi, 1, now - 1_100, src_a, 0, now, &mut rng));
+        assert!(am.add(new_v4_lo, 9, now - 1_000, src_c, 0, now, &mut rng));
+        assert!(am.add(new_tor, 1, now - 900, tor_src, 0, now, &mut rng));
+        am.attempt(new_v4_hi, true, now + 6);
+
+        assert_eq!(refs(am.get(new_v6_hi).unwrap()), 2);
+        assert_eq!(refs(am.get(new_v4_hi).unwrap()), 2);
+        assert_eq!(am.tried_len(), 4);
+        assert_eq!(am.new_len(), 4);
+
+        let snap = am.snapshot_if_dirty().unwrap();
+        let expected = snap.encode();
+        let (_, checksum) = expected
+            .split_last_chunk::<{ super::CHECKSUM_LEN }>()
+            .unwrap();
+        let legacy_checksum = [
+            0x37, 0x9f, 0xf1, 0x66, 0x22, 0xe4, 0x12, 0xf2, 0xd9, 0x7c, 0x95, 0x8c, 0x2d, 0x89,
+            0xbb, 0xf8, 0x33, 0xc9, 0x5c, 0x34, 0x23, 0xc4, 0xf1, 0xa6, 0xa1, 0xf1, 0xb2, 0x66,
+            0x06, 0x1e, 0x4c, 0xd2,
+        ];
+        assert_eq!(checksum, &legacy_checksum);
+        assert_eq!(am.encode(), expected);
+
+        let decoded = super::AddrMan::decode(net, mapper, &expected).unwrap();
+        assert_invariants(&decoded);
+        assert_eq!(decoded.encode(), expected);
+
+        let extra_addr = v4_addr(66, 6, 6, 6, 8333);
+        assert!(am.add(extra_addr, 1, now, src_a, 0, now, &mut rng));
+        assert!(am.good(new_v4_lo, true, now + 10));
+        am.set_services(tried_v4_lo, 9);
+        assert_ne!(am.encode(), expected);
+        assert_eq!(snap.encode(), expected);
+
+        let dir = temp_dir("snapshot-isolation");
+        let saved = snap.write(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(super::FILENAME)).unwrap(), expected);
+        am.mark_saved(saved);
+        assert!(am.is_dirty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_round_trips_new_entries_without_tried_peers() {
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = TestPrefixMapper;
+        let now = 50_000_000_u64;
+        let mut new_only = super::AddrMan::new([0x5c; 32], net, mapper);
+        let mut rng = ConstRng(0);
+        let src_a = v4_ip(70, 1, 1, 1);
+        let src_b = v4_ip(80, 2, 2, 2);
+        let new_v4_hi = v4_addr(88, 8, 8, 8, 8333);
+        let new_v4_lo = v4_addr(45, 2, 2, 2, 8333);
+        assert!(new_only.add(new_v4_hi, 1, now - 200, src_a, 0, now, &mut rng));
+        assert!(new_only.add(new_v4_lo, 9, now - 100, src_b, 0, now, &mut rng));
+        let new_only_snap = new_only.snapshot_if_dirty().unwrap();
+        let new_only_bytes = new_only_snap.encode();
+        assert_eq!(new_only_bytes, new_only.encode());
+        let decoded_new_only = super::AddrMan::decode(net, mapper, &new_only_bytes).unwrap();
+        assert_invariants(&decoded_new_only);
+        assert_eq!(decoded_new_only.encode(), new_only_bytes);
+    }
+
+    #[test]
+    fn snapshot_encode_rejects_duplicate_addresses_within_and_across_tables() {
+        let net = crate::chainparams::Network::Mainnet;
+        let mapper = TestPrefixMapper;
+        let secret = [0x6d_u8; 32];
+        let now = 50_000_000_u64;
+        let mut am = super::AddrMan::new(secret, net, mapper);
+        let mut rng = super::SystemAddrRng::from_seed(91);
+        let src = v4_ip(70, 1, 1, 1);
+
+        let tried_a = v4_addr(44, 1, 1, 1, 8333);
+        let tried_b = v4_addr(66, 2, 2, 2, 8333);
+        let new_a = v4_addr(55, 3, 3, 3, 8333);
+        let new_b = v4_addr(77, 4, 4, 4, 8333);
+
+        assert!(am.add(tried_a, 1, now - 400, src, 0, now, &mut rng));
+        assert!(am.add(tried_b, 1, now - 300, src, 0, now, &mut rng));
+        assert!(am.good(tried_a, true, now));
+        assert!(am.good(tried_b, true, now + 1));
+        assert!(am.add(new_a, 1, now - 200, src, 0, now, &mut rng));
+        assert!(am.add(new_b, 1, now - 100, src, 0, now, &mut rng));
+
+        let base = am.snapshot_if_dirty().unwrap();
+
+        let mut dup_tried = base.clone();
+        dup_tried.tried_entries[1].addr = dup_tried.tried_entries[0].addr;
+        assert!(std::panic::catch_unwind(|| dup_tried.encode()).is_err());
+
+        let mut dup_new = base.clone();
+        dup_new.new_entries[1].entry.addr = dup_new.new_entries[0].entry.addr;
+        assert!(std::panic::catch_unwind(|| dup_new.encode()).is_err());
+
+        let mut dup_cross = base;
+        dup_cross.new_entries[1].entry.addr = tried_b;
+        assert!(std::panic::catch_unwind(|| dup_cross.encode()).is_err());
     }
 }
