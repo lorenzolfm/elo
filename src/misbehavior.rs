@@ -76,7 +76,9 @@ impl Violation {
             | crate::net::HandshakeError::Closed
             | crate::net::HandshakeError::Salt(_)
             | crate::net::HandshakeError::Entropy(_)
-            | crate::net::HandshakeError::Storage(_) => None,
+            | crate::net::HandshakeError::Storage(_)
+            | crate::net::HandshakeError::ChainClosed
+            | crate::net::HandshakeError::ChainBusy => None,
         }
     }
 
@@ -89,7 +91,8 @@ impl Violation {
             | crate::net::RunError::Io(_)
             | crate::net::RunError::Closed
             | crate::net::RunError::Evicted
-            | crate::net::RunError::Storage(_) => None,
+            | crate::net::RunError::Storage(_)
+            | crate::net::RunError::ChainClosed => None,
         }
     }
 

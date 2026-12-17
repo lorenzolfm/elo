@@ -205,6 +205,7 @@ pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
+    snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     peer_transport: std::cell::Cell<Option<PeerTransport>>,
@@ -345,10 +346,24 @@ impl PeerState {
 impl Metrics {
     pub fn new(chain: &crate::chain::Chain) -> Metrics {
         let progress = crate::net_processing::Progress::on_chain(chain);
+        Self::from_progress(progress, None)
+    }
+
+    pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
+        let snapshot = handle.watch_receiver();
+        let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
+        Self::from_progress(progress, Some(snapshot))
+    }
+
+    fn from_progress(
+        progress: crate::net_processing::Progress,
+        snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+    ) -> Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
+            snapshot,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             peer_transport: std::cell::Cell::new(None),
@@ -460,6 +475,17 @@ impl Metrics {
         self.peer_transport.set(None);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress(progress);
+    }
+
+    pub fn peer_wait_handle(&self, handle: &crate::chain::ChainHandle) {
+        assert_ne!(self.peer.get(), PeerState::Wait);
+        let progress = crate::net_processing::Progress::from_snapshot(handle.snapshot(), None);
+        assert_eq!(progress.chain_id(), self.chain_id);
+        assert!(progress.tip().work() >= self.progress.get().tip().work());
+        self.peer.set(PeerState::Wait);
+        self.peer_transport.set(None);
+        self.reconnects.set(self.reconnects.get().saturating_add(1));
+        self.progress.set(progress);
     }
 
     pub(crate) fn set_peer_state(&self, state: PeerState) {
@@ -584,7 +610,16 @@ impl Metrics {
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
-        let progress = self.progress.get();
+        let stored_progress = self.progress.get();
+        let progress = match &self.snapshot {
+            Some(snapshot) => crate::net_processing::Progress::from_snapshot_with_peer(
+                *snapshot.borrow(),
+                stored_progress.low_work_download(),
+                stored_progress.blocks_in_flight(),
+                stored_progress.peer_stall(),
+            ),
+            None => stored_progress,
+        };
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
         let (presync_height, redownload_height) = match progress.low_work_download() {

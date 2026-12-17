@@ -70,6 +70,8 @@ impl IndexProgressThrottle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndexErrorKind {
+    ChainClosed,
+    AlreadyRunning,
     NoStore,
     Storage(crate::storage::StorageError),
     CorruptBlockMeta {
@@ -122,6 +124,8 @@ impl IndexError {
 impl std::fmt::Display for IndexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
+            IndexErrorKind::ChainClosed => write!(f, "chain owner thread is not running"),
+            IndexErrorKind::AlreadyRunning => write!(f, "index runner already active"),
             IndexErrorKind::NoStore => write!(f, "index requires persistent storage"),
             IndexErrorKind::Storage(error) => write!(f, "{error}"),
             IndexErrorKind::CorruptBlockMeta {
@@ -904,12 +908,45 @@ fn prepare_consumer_batch(
     consumer: &dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<Option<ConsumerBatch>, IndexError> {
+    prepare_consumer_batch_from(
+        chain.is_commit_in_flight(),
+        chain.shared_store(),
+        chain.network(),
+        |height| chain.header_hash_at(height),
+        consumer,
+        batch_max,
+    )
+}
+
+fn prepare_consumer_batch_on_inner(
+    chain: &crate::chain::ChainInner,
+    consumer: &dyn IndexConsumer,
+    batch_max: usize,
+) -> Result<Option<ConsumerBatch>, IndexError> {
+    prepare_consumer_batch_from(
+        chain.is_commit_in_flight(),
+        chain.shared_store(),
+        chain.network(),
+        |height| chain.header_hash_at(height),
+        consumer,
+        batch_max,
+    )
+}
+
+fn prepare_consumer_batch_from(
+    commit_in_flight: bool,
+    shared_store: Option<crate::chain::SharedHeaderStore>,
+    network: crate::chainparams::Network,
+    header_hash_at: impl Fn(usize) -> bitcoin_hashes::sha256d::Hash,
+    consumer: &dyn IndexConsumer,
+    batch_max: usize,
+) -> Result<Option<ConsumerBatch>, IndexError> {
     assert!(batch_max >= 1);
     assert!(batch_max <= BATCH_BLOCKS_MAX);
-    if chain.is_commit_in_flight() {
+    if commit_in_flight {
         return Ok(None);
     }
-    let Some(store) = chain.shared_store() else {
+    let Some(store) = shared_store else {
         return Err(IndexError::new(IndexErrorKind::NoStore));
     };
     let (committed_height, reorg_epoch) = {
@@ -921,7 +958,7 @@ fn prepare_consumer_batch(
         (guard.staged_blocks_height(), guard.reorg_epoch())
     };
     let committed_hash =
-        |height: usize| (height <= committed_height).then(|| chain.header_hash_at(height));
+        |height: usize| (height <= committed_height).then(|| header_hash_at(height));
 
     if let Some(tip) = consumer.committed_tip()
         && committed_hash(tip.height) != Some(tip.block_hash)
@@ -964,10 +1001,10 @@ fn prepare_consumer_batch(
         let Some(start_nz) = std::num::NonZeroUsize::new(start_height) else {
             unreachable!("connected block height is nonzero");
         };
-        let first_hash = chain.header_hash_at(start_height);
+        let first_hash = header_hash_at(start_height);
         let mut rest_hashes = Vec::with_capacity(end_height - start_height);
         for height in (start_height + 1)..=end_height {
-            rest_hashes.push(chain.header_hash_at(height));
+            rest_hashes.push(header_hash_at(height));
         }
         AdvancePlan::Blocks {
             include_genesis,
@@ -979,7 +1016,7 @@ fn prepare_consumer_batch(
     Ok(Some(ConsumerBatch::Advance {
         store,
         reorg_epoch,
-        network: chain.network(),
+        network,
         committed_height,
         plan,
     }))
@@ -1239,6 +1276,21 @@ pub(crate) fn step_consumer(
     execute_consumer_batch(consumer, batch)
 }
 
+pub(crate) fn step_consumer_on_inner(
+    chain: &mut crate::chain::ChainInner,
+    consumer: &mut dyn IndexConsumer,
+    batch_max: usize,
+) -> Result<StepOutcome, IndexError> {
+    let Some(batch) = prepare_consumer_batch_on_inner(chain, consumer, batch_max)? else {
+        return Ok(StepOutcome::Idle);
+    };
+    let outcome = execute_consumer_batch(consumer, batch)?;
+    if !matches!(outcome, StepOutcome::Idle) {
+        chain.publish_snapshot();
+    }
+    Ok(outcome)
+}
+
 struct BatchOutput {
     consumer: Box<dyn IndexConsumer>,
     outcome: Result<StepOutcome, IndexError>,
@@ -1253,9 +1305,53 @@ enum RunnerState {
     },
 }
 
+pub(crate) type IndexBatchReply =
+    tokio::sync::oneshot::Receiver<Result<Vec<IndexProgress>, IndexError>>;
+
+enum IndexRunnerMode {
+    Sync {
+        chain: crate::chain::ChainView,
+        state: RunnerState,
+    },
+    Handle {
+        chain: crate::chain::ChainHandle,
+        watch: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        in_flight: Option<IndexBatchReply>,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+    },
+}
+
 pub struct IndexRunner {
-    chain: crate::chain::ChainView,
-    state: RunnerState,
+    mode: IndexRunnerMode,
+}
+
+pub(crate) fn open_consumers_with_heights(
+    store: &crate::storage::HeaderStore,
+    config: IndexConfig,
+) -> (Vec<Box<dyn IndexConsumer>>, IndexHeights) {
+    assert!(config.blockfilterindex || config.txindex);
+    let mut consumers = Vec::with_capacity(IndexName::COUNT);
+    let mut add = |consumer: Box<dyn IndexConsumer>| {
+        let height = consumer.committed_tip().map_or(0, |tip| tip.height);
+        consumers.push(consumer);
+        height
+    };
+    let blockfilter = config
+        .blockfilterindex
+        .then(|| add(Box::new(BlockFilterConsumer::open(store))));
+    let transactions = config.txindex.then(|| TransactionIndexHeights {
+        txpos: add(Box::new(TxposConsumer::open(store))),
+        txid: add(Box::new(TxidConsumer::open(store))),
+    });
+    assert!(!consumers.is_empty());
+    assert!(consumers.len() <= IndexName::COUNT);
+    (
+        consumers,
+        IndexHeights {
+            blockfilter,
+            transactions,
+        },
+    )
 }
 
 impl IndexRunner {
@@ -1271,35 +1367,16 @@ impl IndexRunner {
         config: IndexConfig,
     ) -> Result<(IndexRunner, IndexHeights), IndexError> {
         assert!(config.blockfilterindex || config.txindex);
-        let Some((consumers, heights)) = chain.with_store(|store| {
-            let mut consumers = Vec::with_capacity(IndexName::COUNT);
-            let mut add = |consumer: Box<dyn IndexConsumer>| {
-                let height = consumer.committed_tip().map_or(0, |tip| tip.height);
-                consumers.push(consumer);
-                height
-            };
-            let blockfilter = config
-                .blockfilterindex
-                .then(|| add(Box::new(BlockFilterConsumer::open(store))));
-            let transactions = config.txindex.then(|| TransactionIndexHeights {
-                txpos: add(Box::new(TxposConsumer::open(store))),
-                txid: add(Box::new(TxidConsumer::open(store))),
-            });
-            (
-                consumers,
-                IndexHeights {
-                    blockfilter,
-                    transactions,
-                },
-            )
-        }) else {
+        let Some((consumers, heights)) =
+            chain.with_store(|store| open_consumers_with_heights(store, config))
+        else {
             return Err(IndexError::new(IndexErrorKind::NoStore));
         };
-        assert!(!consumers.is_empty());
-        assert!(consumers.len() <= IndexName::COUNT);
         let runner = IndexRunner {
-            chain,
-            state: RunnerState::Idle(consumers),
+            mode: IndexRunnerMode::Sync {
+                chain,
+                state: RunnerState::Idle(consumers),
+            },
         };
         Ok((runner, heights))
     }
@@ -1315,12 +1392,66 @@ impl IndexRunner {
         )
     }
 
-    async fn await_in_flight(&mut self) -> Option<(IndexName, Result<StepOutcome, IndexError>)> {
-        if matches!(self.state, RunnerState::Idle(_)) {
+    pub async fn open_handle(
+        chain: crate::chain::ChainHandle,
+        config: IndexConfig,
+    ) -> Result<IndexRunner, IndexError> {
+        Self::open_handle_with_heights(chain, config)
+            .await
+            .map(|(runner, _)| runner)
+    }
+
+    pub async fn open_handle_with_heights(
+        chain: crate::chain::ChainHandle,
+        config: IndexConfig,
+    ) -> Result<(IndexRunner, IndexHeights), IndexError> {
+        assert!(config.blockfilterindex || config.txindex);
+        let guard = chain
+            .indexes
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| IndexError::new(IndexErrorKind::AlreadyRunning))?;
+        match chain.open_indexes(config).await {
+            Ok(Ok(heights)) => {
+                let watch = chain.watch_receiver();
+                let runner = IndexRunner {
+                    mode: IndexRunnerMode::Handle {
+                        chain,
+                        watch,
+                        in_flight: None,
+                        _guard: guard,
+                    },
+                };
+                Ok((runner, heights))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(crate::chain::ChainCallError::Closed) => {
+                Err(IndexError::new(IndexErrorKind::ChainClosed))
+            }
+        }
+    }
+
+    pub async fn with_block_filter_handle(
+        chain: crate::chain::ChainHandle,
+    ) -> Result<IndexRunner, IndexError> {
+        IndexRunner::open_handle(
+            chain,
+            IndexConfig {
+                blockfilterindex: true,
+                txindex: false,
+            },
+        )
+        .await
+    }
+
+    async fn await_in_flight(
+        state: &mut RunnerState,
+    ) -> Option<(IndexName, Result<StepOutcome, IndexError>)> {
+        if matches!(state, RunnerState::Idle(_)) {
             return None;
         }
         let finished = std::future::poll_fn(|context| {
-            let RunnerState::InFlight { handle, .. } = &mut self.state else {
+            let RunnerState::InFlight { handle, .. } = state else {
                 unreachable!("in-flight index batch missing");
             };
             match std::pin::Pin::new(handle).poll(context) {
@@ -1330,8 +1461,7 @@ impl IndexRunner {
                         Err(error) => panic!("index batch task failed: {error}"),
                     };
                     let name = output.consumer.name();
-                    let old_state =
-                        std::mem::replace(&mut self.state, RunnerState::Idle(Vec::new()));
+                    let old_state = std::mem::replace(state, RunnerState::Idle(Vec::new()));
                     let RunnerState::InFlight {
                         mut before, after, ..
                     } = old_state
@@ -1340,7 +1470,7 @@ impl IndexRunner {
                     };
                     before.push(output.consumer);
                     before.extend(after);
-                    self.state = RunnerState::Idle(before);
+                    *state = RunnerState::Idle(before);
                     std::task::Poll::Ready((name, output.outcome))
                 }
                 std::task::Poll::Pending => std::task::Poll::Pending,
@@ -1378,8 +1508,8 @@ impl IndexRunner {
         }
     }
 
-    fn spawn_batch(&mut self, consumer_index: usize, batch: ConsumerBatch) {
-        let old_state = std::mem::replace(&mut self.state, RunnerState::Idle(Vec::new()));
+    fn spawn_batch(state: &mut RunnerState, consumer_index: usize, batch: ConsumerBatch) {
+        let old_state = std::mem::replace(state, RunnerState::Idle(Vec::new()));
         let RunnerState::Idle(mut consumers) = old_state else {
             unreachable!("spawn_batch requires idle runner");
         };
@@ -1390,62 +1520,119 @@ impl IndexRunner {
             let outcome = execute_consumer_batch(consumer.as_mut(), batch);
             BatchOutput { consumer, outcome }
         });
-        self.state = RunnerState::InFlight {
+        *state = RunnerState::InFlight {
             before: consumers,
             after,
             handle,
         };
     }
 
-    pub async fn drain(&mut self) {
-        let _drained = self.await_in_flight().await;
-        assert!(matches!(self.state, RunnerState::Idle(_)));
+    async fn finish_index_batch(
+        in_flight: &mut Option<IndexBatchReply>,
+    ) -> Result<Vec<IndexProgress>, IndexError> {
+        let result = in_flight.as_mut().expect("index batch pending").await;
+        *in_flight = None;
+        result.map_err(|_| IndexError::new(IndexErrorKind::ChainClosed))?
+    }
+
+    pub async fn drain(&mut self) -> Result<(), IndexError> {
+        match &mut self.mode {
+            IndexRunnerMode::Sync { state, .. } => {
+                if let Some((_, outcome)) = Self::await_in_flight(state).await {
+                    outcome?;
+                }
+                assert!(matches!(state, RunnerState::Idle(_)));
+            }
+            IndexRunnerMode::Handle { in_flight, .. } => {
+                if in_flight.is_some() {
+                    Self::finish_index_batch(in_flight).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn run(
         &mut self,
         mut on_commit: impl FnMut(IndexProgress) -> Result<(), std::io::Error>,
     ) -> Result<std::convert::Infallible, RunError> {
-        if let Some((name, outcome)) = self.await_in_flight().await {
-            Self::emit_outcome(name, outcome, &mut on_commit)?;
-            yield_now().await;
-        }
-        loop {
-            let generation = self.chain.change_generation();
-            let mut any_work = false;
-            let consumer_count = match &self.state {
-                RunnerState::Idle(consumers) => consumers.len(),
-                RunnerState::InFlight { .. } => unreachable!("runner idle at loop start"),
-            };
-            assert!(consumer_count >= 1);
-            assert!(consumer_count <= IndexName::COUNT);
-            for consumer_index in 0..consumer_count {
-                let batch = {
-                    let RunnerState::Idle(consumers) = &self.state else {
-                        unreachable!("runner idle before batch prepare");
-                    };
-                    prepare_consumer_batch(
-                        &self.chain,
-                        consumers[consumer_index].as_ref(),
-                        BATCH_BLOCKS_MAX,
-                    )
-                    .map_err(RunError::Index)?
-                };
-                let Some(batch) = batch else {
-                    continue;
-                };
-                self.spawn_batch(consumer_index, batch);
-                let Some((name, outcome)) = self.await_in_flight().await else {
-                    unreachable!("just-spawned index batch missing");
-                };
-                if Self::emit_outcome(name, outcome, &mut on_commit)? {
-                    any_work = true;
+        match &mut self.mode {
+            IndexRunnerMode::Sync { chain, state } => {
+                if let Some((name, outcome)) = Self::await_in_flight(state).await {
+                    Self::emit_outcome(name, outcome, &mut on_commit)?;
                     yield_now().await;
                 }
+                loop {
+                    let generation = chain.change_generation();
+                    let mut any_work = false;
+                    let consumer_count = match state {
+                        RunnerState::Idle(consumers) => consumers.len(),
+                        RunnerState::InFlight { .. } => {
+                            unreachable!("runner idle at loop start")
+                        }
+                    };
+                    assert!(consumer_count >= 1);
+                    assert!(consumer_count <= IndexName::COUNT);
+                    for consumer_index in 0..consumer_count {
+                        let batch = {
+                            let RunnerState::Idle(consumers) = state else {
+                                unreachable!("runner idle before batch prepare");
+                            };
+                            prepare_consumer_batch(
+                                chain,
+                                consumers[consumer_index].as_ref(),
+                                BATCH_BLOCKS_MAX,
+                            )
+                            .map_err(RunError::Index)?
+                        };
+                        let Some(batch) = batch else {
+                            continue;
+                        };
+                        Self::spawn_batch(state, consumer_index, batch);
+                        let Some((name, outcome)) = Self::await_in_flight(state).await else {
+                            unreachable!("just-spawned index batch missing");
+                        };
+                        if Self::emit_outcome(name, outcome, &mut on_commit)? {
+                            any_work = true;
+                            yield_now().await;
+                        }
+                    }
+                    if !any_work {
+                        chain.wait_change(generation).await;
+                    }
+                }
             }
-            if !any_work {
-                self.chain.wait_change(generation).await;
-            }
+            IndexRunnerMode::Handle {
+                chain,
+                watch,
+                in_flight,
+                ..
+            } => loop {
+                if in_flight.is_none() {
+                    watch.borrow_and_update();
+                    let batch = chain
+                        .start_index_batch(BATCH_BLOCKS_MAX)
+                        .await
+                        .map_err(|_| {
+                            RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
+                        })?;
+                    *in_flight = Some(batch);
+                }
+                let commits = Self::finish_index_batch(in_flight)
+                    .await
+                    .map_err(RunError::Index)?;
+                assert!(commits.len() <= IndexName::COUNT);
+                if commits.is_empty() {
+                    watch.changed().await.map_err(|_| {
+                        RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
+                    })?;
+                } else {
+                    for progress in commits {
+                        on_commit(progress).map_err(RunError::Stdout)?;
+                    }
+                    yield_now().await;
+                }
+            },
         }
     }
 }
@@ -2796,6 +2983,92 @@ mod tests {
         assert_eq!(chain.filter_height(), Some(1));
     }
 
+    #[test]
+    fn step_consumer_on_inner_idles_while_header_commit_is_in_flight() {
+        let network = crate::chainparams::Network::Regtest;
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut inner = crate::chain::ChainInner::open_with_storage_work_min_and_nursery::<
+            std::convert::Infallible,
+        >(
+            network,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::from_be_bytes(network.chain_work_min()),
+            crate::chainparams::AssumeValid::disabled(),
+            std::num::NonZeroUsize::new(1 << 20).unwrap(),
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let cb1 = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block1 = mine_block(network.genesis(), cb1, Vec::new());
+        let cb2 = make_coinbase(
+            2,
+            2,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let block2 = mine_block(block1.header, cb2, Vec::new());
+
+        let step1 = crate::chain::ChainAccess::prepare_extend(
+            &mut inner,
+            crate::fixtures::headers_batch(&[block1.header]),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let crate::chain::ChainStep::Pending(token1, commit1) = step1 else {
+            panic!("persistent chain extend must yield a pending commit");
+        };
+        let completed1 = commit1.run();
+        inner.finish_header_commit(token1, completed1).unwrap();
+        let pos1 = crate::chain::ChainAccess::block_position(
+            &inner,
+            std::num::NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let mut raw1 = Vec::new();
+        block1.encode(&mut raw1);
+        let checked1 = crate::block::CheckedBlock::decode_raw(pos1, &raw1).unwrap();
+        inner.connect_blocks(&checked1, &[]).unwrap();
+
+        let mut consumer = inner.with_store(super::BlockFilterConsumer::open).unwrap();
+        assert!(!inner.is_commit_in_flight());
+
+        let step2 = crate::chain::ChainAccess::prepare_extend(
+            &mut inner,
+            crate::fixtures::headers_batch(&[block2.header]),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let crate::chain::ChainStep::Pending(token2, commit2) = step2 else {
+            panic!("persistent chain extend must yield a pending commit");
+        };
+        assert!(inner.is_commit_in_flight());
+        assert_eq!(
+            super::step_consumer_on_inner(&mut inner, &mut consumer, 2).unwrap(),
+            super::StepOutcome::Idle
+        );
+
+        let completed2 = commit2.run();
+        inner.finish_header_commit(token2, completed2).unwrap();
+        assert!(!inner.is_commit_in_flight());
+        assert_eq!(
+            super::step_consumer_on_inner(&mut inner, &mut consumer, 2).unwrap(),
+            super::StepOutcome::Advanced { height: 1 }
+        );
+    }
+
     fn encode_tx_bytes(tx: &crate::transaction::Transaction) -> Vec<u8> {
         let mut bytes = Vec::new();
         tx.encode(&mut bytes);
@@ -3676,6 +3949,45 @@ mod tests {
     }
 
     #[test]
+    fn handle_runner_drain_reports_a_cancelled_runs_pending_write_error() {
+        let network = crate::chainparams::Network::Regtest;
+        let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
+            network,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let (reply, batch) = tokio::sync::oneshot::channel();
+        let mut runner = super::IndexRunner {
+            mode: super::IndexRunnerMode::Handle {
+                watch: chain.watch_receiver(),
+                _guard: chain.indexes.clone().try_lock_owned().unwrap(),
+                chain,
+                in_flight: Some(batch),
+            },
+        };
+        let error = super::IndexError::from(crate::storage::StorageError::from_io(
+            crate::storage::FileId::FilterMeta,
+            crate::storage::Operation::Write,
+            &std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            {
+                let mut run = std::pin::pin!(runner.run(|_| Ok(())));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(run.as_mut(), &mut cx).is_pending());
+            }
+            reply.send(Err(error)).unwrap();
+            assert_eq!(runner.drain().await, Err(error));
+            runner.drain().await.unwrap();
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn index_runner_offloads_off_runtime_thread_releases_lock_and_drains_on_shutdown() {
         use std::future::Future;
 
@@ -3723,8 +4035,10 @@ mod tests {
                 finished_commit: std::sync::Arc::clone(&finished_commit),
             };
             let mut runner = super::IndexRunner {
-                chain: chain.view(),
-                state: super::RunnerState::Idle(vec![Box::new(consumer)]),
+                mode: super::IndexRunnerMode::Sync {
+                    chain: chain.view(),
+                    state: super::RunnerState::Idle(vec![Box::new(consumer)]),
+                },
             };
 
             let view = chain.view();
@@ -3767,7 +4081,13 @@ mod tests {
                 assert!(!view.is_commit_in_flight());
             }
 
-            assert!(matches!(runner.state, super::RunnerState::InFlight { .. }));
+            assert!(matches!(
+                runner.mode,
+                super::IndexRunnerMode::Sync {
+                    state: super::RunnerState::InFlight { .. },
+                    ..
+                }
+            ));
             assert!(!finished_commit.load(std::sync::atomic::Ordering::SeqCst));
 
             let releaser = std::sync::Arc::clone(&release_connect);
@@ -3778,12 +4098,15 @@ mod tests {
                 cvar.notify_all();
             });
 
-            runner.drain().await;
+            runner.drain().await.unwrap();
             release_thread.join().unwrap();
 
             assert!(matches!(
-                &runner.state,
-                super::RunnerState::Idle(consumers) if consumers.len() == 1
+                &runner.mode,
+                super::IndexRunnerMode::Sync {
+                    state: super::RunnerState::Idle(consumers),
+                    ..
+                } if consumers.len() == 1
             ));
             assert!(finished_commit.load(std::sync::atomic::Ordering::SeqCst));
             chain.flush().unwrap();
@@ -4058,14 +4381,16 @@ mod tests {
                 panic!("simulated worker panic");
             });
             let mut runner = super::IndexRunner {
-                chain: chain.view(),
-                state: super::RunnerState::InFlight {
-                    before: Vec::new(),
-                    after: Vec::new(),
-                    handle,
+                mode: super::IndexRunnerMode::Sync {
+                    chain: chain.view(),
+                    state: super::RunnerState::InFlight {
+                        before: Vec::new(),
+                        after: Vec::new(),
+                        handle,
+                    },
                 },
             };
-            runner.drain().await;
+            runner.drain().await.unwrap();
         });
     }
 

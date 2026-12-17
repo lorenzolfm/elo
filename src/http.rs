@@ -218,6 +218,25 @@ pub(crate) async fn serve_until<E>(
 ) -> Result<(), E> {
     assert!(!config.exchange_timeout.is_zero());
     let answer = &answer;
+    serve_until_async(
+        listener,
+        config,
+        async move |request| answer(request),
+        failed,
+        should_stop,
+    )
+    .await
+}
+
+pub(crate) async fn serve_until_async<E>(
+    listener: tokio::net::TcpListener,
+    config: Config,
+    answer: impl AsyncFn(Request<'_>) -> Response,
+    failed: impl Fn(Failure) -> Result<(), E>,
+    should_stop: impl Fn() -> bool,
+) -> Result<(), E> {
+    assert!(!config.exchange_timeout.is_zero());
+    let answer = &answer;
     let should_stop = &should_stop;
     let mut exchanges: [Option<ActiveExchange<_>>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
     let mut next_sequence: u64 = 0;
@@ -275,7 +294,7 @@ pub(crate) async fn serve_until<E>(
                         exchanges[slot_index] = Some(ActiveExchange {
                             sequence,
                             future: Box::pin(async move {
-                                exchange(&mut stream, config, answer, should_stop).await
+                                exchange_async(&mut stream, config, answer, should_stop).await
                             }),
                         });
                         if let Err(error) = poll_exchange(
@@ -321,10 +340,26 @@ pub(crate) async fn serve_until<E>(
     .await
 }
 
+#[cfg(test)]
 async fn exchange(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     answer: impl Fn(Request<'_>) -> Response,
+    should_stop: impl Fn() -> bool,
+) -> Result<(), ExchangeError> {
+    exchange_async(
+        stream,
+        config,
+        async move |request| answer(request),
+        should_stop,
+    )
+    .await
+}
+
+async fn exchange_async(
+    stream: &mut tokio::net::TcpStream,
+    config: Config,
+    answer: impl AsyncFn(Request<'_>) -> Response,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), ExchangeError> {
     assert!(!config.exchange_timeout.is_zero());
@@ -338,7 +373,7 @@ async fn exchange(
         let is_last_request = request_index + 1 == CONNECTION_REQUESTS_MAX;
         let step = tokio::time::timeout(
             config.exchange_timeout,
-            exchange_once(
+            exchange_once_async(
                 stream,
                 config,
                 &answer,
@@ -366,10 +401,10 @@ async fn exchange(
     unreachable!("last request forces Connection::Close")
 }
 
-async fn exchange_once(
+async fn exchange_once_async(
     stream: &mut tokio::net::TcpStream,
     config: Config,
-    answer: &impl Fn(Request<'_>) -> Response,
+    answer: &impl AsyncFn(Request<'_>) -> Response,
     should_stop: &impl Fn() -> bool,
     force_close: bool,
     pending: &mut Vec<u8>,
@@ -392,7 +427,8 @@ async fn exchange_once(
                                 target: parsed.target,
                                 authorization: parsed.authorization,
                                 body: &body,
-                            }),
+                            })
+                            .await,
                             parsed.connection,
                         ),
                         Err(BodyError::Closed) => return Ok(Connection::Close),

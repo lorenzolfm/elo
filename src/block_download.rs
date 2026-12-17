@@ -377,7 +377,7 @@ impl BlockDownloader {
 
     pub(crate) fn match_block(
         &self,
-        chain: &crate::chain::Chain,
+        chain: &impl crate::chain::ChainAccess,
         peer: crate::p2p_bounds::PeerId,
         header: crate::block::BlockHeader,
     ) -> Option<crate::block::MatchedHeader> {
@@ -400,7 +400,7 @@ impl BlockDownloader {
 
     pub(crate) fn assign_blocks(
         &mut self,
-        chain: &crate::chain::Chain,
+        chain: &impl crate::chain::ChainAccess,
         candidates: &[DownloadCandidate],
         preferred: Option<crate::p2p_bounds::PeerId>,
         now: std::time::Instant,
@@ -506,7 +506,7 @@ impl BlockDownloader {
 
     pub(crate) fn accept_block(
         &mut self,
-        chain: &mut crate::chain::Chain,
+        chain: &mut impl crate::chain::ChainAccess,
         peer: crate::p2p_bounds::PeerId,
         block: crate::block::CheckedBlock,
         now: std::time::Instant,
