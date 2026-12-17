@@ -9,15 +9,16 @@ inspired by TigerBeetle rather than a generic embedded key-value store.
 
 > **Status:** Active development, not a drop-in replacement for Bitcoin Core. `elo` syncs
 > headers, validates full witness and Taproot blocks into a persistent UTXO set, and serves
-> read-only JSON-RPC, Prometheus metrics, and structured logs across `mainnet`, `testnet4`,
-> `signet`, and `regtest`. Inbound P2P, mempool, wallet, and mining are not built yet.
+> read-only chain and network JSON-RPC (plus `stop`), Prometheus metrics, and structured logs
+> across `mainnet`, `testnet4`, `signet`, and `regtest`. Inbound P2P, mempool, wallet, and
+> mining are not built yet.
 
 ## Quickstart
 
 ```sh
 nix build
-./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet
 nix flake check
+./result/bin/elo --datadir /tmp/elo-data --metrics 127.0.0.1:9332 signet
 ```
 
 Run `./result/bin/elo --help` for options, pull the rootless OCI image at
@@ -76,18 +77,20 @@ UTXO-dominated access patterns:
   (`--nursery-bytes`) and flush into immutable, checksummed, compacted tables built for
   Bitcoin's short-lived UTXO churn and batched prefetching.
 - **Copy-on-Write block Grid & sync foundations:** A 64 KiB Copy-on-Write block grid with
-  explicit free-set tracking and scrubbing (`src/grid.rs`) underpins the disk architecture,
-  alongside in-tree, fuzzed Utreexo and SwiftSync modules.
+  explicit free-set tracking (`src/grid.rs`) backs the UTXO Coin Forest and transaction index,
+  alongside an in-tree, fuzzed scrubber and Utreexo / SwiftSync modules.
 
 ### Reproducible & verified
 
 Consensus software earns trust through verification, not promises:
 
 - **Byte-for-byte reproducible Nix builds:** `flake.lock` and `rust-toolchain.toml` pin every
-  input and compiler version. CI runs `nix build --rebuild` on both `elo` and its dependency
-  artifacts and fails if the output differs by a single byte.
-- **Signed build provenance:** Published OCI images (`elo`, `elo-fuzz`, and the static site)
-  ship with GitHub build provenance attestations verifiable via `gh attestation verify`.
+  input and compiler version. Rebuilding with `nix build --rebuild .#elo .#elo.cargoArtifacts`
+  verifies both the binary and its dependency artifacts and fails if the output differs by a
+  single byte.
+- **Signed build provenance:** Published OCI images (`elo`, `elo-fuzz`, `elo-mutants`, and the
+  static site) ship with GitHub build provenance attestations verifiable via
+  `gh attestation verify`.
 - **Continuous fuzzing & mutation testing:** Every PR replays committed corpora across the
   libFuzzer target suite (framing, BIP324, scripts, blocks, UTXO forest, storage, grid, RPC,
   TOML config, and the simulator), backed by dedicated `elo-fuzz` and `elo-mutants` images

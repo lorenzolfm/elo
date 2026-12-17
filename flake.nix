@@ -62,6 +62,7 @@
           src = ./.;
           filter = path: type:
             asmapFilter path type
+            || baseNameOf path == "README.md"
             || (type == "directory" && baseNameOf path == "docs")
             || pkgs.lib.hasSuffix "/docs/reference.md" path
             || (type == "directory" && baseNameOf path == "site")
@@ -1151,6 +1152,7 @@
             ./Cargo.toml
             ./Cargo.lock
             ./build.rs
+            ./README.md
             ./docs/reference.md
             ./src
             ./tests

@@ -6,16 +6,195 @@ use parity::*;
 type Events = std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>;
 
 fn reference_section<'a>(reference: &'a str, heading: &str) -> &'a str {
+    assert!(!heading.is_empty());
+    assert!(!heading.contains('\n'));
     let marker = format!("\n## {heading}\n");
     let start = reference
         .find(&marker)
         .map(|index| index + marker.len())
         .unwrap_or_else(|| panic!("missing section '## {heading}' in docs/reference.md"));
     let rest = &reference[start..];
+    assert!(
+        rest.find(&marker).is_none(),
+        "duplicate section '## {heading}' in docs/reference.md"
+    );
     match rest.find("\n## ") {
         Some(end) => &rest[..end],
         None => rest,
     }
+}
+
+fn github_heading_slug(heading: &str) -> String {
+    assert!(!heading.is_empty());
+    let mut slug = String::new();
+    for ch in heading.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            slug.push(ch.to_ascii_lowercase());
+        } else if ch == ' ' {
+            slug.push('-');
+        }
+    }
+    slug
+}
+
+fn extract_reference_heading_slugs(
+    reference: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut slugs = std::collections::BTreeSet::new();
+    let mut in_fence = false;
+    for line in reference.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("## ") {
+            let trimmed = heading.trim();
+            if trimmed.is_empty() {
+                return Err("empty '##' heading in docs/reference.md".to_owned());
+            }
+            let slug = github_heading_slug(trimmed);
+            if slug.is_empty() {
+                return Err(format!(
+                    "heading '## {trimmed}' in docs/reference.md produces empty anchor slug"
+                ));
+            }
+            if !slugs.insert(slug.clone()) {
+                return Err(format!(
+                    "duplicate heading anchor '#{slug}' in docs/reference.md"
+                ));
+            }
+        }
+    }
+    if slugs.is_empty() {
+        return Err("missing '##' headings in docs/reference.md".to_owned());
+    }
+    Ok(slugs)
+}
+
+fn extract_markdown_links(markdown: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find("](") {
+            let after_open = &rest[open + 2..];
+            let Some(close) = after_open.find(')') else {
+                break;
+            };
+            let target = after_open[..close].trim();
+            if !target.is_empty() {
+                links.push(target.to_owned());
+            }
+            rest = &after_open[close + 1..];
+        }
+    }
+    links
+}
+
+fn check_readme_parity(
+    readme: &str,
+    reference: &str,
+    cargo_toml: &str,
+    lib_rs: &str,
+    chainparams_rs: &str,
+) -> Result<(), String> {
+    let heading_slugs = extract_reference_heading_slugs(reference)?;
+    let readme_links = extract_markdown_links(readme);
+    if readme_links.is_empty() {
+        return Err("README.md has no markdown links".to_owned());
+    }
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut linked_reference = false;
+    let mut linked_reference_anchors = std::collections::BTreeSet::new();
+    for target in &readme_links {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            continue;
+        }
+        let (path, fragment) = match target.split_once('#') {
+            Some((path, fragment)) => (path, Some(fragment)),
+            None => (target.as_str(), None),
+        };
+        if path.is_empty() {
+            return Err(format!("README.md contains bare fragment link '{target}'"));
+        }
+        let resolved = manifest_dir.join(path);
+        if !resolved.is_file() {
+            return Err(format!(
+                "README.md links to missing file '{path}' (from '{target}')"
+            ));
+        }
+        if path == "docs/reference.md" {
+            linked_reference = true;
+            if let Some(anchor) = fragment {
+                if !heading_slugs.contains(anchor) {
+                    return Err(format!(
+                        "README.md links to missing docs/reference.md anchor '#{anchor}'"
+                    ));
+                }
+                linked_reference_anchors.insert(anchor.to_owned());
+            }
+        }
+    }
+    if !linked_reference {
+        return Err("README.md does not link to docs/reference.md".to_owned());
+    }
+    if linked_reference_anchors != heading_slugs {
+        let missing: Vec<&String> = heading_slugs
+            .difference(&linked_reference_anchors)
+            .collect();
+        return Err(format!(
+            "README.md Reference links are missing docs/reference.md sections: {missing:?}"
+        ));
+    }
+
+    let reference_links = extract_markdown_links(reference);
+    if !reference_links
+        .iter()
+        .any(|target| target == "../README.md")
+    {
+        return Err("docs/reference.md does not link back to ../README.md".to_owned());
+    }
+
+    if !lib_rs.contains("#![forbid(unsafe_code)]") {
+        return Err("src/lib.rs is missing #![forbid(unsafe_code)]".to_owned());
+    }
+    if !readme.contains("`#![forbid(unsafe_code)]`") {
+        return Err("README.md does not document #![forbid(unsafe_code)]".to_owned());
+    }
+    for dep in extract_direct_dependencies(cargo_toml) {
+        if !readme.contains(&format!("`{dep}`")) {
+            return Err(format!(
+                "README.md does not list Cargo.toml direct dependency '{dep}'"
+            ));
+        }
+    }
+    for network in extract_networks(chainparams_rs) {
+        if !readme.contains(&format!("`{network}`")) {
+            return Err(format!(
+                "README.md does not list supported network '{network}'"
+            ));
+        }
+    }
+    for source_path in ["src/sim.rs", "src/grid.rs"] {
+        if !manifest_dir.join(source_path).is_file() {
+            return Err(format!("missing source file '{source_path}'"));
+        }
+        if !readme.contains(&format!("`{source_path}`")) {
+            return Err(format!("README.md does not mention '{source_path}'"));
+        }
+    }
+    Ok(())
 }
 
 fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), String> {
@@ -655,6 +834,16 @@ fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
 }
 
 #[test]
+fn readme_links_and_claims_match_repo() {
+    let readme = manifest_file("README.md");
+    let reference = manifest_file("docs/reference.md");
+    let cargo_toml = manifest_file("Cargo.toml");
+    let lib_rs = manifest_file("src/lib.rs");
+    let chainparams_rs = manifest_file("src/chainparams.rs");
+    check_readme_parity(&readme, &reference, &cargo_toml, &lib_rs, &chainparams_rs).unwrap();
+}
+
+#[test]
 fn reference_cli_matches_main() {
     let reference = manifest_file("docs/reference.md");
     let main_rs = manifest_file("src/main.rs");
@@ -685,12 +874,97 @@ fn reference_rpc_table_matches_rpc() {
 
 #[test]
 fn drift_checks_detect_removed_interfaces() {
+    let readme = manifest_file("README.md");
     let reference = manifest_file("docs/reference.md");
+    let cargo_toml = manifest_file("Cargo.toml");
+    let lib_rs = manifest_file("src/lib.rs");
+    let chainparams_rs = manifest_file("src/chainparams.rs");
     let main_rs = manifest_file("src/main.rs");
     let logging_rs = manifest_file("src/logging.rs");
     let help = run_help();
     let live = scrape_live_metrics_families();
     let live_rpc = scrape_live_rpc_methods();
+
+    let broken_anchor = readme.replacen("(docs/reference.md#log)", "(docs/reference.md#logs)", 1);
+    assert_ne!(broken_anchor, readme);
+    assert!(
+        check_readme_parity(
+            &broken_anchor,
+            &reference,
+            &cargo_toml,
+            &lib_rs,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
+
+    let missing_section_link = readme.replacen(
+        "- [Reproducibility](docs/reference.md#reproducibility)",
+        "",
+        1,
+    );
+    assert_ne!(missing_section_link, readme);
+    assert!(
+        check_readme_parity(
+            &missing_section_link,
+            &reference,
+            &cargo_toml,
+            &lib_rs,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
+
+    let broken_backlink = reference.replacen("[elo](../README.md)", "[elo](../MISSING.md)", 1);
+    assert_ne!(broken_backlink, reference);
+    assert!(
+        check_readme_parity(
+            &readme,
+            &broken_backlink,
+            &cargo_toml,
+            &lib_rs,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
+
+    let duplicate_heading = format!("{reference}\n## Log\n");
+    assert!(
+        check_readme_parity(
+            &readme,
+            &duplicate_heading,
+            &cargo_toml,
+            &lib_rs,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
+
+    let missing_dep = readme.replacen("`tokio`", "`runtime`", 1);
+    assert_ne!(missing_dep, readme);
+    assert!(
+        check_readme_parity(
+            &missing_dep,
+            &reference,
+            &cargo_toml,
+            &lib_rs,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
+
+    let missing_network = readme.replacen("`signet`", "`testnet`", 1);
+    assert_ne!(missing_network, readme);
+    assert!(
+        check_readme_parity(
+            &missing_network,
+            &reference,
+            &cargo_toml,
+            &lib_rs,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
 
     let missing_flag = reference.replacen("[--v1] ", "", 1);
     assert_ne!(missing_flag, reference);
