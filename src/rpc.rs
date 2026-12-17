@@ -1,6 +1,6 @@
 use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 pub use crate::http::Failure;
 
@@ -290,6 +290,15 @@ impl CookieFile {
             credentials.len(),
             COOKIE_USER.len() + 1 + COOKIE_SECRET_BYTES * 2
         );
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
 
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
@@ -4268,6 +4277,37 @@ mod tests {
         drop(server);
         drop(chain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cookie_file_create_creates_missing_parent_directories_and_rejects_file_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_cookie("nested");
+        std::fs::create_dir(&base).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let original_mode = mode(&base);
+        let parent = base.join("a").join("b");
+        let nested_cookie = parent.join(".cookie");
+
+        let cookie = super::CookieFile::create(nested_cookie.clone()).unwrap();
+        assert_eq!(mode(&base), original_mode);
+        assert_eq!(mode(&base.join("a")), 0o700);
+        assert_eq!(mode(&parent), 0o700);
+        assert!(nested_cookie.is_file());
+        assert_eq!(mode(&nested_cookie), 0o600);
+        let content = std::fs::read_to_string(&nested_cookie).unwrap();
+        assert_eq!(content, cookie.credentials);
+        drop(cookie);
+        assert!(!nested_cookie.exists());
+
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+        let blocked_cookie = blocker.join("sub").join(".cookie");
+        assert!(super::CookieFile::create(blocked_cookie).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

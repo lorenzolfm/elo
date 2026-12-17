@@ -127,17 +127,21 @@ process at a time. On start, elo checks every stored header, truncates any torn
 tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
 block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
-With `--rpc [<ip>:]<port>`, elo serves JSON-RPC (port alone binds
-`127.0.0.1:<port>`) and requires `--datadir` or `--rpc-cookie <path>`.
+For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
+`127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
+JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/[<network>/].cookie`.
+elo creates missing cookie directories with owner-only access and leaves
+existing directory permissions unchanged.
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--script-threads <count>` sets the script verification thread count, and
 `--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap. Value
-options accept both `--flag value` and `--flag=value`; `elo --help` lists all
-options.
+options accept both `--flag value` and `--flag=value`. For paths starting with
+`--` or a dash followed by an ASCII letter, use `--flag=value` (for example,
+`--datadir=-data`). Run `elo --help` for the full list of options.
 
 `--peer <host[:port]>` adds a manual peer (repeatable up to 8, exempt from the
 automatic slot and netgroup limits) alongside the 8 full outbound and 2
@@ -212,6 +216,7 @@ level=info event=stop signal=SIGTERM
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
+| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`) |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
