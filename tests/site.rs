@@ -530,6 +530,53 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn extract_css_rule_block<'a>(css: &'a str, selector: &str) -> Result<&'a str, String> {
+    let header = format!("{selector} {{");
+    let mut offset = 0usize;
+    let mut prev_trimmed = "";
+    for line in css.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == header && !prev_trimmed.ends_with(',') {
+            let after_open = &css[offset + line.len()..];
+            let end = after_open
+                .find('}')
+                .ok_or_else(|| format!("unclosed CSS rule '{selector}'"))?;
+            return Ok(&after_open[..end]);
+        }
+        offset += line.len();
+        if !trimmed.is_empty() {
+            prev_trimmed = trimmed;
+        }
+    }
+    Err(format!("missing CSS rule '{selector}' in site/styles.css"))
+}
+
+fn css_rule_has_declaration(rule_body: &str, property: &str, value: &str) -> bool {
+    rule_body.split(';').any(|decl| {
+        decl.split_once(':')
+            .is_some_and(|(prop, val)| prop.trim() == property && val.trim() == value)
+    })
+}
+
+fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
+    let wrap_rule = extract_css_rule_block(css, ".code-wrap")?;
+    if !css_rule_has_declaration(wrap_rule, "min-width", "0") {
+        return Err("site/styles.css .code-wrap rule is missing 'min-width: 0'".to_owned());
+    }
+    let pre_rule = extract_css_rule_block(css, ".code-wrap pre")?;
+    if !css_rule_has_declaration(pre_rule, "white-space", "pre-wrap") {
+        return Err(
+            "site/styles.css .code-wrap pre rule is missing 'white-space: pre-wrap'".to_owned(),
+        );
+    }
+    if !css_rule_has_declaration(pre_rule, "overflow-wrap", "anywhere") {
+        return Err(
+            "site/styles.css .code-wrap pre rule is missing 'overflow-wrap: anywhere'".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -566,6 +613,12 @@ fn site_quickstart_and_reference_links_valid() {
 fn site_code_blocks_and_links_have_valid_accessibility() {
     let html = manifest_file("site/index.html");
     check_code_blocks_and_links_accessibility(&html).unwrap();
+}
+
+#[test]
+fn site_code_blocks_wrap_long_lines() {
+    let css = manifest_file("site/styles.css");
+    check_code_blocks_wrapping(&css).unwrap();
 }
 
 #[test]
@@ -781,4 +834,29 @@ fn site_drift_checks_detect_stale_claims() {
     );
     assert_ne!(duplicate_copy_label, html);
     assert!(check_code_blocks_and_links_accessibility(&duplicate_copy_label).is_err());
+
+    let css = manifest_file("site/styles.css");
+    let unwrapped_pre = css.replacen(
+        ".code-wrap pre {\n  margin: 0;\n  padding: 0.85rem 1.05rem 0.95rem;\n  white-space: pre-wrap;\n",
+        ".code-wrap pre {\n  margin: 0;\n  padding: 0.85rem 1.05rem 0.95rem;\n",
+        1,
+    );
+    assert_ne!(unwrapped_pre, css);
+    assert!(check_code_blocks_wrapping(&unwrapped_pre).is_err());
+
+    let unbroken_tokens = css.replacen(
+        "  white-space: pre-wrap;\n  overflow-wrap: anywhere;\n",
+        "  white-space: pre-wrap;\n",
+        1,
+    );
+    assert_ne!(unbroken_tokens, css);
+    assert!(check_code_blocks_wrapping(&unbroken_tokens).is_err());
+
+    let unshrunk_wrap = css.replacen(
+        ".code-wrap {\n  display: flex;\n  flex-direction: column;\n  margin-top: auto;\n  min-width: 0;\n",
+        ".code-wrap {\n  display: flex;\n  flex-direction: column;\n  margin-top: auto;\n",
+        1,
+    );
+    assert_ne!(unshrunk_wrap, css);
+    assert!(check_code_blocks_wrapping(&unshrunk_wrap).is_err());
 }
