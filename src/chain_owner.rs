@@ -277,7 +277,7 @@ enum ChainCommand {
         reply: tokio::sync::oneshot::Sender<NodeSyncedTickResult>,
     },
     PeerBeginHandshake {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddr,
         timestamp: i64,
         nonce: u64,
         work_min: crate::pow::Work,
@@ -792,7 +792,7 @@ impl ChainHandle {
 
     pub(crate) async fn peer_begin_handshake(
         &self,
-        peer: std::net::SocketAddr,
+        peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
         nonce: u64,
         work_min: crate::pow::Work,
@@ -807,6 +807,7 @@ impl ChainHandle {
         >,
         ChainCallError,
     > {
+        let peer = peer.into();
         self.call(|reply| ChainCommand::PeerBeginHandshake {
             peer,
             timestamp,

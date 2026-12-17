@@ -2245,12 +2245,14 @@ impl ChainInner {
                         let block_chain_work = chain.connected_work.saturating_add(block_work);
                         assert!(block_chain_work <= chain.work);
                         let script_check = chain.script_check(height_nz, block_chain_work);
+                        let bip30_check = chain.bip30_check(height_nz);
                         let below_tip = &chain.below_tip;
                         let tip = &chain.tip;
                         let outcome = match chain.utxo.connect_block_with_storage(
                             Some(legacy.storage()),
                             &checked,
                             script_check,
+                            bip30_check,
                             |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
                             &mut chain.script_pool,
                         ) {
@@ -3964,6 +3966,18 @@ impl ChainInner {
         crate::utxo::ScriptCheck::Skip
     }
 
+    fn bip30_check(&self, height: std::num::NonZeroUsize) -> crate::utxo::Bip30Check {
+        assert!(height.get() <= self.below_tip.len());
+        if self
+            .network()
+            .bip34_implies_bip30(height, |ancestor| self.header_at(ancestor.get()).hash())
+        {
+            crate::utxo::Bip30Check::SkipPostBip34
+        } else {
+            crate::utxo::Bip30Check::Enforce
+        }
+    }
+
     fn needs_recovery(&self) -> bool {
         matches!(&self.store, StoreState::Persistent(store) if lock_header_store(store).needs_recovery())
             || self
@@ -4262,6 +4276,7 @@ impl ChainInner {
         let block_chain_work = self.connected_work.saturating_add(block_work);
         assert!(block_chain_work <= self.work);
         let script_check = self.script_check(height, block_chain_work);
+        let bip30_check = self.bip30_check(height);
         let below_tip = &self.below_tip;
         let tip = &self.tip;
         let guard = self.store.lock_if_persistent();
@@ -4270,6 +4285,7 @@ impl ChainInner {
             storage,
             block,
             script_check,
+            bip30_check,
             |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
             &mut self.script_pool,
         )?;
@@ -12620,6 +12636,40 @@ mod tests {
                 hash: branch_interior_hash,
                 height: std::num::NonZeroUsize::new(2_004).unwrap(),
             }
+        );
+        assert_eq!(
+            reopened
+                .inner
+                .borrow()
+                .bip30_check(std::num::NonZeroUsize::new(1).unwrap()),
+            crate::utxo::Bip30Check::SkipPostBip34
+        );
+
+        let mainnet = crate::chainparams::Network::Mainnet;
+        let mainnet_block_1_hex = concat!(
+            "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000",
+            "982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e",
+            "61bc6649ffff001d01e36299",
+            "01",
+            "01000000010000000000000000000000000000000000000000000000000000000000000000",
+            "ffffffff0704ffff001d0104ffffffff0100f2052a0100000043410496b538e853519c726a",
+            "2c91e61ec11600ae1390813a627c66fb8be7947be63c52da7589379515d4e0a604f8141781",
+            "e62294721166bf621e73a82cbf2342c858eeac00000000",
+        );
+        let mainnet_block_1 = crate::fixtures::block(mainnet_block_1_hex);
+        let mut mainnet_chain = super::Chain::new(mainnet);
+        mainnet_chain
+            .extend(
+                crate::fixtures::headers_batch(&[mainnet_block_1.header]),
+                u64::from(mainnet_block_1.header.time),
+            )
+            .unwrap();
+        assert_eq!(
+            mainnet_chain
+                .inner
+                .borrow()
+                .bip30_check(std::num::NonZeroUsize::new(1).unwrap()),
+            crate::utxo::Bip30Check::Enforce
         );
     }
 }
