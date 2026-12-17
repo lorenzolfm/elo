@@ -1022,14 +1022,17 @@ fn read_grid_superblock_copy<S: crate::storage::Storage>(
 fn read_block_sectors_with(
     block_count_max: u64,
     address: BlockAddress,
-    read_fn: impl FnOnce(u64, &mut [u8]) -> Result<(), crate::storage::StorageError>,
+    read_fn: impl FnOnce(
+        u64,
+        crate::storage::AlignedReadBuffer<'_>,
+    ) -> Result<(), crate::storage::StorageError>,
 ) -> Result<crate::storage::AlignedSectorBuf, GridError> {
     if address.get() > block_count_max {
         return Err(GridError::Corrupt(GridCorruptReason::AddressOutOfBounds));
     }
     let start_sector = block_start_sector(address);
     let mut buf = crate::storage::AlignedSectorBuf::new(BLOCK_SECTORS);
-    match read_fn(start_sector, buf.as_bytes_mut()) {
+    match read_fn(start_sector, buf.read_buffer(BLOCK_SECTORS)) {
         Ok(()) => Ok(buf),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
             Err(GridError::Corrupt(GridCorruptReason::BlockTruncated))
@@ -1197,11 +1200,7 @@ impl<S: crate::storage::Storage> Grid<S> {
                 let mut free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
                 for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
                     let (block, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
-                    storage.write_aligned_bytes(
-                        file,
-                        block_start_sector(address),
-                        block.as_bytes(),
-                    )?;
+                    storage.write_aligned_bytes(file, block_start_sector(address), &block)?;
                     free_set_pointers.push(pointer);
                 }
                 storage.sync(file)?;
@@ -1303,11 +1302,8 @@ impl<S: crate::storage::Storage> Grid<S> {
         assert!(!inner.free_set.is_committed(address));
         assert!(!inner.free_set.is_acquired_uncommitted(address));
         let (block, pointer) = encode_block(BlockKind::User(kind), address, payload);
-        self.storage.write_aligned_bytes(
-            self.file,
-            block_start_sector(address),
-            block.as_bytes(),
-        )?;
+        self.storage
+            .write_aligned_bytes(self.file, block_start_sector(address), &block)?;
         inner.free_set.acquire_specific(address);
         Ok(pointer)
     }
@@ -1420,11 +1416,8 @@ impl<S: crate::storage::Storage> Grid<S> {
         let mut new_free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
         for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
             let (block, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
-            self.storage.write_aligned_bytes(
-                self.file,
-                block_start_sector(address),
-                block.as_bytes(),
-            )?;
+            self.storage
+                .write_aligned_bytes(self.file, block_start_sector(address), &block)?;
             new_free_set_pointers.push(pointer);
         }
         self.storage.sync(self.file)?;
@@ -1723,7 +1716,7 @@ impl ExternalGrid {
         assert!(!inner.free_set.is_committed(address));
         assert!(!inner.free_set.is_acquired_uncommitted(address));
         let (block, pointer) = encode_block(BlockKind::User(kind), address, payload);
-        storage.write_aligned_bytes(self.file, block_start_sector(address), block.as_bytes())?;
+        storage.write_aligned_bytes(self.file, block_start_sector(address), &block)?;
         inner.free_set.acquire_specific(address);
         self.mutation_epoch = self
             .mutation_epoch
@@ -1830,11 +1823,7 @@ impl ExternalGrid {
         let mut new_free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
         for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
             let (block, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
-            storage.write_aligned_bytes(
-                self.file,
-                block_start_sector(address),
-                block.as_bytes(),
-            )?;
+            storage.write_aligned_bytes(self.file, block_start_sector(address), &block)?;
             new_free_set_pointers.push(pointer);
         }
         storage.sync(self.file)?;
@@ -4738,7 +4727,7 @@ mod tests {
                 &mut max_root_storage,
                 file,
                 super::block_start_sector(addr),
-                block.as_bytes(),
+                &block,
             )
             .unwrap();
             max_root_ptrs.push(ptr);
@@ -4788,7 +4777,7 @@ mod tests {
                 &mut full_storage,
                 file,
                 super::block_start_sector(addr),
-                block.as_bytes(),
+                &block,
             )
             .unwrap();
             bad_ptrs.push(ptr);

@@ -405,54 +405,32 @@ fn aligned_buffer_offset(base_addr: usize) -> usize {
     offset
 }
 
-#[derive(Debug)]
-struct AlignedIoBuffer {
-    raw: Vec<u8>,
-    aligned_start: usize,
-    sector_capacity: usize,
+#[derive(Debug, Default)]
+pub(crate) struct IoScratch {
+    buffer: std::sync::Mutex<Option<AlignedSectorBuf>>,
 }
 
-impl AlignedIoBuffer {
-    fn new(sector_capacity: usize) -> AlignedIoBuffer {
-        assert!(sector_capacity >= 1);
-        assert!(sector_capacity <= IO_CHUNK_SECTORS_MAX);
-        let byte_capacity = sector_capacity
-            .checked_mul(SECTOR_SIZE)
-            .expect("chunk byte capacity fits in usize");
-        let alloc_len = byte_capacity
-            .checked_add(SECTOR_SIZE - 1)
-            .expect("aligned chunk allocation fits in usize");
-        let raw = vec![0u8; alloc_len];
-        let aligned_start = aligned_buffer_offset(raw.as_ptr().addr());
-        assert!(aligned_start + byte_capacity <= raw.len());
-        assert_eq!(
-            raw[aligned_start..aligned_start + byte_capacity]
-                .as_ptr()
-                .addr()
-                % SECTOR_SIZE,
-            0
-        );
-        AlignedIoBuffer {
-            raw,
-            aligned_start,
-            sector_capacity,
-        }
-    }
+pub(crate) struct AlignedReadBuffer<'a>(&'a mut [[u8; SECTOR_SIZE]]);
 
-    fn as_slice_mut(&mut self, sector_count: usize) -> &mut [u8] {
-        assert!(sector_count >= 1);
-        assert!(sector_count <= self.sector_capacity);
-        let byte_len = sector_count * SECTOR_SIZE;
-        let slice = &mut self.raw[self.aligned_start..self.aligned_start + byte_len];
-        assert_eq!(slice.as_ptr().addr() % SECTOR_SIZE, 0);
-        slice
+impl AlignedReadBuffer<'_> {
+    fn reborrow(&mut self) -> AlignedReadBuffer<'_> {
+        AlignedReadBuffer(self.0)
     }
 }
-#[derive(Debug)]
+
 pub(crate) struct AlignedSectorBuf {
     raw: Vec<u8>,
     aligned_start: usize,
     sector_count: usize,
+}
+
+impl std::fmt::Debug for AlignedSectorBuf {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AlignedSectorBuf")
+            .field("sector_count", &self.sector_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AlignedSectorBuf {
@@ -486,13 +464,10 @@ impl AlignedSectorBuf {
     }
 
     pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let byte_len = self.sector_count * SECTOR_SIZE;
-        let slice = &mut self.raw[self.aligned_start..self.aligned_start + byte_len];
-        assert_eq!(slice.as_ptr().addr() % SECTOR_SIZE, 0);
-        slice
+        self.as_slice_mut(self.sector_count)
     }
 
-    pub(crate) fn as_slice_mut(&mut self, sector_count: usize) -> &mut [u8] {
+    fn as_slice_mut(&mut self, sector_count: usize) -> &mut [u8] {
         assert!(sector_count >= 1);
         assert!(sector_count <= self.sector_count);
         let byte_len = sector_count * SECTOR_SIZE;
@@ -501,8 +476,16 @@ impl AlignedSectorBuf {
         slice
     }
 
-    #[cfg(test)]
-    pub(crate) fn sectors(&self) -> &[[u8; SECTOR_SIZE]] {
+    pub(crate) fn read_buffer(&mut self, sector_count: usize) -> AlignedReadBuffer<'_> {
+        let (sectors, remainder) = self
+            .as_slice_mut(sector_count)
+            .as_chunks_mut::<SECTOR_SIZE>();
+        assert!(remainder.is_empty());
+        assert_eq!(sectors.len(), sector_count);
+        AlignedReadBuffer(sectors)
+    }
+
+    fn sectors(&self) -> &[[u8; SECTOR_SIZE]] {
         let (sectors, remainder) = self.as_bytes().as_chunks::<SECTOR_SIZE>();
         assert!(remainder.is_empty());
         assert_eq!(sectors.len(), self.sector_count);
@@ -511,11 +494,7 @@ impl AlignedSectorBuf {
 
     #[cfg(test)]
     pub(crate) fn sectors_mut(&mut self) -> &mut [[u8; SECTOR_SIZE]] {
-        let sector_count = self.sector_count;
-        let (sectors, remainder) = self.as_bytes_mut().as_chunks_mut::<SECTOR_SIZE>();
-        assert!(remainder.is_empty());
-        assert_eq!(sectors.len(), sector_count);
-        sectors
+        self.read_buffer(self.sector_count).0
     }
 }
 
@@ -910,25 +889,35 @@ pub(crate) enum ReadBlockError {
     Corrupt,
 }
 
+fn read_aligned_via_sectors(
+    out: AlignedReadBuffer<'_>,
+    read: impl FnOnce(&mut [Sector]) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    let mut scratch = vec![Sector::ZERO; out.0.len()];
+    read(&mut scratch)?;
+    for (dst, src) in out.0.iter_mut().zip(&scratch) {
+        dst.copy_from_slice(src.as_bytes());
+    }
+    Ok(())
+}
+
 pub(crate) trait SectorReader: std::fmt::Debug + Send + Sync {
     fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError>;
 
-    fn read_aligned_bytes(&self, start_sector: u64, out: &mut [u8]) -> Result<(), StorageError> {
-        assert!(!out.is_empty());
-        assert_eq!(out.len() % SECTOR_SIZE, 0);
-        assert_eq!(out.as_ptr().addr() % SECTOR_SIZE, 0);
-        let (out_sectors, remainder) = out.as_chunks_mut::<SECTOR_SIZE>();
-        assert!(remainder.is_empty());
-        let mut scratch = vec![Sector::ZERO; out_sectors.len()];
-        self.read_sectors(start_sector, &mut scratch)?;
-        for (dst, src) in out_sectors.iter_mut().zip(&scratch) {
-            dst.copy_from_slice(src.as_bytes());
-        }
-        Ok(())
+    fn read_aligned_bytes(
+        &self,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        read_aligned_via_sectors(out, |scratch| self.read_sectors(start_sector, scratch))
     }
 }
 
 pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        None
+    }
+
     fn read_sectors(
         &self,
         file: FileId,
@@ -940,19 +929,11 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         &self,
         file: FileId,
         start_sector: u64,
-        out: &mut [u8],
+        out: AlignedReadBuffer<'_>,
     ) -> Result<(), StorageError> {
-        assert!(!out.is_empty());
-        assert_eq!(out.len() % SECTOR_SIZE, 0);
-        assert_eq!(out.as_ptr().addr() % SECTOR_SIZE, 0);
-        let (out_sectors, remainder) = out.as_chunks_mut::<SECTOR_SIZE>();
-        assert!(remainder.is_empty());
-        let mut scratch = vec![Sector::ZERO; out_sectors.len()];
-        self.read_sectors(file, start_sector, &mut scratch)?;
-        for (dst, src) in out_sectors.iter_mut().zip(&scratch) {
-            dst.copy_from_slice(src.as_bytes());
-        }
-        Ok(())
+        read_aligned_via_sectors(out, |scratch| {
+            self.read_sectors(file, start_sector, scratch)
+        })
     }
 
     fn sector_reader(&self, _file: FileId) -> Option<std::sync::Arc<dyn SectorReader>> {
@@ -970,15 +951,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         &mut self,
         file: FileId,
         start_sector: u64,
-        data: &[u8],
+        data: &AlignedSectorBuf,
     ) -> Result<(), StorageError> {
-        assert!(!data.is_empty());
-        assert_eq!(data.len() % SECTOR_SIZE, 0);
-        assert_eq!(data.as_ptr().addr() % SECTOR_SIZE, 0);
-        let (data_sectors, remainder) = data.as_chunks::<SECTOR_SIZE>();
-        assert!(remainder.is_empty());
-        let mut scratch = vec![Sector::ZERO; data_sectors.len()];
-        for (dst, src) in scratch.iter_mut().zip(data_sectors) {
+        let mut scratch = vec![Sector::ZERO; data.sector_count];
+        for (dst, src) in scratch.iter_mut().zip(data.sectors()) {
             dst.as_bytes_mut().copy_from_slice(src);
         }
         self.write_sectors(file, start_sector, &scratch)
@@ -1035,7 +1011,11 @@ impl SectorReader for PosixUtxoGridReader {
         read_sectors_from_handle(&self.0, FileId::UtxoGrid, start_sector, out, None)
     }
 
-    fn read_aligned_bytes(&self, start_sector: u64, out: &mut [u8]) -> Result<(), StorageError> {
+    fn read_aligned_bytes(
+        &self,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
         read_aligned_bytes_from_handle(&self.0, FileId::UtxoGrid, start_sector, out)
     }
 }
@@ -1059,7 +1039,7 @@ pub(crate) struct PosixStorage {
     active_undo: Option<ActiveSegment>,
     active_filter: Option<ActiveSegment>,
     cached_read_segments: std::sync::Mutex<[Option<CachedReadSegment>; 3]>,
-    io_scratch: std::sync::Mutex<Option<AlignedIoBuffer>>,
+    io_scratch: IoScratch,
 }
 
 impl PosixStorage {
@@ -1141,7 +1121,7 @@ impl PosixStorage {
             active_undo: None,
             active_filter: None,
             cached_read_segments: std::sync::Mutex::new([None, None, None]),
-            io_scratch: std::sync::Mutex::new(None),
+            io_scratch: IoScratch::default(),
         })
     }
 
@@ -1413,56 +1393,28 @@ impl PosixStorage {
         }
     }
 
-    fn ensure_write_handle_open(&mut self, file: FileId) -> Result<(), StorageError> {
-        match file {
+    fn write_handle(&mut self, file: FileId) -> Result<(&std::fs::File, &IoScratch), StorageError> {
+        let (kind, segment) = match file {
+            FileId::BlockSegment(segment) => (SegmentKind::Block, segment),
+            FileId::UndoSegment(segment) => (SegmentKind::Undo, segment),
+            FileId::FilterSegment(segment) => (SegmentKind::Filter, segment),
             file if file.is_lazy_file() => {
-                let _ = self.ensure_lazy_file_open(file)?;
+                self.ensure_lazy_file_open(file)?;
+                let handle = self
+                    .lazy_file(file)
+                    .as_ref()
+                    .expect("lazy file just opened for write");
+                return Ok((handle, &self.io_scratch));
             }
-            FileId::BlockSegment(segment) => {
-                let _ = self.ensure_segment_open_for_write(SegmentKind::Block, segment)?;
-            }
-            FileId::UndoSegment(segment) => {
-                let _ = self.ensure_segment_open_for_write(SegmentKind::Undo, segment)?;
-            }
-            FileId::FilterSegment(segment) => {
-                let _ = self.ensure_segment_open_for_write(SegmentKind::Filter, segment)?;
-            }
-            other => {
-                let _ = self.fixed_file(other);
-            }
-        }
-        Ok(())
-    }
-
-    fn write_handle(&self, file: FileId) -> &std::fs::File {
-        match file {
-            file if file.is_lazy_file() => self
-                .lazy_file(file)
-                .as_ref()
-                .expect("lazy file just opened for write"),
-            FileId::BlockSegment(segment) => {
-                let active = self
-                    .active_segment(SegmentKind::Block)
-                    .expect("active block segment just opened for write");
-                assert_eq!(active.segment, segment);
-                &active.handle
-            }
-            FileId::UndoSegment(segment) => {
-                let active = self
-                    .active_segment(SegmentKind::Undo)
-                    .expect("active undo segment just opened for write");
-                assert_eq!(active.segment, segment);
-                &active.handle
-            }
-            FileId::FilterSegment(segment) => {
-                let active = self
-                    .active_segment(SegmentKind::Filter)
-                    .expect("active filter segment just opened for write");
-                assert_eq!(active.segment, segment);
-                &active.handle
-            }
-            other => self.fixed_file(other),
-        }
+            other => return Ok((self.fixed_file(other), &self.io_scratch)),
+        };
+        self.ensure_segment_open_for_write(kind, segment)?;
+        let active = self
+            .active_segment(kind)
+            .expect("segment just opened for write");
+        assert_eq!(active.segment, segment);
+        assert_eq!(active.sync_state, SegmentSyncState::Dirty);
+        Ok((&active.handle, &self.io_scratch))
     }
 
     fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
@@ -1687,25 +1639,24 @@ fn read_aligned_exact(
 }
 
 fn with_io_scratch<R>(
-    scratch: Option<&std::sync::Mutex<Option<AlignedIoBuffer>>>,
+    scratch: Option<&IoScratch>,
     sector_count: usize,
-    f: impl FnOnce(&mut AlignedIoBuffer) -> R,
+    f: impl FnOnce(&mut AlignedSectorBuf) -> R,
 ) -> R {
-    if let Some(mutex) = scratch {
-        match mutex.try_lock() {
-            Ok(mut guard) => {
-                let buf = guard.get_or_insert_with(|| AlignedIoBuffer::new(IO_CHUNK_SECTORS_MAX));
-                return f(buf);
-            }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                let mut guard = poisoned.into_inner();
-                let buf = guard.get_or_insert_with(|| AlignedIoBuffer::new(IO_CHUNK_SECTORS_MAX));
-                return f(buf);
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
+    assert!(sector_count >= 1);
+    if let Some(scratch) = scratch {
+        let guard = match scratch.buffer.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        if let Some(mut guard) = guard {
+            let buf = guard.get_or_insert_with(|| AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX));
+            assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+            return f(buf);
         }
     }
-    let mut fallback = AlignedIoBuffer::new(sector_count.min(IO_CHUNK_SECTORS_MAX));
+    let mut fallback = AlignedSectorBuf::new(sector_count.min(IO_CHUNK_SECTORS_MAX));
     f(&mut fallback)
 }
 
@@ -1713,22 +1664,18 @@ fn read_aligned_bytes_from_handle(
     handle: &std::fs::File,
     file: FileId,
     start_sector: u64,
-    out: &mut [u8],
+    out: AlignedReadBuffer<'_>,
 ) -> Result<(), StorageError> {
-    assert!(!out.is_empty());
-    assert_eq!(out.len() % SECTOR_SIZE, 0);
-    assert_eq!(out.as_ptr().addr() % SECTOR_SIZE, 0);
-    let sector_count = out.len() / SECTOR_SIZE;
-    let range = SectorByteRange::new(start_sector, sector_count, file, Operation::Read)?;
-    for (chunk_index, out_chunk) in out
-        .chunks_mut(IO_CHUNK_SECTORS_MAX * SECTOR_SIZE)
-        .enumerate()
-    {
+    let range = SectorByteRange::new(start_sector, out.0.len(), file, Operation::Read)?;
+    for (chunk_index, out_chunk) in out.0.chunks_mut(IO_CHUNK_SECTORS_MAX).enumerate() {
         let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
         let base_offset = range.byte_offset_at(sector_offset);
-        read_aligned_exact(file, base_offset, out_chunk, |remaining, offset| {
-            handle.read_at(remaining, offset)
-        })?;
+        read_aligned_exact(
+            file,
+            base_offset,
+            out_chunk.as_flattened_mut(),
+            |remaining, offset| handle.read_at(remaining, offset),
+        )?;
     }
     Ok(())
 }
@@ -1738,7 +1685,7 @@ fn read_sectors_from_handle(
     file: FileId,
     start_sector: u64,
     out: &mut [Sector],
-    scratch: Option<&std::sync::Mutex<Option<AlignedIoBuffer>>>,
+    scratch: Option<&IoScratch>,
 ) -> Result<(), StorageError> {
     assert!(!out.is_empty());
     let range = SectorByteRange::new(start_sector, out.len(), file, Operation::Read)?;
@@ -1782,6 +1729,10 @@ fn sectors_for_bytes(byte_len: u32) -> u32 {
 }
 
 impl Storage for PosixStorage {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        Some(&self.io_scratch)
+    }
+
     fn read_sectors(
         &self,
         file: FileId,
@@ -1790,7 +1741,7 @@ impl Storage for PosixStorage {
     ) -> Result<(), StorageError> {
         assert!(!out.is_empty());
         self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, Some(&self.io_scratch))
+            read_sectors_from_handle(handle, file, start_sector, out, self.io_scratch())
         })
     }
 
@@ -1798,7 +1749,7 @@ impl Storage for PosixStorage {
         &self,
         file: FileId,
         start_sector: u64,
-        out: &mut [u8],
+        out: AlignedReadBuffer<'_>,
     ) -> Result<(), StorageError> {
         self.with_read_handle(file, |handle| {
             read_aligned_bytes_from_handle(handle, file, start_sector, out)
@@ -1822,8 +1773,7 @@ impl Storage for PosixStorage {
     ) -> Result<(), StorageError> {
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
-        self.ensure_write_handle_open(file)?;
-        let handle = self.write_handle(file);
+        let (handle, scratch) = self.write_handle(file)?;
         match data {
             [] => panic!("write_sectors requires at least one sector"),
             [single] => {
@@ -1833,7 +1783,7 @@ impl Storage for PosixStorage {
                     .write_all_at(bytes, range.byte_offset_at(0))
                     .map_err(|error| StorageError::from_io(file, Operation::Write, &error))
             }
-            many => with_io_scratch(Some(&self.io_scratch), many.len(), |chunk_buf| {
+            many => with_io_scratch(Some(scratch), many.len(), |chunk_buf| {
                 for (chunk_index, data_chunk) in many.chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
                     let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
                     let offset = range.byte_offset_at(sector_offset);
@@ -1857,17 +1807,12 @@ impl Storage for PosixStorage {
         &mut self,
         file: FileId,
         start_sector: u64,
-        data: &[u8],
+        data: &AlignedSectorBuf,
     ) -> Result<(), StorageError> {
-        assert!(!data.is_empty());
-        assert_eq!(data.len() % SECTOR_SIZE, 0);
-        assert_eq!(data.as_ptr().addr() % SECTOR_SIZE, 0);
-        let sector_count = data.len() / SECTOR_SIZE;
-        let range = SectorByteRange::new(start_sector, sector_count, file, Operation::Write)?;
-        self.ensure_write_handle_open(file)?;
-        let handle = self.write_handle(file);
-        for (chunk_index, data_chunk) in data.chunks(IO_CHUNK_SECTORS_MAX * SECTOR_SIZE).enumerate()
-        {
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        let (handle, _) = self.write_handle(file)?;
+        for (chunk_index, chunk) in data.sectors().chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
+            let data_chunk = chunk.as_flattened();
             let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
             let offset = range.byte_offset_at(sector_offset);
             assert_eq!(data_chunk.as_ptr().addr() % SECTOR_SIZE, 0);
@@ -1887,9 +1832,8 @@ impl Storage for PosixStorage {
         assert!(!data.is_empty());
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
-        self.ensure_write_handle_open(file)?;
-        let handle = self.write_handle(file);
-        with_io_scratch(Some(&self.io_scratch), total_sectors, |chunk_buf| {
+        let (handle, scratch) = self.write_handle(file)?;
+        with_io_scratch(Some(scratch), total_sectors, |chunk_buf| {
             for (chunk_index, data_chunk) in
                 data.chunks(IO_CHUNK_SECTORS_MAX * SECTOR_SIZE).enumerate()
             {
@@ -4696,11 +4640,9 @@ fn for_each_sector_chunk(
             .expect("chunk sector count fits in usize");
         assert!(chunk_sector_count >= 1);
         assert!(chunk_sector_count <= buf_sector_count);
-        let buf = sector_buf.as_slice_mut(chunk_sector_count);
-        storage.read_aligned_bytes(file, sector_index, buf)?;
-        let (sectors, remainder) = buf.as_chunks::<SECTOR_SIZE>();
-        assert!(remainder.is_empty());
-        assert_eq!(sectors.len(), chunk_sector_count);
+        let mut buf = sector_buf.read_buffer(chunk_sector_count);
+        storage.read_aligned_bytes(file, sector_index, buf.reborrow())?;
+        let sectors = buf.0;
         for (offset, sector) in sectors.iter().enumerate() {
             let offset_u64 = u64::try_from(offset).expect("usize fits in u64");
             visit(sector_index + offset_u64, sector)?;
@@ -8184,34 +8126,30 @@ impl HeaderStore {
             let next_used = filter_sectors_used
                 .checked_add(filter_sector_count)
                 .expect("filter segment sectors fit in u32");
-            if let Some((pending_segment, pending_start, pending_bytes)) = &mut pending_write {
-                if *pending_segment == filter_segment {
-                    assert_eq!(pending_bytes.len() % SECTOR_SIZE, 0);
-                    assert_eq!(
-                        *pending_start + ((pending_bytes.len() / SECTOR_SIZE) as u32),
-                        filter_start
-                    );
-                    let new_len = pending_bytes.len() + padded_len;
-                    pending_bytes.extend_from_slice(record.raw_filter);
-                    pending_bytes.resize(new_len, 0);
-                } else {
-                    self.storage.write_padded_bytes(
-                        FileId::FilterSegment(*pending_segment),
-                        u64::from(*pending_start),
-                        pending_bytes,
-                    )?;
-                    *pending_segment = filter_segment;
-                    *pending_start = filter_start;
-                    pending_bytes.clear();
-                    pending_bytes.extend_from_slice(record.raw_filter);
-                    pending_bytes.resize(padded_len, 0);
-                }
-            } else {
-                let mut bytes = Vec::with_capacity(padded_len);
-                bytes.extend_from_slice(record.raw_filter);
-                bytes.resize(padded_len, 0);
-                pending_write = Some((filter_segment, filter_start, bytes));
+            let (pending_segment, pending_start, pending_bytes) =
+                pending_write.get_or_insert_with(|| {
+                    (filter_segment, filter_start, Vec::with_capacity(padded_len))
+                });
+            if *pending_segment != filter_segment {
+                self.storage.write_padded_bytes(
+                    FileId::FilterSegment(*pending_segment),
+                    u64::from(*pending_start),
+                    pending_bytes,
+                )?;
+                *pending_segment = filter_segment;
+                *pending_start = filter_start;
+                pending_bytes.clear();
             }
+            let pending_sectors = filter_start
+                .checked_sub(*pending_start)
+                .expect("filters are appended in sector order");
+            assert_eq!(pending_bytes.len(), pending_sectors as usize * SECTOR_SIZE);
+            let new_len = pending_bytes
+                .len()
+                .checked_add(padded_len)
+                .expect("padded filters fit in one segment");
+            pending_bytes.extend_from_slice(record.raw_filter);
+            pending_bytes.resize(new_len, 0);
             if touched_segments.last() != Some(&filter_segment) {
                 touched_segments.push(filter_segment);
             }
@@ -10032,32 +9970,29 @@ fn read_payload_sectors(
 ) -> Result<Vec<u8>, ReadBlockError> {
     assert!(byte_len >= 1);
     let total_sectors = sectors_for_bytes(byte_len) as usize;
-    let mut chunk_buf = AlignedSectorBuf::new(total_sectors.min(IO_CHUNK_SECTORS_MAX));
-    let mut payload = Vec::with_capacity(byte_len as usize);
-    let mut remaining = byte_len as usize;
-    let mut sector_offset = 0usize;
-    while sector_offset < total_sectors {
-        let chunk_sectors = (total_sectors - sector_offset).min(IO_CHUNK_SECTORS_MAX);
-        let buf = chunk_buf.as_slice_mut(chunk_sectors);
-        let chunk_start = u64::from(start_sector) + (sector_offset as u64);
-        match storage.read_aligned_bytes(file, chunk_start, buf) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+    with_io_scratch(storage.io_scratch(), total_sectors, |chunk_buf| {
+        let mut payload = Vec::with_capacity(byte_len as usize);
+        for sector_offset in (0..total_sectors).step_by(IO_CHUNK_SECTORS_MAX) {
+            let chunk_sectors = (total_sectors - sector_offset).min(IO_CHUNK_SECTORS_MAX);
+            let mut buf = chunk_buf.read_buffer(chunk_sectors);
+            let chunk_start = u64::from(start_sector) + (sector_offset as u64);
+            match storage.read_aligned_bytes(file, chunk_start, buf.reborrow()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(ReadBlockError::Corrupt);
+                }
+                Err(error) => return Err(ReadBlockError::Io(error)),
+            }
+            let buf = buf.0.as_flattened();
+            let take = (byte_len as usize - payload.len()).min(buf.len());
+            payload.extend_from_slice(&buf[..take]);
+            if !buf[take..].iter().all(|&byte| byte == 0) {
                 return Err(ReadBlockError::Corrupt);
             }
-            Err(error) => return Err(ReadBlockError::Io(error)),
         }
-        let take = remaining.min(buf.len());
-        payload.extend_from_slice(&buf[..take]);
-        if !buf[take..].iter().all(|&byte| byte == 0) {
-            return Err(ReadBlockError::Corrupt);
-        }
-        remaining -= take;
-        sector_offset += chunk_sectors;
-    }
-    assert_eq!(remaining, 0);
-    assert_eq!(payload.len(), byte_len as usize);
-    Ok(payload)
+        assert_eq!(payload.len(), byte_len as usize);
+        Ok(payload)
+    })
 }
 
 fn read_payload_verified(
@@ -15145,7 +15080,7 @@ mod tests {
         );
 
         for capacity in [1usize, 2, 3, super::IO_CHUNK_SECTORS_MAX] {
-            let mut buffer = super::AlignedIoBuffer::new(capacity);
+            let mut buffer = super::AlignedSectorBuf::new(capacity);
             let slice = buffer.as_slice_mut(capacity);
             assert_eq!(slice.len(), capacity * super::SECTOR_SIZE);
             assert_eq!(slice.as_ptr().addr() % super::SECTOR_SIZE, 0);
@@ -15178,7 +15113,7 @@ mod tests {
         assert_eq!(multi.byte_offset_at(0), 5 * super::SECTOR_SIZE as u64);
         assert_eq!(multi.byte_offset_at(64), 69 * super::SECTOR_SIZE as u64);
 
-        let mut io_buf = super::AlignedIoBuffer::new(2);
+        let mut io_buf = super::AlignedSectorBuf::new(2);
         let base_offset = 3 * super::SECTOR_SIZE as u64;
         let mut seen_offsets = Vec::new();
         let mut call_index = 0usize;
@@ -15261,7 +15196,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(unaligned_err.kind(), std::io::ErrorKind::UnexpectedEof);
 
-        assert!(!format!("{io_buf:?}").is_empty());
+        assert_eq!(
+            format!("{io_buf:?}"),
+            "AlignedSectorBuf { sector_count: 2, .. }"
+        );
 
         for count in [
             1usize,
@@ -15285,17 +15223,16 @@ mod tests {
             let cloned = aligned.clone();
             assert_eq!(cloned.as_bytes(), aligned.as_bytes());
             assert_eq!(cloned.as_bytes().as_ptr().addr() % super::SECTOR_SIZE, 0);
-            assert!(!format!("{aligned:?}").is_empty());
         }
 
-        let scratch = std::sync::Mutex::new(None);
+        let scratch = super::IoScratch::default();
         let first_addr =
             super::with_io_scratch(Some(&scratch), 2, |buf| buf.as_slice_mut(2).as_ptr().addr());
         let second_addr =
             super::with_io_scratch(Some(&scratch), 2, |buf| buf.as_slice_mut(2).as_ptr().addr());
         assert_eq!(first_addr, second_addr);
 
-        let held = scratch.lock().unwrap();
+        let held = scratch.buffer.lock().unwrap();
         let contended_addr = super::with_io_scratch(Some(&scratch), 2, |buf| {
             let slice = buf.as_slice_mut(2);
             assert_eq!(slice.as_ptr().addr() % super::SECTOR_SIZE, 0);
@@ -15313,12 +15250,74 @@ mod tests {
     }
 
     #[test]
+    fn aligned_reader_without_scratch_copies_only_complete_reads() {
+        use super::Storage;
+
+        let mut storage =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        assert!(storage.io_scratch().is_none());
+        let file = super::FileId::UtxoGrid;
+        let mut block = super::AlignedSectorBuf::new(2);
+        block.sectors_mut()[0].fill(0x5a);
+        block.sectors_mut()[1].fill(0xc3);
+        storage.write_aligned_bytes(file, 3, &block).unwrap();
+        storage.sync(file).unwrap();
+
+        let reader = storage.sector_reader(file).unwrap();
+        let mut out = super::AlignedSectorBuf::new(2);
+        reader.read_aligned_bytes(3, out.read_buffer(2)).unwrap();
+        assert_eq!(out.as_bytes(), block.as_bytes());
+        let error = reader
+            .read_aligned_bytes(4, out.read_buffer(2))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(out.as_bytes(), block.as_bytes());
+    }
+
+    #[test]
+    fn payload_read_propagates_second_chunk_errors_and_retries_from_start() {
+        use super::Storage;
+
+        let mut storage =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let file = super::FileId::UndoSegment(2);
+        let start = 7u32;
+        let mut payload = vec![0xab; super::IO_CHUNK_SECTORS_MAX * super::SECTOR_SIZE];
+        payload.push(0xcd);
+        let len = u32::try_from(payload.len()).unwrap();
+        storage
+            .write_padded_bytes(file, u64::from(start), &payload)
+            .unwrap();
+        storage.sync(file).unwrap();
+
+        let read = || super::read_payload_sectors(&storage, file, start, len);
+        storage
+            .disk()
+            .set_fail_once_at(1, std::io::ErrorKind::PermissionDenied);
+        let super::ReadBlockError::Io(error) = read().unwrap_err() else {
+            panic!("second chunk read must preserve I/O errors");
+        };
+        assert_eq!(error.file, file);
+        assert_eq!(error.operation, super::Operation::Read);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(read().unwrap(), payload);
+
+        storage
+            .disk()
+            .set_fail_once_at(1, std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(read().unwrap_err(), super::ReadBlockError::Corrupt);
+        assert_eq!(read().unwrap(), payload);
+    }
+
+    #[test]
     fn posix_storage_aligned_bytes_padded_writes_and_contended_scratch() {
         use super::Storage;
 
         let dir =
             std::env::temp_dir().join(format!("elo-storage-posix-aligned-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
 
         {
             let mut storage = super::PosixStorage::open(&dir).unwrap();
@@ -15331,6 +15330,10 @@ mod tests {
                 .write_padded_bytes(super::FileId::BlockSegment(0), 0, &large_payload)
                 .unwrap();
 
+            let scratch_address = super::with_io_scratch(storage.io_scratch(), 1, |buf| {
+                buf.as_bytes_mut().fill(0);
+                buf.as_bytes().as_ptr().addr()
+            });
             let read_large = super::read_payload_sectors(
                 &storage,
                 super::FileId::BlockSegment(0),
@@ -15339,6 +15342,23 @@ mod tests {
             )
             .unwrap();
             assert_eq!(read_large, large_payload);
+            {
+                let held = storage.io_scratch.buffer.lock().unwrap();
+                let scratch = held.as_ref().unwrap().as_bytes();
+                assert_eq!(scratch.as_ptr().addr(), scratch_address);
+                let tail = &large_payload[super::IO_CHUNK_SECTORS_MAX * super::SECTOR_SIZE..];
+                assert_eq!(&scratch[..tail.len()], tail);
+                assert_eq!(
+                    super::read_payload_sectors(
+                        &storage,
+                        super::FileId::BlockSegment(0),
+                        0,
+                        u32::try_from(large_len).unwrap(),
+                    )
+                    .unwrap(),
+                    large_payload
+                );
+            }
 
             let small_sector = super::sectors_for_bytes(u32::try_from(large_len).unwrap());
             let small_payload = [0x33u8; 17];
@@ -15354,7 +15374,7 @@ mod tests {
                 .read_aligned_bytes(
                     super::FileId::BlockSegment(0),
                     u64::from(small_sector),
-                    verify_sector.as_bytes_mut(),
+                    verify_sector.read_buffer(1),
                 )
                 .unwrap();
             assert_eq!(&verify_sector.as_bytes()[..17], &small_payload);
@@ -15366,7 +15386,7 @@ mod tests {
                 .read_aligned_bytes(
                     super::FileId::BlockSegment(0),
                     u64::from(last_large_sector),
-                    corrupt_tail.as_bytes_mut(),
+                    corrupt_tail.read_buffer(1),
                 )
                 .unwrap();
             corrupt_tail.as_bytes_mut()[super::SECTOR_SIZE - 1] = 0x7f;
@@ -15374,7 +15394,7 @@ mod tests {
                 .write_aligned_bytes(
                     super::FileId::BlockSegment(0),
                     u64::from(last_large_sector),
-                    corrupt_tail.as_bytes(),
+                    &corrupt_tail,
                 )
                 .unwrap();
             assert_eq!(
@@ -15393,13 +15413,30 @@ mod tests {
             for (idx, sector) in aligned_write.sectors_mut().iter_mut().enumerate() {
                 sector.fill(((idx * 7 + 3) & 0xff) as u8);
             }
+            let lazy_file = super::FileId::TxidGrid;
+            let past_end =
+                (i64::MAX as u64) / (super::SECTOR_SIZE as u64) - super::IO_CHUNK_SECTORS_MAX_U64;
+            let error = storage
+                .write_aligned_bytes(lazy_file, past_end, &aligned_write)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            let error = storage
+                .write_padded_bytes(lazy_file, past_end, &large_payload)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!dir.join(lazy_file.name()).exists());
+
             storage
-                .write_aligned_bytes(super::FileId::Headers, 0, aligned_write.as_bytes())
+                .write_aligned_bytes(super::FileId::Headers, 0, &aligned_write)
                 .unwrap();
 
             let mut aligned_read = super::AlignedSectorBuf::new(multi_sectors);
             storage
-                .read_aligned_bytes(super::FileId::Headers, 0, aligned_read.as_bytes_mut())
+                .read_aligned_bytes(
+                    super::FileId::Headers,
+                    0,
+                    aligned_read.read_buffer(multi_sectors),
+                )
                 .unwrap();
             assert_eq!(aligned_read.as_bytes(), aligned_write.as_bytes());
 
@@ -15429,7 +15466,7 @@ mod tests {
             .unwrap();
             assert_eq!(visited, multi_sectors as u64);
 
-            let held = storage.io_scratch.lock().unwrap();
+            let held = storage.io_scratch.buffer.lock().unwrap();
             let mut contended_read = vec![super::Sector::ZERO; multi_sectors];
             storage
                 .read_sectors(super::FileId::Headers, 0, &mut contended_read)
@@ -15444,12 +15481,12 @@ mod tests {
                 sector.fill(((idx * 13 + 5) & 0xff) as u8);
             }
             storage
-                .write_aligned_bytes(super::FileId::UtxoGrid, 0, grid_write.as_bytes())
+                .write_aligned_bytes(super::FileId::UtxoGrid, 0, &grid_write)
                 .unwrap();
             let reader = storage.sector_reader(super::FileId::UtxoGrid).unwrap();
             let mut grid_read = super::AlignedSectorBuf::new(16);
             reader
-                .read_aligned_bytes(0, grid_read.as_bytes_mut())
+                .read_aligned_bytes(0, grid_read.read_buffer(16))
                 .unwrap();
             assert_eq!(grid_read.as_bytes(), grid_write.as_bytes());
         }
