@@ -18,15 +18,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  fuzz-image:
-    name: fuzz image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+  platforms:
+    name: platforms (${{ matrix.name }})
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
-      packages: write
-      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: aarch64-linux
+            runs-on: ubuntu-24.04-arm
+          - name: aarch64-darwin
+            runs-on: macos-15
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -42,7 +48,18 @@ jobs:
             ${{ env.TRUSTED_RUN == 'true' && 'extra-substituters = https://attic.tail174781.ts.net/main' || '' }}
             ${{ env.TRUSTED_RUN == 'true' && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
 
+      - name: save macOS DNS
+        if: ${{ runner.os == 'macOS' && env.TRUSTED_RUN == 'true' }}
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP"
+          if networksetup -listallnetworkservices | grep -Fxq Ethernet; then
+            networksetup -getdnsservers Ethernet > "$RUNNER_TEMP/macos-dns-servers"
+            networksetup -getsearchdomains Ethernet > "$RUNNER_TEMP/macos-search-domains"
+          fi
+
       - &tailscale
+        id: tailscale
         if: ${{ env.TRUSTED_RUN == 'true' }}
         continue-on-error: true
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
@@ -51,6 +68,125 @@ jobs:
           audience: api.tailscale.com/T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
           tags: tag:ci
           ping: attic.tail174781.ts.net
+
+      - name: scope macOS Tailscale DNS
+        if: ${{ runner.os == 'macOS' && env.TRUSTED_RUN == 'true' && (steps.tailscale.outcome == 'success' || steps.tailscale.outcome == 'failure') }}
+        env:
+          TAILSCALE_OUTCOME: ${{ steps.tailscale.outcome }}
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP"
+          test "$TAILSCALE_OUTCOME" = success || test "$TAILSCALE_OUTCOME" = failure
+          if [[ -f $RUNNER_TEMP/macos-dns-servers ]]; then
+            dns_servers=()
+            while IFS= read -r line || [[ -n $line ]]; do
+              if [[ -n $line ]]; then
+                dns_servers+=("$line")
+              fi
+            done < "$RUNNER_TEMP/macos-dns-servers"
+            if [[ -z ${dns_servers[0]:-} || ${dns_servers[0]:-} == "There aren't any DNS Servers set on Ethernet." ]]; then
+              sudo networksetup -setdnsservers Ethernet Empty
+            else
+              sudo networksetup -setdnsservers Ethernet "${dns_servers[@]}"
+            fi
+          fi
+          if [[ -f $RUNNER_TEMP/macos-search-domains ]]; then
+            search_domains=()
+            while IFS= read -r line || [[ -n $line ]]; do
+              if [[ -n $line ]]; then
+                search_domains+=("$line")
+              fi
+            done < "$RUNNER_TEMP/macos-search-domains"
+            if [[ -z ${search_domains[0]:-} || ${search_domains[0]:-} == "There aren't any Search Domains set on Ethernet." ]]; then
+              sudo networksetup -setsearchdomains Ethernet Empty
+            else
+              sudo networksetup -setsearchdomains Ethernet "${search_domains[@]}"
+            fi
+          fi
+          if [[ $TAILSCALE_OUTCOME == success ]]; then
+            sudo mkdir -p /etc/resolver
+            printf 'nameserver 100.100.100.100\n' | sudo tee /etc/resolver/tail174781.ts.net >/dev/null
+            test -s /etc/resolver/tail174781.ts.net
+          else
+            sudo rm -f /etc/resolver/tail174781.ts.net
+          fi
+          sudo dscacheutil -flushcache
+          sudo killall -HUP mDNSResponder
+
+      - name: elo-clippy
+        run: nix build --no-link --print-build-logs .#elo-clippy
+
+      - name: elo
+        run: nix build --no-link --print-build-logs .#elo
+
+      - name: elo-test
+        run: nix build --no-link --print-build-logs .#elo-test
+
+      - name: elo-image
+        if: ${{ runner.os == 'Linux' }}
+        run: nix build --no-link --print-build-logs .#elo-image
+
+      - id: attic
+        name: attic push
+        if: ${{ !cancelled() && env.TRUSTED_RUN == 'true' && steps.tailscale.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP"
+          test -n "$GITHUB_OUTPUT"
+          if [[ -z ${ATTIC_TOKEN:-} ]]; then
+            echo "No ATTIC_TOKEN secret, so nothing is pushed."
+            exit 0
+          fi
+          all_paths="$RUNNER_TEMP/attic-all-paths"
+          push_paths="$RUNNER_TEMP/attic-paths"
+          nix path-info --all > "$all_paths"
+          grep_status=0
+          grep -v '\.drv$' "$all_paths" > "$push_paths" || grep_status=$?
+          test "$grep_status" -eq 0 || test "$grep_status" -eq 1
+          if [[ ! -s $push_paths ]]; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          attic_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#attic-client)"
+          attic="$attic_out/bin/attic"
+          test -x "$attic"
+          coreutils_out="$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#coreutils)"
+          timeout_bin="$coreutils_out/bin/timeout"
+          test -x "$timeout_bin"
+          login_timeout_seconds=30
+          push_timeout_seconds=150
+          "$timeout_bin" "$login_timeout_seconds" "$attic" login homelab https://attic.tail174781.ts.net "$ATTIC_TOKEN"
+          for pause_seconds in 0 5 5; do
+            sleep "$pause_seconds"
+            if "$timeout_bin" "$push_timeout_seconds" "$attic" push homelab:main --stdin < "$push_paths"; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "An Attic push attempt failed."
+          done
+          exit 1
+
+      - if: ${{ !cancelled() && env.TRUSTED_RUN == 'true' && (steps.tailscale.outcome == 'success' || steps.tailscale.outcome == 'failure') && steps.attic.outputs.pushed != 'true' }}
+        run: echo "::warning title=Attic cache not filled::The cache did not take the store paths of this job."
+
+  fuzz-image:
+    name: fuzz image
+    needs: platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+      attestations: write
+    steps:
+      - *checkout
+      - *install-nix
+      - *tailscale
 
       - run: nix build --print-build-logs .#elo-fuzz-image
 
@@ -115,6 +251,7 @@ jobs:
 
   mutants-image:
     name: mutants image
+    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -184,6 +321,7 @@ jobs:
 
   image:
     name: image
+    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:

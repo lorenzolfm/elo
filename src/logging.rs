@@ -49,29 +49,29 @@ pub enum Event<'a> {
         failure: Option<crate::net::DialAttempt<'a>>,
     },
     Version {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         role: crate::peer_manager::PeerRole,
         asn: Option<std::num::NonZeroU32>,
         version: &'a crate::protocol::Version,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
     },
     V2Fallback {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
     },
     Sync {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         progress: crate::net::SyncProgress,
     },
     Tip {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         tip: &'a crate::chain::Tip,
     },
     Block {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         block: &'a crate::utxo::ConnectedBlock,
     },
     Stall {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         stall: crate::net::StallWarning,
     },
     StaleTip {
@@ -97,7 +97,7 @@ pub enum Event<'a> {
     },
     Migrate(crate::storage::MigrationEvent),
     ProofFailed {
-        peer: std::net::SocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         height: u32,
         hash: bitcoin_hashes::sha256d::Hash,
         reason: &'a dyn std::fmt::Display,
@@ -724,7 +724,7 @@ mod tests {
                     role: Some(crate::peer_manager::PeerRole::Manual),
                     asn: None,
                     failure: Some(crate::net::DialAttempt {
-                        address: PEER,
+                        address: PEER.into(),
                         attempt: 1,
                         addresses: 3,
                         error: &crate::net::ConnectError::Timeout,
@@ -735,7 +735,7 @@ mod tests {
             ),
             (
                 super::Event::Version {
-                    peer: PEER,
+                    peer: PEER.into(),
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
                     version: &version,
@@ -747,7 +747,7 @@ mod tests {
             ),
             (
                 super::Event::Version {
-                    peer: PEER,
+                    peer: PEER.into(),
                     role: crate::peer_manager::PeerRole::BlockRelayOnly,
                     asn: None,
                     version: &version,
@@ -759,7 +759,7 @@ mod tests {
             ),
             (
                 super::Event::Version {
-                    peer: PEER,
+                    peer: PEER.into(),
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     asn: Some(std::num::NonZeroU32::new(13_335).unwrap()),
                     version: &version,
@@ -775,7 +775,7 @@ mod tests {
                  session_id=0123456789abcdef102030405060708090a0b0c0d0e0f0ff0011223344556677",
             ),
             (
-                super::Event::V2Fallback { peer: PEER },
+                super::Event::V2Fallback { peer: PEER.into() },
                 "level=warn event=v2_fallback peer=127.0.0.1:18444",
             ),
             (
@@ -787,7 +787,7 @@ mod tests {
             ),
             (
                 super::Event::Sync {
-                    peer: PEER,
+                    peer: PEER.into(),
                     progress: crate::net::SyncProgress {
                         phase: crate::net::SyncPhase::Presync,
                         height: 2000,
@@ -797,7 +797,7 @@ mod tests {
             ),
             (
                 super::Event::Sync {
-                    peer: PEER,
+                    peer: PEER.into(),
                     progress: crate::net::SyncProgress {
                         phase: crate::net::SyncPhase::Redownload,
                         height: 4000,
@@ -807,7 +807,7 @@ mod tests {
             ),
             (
                 super::Event::Sync {
-                    peer: PEER,
+                    peer: PEER.into(),
                     progress: crate::net::SyncProgress {
                         phase: crate::net::SyncPhase::Headers,
                         height: 6000,
@@ -817,7 +817,7 @@ mod tests {
             ),
             (
                 super::Event::Tip {
-                    peer: PEER,
+                    peer: PEER.into(),
                     tip: &tip,
                 },
                 "level=info event=tip peer=127.0.0.1:18444 height=0 \
@@ -826,14 +826,14 @@ mod tests {
             ),
             (
                 super::Event::Block {
-                    peer: PEER,
+                    peer: PEER.into(),
                     block: &block,
                 },
                 block_expected.as_str(),
             ),
             (
                 super::Event::Block {
-                    peer: PEER,
+                    peer: PEER.into(),
                     block: &skipped_block,
                 },
                 skipped_expected.as_str(),
@@ -1082,7 +1082,8 @@ mod tests {
                         0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
                     ),
                     65535,
-                )),
+                ))
+                .into(),
                 attempt: 255,
                 addresses: 256,
                 error: &long_reason,
@@ -1100,7 +1101,8 @@ mod tests {
                     0x2001, 0x0db8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
                 ),
                 65535,
-            )),
+            ))
+            .into(),
             progress: crate::net::SyncProgress {
                 phase: crate::net::SyncPhase::Redownload,
                 height: usize::MAX,
@@ -1126,7 +1128,7 @@ mod tests {
             (crate::net::StallKind::ChainSync, "chain_sync", 300),
         ] {
             let formatted = line(super::Event::Stall {
-                peer: ipv6_peer,
+                peer: ipv6_peer.into(),
                 stall: crate::net::StallWarning::new(
                     kind,
                     std::time::Duration::from_secs(elapsed_s),
@@ -1195,7 +1197,7 @@ mod tests {
         let peer = std::net::SocketAddr::from(([198, 51, 100, 12], 8333));
         let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
         let written = line(super::Event::ProofFailed {
-            peer,
+            peer: peer.into(),
             height: 978_274,
             hash,
             reason: &"disconnected",

@@ -49,6 +49,12 @@ Options:
       Default: embedded ASMap.
   --no-asmap
       Disable ASMap. Mutually exclusive with --asmap.
+  --proxy <ip:port>
+      Connect through a SOCKS5 proxy for all outbound connections.
+  --onion <ip:port>
+      Connect to Tor v3 (.onion) peers through a SOCKS5 proxy.
+  --onlynet <ipv4|ipv6|onion>
+      Only connect to peers on the specified network. Repeatable.
   --peer <host[:port]>
       Connect to an additional peer as IPv4, [IPv6], or hostname with optional :port.
       Repeatable up to 8 times. Exempt from automatic slot and network-group limits.
@@ -100,10 +106,14 @@ fn main() -> std::process::ExitCode {
         }
         Err(error) => {
             use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "elo: {error}\n{USAGE}\nTry 'elo --help' for more information."
-            );
+            let mut stderr = std::io::stderr().lock();
+            let _ = match error {
+                ParseError::Config(error) => writeln!(stderr, "elo: {error}"),
+                _ => writeln!(
+                    stderr,
+                    "elo: {error}\n{USAGE}\nTry 'elo --help' for more information."
+                ),
+            };
             return std::process::ExitCode::from(EXIT_USAGE);
         }
     };
@@ -153,6 +163,7 @@ struct Options {
     assume_valid: elo::chainparams::AssumeValid,
     script_threads: elo::script_pool::ScriptThreads,
     asmap: AsmapOption,
+    proxy: elo::net::ProxyConfig,
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
@@ -260,7 +271,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         None => Default::default(),
     };
     let peer_config = match options.peers.build_policy(anchors) {
-        Ok(config) => config,
+        Ok(config) => config.with_proxy(options.proxy),
         Err(error) => return exit(&format_args!("peer manager: {error}")),
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
@@ -299,12 +310,13 @@ async fn run(options: Options) -> std::process::ExitCode {
             };
             let peer_view = std::rc::Rc::clone(&rpc_peers);
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
-            let server = match elo::rpc::Server::start(
+            let server = match elo::rpc::Server::start_with_proxy(
                 chain.view(),
                 rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
+                options.proxy,
             ) {
                 Ok(server) => server,
                 Err(error) => {
@@ -385,12 +397,13 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let mut node = elo::node::Node::new(
+    let mut node = elo::node::Node::new_with_proxy(
         chain,
         peer_manager,
         addr_rng,
         &options.peers,
         options.transport,
+        options.proxy,
         &metrics,
         &rpc_peers,
         &rpc_stale_tip,
@@ -653,6 +666,11 @@ enum ParseError {
         flag: &'static str,
         value: String,
     },
+    InvalidProxyAddress {
+        flag: &'static str,
+        value: String,
+    },
+    InvalidOnlyNet(String),
     InvalidAssumeValid(String),
     InvalidNurseryBytes(String),
     InvalidScriptThreads(String),
@@ -697,6 +715,14 @@ impl std::fmt::Display for ParseError {
             ParseError::InvalidAddress { flag, value } => write!(
                 f,
                 "invalid address '{value}' for '{flag}' (expected <port> or <ip>:<port>)"
+            ),
+            ParseError::InvalidProxyAddress { flag, value } => write!(
+                f,
+                "invalid proxy address '{value}' for '{flag}' (expected <ip>:<port>)"
+            ),
+            ParseError::InvalidOnlyNet(value) => write!(
+                f,
+                "invalid network '{value}' for '--onlynet' (expected ipv4, ipv6, or onion)"
             ),
             ParseError::InvalidAssumeValid(value) => write!(
                 f,
@@ -811,11 +837,54 @@ fn parse_bind_address(
 ) -> Result<std::net::SocketAddr, ParseError> {
     value
         .to_str()
-        .and_then(bind_address)
+        .and_then(elo::config::bind_address)
         .ok_or_else(|| ParseError::InvalidAddress {
             flag,
             value: value.to_string_lossy().into_owned(),
         })
+}
+
+fn parse_proxy_address(
+    flag: &'static str,
+    value: &std::ffi::OsStr,
+) -> Result<std::net::SocketAddr, ParseError> {
+    let parsed: Option<std::net::SocketAddr> = value
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .filter(|addr: &std::net::SocketAddr| {
+            addr.port() != 0 && !addr.ip().to_canonical().is_unspecified()
+        });
+    parsed.ok_or_else(|| ParseError::InvalidProxyAddress {
+        flag,
+        value: value.to_string_lossy().into_owned(),
+    })
+}
+
+fn parse_onlynet(
+    value: &std::ffi::OsStr,
+    allowed: &mut Option<elo::net::AllowedNetworks>,
+) -> Result<(), ParseError> {
+    enum OnlyNetChoice {
+        Ipv4,
+        Ipv6,
+        Onion,
+    }
+    let text = value
+        .to_str()
+        .ok_or_else(|| ParseError::InvalidOnlyNet(value.to_string_lossy().into_owned()))?;
+    let choice = match text {
+        "ipv4" => OnlyNetChoice::Ipv4,
+        "ipv6" => OnlyNetChoice::Ipv6,
+        "onion" => OnlyNetChoice::Onion,
+        _ => return Err(ParseError::InvalidOnlyNet(text.to_owned())),
+    };
+    let networks = allowed.get_or_insert(elo::net::AllowedNetworks::NONE);
+    match choice {
+        OnlyNetChoice::Ipv4 => networks.ipv4 = true,
+        OnlyNetChoice::Ipv6 => networks.ipv6 = true,
+        OnlyNetChoice::Onion => networks.onion = true,
+    }
+    Ok(())
 }
 
 fn parse_nursery_bytes(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsize, ParseError> {
@@ -846,6 +915,21 @@ fn parse_assume_valid(
         .to_str()
         .and_then(elo::chainparams::AssumeValid::parse)
         .ok_or_else(|| ParseError::InvalidAssumeValid(value.to_string_lossy().into_owned()))
+}
+
+#[derive(Clone, Copy)]
+enum OptionSource<'a> {
+    Cli,
+    Config(&'a elo::config::Config, std::num::NonZeroUsize),
+}
+
+impl OptionSource<'_> {
+    fn error(self, cli: ParseError, kind: elo::config::ConfigErrorKind) -> ParseError {
+        match self {
+            Self::Cli => cli,
+            Self::Config(config, line) => ParseError::Config(config.error(line, kind)),
+        }
+    }
 }
 
 enum PeerFlagKind {
@@ -879,10 +963,10 @@ fn parse_peer_targets(
     Ok(targets)
 }
 
-fn check_cookie_paths(
+fn cookie_overwrites_config(
     config: &std::path::Path,
     cookie: &std::path::Path,
-) -> Result<(), ParseError> {
+) -> Result<bool, ParseError> {
     use std::os::unix::fs::MetadataExt;
 
     let io_error = |path: &std::path::Path, error: std::io::Error| ParseError::ConfigIo {
@@ -897,13 +981,14 @@ fn check_cookie_paths(
             Err(error) => return Err(io_error(path, error)),
         };
         if (source.dev(), source.ino()) == (destination.dev(), destination.ino()) {
-            return Err(ParseError::CookieOverwritesConfig(config.to_owned()));
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
+    use elo::config::{AsmapConfig, ConfigErrorKind};
     use std::os::unix::ffi::OsStrExt;
 
     let mut conf = None;
@@ -918,6 +1003,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut force_v1 = false;
     let mut script_threads = None;
     let mut asmap = None;
+    let mut proxy = None;
+    let mut onion = None;
+    let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
@@ -1070,6 +1158,24 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
+                    b"--proxy" => {
+                        if proxy.is_some() {
+                            return Err(ParseError::DuplicateFlag("--proxy"));
+                        }
+                        let value = take_value("--proxy", inline, args, &mut index)?;
+                        proxy = Some(parse_proxy_address("--proxy", value)?);
+                    }
+                    b"--onion" => {
+                        if onion.is_some() {
+                            return Err(ParseError::DuplicateFlag("--onion"));
+                        }
+                        let value = take_value("--onion", inline, args, &mut index)?;
+                        onion = Some(parse_proxy_address("--onion", value)?);
+                    }
+                    b"--onlynet" => {
+                        let value = take_value("--onlynet", inline, args, &mut index)?;
+                        parse_onlynet(value, &mut onlynet)?;
+                    }
                     b"--peer" => {
                         let value = take_value("--peer", inline, args, &mut index)?;
                         match &mut peer_flag {
@@ -1145,10 +1251,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
     };
     let loaded = match (conf, &datadir) {
-        (Some(path), _) => elo::config::load_required(&path).map(|config| Some((path, config))),
+        (Some(path), _) => elo::config::load_required(&path).map(Some),
         (None, Some(dir)) => {
             let path = dir.join(elo::config::DEFAULT_FILE_NAME);
-            elo::config::load_optional(&path).map(|config| config.map(|config| (path, config)))
+            elo::config::load_optional(&path)
         }
         (None, None) => Ok(None),
     }
@@ -1156,93 +1262,119 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         elo::config::LoadError::Io { path, message } => ParseError::ConfigIo { path, message },
         elo::config::LoadError::Parse(error) => ParseError::Config(error),
     })?;
-    let config_section = loaded
-        .as_ref()
-        .map(|(_, config)| config.for_network(network))
-        .unwrap_or_default();
-    let datadir = match (datadir, config_section.datadir) {
-        (Some(path), _) => Some(path),
-        (None, Some(value)) => Some(parse_path("--datadir", std::ffi::OsStr::new(&value))?),
-        (None, None) => None,
-    };
-    let blockfilterindex = blockfilterindex || config_section.blockfilterindex.unwrap_or(false);
-    let txindex = txindex || config_section.txindex.unwrap_or(false);
-    let nursery_bytes = match (nursery_bytes, config_section.nursery_bytes) {
-        (Some(bytes), _) => Some(bytes),
-        (None, Some(value)) => Some(parse_nursery_bytes(std::ffi::OsStr::new(&value))?),
-        (None, None) => None,
-    };
-    let metrics = match (metrics, config_section.metrics) {
-        (Some(address), _) => Some(address),
-        (None, Some(value)) => Some(parse_bind_address(
-            "--metrics",
-            std::ffi::OsStr::new(&value),
-        )?),
-        (None, None) => None,
-    };
-    let rpc_address = match (rpc_address, config_section.rpc) {
-        (Some(address), _) => Some(address),
-        (None, Some(value)) => Some(parse_bind_address("--rpc", std::ffi::OsStr::new(&value))?),
-        (None, None) => None,
-    };
-    let rpc_cookie = match (rpc_cookie, config_section.rpc_cookie) {
-        (Some(path), _) => Some(path),
-        (None, Some(value)) => Some(parse_path("--rpc-cookie", std::ffi::OsStr::new(&value))?),
-        (None, None) => None,
-    };
-    let assume_valid = match (assume_valid, config_section.assumevalid) {
-        (Some(value), _) => Some(value),
-        (None, Some(value)) => Some(parse_assume_valid(std::ffi::OsStr::new(&value))?),
-        (None, None) => None,
-    };
-    let force_v1 = force_v1 || config_section.v1.unwrap_or(false);
-    let script_threads = match (script_threads, config_section.script_threads) {
-        (Some(threads), _) => Some(threads),
-        (None, Some(value)) => Some(parse_script_threads(std::ffi::OsStr::new(&value))?),
-        (None, None) => None,
-    };
-    let asmap = match (asmap, config_section.asmap) {
-        (Some(option), _) => Some(option),
-        (None, Some(elo::config::AsmapConfig::Embedded)) => Some(AsmapOption::Embedded),
-        (None, Some(elo::config::AsmapConfig::Disabled)) => Some(AsmapOption::Disabled),
-        (None, Some(elo::config::AsmapConfig::File(value))) => Some(AsmapOption::File(parse_path(
-            "--asmap",
-            std::ffi::OsStr::new(&value),
-        )?)),
-        (None, None) => None,
-    };
+
+    let mut datadir = datadir.map(|path| (path, OptionSource::Cli));
+    let mut blockfilterindex = blockfilterindex.then_some(OptionSource::Cli);
+    let mut txindex = txindex.then_some(OptionSource::Cli);
+    let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
+    let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
+    let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
+    if let Some(config) = &loaded {
+        let section = config.for_network(network);
+        let source = |line| OptionSource::Config(config, line);
+        datadir = datadir.or_else(|| {
+            section
+                .datadir
+                .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        blockfilterindex = blockfilterindex.or(section
+            .blockfilterindex
+            .filter(|entry| entry.value)
+            .map(|entry| source(entry.line)));
+        txindex = txindex.or(section
+            .txindex
+            .filter(|entry| entry.value)
+            .map(|entry| source(entry.line)));
+        nursery_bytes = nursery_bytes.or(section
+            .nursery_bytes
+            .map(|entry| (entry.value, source(entry.line))));
+        metrics = metrics.or(section.metrics.map(|entry| entry.value));
+        rpc_address = rpc_address.or(section.rpc.map(|entry| (entry.value, source(entry.line))));
+        rpc_cookie = rpc_cookie.or_else(|| {
+            section
+                .rpc_cookie
+                .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        assume_valid = assume_valid.or(section.assumevalid.map(|entry| entry.value));
+        force_v1 |= section.v1.is_some_and(|entry| entry.value);
+        script_threads = script_threads.or(section.script_threads.map(|entry| entry.value));
+        asmap = asmap.or_else(|| {
+            section.asmap.map(|entry| match entry.value {
+                AsmapConfig::Embedded => AsmapOption::Embedded,
+                AsmapConfig::Disabled => AsmapOption::Disabled,
+                AsmapConfig::File(path) => AsmapOption::File(path.into()),
+            })
+        });
+    }
+
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
-    let storage = match (datadir, blockfilterindex, txindex, nursery_bytes) {
-        (Some(datadir), blockfilterindex, txindex, budget) => Some(StorageOptions {
-            datadir,
-            blockfilterindex,
-            txindex,
-            nursery_bytes: budget.unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
-        }),
-        (None, true, _, _) => return Err(ParseError::RequiresDatadir("--blockfilterindex")),
-        (None, false, true, _) => return Err(ParseError::RequiresDatadir("--txindex")),
-        (None, false, false, Some(_)) => {
-            return Err(ParseError::RequiresDatadir("--nursery-bytes"));
+    let storage = match datadir {
+        Some((datadir, source)) => Some((
+            StorageOptions {
+                datadir,
+                blockfilterindex: blockfilterindex.is_some(),
+                txindex: txindex.is_some(),
+                nursery_bytes: nursery_bytes
+                    .map(|(bytes, _)| bytes)
+                    .unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
+            },
+            source,
+        )),
+        None => {
+            if let Some(source) = blockfilterindex {
+                return Err(source.error(
+                    ParseError::RequiresDatadir("--blockfilterindex"),
+                    ConfigErrorKind::RequiresDatadir("blockfilterindex"),
+                ));
+            }
+            if let Some(source) = txindex {
+                return Err(source.error(
+                    ParseError::RequiresDatadir("--txindex"),
+                    ConfigErrorKind::RequiresDatadir("txindex"),
+                ));
+            }
+            if let Some((_, source)) = nursery_bytes {
+                return Err(source.error(
+                    ParseError::RequiresDatadir("--nursery-bytes"),
+                    ConfigErrorKind::RequiresDatadir("nursery-bytes"),
+                ));
+            }
+            None
         }
-        (None, false, false, None) => None,
     };
     let rpc = match (rpc_address, rpc_cookie) {
-        (Some(address), Some(cookie)) => Some(RpcOptions { address, cookie }),
-        (Some(address), None) => {
-            let Some(storage) = storage.as_ref() else {
-                return Err(ParseError::RpcRequiresDatadirOrCookie);
+        (Some((address, rpc_source)), cookie) => {
+            let (cookie, source, key) = match cookie {
+                Some((path, source)) => (path, source, "rpc-cookie"),
+                None => {
+                    let Some((storage, source)) = &storage else {
+                        return Err(rpc_source.error(
+                            ParseError::RpcRequiresDatadirOrCookie,
+                            ConfigErrorKind::RpcRequiresDatadirOrCookie,
+                        ));
+                    };
+                    (network.cookie_path(&storage.datadir), *source, "datadir")
+                }
             };
-            Some(RpcOptions {
-                address,
-                cookie: network.cookie_path(&storage.datadir),
-            })
+            if let Some(config) = &loaded
+                && cookie_overwrites_config(&config.path, &cookie)?
+            {
+                return Err(source.error(
+                    ParseError::CookieOverwritesConfig(config.path.clone()),
+                    ConfigErrorKind::CookieOverwritesConfig(key),
+                ));
+            }
+            Some(RpcOptions { address, cookie })
         }
-        (None, Some(_)) => return Err(ParseError::RpcCookieRequiresRpc),
+        (None, Some((_, source))) => {
+            return Err(source.error(
+                ParseError::RpcCookieRequiresRpc,
+                ConfigErrorKind::RpcCookieRequiresRpc,
+            ));
+        }
         (None, None) => None,
     };
-    if let (Some((path, _)), Some(rpc)) = (loaded, &rpc) {
-        check_cookie_paths(&path, &rpc.cookie)?;
-    }
+    let storage = storage.map(|(storage, _)| storage);
     let peers = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
             let manual_peers = parse_peer_targets("--peer", &raw, network)?;
@@ -1267,6 +1399,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         elo::net::Transport::V2FallbackV1
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
+    let proxy_config = elo::net::ProxyConfig {
+        proxy,
+        onion,
+        onlynet: onlynet.unwrap_or(elo::net::AllowedNetworks::ALL),
+    };
     Ok(CliAction::Run(Box::new(Options {
         network,
         peers,
@@ -1278,26 +1415,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
         asmap,
+        proxy: proxy_config,
     })))
-}
-
-fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
-    if let Ok(port) = text.parse() {
-        return Some(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            port,
-        )));
-    }
-    if let Some((host, port)) = text.split_once(':')
-        && host.eq_ignore_ascii_case("localhost")
-    {
-        let port = port.parse().ok()?;
-        return Some(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            port,
-        )));
-    }
-    text.parse().ok()
 }
 
 fn peer_target(peer: &str, network: elo::chainparams::Network) -> Option<elo::node::PeerTarget> {
@@ -1309,9 +1428,13 @@ fn peer_target(peer: &str, network: elo::chainparams::Network) -> Option<elo::no
             Some((host, port)) => (host, port.parse().ok()?),
             None => (peer, network.default_port()),
         };
-        elo::node::PeerTarget::Name {
-            name: elo::net::Name::new(host)?,
-            port,
+        if let Some(pubkey) = elo::net::decode_tor_v3_host(host) {
+            elo::node::PeerTarget::Address(elo::net::PeerAddress::from_tor_v3(pubkey, port.get())?)
+        } else {
+            elo::node::PeerTarget::Name {
+                name: elo::net::Name::new(host)?,
+                port,
+            }
         }
     };
     Some(target)
@@ -1382,7 +1505,7 @@ mod tests {
             ),
             (
                 elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Connect {
-                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)).into(),
                     addresses_count: 1,
                     error: elo::net::ConnectError::Timeout,
                 }),
@@ -2570,6 +2693,9 @@ mod tests {
             "--asmap",
             "--no-asmap",
             "--peer",
+            "--proxy",
+            "--onion",
+            "--onlynet",
             "--connect",
             "-h, --help",
             "-V, --version",
@@ -2590,6 +2716,11 @@ mod tests {
                 flag: "--rpc",
                 value: String::from("bad"),
             },
+            super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("bad"),
+            },
+            super::ParseError::InvalidOnlyNet(String::from("i2p")),
             super::ParseError::InvalidAssumeValid(String::from("xyz")),
             super::ParseError::InvalidNurseryBytes(String::from("0")),
             super::ParseError::InvalidScriptThreads(String::from("0")),
@@ -2808,6 +2939,149 @@ mod tests {
             parse_options(&["--txindex"]),
             Err(super::ParseError::MissingNetwork)
         );
+    }
+
+    #[test]
+    fn proxy_onion_and_onlynet_flags_and_tor_v3_peer_targets_parse_cleanly() {
+        let parsed = parse_options(&[
+            "--proxy",
+            "127.0.0.1:9050",
+            "--onion=127.0.0.1:9150",
+            "--onlynet",
+            "onion",
+            "--onlynet=ipv6",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.proxy.proxy,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
+        assert_eq!(
+            parsed.proxy.onion,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9150)))
+        );
+        assert!(!parsed.proxy.onlynet.ipv4);
+        assert!(parsed.proxy.onlynet.ipv6);
+        assert!(parsed.proxy.onlynet.onion);
+
+        let pubkey = [0x5a_u8; elo::net::TORV3_PUBKEY_LEN];
+        let onion_host = elo::net::encode_tor_v3_host(&pubkey);
+        let onion_with_port = format!("{onion_host}:9333");
+        let with_onion_peers = parse_options(&[
+            "--onion",
+            "127.0.0.1:9050",
+            "mainnet",
+            "--peer",
+            &onion_host,
+            "--peer",
+            &onion_with_port,
+        ])
+        .unwrap();
+        assert_eq!(
+            with_onion_peers.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    elo::node::PeerTarget::Address(
+                        elo::net::PeerAddress::from_tor_v3(pubkey, 8333).unwrap()
+                    ),
+                    elo::node::PeerTarget::Address(
+                        elo::net::PeerAddress::from_tor_v3(pubkey, 9333).unwrap()
+                    ),
+                ],
+            }
+        );
+
+        assert_eq!(
+            parse_options(&["--proxy", "not-an-addr", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("not-an-addr"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "127.0.0.1:0", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("127.0.0.1:0"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "0.0.0.0:9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("0.0.0.0:9050"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--onion", "[::]:9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--onion",
+                value: String::from("[::]:9050"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "[::ffff:0.0.0.0]:9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("[::ffff:0.0.0.0]:9050"),
+            })
+        );
+        let utf8_62 = format!("{}éonion", "a".repeat(55));
+        assert_eq!(
+            parse_options(&["--peer", &utf8_62, "mainnet"]),
+            Err(super::ParseError::InvalidPeer {
+                flag: "--peer",
+                value: utf8_62,
+            })
+        );
+        let mut onlynet_unchanged = None;
+        assert_eq!(
+            super::parse_onlynet(std::ffi::OsStr::new("i2p"), &mut onlynet_unchanged),
+            Err(super::ParseError::InvalidOnlyNet(String::from("i2p")))
+        );
+        assert_eq!(onlynet_unchanged, None);
+        assert_eq!(
+            parse_options(&["--onion", "bad", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--onion",
+                value: String::from("bad"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--onlynet", "i2p", "mainnet"]),
+            Err(super::ParseError::InvalidOnlyNet(String::from("i2p")))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--proxy",
+                "127.0.0.1:9050",
+                "--proxy",
+                "127.0.0.1:9051",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--proxy"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--onion",
+                "127.0.0.1:9050",
+                "--onion",
+                "127.0.0.1:9051",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--onion"))
+        );
+        let repeated_onlynet =
+            parse_options(&["--onlynet", "onion", "--onlynet", "onion", "mainnet"]).unwrap();
+        assert!(!repeated_onlynet.proxy.onlynet.ipv4);
+        assert!(!repeated_onlynet.proxy.onlynet.ipv6);
+        assert!(repeated_onlynet.proxy.onlynet.onion);
+
+        let only_ipv4 = parse_options(&["--onlynet", "ipv4", "mainnet"]).unwrap();
+        assert!(only_ipv4.proxy.onlynet.ipv4);
+        assert!(!only_ipv4.proxy.onlynet.ipv6);
+        assert!(!only_ipv4.proxy.onlynet.onion);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -3074,13 +3348,17 @@ no-asmap = true
         std::fs::write(&path, &contents).unwrap();
         assert_eq!(
             parse_result(&["--datadir", dir.to_str().unwrap(), "mainnet"]),
-            Err(super::ParseError::CookieOverwritesConfig(path.clone()))
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: path.clone(),
+                line: Some(2),
+                kind: elo::config::ConfigErrorKind::CookieOverwritesConfig("rpc-cookie"),
+            }))
         );
         let cookie = dir.join("cookie");
         std::fs::write(&cookie, "stale").unwrap();
-        assert_eq!(super::check_cookie_paths(&path, &cookie), Ok(()));
+        assert_eq!(super::cookie_overwrites_config(&path, &cookie), Ok(false));
         assert!(matches!(
-            super::check_cookie_paths(&path, &cookie.join("child")),
+            super::cookie_overwrites_config(&path, &cookie.join("child")),
             Err(super::ParseError::ConfigIo { .. })
         ));
         let temporary = dir.join("elo.toml.tmp");
@@ -3124,22 +3402,55 @@ no-asmap = true
             Err(super::ParseError::ConfigIo { .. })
         ));
 
+        let config_err = |line, kind| {
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(line),
+                kind,
+            }))
+        };
+
         std::fs::write(&conf_path, "blockfilterindex = true\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::RequiresDatadir("--blockfilterindex"))
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::RequiresDatadir("blockfilterindex")
+            )
         );
 
-        std::fs::write(&conf_path, "txindex = true\n").unwrap();
+        std::fs::write(&conf_path, "v1 = true\ntxindex = true\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
+            config_err(2, elo::config::ConfigErrorKind::RequiresDatadir("txindex"))
+        );
+        let merged_txindex =
+            parse_options(&["--conf", conf_str, "--datadir", "/var/lib/elo", "mainnet"]).unwrap();
+        assert!(merged_txindex.storage.unwrap().txindex);
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--txindex", "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
+
+        std::fs::write(&conf_path, "\nnursery-bytes = 1024\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            config_err(
+                2,
+                elo::config::ConfigErrorKind::RequiresDatadir("nursery-bytes")
+            )
+        );
+
+        std::fs::write(&conf_path, "v1 = true\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--txindex", "mainnet"]),
             Err(super::ParseError::RequiresDatadir("--txindex"))
         );
 
         std::fs::write(&conf_path, "rpc = 8332\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::RpcRequiresDatadirOrCookie)
+            config_err(1, elo::config::ConfigErrorKind::RpcRequiresDatadirOrCookie)
         );
         let merged_rpc =
             parse_options(&["--conf", conf_str, "--datadir", "/var/lib/elo", "mainnet"]).unwrap();
@@ -3154,61 +3465,106 @@ no-asmap = true
         std::fs::write(&conf_path, "rpc-cookie = \"/tmp/.cookie\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::RpcCookieRequiresRpc)
+            config_err(1, elo::config::ConfigErrorKind::RpcCookieRequiresRpc)
         );
 
         std::fs::write(&conf_path, "datadir = \"\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::EmptyPath("--datadir"))
+            config_err(1, elo::config::ConfigErrorKind::EmptyPath("datadir"))
         );
 
         std::fs::write(&conf_path, "nursery-bytes = 0\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::InvalidNurseryBytes("0".to_owned()))
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidNurseryBytes("0".to_owned())
+            )
         );
 
         std::fs::write(&conf_path, "script-threads = 0\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::InvalidScriptThreads("0".to_owned()))
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidScriptThreads("0".to_owned())
+            )
+        );
+
+        let too_many_threads = elo::script_pool::SCRIPT_THREADS_MAX + 1;
+        std::fs::write(
+            &conf_path,
+            format!("script-threads = {too_many_threads}\n[main]\nscript-threads = 1\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--script-threads", "2", "mainnet"]),
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidScriptThreads(too_many_threads.to_string())
+            )
         );
 
         std::fs::write(&conf_path, "metrics = \"not-an-addr\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::InvalidAddress {
-                flag: "--metrics",
-                value: "not-an-addr".to_owned(),
-            })
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidAddress {
+                    key: "metrics",
+                    value: "not-an-addr".to_owned(),
+                }
+            )
         );
 
         std::fs::write(&conf_path, "rpc = \"not-an-addr\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::InvalidAddress {
-                flag: "--rpc",
-                value: "not-an-addr".to_owned(),
-            })
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidAddress {
+                    key: "rpc",
+                    value: "not-an-addr".to_owned(),
+                }
+            )
         );
 
         std::fs::write(&conf_path, "rpc-cookie = \"\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::EmptyPath("--rpc-cookie"))
+            config_err(1, elo::config::ConfigErrorKind::EmptyPath("rpc-cookie"))
         );
 
         std::fs::write(&conf_path, "assumevalid = \"bad\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::InvalidAssumeValid("bad".to_owned()))
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidAssumeValid("bad".to_owned())
+            )
         );
 
         std::fs::write(&conf_path, "asmap = \"\"\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            Err(super::ParseError::EmptyPath("--asmap"))
+            config_err(1, elo::config::ConfigErrorKind::EmptyPath("asmap"))
+        );
+
+        std::fs::write(
+            &conf_path,
+            "[main]\nv1 = true\n\n[testnet4]\nrpc = \"bad-addr\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            config_err(
+                5,
+                elo::config::ConfigErrorKind::InvalidAddress {
+                    key: "rpc",
+                    value: "bad-addr".to_owned(),
+                }
+            )
         );
 
         std::fs::write(&conf_path, "bogus = true\n").unwrap();

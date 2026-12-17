@@ -45,10 +45,20 @@ pub struct SeedFallback {
     connection: ConnectionState,
     dns: DnsRoundState,
     fixed_seeds_used: bool,
+    dns_allowed: bool,
 }
 
 impl SeedFallback {
     pub fn new(network: crate::chainparams::Network, now_secs: u64, draw: u64) -> Self {
+        Self::new_with_dns_allowed(network, now_secs, draw, true)
+    }
+
+    pub fn new_with_dns_allowed(
+        network: crate::chainparams::Network,
+        now_secs: u64,
+        draw: u64,
+        dns_allowed: bool,
+    ) -> Self {
         let seeds_len = network.seeds().len();
         let seed_offset = if seeds_len == 0 {
             0
@@ -68,10 +78,14 @@ impl SeedFallback {
                 last_completed_secs: None,
             },
             fixed_seeds_used: false,
+            dns_allowed,
         }
     }
 
     pub fn is_dns_eligible(&self, table_len: usize, now_secs: u64) -> bool {
+        if !self.dns_allowed {
+            return false;
+        }
         if table_len < TABLE_SMALL_THRESHOLD {
             return true;
         }
@@ -438,5 +452,27 @@ mod tests {
     fn on_dns_result_panics_when_called_outside_round_even_with_positive_count() {
         let mut fallback = super::SeedFallback::new(crate::chainparams::Network::Mainnet, 100, 0);
         fallback.on_dns_result(5, 101);
+    }
+
+    #[test]
+    fn dns_disallowed_skips_dns_seeds_and_falls_back_to_fixed_seeds_or_addrman() {
+        let net = crate::chainparams::Network::Mainnet;
+        let mut fallback = super::SeedFallback::new_with_dns_allowed(net, 100, 0, false);
+        assert!(!fallback.is_dns_eligible(0, 100));
+        assert!(
+            !fallback.is_dns_eligible(0, 100 + super::DNS_SEED_NO_CONNECTION_TIMEOUT_SECS + 100)
+        );
+        assert!(matches!(
+            fallback.next_action(0, || None::<()>, 100),
+            super::SeedAction::UseFixedSeeds(_)
+        ));
+        assert_eq!(
+            fallback.next_action(0, || None::<()>, 101),
+            super::SeedAction::Wait
+        );
+        assert_eq!(
+            fallback.next_action(1, || Some(42_u32), 102),
+            super::SeedAction::DialAddrMan(42)
+        );
     }
 }
