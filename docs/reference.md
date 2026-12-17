@@ -252,8 +252,8 @@ level=info event=stop signal=SIGTERM
 
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
-| `start` | `info` | `version` `network` `transport` `script_threads`: elo is starting (`transport` is `v2` or `v1`). With `--datadir`, also `datadir`, otherwise also `storage=memory`. When a configuration file is loaded, also `config` `config_source` (`cli` or `auto`) |
-| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes are open and ready at the resumed header and block heights. When indexes are enabled, also `blockfilter` `txpos` `txid` |
+| `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |

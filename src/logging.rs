@@ -246,11 +246,9 @@ impl Event<'_> {
                 if let Some(height) = indexes.blockfilter {
                     line.field("blockfilter", height);
                 }
-                if let Some(height) = indexes.txpos {
-                    line.field("txpos", height);
-                }
-                if let Some(height) = indexes.txid {
-                    line.field("txid", height);
+                if let Some(transactions) = indexes.transactions {
+                    line.field("txpos", transactions.txpos);
+                    line.field("txid", transactions.txid);
                 }
             }
             Event::Asmap { source, asmap } => {
@@ -1330,8 +1328,15 @@ mod tests {
             config: Some((std::path::Path::new(&long_conf), super::ConfigSource::Cli)),
         });
         assert!(bounded.len() <= super::LINE_LENGTH_MAX);
-        assert!(bounded.contains("config_source=cli\n"));
-        assert!(bounded.split_whitespace().count() <= super::FIELDS_COUNT_MAX + 1);
+        assert_eq!(
+            bounded,
+            format!(
+                "level=info event=start version=0.1.0 network=testnet4 transport=v2 script_threads=4 \
+                 datadir={}... config=\"{}...\" config_source=cli\n",
+                &long_dir[..super::VALUE_LENGTH_MAX],
+                &long_conf[..super::VALUE_LENGTH_MAX]
+            )
+        );
     }
 
     #[test]
@@ -1357,8 +1362,10 @@ mod tests {
             elapsed: std::time::Duration::from_millis(4_321),
             indexes: crate::index::IndexHeights {
                 blockfilter: Some(839_990),
-                txpos: Some(839_995),
-                txid: Some(839_995),
+                transactions: Some(crate::index::TransactionIndexHeights {
+                    txpos: 839_995,
+                    txid: 839_993,
+                }),
             },
         });
         assert!(with_indexes.len() <= super::LINE_LENGTH_MAX);
@@ -1368,7 +1375,7 @@ mod tests {
             with_indexes,
             format!(
                 "level=info event=ready headers=840000 blocks=839995 hash={} elapsed_ms=4321 \
-                 blockfilter=839990 txpos=839995 txid=839995\n",
+                 blockfilter=839990 txpos=839995 txid=839993\n",
                 crate::fixtures::BLOCK_1_HASH
             )
         );

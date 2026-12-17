@@ -169,39 +169,45 @@ fn cli_flag_error_still_prints_usage() {
     assert!(stderr.contains("--help"), "{stderr}");
 }
 
-fn spawn_and_read_two_lines(args: &[&str]) -> (String, String) {
-    use std::io::BufRead;
+fn startup_events(dir: &std::path::Path, args: &[&str]) -> (String, String) {
+    use std::io::{BufRead, Read};
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .current_dir(dir)
         .args(args)
+        .args(["--no-asmap", "--connect", "127.0.0.1:1", "regtest"])
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
-    let mut reader = std::io::BufReader::new(stdout);
-    let mut first = String::new();
-    let mut second = String::new();
-    reader.read_line(&mut first).unwrap();
-    reader.read_line(&mut second).unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let mut lines = std::io::BufReader::new(stdout.take(2 * 16 * 1024)).lines();
+        sender.send((lines.next(), lines.next())).unwrap();
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(30));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    let (start, ready) = result.expect("timed out waiting for startup events");
     (
-        first.trim_end_matches('\n').to_owned(),
-        second.trim_end_matches('\n').to_owned(),
+        start.expect("missing start event").unwrap(),
+        ready.expect("missing ready event").unwrap(),
     )
+}
+
+fn assert_genesis_ready(ready: &str, indexes: &str) {
+    let elapsed = ready
+        .strip_prefix("level=info event=ready headers=0 blocks=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 elapsed_ms=")
+        .and_then(|rest| rest.strip_suffix(indexes))
+        .unwrap_or_else(|| panic!("unexpected ready event: {ready}"));
+    assert!(!elapsed.is_empty(), "{ready}");
+    assert!(elapsed.bytes().all(|byte| byte.is_ascii_digit()), "{ready}");
 }
 
 #[test]
 fn in_memory_startup_emits_start_and_ready_at_genesis() {
-    let (start, ready) = spawn_and_read_two_lines(&[
-        "--no-asmap",
-        "--script-threads",
-        "2",
-        "--connect",
-        "127.0.0.1:1",
-        "regtest",
-    ]);
+    let (start, ready) = startup_events(std::path::Path::new("."), &["--script-threads", "2"]);
     assert_eq!(
         start,
         format!(
@@ -209,78 +215,59 @@ fn in_memory_startup_emits_start_and_ready_at_genesis() {
             env!("CARGO_PKG_VERSION")
         )
     );
-    assert!(
-        ready.starts_with(
-            "level=info event=ready headers=0 blocks=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 elapsed_ms="
-        ),
-        "{ready}"
-    );
-    assert!(!ready.contains("blockfilter="), "{ready}");
-    assert!(!ready.contains("txpos="), "{ready}");
-    assert!(!ready.contains("txid="), "{ready}");
+    assert_genesis_ready(&ready, "");
 }
 
 #[test]
 fn datadir_startup_emits_start_with_auto_and_cli_config_and_ready_with_indexes() {
     let dir = temp_dir("startup-events");
-    let dir_str = dir.to_str().unwrap();
-    let auto_conf = dir.join("elo.toml");
-    std::fs::write(&auto_conf, "v1 = true\nscript-threads = 2\n").unwrap();
-
-    let (start, ready) = spawn_and_read_two_lines(&[
-        "--datadir",
-        dir_str,
-        "--blockfilterindex",
-        "--txindex",
-        "--no-asmap",
-        "--connect",
-        "127.0.0.1:1",
-        "regtest",
-    ]);
+    std::fs::write(dir.join("elo.toml"), "v1 = true\nscript-threads = 2\n").unwrap();
+    let (start, ready) =
+        startup_events(&dir, &["--datadir", ".", "--blockfilterindex", "--txindex"]);
     assert_eq!(
         start,
         format!(
-            "level=info event=start version={} network=regtest transport=v1 script_threads=2 datadir={dir_str} config={} config_source=auto",
-            env!("CARGO_PKG_VERSION"),
-            auto_conf.display()
+            "level=info event=start version={} network=regtest transport=v1 script_threads=2 datadir=. config=./elo.toml config_source=auto",
+            env!("CARGO_PKG_VERSION")
         )
     );
-    assert!(
-        ready.starts_with(
-            "level=info event=ready headers=0 blocks=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 elapsed_ms="
-        ),
-        "{ready}"
-    );
-    assert!(ready.ends_with(" blockfilter=0 txpos=0 txid=0"), "{ready}");
+    assert_genesis_ready(&ready, " blockfilter=0 txpos=0 txid=0");
 
-    let cli_conf = dir.join("custom.toml");
-    std::fs::write(&cli_conf, "script-threads = 1\n").unwrap();
-    let (start_cli, ready_cli) = spawn_and_read_two_lines(&[
-        "--conf",
-        cli_conf.to_str().unwrap(),
-        "--datadir",
-        dir_str,
-        "--no-asmap",
-        "--connect",
-        "127.0.0.1:1",
-        "regtest",
-    ]);
+    std::fs::write(
+        dir.join("custom.toml"),
+        "script-threads = 1\ndatadir = '.'\n",
+    )
+    .unwrap();
+    let (start, ready) = startup_events(&dir, &["--conf", "custom.toml"]);
     assert_eq!(
-        start_cli,
+        start,
         format!(
-            "level=info event=start version={} network=regtest transport=v2 script_threads=1 datadir={dir_str} config={} config_source=cli",
-            env!("CARGO_PKG_VERSION"),
-            cli_conf.display()
+            "level=info event=start version={} network=regtest transport=v2 script_threads=1 datadir=. config=custom.toml config_source=cli",
+            env!("CARGO_PKG_VERSION")
         )
     );
-    assert!(
-        ready_cli.starts_with(
-            "level=info event=ready headers=0 blocks=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 elapsed_ms="
-        ),
-        "{ready_cli}"
-    );
+    assert_genesis_ready(&ready, "");
 
-    std::fs::remove_dir_all(&dir).unwrap();
+    let (start, ready) = startup_events(
+        &dir,
+        &[
+            "--datadir",
+            ".",
+            "--no-conf",
+            "--script-threads",
+            "1",
+            "--txindex",
+        ],
+    );
+    assert_eq!(
+        start,
+        format!(
+            "level=info event=start version={} network=regtest transport=v2 script_threads=1 datadir=.",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_genesis_ready(&ready, " txpos=0 txid=0");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

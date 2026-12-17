@@ -1281,6 +1281,8 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             "{exit}"
         );
         assert_eq!(contender.process.exit_code(), Some(1));
+        assert_eq!(contender.events("start").len(), 1);
+        assert!(contender.events("ready").is_empty());
 
         let stale_45 = bitcoind.cli(&["getblockhash", "45"]);
         bitcoind.cli(&["invalidateblock", stale_45.trim_end()]);
@@ -1352,6 +1354,8 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             "{exit}"
         );
         assert_eq!(corrupt.process.exit_code(), Some(1));
+        assert_eq!(corrupt.events("start").len(), 1);
+        assert!(corrupt.events("ready").is_empty());
     }
 }
 
@@ -4813,6 +4817,17 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
+fn assert_restart_ready(ready: Option<&str>, hash: &str, indexes: &str) {
+    let ready = ready.expect("missing ready event on restart");
+    let elapsed = ready
+        .strip_prefix(&format!(
+            "level=info event=ready headers=110 blocks=110 hash={hash} elapsed_ms="
+        ))
+        .and_then(|rest| rest.strip_suffix(indexes))
+        .unwrap_or_else(|| panic!("unexpected ready event: {ready}"));
+    assert!(elapsed.parse::<u128>().is_ok(), "{ready}");
+}
+
 #[test]
 fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
     const FIXTURE_HEIGHT: u32 = 105;
@@ -4990,6 +5005,7 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
             &peer,
             "regtest",
         ]);
+        let mut ready = None;
         let mut metrics_addr: Option<std::net::SocketAddr> = None;
         let mut rpc_addr: Option<std::net::SocketAddr> = None;
         let mut saw_tip = false;
@@ -5006,7 +5022,9 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
                 !line.contains("event=migrate"),
                 "migration must be idempotent, got: {line}"
             );
-            if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
+            if event_name(&line) == Some("ready") {
+                assert!(ready.replace(line).is_none());
+            } else if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
                 metrics_addr = Some(rest.parse().unwrap());
             } else if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
                 rpc_addr = Some(rest.split_once(" cookie=").unwrap().0.parse().unwrap());
@@ -5016,6 +5034,7 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
                 saw_tip = true;
             }
         }
+        assert_restart_ready(ready.as_deref(), &final_hash, " blockfilter=110");
         let rpc_port = rpc_addr.unwrap().port();
         assert_eq!(elo_cli(rpc_port, &["getblockcount"]).trim(), "110");
         assert_eq!(elo_cli(rpc_port, &["getbestblockhash"]).trim(), final_hash);
@@ -5031,22 +5050,28 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
 }
 
 #[test]
-fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
+fn stdout_failure_preserves_format_3_at_start_and_during_migration() {
+    assert_stdout_failure_preserves_format(3);
+}
+
+fn assert_stdout_failure_preserves_format(version: u32) {
     let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
-        .join("format3")
+        .join(format!("format{version}"))
         .join("regtest");
     assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
 
     let datadir = TempDir(
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("elo-migrate-v3-stdout-err-{}", std::process::id())),
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-migrate-v{version}-stdout-err-{}",
+            std::process::id()
+        )),
     );
     let regtest_dir = datadir.0.join("regtest");
     copy_dir_recursive(&fixture_dir, &regtest_dir);
 
-    let (reader, writer) = std::io::pipe().unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
     drop(reader);
     let mut elo = Process(
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
@@ -5055,7 +5080,7 @@ fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
             .arg("--peer")
             .arg("127.0.0.1:1")
             .arg("regtest")
-            .stdout(writer)
+            .stdout(writer.try_clone().unwrap())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap(),
@@ -5070,8 +5095,36 @@ fn stdout_error_during_format_3_migration_exits_with_1_and_preserves_v3() {
     );
     assert_eq!(elo.exit_code(), Some(1));
 
+    assert!(!regtest_dir.join("lock").exists());
+
+    let network = elo::chainparams::Network::Regtest;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(
+        elo::chain::Chain::open_async_with_nursery_bytes_and_progress(
+            network,
+            regtest_dir.clone(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            network.default_assume_valid(),
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+            move |event| elo::logging::Event::Migrate(event).write(&mut writer),
+        ),
+    );
+    assert!(matches!(
+        result,
+        Err(elo::chain::OpenProgressError::Progress(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+    ));
     let sb_after = std::fs::read(regtest_dir.join("superblock")).unwrap();
-    assert_eq!(u32::from_le_bytes(sb_after[4..8].try_into().unwrap()), 3);
+    assert_eq!(
+        u32::from_le_bytes(sb_after[4..8].try_into().unwrap()),
+        version
+    );
 }
 
 fn metrics_migration_datadir(tag: &str) -> TempDir {
@@ -5633,6 +5686,7 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
             &peer,
             "regtest",
         ]);
+        let mut ready = None;
         let mut metrics_addr: Option<std::net::SocketAddr> = None;
         let mut rpc_addr: Option<std::net::SocketAddr> = None;
         let mut saw_tip = false;
@@ -5657,7 +5711,9 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
                 !line.contains("event=migrate"),
                 "migration must be idempotent, got: {line}"
             );
-            if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
+            if event_name(&line) == Some("ready") {
+                assert!(ready.replace(line).is_none());
+            } else if let Some(rest) = line.strip_prefix("level=info event=metrics address=") {
                 metrics_addr = Some(rest.parse().unwrap());
             } else if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
                 rpc_addr = Some(rest.split_once(" cookie=").unwrap().0.parse().unwrap());
@@ -5672,6 +5728,11 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
                 indexed_txid = true;
             }
         }
+        assert_restart_ready(
+            ready.as_deref(),
+            &final_hash,
+            " blockfilter=110 txpos=0 txid=0",
+        );
         let rpc_port = rpc_addr.unwrap().port();
         assert_eq!(elo_cli(rpc_port, &["getblockcount"]).trim(), "110");
         assert_eq!(elo_cli(rpc_port, &["getbestblockhash"]).trim(), final_hash);
@@ -5708,45 +5769,6 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
 }
 
 #[test]
-fn stdout_error_during_format_4_migration_exits_with_1_and_preserves_v4() {
-    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("format4")
-        .join("regtest");
-    assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
-
-    let datadir = TempDir(
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("elo-migrate-v4-stdout-err-{}", std::process::id())),
-    );
-    let regtest_dir = datadir.0.join("regtest");
-    copy_dir_recursive(&fixture_dir, &regtest_dir);
-
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let mut elo = Process(
-        std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-            .arg("--datadir")
-            .arg(datadir.0.to_str().unwrap())
-            .arg("--peer")
-            .arg("127.0.0.1:1")
-            .arg("regtest")
-            .stdout(writer)
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let stderr = lines(elo.0.stderr.take().unwrap());
-    let end = stderr
-        .recv_timeout(END_TIMEOUT)
-        .expect("elo wrote no exit line");
-    assert!(
-        end.starts_with("level=error event=exit reason=\"stdout: "),
-        "{end}"
-    );
-    assert_eq!(elo.exit_code(), Some(1));
-
-    let sb_after = std::fs::read(regtest_dir.join("superblock")).unwrap();
-    assert_eq!(u32::from_le_bytes(sb_after[4..8].try_into().unwrap()), 4);
+fn stdout_failure_preserves_format_4_at_start_and_during_migration() {
+    assert_stdout_failure_preserves_format(4);
 }

@@ -227,7 +227,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         return exit_stdout(error);
     }
     let open_started = std::time::Instant::now();
-    let (chain, mut index_runner) = match &options.storage {
+    let (chain, mut index_runner, indexes) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let chain = match signals
@@ -253,25 +253,25 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
                 Err(signal) => return stop(signal),
             };
-            let runner = if storage.blockfilterindex || storage.txindex {
-                match elo::index::IndexRunner::open(
+            if storage.blockfilterindex || storage.txindex {
+                match elo::index::IndexRunner::open_with_heights(
                     chain.view(),
                     elo::index::IndexConfig {
                         blockfilterindex: storage.blockfilterindex,
                         txindex: storage.txindex,
                     },
                 ) {
-                    Ok(runner) => Some(runner),
+                    Ok((runner, heights)) => (chain, Some(runner), heights),
                     Err(error) => return exit(&format_args!("index: {error}")),
                 }
             } else {
-                None
-            };
-            (chain, runner)
+                (chain, None, elo::index::IndexHeights::default())
+            }
         }
         None => (
             elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
             None,
+            elo::index::IndexHeights::default(),
         ),
     };
     if let Err(error) = log(&elo::logging::Event::Ready {
@@ -279,9 +279,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         blocks: chain.connected_height(),
         hash: chain.best_block_hash(),
         elapsed: open_started.elapsed(),
-        indexes: index_runner
-            .as_ref()
-            .map_or_else(Default::default, elo::index::IndexRunner::heights),
+        indexes,
     }) {
         return exit_stdout(error);
     }
@@ -1382,17 +1380,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             ));
         }
     };
-    let config_source = if conf.is_some() {
-        elo::logging::ConfigSource::Cli
-    } else {
-        elo::logging::ConfigSource::Auto
-    };
     let loaded = match (conf, &datadir) {
-        (Some(ConfOption::File(path)), _) => elo::config::load_required(&path).map(Some),
+        (Some(ConfOption::File(path)), _) => elo::config::load_required(&path)
+            .map(|config| Some((config, elo::logging::ConfigSource::Cli))),
         (Some(ConfOption::Disabled), _) => Ok(None),
         (None, Some(dir)) => {
             let path = dir.join(elo::config::DEFAULT_FILE_NAME);
             elo::config::load_optional(&path)
+                .map(|file| file.map(|config| (config, elo::logging::ConfigSource::Auto)))
         }
         (None, None) => Ok(None),
     }
@@ -1408,7 +1403,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
     let mut config_peers = None;
-    if let Some(config) = &loaded {
+    if let Some((config, _)) = &loaded {
         let section = config.for_network(network);
         let source = |line| OptionSource::Config(config, line);
         datadir = datadir.or_else(|| {
@@ -1496,7 +1491,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     (network.cookie_path(&storage.datadir), *source, "datadir")
                 }
             };
-            if let Some(config) = &loaded
+            if let Some((config, _)) = &loaded
                 && cookie_overwrites_config(&config.path, &cookie)?
             {
                 return Err(source.error(
@@ -1547,9 +1542,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             }
         },
     };
-    let config = loaded.map(|config| ConfigFile {
+    let config = loaded.map(|(config, source)| ConfigFile {
         path: config.path,
-        source: config_source,
+        source,
     });
     let transport = match force_v1 {
         Some(true) => elo::net::Transport::V1Only,
