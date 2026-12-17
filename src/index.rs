@@ -227,6 +227,13 @@ pub struct IndexConfig {
     pub txindex: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexHeights {
+    pub blockfilter: Option<usize>,
+    pub txpos: Option<usize>,
+    pub txid: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConsumerTip {
     pub(crate) height: usize,
@@ -1271,6 +1278,31 @@ impl IndexRunner {
             chain,
             state: RunnerState::Idle(consumers),
         })
+    }
+
+    pub fn heights(&self) -> IndexHeights {
+        let mut heights = IndexHeights::default();
+        let mut record = |consumer: &dyn IndexConsumer| {
+            let height = consumer.committed_tip().map_or(0, |tip| tip.height);
+            match consumer.name() {
+                IndexName::BlockFilter => heights.blockfilter = Some(height),
+                IndexName::Txpos => heights.txpos = Some(height),
+                IndexName::Txid => heights.txid = Some(height),
+            }
+        };
+        match &self.state {
+            RunnerState::Idle(consumers) => {
+                for consumer in consumers {
+                    record(consumer.as_ref());
+                }
+            }
+            RunnerState::InFlight { before, after, .. } => {
+                for consumer in before.iter().chain(after.iter()) {
+                    record(consumer.as_ref());
+                }
+            }
+        }
+        heights
     }
 
     #[cfg(test)]

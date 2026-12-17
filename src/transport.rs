@@ -142,6 +142,15 @@ pub enum Transport {
     V1Only,
 }
 
+impl Transport {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Transport::V2FallbackV1 => "v2",
+            Transport::V1Only => "v1",
+        }
+    }
+}
+
 pub(crate) fn should_try_v2(
     transport: Transport,
     peer_services: Option<crate::protocol::ServiceFlags>,

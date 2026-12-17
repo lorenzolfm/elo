@@ -23,6 +23,21 @@ const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIEL
 
 const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigSource {
+    Cli,
+    Auto,
+}
+
+impl ConfigSource {
+    pub const fn name(self) -> &'static str {
+        match self {
+            ConfigSource::Cli => "cli",
+            ConfigSource::Auto => "auto",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum AsmapSource<'a> {
     Embedded,
@@ -38,6 +53,21 @@ pub enum PeerCacheWarning<'a> {
 
 #[derive(Clone, Copy)]
 pub enum Event<'a> {
+    Start {
+        version: &'a str,
+        network: crate::chainparams::Network,
+        transport: crate::net::Transport,
+        script_threads: crate::script_pool::ScriptThreads,
+        datadir: Option<&'a std::path::Path>,
+        config: Option<(&'a std::path::Path, ConfigSource)>,
+    },
+    Ready {
+        headers: usize,
+        blocks: usize,
+        hash: bitcoin_hashes::sha256d::Hash,
+        elapsed: std::time::Duration,
+        indexes: crate::index::IndexHeights,
+    },
     Asmap {
         source: AsmapSource<'a>,
         asmap: &'a crate::asmap::Asmap,
@@ -130,6 +160,8 @@ impl Event<'_> {
 
     fn name(&self) -> &'static str {
         match self {
+            Event::Start { .. } => "start",
+            Event::Ready { .. } => "ready",
             Event::Asmap { .. } => "asmap",
             Event::Dial { .. } => "dial",
             Event::Version { .. } => "version",
@@ -153,7 +185,9 @@ impl Event<'_> {
 
     fn level(&self) -> Level {
         match self {
-            Event::Asmap { .. }
+            Event::Start { .. }
+            | Event::Ready { .. }
+            | Event::Asmap { .. }
             | Event::Dial { .. }
             | Event::Version { .. }
             | Event::Sync { .. }
@@ -177,6 +211,48 @@ impl Event<'_> {
     fn line(&self) -> String {
         let mut line = Line::new(self.level(), self.name());
         match *self {
+            Event::Start {
+                version,
+                network,
+                transport,
+                script_threads,
+                datadir,
+                config,
+            } => {
+                line.field("version", version);
+                line.field("network", network.dir_name());
+                line.field("transport", transport.name());
+                line.field("script_threads", script_threads.get());
+                match datadir {
+                    Some(datadir) => line.field("datadir", datadir.display()),
+                    None => line.field("storage", "memory"),
+                }
+                if let Some((path, source)) = config {
+                    line.field("config", path.display());
+                    line.field("config_source", source.name());
+                }
+            }
+            Event::Ready {
+                headers,
+                blocks,
+                hash,
+                elapsed,
+                indexes,
+            } => {
+                line.field("headers", headers);
+                line.field("blocks", blocks);
+                line.field("hash", crate::chain::hash_display(hash));
+                line.field("elapsed_ms", elapsed.as_millis());
+                if let Some(height) = indexes.blockfilter {
+                    line.field("blockfilter", height);
+                }
+                if let Some(height) = indexes.txpos {
+                    line.field("txpos", height);
+                }
+                if let Some(height) = indexes.txid {
+                    line.field("txid", height);
+                }
+            }
             Event::Asmap { source, asmap } => {
                 match source {
                     AsmapSource::Embedded => line.field("source", "embedded"),
@@ -1206,6 +1282,93 @@ mod tests {
             written,
             format!(
                 "level=warn event=proof_failed peer=198.51.100.12:8333 height=978274 hash={} reason=disconnected\n",
+                crate::fixtures::BLOCK_1_HASH
+            )
+        );
+    }
+
+    #[test]
+    fn start_event_formats_memory_datadir_and_config_sources_within_limits() {
+        let threads = crate::script_pool::ScriptThreads::new(4).unwrap();
+        assert_eq!(
+            line(super::Event::Start {
+                version: "0.1.0",
+                network: crate::chainparams::Network::Regtest,
+                transport: crate::net::Transport::V2FallbackV1,
+                script_threads: threads,
+                datadir: None,
+                config: None,
+            }),
+            "level=info event=start version=0.1.0 network=regtest transport=v2 script_threads=4 storage=memory\n"
+        );
+        assert_eq!(
+            line(super::Event::Start {
+                version: "0.1.0",
+                network: crate::chainparams::Network::Mainnet,
+                transport: crate::net::Transport::V1Only,
+                script_threads: threads,
+                datadir: Some(std::path::Path::new("/var/lib/elo")),
+                config: Some((
+                    std::path::Path::new("/var/lib/elo/elo.toml"),
+                    super::ConfigSource::Auto,
+                )),
+            }),
+            "level=info event=start version=0.1.0 network=mainnet transport=v1 script_threads=4 \
+             datadir=/var/lib/elo config=/var/lib/elo/elo.toml config_source=auto\n"
+        );
+        let long_dir = format!("/tmp/{}", "d".repeat(super::VALUE_LENGTH_MAX + 32));
+        let long_conf = format!(
+            "/tmp/my conf/{}.toml",
+            "c".repeat(super::VALUE_LENGTH_MAX + 32)
+        );
+        let bounded = line(super::Event::Start {
+            version: "0.1.0",
+            network: crate::chainparams::Network::Testnet4,
+            transport: crate::net::Transport::V2FallbackV1,
+            script_threads: threads,
+            datadir: Some(std::path::Path::new(&long_dir)),
+            config: Some((std::path::Path::new(&long_conf), super::ConfigSource::Cli)),
+        });
+        assert!(bounded.len() <= super::LINE_LENGTH_MAX);
+        assert!(bounded.contains("config_source=cli\n"));
+        assert!(bounded.split_whitespace().count() <= super::FIELDS_COUNT_MAX + 1);
+    }
+
+    #[test]
+    fn ready_event_formats_chain_and_optional_indexes_within_limits() {
+        let hash = crate::fixtures::hash_from_display_hex(crate::fixtures::BLOCK_1_HASH);
+        assert_eq!(
+            line(super::Event::Ready {
+                headers: 0,
+                blocks: 0,
+                hash,
+                elapsed: std::time::Duration::from_millis(12),
+                indexes: crate::index::IndexHeights::default(),
+            }),
+            format!(
+                "level=info event=ready headers=0 blocks=0 hash={} elapsed_ms=12\n",
+                crate::fixtures::BLOCK_1_HASH
+            )
+        );
+        let with_indexes = line(super::Event::Ready {
+            headers: 840_000,
+            blocks: 839_995,
+            hash,
+            elapsed: std::time::Duration::from_millis(4_321),
+            indexes: crate::index::IndexHeights {
+                blockfilter: Some(839_990),
+                txpos: Some(839_995),
+                txid: Some(839_995),
+            },
+        });
+        assert!(with_indexes.len() <= super::LINE_LENGTH_MAX);
+        assert_eq!(with_indexes.split_whitespace().count(), 9);
+        assert!(with_indexes.split_whitespace().count() <= super::FIELDS_COUNT_MAX);
+        assert_eq!(
+            with_indexes,
+            format!(
+                "level=info event=ready headers=840000 blocks=839995 hash={} elapsed_ms=4321 \
+                 blockfilter=839990 txpos=839995 txid=839995\n",
                 crate::fixtures::BLOCK_1_HASH
             )
         );
