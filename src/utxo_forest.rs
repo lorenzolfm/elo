@@ -2763,7 +2763,7 @@ impl TableMetaStorage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TableMeta {
     id: u64,
     storage: TableMetaStorage,
@@ -2983,7 +2983,7 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTableMeta, ForestCorrup
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LevelManifest {
     next_table_id: u64,
-    levels: [Vec<TableMeta>; FOREST_LEVELS_COUNT],
+    levels: [std::sync::Arc<Vec<std::sync::Arc<TableMeta>>>; FOREST_LEVELS_COUNT],
 }
 
 #[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
@@ -2991,7 +2991,7 @@ impl LevelManifest {
     pub(crate) fn empty() -> LevelManifest {
         LevelManifest {
             next_table_id: 0,
-            levels: std::array::from_fn(|_| Vec::new()),
+            levels: std::array::from_fn(|_| std::sync::Arc::new(Vec::new())),
         }
     }
 
@@ -2999,16 +2999,18 @@ impl LevelManifest {
         self.next_table_id
     }
 
-    pub(crate) fn levels(&self) -> &[Vec<TableMeta>; FOREST_LEVELS_COUNT] {
+    pub(crate) fn levels(
+        &self,
+    ) -> &[std::sync::Arc<Vec<std::sync::Arc<TableMeta>>>; FOREST_LEVELS_COUNT] {
         &self.levels
     }
 
-    pub(crate) fn level(&self, index: usize) -> &[TableMeta] {
+    pub(crate) fn level(&self, index: usize) -> &[std::sync::Arc<TableMeta>] {
         &self.levels[index]
     }
 
     pub(crate) fn table_count(&self) -> usize {
-        self.levels.iter().map(Vec::len).sum()
+        self.levels.iter().map(|level| level.len()).sum()
     }
 
     pub(crate) fn total_bytes(&self) -> u64 {
@@ -3038,15 +3040,20 @@ impl LevelManifest {
     }
 
     fn encode_payload(&self) -> Result<Vec<u8>, ForestError> {
-        encode_manifest_payload(self.next_table_id, &self.levels, TableMeta::encode_record)
+        encode_manifest_payload(self.next_table_id, &self.levels, |meta, out| {
+            meta.encode_record(out)
+        })
     }
 }
 
-fn encode_manifest_payload<T>(
+fn encode_manifest_payload<L, T>(
     next_table_id: u64,
-    levels: &[Vec<T>; FOREST_LEVELS_COUNT],
+    levels: &[L; FOREST_LEVELS_COUNT],
     encode_meta: impl Fn(&T, &mut Vec<u8>) -> Result<(), ForestError>,
-) -> Result<Vec<u8>, ForestError> {
+) -> Result<Vec<u8>, ForestError>
+where
+    L: std::borrow::Borrow<Vec<T>>,
+{
     let level_count =
         u32::try_from(FOREST_LEVELS_COUNT).map_err(|_| ForestError::ManifestTooLarge)?;
     let mut out = Vec::new();
@@ -3055,6 +3062,7 @@ fn encode_manifest_payload<T>(
     next_table_id.encode(&mut out);
     level_count.encode(&mut out);
     for level in levels {
+        let level = level.borrow();
         let table_count = u32::try_from(level.len()).map_err(|_| ForestError::ManifestTooLarge)?;
         table_count.encode(&mut out);
         for table in level {
@@ -3376,7 +3384,8 @@ fn load_manifest_from_grid<G: GridReader>(
         }
     }
 
-    let mut levels: [Vec<TableMeta>; FOREST_LEVELS_COUNT] = std::array::from_fn(|_| Vec::new());
+    let mut levels: [Vec<std::sync::Arc<TableMeta>>; FOREST_LEVELS_COUNT] =
+        std::array::from_fn(|_| Vec::new());
     for (level_tables, raw_level) in levels.iter_mut().zip(raw.levels) {
         level_tables.reserve(raw_level.len());
         for raw_meta in raw_level {
@@ -3442,7 +3451,7 @@ fn load_manifest_from_grid<G: GridReader>(
             {
                 return Err(ForestError::Corrupt(ForestCorruptReason::FilterMismatch));
             }
-            level_tables.push(TableMeta {
+            level_tables.push(std::sync::Arc::new(TableMeta {
                 id: raw_meta.id,
                 storage,
                 entry_count: raw_meta.entry_count,
@@ -3452,14 +3461,14 @@ fn load_manifest_from_grid<G: GridReader>(
                 filter_len: raw_meta.filter_len,
                 filter_blocks: raw_meta.filter_blocks,
                 filter,
-            });
+            }));
         }
     }
 
     Ok((
         LevelManifest {
             next_table_id: raw.next_table_id,
-            levels,
+            levels: levels.map(std::sync::Arc::new),
         },
         manifest_blocks,
     ))
@@ -3705,7 +3714,7 @@ fn write_table_meta_to_grid<G: GridWriter>(
     grid: &mut G,
     id: u64,
     table: &Table,
-) -> Result<TableMeta, ForestError> {
+) -> Result<std::sync::Arc<TableMeta>, ForestError> {
     assert!(!table.is_empty());
     let written = write_table_to_grid(grid, table)?;
     let (Some(min_key), Some(max_key)) = (written.min_key, written.max_key) else {
@@ -3716,7 +3725,7 @@ fn write_table_meta_to_grid<G: GridWriter>(
     assert!(table.filter().contains(outpoint_key_hash(min_key)));
     assert!(table.filter().contains(outpoint_key_hash(max_key)));
     let (filter_len, filter_blocks) = write_filter_to_grid(grid, table.filter())?;
-    Ok(TableMeta {
+    Ok(std::sync::Arc::new(TableMeta {
         id,
         storage: written.storage,
         entry_count,
@@ -3726,7 +3735,7 @@ fn write_table_meta_to_grid<G: GridWriter>(
         filter_len,
         filter_blocks,
         filter: table.filter().clone(),
-    })
+    }))
 }
 
 fn split_entries_by_target_bytes(
@@ -3791,7 +3800,7 @@ fn split_table_by_target_bytes(
 }
 
 fn overlapping_range_in_level(
-    level: &[TableMeta],
+    level: &[std::sync::Arc<TableMeta>],
     min_key: crate::transaction::NonNullOutPoint,
     max_key: crate::transaction::NonNullOutPoint,
 ) -> std::ops::Range<usize> {
@@ -3803,14 +3812,14 @@ fn overlapping_range_in_level(
     start..end
 }
 
-fn sum_table_bytes(tables: &[TableMeta]) -> u64 {
+fn sum_table_bytes(tables: &[std::sync::Arc<TableMeta>]) -> u64 {
     tables
         .iter()
         .fold(0u64, |acc, table| acc.saturating_add(table.byte_size))
 }
 
 fn key_bounds(
-    tables: &[TableMeta],
+    tables: &[std::sync::Arc<TableMeta>],
 ) -> Option<(
     crate::transaction::NonNullOutPoint,
     crate::transaction::NonNullOutPoint,
@@ -3827,8 +3836,8 @@ fn key_bounds(
 }
 
 fn plan_l0_compaction(
-    source: &[TableMeta],
-    dest: &[TableMeta],
+    source: &[std::sync::Arc<TableMeta>],
+    dest: &[std::sync::Arc<TableMeta>],
     compaction_bytes_max: u64,
     tables_max: usize,
 ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
@@ -3873,7 +3882,7 @@ fn should_split_compaction(
 
 fn plan_source_split(
     entries: &[TableEntry],
-    dest_slice: &[TableMeta],
+    dest_slice: &[std::sync::Arc<TableMeta>],
     compaction_bytes_max: u64,
     dest_tables_max: usize,
 ) -> (usize, usize, u64) {
@@ -4054,7 +4063,7 @@ impl<S: crate::storage::Storage> CoinForest<S> {
         }
 
         let key_hash = outpoint_key_hash(outpoint);
-        for table in &self.manifest.levels[0] {
+        for table in self.manifest.levels[0].iter() {
             if outpoint < table.min_key || outpoint > table.max_key {
                 continue;
             }
@@ -4127,7 +4136,7 @@ impl<S: crate::storage::Storage> CoinForest<S> {
             let flushed_table_bytes = meta.byte_size;
             let mut next_manifest = self.manifest.clone();
             next_manifest.next_table_id = next_table_id;
-            next_manifest.levels[0].insert(0, meta);
+            std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
             let manifest_payload = next_manifest.encode_payload()?;
             let (new_manifest_root, new_manifest_blocks) =
                 write_manifest_payload_to_grid(&mut self.grid, &manifest_payload)?;
@@ -4375,14 +4384,16 @@ impl<S: crate::storage::Storage> CoinForest<S> {
             next_manifest.next_table_id = next_id;
             match remaining_meta {
                 Some(meta) => {
-                    next_manifest.levels[source_level]
+                    std::sync::Arc::make_mut(&mut next_manifest.levels[source_level])
                         .splice(source_range.clone(), std::iter::once(meta));
                 }
                 None => {
-                    next_manifest.levels[source_level].drain(source_range.clone());
+                    std::sync::Arc::make_mut(&mut next_manifest.levels[source_level])
+                        .drain(source_range.clone());
                 }
             }
-            next_manifest.levels[dest_level].splice(effective_dest_range.clone(), new_dest_metas);
+            std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
+                .splice(effective_dest_range.clone(), new_dest_metas);
             for pair in next_manifest.levels[dest_level].windows(2) {
                 assert!(pair[0].max_key < pair[1].min_key);
             }
@@ -4468,7 +4479,7 @@ fn collect_live_block_pointers<G: GridReader>(
     let mut pointers = Vec::new();
     pointers.extend_from_slice(manifest_blocks);
     for level in &manifest.levels {
-        for table in level {
+        for table in level.iter() {
             pointers.push(table.storage.root());
             pointers.extend_from_slice(&table.filter_blocks);
             if let TableStorage::Indexed {
@@ -4498,7 +4509,7 @@ fn might_exist_in_manifest(
     outpoint: crate::transaction::NonNullOutPoint,
 ) -> bool {
     let key_hash = outpoint_key_hash(outpoint);
-    for table in &manifest.levels[0] {
+    for table in manifest.levels[0].iter() {
         if outpoint >= table.min_key && outpoint <= table.max_key && table.filter.contains(key_hash)
         {
             return true;
@@ -4522,7 +4533,7 @@ fn lookup_manifest_on_grid<G: BlockReader>(
     outpoint: crate::transaction::NonNullOutPoint,
 ) -> Result<Option<ForestCoin>, ForestError> {
     let key_hash = outpoint_key_hash(outpoint);
-    for table in &manifest.levels[0] {
+    for table in manifest.levels[0].iter() {
         if !(table.min_key..=table.max_key).contains(&outpoint) {
             continue;
         }
@@ -5062,7 +5073,7 @@ fn prefetch_from_reader<G: GridReader + Sync>(
 }
 
 struct LevelCursor<'a> {
-    tables: &'a [TableMeta],
+    tables: &'a [std::sync::Arc<TableMeta>],
     table_index: usize,
     entries: Vec<TableEntry>,
     entry_index: usize,
@@ -5080,7 +5091,7 @@ impl<'a> LevelCursor<'a> {
 
     fn from_tables<G: GridReader>(
         grid: &G,
-        tables: &'a [TableMeta],
+        tables: &'a [std::sync::Arc<TableMeta>],
     ) -> Result<LevelCursor<'a>, ForestError> {
         let mut cursor = LevelCursor {
             tables,
@@ -5132,7 +5143,7 @@ fn for_each_coin_from_reader<G: GridReader>(
         Vec::with_capacity(1 + manifest.levels[0].len() + (FOREST_LEVELS_COUNT - 1));
     let mut total_entries: usize = nursery.len();
     for level in &manifest.levels {
-        for table in level {
+        for table in level.iter() {
             total_entries = total_entries
                 .checked_add(u32_to_usize(table.entry_count.get()))
                 .expect("forest entry count fits in usize");
@@ -5142,7 +5153,7 @@ fn for_each_coin_from_reader<G: GridReader>(
     if !nursery_entries.is_empty() {
         cursors.push(LevelCursor::from_entries(nursery_entries));
     }
-    for table in &manifest.levels[0] {
+    for table in manifest.levels[0].iter() {
         let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))?;
         if cursor.current().is_some() {
             cursors.push(cursor);
@@ -5513,7 +5524,7 @@ impl ExternalCoinForest {
                     .ok_or(ForestError::ManifestTooLarge)?;
                 let meta = write_table_meta_to_grid(&mut writer, table_id, table)?;
                 flushed_table_bytes = flushed_table_bytes.saturating_add(meta.byte_size);
-                next_manifest.levels[0].insert(0, meta);
+                std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
             }
             let manifest_payload = next_manifest.encode_payload()?;
             let (new_manifest_root, new_manifest_blocks) =
@@ -5783,14 +5794,16 @@ impl ExternalCoinForest {
             next_manifest.next_table_id = next_id;
             match remaining_meta {
                 Some(meta) => {
-                    next_manifest.levels[source_level]
+                    std::sync::Arc::make_mut(&mut next_manifest.levels[source_level])
                         .splice(source_range.clone(), std::iter::once(meta));
                 }
                 None => {
-                    next_manifest.levels[source_level].drain(source_range.clone());
+                    std::sync::Arc::make_mut(&mut next_manifest.levels[source_level])
+                        .drain(source_range.clone());
                 }
             }
-            next_manifest.levels[dest_level].splice(effective_dest_range.clone(), new_dest_metas);
+            std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
+                .splice(effective_dest_range.clone(), new_dest_metas);
             for pair in next_manifest.levels[dest_level].windows(2) {
                 assert!(pair[0].max_key < pair[1].min_key);
             }
@@ -6391,6 +6404,20 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use crate::serialize::Encode;
+
+    fn clone_table_meta(meta: &super::TableMeta) -> super::TableMeta {
+        super::TableMeta {
+            id: meta.id,
+            storage: meta.storage.clone(),
+            entry_count: meta.entry_count,
+            byte_size: meta.byte_size,
+            min_key: meta.min_key,
+            max_key: meta.max_key,
+            filter_len: meta.filter_len,
+            filter_blocks: meta.filter_blocks.clone(),
+            filter: meta.filter.clone(),
+        }
+    }
 
     fn make_outpoint(tag: u64, vout: u32) -> crate::transaction::NonNullOutPoint {
         let mut bytes = [0u8; 32];
@@ -8871,7 +8898,8 @@ mod tests {
             filter_blocks: vec![ptr_filter],
             filter: valid_filter.clone(),
         };
-        dup_id_manifest.levels[0].push(meta_a.clone());
+        std::sync::Arc::make_mut(&mut dup_id_manifest.levels[0])
+            .push(std::sync::Arc::new(clone_table_meta(&meta_a)));
         assert_eq!(
             super::decode_raw_manifest(&dup_id_manifest.encode_payload().unwrap()).err(),
             Some(super::ForestCorruptReason::ManifestDuplicateTableId)
@@ -8879,14 +8907,14 @@ mod tests {
 
         let mut unsorted_l1 = super::LevelManifest::empty();
         unsorted_l1.next_table_id = 10;
-        let mut meta_high = meta_a.clone();
+        let mut meta_high = clone_table_meta(&meta_a);
         meta_high.id = 1;
         meta_high.min_key = ops[1];
         meta_high.max_key = ops[1];
         let mut meta_low = meta_a;
         meta_low.id = 2;
-        unsorted_l1.levels[1].push(meta_high);
-        unsorted_l1.levels[1].push(meta_low);
+        std::sync::Arc::make_mut(&mut unsorted_l1.levels[1]).push(std::sync::Arc::new(meta_high));
+        std::sync::Arc::make_mut(&mut unsorted_l1.levels[1]).push(std::sync::Arc::new(meta_low));
         assert_eq!(
             super::decode_raw_manifest(&unsorted_l1.encode_payload().unwrap()).err(),
             Some(super::ForestCorruptReason::ManifestLevelUnsorted)
@@ -9756,7 +9784,7 @@ mod tests {
             crate::grid::Grid::open(crate::grid::sim::SimStorage::new(), file, capacity).unwrap();
         let meta = super::write_table_meta_to_grid(&mut grid, 0, &valid_table).unwrap();
 
-        let mut wrong_count_meta = meta.clone();
+        let mut wrong_count_meta = clone_table_meta(&meta);
         wrong_count_meta.entry_count = std::num::NonZeroU32::new(3).unwrap();
         assert_eq!(
             super::lookup_table_on_grid(&grid, &wrong_count_meta, ops[0]).err(),
@@ -9771,7 +9799,7 @@ mod tests {
             ))
         );
 
-        let mut wrong_bounds_meta = meta.clone();
+        let mut wrong_bounds_meta = clone_table_meta(&meta);
         wrong_bounds_meta.min_key = ops[1];
         assert_eq!(
             super::lookup_table_on_grid(&grid, &wrong_bounds_meta, ops[1]).err(),
@@ -9790,7 +9818,7 @@ mod tests {
         let indexed_meta = super::write_table_meta_to_grid(&mut grid, 1, &indexed_table).unwrap();
         assert!(indexed_meta.is_indexed());
 
-        let mut idx_wrong_count = indexed_meta.clone();
+        let mut idx_wrong_count = clone_table_meta(&indexed_meta);
         idx_wrong_count.entry_count =
             std::num::NonZeroU32::new(indexed_meta.entry_count() + 1).unwrap();
         assert_eq!(
@@ -9806,7 +9834,7 @@ mod tests {
             ))
         );
 
-        let mut idx_wrong_bounds = indexed_meta.clone();
+        let mut idx_wrong_bounds = clone_table_meta(&indexed_meta);
         idx_wrong_bounds.min_key = ops[0];
         assert_eq!(
             super::lookup_table_on_grid(&grid, &idx_wrong_bounds, indexed_meta.max_key()).err(),
@@ -9823,14 +9851,15 @@ mod tests {
 
         let mut unalloc_manifest = super::LevelManifest::empty();
         unalloc_manifest.next_table_id = 1;
-        let mut unalloc_meta = meta.clone();
+        let mut unalloc_meta = clone_table_meta(&meta);
         unalloc_meta.storage = super::TableMetaStorage::SingleBlock {
             root: crate::grid::BlockPointer {
                 address: crate::grid::BlockAddress::new(capacity).unwrap(),
                 checksum: meta.root().checksum,
             },
         };
-        unalloc_manifest.levels[0].push(unalloc_meta);
+        std::sync::Arc::make_mut(&mut unalloc_manifest.levels[0])
+            .push(std::sync::Arc::new(unalloc_meta));
         let unalloc_payload = unalloc_manifest.encode_payload().unwrap();
         let (unalloc_root, _) =
             super::write_manifest_payload_to_grid(&mut grid, &unalloc_payload).unwrap();
@@ -9844,9 +9873,10 @@ mod tests {
 
         let mut dup_block_manifest = super::LevelManifest::empty();
         dup_block_manifest.next_table_id = 1;
-        let mut dup_meta = meta.clone();
+        let mut dup_meta = clone_table_meta(&meta);
         dup_meta.filter_blocks = vec![dup_meta.root()];
-        dup_block_manifest.levels[0].push(dup_meta);
+        std::sync::Arc::make_mut(&mut dup_block_manifest.levels[0])
+            .push(std::sync::Arc::new(dup_meta));
         let dup_payload = dup_block_manifest.encode_payload().unwrap();
         let (dup_root, _) = super::write_manifest_payload_to_grid(&mut grid, &dup_payload).unwrap();
         grid.checkpoint(Some(dup_root)).unwrap();
@@ -9861,10 +9891,11 @@ mod tests {
         let (wf_len, wf_ptrs) = super::write_filter_to_grid(&mut grid, &wrong_filter).unwrap();
         let mut mismatch_manifest = super::LevelManifest::empty();
         mismatch_manifest.next_table_id = 1;
-        let mut mismatch_meta = meta.clone();
+        let mut mismatch_meta = clone_table_meta(&meta);
         mismatch_meta.filter_len = wf_len;
         mismatch_meta.filter_blocks = wf_ptrs;
-        mismatch_manifest.levels[0].push(mismatch_meta);
+        std::sync::Arc::make_mut(&mut mismatch_manifest.levels[0])
+            .push(std::sync::Arc::new(mismatch_meta));
         let mismatch_payload = mismatch_manifest.encode_payload().unwrap();
         let (mismatch_root, _) =
             super::write_manifest_payload_to_grid(&mut grid, &mismatch_payload).unwrap();
@@ -10285,10 +10316,10 @@ mod tests {
             let (bf_len, bf_ptrs) = super::write_filter_to_grid(&mut grid, &bad_filter).unwrap();
             let mut m = super::LevelManifest::empty();
             m.next_table_id = 1;
-            let mut tm = two_meta.clone();
+            let mut tm = clone_table_meta(&two_meta);
             tm.filter_len = bf_len;
             tm.filter_blocks = bf_ptrs;
-            m.levels[0].push(tm);
+            std::sync::Arc::make_mut(&mut m.levels[0]).push(std::sync::Arc::new(tm));
             let mp = m.encode_payload().unwrap();
             let (mr, _) = super::write_manifest_payload_to_grid(&mut grid, &mp).unwrap();
             grid.checkpoint(Some(mr)).unwrap();
@@ -10318,7 +10349,7 @@ mod tests {
             super::OwnedTableLookup::Miss
         ));
 
-        let mut wrong_max_meta = multi_meta.clone();
+        let mut wrong_max_meta = clone_table_meta(&multi_meta);
         wrong_max_meta.max_key = ops[0];
         assert_eq!(
             super::read_table_meta_with_blocks(&grid, &wrong_max_meta).err(),
@@ -10453,24 +10484,28 @@ mod tests {
             3
         );
 
-        let make_dummy_meta = |id: u64, min_k, max_k, byte_size: u64| super::TableMeta {
-            id,
-            storage: super::TableMetaStorage::SingleBlock {
-                root: multi_meta.root(),
-            },
-            entry_count: std::num::NonZeroU32::new(1).unwrap(),
-            byte_size,
-            min_key: min_k,
-            max_key: max_k,
-            filter_len: multi_meta.filter_len,
-            filter_blocks: multi_meta.filter_blocks.clone(),
-            filter: multi_meta.filter().clone(),
+        let make_dummy_meta = |id: u64, min_k, max_k, byte_size: u64| {
+            std::sync::Arc::new(super::TableMeta {
+                id,
+                storage: super::TableMetaStorage::SingleBlock {
+                    root: multi_meta.root(),
+                },
+                entry_count: std::num::NonZeroU32::new(1).unwrap(),
+                byte_size,
+                min_key: min_k,
+                max_key: max_k,
+                filter_len: multi_meta.filter_len,
+                filter_blocks: multi_meta.filter_blocks.clone(),
+                filter: multi_meta.filter().clone(),
+            })
         };
 
         let mut overlap_manifest = super::LevelManifest::empty();
         overlap_manifest.next_table_id = 5;
-        overlap_manifest.levels[1].push(make_dummy_meta(0, ops[2], ops[4], 100));
-        overlap_manifest.levels[2].push(make_dummy_meta(1, ops[6], ops[8], 200));
+        std::sync::Arc::make_mut(&mut overlap_manifest.levels[1])
+            .push(make_dummy_meta(0, ops[2], ops[4], 100));
+        std::sync::Arc::make_mut(&mut overlap_manifest.levels[2])
+            .push(make_dummy_meta(1, ops[6], ops[8], 200));
         assert_eq!(overlap_manifest.next_table_id(), 5);
         assert_eq!(overlap_manifest.table_count(), 2);
         assert_eq!(overlap_manifest.total_bytes(), 300);
@@ -10549,27 +10584,29 @@ mod tests {
                 crate::storage::test_support::SimDisk::new(),
             ));
         let mut exact_forest = super::CoinForest::open(counting, file, 64, cfg_exact).unwrap();
-        exact_forest.manifest.levels[1].push(make_dummy_meta(0, ops[0], ops[1], 100));
-        exact_forest.manifest.levels[1].push(make_dummy_meta(1, ops[2], ops[3], 100));
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[1])
+            .push(make_dummy_meta(0, ops[0], ops[1], 100));
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[1])
+            .push(make_dummy_meta(1, ops[2], ops[3], 100));
         assert_eq!(exact_forest.needs_compaction(), None);
-        exact_forest.manifest.levels[1][1].byte_size = 101;
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[1])[1] =
+            make_dummy_meta(1, ops[2], ops[3], 101);
         assert_eq!(exact_forest.needs_compaction(), Some(1));
-        exact_forest.manifest.levels[1][1].byte_size = 500;
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[1])[1] =
+            make_dummy_meta(1, ops[2], ops[3], 500);
         assert_eq!(exact_forest.needs_compaction(), Some(1));
         assert_eq!(exact_forest.plan_compaction(1), Some((0..1, 0..0)));
-        exact_forest.manifest.levels[2].push(make_dummy_meta(2, ops[0], ops[1], 400));
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[2])
+            .push(make_dummy_meta(2, ops[0], ops[1], 400));
         assert_eq!(exact_forest.plan_compaction(1), Some((1..2, 1..1)));
-        exact_forest.manifest.levels[1].clear();
-        exact_forest.manifest.levels[2].clear();
-        exact_forest.manifest.levels[super::FOREST_LEVELS_COUNT - 1].push(make_dummy_meta(
-            3,
-            ops[0],
-            ops[1],
-            u64::MAX / 2,
-        ));
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[1]).clear();
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[2]).clear();
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[super::FOREST_LEVELS_COUNT - 1])
+            .push(make_dummy_meta(3, ops[0], ops[1], u64::MAX / 2));
         assert_eq!(exact_forest.needs_compaction(), None);
 
-        exact_forest.manifest.levels[super::FOREST_LEVELS_COUNT - 1].clear();
+        std::sync::Arc::make_mut(&mut exact_forest.manifest.levels[super::FOREST_LEVELS_COUNT - 1])
+            .clear();
         let mid_op = make_outpoint(50_000, 0);
         let mid_coin = make_coin(500, vec![0x51; 10], 1, true, 0);
         exact_forest.apply_block(super::BlockChanges {
@@ -10828,14 +10865,15 @@ mod tests {
         let next_free_set_addr = unallocated_addrs.next().unwrap();
         let mut freeset_collision = super::LevelManifest::empty();
         freeset_collision.next_table_id = 1;
-        let mut fs_meta = single_meta;
+        let mut fs_meta = clone_table_meta(&single_meta);
         fs_meta.storage = super::TableMetaStorage::SingleBlock {
             root: crate::grid::BlockPointer {
                 address: next_free_set_addr,
                 checksum: [0x33; 32],
             },
         };
-        freeset_collision.levels[0].push(fs_meta);
+        std::sync::Arc::make_mut(&mut freeset_collision.levels[0])
+            .push(std::sync::Arc::new(fs_meta));
         let fs_payload = freeset_collision.encode_payload().unwrap();
         let (fs_root, _) = super::write_manifest_payload_to_grid(&mut grid, &fs_payload).unwrap();
         grid.checkpoint(Some(fs_root)).unwrap();
@@ -10894,14 +10932,15 @@ mod tests {
                 &unalloc_chunk_idx.encode().unwrap(),
             )
             .unwrap();
-        let mut unalloc_chunk_meta = indexed_meta.clone();
+        let mut unalloc_chunk_meta = clone_table_meta(&indexed_meta);
         unalloc_chunk_meta.storage = super::TableMetaStorage::Indexed {
             index_root: unalloc_idx_root,
             index: std::sync::Arc::new(unalloc_chunk_idx),
         };
         let mut unalloc_chunk_manifest = super::LevelManifest::empty();
         unalloc_chunk_manifest.next_table_id = 2;
-        unalloc_chunk_manifest.levels[0].push(unalloc_chunk_meta);
+        std::sync::Arc::make_mut(&mut unalloc_chunk_manifest.levels[0])
+            .push(std::sync::Arc::new(unalloc_chunk_meta));
         let ucm_payload = unalloc_chunk_manifest.encode_payload().unwrap();
         let (ucm_root, _) = super::write_manifest_payload_to_grid(&mut grid, &ucm_payload).unwrap();
         grid.checkpoint(Some(ucm_root)).unwrap();
@@ -10923,7 +10962,7 @@ mod tests {
             .unwrap();
         let (second_flen, second_fptrs) =
             super::write_filter_to_grid(&mut grid, indexed_meta.filter()).unwrap();
-        let mut second_meta = indexed_meta.clone();
+        let mut second_meta = clone_table_meta(&indexed_meta);
         second_meta.id = 0;
         second_meta.storage = super::TableMetaStorage::Indexed {
             index_root: second_idx_root,
@@ -10933,8 +10972,10 @@ mod tests {
         second_meta.filter_blocks = second_fptrs;
         let mut shared_manifest = super::LevelManifest::empty();
         shared_manifest.next_table_id = 2;
-        shared_manifest.levels[0].push(second_meta);
-        shared_manifest.levels[0].push(indexed_meta.clone());
+        std::sync::Arc::make_mut(&mut shared_manifest.levels[0])
+            .push(std::sync::Arc::new(second_meta));
+        std::sync::Arc::make_mut(&mut shared_manifest.levels[0])
+            .push(std::sync::Arc::clone(&indexed_meta));
         let sm_payload = shared_manifest.encode_payload().unwrap();
         let (sm_root, _) = super::write_manifest_payload_to_grid(&mut grid, &sm_payload).unwrap();
         grid.checkpoint(Some(sm_root)).unwrap();
@@ -10947,7 +10988,8 @@ mod tests {
 
         let mut healthy_indexed_manifest = super::LevelManifest::empty();
         healthy_indexed_manifest.next_table_id = 2;
-        healthy_indexed_manifest.levels[0].push(indexed_meta.clone());
+        std::sync::Arc::make_mut(&mut healthy_indexed_manifest.levels[0])
+            .push(std::sync::Arc::clone(&indexed_meta));
         let him_payload = healthy_indexed_manifest.encode_payload().unwrap();
         let (him_root, _) = super::write_manifest_payload_to_grid(&mut grid, &him_payload).unwrap();
         grid.checkpoint(Some(him_root)).unwrap();
@@ -11065,11 +11107,13 @@ mod tests {
         let t_a = make_sorted_table(1_100, 2, 10, false);
         let meta_dup_a = super::write_table_meta_to_grid(&mut dup_forest.grid, 0, &t_a).unwrap();
         dup_forest.grid.checkpoint(None).unwrap();
-        let mut meta_dup_b = meta_dup_a.clone();
+        let mut meta_dup_b = clone_table_meta(&meta_dup_a);
         meta_dup_b.id = 1;
         dup_forest.manifest.next_table_id = 2;
-        dup_forest.manifest.levels[0].push(meta_dup_b);
-        dup_forest.manifest.levels[0].push(meta_dup_a.clone());
+        std::sync::Arc::make_mut(&mut dup_forest.manifest.levels[0])
+            .push(std::sync::Arc::new(meta_dup_b));
+        std::sync::Arc::make_mut(&mut dup_forest.manifest.levels[0])
+            .push(std::sync::Arc::clone(&meta_dup_a));
         assert_eq!(
             dup_forest.compact_step(),
             Err(super::ForestError::Corrupt(
@@ -11085,8 +11129,8 @@ mod tests {
         let meta_uncomm_b =
             super::write_table_meta_to_grid(&mut uncomm_forest.grid, 1, &t_a).unwrap();
         uncomm_forest.manifest.next_table_id = 2;
-        uncomm_forest.manifest.levels[0].push(meta_uncomm_b);
-        uncomm_forest.manifest.levels[0].push(meta_uncomm_a);
+        std::sync::Arc::make_mut(&mut uncomm_forest.manifest.levels[0]).push(meta_uncomm_b);
+        std::sync::Arc::make_mut(&mut uncomm_forest.manifest.levels[0]).push(meta_uncomm_a);
         assert_eq!(
             uncomm_forest.compact_step(),
             Err(super::ForestError::Corrupt(
@@ -11097,15 +11141,17 @@ mod tests {
         let mut fs_compact_forest =
             super::CoinForest::open(crate::grid::sim::SimStorage::new(), file, capacity, cfg_dup)
                 .unwrap();
-        let mut meta_fs_a =
+        let meta_fs_a_arc =
             super::write_table_meta_to_grid(&mut fs_compact_forest.grid, 0, &t_a).unwrap();
         let meta_fs_b =
             super::write_table_meta_to_grid(&mut fs_compact_forest.grid, 1, &t_a).unwrap();
         fs_compact_forest.grid.checkpoint(None).unwrap();
+        let mut meta_fs_a = clone_table_meta(&meta_fs_a_arc);
         meta_fs_a.filter_blocks = vec![fs_compact_forest.grid.free_set_pointers()[0]];
         fs_compact_forest.manifest.next_table_id = 2;
-        fs_compact_forest.manifest.levels[0].push(meta_fs_b);
-        fs_compact_forest.manifest.levels[0].push(meta_fs_a);
+        std::sync::Arc::make_mut(&mut fs_compact_forest.manifest.levels[0]).push(meta_fs_b);
+        std::sync::Arc::make_mut(&mut fs_compact_forest.manifest.levels[0])
+            .push(std::sync::Arc::new(meta_fs_a));
         assert_eq!(
             fs_compact_forest.compact_step(),
             Err(super::ForestError::Corrupt(
@@ -12248,5 +12294,282 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn utxo_forest_manifest_shares_untouched_levels_and_tables_with_arc() {
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let file = crate::storage::FileId::UtxoGrid;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 512,
+            flush_bytes_max: 4_096,
+            compaction_bytes_max: 64 * 1024,
+            target_table_bytes: 200,
+            l0_tables_max: 2,
+            l1_bytes_max: 300,
+            level_size_multiplier: 2,
+        };
+        let mut forest = super::ExternalCoinForest::new_empty(file, 2048, cfg).unwrap();
+
+        let assert_unique_refs = |manifest: &super::LevelManifest| {
+            for level in &manifest.levels {
+                assert_eq!(std::sync::Arc::strong_count(level), 1);
+                for table in level.iter() {
+                    assert_eq!(std::sync::Arc::strong_count(table), 1);
+                }
+            }
+        };
+
+        let mut next_tag = 1u64;
+        for batch in 0..10u64 {
+            let mut created = Vec::new();
+            for _ in 0..4u64 {
+                let op = make_outpoint(next_tag, 0);
+                let coin = make_coin(
+                    1_000 + i64::try_from(next_tag).unwrap(),
+                    vec![0x51; 20],
+                    1 + u32::try_from(batch).unwrap(),
+                    false,
+                    next_tag,
+                );
+                created.push((op, coin));
+                next_tag += 1;
+            }
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let prep = forest
+                .prepare_flush_all(&mut storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = forest.finish_flush(prep);
+            assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
+            assert_unique_refs(&forest.manifest);
+            while let Some(prep_compact) = forest.prepare_compact_step(&mut storage).unwrap() {
+                let _ = forest.finish_compact_step(prep_compact);
+                assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
+                assert_unique_refs(&forest.manifest);
+            }
+        }
+        assert!(!forest.manifest.levels[0].is_empty());
+        assert!(!forest.manifest.levels[1].is_empty());
+        assert!(!forest.manifest.levels[2].is_empty());
+
+        let levels_before_flush: Vec<_> = forest
+            .manifest
+            .levels
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let l0_tables_before_flush: Vec<_> = forest.manifest.levels[0]
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+            created: vec![(
+                make_outpoint(next_tag, 0),
+                make_coin(2_000, vec![0x51; 20], 20, false, next_tag),
+            )],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        next_tag += 1;
+        let prep_flush = forest
+            .prepare_flush_all(&mut storage, false)
+            .unwrap()
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &levels_before_flush[0],
+            &prep_flush.next_manifest.levels[0]
+        ));
+        for (before, after) in levels_before_flush[1..]
+            .iter()
+            .zip(&prep_flush.next_manifest.levels[1..])
+        {
+            assert!(std::sync::Arc::ptr_eq(before, after));
+        }
+        for (idx, table_before) in l0_tables_before_flush.iter().enumerate() {
+            assert!(std::sync::Arc::ptr_eq(
+                table_before,
+                &prep_flush.next_manifest.levels[0][idx + 1]
+            ));
+        }
+        let _ = forest.finish_flush(prep_flush);
+        drop(levels_before_flush);
+        drop(l0_tables_before_flush);
+        assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
+        assert_unique_refs(&forest.manifest);
+
+        while forest.manifest.levels[0].len() <= cfg.l0_tables_max {
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created: vec![(
+                    make_outpoint(next_tag, 0),
+                    make_coin(2_000, vec![0x51; 20], 25, false, next_tag),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            next_tag += 1;
+            let prep = forest
+                .prepare_flush_all(&mut storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = forest.finish_flush(prep);
+            assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
+            assert_unique_refs(&forest.manifest);
+        }
+
+        let levels_before_compact: Vec<_> = forest
+            .manifest
+            .levels
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let prep_compact = forest.prepare_compact_step(&mut storage).unwrap().unwrap();
+        let src = prep_compact.report.source_level;
+        let dst = prep_compact.report.dest_level;
+        assert!(!std::sync::Arc::ptr_eq(
+            &levels_before_compact[src],
+            &prep_compact.next_manifest.levels[src]
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &levels_before_compact[dst],
+            &prep_compact.next_manifest.levels[dst]
+        ));
+        for (level_idx, (before, after)) in levels_before_compact
+            .iter()
+            .zip(&prep_compact.next_manifest.levels)
+            .enumerate()
+        {
+            if level_idx != src && level_idx != dst {
+                assert!(std::sync::Arc::ptr_eq(before, after));
+            }
+        }
+        for table_after in prep_compact.next_manifest.levels[dst].iter() {
+            if let Some(table_before) = levels_before_compact[dst]
+                .iter()
+                .find(|t| t.id() == table_after.id())
+            {
+                assert!(std::sync::Arc::ptr_eq(table_before, table_after));
+            }
+        }
+        let _ = forest.finish_compact_step(prep_compact);
+        drop(levels_before_compact);
+        assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
+        assert_unique_refs(&forest.manifest);
+
+        let levels_before_rb: Vec<_> = forest
+            .manifest
+            .levels
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+            created: vec![(
+                make_outpoint(next_tag, 0),
+                make_coin(3_000, vec![0x51; 20], 30, false, next_tag),
+            )],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let prep_rb = forest
+            .prepare_flush_all(&mut storage, false)
+            .unwrap()
+            .unwrap();
+        assert!(!std::sync::Arc::ptr_eq(
+            &levels_before_rb[0],
+            &prep_rb.next_manifest.levels[0]
+        ));
+        for (before, after) in levels_before_rb[1..]
+            .iter()
+            .zip(&prep_rb.next_manifest.levels[1..])
+        {
+            assert!(std::sync::Arc::ptr_eq(before, after));
+        }
+        drop(prep_rb);
+        forest.mark_needs_recovery();
+        for (before, after) in levels_before_rb.iter().zip(&forest.manifest.levels) {
+            assert!(std::sync::Arc::ptr_eq(before, after));
+        }
+        drop(levels_before_rb);
+        assert_eq!(std::sync::Arc::strong_count(&forest.manifest), 1);
+        assert_unique_refs(&forest.manifest);
+
+        let mut compact_rb_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut compact_rb_forest = super::ExternalCoinForest::new_empty(file, 2048, cfg).unwrap();
+        for i in 0..3u64 {
+            let _ = compact_rb_forest
+                .nursery_mut()
+                .apply_block(super::BlockChanges {
+                    created: vec![(
+                        make_outpoint(50_000 + i, 0),
+                        make_coin(
+                            4_000,
+                            vec![0x51; 20],
+                            1 + u32::try_from(i).unwrap(),
+                            false,
+                            i,
+                        ),
+                    )],
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prep = compact_rb_forest
+                .prepare_flush_all(&mut compact_rb_storage, false)
+                .unwrap()
+                .unwrap();
+            let _ = compact_rb_forest.finish_flush(prep);
+        }
+        let compact_rb_levels_before: Vec<_> = compact_rb_forest
+            .manifest
+            .levels
+            .iter()
+            .map(std::sync::Arc::clone)
+            .collect();
+        let prep_compact_rb = compact_rb_forest
+            .prepare_compact_step(&mut compact_rb_storage)
+            .unwrap()
+            .unwrap();
+        drop(prep_compact_rb);
+        compact_rb_forest.mark_needs_recovery();
+        for (before, after) in compact_rb_levels_before
+            .iter()
+            .zip(&compact_rb_forest.manifest.levels)
+        {
+            assert!(std::sync::Arc::ptr_eq(before, after));
+        }
+        drop(compact_rb_levels_before);
+        assert_eq!(std::sync::Arc::strong_count(&compact_rb_forest.manifest), 1);
+        assert_unique_refs(&compact_rb_forest.manifest);
+
+        let mut coin_forest =
+            super::CoinForest::open(crate::grid::sim::SimStorage::new(), file, 2048, cfg).unwrap();
+        for i in 0..4u64 {
+            let _ = coin_forest.apply_block(super::BlockChanges {
+                created: vec![(
+                    make_outpoint(90_000 + i, 0),
+                    make_coin(
+                        5_000,
+                        vec![0x51; 20],
+                        1 + u32::try_from(i).unwrap(),
+                        false,
+                        i,
+                    ),
+                )],
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let _ = coin_forest.flush_step().unwrap();
+            assert_unique_refs(coin_forest.manifest());
+        }
+        let report = coin_forest.compact_step().unwrap();
+        assert!(report.compacted);
+        assert_unique_refs(coin_forest.manifest());
     }
 }
