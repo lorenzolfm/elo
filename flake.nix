@@ -67,6 +67,7 @@
             || pkgs.lib.hasSuffix "/docs/reference.md" path
             || (type == "directory" && baseNameOf path == "site")
             || pkgs.lib.hasSuffix "/site/index.html" path
+            || pkgs.lib.hasSuffix "/site/styles.css" path
             || (type == "directory" && baseNameOf path == "fuzz")
             || pkgs.lib.hasSuffix "/fuzz/Cargo.toml" path
             || pkgs.lib.hasSuffix "/tests/fixtures" path
@@ -1158,6 +1159,7 @@
             ./tests
             ./data/ip_asn.dat
             ./site/index.html
+            ./site/styles.css
             ./fuzz/Cargo.toml
             ./fuzz/corpus
           ];
