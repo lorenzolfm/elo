@@ -770,7 +770,6 @@ h3 code,
   display: flex;
   flex-direction: column;
   margin-top: auto;
-  min-width: 0;
   background: var(--code-bg);
   color: var(--code-ink);
   border: 1px solid var(--code-border);
