@@ -117,8 +117,26 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
+
+With `--conf <path>`, elo loads runtime options from a TOML configuration file
+(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
+automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
+`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
+defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
+sections. CLI arguments override the active network section, which overrides
+global settings. Omitted settings use built-in defaults.
+
+The loader accepts bare keys, single-line quoted strings, booleans, non-negative
+decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
+addresses that include a host. Use integers for `nursery-bytes` and
+`script-threads`. A port alone and `assumevalid = 0` can be integers.
+Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+Only use trusted data directories because an auto-loaded file can change
+listener addresses and file paths.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned

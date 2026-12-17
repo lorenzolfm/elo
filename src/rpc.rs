@@ -280,6 +280,12 @@ struct CookieFile {
     credentials: String,
 }
 
+pub fn cookie_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::path::PathBuf::from(temporary)
+}
+
 impl CookieFile {
     fn create(path: std::path::PathBuf) -> Result<CookieFile, std::io::Error> {
         let mut secret = [0_u8; COOKIE_SECRET_BYTES];
@@ -300,10 +306,7 @@ impl CookieFile {
                 .create(parent)?;
         }
 
-        let mut tmp_os = path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp_path = std::path::PathBuf::from(tmp_os);
-
+        let tmp_path = cookie_temp_path(&path);
         match std::fs::remove_file(&tmp_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
