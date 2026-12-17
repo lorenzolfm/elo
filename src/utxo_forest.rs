@@ -966,7 +966,7 @@ impl Nursery {
     }
 
     pub(crate) fn apply_block(&mut self, block: BlockChanges) -> NurseryBlockUndo {
-        #[cfg(any(debug_assertions, test))]
+        #[cfg(any(debug_assertions, test, fuzzing))]
         {
             let mut touched = std::collections::BTreeSet::new();
             for (outpoint, _) in &block.created {
@@ -6789,6 +6789,19 @@ mod tests {
             let text = error.to_string();
             assert!(!text.is_empty());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "touched.insert")]
+    fn nursery_rejects_an_outpoint_in_both_created_and_spent() {
+        let mut nursery = super::Nursery::new(10_000);
+        let outpoint = make_outpoint(1, 0);
+        let coin = make_coin(1_000, vec![0x51], 1, false, 1);
+        nursery.apply_block(super::BlockChanges {
+            created: vec![(outpoint, coin.clone())],
+            spent: vec![(outpoint, coin)],
+            overwritten: Vec::new(),
+        });
     }
 
     #[test]

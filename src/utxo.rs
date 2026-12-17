@@ -1107,13 +1107,14 @@ impl UtxoSet {
         let first_out_num = crate::utxo_forest::OutNum::new(self.next_out_num)
             .ok_or(ConnectError::OutNumOverflow)?;
         let mut next_out_num = first_out_num.get();
-        const { assert!(usize::BITS >= u32::BITS) };
-        let overlay_capacity = rest
+        let outputs_count =
+            usize::try_from(out_count.get()).expect("block output count fits in usize");
+        let inputs_count: usize = rest
             .iter()
-            .fold(out_count.get() as usize, |acc, transaction| {
-                acc.saturating_add(transaction.inputs_count().get())
-            });
-        let mut overlay = Overlay::with_capacity(base, overlay_capacity);
+            .map(|transaction| transaction.inputs_count().get())
+            .sum();
+        assert!(inputs_count <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        let mut overlay = Overlay::with_capacity(base, outputs_count + inputs_count);
         overlay.add_coinbase(
             coinbase_txid,
             coinbase.outputs(),
@@ -1210,8 +1211,8 @@ impl UtxoSet {
         let coins_count_before = self.coins_count;
         let changes = overlay.into_changes();
         let changes_len = changes.len();
-        let mut created_pairs = Vec::with_capacity(changes_len);
-        let mut spent = Vec::with_capacity(changes_len);
+        let mut created_pairs = Vec::with_capacity(changes_len.min(outputs_count));
+        let mut spent = Vec::with_capacity(changes_len.min(inputs_count));
         let mut overwritten = Vec::new();
         let mut overwritten_changes = Vec::new();
         for (outpoint, entry) in changes {
@@ -1289,17 +1290,20 @@ impl UtxoSet {
             None
         };
 
+        let block_changes = crate::utxo_forest::BlockChanges {
+            created: created_pairs,
+            spent,
+            overwritten: overwritten_changes,
+        };
         let nursery_undo = match &mut self.backend {
             CoinBackend::NurseryOnly { nursery, undo, .. } => {
-                let created_keys = created_pairs
+                let created_keys = block_changes
+                    .created
                     .iter()
                     .map(|(outpoint, _)| *outpoint)
                     .collect();
-                let nursery_undo = nursery.apply_block(crate::utxo_forest::BlockChanges {
-                    created: created_pairs,
-                    spent: spent.clone(),
-                    overwritten: overwritten_changes,
-                });
+                let spent = block_changes.spent.clone();
+                let nursery_undo = nursery.apply_block(block_changes);
                 undo.push(BlockUndo {
                     block_hash,
                     prev_hash,
@@ -1311,15 +1315,7 @@ impl UtxoSet {
                 });
                 nursery_undo
             }
-            CoinBackend::Forest { forest, .. } => {
-                forest
-                    .nursery_mut()
-                    .apply_block(crate::utxo_forest::BlockChanges {
-                        created: created_pairs,
-                        spent,
-                        overwritten: overwritten_changes,
-                    })
-            }
+            CoinBackend::Forest { forest, .. } => forest.nursery_mut().apply_block(block_changes),
         };
 
         self.height = height.get();
@@ -1663,6 +1659,12 @@ struct Overlay<'a> {
 
 impl<'a> Overlay<'a> {
     fn with_capacity(base: OverlayBase<'a>, capacity: usize) -> Overlay<'a> {
+        assert!(capacity > 0);
+        assert!(
+            capacity
+                <= crate::transaction::TX_OUTPUTS_COUNT_MAX
+                    + crate::transaction::TX_INPUTS_COUNT_MAX
+        );
         Overlay {
             base,
             changes: std::collections::HashMap::with_capacity(capacity),
@@ -8011,250 +8013,141 @@ mod tests {
         );
         let mut script_pool = crate::script_pool::ScriptPool::single_thread();
 
-        let mut prev_hash = genesis.hash();
-        let prev_mtp = genesis.time;
+        let output = |value| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        };
+        let spend = |inputs: Vec<_>, values: &[i64]| {
+            crate::transaction::Transaction::new(
+                1,
+                inputs
+                    .into_iter()
+                    .map(|(txid, vout)| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint { txid, vout },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                values.iter().copied().map(output).collect(),
+                0,
+            )
+            .unwrap()
+        };
+        let mut connect =
+            |nursery: &mut super::UtxoSet, forest: &mut super::UtxoSet, outputs, transactions| {
+                let height = nursery.height() + 1;
+                let block = build_checked_block(
+                    regtest,
+                    height,
+                    nursery.best_block(),
+                    genesis.time,
+                    coinbase_tx(regtest, height, u32::try_from(height).unwrap(), outputs),
+                    transactions,
+                );
+                let nursery_outcome = nursery
+                    .connect_block_with_storage(
+                        None,
+                        &block,
+                        super::ScriptCheck::Skip,
+                        super::Bip30Check::Enforce,
+                        |_| genesis.time,
+                        &mut script_pool,
+                    )
+                    .unwrap();
+                let forest_outcome = forest
+                    .connect_block_with_storage(
+                        Some(&storage),
+                        &block,
+                        super::ScriptCheck::Skip,
+                        super::Bip30Check::Enforce,
+                        |_| genesis.time,
+                        &mut script_pool,
+                    )
+                    .unwrap();
+                assert_eq!(nursery_outcome.raw_undo, forest_outcome.raw_undo);
+                assert_eq!(
+                    nursery_outcome.batch_rollback.nursery_undo,
+                    forest_outcome.batch_rollback.nursery_undo
+                );
+                assert_eq!(nursery.height(), forest.height());
+                assert_eq!(nursery.best_block(), forest.best_block());
+                assert_eq!(nursery.coins_count(), forest.coins_count());
+                assert_eq!(nursery.next_out_num(), forest.next_out_num());
+                assert_eq!(nursery.spent_bitset(), forest.spent_bitset());
+                assert_eq!(nursery.nursery(), forest.nursery());
 
-        let cb1 = coinbase_tx(
-            regtest,
-            1,
-            1,
+                let decoded =
+                    super::decode_block_disconnect(&block, &forest_outcome.raw_undo).unwrap();
+                let super::CoinBackend::NurseryOnly { undo, .. } = &nursery.backend else {
+                    panic!("expected NurseryOnly");
+                };
+                let tip = undo.last().unwrap();
+                assert_eq!(tip.created, decoded.created);
+                assert_eq!(tip.spent, decoded.spent);
+                assert_eq!(tip.overwritten, decoded.overwritten);
+                assert_eq!(tip.spent.capacity(), tip.spent.len());
+                (
+                    block.coinbase().txid(),
+                    nursery_outcome.batch_rollback,
+                    forest_outcome.batch_rollback,
+                )
+            };
+
+        let (first, _, _) = connect(
+            &mut nursery_utxo,
+            &mut forest_utxo,
             vec![
-                crate::transaction::TxOut {
-                    value: 2_000_000_000,
-                    script_pubkey: vec![0x51],
-                },
-                crate::transaction::TxOut {
-                    value: 3_000_000_000,
-                    script_pubkey: vec![0x51],
-                },
+                output(2_000_000_000),
+                output(3_000_000_000),
                 crate::transaction::TxOut {
                     value: 0,
-                    script_pubkey: vec![0x6a, 0x01, 0x42],
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0x42],
                 },
             ],
+            Vec::new(),
         );
-        let cb1_txid = cb1.txid();
-        let b1 = build_checked_block(regtest, 1, prev_hash, prev_mtp, cb1, Vec::new());
-        prev_hash = b1.header().hash();
-        let mut blocks = vec![b1];
-
-        let mut cb2_txid = cb1_txid;
-        for height in 2..=100 {
-            let cb = coinbase_tx(
-                regtest,
-                height,
-                height as u32,
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                }],
-            );
-            if height == 2 {
-                cb2_txid = cb.txid();
-            }
-            let block = build_checked_block(regtest, height, prev_hash, prev_mtp, cb, Vec::new());
-            prev_hash = block.header().hash();
-            blocks.push(block);
+        let reward = || vec![output(5_000_000_000)];
+        let (second, _, _) = connect(&mut nursery_utxo, &mut forest_utxo, reward(), Vec::new());
+        for _ in 3..=super::COINBASE_MATURITY_BLOCKS {
+            connect(&mut nursery_utxo, &mut forest_utxo, reward(), Vec::new());
         }
+        let before_spends = nursery_utxo.clone();
 
-        let tx_a = crate::transaction::Transaction::new(
-            1,
-            vec![
-                crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: cb1_txid,
-                        vout: 0,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: 0xffff_ffff,
-                    witness: crate::transaction::Witness::default(),
-                },
-                crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: cb1_txid,
-                        vout: 1,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: 0xffff_ffff,
-                    witness: crate::transaction::Witness::default(),
-                },
-            ],
-            vec![
-                crate::transaction::TxOut {
-                    value: 2_500_000_000,
-                    script_pubkey: vec![0x51],
-                },
-                crate::transaction::TxOut {
-                    value: 2_400_000_000,
-                    script_pubkey: vec![0x51],
-                },
-            ],
-            0,
-        )
-        .unwrap();
-        let tx_a_txid = tx_a.txid();
-
-        let tx_b = crate::transaction::Transaction::new(
-            1,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: tx_a_txid,
-                    vout: 0,
-                },
-                script_sig: Vec::new(),
-                sequence: 0xffff_ffff,
-                witness: crate::transaction::Witness::default(),
-            }],
-            vec![
-                crate::transaction::TxOut {
-                    value: 800_000_000,
-                    script_pubkey: vec![0x51],
-                },
-                crate::transaction::TxOut {
-                    value: 700_000_000,
-                    script_pubkey: vec![0x51],
-                },
-                crate::transaction::TxOut {
-                    value: 900_000_000,
-                    script_pubkey: vec![0x51],
-                },
-            ],
-            0,
-        )
-        .unwrap();
-        let tx_b_txid = tx_b.txid();
-
-        let cb101 = coinbase_tx(
-            regtest,
-            101,
-            101,
-            vec![crate::transaction::TxOut {
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51],
-            }],
+        let split = spend(
+            vec![(first, 0), (first, 1)],
+            &[2_500_000_000, 2_400_000_000],
         );
-        let b101 = build_checked_block(regtest, 101, prev_hash, prev_mtp, cb101, vec![tx_a, tx_b]);
-        prev_hash = b101.header().hash();
-        blocks.push(b101);
-
-        let tx_c = crate::transaction::Transaction::new(
-            1,
-            vec![
-                crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: tx_a_txid,
-                        vout: 1,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: 0xffff_ffff,
-                    witness: crate::transaction::Witness::default(),
-                },
-                crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: tx_b_txid,
-                        vout: 0,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: 0xffff_ffff,
-                    witness: crate::transaction::Witness::default(),
-                },
-                crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: tx_b_txid,
-                        vout: 2,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: 0xffff_ffff,
-                    witness: crate::transaction::Witness::default(),
-                },
-                crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: cb2_txid,
-                        vout: 0,
-                    },
-                    script_sig: Vec::new(),
-                    sequence: 0xffff_ffff,
-                    witness: crate::transaction::Witness::default(),
-                },
-            ],
-            vec![
-                crate::transaction::TxOut {
-                    value: 4_000_000_000,
-                    script_pubkey: vec![0x51],
-                },
-                crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                },
-            ],
-            0,
-        )
-        .unwrap();
-        let cb102 = coinbase_tx(
-            regtest,
-            102,
-            102,
-            vec![crate::transaction::TxOut {
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51],
-            }],
+        let split_id = split.txid();
+        let child = spend(
+            vec![(split_id, 0)],
+            &[800_000_000, 700_000_000, 900_000_000],
         );
-        let b102 = build_checked_block(regtest, 102, prev_hash, prev_mtp, cb102, vec![tx_c]);
-        blocks.push(b102);
+        let child_id = child.txid();
+        connect(
+            &mut nursery_utxo,
+            &mut forest_utxo,
+            reward(),
+            vec![split, child],
+        );
+        let nursery_before = nursery_utxo.clone();
+        let forest_before = forest_utxo.clone();
 
-        let mut last_nursery_rollback = None;
-        let mut last_forest_rollback = None;
-        for block in &blocks {
-            let nursery_outcome = nursery_utxo
-                .connect_block_with_storage(
-                    None,
-                    block,
-                    super::ScriptCheck::Skip,
-                    super::Bip30Check::Enforce,
-                    |_| prev_mtp,
-                    &mut script_pool,
-                )
-                .unwrap();
-            let forest_outcome = forest_utxo
-                .connect_block_with_storage(
-                    Some(&storage),
-                    block,
-                    super::ScriptCheck::Skip,
-                    super::Bip30Check::Enforce,
-                    |_| prev_mtp,
-                    &mut script_pool,
-                )
-                .unwrap();
-
-            assert_eq!(nursery_outcome.raw_undo, forest_outcome.raw_undo);
-            assert_eq!(
-                nursery_outcome.batch_rollback.nursery_undo,
-                forest_outcome.batch_rollback.nursery_undo
-            );
-            assert_eq!(nursery_utxo.height(), forest_utxo.height());
-            assert_eq!(nursery_utxo.best_block(), forest_utxo.best_block());
-            assert_eq!(nursery_utxo.coins_count(), forest_utxo.coins_count());
-            assert_eq!(nursery_utxo.next_out_num(), forest_utxo.next_out_num());
-            assert_eq!(nursery_utxo.spent_bitset(), forest_utxo.spent_bitset());
-            assert_eq!(nursery_utxo.nursery(), forest_utxo.nursery());
-
-            last_nursery_rollback = Some(nursery_outcome.batch_rollback);
-            last_forest_rollback = Some(forest_outcome.batch_rollback);
-        }
-
-        nursery_utxo.rollback_batch_block(last_nursery_rollback.unwrap());
-        forest_utxo.rollback_batch_block(last_forest_rollback.unwrap());
-        assert_eq!(nursery_utxo.height(), forest_utxo.height());
-        assert_eq!(nursery_utxo.best_block(), forest_utxo.best_block());
-        assert_eq!(nursery_utxo.coins_count(), forest_utxo.coins_count());
-        assert_eq!(nursery_utxo.next_out_num(), forest_utxo.next_out_num());
-        assert_eq!(nursery_utxo.spent_bitset(), forest_utxo.spent_bitset());
-        assert_eq!(nursery_utxo.nursery(), forest_utxo.nursery());
+        let combine = spend(
+            vec![(split_id, 1), (child_id, 0), (child_id, 2), (second, 0)],
+            &[4_000_000_000, 5_000_000_000],
+        );
+        let (_, nursery_rollback, forest_rollback) =
+            connect(&mut nursery_utxo, &mut forest_utxo, reward(), vec![combine]);
+        nursery_utxo.rollback_batch_block(nursery_rollback);
+        forest_utxo.rollback_batch_block(forest_rollback);
+        assert_eq!(nursery_utxo, nursery_before);
+        assert_eq!(forest_utxo, forest_before);
 
         nursery_utxo.disconnect_tip(super::DisconnectTip {
-            block_hash: blocks[100].header().hash(),
-            prev_hash: blocks[99].header().hash(),
+            block_hash: nursery_before.best_block(),
+            prev_hash: before_spends.best_block(),
         });
-        assert_eq!(nursery_utxo.height(), 100);
+        assert_eq!(nursery_utxo, before_spends);
     }
 }
