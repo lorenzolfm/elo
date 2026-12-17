@@ -534,6 +534,272 @@ fn apply_key(section: &mut Section, key: &str, value: TomlValue) -> Result<(), C
     }
 }
 
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    fn assert_canonical_uint(digits: &str) {
+        assert!(!digits.is_empty());
+        assert!(digits.bytes().all(|byte| byte.is_ascii_digit()));
+        assert!(!(digits.len() > 1 && digits.starts_with('0')));
+        let value: i64 = digits.parse().expect("parsed TOML uint must fit in i64");
+        assert!(value >= 0);
+    }
+
+    fn assert_no_nul(text: &str) {
+        assert!(!text.contains('\0'));
+    }
+
+    fn assert_section_invariants(section: &super::Section) {
+        if let Some(datadir) = &section.datadir {
+            assert_no_nul(datadir);
+        }
+        if let Some(nursery_bytes) = &section.nursery_bytes {
+            assert_canonical_uint(nursery_bytes);
+        }
+        if let Some(metrics) = &section.metrics {
+            assert_no_nul(metrics);
+        }
+        if let Some(rpc) = &section.rpc {
+            assert_no_nul(rpc);
+        }
+        if let Some(rpc_cookie) = &section.rpc_cookie {
+            assert_no_nul(rpc_cookie);
+        }
+        if let Some(assumevalid) = &section.assumevalid {
+            assert_no_nul(assumevalid);
+        }
+        if let Some(script_threads) = &section.script_threads {
+            assert_canonical_uint(script_threads);
+        }
+        if let Some(super::AsmapConfig::File(path)) = &section.asmap {
+            assert_no_nul(path);
+        }
+    }
+
+    fn push_escaped_string(out: &mut String, value: &str) {
+        use std::fmt::Write as _;
+        out.push('"');
+        for ch in value.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_ascii_control() => {
+                    let _ = write!(out, "\\u{:04x}", u32::from(c));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    fn push_section_toml(out: &mut String, header: Option<&str>, section: &super::Section) {
+        if let Some(name) = header {
+            out.push('[');
+            out.push_str(name);
+            out.push_str("]\n");
+        }
+        if let Some(datadir) = &section.datadir {
+            out.push_str("datadir = ");
+            push_escaped_string(out, datadir);
+            out.push('\n');
+        }
+        if let Some(blockfilterindex) = section.blockfilterindex {
+            out.push_str(if blockfilterindex {
+                "blockfilterindex = true\n"
+            } else {
+                "blockfilterindex = false\n"
+            });
+        }
+        if let Some(txindex) = section.txindex {
+            out.push_str(if txindex {
+                "txindex = true\n"
+            } else {
+                "txindex = false\n"
+            });
+        }
+        if let Some(nursery_bytes) = &section.nursery_bytes {
+            out.push_str("nursery-bytes = ");
+            out.push_str(nursery_bytes);
+            out.push('\n');
+        }
+        if let Some(metrics) = &section.metrics {
+            out.push_str("metrics = ");
+            push_escaped_string(out, metrics);
+            out.push('\n');
+        }
+        if let Some(rpc) = &section.rpc {
+            out.push_str("rpc = ");
+            push_escaped_string(out, rpc);
+            out.push('\n');
+        }
+        if let Some(rpc_cookie) = &section.rpc_cookie {
+            out.push_str("rpc-cookie = ");
+            push_escaped_string(out, rpc_cookie);
+            out.push('\n');
+        }
+        if let Some(assumevalid) = &section.assumevalid {
+            out.push_str("assumevalid = ");
+            push_escaped_string(out, assumevalid);
+            out.push('\n');
+        }
+        if let Some(v1) = section.v1 {
+            out.push_str(if v1 { "v1 = true\n" } else { "v1 = false\n" });
+        }
+        if let Some(script_threads) = &section.script_threads {
+            out.push_str("script-threads = ");
+            out.push_str(script_threads);
+            out.push('\n');
+        }
+        match &section.asmap {
+            Some(super::AsmapConfig::File(path)) => {
+                out.push_str("asmap = ");
+                push_escaped_string(out, path);
+                out.push('\n');
+            }
+            Some(super::AsmapConfig::Disabled) => out.push_str("no-asmap = true\n"),
+            Some(super::AsmapConfig::Embedded) => out.push_str("no-asmap = false\n"),
+            None => {}
+        }
+    }
+
+    fn serialize_canonical(config: &super::Config) -> String {
+        let mut out = String::new();
+        push_section_toml(&mut out, None, &config.global);
+        push_section_toml(&mut out, Some("main"), &config.main);
+        push_section_toml(&mut out, Some("testnet4"), &config.testnet4);
+        push_section_toml(&mut out, Some("signet"), &config.signet);
+        push_section_toml(&mut out, Some("regtest"), &config.regtest);
+        out
+    }
+
+    fn exercise(text: &str, path: &std::path::Path) {
+        let parsed = super::Config::parse(text, path);
+        if text.len() > super::MAX_CONFIG_BYTES {
+            assert_eq!(
+                parsed,
+                Err(super::ConfigError {
+                    path: path.to_path_buf(),
+                    line: None,
+                    kind: super::ConfigErrorKind::TooLarge,
+                })
+            );
+            return;
+        }
+        match parsed {
+            Ok(config) => {
+                assert_eq!(super::Config::parse(text, path), Ok(config.clone()));
+                assert_section_invariants(&config.global);
+                for (network, specific) in [
+                    (crate::chainparams::Network::Mainnet, &config.main),
+                    (crate::chainparams::Network::Testnet4, &config.testnet4),
+                    (crate::chainparams::Network::Signet, &config.signet),
+                    (crate::chainparams::Network::Regtest, &config.regtest),
+                ] {
+                    assert_section_invariants(specific);
+                    let resolved = config.for_network(network);
+                    assert_section_invariants(&resolved);
+                    assert_eq!(
+                        resolved.datadir,
+                        specific
+                            .datadir
+                            .clone()
+                            .or_else(|| config.global.datadir.clone())
+                    );
+                    assert_eq!(
+                        resolved.blockfilterindex,
+                        specific.blockfilterindex.or(config.global.blockfilterindex)
+                    );
+                    assert_eq!(resolved.txindex, specific.txindex.or(config.global.txindex));
+                    assert_eq!(
+                        resolved.nursery_bytes,
+                        specific
+                            .nursery_bytes
+                            .clone()
+                            .or_else(|| config.global.nursery_bytes.clone())
+                    );
+                    assert_eq!(
+                        resolved.metrics,
+                        specific
+                            .metrics
+                            .clone()
+                            .or_else(|| config.global.metrics.clone())
+                    );
+                    assert_eq!(
+                        resolved.rpc,
+                        specific.rpc.clone().or_else(|| config.global.rpc.clone())
+                    );
+                    assert_eq!(
+                        resolved.rpc_cookie,
+                        specific
+                            .rpc_cookie
+                            .clone()
+                            .or_else(|| config.global.rpc_cookie.clone())
+                    );
+                    assert_eq!(
+                        resolved.assumevalid,
+                        specific
+                            .assumevalid
+                            .clone()
+                            .or_else(|| config.global.assumevalid.clone())
+                    );
+                    assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
+                    assert_eq!(
+                        resolved.script_threads,
+                        specific
+                            .script_threads
+                            .clone()
+                            .or_else(|| config.global.script_threads.clone())
+                    );
+                    assert_eq!(
+                        resolved.asmap,
+                        specific
+                            .asmap
+                            .clone()
+                            .or_else(|| config.global.asmap.clone())
+                    );
+                }
+                let canonical = serialize_canonical(&config);
+                if canonical.len() <= super::MAX_CONFIG_BYTES {
+                    assert_eq!(super::Config::parse(&canonical, path), Ok(config));
+                }
+            }
+            Err(err) => {
+                assert_ne!(err.kind, super::ConfigErrorKind::TooLarge);
+                assert_ne!(err.kind, super::ConfigErrorKind::InvalidUtf8);
+                assert!(!err.to_string().is_empty());
+                if let Some(line) = err.line {
+                    assert!(line >= 1);
+                    assert!(line <= text.lines().count().max(1));
+                }
+            }
+        }
+    }
+
+    pub fn config_toml(data: &[u8]) {
+        let path = std::path::Path::new(super::DEFAULT_FILE_NAME);
+        let size_check = super::check_size(data.len(), path);
+        assert_eq!(size_check.is_err(), data.len() > super::MAX_CONFIG_BYTES);
+        match std::str::from_utf8(data) {
+            Ok(text) => exercise(text, path),
+            Err(_) => {
+                let err = super::ConfigError {
+                    path: path.to_path_buf(),
+                    line: None,
+                    kind: super::ConfigErrorKind::InvalidUtf8,
+                };
+                assert!(!err.to_string().is_empty());
+                let lossy = String::from_utf8_lossy(data);
+                exercise(&lossy, path);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES};
@@ -847,5 +1113,24 @@ script-threads = 2
             }))
         );
         std::fs::remove_file(&bad_utf8).unwrap();
+    }
+
+    #[cfg(fuzzing)]
+    #[test]
+    fn fuzz_corpus_replays_cleanly() {
+        let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz")
+            .join("corpus")
+            .join("config_toml");
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&corpus_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let seed = std::fs::read(&path).unwrap();
+                super::fuzz::config_toml(&seed);
+                count += 1;
+            }
+        }
+        assert!(count > 0);
     }
 }

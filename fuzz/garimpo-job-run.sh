@@ -7,6 +7,7 @@ readonly SHA256_HEX_LEN=64
 readonly LOG_TAIL_BYTES_MAX=1048576
 readonly CRASH_ARTIFACTS_MAX=4096
 readonly CORPUS_FILES_MAX=100000
+readonly MUTATION_DIFFS_MAX=100000
 readonly WAIT_INTERRUPTS_MAX=1024
 readonly HELPER_WAIT_POLLS_MAX=50
 readonly RUN_NONCE_BYTES=16
@@ -118,6 +119,10 @@ validate_fuzz_commit() {
   printf '%s' "${value,,}"
 }
 
+is_cargo_mutants_cmd() {
+  [ "$#" -ge 2 ] && { [ "$1" = "cargo" ] || [[ "$1" == */cargo ]]; } && [ "$2" = "mutants" ]
+}
+
 reject_fuzzer_override() {
   local LC_ALL=C
   local arg
@@ -129,6 +134,22 @@ reject_fuzzer_override() {
           die 64 "do not pass managed libFuzzer artifact or budget flags"
         fi
         die 64 "do not pass $arg; garimpo-job-run manages budget and artifact_prefix"
+        ;;
+    esac
+  done
+}
+
+reject_output_override() {
+  local LC_ALL=C
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) return 0 ;;
+      -o | -o* | --output | --output=*)
+        if [[ "$arg" =~ [[:cntrl:]] ]]; then
+          die 64 "do not pass managed cargo-mutants output flags"
+        fi
+        die 64 "do not pass $arg; garimpo-job-run manages --output"
         ;;
     esac
   done
@@ -371,6 +392,136 @@ merge_corpus() {
   rm --force -- "$list_file" "$hashes_file"
 }
 
+copy_mutation_outputs() {
+  local LC_ALL=C
+  local out_root="$1" report_dir="$2"
+  local src_dir="" diff_file rel_path rel_parent list_file entry_count=0 count=0 total_count=0
+  local -a pipe_rc
+  [ -d "$out_root" ] && [ ! -L "$out_root" ] ||
+    die 1 "internal invariant: invalid mutants out_root: $out_root"
+  [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
+    die 1 "internal invariant: invalid report_dir: $report_dir"
+  if [ -L "$out_root/mutants.out" ]; then
+    die 1 "refusing symlink mutation output directory: $out_root/mutants.out"
+  fi
+  if [ -d "$out_root/mutants.out" ] && [ -e "$out_root/mutants.out/outcomes.json" ]; then
+    src_dir="$out_root/mutants.out"
+  elif [ -e "$out_root/outcomes.json" ]; then
+    src_dir="$out_root"
+  elif [ -d "$out_root/mutants.out" ]; then
+    src_dir="$out_root/mutants.out"
+  else
+    src_dir="$out_root"
+  fi
+
+  if [ -L "$src_dir/mutants.json" ]; then
+    die 1 "refusing symlink mutation inventory: $src_dir/mutants.json"
+  fi
+  if [ -f "$src_dir/mutants.json" ]; then
+    atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json"
+  fi
+  if [ -L "$src_dir/diff" ]; then
+    die 1 "refusing symlink mutation diff directory: $src_dir/diff"
+  fi
+  if [ -d "$src_dir/diff" ]; then
+    list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
+    set +o errexit
+    find -P "$src_dir/diff" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
+      -o \( -type f -print0 \) |
+      head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
+      LC_ALL=C sort --zero-terminated > "$list_file"
+    pipe_rc=("${PIPESTATUS[@]}")
+    set -o errexit
+    if [ "${pipe_rc[1]}" -ne 0 ] || [ "${pipe_rc[2]}" -ne 0 ]; then
+      die 1 "failed to enumerate mutation diff files"
+    fi
+    entry_count="$(tr --complement --delete '\000' < "$list_file" | wc --bytes)"
+    entry_count="${entry_count//[[:space:]]/}"
+    [[ "$entry_count" =~ ^[0-9]+$ ]] ||
+      die 1 "internal invariant: invalid mutation diff count: $entry_count"
+    if [ "$entry_count" -gt "$MUTATION_DIFFS_MAX" ]; then
+      die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
+    fi
+    if [ "${pipe_rc[0]}" -ne 0 ]; then
+      die 1 "failed to enumerate mutation diff files (find exit ${pipe_rc[0]})"
+    fi
+    count=0
+    while IFS= read -r -d "" diff_file; do
+      count=$((count + 1))
+      total_count=$((total_count + 1))
+      if [ "$total_count" -gt "$MUTATION_DIFFS_MAX" ]; then
+        die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
+      fi
+      rel_path="${diff_file#"$src_dir"/}"
+      if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
+        [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+        die 1 "internal invariant: unsafe diff relative path: $rel_path"
+      fi
+      rel_parent="${rel_path%/*}"
+      if [ -n "$rel_parent" ] && [ "$rel_parent" != "$rel_path" ]; then
+        verify_no_symlink_ancestors "$report_dir" "$rel_parent"
+      fi
+      atomic_copy "$diff_file" "$report_dir/$rel_path"
+    done < "$list_file"
+    if [ "$count" -ne "$entry_count" ]; then
+      die 1 "internal invariant: diff copy count ($count) != listed ($entry_count)"
+    fi
+    rm --force -- "$list_file"
+  fi
+
+  list_file="$(mktemp "$run_tmp/top-diff-list.XXXXXX")"
+  set +o errexit
+  find -P "$src_dir" -maxdepth 1 -type f ! -name '.*' -name '*.diff' -print0 |
+    head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
+    LC_ALL=C sort --zero-terminated > "$list_file"
+  pipe_rc=("${PIPESTATUS[@]}")
+  set -o errexit
+  if [ "${pipe_rc[1]}" -ne 0 ] || [ "${pipe_rc[2]}" -ne 0 ]; then
+    die 1 "failed to enumerate top-level mutation diff files"
+  fi
+  entry_count="$(tr --complement --delete '\000' < "$list_file" | wc --bytes)"
+  entry_count="${entry_count//[[:space:]]/}"
+  [[ "$entry_count" =~ ^[0-9]+$ ]] ||
+    die 1 "internal invariant: invalid top-level diff count: $entry_count"
+  if [ "$((total_count + entry_count))" -gt "$MUTATION_DIFFS_MAX" ]; then
+    die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
+  fi
+  if [ "${pipe_rc[0]}" -ne 0 ]; then
+    die 1 "failed to enumerate top-level mutation diff files (find exit ${pipe_rc[0]})"
+  fi
+  count=0
+  while IFS= read -r -d "" diff_file; do
+    count=$((count + 1))
+    total_count=$((total_count + 1))
+    if [ "$total_count" -gt "$MUTATION_DIFFS_MAX" ]; then
+      die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
+    fi
+    rel_path="${diff_file#"$src_dir"/}"
+    if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
+      [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+      die 1 "internal invariant: unsafe top-level diff path: $rel_path"
+    fi
+    atomic_copy "$diff_file" "$report_dir/$rel_path"
+  done < "$list_file"
+  if [ "$count" -ne "$entry_count" ]; then
+    die 1 "internal invariant: top-level diff copy count ($count) != listed ($entry_count)"
+  fi
+  rm --force -- "$list_file"
+
+  if [ -L "$src_dir/missed.txt" ]; then
+    die 1 "refusing symlink mutation output: $src_dir/missed.txt"
+  fi
+  if [ -f "$src_dir/missed.txt" ]; then
+    atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt"
+  fi
+  if [ -L "$src_dir/outcomes.json" ]; then
+    die 1 "refusing symlink mutation output: $src_dir/outcomes.json"
+  fi
+  if [ -f "$src_dir/outcomes.json" ]; then
+    atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+  fi
+}
+
 if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
   shift
 fi
@@ -426,15 +577,30 @@ if [ -n "$seed_corpus_raw" ]; then
   fi
 fi
 
-if [ "$kind" != "fuzz" ]; then
-  die 64 "GARIMPO_KIND must be 'fuzz' (got '$kind')"
-fi
-if [ -z "$budget" ]; then
-  die 64 "GARIMPO_TIME_BUDGET_SECONDS is required for fuzz runs"
-fi
-validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
-commit="$(validate_fuzz_commit "$target" "$commit_raw")"
-reject_fuzzer_override "${@:2}"
+commit=""
+case "$kind" in
+  fuzz)
+    if [ -z "$budget" ]; then
+      die 64 "GARIMPO_TIME_BUDGET_SECONDS is required for fuzz runs"
+    fi
+    validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
+    commit="$(validate_fuzz_commit "$target" "$commit_raw")"
+    reject_fuzzer_override "${@:2}"
+    ;;
+  mutation)
+    if [ -n "$budget" ]; then
+      validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
+    fi
+    if is_cargo_mutants_cmd "$@"; then
+      reject_output_override "${@:3}"
+    else
+      reject_output_override "${@:2}"
+    fi
+    ;;
+  *)
+    die 64 "GARIMPO_KIND must be 'fuzz' or 'mutation' (got '$kind')"
+    ;;
+esac
 
 child_pid=""
 tee_pid=""
@@ -521,57 +687,106 @@ trap cleanup EXIT
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 
-binary="$1"
-shift
-corpus_dir="$data_dir/projects/$project/corpus/$target"
-crashes_dir="$data_dir/projects/$project/crashes/$run_id"
-verify_no_symlink_ancestors "$data_dir" "projects/$project/corpus/$target"
-verify_no_symlink_ancestors "$data_dir" "projects/$project/crashes/$run_id"
-mkdir --parents -- "$corpus_dir" "$crashes_dir"
-
 run_nonce="$(od --address-radix=none --format=x1 --read-bytes="$RUN_NONCE_BYTES" /dev/urandom |
   tr --delete ' \t\n')"
 [[ "$run_nonce" =~ ^[0-9a-f]{32}$ ]] || die 1 "internal invariant: invalid run nonce"
 
+if [ "$kind" = "fuzz" ]; then
+  binary="$1"
+  shift
+  corpus_dir="$data_dir/projects/$project/corpus/$target"
+  crashes_dir="$data_dir/projects/$project/crashes/$run_id"
+  verify_no_symlink_ancestors "$data_dir" "projects/$project/corpus/$target"
+  verify_no_symlink_ancestors "$data_dir" "projects/$project/crashes/$run_id"
+  mkdir --parents -- "$corpus_dir" "$crashes_dir"
+
+  run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"
+  cleanup_paths=("$run_tmp")
+  work_corpus="$run_tmp/corpus"
+  crash_tmp="$run_tmp/crashes"
+  mkdir --parents -- "$work_corpus" "$crash_tmp"
+
+  log_fifo="$run_tmp/fuzzer.fifo"
+  diag_fifo="$run_tmp/diag.fifo"
+  log_file="$run_tmp/fuzzer.log"
+  mkfifo "$log_fifo" "$diag_fifo"
+
+  fuzzer_args=("$work_corpus" "$corpus_dir")
+  if [ -n "$seed_corpus" ] && [ -d "$seed_corpus" ] && [ "$seed_corpus" != "$corpus_dir" ]; then
+    fuzzer_args+=("$seed_corpus")
+  fi
+  fuzzer_args+=(
+    "-max_total_time=$budget"
+    "-artifact_prefix=$crash_tmp/"
+    "$@"
+  )
+
+  if [ -n "$termination_signal" ]; then
+    if [ "$termination_signal" = "INT" ]; then
+      exit 130
+    fi
+    exit 143
+  fi
+
+  (
+    trap "" TERM INT
+    exec tail --bytes="$LOG_TAIL_BYTES_MAX" < "$diag_fifo" > "$log_file"
+  ) &
+  diag_pid=$!
+
+  (
+    trap "" TERM INT
+    exec tee -- "$diag_fifo" < "$log_fifo"
+  ) &
+  tee_pid=$!
+
+  if [ -n "$termination_signal" ]; then
+    if [ "$termination_signal" = "INT" ]; then
+      exit 130
+    fi
+    exit 143
+  fi
+
+  env --default-signal=INT -- "${BASH:-bash}" -c 'exec -- "$@"' _ \
+    "$binary" "${fuzzer_args[@]}" > "$log_fifo" 2>&1 &
+  child_pid=$!
+  if [ -n "$termination_signal" ] && [ "$signal_forwarded" -eq 0 ]; then
+    signal_forwarded=1
+    kill "-$termination_signal" "$child_pid" 2>/dev/null || true
+  fi
+
+  wait_for_child "$child_pid"
+  child_pid=""
+
+  wait_for_helper "$tee_pid"
+  tee_pid=""
+  wait_for_helper "$diag_pid"
+  diag_pid=""
+
+  harvest_crashes "$crash_tmp" "$crashes_dir" "$log_file"
+  merge_corpus "$work_corpus" "$corpus_dir"
+
+  exit "$child_exit"
+fi
+
+report_dir="$data_dir/projects/$project/reports/$run_id"
+verify_no_symlink_ancestors "$data_dir" "projects/$project/reports/$run_id"
+mkdir --parents -- "$report_dir"
+
 run_tmp="$(mktemp --directory "$tmp_root/garimpo-run.XXXXXX")"
 cleanup_paths=("$run_tmp")
-work_corpus="$run_tmp/corpus"
-crash_tmp="$run_tmp/crashes"
-mkdir --parents -- "$work_corpus" "$crash_tmp"
+mutants_out="$run_tmp/mutants-out"
+mkdir --parents -- "$mutants_out"
 
-log_fifo="$run_tmp/fuzzer.fifo"
-diag_fifo="$run_tmp/diag.fifo"
-log_file="$run_tmp/fuzzer.log"
-mkfifo "$log_fifo" "$diag_fifo"
-
-fuzzer_args=("$work_corpus" "$corpus_dir")
-if [ -n "$seed_corpus" ] && [ -d "$seed_corpus" ] && [ "$seed_corpus" != "$corpus_dir" ]; then
-  fuzzer_args+=("$seed_corpus")
+if is_cargo_mutants_cmd "$@"; then
+  cargo_bin="$1"
+  shift 2
+  mutation_cmd=("$cargo_bin" mutants --output "$mutants_out" "$@")
+else
+  mutation_bin="$1"
+  shift
+  mutation_cmd=("$mutation_bin" --output "$mutants_out" "$@")
 fi
-fuzzer_args+=(
-  "-max_total_time=$budget"
-  "-artifact_prefix=$crash_tmp/"
-  "$@"
-)
-
-if [ -n "$termination_signal" ]; then
-  if [ "$termination_signal" = "INT" ]; then
-    exit 130
-  fi
-  exit 143
-fi
-
-(
-  trap "" TERM INT
-  exec tail --bytes="$LOG_TAIL_BYTES_MAX" < "$diag_fifo" > "$log_file"
-) &
-diag_pid=$!
-
-(
-  trap "" TERM INT
-  exec tee -- "$diag_fifo" < "$log_fifo"
-) &
-tee_pid=$!
 
 if [ -n "$termination_signal" ]; then
   if [ "$termination_signal" = "INT" ]; then
@@ -581,7 +796,7 @@ if [ -n "$termination_signal" ]; then
 fi
 
 env --default-signal=INT -- "${BASH:-bash}" -c 'exec -- "$@"' _ \
-  "$binary" "${fuzzer_args[@]}" > "$log_fifo" 2>&1 &
+  "${mutation_cmd[@]}" &
 child_pid=$!
 if [ -n "$termination_signal" ] && [ "$signal_forwarded" -eq 0 ]; then
   signal_forwarded=1
@@ -591,12 +806,12 @@ fi
 wait_for_child "$child_pid"
 child_pid=""
 
-wait_for_helper "$tee_pid"
-tee_pid=""
-wait_for_helper "$diag_pid"
-diag_pid=""
-
-harvest_crashes "$crash_tmp" "$crashes_dir" "$log_file"
-merge_corpus "$work_corpus" "$corpus_dir"
+copy_mutation_outputs "$mutants_out" "$report_dir"
+if [ "$termination_signal" = "INT" ]; then
+  exit 130
+fi
+if [ -n "$termination_signal" ]; then
+  exit 143
+fi
 
 exit "$child_exit"

@@ -362,6 +362,98 @@
               fi
               exit 2
             '';
+            mockMutants = pkgs.writeShellScript "mock-mutants" ''
+              set -euo pipefail
+              out_dir=""
+              expect_output=0
+              past_dd=0
+              args_seen=""
+              for arg in "$@"; do
+                if [ "$past_dd" -eq 1 ]; then
+                  args_seen="''${args_seen} ''${arg}"
+                  continue
+                fi
+                if [ "$expect_output" -eq 1 ]; then
+                  out_dir="$arg"
+                  expect_output=0
+                  continue
+                fi
+                case "$arg" in
+                  --) past_dd=1; args_seen="''${args_seen} --" ;;
+                  --output) expect_output=1 ;;
+                  --output=*) out_dir="''${arg#--output=}" ;;
+                  *) args_seen="''${args_seen} ''${arg}" ;;
+                esac
+              done
+              [ -n "$out_dir" ]
+              if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
+                printf 'out=%s\nargs=%s\n' "$out_dir" "$args_seen" > "$MOCK_ARGS_LOG"
+              fi
+              case "''${MOCK_MODE:-nested}" in
+                nested)
+                  mkdir --parents "$out_dir/mutants.out/diff"
+                  printf '[{}]\n' > "$out_dir/mutants.out/mutants.json"
+                  printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+                    > "$out_dir/mutants.out/outcomes.json"
+                  printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
+                    > "$out_dir/mutants.out/diff/0001.diff"
+                  printf 'src/lib.rs:10: missed\n' > "$out_dir/mutants.out/missed.txt"
+                  exit 2
+                  ;;
+                flat)
+                  mkdir --parents "$out_dir/diff"
+                  printf '{"outcomes":[]}\n' > "$out_dir/outcomes.json"
+                  printf -- '--- flat\n' > "$out_dir/diff/0002.diff"
+                  printf -- '--- top\n' > "$out_dir/top.diff"
+                  printf -- '--- hidden\n' > "$out_dir/.hidden.diff"
+                  exit 0
+                  ;;
+                symlink)
+                  mkdir --parents "$out_dir/mutants.out"
+                  ln --symbolic "$MOCK_SYMLINK_TARGET" "$out_dir/mutants.out/outcomes.json"
+                  exit 0
+                  ;;
+                sigterm)
+                  on_term() {
+                    mkdir --parents "$out_dir/mutants.out"
+                    printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+                      > "$out_dir/mutants.out/outcomes.json"
+                    exit 143
+                  }
+                  trap on_term TERM
+                  printf 'ready\n' > "$MOCK_READY_FILE"
+                  for _ in $(seq 1 300); do
+                    sleep 0.1
+                  done
+                  exit 1
+                  ;;
+                sigint)
+                  on_int() {
+                    mkdir --parents "$out_dir/mutants.out"
+                    printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+                      > "$out_dir/mutants.out/outcomes.json"
+                    exit 130
+                  }
+                  trap on_int INT
+                  printf 'ready\n' > "$MOCK_READY_FILE"
+                  for _ in $(seq 1 300); do
+                    sleep 0.1
+                  done
+                  exit 1
+                  ;;
+                *)
+                  exit 99
+                  ;;
+              esac
+            '';
+            mockCargo = pkgs.writeShellScriptBin "cargo" ''
+              set -euo pipefail
+              if [ "$1" != "mutants" ]; then
+                exit 98
+              fi
+              shift
+              exec ${mockMutants} "$@"
+            '';
           in
             pkgs.runCommand "elo-garimpo" {
               nativeBuildInputs = [pkgs.coreutils pkgs.findutils pkgs.python3 garimpoJobRun fuzzEntrypoint];
@@ -376,7 +468,7 @@
               with open(garimpo_path, "rb") as f:
                   garimpo = tomllib.load(f)
 
-              expected_top = {"project", "triggers", "fuzz_targets"}
+              expected_top = {"project", "triggers", "fuzz_targets", "mutation_targets"}
               assert set(garimpo) == expected_top, f"unexpected top-level keys in garimpo.toml: {sorted(garimpo)}"
 
               project = garimpo["project"]
@@ -433,6 +525,65 @@
                   assert type(entry["memory_mib"]) is int and entry["memory_mib"] == 1024, name
                   assert type(entry["idle_eligible"]) is bool, name
                   assert type(entry["stop_on_crash"]) is bool, name
+
+              mutation_targets = garimpo["mutation_targets"]
+              assert mutation_targets, "garimpo.toml defines no mutation_targets"
+              mutation_names = [entry["name"] for entry in mutation_targets]
+              assert len(mutation_names) == len(set(mutation_names)), "duplicate mutation targets in garimpo.toml"
+              assert not (set(garimpo_names) & set(mutation_names)), "overlapping fuzz and mutation target names"
+
+              expected_mutation = {
+                  "name",
+                  "image",
+                  "nix_flake_attr",
+                  "tool",
+                  "package",
+                  "scope",
+                  "default_duration_seconds",
+                  "default_overrun_policy",
+                  "cpu_millicores",
+                  "memory_mib",
+              }
+              forbidden_scope = {
+                  "-o",
+                  "--output",
+                  "-i",
+                  "--in-place",
+                  "-d",
+                  "--dir",
+                  "-t",
+                  "--timeout",
+                  "--minimum-test-timeout",
+                  "--timeout-multiplier",
+                  "--build-timeout",
+                  "--cargo-arg",
+                  "--cargo-test-arg",
+                  "-C",
+                  "--manifest-path",
+                  "--config",
+                  "--no-config",
+                  "--test-tool",
+                  "--baseline",
+              }
+              for entry in mutation_targets:
+                  assert set(entry) == expected_mutation, f"unexpected keys on mutation target {entry.get('name')}: {sorted(entry)}"
+                  name = entry["name"]
+                  assert name == "elo-mutants", name
+                  assert entry["image"] == "ghcr.io/lorenzolfm/elo-mutants:main", name
+                  assert entry["nix_flake_attr"] == "elo-mutants-image", name
+                  assert entry["tool"] == "cargo_mutants", name
+                  assert entry["package"] == "elo", name
+                  scope = entry["scope"]
+                  assert type(scope) is list and 1 <= len(scope) <= 64, name
+                  for arg in scope:
+                      assert type(arg) is str and arg.strip() and len(arg) <= 256, (name, arg)
+                      flag = arg.split("=", 1)[0]
+                      assert flag not in forbidden_scope, (name, arg)
+                      assert not arg.startswith(("-o", "-C", "-t")), (name, arg)
+                  assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
+                  assert entry["default_overrun_policy"] in {"kill_at_end", "allow_overrun", "push_next"}, name
+                  assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
+                  assert type(entry["memory_mib"]) is int and 64 <= entry["memory_mib"] <= 16384, name
               PY
 
               root="$(mktemp --directory)"
@@ -617,6 +768,130 @@
               GARIMPO_TIME_BUDGET_SECONDS="5" \
                 garimpo-job-run ${mockFuzz} -max_total_time=1 >/dev/null 2>&1 || override_status=$?
               test "$override_status" -eq 64
+
+              mut_status=0
+              mut_args_log="$root/mut-args.log"
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-1" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="main" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="nested" \
+              MOCK_ARGS_LOG="$mut_args_log" \
+                garimpo-job-run ${mockCargo}/bin/cargo mutants --package elo --jobs 2 || mut_status=$?
+              test "$mut_status" -eq 2
+              test -f "$data/projects/elo/reports/mut-1/mutants.json"
+              test -f "$data/projects/elo/reports/mut-1/outcomes.json"
+              test -f "$data/projects/elo/reports/mut-1/missed.txt"
+              test -f "$data/projects/elo/reports/mut-1/diff/0001.diff"
+
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-flat" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="flat" \
+                garimpo-job-run ${mockMutants} -- --output /ignored-after-dd
+              test -f "$data/projects/elo/reports/mut-flat/outcomes.json"
+              test -f "$data/projects/elo/reports/mut-flat/diff/0002.diff"
+              test -f "$data/projects/elo/reports/mut-flat/top.diff"
+              test ! -e "$data/projects/elo/reports/mut-flat/.hidden.diff"
+
+              mut_ready="$root/mut-term-ready"
+              mut_term_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-term" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="sigterm" \
+              MOCK_READY_FILE="$mut_ready" \
+                garimpo-job-run ${mockMutants} &
+              mut_term_pid=$!
+              for _ in $(seq 1 100); do
+                test -f "$mut_ready" && break
+                sleep 0.05
+              done
+              test -f "$mut_ready"
+              kill -TERM "$mut_term_pid"
+              wait "$mut_term_pid" || mut_term_status=$?
+              test "$mut_term_status" -eq 143
+              test -f "$data/projects/elo/reports/mut-term/outcomes.json"
+
+              mut_int_ready="$root/mut-int-ready"
+              mut_int_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-int" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="sigint" \
+              MOCK_READY_FILE="$mut_int_ready" \
+                env --default-signal=INT -- garimpo-job-run ${mockMutants} &
+              mut_int_pid=$!
+              for _ in $(seq 1 100); do
+                test -f "$mut_int_ready" && break
+                sleep 0.05
+              done
+              test -f "$mut_int_ready"
+              kill -INT "$mut_int_pid"
+              wait "$mut_int_pid" || mut_int_status=$?
+              test "$mut_int_status" -eq 130
+              test -f "$data/projects/elo/reports/mut-int/outcomes.json"
+
+              mut_symlink_status=0
+              printf 'secret' > "$root/secret-file"
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-sym" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="symlink" \
+              MOCK_SYMLINK_TARGET="$root/secret-file" \
+                garimpo-job-run ${mockMutants} >/dev/null 2>&1 || mut_symlink_status=$?
+              test "$mut_symlink_status" -eq 1
+              test ! -e "$data/projects/elo/reports/mut-sym/outcomes.json"
+
+              mut_override_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$bad_data" \
+                garimpo-job-run ${mockCargo}/bin/cargo mutants --output /tmp/other >/dev/null 2>&1 || mut_override_status=$?
+              test "$mut_override_status" -eq 64
+              mut_short_override_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$bad_data" \
+                garimpo-job-run ${mockMutants} -o /tmp/other >/dev/null 2>&1 || mut_short_override_status=$?
+              test "$mut_short_override_status" -eq 64
+              bad_kind_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="unknown" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$bad_data" \
+                garimpo-job-run ${mockMutants} >/dev/null 2>&1 || bad_kind_status=$?
+              test "$bad_kind_status" -eq 64
               test "$(find "$bad_data" -mindepth 1 | wc --lines)" -eq 0
 
               touch "$out"
@@ -725,6 +1000,7 @@
               "$target" -help=1 2>&1 | tail --lines=1
             done
             test -x "$out/targets/compact_size"
+            test -x "$out/targets/config_toml"
             test -x "$out/targets/machines"
           '';
 
@@ -767,6 +1043,86 @@
           };
         };
 
+        mutantsRust = pkgs.rust-bin.stable.${toolchainFile.toolchain.channel}.minimal;
+
+        mutantsTools = [
+          garimpoJobRun
+          mutantsRust
+          pkgs.cargo-mutants
+          pkgs.cargo-nextest
+          pkgs.stdenv.cc
+          pkgs.coreutils
+          pkgs.bash
+          pkgs.procps
+        ];
+
+        mutantsVendor = craneLib.vendorCargoDeps {inherit src;};
+
+        mutantsSrc = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./.cargo/mutants.toml
+            ./.config/nextest.toml
+            ./Cargo.toml
+            ./Cargo.lock
+            ./build.rs
+            ./README.md
+            ./src
+            ./tests
+            ./data/ip_asn.dat
+            ./site/index.html
+            ./fuzz/Cargo.toml
+            ./fuzz/corpus
+          ];
+        };
+
+        mutantsWorkspace =
+          pkgs.runCommand "elo-mutants-workspace" {
+            nativeBuildInputs = mutantsTools;
+          } ''
+            mkdir --parents "$out/workspace"
+            cd "$out/workspace"
+            cp --recursive --no-preserve=mode ${mutantsSrc}/. .
+            cp ${mutantsVendor}/config.toml .cargo/config.toml
+            export HOME="$TMPDIR" CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$TMPDIR/target"
+            cargo metadata --offline --locked --format-version 1 > /dev/null
+            cargo mutants --package elo --list > "$TMPDIR/mutants"
+            test -s "$TMPDIR/mutants"
+          '';
+
+        elo-mutants-image = pkgs.dockerTools.buildLayeredImage {
+          name = "elo-mutants";
+          tag = "local";
+          contents = [
+            pkgs.dockerTools.binSh
+            pkgs.dockerTools.fakeNss
+          ];
+          extraCommands = ''
+            cp --recursive --no-preserve=mode ${mutantsWorkspace}/workspace workspace
+            mkdir --parents data tmp
+            chmod 1777 tmp
+          '';
+          config = {
+            Entrypoint = ["${pkgs.lib.getExe garimpoJobRun}"];
+            WorkingDir = "/workspace";
+            User = "65532:65532";
+            Env = [
+              "PATH=${pkgs.lib.makeBinPath mutantsTools}"
+              "CARGO_NET_OFFLINE=true"
+              "CARGO_PROFILE_TEST_DEBUG=0"
+              "CARGO_INCREMENTAL=0"
+              "BITCOIND=${bitcoind}"
+              "BITCOIN_CLI=${bitcoinCli}"
+              "NEXTEST_TEST_THREADS=4"
+              "RUST_BACKTRACE=1"
+            ];
+            Labels = {
+              "org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
+              "org.opencontainers.image.revision" = inputs.self.rev or "dirty";
+            };
+          };
+        };
+
         prGates =
           portableGates
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -781,7 +1137,7 @@
         checks =
           prGates
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-            inherit elo-fuzz elo-fuzz-image;
+            inherit elo-fuzz elo-fuzz-image elo-mutants-image;
             elo-site = pkgs.callPackage ./ci/site.nix {};
           };
 
@@ -792,7 +1148,7 @@
             inherit elo-fuzz;
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-fuzz-image;
+            inherit elo-fuzz-image elo-mutants-image;
           };
 
         apps.default = {
