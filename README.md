@@ -471,6 +471,14 @@ image (using `:main`, `:sha-<commit>`, or `@sha256:<digest>`):
 gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo
 ```
 
+The static site deploy workflow also pushes `docker.io/lorenzolfm/elo-site:<commit>` tags (not
+`:main`) with a signed GitHub build provenance attestation. To verify a published site image
+(using `:<commit>` or `@sha256:<digest>`):
+
+```sh
+gh attestation verify oci://docker.io/lorenzolfm/elo-site:<commit> --repo lorenzolfm/elo
+```
+
 ## Fuzz
 
 Each target in `fuzz/fuzz_targets/` calls a function that only a build with
