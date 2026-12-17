@@ -345,20 +345,21 @@ async fn run_opened(
     started: std::time::Instant,
     open_started: std::time::Instant,
 ) -> Result<Stopped, RunFailure> {
-    let (mut index_runner, indexes) = match &options.storage {
-        Some(storage) if storage.blockfilterindex || storage.txindex => {
-            let (runner, heights) = elo::index::IndexRunner::open_handle_with_heights(
-                chain.clone(),
-                elo::index::IndexConfig {
-                    blockfilterindex: storage.blockfilterindex,
-                    txindex: storage.txindex,
-                },
-            )
-            .await
-            .map_err(RunFailure::index)?;
-            (Some(runner), heights)
-        }
-        _ => (None, elo::index::IndexHeights::default()),
+    let index_config = match &options.storage {
+        Some(storage) => elo::index::IndexConfig {
+            blockfilterindex: storage.blockfilterindex,
+            txindex: storage.txindex,
+        },
+        None => elo::index::IndexConfig::default(),
+    };
+    let (mut index_runner, indexes) = if index_config.blockfilterindex || index_config.txindex {
+        let (runner, heights) =
+            elo::index::IndexRunner::open_handle_with_heights(chain.clone(), index_config)
+                .await
+                .map_err(RunFailure::index)?;
+        (Some(runner), heights)
+    } else {
+        (None, elo::index::IndexHeights::default())
     };
     let snapshot = chain.snapshot();
     log(&elo::logging::Event::Ready {
@@ -452,7 +453,12 @@ async fn run_opened(
             .map_err(|error| {
                 RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.cookie.display()))
             })?;
-            Some((server, rpc_listener, address, &rpc_options.cookie))
+            Some((
+                server.with_indexes(index_config),
+                rpc_listener,
+                address,
+                &rpc_options.cookie,
+            ))
         }
     };
     let listener = match metrics_listener {
@@ -472,7 +478,7 @@ async fn run_opened(
             Some((server, rpc_listener))
         }
     };
-    let metrics = elo::metrics::Metrics::from_handle(&chain);
+    let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,

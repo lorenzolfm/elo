@@ -387,6 +387,19 @@ impl Witness {
         Some(item)
     }
 
+    pub(crate) fn items(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let (count, mut input) = match &self.0 {
+            WitnessStack::Empty => (0, &[][..]),
+            WitnessStack::NonEmpty { count, bytes } => (count.get(), bytes.as_slice()),
+        };
+        assert!(count <= input.len());
+        (0..count).map(move |index| {
+            let item = crate::serialize::read_bytes(&mut input).expect("validated witness stack");
+            assert_eq!(input.is_empty(), index + 1 == count);
+            item
+        })
+    }
+
     pub(crate) fn encoded_size(&self) -> usize {
         self.0.encoded_size()
     }
@@ -1225,7 +1238,6 @@ impl Transaction {
         })
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }
@@ -1264,7 +1276,6 @@ impl Transaction {
         bitcoin_hashes::sha256d::Hash::from_engine(engine)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
         self.wtxid_if_witness().unwrap_or_else(|| self.txid())
     }
@@ -1348,6 +1359,15 @@ impl Transaction {
         assert!(size >= base);
         assert!(size >= Transaction::SIZE_MIN);
         size
+    }
+
+    pub(crate) fn weight(&self) -> usize {
+        let base = self.size_without_witness();
+        let witness = self.witness_bytes();
+        let weight = base * WITNESS_SCALE_FACTOR + witness;
+        assert!(weight >= base + witness);
+        assert!(weight <= (base + witness) * WITNESS_SCALE_FACTOR);
+        weight
     }
 
     pub(crate) fn has_witness(&self) -> bool {

@@ -310,6 +310,9 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
 | `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
+| `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
+| `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
+| `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_peer_transport` | gauge | 1 for `version="v2"` if any peer uses v2, `version="v1"` if all connected peers use v1, or `version="none"` if disconnected. Other versions read 0 |
 | `elo_peer_v2_fallbacks_total` | counter | Plaintext v1 retries after a BIP324 v2 handshake, including failed retries |
@@ -408,16 +411,28 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |
 | `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
 | `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
+| `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
 | `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
+| `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
 | `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
 | `Control` | `stop` | Request a graceful shutdown of elo. |
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
+| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw confirmed transaction data as hex (verbosity 0) or a JSON object (verbosity 1). Requires --txindex or blockhash. |
+
+`getindexinfo` accepts `txindex` or `basic block filter index`. An empty name returns all
+enabled indexes. The transaction index reports the lower of its `txpos` and `txid` heights.
+During a reorganization, an index whose tip has left the active chain reports height 0
+and `synced: false` until it rewinds to an active block.
+
+`getrawtransaction` excludes the genesis coinbase. With a block hash, it searches the
+specified connected block even when `--txindex` is disabled. Verbose results include
+`in_active_chain` only when a block hash was supplied.
 
 ## Build
 

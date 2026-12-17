@@ -12,12 +12,35 @@ impl Number {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HexArray(String);
+
+fn append_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    let (pairs, remainder) = out[start..].as_chunks_mut::<2>();
+    assert!(remainder.is_empty());
+    assert_eq!(pairs.len(), bytes.len());
+    for (&byte, pair) in bytes.iter().zip(pairs) {
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 0x0f)];
+    }
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    append_hex(&mut out, bytes);
+    String::from_utf8(out).expect("hexadecimal digits are ASCII")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Null,
     Bool(bool),
     Number(Number),
     String(String),
     Array(Vec<Value>),
+    HexArray(HexArray),
     Object(Vec<(String, Value)>),
 }
 
@@ -31,7 +54,11 @@ impl Drop for Value {
                     stack.push(value);
                 }
             }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => return,
+            Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::HexArray(_) => return,
         }
         while let Some(mut value) = stack.pop() {
             match &mut value {
@@ -41,7 +68,11 @@ impl Drop for Value {
                         stack.push(child);
                     }
                 }
-                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::HexArray(_) => {}
             }
         }
     }
@@ -112,6 +143,23 @@ pub(crate) enum ParseError {
 }
 
 impl Value {
+    pub(crate) fn hex_array<'a>(items: impl ExactSizeIterator<Item = &'a [u8]>) -> Value {
+        let mut out = Vec::with_capacity(2 + items.len() * 3);
+        out.push(b'[');
+        for (index, bytes) in items.enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            append_hex(&mut out, bytes);
+            out.push(b'"');
+        }
+        out.push(b']');
+        Value::HexArray(HexArray(
+            String::from_utf8(out).expect("hex array is ASCII"),
+        ))
+    }
+
     pub(crate) fn integer(value: i64) -> Value {
         Value::Number(Number(value.to_string()))
     }
@@ -123,6 +171,20 @@ impl Value {
     pub(crate) fn float(value: f64) -> Value {
         assert!(value.is_finite(), "{value}");
         Value::Number(Number(value.to_string()))
+    }
+
+    pub(crate) fn btc_amount(satoshis: i64) -> Value {
+        let negative = satoshis < 0;
+        let magnitude = satoshis.unsigned_abs();
+        let coin = crate::transaction::COIN.unsigned_abs();
+        let whole = magnitude / coin;
+        let frac = magnitude % coin;
+        let text = if negative {
+            format!("-{whole}.{frac:08}")
+        } else {
+            format!("{whole}.{frac:08}")
+        };
+        Value::Number(Number(text))
     }
 
     pub(crate) fn is_null(&self) -> bool {
@@ -173,6 +235,7 @@ impl Value {
                     Value::Bool(false) => out.write_str("false")?,
                     Value::Number(number) => out.write_str(number.as_str())?,
                     Value::String(text) => write_escaped_string(text, out)?,
+                    Value::HexArray(array) => out.write_str(&array.0)?,
                     Value::Array(items) => {
                         out.write_char('[')?;
                         stack.push(WriteFrame::Array { items, next: 0 });
@@ -567,6 +630,25 @@ mod tests {
     );
 
     const PASS3: &str = "{\n    \"JSON Test Pattern pass3\": {\n        \"The outermost value\": \"must be an object or array.\",\n        \"In this test\": \"It is an object.\"\n    }\n}\n";
+
+    #[test]
+    fn hex_arrays_preserve_empty_items_and_respect_the_writer_limit() {
+        let items = [&[][..], &[0, 0xab, 0xff], &[]];
+        let value = super::Value::hex_array(items.into_iter());
+        let expected = r#"["","00abff",""]"#;
+        assert_eq!(value.to_json(), expected);
+        assert_eq!(
+            super::parse(expected.as_bytes()).unwrap().to_json(),
+            expected
+        );
+        let mut writer = super::Writer::new(expected.len() - 1);
+        assert!(value.write_to(&mut writer).is_err());
+        assert!(writer.as_str().is_empty());
+        let mut writer = super::Writer::new(expected.len());
+        value.write_to(&mut writer).unwrap();
+        assert_eq!(writer.as_str(), expected);
+        assert_eq!(super::Value::hex_array(std::iter::empty()).to_json(), "[]");
+    }
 
     #[test]
     fn valid_vectors_parse() {
