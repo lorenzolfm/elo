@@ -176,11 +176,18 @@ enum AsmapOption {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct ConfigFile {
+    path: std::path::PathBuf,
+    source: elo::logging::ConfigSource,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Options {
     network: elo::chainparams::Network,
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
     storage: Option<StorageOptions>,
+    config: Option<ConfigFile>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
@@ -203,7 +210,24 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
     };
-    let (chain, mut index_runner) = match &options.storage {
+    if let Err(error) = log(&elo::logging::Event::Start {
+        version: env!("CARGO_PKG_VERSION"),
+        network: options.network,
+        transport: options.transport,
+        script_threads: options.script_threads,
+        datadir: options
+            .storage
+            .as_ref()
+            .map(|storage| storage.datadir.as_path()),
+        config: options
+            .config
+            .as_ref()
+            .map(|config| (config.path.as_path(), config.source)),
+    }) {
+        return exit_stdout(error);
+    }
+    let open_started = std::time::Instant::now();
+    let (chain, mut index_runner, indexes) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let chain = match signals
@@ -229,27 +253,36 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
                 Err(signal) => return stop(signal),
             };
-            let runner = if storage.blockfilterindex || storage.txindex {
-                match elo::index::IndexRunner::open(
+            if storage.blockfilterindex || storage.txindex {
+                match elo::index::IndexRunner::open_with_heights(
                     chain.view(),
                     elo::index::IndexConfig {
                         blockfilterindex: storage.blockfilterindex,
                         txindex: storage.txindex,
                     },
                 ) {
-                    Ok(runner) => Some(runner),
+                    Ok((runner, heights)) => (chain, Some(runner), heights),
                     Err(error) => return exit(&format_args!("index: {error}")),
                 }
             } else {
-                None
-            };
-            (chain, runner)
+                (chain, None, elo::index::IndexHeights::default())
+            }
         }
         None => (
             elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
             None,
+            elo::index::IndexHeights::default(),
         ),
     };
+    if let Err(error) = log(&elo::logging::Event::Ready {
+        headers: chain.tip().height(),
+        blocks: chain.connected_height(),
+        hash: chain.best_block_hash(),
+        elapsed: open_started.elapsed(),
+        indexes,
+    }) {
+        return exit_stdout(error);
+    }
     if let Some((map, source)) = &asmap
         && let Err(error) = log(&elo::logging::Event::Asmap {
             source: *source,
@@ -1348,11 +1381,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
     };
     let loaded = match (conf, &datadir) {
-        (Some(ConfOption::File(path)), _) => elo::config::load_required(&path).map(Some),
+        (Some(ConfOption::File(path)), _) => elo::config::load_required(&path)
+            .map(|config| Some((config, elo::logging::ConfigSource::Cli))),
         (Some(ConfOption::Disabled), _) => Ok(None),
         (None, Some(dir)) => {
             let path = dir.join(elo::config::DEFAULT_FILE_NAME);
             elo::config::load_optional(&path)
+                .map(|file| file.map(|config| (config, elo::logging::ConfigSource::Auto)))
         }
         (None, None) => Ok(None),
     }
@@ -1368,7 +1403,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
     let mut config_peers = None;
-    if let Some(config) = &loaded {
+    if let Some((config, _)) = &loaded {
         let section = config.for_network(network);
         let source = |line| OptionSource::Config(config, line);
         datadir = datadir.or_else(|| {
@@ -1456,7 +1491,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     (network.cookie_path(&storage.datadir), *source, "datadir")
                 }
             };
-            if let Some(config) = &loaded
+            if let Some((config, _)) = &loaded
                 && cookie_overwrites_config(&config.path, &cookie)?
             {
                 return Err(source.error(
@@ -1507,6 +1542,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             }
         },
     };
+    let config = loaded.map(|(config, source)| ConfigFile {
+        path: config.path,
+        source,
+    });
     let transport = match force_v1 {
         Some(true) => elo::net::Transport::V1Only,
         Some(false) | None => elo::net::Transport::V2FallbackV1,
@@ -1522,6 +1561,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         peers,
         transport,
         storage,
+        config,
         metrics,
         rpc,
         assume_valid,
@@ -3388,6 +3428,7 @@ no-asmap = true
         let without_file = parse_options(&["--datadir", dir_str, "mainnet"]).unwrap();
         assert_eq!(without_file.transport, elo::net::Transport::V2FallbackV1);
         assert_eq!(without_file.metrics, None);
+        assert_eq!(without_file.config, None);
 
         std::fs::write(dir.join("elo.toml"), "v1 = true\nmetrics = 9095\n").unwrap();
         let with_file = parse_options(&["--datadir", dir_str, "mainnet"]).unwrap();
@@ -3395,6 +3436,13 @@ no-asmap = true
         assert_eq!(
             with_file.metrics,
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9095)))
+        );
+        assert_eq!(
+            with_file.config,
+            Some(super::ConfigFile {
+                path: dir.join("elo.toml"),
+                source: elo::logging::ConfigSource::Auto,
+            })
         );
 
         let explicit = dir.join("custom.toml");
@@ -3411,6 +3459,13 @@ no-asmap = true
         assert_eq!(
             with_explicit.metrics,
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9099)))
+        );
+        assert_eq!(
+            with_explicit.config,
+            Some(super::ConfigFile {
+                path: explicit,
+                source: elo::logging::ConfigSource::Cli,
+            })
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
