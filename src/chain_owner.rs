@@ -205,7 +205,9 @@ enum ChainCommand {
     },
     OpenIndexes {
         config: crate::index::IndexConfig,
-        reply: tokio::sync::oneshot::Sender<Result<(), crate::index::IndexError>>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::index::IndexHeights, crate::index::IndexError>,
+        >,
     },
     StepIndexes {
         batch_max: usize,
@@ -623,7 +625,7 @@ impl ChainHandle {
     pub(crate) async fn open_indexes(
         &self,
         config: crate::index::IndexConfig,
-    ) -> Result<Result<(), crate::index::IndexError>, ChainCallError> {
+    ) -> Result<Result<crate::index::IndexHeights, crate::index::IndexError>, ChainCallError> {
         self.call(|reply| ChainCommand::OpenIndexes { config, reply })
             .await
     }
@@ -1013,20 +1015,12 @@ fn owner_loop(
                 let _ = reply.send(inner.read_block_filter(height));
             }
             ChainCommand::OpenIndexes { config, reply } => {
-                let result = match inner.with_store(|store| {
-                    let mut list: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
-                    if config.blockfilterindex {
-                        list.push(Box::new(crate::index::BlockFilterConsumer::open(store)));
-                    }
-                    if config.txindex {
-                        list.push(Box::new(crate::index::TxposConsumer::open(store)));
-                        list.push(Box::new(crate::index::TxidConsumer::open(store)));
-                    }
-                    list
-                }) {
-                    Some(consumers) => {
+                let result = match inner
+                    .with_store(|store| crate::index::open_consumers_with_heights(store, config))
+                {
+                    Some((consumers, heights)) => {
                         index_consumers = consumers;
-                        Ok(())
+                        Ok(heights)
                     }
                     None => Err(crate::index::IndexError::new(
                         crate::index::IndexErrorKind::NoStore,

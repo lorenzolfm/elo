@@ -227,6 +227,18 @@ pub struct IndexConfig {
     pub txindex: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexHeights {
+    pub blockfilter: Option<usize>,
+    pub transactions: Option<TransactionIndexHeights>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionIndexHeights {
+    pub txpos: usize,
+    pub txid: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConsumerTip {
     pub(crate) height: usize,
@@ -1304,33 +1316,60 @@ pub struct IndexRunner {
     mode: IndexRunnerMode,
 }
 
+pub(crate) fn open_consumers_with_heights(
+    store: &crate::storage::HeaderStore,
+    config: IndexConfig,
+) -> (Vec<Box<dyn IndexConsumer>>, IndexHeights) {
+    assert!(config.blockfilterindex || config.txindex);
+    let mut consumers = Vec::with_capacity(IndexName::COUNT);
+    let mut add = |consumer: Box<dyn IndexConsumer>| {
+        let height = consumer.committed_tip().map_or(0, |tip| tip.height);
+        consumers.push(consumer);
+        height
+    };
+    let blockfilter = config
+        .blockfilterindex
+        .then(|| add(Box::new(BlockFilterConsumer::open(store))));
+    let transactions = config.txindex.then(|| TransactionIndexHeights {
+        txpos: add(Box::new(TxposConsumer::open(store))),
+        txid: add(Box::new(TxidConsumer::open(store))),
+    });
+    assert!(!consumers.is_empty());
+    assert!(consumers.len() <= IndexName::COUNT);
+    (
+        consumers,
+        IndexHeights {
+            blockfilter,
+            transactions,
+        },
+    )
+}
+
 impl IndexRunner {
     pub fn open(
         chain: crate::chain::ChainView,
         config: IndexConfig,
     ) -> Result<IndexRunner, IndexError> {
+        Self::open_with_heights(chain, config).map(|(runner, _)| runner)
+    }
+
+    pub fn open_with_heights(
+        chain: crate::chain::ChainView,
+        config: IndexConfig,
+    ) -> Result<(IndexRunner, IndexHeights), IndexError> {
         assert!(config.blockfilterindex || config.txindex);
-        let Some(consumers) = chain.with_store(|store| {
-            let mut list: Vec<Box<dyn IndexConsumer>> = Vec::new();
-            if config.blockfilterindex {
-                list.push(Box::new(BlockFilterConsumer::open(store)));
-            }
-            if config.txindex {
-                list.push(Box::new(TxposConsumer::open(store)));
-                list.push(Box::new(TxidConsumer::open(store)));
-            }
-            list
-        }) else {
+        let Some((consumers, heights)) =
+            chain.with_store(|store| open_consumers_with_heights(store, config))
+        else {
             return Err(IndexError::new(IndexErrorKind::NoStore));
         };
-        assert!(!consumers.is_empty());
-        assert!(consumers.len() <= IndexName::COUNT);
-        Ok(IndexRunner {
+        let runner = IndexRunner {
             mode: IndexRunnerMode::Sync {
                 chain,
                 state: RunnerState::Idle(consumers),
             },
-        })
+        };
+        Ok((runner, heights))
     }
 
     #[cfg(test)]
@@ -1348,13 +1387,23 @@ impl IndexRunner {
         chain: crate::chain::ChainHandle,
         config: IndexConfig,
     ) -> Result<IndexRunner, IndexError> {
+        Self::open_handle_with_heights(chain, config)
+            .await
+            .map(|(runner, _)| runner)
+    }
+
+    pub async fn open_handle_with_heights(
+        chain: crate::chain::ChainHandle,
+        config: IndexConfig,
+    ) -> Result<(IndexRunner, IndexHeights), IndexError> {
         assert!(config.blockfilterindex || config.txindex);
         match chain.open_indexes(config).await {
-            Ok(Ok(())) => {
+            Ok(Ok(heights)) => {
                 let watch = chain.watch_receiver();
-                Ok(IndexRunner {
+                let runner = IndexRunner {
                     mode: IndexRunnerMode::Handle { chain, watch },
-                })
+                };
+                Ok((runner, heights))
             }
             Ok(Err(error)) => Err(error),
             Err(crate::chain::ChainCallError::Closed) => {
@@ -3102,6 +3151,22 @@ mod tests {
         let (mut restarted_chain, restarted_shared) = open_sim_chain(lagged_disk);
         assert_eq!(restarted_chain.txpos_height(), Some(49));
         assert_eq!(restarted_chain.txid_height(), Some(39));
+        let (_, heights) = super::IndexRunner::open_with_heights(
+            restarted_chain.view(),
+            super::IndexConfig {
+                blockfilterindex: false,
+                txindex: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(heights.blockfilter, None);
+        assert_eq!(
+            heights.transactions,
+            Some(super::TransactionIndexHeights {
+                txpos: 49,
+                txid: 39,
+            })
+        );
 
         let restarted_view = restarted_chain.view();
         let mut restarted_txpos = restarted_view

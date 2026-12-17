@@ -5889,7 +5889,7 @@ mod tests {
                 assert_eq!(node.peer_manager.addrman().is_dirty(), !recover);
                 if recover {
                     let path = dir.path().join("addrman.dat");
-                    assert_eq!(std::fs::read(&path).unwrap(), snapshot.bytes());
+                    assert_eq!(std::fs::read(&path).unwrap(), snapshot.encode());
                     std::fs::remove_file(path).unwrap();
                     if stdout_fails {
                         assert!(matches!(shutdown, Err(super::ShutdownError::Stdout(_))));

@@ -1391,7 +1391,7 @@ impl Chain {
         self.inner.borrow().id()
     }
 
-    pub(crate) fn connected_height(&self) -> usize {
+    pub fn connected_height(&self) -> usize {
         self.inner.borrow().connected_height()
     }
 
@@ -1453,8 +1453,12 @@ impl Chain {
         self.inner.borrow_mut().connect_blocks_indexed(first, rest)
     }
 
-    pub(crate) fn tip(&self) -> Tip {
+    pub fn tip(&self) -> Tip {
         self.inner.borrow().tip()
+    }
+
+    pub fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.inner.borrow().best_block_hash()
     }
 
     pub(crate) fn tip_time(&self) -> u32 {
