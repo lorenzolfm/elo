@@ -80,22 +80,6 @@ html {
   -webkit-text-size-adjust: 100%;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-
-  .btn,
-  .copy-btn,
-  .link-card {
-    transition: none;
-  }
-
-  .link-card:hover {
-    transform: none;
-  }
-}
-
 body {
   margin: 0;
   background: var(--bg);
@@ -1125,5 +1109,21 @@ h3 code,
   .bets-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.15rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .btn,
+  .copy-btn,
+  .link-card {
+    transition: none;
+  }
+
+  .link-card:hover {
+    transform: none;
   }
 }
