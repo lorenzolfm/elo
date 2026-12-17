@@ -343,7 +343,8 @@ and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bou
 cookie path in an `rpc` line before it dials. Another path gets `404`, and another method gets
 `405` with `Allow: POST`.
 
-Every request requires HTTP Basic authentication using credentials from the cookie file in
+Keep RPC on loopback. HTTP Basic sends the cookie credentials over unencrypted HTTP.
+Each `POST /` requires credentials from the cookie file in
 `__cookie__:<hex>` format (32 random bytes from `/dev/urandom` encoded as 64 lowercase hex digits).
 Missing or invalid credentials return `401` with `WWW-Authenticate: Basic realm="jsonrpc"`. By
 default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
@@ -352,28 +353,30 @@ default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
 clean stop.
 
 ```sh
-curl --user "$(cat /path/to/datadir/.cookie)" \
+curl --config - \
   --header 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
-  http://127.0.0.1:8332/
+  http://127.0.0.1:8332/ <<EOF
+user = "$(cat /path/to/datadir/.cookie)"
+EOF
 ```
 
 elo accepts JSON-RPC 1.0 (when `jsonrpc` is omitted, `null`, or `"1.0"`) and JSON-RPC 2.0
 (`"jsonrpc": "2.0"`), with either positional array or named object `params`. JSON-RPC 2.0
 notifications (requests without `id`) return `204 No Content`. Batch requests (JSON arrays of
 request objects) return a JSON array of replies, `[]` for an empty batch, or `204 No Content` when
-every item in the batch is a JSON-RPC 2.0 notification. JSON-RPC 2.0 errors return HTTP `200` with
-an `error` object; JSON-RPC 1.0 errors use legacy HTTP status codes (`400` for invalid requests,
-`404` for unknown methods, and `500` for other RPC errors).
+every item in the batch is a JSON-RPC 2.0 notification. For single requests, JSON-RPC 2.0 errors
+return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP status codes
+(`400` for invalid requests, `404` for unknown methods, and `500` for other RPC errors).
 
-Server limits: request bodies are capped at 64 KiB, batches are capped at 64 requests, and each
-request/response exchange times out after 30 s. Call `help "<command>"` for argument types,
-defaults, parameter aliases, and return schemas.
+Request bodies are capped at 64 KiB. Batches exceeding 64 requests or 16 MiB of serialized replies
+return HTTP `400`. Each request/response exchange times out after 30 s. Call `help "<command>"`
+for argument types, defaults, parameter aliases, and return schemas.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |
 | `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
-| `Blockchain` | `getblock "blockhash" ( verbosity )` | If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'. |
+| `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |
 | `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
 | `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |

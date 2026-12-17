@@ -85,12 +85,17 @@ impl HelpCategory {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Requirement {
+    Required,
+    Optional { default: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HelpArg {
     name: &'static str,
-    arg_type: &'static str,
-    required: bool,
-    default: Option<&'static str>,
     aliases: &'static [&'static str],
+    arg_type: &'static str,
+    requirement: Requirement,
     description: &'static str,
 }
 
@@ -121,6 +126,52 @@ enum RpcMethod {
     GetNetworkInfo,
     GetPeerInfo,
 }
+
+const BLOCK_HASH_ARG: HelpArg = HelpArg {
+    name: "blockhash",
+    aliases: &[],
+    arg_type: "string",
+    requirement: Requirement::Required,
+    description: "The block hash as 64 hexadecimal digits",
+};
+
+const GET_BLOCK_ARGS: [HelpArg; 2] = [
+    BLOCK_HASH_ARG,
+    HelpArg {
+        name: "verbosity",
+        aliases: &["verbose"],
+        arg_type: "numeric or boolean",
+        requirement: Requirement::Optional { default: "1" },
+        description: "0 or false for hex-encoded data, 1 or true for a JSON object",
+    },
+];
+
+const GET_BLOCK_HASH_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "height",
+    aliases: &[],
+    arg_type: "numeric",
+    requirement: Requirement::Required,
+    description: "The integer height from 0 through the current block count",
+}];
+
+const GET_BLOCK_HEADER_ARGS: [HelpArg; 2] = [
+    BLOCK_HASH_ARG,
+    HelpArg {
+        name: "verbose",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: Requirement::Optional { default: "true" },
+        description: "true for a JSON object, false for the hex-encoded data",
+    },
+];
+
+const HELP_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "command",
+    aliases: &[],
+    arg_type: "string",
+    requirement: Requirement::Optional { default: "\"\"" },
+    description: "The command to get help on. Omit it or pass an empty string to list all commands.",
+}];
 
 impl RpcMethod {
     const ALL: &[RpcMethod] = &[
@@ -166,25 +217,8 @@ impl RpcMethod {
                 category: HelpCategory::Blockchain,
                 name: "getblock",
                 synopsis: "getblock \"blockhash\" ( verbosity )",
-                description: "If verbosity is 0, returns serialized hex-encoded data for block 'hash'. If verbosity is 1, returns a JSON object with information about block 'hash'.",
-                args: &[
-                    HelpArg {
-                        name: "blockhash",
-                        arg_type: "string",
-                        required: true,
-                        default: None,
-                        aliases: &[],
-                        description: "The block hash",
-                    },
-                    HelpArg {
-                        name: "verbosity",
-                        arg_type: "numeric or boolean",
-                        required: false,
-                        default: Some("1"),
-                        aliases: &["verbose"],
-                        description: "0 or false for hex-encoded data, 1 or true for a JSON object",
-                    },
-                ],
+                description: "Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir.",
+                args: &GET_BLOCK_ARGS,
                 result: "\
 For verbosity = 0:
 \"hex\"    (string) Serialized, hex-encoded data for block 'hash'.
@@ -192,7 +226,7 @@ For verbosity = 0:
 For verbosity = 1:
 {
   \"hash\": \"hex\",                 (string) The block hash
-  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain
+  \"confirmations\": n,            (numeric) Number of confirmations on the active chain
   \"height\": n,                   (numeric) The block height
   \"version\": n,                  (numeric) The block version
   \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
@@ -264,14 +298,7 @@ For verbosity = 1:
                 name: "getblockhash",
                 synopsis: "getblockhash height",
                 description: "Returns hash of block in best-block-chain at height provided.",
-                args: &[HelpArg {
-                    name: "height",
-                    arg_type: "numeric",
-                    required: true,
-                    default: None,
-                    aliases: &[],
-                    description: "The height index",
-                }],
+                args: &GET_BLOCK_HASH_ARGS,
                 result: "\"hex\"    (string) The block hash, hex-encoded.",
             },
             RpcMethod::GetBlockHeader => HelpEntry {
@@ -279,24 +306,7 @@ For verbosity = 1:
                 name: "getblockheader",
                 synopsis: "getblockheader \"blockhash\" ( verbose )",
                 description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
-                args: &[
-                    HelpArg {
-                        name: "blockhash",
-                        arg_type: "string",
-                        required: true,
-                        default: None,
-                        aliases: &[],
-                        description: "The block hash",
-                    },
-                    HelpArg {
-                        name: "verbose",
-                        arg_type: "boolean",
-                        required: false,
-                        default: Some("true"),
-                        aliases: &[],
-                        description: "true for a JSON object, false for the hex-encoded data",
-                    },
-                ],
+                args: &GET_BLOCK_HEADER_ARGS,
                 result: "\
 For verbose = false:
 \"hex\"    (string) Serialized, hex-encoded data for blockheader 'hash'.
@@ -316,7 +326,7 @@ For verbose = true:
   \"target\": \"hex\",               (string) The difficulty target
   \"difficulty\": n,               (numeric) The difficulty
   \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
-  \"nTx\": n,                      (numeric) The number of transactions in the block
+  \"nTx\": n,                      (numeric) Transaction count, or 0 for an unconnected header
   \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
   \"nextblockhash\": \"hex\"         (string, optional) The hash of the next block
 }",
@@ -351,14 +361,7 @@ For verbose = true:
                 name: "help",
                 synopsis: "help ( \"command\" )",
                 description: "List all commands, or get help for a specified command.",
-                args: &[HelpArg {
-                    name: "command",
-                    arg_type: "string",
-                    required: false,
-                    default: Some("all commands"),
-                    aliases: &[],
-                    description: "The command to get help on",
-                }],
+                args: &HELP_ARGS,
                 result: "\"str\"    (string) The help text.",
             },
             RpcMethod::Stop => HelpEntry {
@@ -444,16 +447,27 @@ For verbose = true:
       ...
     ],
     \"relaytxes\": bool,           (boolean) Whether peer relays transactions
+    \"lastsend\": n,               (numeric) The UNIX epoch time of the last send
+    \"lastrecv\": n,               (numeric) The UNIX epoch time of the last receive
+    \"bytessent\": n,              (numeric) The total bytes sent
+    \"bytesrecv\": n,              (numeric) The total bytes received
     \"conntime\": n,               (numeric) The UNIX epoch time of the connection
     \"timeoffset\": n,             (numeric) The time offset in seconds
     \"version\": n,                (numeric) The peer version
     \"subver\": \"str\",             (string) The string version
     \"inbound\": bool,             (boolean) Inbound (true) or outbound (false)
+    \"startingheight\": n,         (numeric) The starting height (block) of the peer
     \"synced_headers\": n,         (numeric) The last header in common with this peer, or -1
     \"synced_blocks\": n,          (numeric) The last block in common with this peer, or -1
-    \"connection_type\": \"str\",    (string) Type of connection (block-relay-only)
+    \"inflight\": [                (json array) The heights of blocks we are currently asking from this peer
+      n,
+      ...
+    ],
+    \"connection_type\": \"str\",    (string) Type of connection (block-relay-only, outbound-full-relay, or manual)
     \"transport_protocol_type\": \"str\", (string) Transport protocol type (v1 or v2)
-    \"session_id\": \"hex\"          (string) The BIP324 session ID in hex, or empty for v1
+    \"session_id\": \"hex\",         (string) The BIP324 session ID in hex, or empty for v1
+    \"mapped_as\": n,              (numeric, optional) The AS in the BGP route to the peer, if mapped
+    \"pingtime\": n                (numeric, optional) Ping time in seconds, if available
   },
   ...
 ]",
@@ -478,34 +492,53 @@ const fn str_eq(left: &str, right: &str) -> bool {
     true
 }
 
+const fn contains_name(mut names: &[&str], name: &str) -> bool {
+    while let Some((candidate, rest)) = names.split_first() {
+        if str_eq(candidate, name) {
+            return true;
+        }
+        names = rest;
+    }
+    false
+}
+
+impl HelpArg {
+    const fn accepts(&self, name: &str) -> bool {
+        str_eq(self.name, name) || contains_name(self.aliases, name)
+    }
+}
+
 const fn validate_help_entry(entry: HelpEntry) {
     assert!(!entry.name.is_empty());
     assert!(!entry.synopsis.is_empty());
     assert!(!entry.description.is_empty());
     assert!(!entry.result.is_empty());
-    let mut arg_index = 0;
-    while arg_index < entry.args.len() {
-        let arg = entry.args[arg_index];
+    let mut args = entry.args;
+    while let Some((arg, rest)) = args.split_first() {
         assert!(!arg.name.is_empty());
         assert!(!arg.arg_type.is_empty());
         assert!(!arg.description.is_empty());
-        if let Some(default) = arg.default {
-            assert!(!arg.required);
+        if let Requirement::Optional { default } = arg.requirement {
             assert!(!default.is_empty());
         }
-        let mut other_arg = 0;
-        while other_arg < arg_index {
-            assert!(!str_eq(entry.args[other_arg].name, arg.name));
-            other_arg += 1;
-        }
-        let mut alias_index = 0;
-        while alias_index < arg.aliases.len() {
-            let alias = arg.aliases[alias_index];
+        let mut aliases = arg.aliases;
+        while let Some((alias, remaining)) = aliases.split_first() {
             assert!(!alias.is_empty());
             assert!(!str_eq(alias, arg.name));
-            alias_index += 1;
+            assert!(!contains_name(remaining, alias));
+            aliases = remaining;
         }
-        arg_index += 1;
+        let mut others = rest;
+        while let Some((other, remaining)) = others.split_first() {
+            assert!(!other.accepts(arg.name));
+            let mut aliases = arg.aliases;
+            while let Some((alias, tail)) = aliases.split_first() {
+                assert!(!other.accepts(alias));
+                aliases = tail;
+            }
+            others = remaining;
+        }
+        args = rest;
     }
 }
 
@@ -1052,8 +1085,7 @@ impl Server {
     }
 
     fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [hash_value, verbosity_value] =
-            take_params(params, &[&["blockhash"], &["verbosity", "verbose"]])?;
+        let [hash_value, verbosity_value] = take_params(params, &GET_BLOCK_ARGS)?;
         let hash_value = hash_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
         let Some(hash_str) = hash_value.as_str() else {
@@ -1169,7 +1201,7 @@ impl Server {
     }
 
     fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [height_value] = take_params(params, &[&["height"]])?;
+        let [height_value] = take_params(params, &GET_BLOCK_HASH_ARGS)?;
         let height_value = height_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: height"))?;
         let Some(height) = height_value.as_i64() else {
@@ -1188,7 +1220,7 @@ impl Server {
     }
 
     fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [hash_value, verbose_value] = take_params(params, &[&["blockhash"], &["verbose"]])?;
+        let [hash_value, verbose_value] = take_params(params, &GET_BLOCK_HEADER_ARGS)?;
         let hash_value = hash_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
         let Some(hash_str) = hash_value.as_str() else {
@@ -1524,7 +1556,7 @@ impl Server {
     }
 
     fn help(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [command_value] = take_params(params, &[&["command"]])?;
+        let [command_value] = take_params(params, &HELP_ARGS)?;
         let command = match command_value.as_ref() {
             None => "",
             Some(value) if value.is_null() => "",
@@ -1571,23 +1603,22 @@ fn format_command_help(entry: HelpEntry) -> String {
     if !entry.args.is_empty() {
         out.push_str("\n\nArguments:");
         for (index, arg) in entry.args.iter().enumerate() {
-            let requirement = if arg.required { "required" } else { "optional" };
-            let written = write!(
-                out,
-                "\n{}. {} ({}, {}",
-                index + 1,
-                arg.name,
-                arg.arg_type,
-                requirement
-            );
+            let written = write!(out, "\n{}. {} ({}, ", index + 1, arg.name, arg.arg_type);
             assert!(written.is_ok());
-            if let Some(default) = arg.default {
-                let written = write!(out, ", default={default}");
-                assert!(written.is_ok());
+            match arg.requirement {
+                Requirement::Required => out.push_str("required"),
+                Requirement::Optional { default } => {
+                    let written = write!(out, "optional, default={default}");
+                    assert!(written.is_ok());
+                }
             }
-            if !arg.aliases.is_empty() {
-                let written = write!(out, ", alias={}", arg.aliases.join(", "));
-                assert!(written.is_ok());
+            if let Some((first, rest)) = arg.aliases.split_first() {
+                out.push_str(", alias=");
+                out.push_str(first);
+                for alias in rest {
+                    out.push_str(", ");
+                    out.push_str(alias);
+                }
             }
             let written = write!(out, ") {}", arg.description);
             assert!(written.is_ok());
@@ -2025,9 +2056,9 @@ fn require_no_params(params: Params) -> Result<(), RpcError> {
 
 fn take_params<const N: usize>(
     params: Params,
-    names: &[&[&str]; N],
+    args: &[HelpArg; N],
 ) -> Result<[Option<crate::json::Value>; N], RpcError> {
-    assert!(names.iter().all(|aliases| !aliases.is_empty()));
+    assert!(args.iter().all(|arg| !arg.name.is_empty()));
     let mut slots: [Option<crate::json::Value>; N] = std::array::from_fn(|_| None);
     match params {
         Params::Positional(values) => {
@@ -2040,10 +2071,7 @@ fn take_params<const N: usize>(
         }
         Params::Named(entries) => {
             for (key, value) in entries {
-                let Some(index) = names
-                    .iter()
-                    .position(|aliases| aliases.contains(&key.as_str()))
-                else {
+                let Some(index) = args.iter().position(|arg| arg.accepts(&key)) else {
                     return Err(RpcError::new(
                         RPC_INVALID_PARAMETER,
                         format!("Unknown named parameter {key}"),
@@ -4333,28 +4361,31 @@ mod tests {
             call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblock"]}"#);
         let getblock_text = field(&getblock_help, "result").as_str().unwrap();
         assert!(getblock_text.contains(
-            "\n\nArguments:\n1. blockhash (string, required) The block hash\n2. verbosity (numeric or boolean, optional, default=1, alias=verbose) 0 or false for hex-encoded data, 1 or true for a JSON object\n\nResult:\nFor verbosity = 0:\n"
+            "\n\nArguments:\n1. blockhash (string, required) The block hash as 64 hexadecimal digits\n2. verbosity (numeric or boolean, optional, default=1, alias=verbose) 0 or false for hex-encoded data, 1 or true for a JSON object\n\nResult:\nFor verbosity = 0:\n"
         ));
         assert!(getblock_text.contains("\nFor verbosity = 1:\n"));
         assert!(getblock_text.contains("\"coinbase_tx\""));
+        assert!(!getblock_text.contains("or -1"));
 
         let getblockhash_help =
             call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblockhash"]}"#);
         let getblockhash_text = field(&getblockhash_help, "result").as_str().unwrap();
-        assert!(getblockhash_text.contains("1. height (numeric, required) The height index"));
+        assert!(getblockhash_text.contains("1. height (numeric, required) The integer height from 0 through the current block count"));
 
         let getblockheader_help =
             call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblockheader"]}"#);
         let getblockheader_text = field(&getblockheader_help, "result").as_str().unwrap();
         assert!(getblockheader_text.contains(
-            "1. blockhash (string, required) The block hash\n2. verbose (boolean, optional, default=true) true for a JSON object, false for the hex-encoded data"
+            "1. blockhash (string, required) The block hash as 64 hexadecimal digits\n2. verbose (boolean, optional, default=true) true for a JSON object, false for the hex-encoded data"
         ));
         assert!(!getblockheader_text.contains("alias="));
+        assert!(getblockheader_text.contains("or -1 if not on the active chain"));
+        assert!(getblockheader_text.contains("or 0 for an unconnected header"));
 
         let help_cmd_help = call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["help"]}"#);
         let help_cmd_text = field(&help_cmd_help, "result").as_str().unwrap();
         assert!(help_cmd_text.contains(
-            "1. command (string, optional, default=all commands) The command to get help on"
+            "1. command (string, optional, default=\"\") The command to get help on. Omit it or pass an empty string to list all commands."
         ));
 
         let help_null = call(r#"{"jsonrpc":"2.0","id":11,"method":"help","params":[null]}"#);
@@ -4517,13 +4548,15 @@ mod tests {
             let result = std::panic::catch_unwind(|| super::validate_methods(methods));
             assert!(result.is_err(), "{methods:?}");
         }
+    }
 
+    #[test]
+    fn help_entries_require_unambiguous_argument_names_and_nonempty_fields() {
         const VALID_ARG: super::HelpArg = super::HelpArg {
             name: "alpha",
-            arg_type: "string",
-            required: false,
-            default: Some("1"),
             aliases: &["a", "b"],
+            arg_type: "string",
+            requirement: super::Requirement::Optional { default: "1" },
             description: "desc",
         };
         const VALID_ENTRY: super::HelpEntry = super::HelpEntry {
@@ -4580,16 +4613,14 @@ mod tests {
             },
             super::HelpEntry {
                 args: &[super::HelpArg {
-                    required: true,
-                    default: Some("1"),
+                    aliases: &["a", "a"],
                     ..VALID_ARG
                 }],
                 ..VALID_ENTRY
             },
             super::HelpEntry {
                 args: &[super::HelpArg {
-                    required: false,
-                    default: Some(""),
+                    requirement: super::Requirement::Optional { default: "" },
                     ..VALID_ARG
                 }],
                 ..VALID_ENTRY
@@ -4610,6 +4641,28 @@ mod tests {
             },
             super::HelpEntry {
                 args: &[VALID_ARG, VALID_ARG],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[
+                    VALID_ARG,
+                    super::HelpArg {
+                        name: "beta",
+                        aliases: &["a"],
+                        ..VALID_ARG
+                    },
+                ],
+                ..VALID_ENTRY
+            },
+            super::HelpEntry {
+                args: &[
+                    VALID_ARG,
+                    super::HelpArg {
+                        name: "a",
+                        aliases: &[],
+                        ..VALID_ARG
+                    },
+                ],
                 ..VALID_ENTRY
             },
         ];
