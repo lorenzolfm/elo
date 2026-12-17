@@ -120,7 +120,12 @@ validate_fuzz_commit() {
 }
 
 is_cargo_mutants_cmd() {
-  [ "$#" -ge 2 ] && { [ "$1" = "cargo" ] || [[ "$1" == */cargo ]]; } && [ "$2" = "mutants" ]
+  [ "$#" -ge 2 ] &&
+    {
+      [ "$1" = "cargo" ] || [[ "$1" == */cargo ]] ||
+        [ "$1" = "cargo-mutants" ] || [[ "$1" == */cargo-mutants ]]
+    } &&
+    [ "$2" = "mutants" ]
 }
 
 reject_fuzzer_override() {
@@ -143,8 +148,10 @@ reject_output_override() {
   local LC_ALL=C
   local arg
   for arg in "$@"; do
+    if [ "$arg" = "--" ]; then
+      return 0
+    fi
     case "$arg" in
-      --) return 0 ;;
       -o | -o* | --output | --output=*)
         if [[ "$arg" =~ [[:cntrl:]] ]]; then
           die 64 "do not pass managed cargo-mutants output flags"
@@ -152,6 +159,12 @@ reject_output_override() {
         die 64 "do not pass $arg; garimpo-job-run manages --output"
         ;;
     esac
+    if [[ "$arg" =~ ^-[vVh]+o ]]; then
+      if [[ "$arg" =~ [[:cntrl:]] ]]; then
+        die 64 "do not pass managed cargo-mutants output flags"
+      fi
+      die 64 "do not pass $arg; garimpo-job-run manages --output"
+    fi
   done
 }
 
@@ -401,12 +414,14 @@ copy_mutation_outputs() {
     die 1 "internal invariant: invalid mutants out_root: $out_root"
   [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
     die 1 "internal invariant: invalid report_dir: $report_dir"
-  if [ -L "$out_root/mutants.out" ]; then
-    die 1 "refusing symlink mutation output directory: $out_root/mutants.out"
+  if [ -L "$out_root/mutants.out" ] ||
+    { [ -e "$out_root/mutants.out" ] && [ ! -d "$out_root/mutants.out" ]; }; then
+    die 1 "refusing symlink or non-directory mutation output directory: $out_root/mutants.out"
   fi
-  if [ -d "$out_root/mutants.out" ] && [ -e "$out_root/mutants.out/outcomes.json" ]; then
+  if [ -d "$out_root/mutants.out" ] &&
+    { [ -e "$out_root/mutants.out/outcomes.json" ] || [ -L "$out_root/mutants.out/outcomes.json" ]; }; then
     src_dir="$out_root/mutants.out"
-  elif [ -e "$out_root/outcomes.json" ]; then
+  elif [ -e "$out_root/outcomes.json" ] || [ -L "$out_root/outcomes.json" ]; then
     src_dir="$out_root"
   elif [ -d "$out_root/mutants.out" ]; then
     src_dir="$out_root/mutants.out"
@@ -414,14 +429,16 @@ copy_mutation_outputs() {
     src_dir="$out_root"
   fi
 
-  if [ -L "$src_dir/mutants.json" ]; then
-    die 1 "refusing symlink mutation inventory: $src_dir/mutants.json"
+  if [ -L "$src_dir/mutants.json" ] ||
+    { [ -e "$src_dir/mutants.json" ] && [ ! -f "$src_dir/mutants.json" ]; }; then
+    die 1 "refusing symlink or non-regular mutation inventory: $src_dir/mutants.json"
   fi
   if [ -f "$src_dir/mutants.json" ]; then
     atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json"
   fi
-  if [ -L "$src_dir/diff" ]; then
-    die 1 "refusing symlink mutation diff directory: $src_dir/diff"
+  if [ -L "$src_dir/diff" ] ||
+    { [ -e "$src_dir/diff" ] && [ ! -d "$src_dir/diff" ]; }; then
+    die 1 "refusing symlink or non-directory mutation diff directory: $src_dir/diff"
   fi
   if [ -d "$src_dir/diff" ]; then
     list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
@@ -508,14 +525,16 @@ copy_mutation_outputs() {
   fi
   rm --force -- "$list_file"
 
-  if [ -L "$src_dir/missed.txt" ]; then
-    die 1 "refusing symlink mutation output: $src_dir/missed.txt"
+  if [ -L "$src_dir/missed.txt" ] ||
+    { [ -e "$src_dir/missed.txt" ] && [ ! -f "$src_dir/missed.txt" ]; }; then
+    die 1 "refusing symlink or non-regular mutation output: $src_dir/missed.txt"
   fi
   if [ -f "$src_dir/missed.txt" ]; then
     atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt"
   fi
-  if [ -L "$src_dir/outcomes.json" ]; then
-    die 1 "refusing symlink mutation output: $src_dir/outcomes.json"
+  if [ -L "$src_dir/outcomes.json" ] ||
+    { [ -e "$src_dir/outcomes.json" ] && [ ! -f "$src_dir/outcomes.json" ]; }; then
+    die 1 "refusing symlink or non-regular mutation output: $src_dir/outcomes.json"
   fi
   if [ -f "$src_dir/outcomes.json" ]; then
     atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
@@ -598,6 +617,9 @@ case "$kind" in
     fi
     ;;
   *)
+    if [[ "$kind" =~ [[:cntrl:]] ]]; then
+      die 64 "GARIMPO_KIND must be 'fuzz' or 'mutation'"
+    fi
     die 64 "GARIMPO_KIND must be 'fuzz' or 'mutation' (got '$kind')"
     ;;
 esac
@@ -768,6 +790,8 @@ if [ "$kind" = "fuzz" ]; then
 
   exit "$child_exit"
 fi
+
+[ "$kind" = "mutation" ] || die 1 "internal invariant: unexpected GARIMPO_KIND: $kind"
 
 report_dir="$data_dir/projects/$project/reports/$run_id"
 verify_no_symlink_ancestors "$data_dir" "projects/$project/reports/$run_id"

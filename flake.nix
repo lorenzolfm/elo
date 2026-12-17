@@ -413,6 +413,16 @@
                   ln --symbolic "$MOCK_SYMLINK_TARGET" "$out_dir/mutants.out/outcomes.json"
                   exit 0
                   ;;
+                dangling-symlink)
+                  mkdir --parents "$out_dir/mutants.out"
+                  ln --symbolic "$out_dir/does-not-exist" "$out_dir/mutants.out/outcomes.json"
+                  printf '{"outcomes":[]}\n' > "$out_dir/outcomes.json"
+                  exit 0
+                  ;;
+                non-regular)
+                  mkdir --parents "$out_dir/mutants.out/outcomes.json"
+                  exit 0
+                  ;;
                 sigterm)
                   on_term() {
                     mkdir --parents "$out_dir/mutants.out"
@@ -447,6 +457,14 @@
               esac
             '';
             mockCargo = pkgs.writeShellScriptBin "cargo" ''
+              set -euo pipefail
+              if [ "$1" != "mutants" ]; then
+                exit 98
+              fi
+              shift
+              exec ${mockMutants} "$@"
+            '';
+            mockCargoMutants = pkgs.writeShellScriptBin "cargo-mutants" ''
               set -euo pipefail
               if [ "$1" != "mutants" ]; then
                 exit 98
@@ -556,6 +574,7 @@
                   "--minimum-test-timeout",
                   "--timeout-multiplier",
                   "--build-timeout",
+                  "--build-timeout-multiplier",
                   "--cargo-arg",
                   "--cargo-test-arg",
                   "-C",
@@ -565,6 +584,7 @@
                   "--test-tool",
                   "--baseline",
               }
+              forbidden_short_flags = {"o", "i", "d", "t", "C"}
               for entry in mutation_targets:
                   assert set(entry) == expected_mutation, f"unexpected keys on mutation target {entry.get('name')}: {sorted(entry)}"
                   name = entry["name"]
@@ -576,10 +596,13 @@
                   scope = entry["scope"]
                   assert type(scope) is list and 1 <= len(scope) <= 64, name
                   for arg in scope:
-                      assert type(arg) is str and arg.strip() and len(arg) <= 256, (name, arg)
+                      assert type(arg) is str and arg and arg == arg.strip() and len(arg) <= 256, (name, arg)
+                      assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in arg), (name, arg)
                       flag = arg.split("=", 1)[0]
                       assert flag not in forbidden_scope, (name, arg)
-                      assert not arg.startswith(("-o", "-C", "-t")), (name, arg)
+                      if arg.startswith("-") and not arg.startswith("--"):
+                          rest = arg[1:].lstrip("vVh")
+                          assert not (rest and rest[0] in forbidden_short_flags), (name, arg)
                   assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
                   assert entry["default_overrun_policy"] in {"kill_at_end", "allow_overrun", "push_next"}, name
                   assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
@@ -782,10 +805,35 @@
               MOCK_ARGS_LOG="$mut_args_log" \
                 garimpo-job-run ${mockCargo}/bin/cargo mutants --package elo --jobs 2 || mut_status=$?
               test "$mut_status" -eq 2
+              mapfile -t mut_args_lines < "$mut_args_log"
+              test "''${#mut_args_lines[@]}" -eq 2
+              case "''${mut_args_lines[0]}" in
+                "out=$tmp/garimpo-run."*"/mutants-out") ;;
+                *) exit 1 ;;
+              esac
+              test "''${mut_args_lines[1]}" = "args= --package elo --jobs 2"
               test -f "$data/projects/elo/reports/mut-1/mutants.json"
               test -f "$data/projects/elo/reports/mut-1/outcomes.json"
               test -f "$data/projects/elo/reports/mut-1/missed.txt"
               test -f "$data/projects/elo/reports/mut-1/diff/0001.diff"
+
+              mut_direct_status=0
+              mut_direct_args_log="$root/mut-direct-args.log"
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-direct" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="main" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="nested" \
+              MOCK_ARGS_LOG="$mut_direct_args_log" \
+                garimpo-job-run ${mockCargoMutants}/bin/cargo-mutants mutants --package elo --jobs 2 || mut_direct_status=$?
+              test "$mut_direct_status" -eq 2
+              mapfile -t mut_direct_lines < "$mut_direct_args_log"
+              test "''${#mut_direct_lines[@]}" -eq 2
+              test "''${mut_direct_lines[1]}" = "args= --package elo --jobs 2"
+              test -f "$data/projects/elo/reports/mut-direct/outcomes.json"
 
               TMPDIR="$tmp" \
               GARIMPO_RUN_ID="mut-flat" \
@@ -862,6 +910,32 @@
               test "$mut_symlink_status" -eq 1
               test ! -e "$data/projects/elo/reports/mut-sym/outcomes.json"
 
+              mut_dangling_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-dangling" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="dangling-symlink" \
+                garimpo-job-run ${mockMutants} >/dev/null 2>&1 || mut_dangling_status=$?
+              test "$mut_dangling_status" -eq 1
+              test ! -e "$data/projects/elo/reports/mut-dangling/outcomes.json"
+
+              mut_nonregular_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="mut-nonreg" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$data" \
+              MOCK_MODE="non-regular" \
+                garimpo-job-run ${mockMutants} >/dev/null 2>&1 || mut_nonregular_status=$?
+              test "$mut_nonregular_status" -eq 1
+              test ! -e "$data/projects/elo/reports/mut-nonreg/outcomes.json"
+
               mut_override_status=0
               TMPDIR="$tmp" \
               GARIMPO_RUN_ID="run-bad" \
@@ -882,6 +956,16 @@
               GARIMPO_DATA_DIR="$bad_data" \
                 garimpo-job-run ${mockMutants} -o /tmp/other >/dev/null 2>&1 || mut_short_override_status=$?
               test "$mut_short_override_status" -eq 64
+              mut_combined_override_status=0
+              TMPDIR="$tmp" \
+              GARIMPO_RUN_ID="run-bad" \
+              GARIMPO_PROJECT="elo" \
+              GARIMPO_TARGET="elo-mutants" \
+              GARIMPO_KIND="mutation" \
+              GARIMPO_COMMIT_SHA="a1b2c3d" \
+              GARIMPO_DATA_DIR="$bad_data" \
+                garimpo-job-run ${mockCargo}/bin/cargo mutants -vo /tmp/other >/dev/null 2>&1 || mut_combined_override_status=$?
+              test "$mut_combined_override_status" -eq 64
               bad_kind_status=0
               TMPDIR="$tmp" \
               GARIMPO_RUN_ID="run-bad" \
@@ -1096,6 +1180,7 @@
           contents = [
             pkgs.dockerTools.binSh
             pkgs.dockerTools.fakeNss
+            garimpoJobRun
           ];
           extraCommands = ''
             cp --recursive --no-preserve=mode ${mutantsWorkspace}/workspace workspace
@@ -1108,6 +1193,8 @@
             User = "65532:65532";
             Env = [
               "PATH=${pkgs.lib.makeBinPath mutantsTools}"
+              "HOME=/tmp"
+              "TMPDIR=/tmp"
               "CARGO_NET_OFFLINE=true"
               "CARGO_PROFILE_TEST_DEBUG=0"
               "CARGO_INCREMENTAL=0"

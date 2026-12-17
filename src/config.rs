@@ -550,34 +550,50 @@ pub(crate) mod fuzz {
     }
 
     fn assert_section_invariants(section: &super::Section) {
-        if let Some(datadir) = &section.datadir {
+        let super::Section {
+            datadir,
+            blockfilterindex: _,
+            txindex: _,
+            nursery_bytes,
+            metrics,
+            rpc,
+            rpc_cookie,
+            assumevalid,
+            v1: _,
+            script_threads,
+            asmap,
+        } = section;
+        if let Some(datadir) = datadir {
             assert_no_nul(datadir);
         }
-        if let Some(nursery_bytes) = &section.nursery_bytes {
+        if let Some(nursery_bytes) = nursery_bytes {
             assert_canonical_uint(nursery_bytes);
         }
-        if let Some(metrics) = &section.metrics {
+        if let Some(metrics) = metrics {
             assert_no_nul(metrics);
         }
-        if let Some(rpc) = &section.rpc {
+        if let Some(rpc) = rpc {
             assert_no_nul(rpc);
         }
-        if let Some(rpc_cookie) = &section.rpc_cookie {
+        if let Some(rpc_cookie) = rpc_cookie {
             assert_no_nul(rpc_cookie);
         }
-        if let Some(assumevalid) = &section.assumevalid {
+        if let Some(assumevalid) = assumevalid {
             assert_no_nul(assumevalid);
         }
-        if let Some(script_threads) = &section.script_threads {
+        if let Some(script_threads) = script_threads {
             assert_canonical_uint(script_threads);
         }
-        if let Some(super::AsmapConfig::File(path)) = &section.asmap {
+        if let Some(super::AsmapConfig::File(path)) = asmap {
             assert_no_nul(path);
         }
     }
 
     fn push_escaped_string(out: &mut String, value: &str) {
         use std::fmt::Write as _;
+        assert!(value.len() <= super::MAX_CONFIG_BYTES);
+        assert!(!value.contains('\0'));
+        let start_len = out.len();
         out.push('"');
         for ch in value.chars() {
             match ch {
@@ -589,73 +605,101 @@ pub(crate) mod fuzz {
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
                 c if c.is_ascii_control() => {
-                    let _ = write!(out, "\\u{:04x}", u32::from(c));
+                    write!(out, "\\u{:04x}", u32::from(c)).expect("writing to String cannot fail");
                 }
                 c => out.push(c),
             }
         }
         out.push('"');
+        assert!(out.len() >= start_len + 2);
+        assert!(out.as_bytes()[start_len] == b'"');
+        assert!(out.ends_with('"'));
     }
 
-    fn push_section_toml(out: &mut String, header: Option<&str>, section: &super::Section) {
-        if let Some(name) = header {
+    fn push_section_toml(
+        out: &mut String,
+        network: Option<crate::chainparams::Network>,
+        section: &super::Section,
+    ) {
+        use crate::chainparams::Network;
+        assert!(out.is_empty() || out.ends_with('\n'));
+        if let Some(network) = network {
+            let name = match network {
+                Network::Mainnet => "main",
+                Network::Testnet4 => "testnet4",
+                Network::Signet => "signet",
+                Network::Regtest => "regtest",
+            };
             out.push('[');
             out.push_str(name);
             out.push_str("]\n");
         }
-        if let Some(datadir) = &section.datadir {
+        let super::Section {
+            datadir,
+            blockfilterindex,
+            txindex,
+            nursery_bytes,
+            metrics,
+            rpc,
+            rpc_cookie,
+            assumevalid,
+            v1,
+            script_threads,
+            asmap,
+        } = section;
+        if let Some(datadir) = datadir {
             out.push_str("datadir = ");
             push_escaped_string(out, datadir);
             out.push('\n');
         }
-        if let Some(blockfilterindex) = section.blockfilterindex {
+        if let Some(blockfilterindex) = *blockfilterindex {
             out.push_str(if blockfilterindex {
                 "blockfilterindex = true\n"
             } else {
                 "blockfilterindex = false\n"
             });
         }
-        if let Some(txindex) = section.txindex {
+        if let Some(txindex) = *txindex {
             out.push_str(if txindex {
                 "txindex = true\n"
             } else {
                 "txindex = false\n"
             });
         }
-        if let Some(nursery_bytes) = &section.nursery_bytes {
+        if let Some(nursery_bytes) = nursery_bytes {
             out.push_str("nursery-bytes = ");
             out.push_str(nursery_bytes);
             out.push('\n');
         }
-        if let Some(metrics) = &section.metrics {
+        if let Some(metrics) = metrics {
             out.push_str("metrics = ");
             push_escaped_string(out, metrics);
             out.push('\n');
         }
-        if let Some(rpc) = &section.rpc {
+        if let Some(rpc) = rpc {
             out.push_str("rpc = ");
             push_escaped_string(out, rpc);
             out.push('\n');
         }
-        if let Some(rpc_cookie) = &section.rpc_cookie {
+        if let Some(rpc_cookie) = rpc_cookie {
             out.push_str("rpc-cookie = ");
             push_escaped_string(out, rpc_cookie);
             out.push('\n');
         }
-        if let Some(assumevalid) = &section.assumevalid {
+        if let Some(assumevalid) = assumevalid {
             out.push_str("assumevalid = ");
             push_escaped_string(out, assumevalid);
             out.push('\n');
         }
-        if let Some(v1) = section.v1 {
+        if let Some(v1) = *v1 {
             out.push_str(if v1 { "v1 = true\n" } else { "v1 = false\n" });
         }
-        if let Some(script_threads) = &section.script_threads {
+        if let Some(script_threads) = script_threads {
             out.push_str("script-threads = ");
             out.push_str(script_threads);
             out.push('\n');
         }
-        match &section.asmap {
+        match asmap {
             Some(super::AsmapConfig::File(path)) => {
                 out.push_str("asmap = ");
                 push_escaped_string(out, path);
@@ -665,15 +709,26 @@ pub(crate) mod fuzz {
             Some(super::AsmapConfig::Embedded) => out.push_str("no-asmap = false\n"),
             None => {}
         }
+        assert!(out.is_empty() || out.ends_with('\n'));
     }
 
     fn serialize_canonical(config: &super::Config) -> String {
+        use crate::chainparams::Network;
+        let super::Config {
+            global,
+            main,
+            testnet4,
+            signet,
+            regtest,
+        } = config;
         let mut out = String::new();
-        push_section_toml(&mut out, None, &config.global);
-        push_section_toml(&mut out, Some("main"), &config.main);
-        push_section_toml(&mut out, Some("testnet4"), &config.testnet4);
-        push_section_toml(&mut out, Some("signet"), &config.signet);
-        push_section_toml(&mut out, Some("regtest"), &config.regtest);
+        push_section_toml(&mut out, None, global);
+        push_section_toml(&mut out, Some(Network::Mainnet), main);
+        push_section_toml(&mut out, Some(Network::Testnet4), testnet4);
+        push_section_toml(&mut out, Some(Network::Signet), signet);
+        push_section_toml(&mut out, Some(Network::Regtest), regtest);
+        assert!(!out.contains('\0'));
+        assert!(out.is_empty() || out.ends_with('\n'));
         out
     }
 
@@ -766,16 +821,27 @@ pub(crate) mod fuzz {
                 let canonical = serialize_canonical(&config);
                 if canonical.len() <= super::MAX_CONFIG_BYTES {
                     assert_eq!(super::Config::parse(&canonical, path), Ok(config));
+                } else {
+                    assert_eq!(
+                        super::Config::parse(&canonical, path),
+                        Err(super::ConfigError {
+                            path: path.to_path_buf(),
+                            line: None,
+                            kind: super::ConfigErrorKind::TooLarge,
+                        })
+                    );
                 }
             }
             Err(err) => {
+                assert_eq!(err.path, path);
                 assert_ne!(err.kind, super::ConfigErrorKind::TooLarge);
                 assert_ne!(err.kind, super::ConfigErrorKind::InvalidUtf8);
                 assert!(!err.to_string().is_empty());
-                if let Some(line) = err.line {
-                    assert!(line >= 1);
-                    assert!(line <= text.lines().count().max(1));
-                }
+                let line = err
+                    .line
+                    .expect("parse error within size limit must carry a line number");
+                assert!(line >= 1);
+                assert!(line <= text.lines().count());
             }
         }
     }
@@ -783,7 +849,18 @@ pub(crate) mod fuzz {
     pub fn config_toml(data: &[u8]) {
         let path = std::path::Path::new(super::DEFAULT_FILE_NAME);
         let size_check = super::check_size(data.len(), path);
-        assert_eq!(size_check.is_err(), data.len() > super::MAX_CONFIG_BYTES);
+        if data.len() > super::MAX_CONFIG_BYTES {
+            assert_eq!(
+                size_check,
+                Err(super::ConfigError {
+                    path: path.to_path_buf(),
+                    line: None,
+                    kind: super::ConfigErrorKind::TooLarge,
+                })
+            );
+        } else {
+            assert_eq!(size_check, Ok(()));
+        }
         match std::str::from_utf8(data) {
             Ok(text) => exercise(text, path),
             Err(_) => {
