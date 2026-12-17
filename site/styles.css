@@ -4,7 +4,6 @@
   --surface: #ffffff;
   --surface-alt: #efece4;
   --border: #dcd8ce;
-  --border-strong: #787164;
   --border-control: #7e796d;
   --ink: #161513;
   --ink-muted: #524f47;
@@ -42,7 +41,6 @@
     --surface: #181815;
     --surface-alt: #141412;
     --border: #2a2924;
-    --border-strong: #737066;
     --border-control: #726f66;
     --ink: #f2f0ea;
     --ink-muted: #a8a49a;
@@ -136,7 +134,6 @@ pre {
 }
 
 p code,
-li code,
 h3 code,
 .link-desc code {
   font-size: 0.875em;
@@ -147,9 +144,8 @@ h3 code,
   white-space: nowrap;
 }
 
-.section-alt p code,
-.section-alt li code,
-.section-alt h3 code {
+.section-alt .section-intro code,
+.status-card p code {
   background: var(--surface);
 }
 
@@ -576,6 +572,7 @@ h3 code,
 
 .card,
 .principle,
+.principle-body,
 .status-card,
 .step-card,
 .reference-bar,
@@ -966,7 +963,7 @@ h3 code,
 
 @media (max-width: 960px) {
   .hero-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 2.25rem;
   }
 
@@ -981,7 +978,7 @@ h3 code,
   .principle-list,
   .status-strip,
   .steps-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1022,13 +1019,20 @@ h3 code,
   }
 
   .links-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 @media (max-width: 480px) {
+  p code,
+  h3 code,
+  .link-desc code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .bets-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.15rem;
   }
 }

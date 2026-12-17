@@ -45,13 +45,28 @@ fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<Str
     targets
 }
 
-fn parse_hero_facts(html: &str) -> Result<std::collections::BTreeMap<&str, usize>, String> {
+const CODE_BLOCKS_MAX: usize = 32;
+const ARIA_LABEL_IDS_MAX: usize = 4;
+
+#[derive(Debug, PartialEq, Eq)]
+struct HeroFacts {
+    direct_deps: usize,
+    unsafe_code: usize,
+    fuzz_targets: usize,
+    networks: usize,
+}
+
+fn parse_hero_facts(html: &str) -> Result<HeroFacts, String> {
+    assert!(!html.is_empty());
     let dl = extract_tag_inner(
         html,
         "<dl class=\"facts\" aria-label=\"Verified repository facts\">",
         "</dl>",
     )?;
-    let mut facts = std::collections::BTreeMap::new();
+    let mut direct_deps = None;
+    let mut unsafe_code = None;
+    let mut fuzz_targets = None;
+    let mut networks = None;
     for item in dl.split("<div class=\"fact\">").skip(1) {
         let (fact, _) = item.split_once("</div>").ok_or("unclosed hero fact")?;
         let label = extract_tag_inner(fact, "<dt>", "</dt>")?.trim();
@@ -59,11 +74,23 @@ fn parse_hero_facts(html: &str) -> Result<std::collections::BTreeMap<&str, usize
             .trim()
             .parse::<usize>()
             .map_err(|_| format!("invalid count for hero fact '{label}'"))?;
-        if facts.insert(label, value).is_some() {
+        let slot = match label {
+            "Direct deps" => &mut direct_deps,
+            "Unsafe code" => &mut unsafe_code,
+            "Fuzz targets" => &mut fuzz_targets,
+            "Networks" => &mut networks,
+            other => return Err(format!("unknown hero fact '{other}'")),
+        };
+        if slot.replace(value).is_some() {
             return Err(format!("duplicate hero fact '{label}'"));
         }
     }
-    Ok(facts)
+    Ok(HeroFacts {
+        direct_deps: direct_deps.ok_or("missing hero fact 'Direct deps'")?,
+        unsafe_code: unsafe_code.ok_or("missing hero fact 'Unsafe code'")?,
+        fuzz_targets: fuzz_targets.ok_or("missing hero fact 'Fuzz targets'")?,
+        networks: networks.ok_or("missing hero fact 'Networks'")?,
+    })
 }
 
 fn check_facts_and_claims_parity(
@@ -73,6 +100,8 @@ fn check_facts_and_claims_parity(
     fuzz_cargo_toml: &str,
     chainparams_rs: &str,
 ) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!lib_rs.is_empty());
     let facts = parse_hero_facts(html)?;
     let deps = extract_direct_dependencies(cargo_toml);
     let fuzz_count = extract_fuzz_targets(fuzz_cargo_toml).len();
@@ -84,20 +113,16 @@ fn check_facts_and_claims_parity(
         return Err("site/index.html is missing #![forbid(unsafe_code)]".to_owned());
     }
 
-    for (label, expected) in [
-        ("Direct deps", deps.len()),
-        ("Unsafe code", 0),
-        ("Fuzz targets", fuzz_count),
-        ("Networks", networks.len()),
-    ] {
-        let actual = facts
-            .get(label)
-            .ok_or_else(|| format!("missing hero fact '{label}'"))?;
-        if actual != &expected {
-            return Err(format!(
-                "site/index.html hero fact '{label}' is '{actual}', expected '{expected}'"
-            ));
-        }
+    let expected = HeroFacts {
+        direct_deps: deps.len(),
+        unsafe_code: 0,
+        fuzz_targets: fuzz_count,
+        networks: networks.len(),
+    };
+    if facts != expected {
+        return Err(format!(
+            "site/index.html hero facts drifted: actual={facts:?}, expected={expected:?}"
+        ));
     }
 
     for dep in &deps {
@@ -146,6 +171,8 @@ fn pipeline_description(svg: &str) -> Result<&str, String> {
 }
 
 fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!main_rs.is_empty());
     let parse = find_block(main_rs, "fn parse(args:");
     if !parse.contains("let mut force_v1 = false;")
         || !parse.contains("elo::net::Transport::V2FallbackV1")
@@ -198,43 +225,124 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), St
     Ok(())
 }
 
-fn check_quickstart_and_reference_links(html: &str, main_rs: &str) -> Result<(), String> {
+fn datadir_collides_with_repo_data(path: &str) -> bool {
+    assert!(!path.is_empty());
+    let mut normalized = path.trim();
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    normalized == "data" || normalized.starts_with("data/")
+}
+
+fn extract_quickstart_elo_args(line: &str) -> Option<Vec<&str>> {
+    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    let first = *tokens.first()?;
+    if first == "./result/bin/elo" || first == "elo" {
+        return Some(tokens[1..].to_vec());
+    }
+    if first == "docker" && tokens.get(1) == Some(&"run") {
+        let image_index = tokens
+            .iter()
+            .position(|token| token.starts_with("ghcr.io/lorenzolfm/elo:"))?;
+        return Some(tokens[image_index + 1..].to_vec());
+    }
+    None
+}
+
+fn check_quickstart_and_reference_links(
+    html: &str,
+    main_rs: &str,
+    chainparams_rs: &str,
+) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!main_rs.is_empty());
     let valid_flags = extract_main_parse_flags(main_rs);
+    assert!(!valid_flags.is_empty());
+    let networks = extract_networks(chainparams_rs);
     let start_section = extract_tag_inner(
         html,
         "<section class=\"section section-alt\" id=\"start\"",
         "</section>",
     )?;
 
-    let mut saw_elo_command = false;
+    let mut elo_command_count = 0usize;
     for chunk in start_section.split("<div class=\"code-wrap\"").skip(1) {
-        let code_text = extract_tag_inner(chunk, "<code>", "</code>")?;
+        let (wrap_body, _) = chunk
+            .split_once("</div>")
+            .ok_or("unclosed .code-wrap in quickstart section")?;
+        let code_text = extract_tag_inner(wrap_body, "<code>", "</code>")?;
         for line in code_text.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("./result/bin/elo ") || trimmed.starts_with("elo ") {
-                saw_elo_command = true;
-                if trimmed.contains("--datadir ./data") {
-                    return Err(
-                        "site/index.html quickstart uses --datadir ./data which collides with data/ip_asn.dat"
-                            .to_owned(),
-                    );
-                }
-                for flag in extract_long_flags(trimmed) {
-                    if !valid_flags.contains(&flag) {
+            let Some(args) = extract_quickstart_elo_args(trimmed) else {
+                continue;
+            };
+            elo_command_count += 1;
+            let mut saw_network = false;
+            let mut index = 0usize;
+            while index < args.len() {
+                let token = args[index];
+                if let Some((flag, value)) = token.split_once('=')
+                    && flag.starts_with("--")
+                {
+                    if !valid_flags.contains(flag) {
                         return Err(format!(
                             "site/index.html quickstart uses unknown elo flag '{flag}'"
                         ));
                     }
+                    if value.is_empty() {
+                        return Err(format!(
+                            "site/index.html quickstart flag '{flag}=' is missing its value"
+                        ));
+                    }
+                    if flag == "--datadir" && datadir_collides_with_repo_data(value) {
+                        return Err(
+                            "site/index.html quickstart --datadir collides with data/ip_asn.dat"
+                                .to_owned(),
+                        );
+                    }
+                    index += 1;
+                    continue;
                 }
+                if token.starts_with("--") {
+                    if !valid_flags.contains(token) {
+                        return Err(format!(
+                            "site/index.html quickstart uses unknown elo flag '{token}'"
+                        ));
+                    }
+                    if token == "--datadir" {
+                        let value = args
+                            .get(index + 1)
+                            .ok_or("site/index.html quickstart --datadir is missing its path")?;
+                        if datadir_collides_with_repo_data(value) {
+                            return Err(
+                                "site/index.html quickstart --datadir collides with data/ip_asn.dat"
+                                    .to_owned(),
+                            );
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    continue;
+                }
+                if networks.contains(token) {
+                    saw_network = true;
+                }
+                index += 1;
+            }
+            if !saw_network && !args.contains(&"--help") && !args.contains(&"--version") {
+                return Err(format!(
+                    "site/index.html quickstart elo command is missing a valid network: '{trimmed}'"
+                ));
             }
         }
     }
-    if !saw_elo_command {
+    if elo_command_count == 0 {
         return Err("site/index.html quickstart has no elo command".to_owned());
     }
 
     let reference_url = "https://github.com/lorenzolfm/elo/blob/main/docs/reference.md";
-    if !html.contains(reference_url) {
+    if !html.contains(&format!("href=\"{reference_url}\"")) {
         return Err(format!("site/index.html is missing link '{reference_url}'"));
     }
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -260,6 +368,9 @@ fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    const { assert!(CODE_BLOCKS_MAX > 0) };
+    const { assert!(ARIA_LABEL_IDS_MAX > 0) };
     let mut ids = std::collections::BTreeSet::new();
     let mut labelledby_attrs = Vec::new();
     let mut fragment_hrefs = Vec::new();
@@ -274,14 +385,13 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
             continue;
         }
         if let Some(id) = extract_html_attr(tag, "id") {
-            let trimmed = id.trim();
-            if trimmed.is_empty() {
-                return Err("empty id attribute in site/index.html".to_owned());
+            if id.is_empty() || id.bytes().any(|byte| byte.is_ascii_whitespace()) {
+                return Err(format!("invalid id attribute '{id}' in site/index.html"));
             }
-            if !ids.insert(trimmed.to_owned()) {
-                return Err(format!("duplicate id '{trimmed}' in site/index.html"));
+            if !ids.insert(id.to_owned()) {
+                return Err(format!("duplicate id '{id}' in site/index.html"));
             }
-            if trimmed == "copy-status"
+            if id == "copy-status"
                 && extract_html_attr(tag, "role") == Some("status")
                 && extract_html_attr(tag, "aria-live") == Some("polite")
             {
@@ -295,6 +405,18 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
             && let Some(fragment) = href.strip_prefix('#')
         {
             fragment_hrefs.push(fragment);
+        }
+        if extract_html_attr(tag, "target") == Some("_blank") {
+            let rel = extract_html_attr(tag, "rel").ok_or_else(|| {
+                format!("target=\"_blank\" element missing rel attribute: <{tag}>")
+            })?;
+            let rel_tokens: std::collections::BTreeSet<&str> =
+                rel.split_ascii_whitespace().collect();
+            if !rel_tokens.contains("noopener") || !rel_tokens.contains("noreferrer") {
+                return Err(format!(
+                    "target=\"_blank\" element missing noopener noreferrer in rel=\"{rel}\""
+                ));
+            }
         }
     }
 
@@ -348,6 +470,12 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
             .find("</div>")
             .ok_or("unclosed .code-wrap element")?;
         let body = &after_open[..body_end];
+        let trimmed_body = body.trim();
+        if !trimmed_body.starts_with("<pre") || !trimmed_body.ends_with("</pre>") {
+            return Err(format!(
+                "code-wrap '{copy_label}' must contain <pre> as its sole direct child"
+            ));
+        }
         if body.matches("<pre").count() != 1 {
             return Err(format!(
                 "code-wrap '{copy_label}' must contain exactly one <pre>"
@@ -375,6 +503,11 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
                 "code-wrap '{copy_label}' <pre> has empty aria-labelledby"
             ));
         }
+        if normalized_refs.len() > ARIA_LABEL_IDS_MAX {
+            return Err(format!(
+                "code-wrap '{copy_label}' <pre> aria-labelledby exceeds bound {ARIA_LABEL_IDS_MAX}"
+            ));
+        }
         if !region_refs.insert(normalized_refs) {
             return Err(format!(
                 "code-wrap '{copy_label}' <pre> reuses aria-labelledby '{labelledby}'"
@@ -388,6 +521,11 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
 
     if block_count == 0 {
         return Err("site/index.html has no .code-wrap blocks".to_owned());
+    }
+    if block_count > CODE_BLOCKS_MAX {
+        return Err(format!(
+            "site/index.html has {block_count} .code-wrap blocks, exceeding bound {CODE_BLOCKS_MAX}"
+        ));
     }
     Ok(())
 }
@@ -420,7 +558,8 @@ fn site_transport_and_status_match_main() {
 fn site_quickstart_and_reference_links_valid() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
-    check_quickstart_and_reference_links(&html, &main_rs).unwrap();
+    let chainparams_rs = manifest_file("src/chainparams.rs");
+    check_quickstart_and_reference_links(&html, &main_rs, &chainparams_rs).unwrap();
 }
 
 #[test]
@@ -474,7 +613,16 @@ fn site_drift_checks_detect_stale_claims() {
     );
 
     let duplicate_fact = html.replacen("<dt>Networks</dt>", "<dt>Direct deps</dt>", 1);
+    assert_ne!(duplicate_fact, html);
     assert!(parse_hero_facts(&duplicate_fact).is_err());
+
+    let extra_fact = html.replacen(
+        "</dl>",
+        "<div class=\"fact\"><dt>Unverified</dt><dd>1</dd></div></dl>",
+        1,
+    );
+    assert_ne!(extra_fact, html);
+    assert!(parse_hero_facts(&extra_fact).is_err());
 
     let missing_dep = html.replacen("<code>tokio</code>", "<code>runtime</code>", 1);
     assert_ne!(missing_dep, html);
@@ -507,6 +655,7 @@ fn site_drift_checks_detect_stale_claims() {
         "elo::net::Transport::V1Only",
         1,
     );
+    assert_ne!(forced_v1, main_rs);
     assert!(check_transport_and_status_parity(&html, &forced_v1).is_err());
 
     let stale_transport = html.replacen(">P2P v2/v1</text>", ">P2P v1</text>", 1);
@@ -521,24 +670,77 @@ fn site_drift_checks_detect_stale_claims() {
     assert_ne!(stale_planned, html);
     assert!(check_transport_and_status_parity(&stale_planned, &main_rs).is_err());
 
-    let colliding_datadir = html.replacen("--datadir /tmp/elo-data", "--datadir ./data", 1);
-    assert_ne!(colliding_datadir, html);
-    assert!(check_quickstart_and_reference_links(&colliding_datadir, &main_rs).is_err());
+    for colliding_arg in ["--datadir ./data", "--datadir=./data", "--datadir data"] {
+        let colliding_datadir = html.replacen("--datadir /tmp/elo-data", colliding_arg, 1);
+        assert_ne!(colliding_datadir, html);
+        assert!(
+            check_quickstart_and_reference_links(&colliding_datadir, &main_rs, &chainparams_rs)
+                .is_err()
+        );
+    }
 
     let bogus_flag = html.replacen("--metrics 127.0.0.1:9332", "--bogus-flag", 1);
     assert_ne!(bogus_flag, html);
-    assert!(check_quickstart_and_reference_links(&bogus_flag, &main_rs).is_err());
+    assert!(check_quickstart_and_reference_links(&bogus_flag, &main_rs, &chainparams_rs).is_err());
+
+    let bogus_docker_flag = html.replacen(
+        "ghcr.io/lorenzolfm/elo:main signet",
+        "ghcr.io/lorenzolfm/elo:main --bogus-flag signet",
+        1,
+    );
+    assert_ne!(bogus_docker_flag, html);
+    assert!(
+        check_quickstart_and_reference_links(&bogus_docker_flag, &main_rs, &chainparams_rs)
+            .is_err()
+    );
+
+    let bogus_network = html.replacen(
+        "--metrics 127.0.0.1:9332 signet",
+        "--metrics 127.0.0.1:9332 testnet3",
+        1,
+    );
+    assert_ne!(bogus_network, html);
+    assert!(
+        check_quickstart_and_reference_links(&bogus_network, &main_rs, &chainparams_rs).is_err()
+    );
 
     let missing_reference = html.replace(
-        "https://github.com/lorenzolfm/elo/blob/main/docs/reference.md",
-        "https://github.com/lorenzolfm/elo",
+        "href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\"",
+        "href=\"https://github.com/lorenzolfm/elo\"",
     );
     assert_ne!(missing_reference, html);
-    assert!(check_quickstart_and_reference_links(&missing_reference, &main_rs).is_err());
+    assert!(
+        check_quickstart_and_reference_links(&missing_reference, &main_rs, &chainparams_rs)
+            .is_err()
+    );
 
     let duplicate_id = html.replacen("id=\"step-2-heading\"", "id=\"step-1-heading\"", 1);
     assert_ne!(duplicate_id, html);
     assert!(check_code_blocks_and_links_accessibility(&duplicate_id).is_err());
+
+    let whitespace_id = html.replacen("id=\"step-2-heading\"", "id=\"step 2 heading\"", 1);
+    assert_ne!(whitespace_id, html);
+    assert!(check_code_blocks_and_links_accessibility(&whitespace_id).is_err());
+
+    let unsafe_blank_link = html.replacen("rel=\"noopener noreferrer\"", "rel=\"noopener\"", 1);
+    assert_ne!(unsafe_blank_link, html);
+    assert!(check_code_blocks_and_links_accessibility(&unsafe_blank_link).is_err());
+
+    let wrapped_pre = html.replacen(
+        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
+        "<span><pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
+        1,
+    );
+    assert_ne!(wrapped_pre, html);
+    assert!(check_code_blocks_and_links_accessibility(&wrapped_pre).is_err());
+
+    let excessive_labelledby = html.replacen(
+        "aria-labelledby=\"step-1-heading\"",
+        "aria-labelledby=\"step-1-heading step-2-heading why-heading database-heading start-heading\"",
+        1,
+    );
+    assert_ne!(excessive_labelledby, html);
+    assert!(check_code_blocks_and_links_accessibility(&excessive_labelledby).is_err());
 
     let dangling_ref = html.replacen(
         "aria-labelledby=\"step-1-heading\"",

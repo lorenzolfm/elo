@@ -57,6 +57,33 @@ fn help_positionals(help: &str) -> &str {
     positionals
 }
 
+fn extract_long_flags(text: &str) -> std::collections::BTreeSet<String> {
+    let mut flags = std::collections::BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'-'
+            && bytes[index + 1] == b'-'
+            && bytes[index + 2].is_ascii_lowercase()
+            && (index == 0
+                || !matches!(
+                    bytes[index - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'
+                ))
+        {
+            let start = index;
+            index += 2;
+            while index < bytes.len() && matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-') {
+                index += 1;
+            }
+            flags.insert(text[start..index].to_owned());
+        } else {
+            index += 1;
+        }
+    }
+    flags
+}
+
 fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
     let options_start = help
         .find("\nOptions:\n")
