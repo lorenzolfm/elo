@@ -354,13 +354,6 @@ impl PeerUsage {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to peer manager and address relay in follow-up slices of #171"
-    )
-)]
 #[derive(Clone, Copy)]
 enum MemoryResource {
     ReceiveBuffer,
@@ -369,7 +362,7 @@ enum MemoryResource {
 }
 
 impl MemoryResource {
-    const fn max_units(self) -> usize {
+    const fn units_max(self) -> usize {
         match self {
             Self::ReceiveBuffer => RECEIVE_BUFFER_BYTES_MAX,
             Self::SendQueue => SEND_QUEUE_BYTES_MAX,
@@ -385,6 +378,11 @@ impl MemoryResource {
     }
 
     const fn violation(self, used: usize, requested: usize) -> BoundViolation {
+        let units_max = self.units_max();
+        assert!(used <= units_max);
+        if let Some(total) = used.checked_add(requested) {
+            assert!(total > units_max);
+        }
         match self {
             Self::ReceiveBuffer => BoundViolation::ReceiveBuffer { used, requested },
             Self::SendQueue => BoundViolation::SendQueue { used, requested },
@@ -396,13 +394,40 @@ impl MemoryResource {
     }
 
     fn slot_mut(self, usage: &mut PeerUsage) -> &mut usize {
-        match self {
+        let slot = match self {
             Self::ReceiveBuffer => &mut usage.receive_buffer_bytes,
             Self::SendQueue => &mut usage.send_queue_bytes,
             Self::PendingGetData => &mut usage.pending_getdata,
-        }
+        };
+        assert!(*slot <= self.units_max());
+        slot
     }
 }
+
+const _: () = assert!(matches!(
+    MemoryResource::ReceiveBuffer
+        .units_max()
+        .checked_mul(MemoryResource::ReceiveBuffer.unit_bytes()),
+    Some(RECEIVE_BUFFER_BYTES_MAX)
+));
+const _: () = assert!(matches!(
+    MemoryResource::SendQueue
+        .units_max()
+        .checked_mul(MemoryResource::SendQueue.unit_bytes()),
+    Some(SEND_QUEUE_BYTES_MAX)
+));
+const _: () = assert!(matches!(
+    MemoryResource::PendingGetData
+        .units_max()
+        .checked_mul(MemoryResource::PendingGetData.unit_bytes()),
+    Some(PENDING_GETDATA_BYTES_MAX)
+));
+const _: () = assert!(
+    MemoryResource::ReceiveBuffer.units_max() * MemoryResource::ReceiveBuffer.unit_bytes()
+        + MemoryResource::SendQueue.units_max() * MemoryResource::SendQueue.unit_bytes()
+        + MemoryResource::PendingGetData.units_max() * MemoryResource::PendingGetData.unit_bytes()
+        == PEER_MEMORY_BYTES_MAX
+);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResourceTracker {
@@ -520,16 +545,20 @@ impl ResourceTracker {
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
-        let max_units = resource.max_units();
+        let units_max = resource.units_max();
         let used = *resource.slot_mut(slot);
-        assert!(used <= max_units);
-        let Some(next_units) = used.checked_add(amount).filter(|&total| total <= max_units) else {
+        assert!(used <= units_max);
+        let Some(next_units) = used.checked_add(amount).filter(|&total| total <= units_max) else {
             return self.cut(peer, resource.violation(used, amount));
         };
-        let delta_bytes = amount * resource.unit_bytes();
+        let delta_bytes = amount
+            .checked_mul(resource.unit_bytes())
+            .expect("bounded peer charge fits in usize");
         let global_used = self.global_memory_bytes;
-        let next_global = global_used + delta_bytes;
-        if next_global > GLOBAL_MEMORY_BYTES_MAX {
+        let Some(next_global) = global_used
+            .checked_add(delta_bytes)
+            .filter(|&total| total <= GLOBAL_MEMORY_BYTES_MAX)
+        else {
             return self.cut(
                 peer,
                 BoundViolation::GlobalMemory {
@@ -537,10 +566,11 @@ impl ResourceTracker {
                     requested: delta_bytes,
                 },
             );
-        }
-        *resource.slot_mut(slot) = next_units;
+        };
+        let slot_units = resource.slot_mut(slot);
+        *slot_units = next_units;
+        assert!(*slot_units <= units_max);
         self.global_memory_bytes = next_global;
-        assert!(*resource.slot_mut(slot) <= max_units);
         assert!(self.global_memory_bytes >= slot.memory_bytes());
         self.assert_invariants();
         Ok(())
@@ -556,17 +586,22 @@ impl ResourceTracker {
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(ReleaseError::UnknownPeer(peer));
         };
-        let held = *resource.slot_mut(slot);
-        assert!(held <= resource.max_units());
+        let units_max = resource.units_max();
+        let slot_units = resource.slot_mut(slot);
+        let held = *slot_units;
+        assert!(held <= units_max);
         let Some(next_units) = held.checked_sub(amount) else {
             return Err(ReleaseError::Underflow {
                 held,
                 released: amount,
             });
         };
-        let delta_bytes = amount * resource.unit_bytes();
+        let delta_bytes = amount
+            .checked_mul(resource.unit_bytes())
+            .expect("bounded peer release fits in usize");
         assert!(self.global_memory_bytes >= delta_bytes);
-        *resource.slot_mut(slot) = next_units;
+        *slot_units = next_units;
+        assert!(*slot_units <= units_max);
         self.global_memory_bytes -= delta_bytes;
         assert!(self.global_memory_bytes >= slot.memory_bytes());
         self.assert_invariants();
