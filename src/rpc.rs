@@ -72,6 +72,7 @@ enum HelpCategory {
     Blockchain,
     Control,
     Network,
+    Rawtransactions,
 }
 
 impl HelpCategory {
@@ -80,6 +81,7 @@ impl HelpCategory {
             HelpCategory::Blockchain => "Blockchain",
             HelpCategory::Control => "Control",
             HelpCategory::Network => "Network",
+            HelpCategory::Rawtransactions => "Rawtransactions",
         }
     }
 }
@@ -115,16 +117,19 @@ enum RpcMethod {
     GetBlock,
     GetBlockchainInfo,
     GetBlockCount,
+    GetBlockFilter,
     GetBlockHash,
     GetBlockHeader,
     GetChainTips,
     GetDifficulty,
+    GetIndexInfo,
     Help,
     Stop,
     Uptime,
     GetConnectionCount,
     GetNetworkInfo,
     GetPeerInfo,
+    GetRawTransaction,
 }
 
 const BLOCK_HASH_ARG: HelpArg = HelpArg {
@@ -143,6 +148,19 @@ const GET_BLOCK_ARGS: [HelpArg; 2] = [
         arg_type: "numeric or boolean",
         requirement: Requirement::Optional { default: "1" },
         description: "0 or false for hex-encoded data, 1 or true for a JSON object",
+    },
+];
+
+const GET_BLOCK_FILTER_ARGS: [HelpArg; 2] = [
+    BLOCK_HASH_ARG,
+    HelpArg {
+        name: "filtertype",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Optional {
+            default: "\"basic\"",
+        },
+        description: "The type name of the filter",
     },
 ];
 
@@ -165,6 +183,38 @@ const GET_BLOCK_HEADER_ARGS: [HelpArg; 2] = [
     },
 ];
 
+const GET_INDEX_INFO_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "index_name",
+    aliases: &[],
+    arg_type: "string",
+    requirement: Requirement::Optional { default: "\"\"" },
+    description: "Filter results for an index with a specific name",
+}];
+
+const GET_RAW_TRANSACTION_ARGS: [HelpArg; 3] = [
+    HelpArg {
+        name: "txid",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Required,
+        description: "The transaction id as 64 hexadecimal digits",
+    },
+    HelpArg {
+        name: "verbosity",
+        aliases: &["verbose"],
+        arg_type: "boolean or numeric",
+        requirement: Requirement::Optional { default: "false" },
+        description: "false or 0 for hex-encoded data, true or 1 for a JSON object",
+    },
+    HelpArg {
+        name: "blockhash",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Optional { default: "null" },
+        description: "The block in which to look for the transaction",
+    },
+];
+
 const HELP_ARGS: [HelpArg; 1] = [HelpArg {
     name: "command",
     aliases: &[],
@@ -179,16 +229,19 @@ impl RpcMethod {
         RpcMethod::GetBlock,
         RpcMethod::GetBlockchainInfo,
         RpcMethod::GetBlockCount,
+        RpcMethod::GetBlockFilter,
         RpcMethod::GetBlockHash,
         RpcMethod::GetBlockHeader,
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
+        RpcMethod::GetIndexInfo,
         RpcMethod::Help,
         RpcMethod::Stop,
         RpcMethod::Uptime,
         RpcMethod::GetConnectionCount,
         RpcMethod::GetNetworkInfo,
         RpcMethod::GetPeerInfo,
+        RpcMethod::GetRawTransaction,
     ];
 
     const fn parse(name: &str) -> Option<RpcMethod> {
@@ -293,6 +346,18 @@ For verbosity = 1:
                 args: &[],
                 result: "n    (numeric) The current block count.",
             },
+            RpcMethod::GetBlockFilter => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getblockfilter",
+                synopsis: "getblockfilter \"blockhash\" ( \"filtertype\" )",
+                description: "Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex.",
+                args: &GET_BLOCK_FILTER_ARGS,
+                result: "\
+{
+  \"filter\": \"hex\",                 (string) The hex-encoded filter data
+  \"header\": \"hex\"                  (string) The hex-encoded filter header
+}",
+            },
             RpcMethod::GetBlockHash => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getblockhash",
@@ -355,6 +420,21 @@ For verbose = true:
                 description: "Returns the proof-of-work difficulty as a multiple of the minimum difficulty.",
                 args: &[],
                 result: "n    (numeric) The proof-of-work difficulty as a multiple of the minimum difficulty.",
+            },
+            RpcMethod::GetIndexInfo => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "getindexinfo",
+                synopsis: "getindexinfo ( \"index_name\" )",
+                description: "Returns the status of one or all available indices currently running in the node.",
+                args: &GET_INDEX_INFO_ARGS,
+                result: "\
+{
+  \"name\": {                        (json object) The name of the index
+    \"synced\": bool,                (boolean) Whether the index is synced or not
+    \"best_block_height\": n         (numeric) The block height to which the index is synced
+  },
+  ...
+}",
             },
             RpcMethod::Help => HelpEntry {
                 category: HelpCategory::Control,
@@ -471,6 +551,38 @@ For verbose = true:
   },
   ...
 ]",
+            },
+            RpcMethod::GetRawTransaction => HelpEntry {
+                category: HelpCategory::Rawtransactions,
+                name: "getrawtransaction",
+                synopsis: "getrawtransaction \"txid\" ( verbosity \"blockhash\" )",
+                description: "Return the raw confirmed transaction data as hex (verbosity 0) or a JSON object (verbosity 1). Requires --txindex or blockhash.",
+                args: &GET_RAW_TRANSACTION_ARGS,
+                result: "\
+For verbosity = false or 0:
+\"hex\"    (string) The serialized, hex-encoded data for 'txid'.
+
+For verbosity = true or 1:
+{
+  \"txid\": \"hex\",                   (string) The transaction id
+  \"hash\": \"hex\",                   (string) The transaction hash (differs from txid for witness transactions)
+  \"version\": n,                    (numeric) The version
+  \"size\": n,                       (numeric) The serialized transaction size
+  \"vsize\": n,                      (numeric) The virtual transaction size (differs from size for witness transactions)
+  \"weight\": n,                     (numeric) The transaction's weight (between vsize*4-3 and vsize*4)
+  \"locktime\": n,                   (numeric) The lock time
+  \"vin\": [                         (json array) Transaction inputs
+    ...
+  ],
+  \"vout\": [                        (json array) Transaction outputs
+    ...
+  ],
+  \"hex\": \"hex\",                    (string) The serialized, hex-encoded data for 'txid'
+  \"blockhash\": \"hex\",              (string) The block hash
+  \"confirmations\": n,              (numeric) The confirmations
+  \"time\": n,                       (numeric) The block time in UNIX epoch seconds
+  \"blocktime\": n                   (numeric) The block time in UNIX epoch seconds
+}",
             },
         }
     }
@@ -760,6 +872,7 @@ pub struct Server {
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stale_tip: Box<dyn Fn() -> bool>,
     proxy: crate::net::ProxyConfig,
+    indexes: crate::index::IndexConfig,
     stop: std::cell::Cell<bool>,
 }
 
@@ -768,6 +881,7 @@ impl std::fmt::Debug for Server {
         f.debug_struct("Server")
             .field("cookie", &self.cookie.path)
             .field("proxy", &self.proxy)
+            .field("indexes", &self.indexes)
             .field("stop", &self.stop.get())
             .finish()
     }
@@ -788,6 +902,7 @@ impl Server {
             peers,
             stale_tip,
             crate::net::ProxyConfig::default(),
+            crate::index::IndexConfig::default(),
         )
     }
 
@@ -798,6 +913,7 @@ impl Server {
         peers: impl Fn() -> Vec<PeerInfo> + 'static,
         stale_tip: impl Fn() -> bool + 'static,
         proxy: crate::net::ProxyConfig,
+        indexes: crate::index::IndexConfig,
     ) -> Result<Server, std::io::Error> {
         let cookie = CookieFile::create(cookie_path)?;
         Ok(Server {
@@ -807,6 +923,7 @@ impl Server {
             peers: Box::new(peers),
             stale_tip: Box::new(stale_tip),
             proxy,
+            indexes,
             stop: std::cell::Cell::new(false),
         })
     }
@@ -1066,6 +1183,7 @@ impl Server {
                 Ok(crate::json::Value::String(hash))
             }
             RpcMethod::GetBlock => self.get_block(params),
+            RpcMethod::GetBlockFilter => self.get_block_filter(params),
             RpcMethod::GetBlockHash => self.get_block_hash(params),
             RpcMethod::GetBlockHeader => self.get_block_header(params),
             RpcMethod::GetBlockchainInfo => {
@@ -1080,6 +1198,7 @@ impl Server {
                 require_no_params(params)?;
                 Ok(self.get_difficulty())
             }
+            RpcMethod::GetIndexInfo => self.get_index_info(params),
             RpcMethod::GetNetworkInfo => {
                 require_no_params(params)?;
                 Ok(self.get_network_info())
@@ -1092,6 +1211,7 @@ impl Server {
                 require_no_params(params)?;
                 Ok(self.get_peer_info())
             }
+            RpcMethod::GetRawTransaction => self.get_raw_transaction(params),
             RpcMethod::Uptime => {
                 require_no_params(params)?;
                 Ok(self.uptime())
@@ -1360,6 +1480,220 @@ impl Server {
 
     fn get_difficulty(&self) -> crate::json::Value {
         crate::json::Value::float(crate::pow::difficulty(self.chain.tip_bits()))
+    }
+
+    fn get_index_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [index_name_value] = take_params(params, &GET_INDEX_INFO_ARGS)?;
+        let filter_name = match index_name_value.as_ref() {
+            None => None,
+            Some(value) if value.is_null() => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
+            })?),
+        };
+        if (self.indexes.txindex || self.indexes.blockfilterindex)
+            && self.chain.is_commit_in_flight()
+        {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Storage commit in flight",
+            ));
+        }
+        let block_count = self.chain.block_count();
+        let mut entries = Vec::with_capacity(2);
+        if self.indexes.txindex && filter_name.is_none_or(|name| name == "txindex") {
+            let best_height = match (self.chain.txpos_height(), self.chain.txid_height()) {
+                (Some(pos), Some(id)) => Some(pos.min(id)),
+                _ => None,
+            };
+            entries.push((
+                String::from("txindex"),
+                index_info_entry(best_height, block_count),
+            ));
+        }
+        if self.indexes.blockfilterindex
+            && filter_name.is_none_or(|name| name == "basic block filter index")
+        {
+            let best_height = self.chain.filter_height();
+            entries.push((
+                String::from("basic block filter index"),
+                index_info_entry(best_height, block_count),
+            ));
+        }
+        Ok(crate::json::Value::Object(entries))
+    }
+
+    fn get_block_filter(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hash_value, filtertype_value] = take_params(params, &GET_BLOCK_FILTER_ARGS)?;
+        let hash_value = hash_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
+        let Some(hash_str) = hash_value.as_str() else {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ));
+        };
+        let hash = parse_display_hash(hash_str)?;
+        let filtertype = match filtertype_value.as_ref() {
+            None => "basic",
+            Some(value) if value.is_null() => "basic",
+            Some(value) => value.as_str().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
+            })?,
+        };
+        if filtertype != "basic" {
+            return Err(RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "Unknown filtertype",
+            ));
+        }
+        if !self.indexes.blockfilterindex {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Index is not enabled for filtertype basic",
+            ));
+        }
+        if self.chain.is_commit_in_flight() {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Storage commit in flight",
+            ));
+        }
+        let info = self
+            .chain
+            .header_info(hash)
+            .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"))?;
+        if !matches!(info.status, crate::chain::HeaderStatus::Connected { .. }) {
+            return Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Block not found on active chain",
+            ));
+        }
+        let stored = self
+            .chain
+            .read_block_filter(info.height)
+            .map_err(index_error)?
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Filter not found"))?;
+        Ok(crate::json::Value::Object(vec![
+            (
+                String::from("filter"),
+                crate::json::Value::String(hex_lower(stored.bytes())),
+            ),
+            (
+                String::from("header"),
+                crate::json::Value::String(stored.filter_header_display().to_string()),
+            ),
+        ]))
+    }
+
+    fn get_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [txid_value, verbosity_value, blockhash_value] =
+            take_params(params, &GET_RAW_TRANSACTION_ARGS)?;
+        let txid_value =
+            txid_value.ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: txid"))?;
+        let Some(txid_str) = txid_value.as_str() else {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ));
+        };
+        let txid = parse_display_hash(txid_str)?;
+        let verbosity = parse_tx_verbosity(verbosity_value.as_ref())?;
+        let blockhash = match blockhash_value.as_ref() {
+            None => None,
+            Some(value) if value.is_null() => None,
+            Some(value) => {
+                let Some(blockhash_str) = value.as_str() else {
+                    return Err(RpcError::new(
+                        RPC_TYPE_ERROR,
+                        "JSON value is not a string as expected",
+                    ));
+                };
+                Some(parse_display_hash(blockhash_str)?)
+            }
+        };
+
+        if let Some(blockhash) = blockhash {
+            let (info, raw_block) = self
+                .chain
+                .read_block(blockhash)
+                .map_err(read_stored_block_error)?;
+            let Some(block) = crate::block::Block::decode_exact(&raw_block) else {
+                return Err(RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    "Block data could not be decoded",
+                ));
+            };
+            let Some(transactions) = &block.transactions else {
+                return Err(RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    "Block data has no transactions",
+                ));
+            };
+            let Some(tx) = transactions
+                .iter()
+                .find(|candidate| candidate.txid() == txid)
+            else {
+                return Err(RpcError::new(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    "No such transaction found in the provided block.",
+                ));
+            };
+            let mut raw_tx = Vec::with_capacity(tx.size_with_witness());
+            <crate::transaction::Transaction as crate::serialize::Encode>::encode(tx, &mut raw_tx);
+            return match verbosity {
+                BlockVerbosity::Hex => Ok(crate::json::Value::String(hex_lower(&raw_tx))),
+                BlockVerbosity::Json => transaction_json(tx, &raw_tx, info),
+            };
+        }
+
+        if !self.indexes.txindex {
+            return Err(RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "No such mempool transaction. Use --txindex or provide a block hash to enable blockchain transaction queries.",
+            ));
+        }
+        if self.chain.is_commit_in_flight() {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Storage commit in flight",
+            ));
+        }
+        let stored = self
+            .chain
+            .read_transaction_by_txid(*txid.as_byte_array())
+            .map_err(index_error)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    "No such mempool or blockchain transaction.",
+                )
+            })?;
+        match verbosity {
+            BlockVerbosity::Hex => Ok(crate::json::Value::String(hex_lower(stored.bytes()))),
+            BlockVerbosity::Json => {
+                let mut slice = stored.bytes();
+                let Ok(tx) = <crate::transaction::Transaction as crate::serialize::Decode>::decode(
+                    &mut slice,
+                ) else {
+                    return Err(RpcError::new(
+                        RPC_INTERNAL_ERROR,
+                        "Transaction data could not be decoded",
+                    ));
+                };
+                if !slice.is_empty() {
+                    return Err(RpcError::new(
+                        RPC_INTERNAL_ERROR,
+                        "Transaction data has trailing bytes",
+                    ));
+                }
+                let info = self
+                    .chain
+                    .header_info(stored.block_hash)
+                    .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "Block header not found"))?;
+                transaction_json(&tx, stored.bytes(), info)
+            }
+        }
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -1707,6 +2041,232 @@ fn parse_block_verbosity(value: Option<&crate::json::Value>) -> Result<BlockVerb
             "Verbosity must be 0 or 1",
         )),
     }
+}
+
+fn parse_tx_verbosity(value: Option<&crate::json::Value>) -> Result<BlockVerbosity, RpcError> {
+    let Some(value) = value else {
+        return Ok(BlockVerbosity::Hex);
+    };
+    if value.is_null() {
+        return Ok(BlockVerbosity::Hex);
+    }
+    if let Some(flag) = value.as_bool() {
+        return Ok(if flag {
+            BlockVerbosity::Json
+        } else {
+            BlockVerbosity::Hex
+        });
+    }
+    let Some(level) = value.as_i64() else {
+        return Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "JSON value is not a boolean or integer as expected",
+        ));
+    };
+    match level {
+        0 => Ok(BlockVerbosity::Hex),
+        1 => Ok(BlockVerbosity::Json),
+        _ => Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "Verbosity must be 0 or 1",
+        )),
+    }
+}
+
+fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::json::Value {
+    let synced = best_height == Some(block_count);
+    let best_block_height = usize_to_u64(best_height.unwrap_or(0));
+    crate::json::Value::Object(vec![
+        (String::from("synced"), crate::json::Value::Bool(synced)),
+        (
+            String::from("best_block_height"),
+            crate::json::Value::unsigned(best_block_height),
+        ),
+    ])
+}
+
+fn index_error(error: crate::index::IndexError) -> RpcError {
+    RpcError::new(RPC_INTERNAL_ERROR, error.to_string())
+}
+
+fn script_pubkey_type(script: &[u8]) -> &'static str {
+    if script.first() == Some(&crate::script::OP_RETURN) {
+        return "nulldata";
+    }
+    if script.len() == 25
+        && script[0] == 0x76
+        && script[1] == 0xa9
+        && script[2] == 0x14
+        && script[23] == 0x88
+        && script[24] == 0xac
+    {
+        return "pubkeyhash";
+    }
+    if script.len() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87 {
+        return "scripthash";
+    }
+    if script.len() == 22 && script[0] == 0x00 && script[1] == 0x14 {
+        return "witness_v0_keyhash";
+    }
+    if script.len() == 34 && script[0] == 0x00 && script[1] == 0x20 {
+        return "witness_v0_scripthash";
+    }
+    if script.len() == 34 && script[0] == 0x51 && script[1] == 0x20 {
+        return "witness_v1_taproot";
+    }
+    if (4..=42).contains(&script.len())
+        && (0x51..=0x60).contains(&script[0])
+        && usize::from(script[1]) + 2 == script.len()
+    {
+        return "witness_unknown";
+    }
+    "nonstandard"
+}
+
+fn transaction_json(
+    tx: &crate::transaction::Transaction,
+    raw_tx: &[u8],
+    info: crate::chain::HeaderInfo,
+) -> Result<crate::json::Value, RpcError> {
+    let crate::chain::HeaderStatus::Connected { confirmations, .. } = info.status else {
+        return Err(RpcError::new(
+            RPC_INTERNAL_ERROR,
+            "Transaction block is not connected",
+        ));
+    };
+    let size = tx.size_with_witness();
+    let weight = tx.weight();
+    let vsize = weight.div_ceil(crate::transaction::WITNESS_SCALE_FACTOR);
+    let is_coinbase = tx.coinbase_input().is_some();
+
+    let mut vin = Vec::with_capacity(tx.inputs().len());
+    for input in tx.inputs() {
+        let mut entry = Vec::with_capacity(4);
+        if is_coinbase {
+            entry.push((
+                String::from("coinbase"),
+                crate::json::Value::String(hex_lower(&input.script_sig)),
+            ));
+        } else {
+            entry.push((
+                String::from("txid"),
+                crate::json::Value::String(
+                    crate::chain::hash_display(input.previous_output.txid).to_string(),
+                ),
+            ));
+            entry.push((
+                String::from("vout"),
+                crate::json::Value::unsigned(u64::from(input.previous_output.vout)),
+            ));
+            entry.push((
+                String::from("scriptSig"),
+                crate::json::Value::Object(vec![(
+                    String::from("hex"),
+                    crate::json::Value::String(hex_lower(&input.script_sig)),
+                )]),
+            ));
+        }
+        if !input.witness.is_empty() {
+            let items = input
+                .witness
+                .items()
+                .into_iter()
+                .map(|item| crate::json::Value::String(hex_lower(item)))
+                .collect();
+            entry.push((
+                String::from("txinwitness"),
+                crate::json::Value::Array(items),
+            ));
+        }
+        entry.push((
+            String::from("sequence"),
+            crate::json::Value::unsigned(u64::from(input.sequence)),
+        ));
+        vin.push(crate::json::Value::Object(entry));
+    }
+
+    let mut vout = Vec::with_capacity(tx.outputs().len());
+    for (index, output) in tx.outputs().iter().enumerate() {
+        vout.push(crate::json::Value::Object(vec![
+            (
+                String::from("value"),
+                crate::json::Value::btc_amount(output.value),
+            ),
+            (
+                String::from("n"),
+                crate::json::Value::unsigned(usize_to_u64(index)),
+            ),
+            (
+                String::from("scriptPubKey"),
+                crate::json::Value::Object(vec![
+                    (
+                        String::from("hex"),
+                        crate::json::Value::String(hex_lower(&output.script_pubkey)),
+                    ),
+                    (
+                        String::from("type"),
+                        crate::json::Value::String(String::from(script_pubkey_type(
+                            &output.script_pubkey,
+                        ))),
+                    ),
+                ]),
+            ),
+        ]));
+    }
+
+    let block_time = u64::from(info.header.time);
+    Ok(crate::json::Value::Object(vec![
+        (
+            String::from("txid"),
+            crate::json::Value::String(crate::chain::hash_display(tx.txid()).to_string()),
+        ),
+        (
+            String::from("hash"),
+            crate::json::Value::String(crate::chain::hash_display(tx.wtxid()).to_string()),
+        ),
+        (
+            String::from("version"),
+            crate::json::Value::unsigned(u64::from(tx.version())),
+        ),
+        (
+            String::from("size"),
+            crate::json::Value::unsigned(usize_to_u64(size)),
+        ),
+        (
+            String::from("vsize"),
+            crate::json::Value::unsigned(usize_to_u64(vsize)),
+        ),
+        (
+            String::from("weight"),
+            crate::json::Value::unsigned(usize_to_u64(weight)),
+        ),
+        (
+            String::from("locktime"),
+            crate::json::Value::unsigned(u64::from(tx.lock_time().to_u32())),
+        ),
+        (String::from("vin"), crate::json::Value::Array(vin)),
+        (String::from("vout"), crate::json::Value::Array(vout)),
+        (
+            String::from("hex"),
+            crate::json::Value::String(hex_lower(raw_tx)),
+        ),
+        (
+            String::from("blockhash"),
+            crate::json::Value::String(crate::chain::hash_display(info.hash).to_string()),
+        ),
+        (
+            String::from("confirmations"),
+            crate::json::Value::unsigned(confirmations.get()),
+        ),
+        (
+            String::from("time"),
+            crate::json::Value::unsigned(block_time),
+        ),
+        (
+            String::from("blocktime"),
+            crate::json::Value::unsigned(block_time),
+        ),
+    ]))
 }
 
 fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcError {
@@ -2364,6 +2924,7 @@ pub(crate) mod fuzz {
                 peers: Box::new(Vec::new),
                 stale_tip: Box::new(|| false),
                 proxy: crate::net::ProxyConfig::default(),
+                indexes: crate::index::IndexConfig::default(),
                 stop: std::cell::Cell::new(false),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
@@ -5480,6 +6041,7 @@ mod tests {
                 },
                 || false,
                 proxy,
+                crate::index::IndexConfig::default(),
             )
             .unwrap();
             let auth = format!(
@@ -5548,5 +6110,562 @@ mod tests {
                 Some("short.onion:8333")
             );
         }
+    }
+
+    #[test]
+    fn index_rpcs_report_status_filters_and_transactions_and_handle_errors() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let dir = std::env::temp_dir().join(format!(
+            "elo-rpc-indexes-{}-{}",
+            std::process::id(),
+            crate::net::clock()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = crate::net::clock();
+        let mut chain = crate::chain::Chain::open(
+            regtest,
+            &dir,
+            now,
+            regtest.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+
+        let mut script_sig = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
+            .as_slice()
+            .to_vec();
+        script_sig.push(0x00);
+        let p2pkh = [
+            &[0x76_u8, 0xa9, 0x14][..],
+            &[0x11_u8; 20][..],
+            &[0x88, 0xac][..],
+        ]
+        .concat();
+        let p2sh = [&[0xa9_u8, 0x14][..], &[0x22_u8; 20][..], &[0x87][..]].concat();
+        let p2wpkh = [&[0x00_u8, 0x14][..], &[0x33_u8; 20][..]].concat();
+        let p2wsh = [&[0x00_u8, 0x20][..], &[0x44_u8; 32][..]].concat();
+        let p2tr = [&[0x51_u8, 0x20][..], &[0x55_u8; 32][..]].concat();
+        let witness_unknown = [&[0x52_u8, 0x02][..], &[0xaa, 0xbb][..]].concat();
+        let nulldata = vec![0x6a, 0x02, 0xde, 0xad];
+        let coinbase = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 1_000_000_000,
+                    script_pubkey: p2pkh,
+                },
+                crate::transaction::TxOut {
+                    value: 1_000_000_000,
+                    script_pubkey: p2sh,
+                },
+                crate::transaction::TxOut {
+                    value: 1_000_000_000,
+                    script_pubkey: p2wpkh,
+                },
+                crate::transaction::TxOut {
+                    value: 1_000_000_000,
+                    script_pubkey: p2wsh,
+                },
+                crate::transaction::TxOut {
+                    value: 500_000_000,
+                    script_pubkey: p2tr,
+                },
+                crate::transaction::TxOut {
+                    value: 500_000_000,
+                    script_pubkey: witness_unknown,
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: nulldata,
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let cb_txid = crate::chain::hash_display(coinbase.txid()).to_string();
+        let header1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: *coinbase.txid().as_byte_array(),
+            time: genesis.time + 1,
+            bits: genesis.bits,
+            nonce: 0,
+        });
+        let block1 = crate::block::Block {
+            header: header1,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase.clone(),
+                rest: Vec::new(),
+            }),
+        };
+        let header2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: header1.hash(),
+            merkle_root: [0xbb; 32],
+            time: header1.time + 1,
+            bits: genesis.bits,
+            nonce: 0,
+        });
+        chain
+            .extend(crate::fixtures::headers_batch(&[header1, header2]), now)
+            .unwrap();
+        let pos1 = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
+        let mut raw1 = Vec::new();
+        crate::serialize::Encode::encode(&block1, &mut raw1);
+        let checked1 = crate::block::CheckedBlock::decode_raw(pos1, &raw1).unwrap();
+        chain.connect_blocks(&checked1, &[]).unwrap();
+
+        let block1_hash = crate::chain::hash_display(header1.hash()).to_string();
+        let header2_hash = crate::chain::hash_display(header2.hash()).to_string();
+        let unknown_hash = "11".repeat(32);
+
+        let cookie_off = temp_cookie("indexes-off");
+        let server_off = start_server(&chain, cookie_off).unwrap();
+        let auth_off = format!(
+            "Basic {}",
+            encode_base64(server_off.cookie.credentials.as_bytes())
+        );
+        let call_off = |body: &str| ok_json(post(&server_off, Some(&auth_off), body));
+
+        let info_off = call_off(r#"{"jsonrpc":"2.0","id":1,"method":"getindexinfo","params":[]}"#);
+        assert_eq!(
+            field(&info_off, "result"),
+            &crate::json::Value::Object(Vec::new())
+        );
+
+        let filter_off = call_off(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&filter_off, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let tx_off = call_off(&format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"getrawtransaction","params":["{cb_txid}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&tx_off, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let tx_by_block = call_off(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"getrawtransaction","params":["{cb_txid}",true,"{block1_hash}"]}}"#
+        ));
+        let tx_obj = field(&tx_by_block, "result");
+        assert_eq!(field(tx_obj, "txid").as_str(), Some(cb_txid.as_str()));
+        assert_eq!(field(tx_obj, "hash").as_str(), Some(cb_txid.as_str()));
+        assert_eq!(field(tx_obj, "version").as_i64(), Some(2));
+        assert_eq!(
+            field(tx_obj, "blockhash").as_str(),
+            Some(block1_hash.as_str())
+        );
+        assert_eq!(field(tx_obj, "confirmations").as_i64(), Some(1));
+        assert_eq!(
+            field(tx_obj, "time").as_i64(),
+            Some(i64::from(header1.time))
+        );
+        assert_eq!(
+            field(tx_obj, "blocktime").as_i64(),
+            Some(i64::from(header1.time))
+        );
+        let crate::json::Value::Array(vouts) = field(tx_obj, "vout") else {
+            panic!("expected vout array");
+        };
+        assert_eq!(vouts.len(), 8);
+        assert_eq!(field(&vouts[0], "value").to_json(), "10.00000000");
+        assert_eq!(
+            field(field(&vouts[0], "scriptPubKey"), "type").as_str(),
+            Some("pubkeyhash")
+        );
+        assert_eq!(
+            field(field(&vouts[1], "scriptPubKey"), "type").as_str(),
+            Some("scripthash")
+        );
+        assert_eq!(
+            field(field(&vouts[2], "scriptPubKey"), "type").as_str(),
+            Some("witness_v0_keyhash")
+        );
+        assert_eq!(
+            field(field(&vouts[3], "scriptPubKey"), "type").as_str(),
+            Some("witness_v0_scripthash")
+        );
+        assert_eq!(
+            field(field(&vouts[4], "scriptPubKey"), "type").as_str(),
+            Some("witness_v1_taproot")
+        );
+        assert_eq!(
+            field(field(&vouts[5], "scriptPubKey"), "type").as_str(),
+            Some("witness_unknown")
+        );
+        assert_eq!(
+            field(field(&vouts[6], "scriptPubKey"), "type").as_str(),
+            Some("nulldata")
+        );
+        assert_eq!(
+            field(field(&vouts[7], "scriptPubKey"), "type").as_str(),
+            Some("nonstandard")
+        );
+
+        let missing_in_block = call_off(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"getrawtransaction","params":["{unknown_hash}",false,"{block1_hash}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&missing_in_block, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let indexes = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: true,
+        };
+        let cookie_on = temp_cookie("indexes-on");
+        let server_on = super::Server::start_with_proxy(
+            chain.view(),
+            cookie_on,
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+            crate::net::ProxyConfig::default(),
+            indexes,
+        )
+        .unwrap();
+        let auth_on = format!(
+            "Basic {}",
+            encode_base64(server_on.cookie.credentials.as_bytes())
+        );
+        let call_on = |body: &str| ok_json(post(&server_on, Some(&auth_on), body));
+
+        let pre_info = call_on(r#"{"jsonrpc":"2.0","id":6,"method":"getindexinfo","params":[]}"#);
+        let pre_res = field(&pre_info, "result");
+        assert_eq!(
+            field(field(pre_res, "txindex"), "synced").as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            field(field(pre_res, "txindex"), "best_block_height").as_i64(),
+            Some(0)
+        );
+        assert_eq!(
+            field(field(pre_res, "basic block filter index"), "synced").as_bool(),
+            Some(false)
+        );
+
+        let unindexed_filter = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&unindexed_filter, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut runner = crate::index::IndexRunner::open(chain.view(), indexes).unwrap();
+            let mut bf = false;
+            let mut tp = false;
+            let mut ti = false;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                runner.run(|progress| {
+                    match progress.name {
+                        crate::index::IndexName::BlockFilter if progress.height == 1 => bf = true,
+                        crate::index::IndexName::Txpos if progress.height == 1 => tp = true,
+                        crate::index::IndexName::Txid if progress.height == 1 => ti = true,
+                        _ => {}
+                    }
+                    if bf && tp && ti {
+                        Err(std::io::Error::other("done"))
+                    } else {
+                        Ok(())
+                    }
+                }),
+            )
+            .await;
+            runner.drain().await;
+        });
+
+        let synced_info =
+            call_on(r#"{"jsonrpc":"2.0","id":8,"method":"getindexinfo","params":[null]}"#);
+        let synced_res = field(&synced_info, "result");
+        assert_eq!(
+            field(field(synced_res, "txindex"), "synced").as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            field(field(synced_res, "txindex"), "best_block_height").as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            field(field(synced_res, "basic block filter index"), "synced").as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            field(
+                field(synced_res, "basic block filter index"),
+                "best_block_height"
+            )
+            .as_i64(),
+            Some(1)
+        );
+
+        let filtered_info =
+            call_on(r#"{"jsonrpc":"2.0","id":9,"method":"getindexinfo","params":["txindex"]}"#);
+        let filtered_res = field(&filtered_info, "result");
+        assert!(has_field(filtered_res, "txindex"));
+        assert!(!has_field(filtered_res, "basic block filter index"));
+
+        let missing_info =
+            call_on(r#"{"jsonrpc":"2.0","id":10,"method":"getindexinfo","params":["unknown"]}"#);
+        assert_eq!(
+            field(&missing_info, "result"),
+            &crate::json::Value::Object(Vec::new())
+        );
+
+        let bad_info_type =
+            call_on(r#"{"jsonrpc":"2.0","id":11,"method":"getindexinfo","params":[123]}"#);
+        assert_eq!(
+            field(field(&bad_info_type, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+
+        let filter_resp = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"getblockfilter","params":["{block1_hash}","basic"]}}"#
+        ));
+        let stored_filter = chain.read_block_filter(1).unwrap().unwrap();
+        assert_eq!(
+            field(field(&filter_resp, "result"), "filter").as_str(),
+            Some(super::hex_lower(stored_filter.bytes()).as_str())
+        );
+        assert_eq!(
+            field(field(&filter_resp, "result"), "header").as_str(),
+            Some(stored_filter.filter_header_display().to_string().as_str())
+        );
+
+        let bad_filtertype = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"getblockfilter","params":["{block1_hash}","extended"]}}"#
+        ));
+        assert_eq!(
+            field(field(&bad_filtertype, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let unconnected_filter = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":14,"method":"getblockfilter","params":["{header2_hash}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&unconnected_filter, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+
+        let unknown_filter = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"getblockfilter","params":["{unknown_hash}"]}}"#
+        ));
+        assert_eq!(
+            field(field(&unknown_filter, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let mut expected_raw_tx = Vec::new();
+        <crate::transaction::Transaction as crate::serialize::Encode>::encode(
+            &coinbase,
+            &mut expected_raw_tx,
+        );
+        let expected_hex = super::hex_lower(&expected_raw_tx);
+
+        let tx_hex = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":16,"method":"getrawtransaction","params":["{cb_txid}"]}}"#
+        ));
+        assert_eq!(
+            field(&tx_hex, "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+
+        let tx_verbose = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":17,"method":"getrawtransaction","params":{{"txid":"{cb_txid}","verbose":1}}}}"#
+        ));
+        let tx_verbose_res = field(&tx_verbose, "result");
+        assert_eq!(
+            field(tx_verbose_res, "hex").as_str(),
+            Some(expected_hex.as_str())
+        );
+        assert_eq!(
+            field(tx_verbose_res, "size").as_i64(),
+            Some(i64::try_from(expected_raw_tx.len()).unwrap())
+        );
+        assert_eq!(
+            field(tx_verbose_res, "weight").as_i64(),
+            Some(i64::try_from(expected_raw_tx.len() * 4).unwrap())
+        );
+        assert_eq!(
+            field(tx_verbose_res, "vsize").as_i64(),
+            Some(i64::try_from(expected_raw_tx.len()).unwrap())
+        );
+
+        let tx_unknown = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":18,"method":"getrawtransaction","params":["{unknown_hash}",0]}}"#
+        ));
+        assert_eq!(
+            field(field(&tx_unknown, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_ADDRESS_OR_KEY)
+        );
+
+        let bad_verbosity = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":19,"method":"getrawtransaction","params":["{cb_txid}",2]}}"#
+        ));
+        assert_eq!(
+            field(field(&bad_verbosity, "error"), "code").as_i64(),
+            Some(super::RPC_INVALID_PARAMETER)
+        );
+
+        let bad_verbosity_type = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":20,"method":"getrawtransaction","params":["{cb_txid}","yes"]}}"#
+        ));
+        assert_eq!(
+            field(field(&bad_verbosity_type, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+
+        let missing_blockhash_filter =
+            call_on(r#"{"jsonrpc":"2.0","id":21,"method":"getblockfilter","params":[]}"#);
+        assert_eq!(
+            field(field(&missing_blockhash_filter, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+        let nonstring_blockhash_filter =
+            call_on(r#"{"jsonrpc":"2.0","id":22,"method":"getblockfilter","params":[123]}"#);
+        assert_eq!(
+            field(field(&nonstring_blockhash_filter, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+        let nonstring_filtertype = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":23,"method":"getblockfilter","params":["{block1_hash}",123]}}"#
+        ));
+        assert_eq!(
+            field(field(&nonstring_filtertype, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+        let null_filtertype = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":24,"method":"getblockfilter","params":["{block1_hash}",null]}}"#
+        ));
+        assert_eq!(
+            field(field(&null_filtertype, "result"), "filter").as_str(),
+            Some(super::hex_lower(stored_filter.bytes()).as_str())
+        );
+
+        let missing_txid =
+            call_on(r#"{"jsonrpc":"2.0","id":25,"method":"getrawtransaction","params":[]}"#);
+        assert_eq!(
+            field(field(&missing_txid, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+        let nonstring_txid =
+            call_on(r#"{"jsonrpc":"2.0","id":26,"method":"getrawtransaction","params":[123]}"#);
+        assert_eq!(
+            field(field(&nonstring_txid, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+        let nonstring_blockhash = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":27,"method":"getrawtransaction","params":["{cb_txid}",null,123]}}"#
+        ));
+        assert_eq!(
+            field(field(&nonstring_blockhash, "error"), "code").as_i64(),
+            Some(super::RPC_TYPE_ERROR)
+        );
+        let null_blockhash = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":28,"method":"getrawtransaction","params":["{cb_txid}",false,null]}}"#
+        ));
+        assert_eq!(
+            field(&null_blockhash, "result").as_str(),
+            Some(expected_hex.as_str())
+        );
+
+        let mut witness_bytes = Vec::new();
+        crate::serialize::write_compact_size(&mut witness_bytes, 2);
+        crate::serialize::write_string(&mut witness_bytes, &[0xde, 0xad]);
+        crate::serialize::write_string(&mut witness_bytes, &[0xbe, 0xef]);
+        let mut witness_slice = witness_bytes.as_slice();
+        let witness =
+            <crate::transaction::Witness as crate::serialize::Decode>::decode(&mut witness_slice)
+                .unwrap();
+        let regular_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: coinbase.txid(),
+                    vout: 0,
+                },
+                script_sig: vec![0x01, 0x51],
+                sequence: 0xffff_fffe,
+                witness,
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1,
+                script_pubkey: vec![0x51],
+            }],
+            42,
+        )
+        .unwrap();
+        let mut regular_raw = Vec::new();
+        <crate::transaction::Transaction as crate::serialize::Encode>::encode(
+            &regular_tx,
+            &mut regular_raw,
+        );
+        let info1 = chain.view().header_info(header1.hash()).unwrap();
+        let regular_json = super::transaction_json(&regular_tx, &regular_raw, info1).unwrap();
+        assert_ne!(
+            field(&regular_json, "txid").as_str(),
+            field(&regular_json, "hash").as_str()
+        );
+        assert!(
+            field(&regular_json, "vsize").as_i64().unwrap()
+                < field(&regular_json, "size").as_i64().unwrap()
+        );
+        assert_eq!(field(&regular_json, "locktime").as_i64(), Some(42));
+        let crate::json::Value::Array(vins) = field(&regular_json, "vin") else {
+            panic!("expected vin array");
+        };
+        assert_eq!(field(&vins[0], "txid").as_str(), Some(cb_txid.as_str()));
+        assert_eq!(field(&vins[0], "vout").as_i64(), Some(0));
+        assert_eq!(
+            field(field(&vins[0], "scriptSig"), "hex").as_str(),
+            Some("0151")
+        );
+        assert_eq!(
+            field(&vins[0], "txinwitness"),
+            &crate::json::Value::Array(vec![
+                crate::json::Value::String(String::from("dead")),
+                crate::json::Value::String(String::from("beef")),
+            ])
+        );
+        assert_eq!(field(&vins[0], "sequence").as_i64(), Some(0xffff_fffe));
+        let crate::json::Value::Array(reg_vouts) = field(&regular_json, "vout") else {
+            panic!("expected vout array");
+        };
+        assert_eq!(field(&reg_vouts[0], "value").to_json(), "0.00000001");
+        assert_eq!(
+            crate::json::Value::btc_amount(-100_000_001).to_json(),
+            "-1.00000001"
+        );
+        assert!(format!("{server_on:?}").contains("blockfilterindex: true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

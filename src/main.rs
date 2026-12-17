@@ -176,6 +176,13 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
     };
+    let index_config = match &options.storage {
+        Some(storage) => elo::index::IndexConfig {
+            blockfilterindex: storage.blockfilterindex,
+            txindex: storage.txindex,
+        },
+        None => elo::index::IndexConfig::default(),
+    };
     let (chain, mut index_runner) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
@@ -202,14 +209,8 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
                 Err(signal) => return stop(signal),
             };
-            let runner = if storage.blockfilterindex || storage.txindex {
-                match elo::index::IndexRunner::open(
-                    chain.view(),
-                    elo::index::IndexConfig {
-                        blockfilterindex: storage.blockfilterindex,
-                        txindex: storage.txindex,
-                    },
-                ) {
+            let runner = if index_config.blockfilterindex || index_config.txindex {
+                match elo::index::IndexRunner::open(chain.view(), index_config) {
                     Ok(runner) => Some(runner),
                     Err(error) => return exit(&format_args!("index: {error}")),
                 }
@@ -313,6 +314,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
+                index_config,
             ) {
                 Ok(server) => server,
                 Err(error) => {
@@ -351,7 +353,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             Some((server, rpc_listener))
         }
     };
-    let metrics = elo::metrics::Metrics::new(&chain);
+    let metrics = elo::metrics::Metrics::new_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
@@ -378,6 +380,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                 let mut throttle = elo::index::IndexProgressThrottle::default();
                 runner
                     .run(|progress| {
+                        metrics.set_index_height(progress.name, progress.height);
                         let tip_height = index_chain.tip().height();
                         if throttle.should_emit(progress, tip_height, tokio::time::Instant::now()) {
                             log(&elo::logging::Event::Index {

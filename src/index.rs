@@ -16,6 +16,9 @@ pub enum IndexName {
 impl IndexName {
     pub const COUNT: usize = 3;
 
+    pub const ALL: [IndexName; IndexName::COUNT] =
+        [IndexName::BlockFilter, IndexName::Txpos, IndexName::Txid];
+
     pub const fn name(self) -> &'static str {
         match self {
             IndexName::BlockFilter => "blockfilter",
@@ -24,7 +27,7 @@ impl IndexName {
         }
     }
 
-    const fn slot(self) -> usize {
+    pub(crate) const fn slot(self) -> usize {
         match self {
             IndexName::BlockFilter => 0,
             IndexName::Txpos => 1,
@@ -221,7 +224,7 @@ impl StoredTransaction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexConfig {
     pub blockfilterindex: bool,
     pub txindex: bool,

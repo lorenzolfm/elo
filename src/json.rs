@@ -125,6 +125,19 @@ impl Value {
         Value::Number(Number(value.to_string()))
     }
 
+    pub(crate) fn btc_amount(satoshis: i64) -> Value {
+        let negative = satoshis < 0;
+        let magnitude = satoshis.unsigned_abs();
+        let whole = magnitude / 100_000_000;
+        let frac = magnitude % 100_000_000;
+        let text = if negative {
+            format!("-{whole}.{frac:08}")
+        } else {
+            format!("{whole}.{frac:08}")
+        };
+        Value::Number(Number(text))
+    }
+
     pub(crate) fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }

@@ -88,7 +88,7 @@
           <figure class="pipeline-figure">
             <svg class="pipeline-svg" viewBox="0 0 540 124" role="img" aria-labelledby="pipeline-title pipeline-desc">
               <title id="pipeline-title">elo sync and validation pipeline</title>
-              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 37 Prometheus metrics.</desc>
+              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 17 JSON-RPC methods and 40 Prometheus metrics.</desc>
               <line x1="88" y1="42" x2="132" y2="42" class="pipe-line"/>
               <line x1="216" y1="42" x2="260" y2="42" class="pipe-line"/>
               <line x1="344" y1="42" x2="388" y2="42" class="pipe-line"/>
@@ -122,11 +122,11 @@
               </g>
               <g class="pipe-pill">
                 <rect x="184" y="86" width="166" height="28" rx="5"/>
-                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (37 metrics)</text>
+                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (40 metrics)</text>
               </g>
               <g class="pipe-pill">
                 <rect x="362" y="86" width="170" height="28" rx="5"/>
-                <text x="447" y="104" text-anchor="middle" class="pipe-sub">JSON-RPC (14 methods)</text>
+                <text x="447" y="104" text-anchor="middle" class="pipe-sub">JSON-RPC (17 methods)</text>
               </g>
             </svg>
           </figure>
@@ -179,14 +179,14 @@
           <article class="card">
             <h3>Cookie-authenticated JSON-RPC</h3>
             <p>
-              Enable <code>--rpc</code> (with <code>--datadir</code> or <code>--rpc-cookie</code>) to serve HTTP Basic cookie-authenticated JSON-RPC (<code>0600</code> atomic cookie file, batch support up to 64 requests) implementing 14 methods across Blockchain (<code>getbestblockhash</code>, <code>getblock</code>, <code>getblockchaininfo</code>, <code>getblockcount</code>, <code>getblockhash</code>, <code>getblockheader</code>, <code>getchaintips</code>, <code>getdifficulty</code>), Control (<code>help</code>, <code>stop</code>, <code>uptime</code>), and Network (<code>getconnectioncount</code>, <code>getnetworkinfo</code>, <code>getpeerinfo</code>).
+              Enable <code>--rpc</code> (with <code>--datadir</code> or <code>--rpc-cookie</code>) to serve HTTP Basic cookie-authenticated JSON-RPC (<code>0600</code> atomic cookie file, batch support up to 64 requests) implementing 17 methods across Blockchain (<code>getbestblockhash</code>, <code>getblock</code>, <code>getblockchaininfo</code>, <code>getblockcount</code>, <code>getblockfilter</code>, <code>getblockhash</code>, <code>getblockheader</code>, <code>getchaintips</code>, <code>getdifficulty</code>, <code>getindexinfo</code>), Control (<code>help</code>, <code>stop</code>, <code>uptime</code>), Network (<code>getconnectioncount</code>, <code>getnetworkinfo</code>, <code>getpeerinfo</code>), and Rawtransactions (<code>getrawtransaction</code>).
             </p>
           </article>
 
           <article class="card">
             <h3>Logfmt stdout &amp; Prometheus metrics</h3>
             <p>
-              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 37 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins, Coin Forest flushes and compactions, peer diversity, misbehavior, address relay, and per-command P2P traffic.
+              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 40 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins, Coin Forest flushes and compactions, background index sync, peer diversity, misbehavior, address relay, and per-command P2P traffic.
             </p>
           </article>
 
@@ -276,7 +276,7 @@
               <li>Parallel block download across peers (16 in flight per peer), parallel script validation (legacy, P2SH, SegWit v0, Taproot) with <code>--assumevalid</code> and <code>--script-threads</code></li>
               <li>Crash-safe <code>--datadir</code> storage: headers, raw blocks, undo, mirrored A/B superblock, persistent UTXO Coin Forest (<code>--nursery-bytes</code>), optional BIP158 compact block filters (<code>--blockfilterindex</code>), and optional transaction indexes (<code>--txindex</code>)</li>
               <li>Embedded or custom ASMap (<code>--asmap</code> / <code>--no-asmap</code>) for network-group bucketing</li>
-              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 37 Prometheus metrics</li>
+              <li>Cookie-auth JSON-RPC (17 blockchain, control, network, and rawtransactions methods), logfmt stdout, and 40 Prometheus metrics</li>
               <li>GHCR images for <code>elo</code> and <code>elo-fuzz</code>, tested against regtest <code>bitcoind</code></li>
             </ul>
           </article>

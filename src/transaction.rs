@@ -387,6 +387,21 @@ impl Witness {
         Some(item)
     }
 
+    pub(crate) fn items(&self) -> Vec<&[u8]> {
+        let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
+            return Vec::new();
+        };
+        assert!(bytes.len() >= count.get());
+        let mut input = bytes.as_slice();
+        let mut items = Vec::with_capacity(count.get());
+        while let Ok(item) = crate::serialize::read_bytes(&mut input) {
+            items.push(item);
+        }
+        assert_eq!(items.len(), count.get());
+        assert!(input.is_empty());
+        items
+    }
+
     pub(crate) fn encoded_size(&self) -> usize {
         self.0.encoded_size()
     }
@@ -1225,7 +1240,6 @@ impl Transaction {
         })
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }
@@ -1264,7 +1278,6 @@ impl Transaction {
         bitcoin_hashes::sha256d::Hash::from_engine(engine)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
         self.wtxid_if_witness().unwrap_or_else(|| self.txid())
     }
@@ -1348,6 +1361,12 @@ impl Transaction {
         assert!(size >= base);
         assert!(size >= Transaction::SIZE_MIN);
         size
+    }
+
+    pub(crate) fn weight(&self) -> usize {
+        let base = self.size_without_witness();
+        let total = self.size_with_witness();
+        base * (WITNESS_SCALE_FACTOR - 1) + total
     }
 
     pub(crate) fn has_witness(&self) -> bool {

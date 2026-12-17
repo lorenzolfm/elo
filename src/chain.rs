@@ -1332,6 +1332,32 @@ impl ChainView {
         self.inner.borrow().read_block(hash)
     }
 
+    pub(crate) fn filter_height(&self) -> Option<usize> {
+        self.inner.borrow().filter_height()
+    }
+
+    pub(crate) fn read_block_filter(
+        &self,
+        height: usize,
+    ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
+        self.inner.borrow().read_block_filter(height)
+    }
+
+    pub(crate) fn txpos_height(&self) -> Option<usize> {
+        self.inner.borrow().txpos_height()
+    }
+
+    pub(crate) fn txid_height(&self) -> Option<usize> {
+        self.inner.borrow().txid_height()
+    }
+
+    pub(crate) fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
+        self.inner.borrow().read_transaction_by_txid(txid)
+    }
+
     pub(crate) fn network(&self) -> crate::chainparams::Network {
         self.inner.borrow().network()
     }
