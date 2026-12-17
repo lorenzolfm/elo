@@ -814,12 +814,7 @@ pub(crate) enum ReadBlockError {
 }
 
 pub(crate) trait SectorReader: std::fmt::Debug + Send + Sync {
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError>;
+    fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError>;
 }
 
 pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
@@ -830,7 +825,7 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         out: &mut [Sector],
     ) -> Result<(), StorageError>;
 
-    fn sector_reader(&self) -> Option<std::sync::Arc<dyn SectorReader>> {
+    fn sector_reader(&self, _file: FileId) -> Option<std::sync::Arc<dyn SectorReader>> {
         None
     }
 
@@ -877,15 +872,9 @@ struct CachedReadSegment {
 struct PosixUtxoGridReader(std::fs::File);
 
 impl SectorReader for PosixUtxoGridReader {
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
+    fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
         assert!(!out.is_empty());
-        read_sectors_from_handle(&self.0, file, start_sector, out)
+        read_sectors_from_handle(&self.0, FileId::UtxoGrid, start_sector, out)
     }
 }
 
@@ -1534,8 +1523,13 @@ impl Storage for PosixStorage {
         }
     }
 
-    fn sector_reader(&self) -> Option<std::sync::Arc<dyn SectorReader>> {
-        Some(std::sync::Arc::clone(&self.utxo_grid) as std::sync::Arc<dyn SectorReader>)
+    fn sector_reader(&self, file: FileId) -> Option<std::sync::Arc<dyn SectorReader>> {
+        match file {
+            FileId::UtxoGrid => {
+                Some(std::sync::Arc::clone(&self.utxo_grid) as std::sync::Arc<dyn SectorReader>)
+            }
+            _ => None,
+        }
     }
 
     fn write_sectors(
@@ -10817,20 +10811,31 @@ pub(crate) mod test_support {
         }
     }
 
-    impl super::SectorReader for SharedSimStorage {
+    #[derive(Debug)]
+    struct SharedSimFileReader {
+        storage: SharedSimStorage,
+        file: super::FileId,
+    }
+
+    impl super::SectorReader for SharedSimFileReader {
         fn read_sectors(
             &self,
-            file: super::FileId,
             start_sector: u64,
             out: &mut [super::Sector],
         ) -> Result<(), super::StorageError> {
-            <SharedSimStorage as Storage>::read_sectors(self, file, start_sector, out)
+            <SharedSimStorage as Storage>::read_sectors(&self.storage, self.file, start_sector, out)
         }
     }
 
     impl Storage for SharedSimStorage {
-        fn sector_reader(&self) -> Option<std::sync::Arc<dyn super::SectorReader>> {
-            Some(std::sync::Arc::new(self.clone()))
+        fn sector_reader(
+            &self,
+            file: super::FileId,
+        ) -> Option<std::sync::Arc<dyn super::SectorReader>> {
+            Some(std::sync::Arc::new(SharedSimFileReader {
+                storage: self.clone(),
+                file,
+            }))
         }
 
         fn read_sectors(
@@ -16897,11 +16902,10 @@ mod tests {
         super::Storage::read_sectors(&posix, super::FileId::UtxoGrid, 0, &mut read_back).unwrap();
         assert_eq!(read_back, sectors);
 
-        let grid_reader = super::Storage::sector_reader(&posix).unwrap();
+        assert!(super::Storage::sector_reader(&posix, super::FileId::TxidGrid).is_none());
+        let grid_reader = super::Storage::sector_reader(&posix, super::FileId::UtxoGrid).unwrap();
         let mut grid_read_back = vec![super::Sector::ZERO; 17];
-        grid_reader
-            .read_sectors(super::FileId::UtxoGrid, 0, &mut grid_read_back)
-            .unwrap();
+        grid_reader.read_sectors(0, &mut grid_read_back).unwrap();
         assert_eq!(grid_read_back, sectors);
 
         super::Storage::truncate_sectors(&mut posix, super::FileId::UtxoGrid, 1).unwrap();
@@ -16912,7 +16916,7 @@ mod tests {
         assert_eq!(short_err.kind(), std::io::ErrorKind::UnexpectedEof);
         let mut grid_short_buf = vec![super::Sector::ZERO; 16];
         let grid_short_err = grid_reader
-            .read_sectors(super::FileId::UtxoGrid, 0, &mut grid_short_buf)
+            .read_sectors(0, &mut grid_short_buf)
             .unwrap_err();
         assert_eq!(grid_short_err.kind(), std::io::ErrorKind::UnexpectedEof);
         let _ = std::fs::remove_dir_all(&dir);

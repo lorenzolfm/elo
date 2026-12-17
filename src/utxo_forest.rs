@@ -321,7 +321,7 @@ impl ForestCoin {
         );
     }
 
-    fn decode_coin(input: &mut &[u8]) -> Result<ForestCoin, TableError> {
+    fn decode_coin_ref<'a>(input: &mut &'a [u8]) -> Result<DecodedCoinRef<'a>, TableError> {
         let start_len = input.len();
         let raw_value = i64::decode(input).map_err(TableError::Serialize)?;
         let value = crate::transaction::Amount::from_satoshis(raw_value)
@@ -337,46 +337,8 @@ impl ForestCoin {
         let raw_out_num: [u8; OUT_NUM_BYTES] =
             Decode::decode(input).map_err(TableError::Serialize)?;
         let out_num = OutNum::from_le_bytes(raw_out_num);
-        let raw_script =
-            crate::serialize::read_limited_string(input, crate::script::SCRIPT_SIZE_MAX)
-                .map_err(TableError::Serialize)?;
-        let script_pubkey = crate::transaction::SpendableScript::new(raw_script)
-            .map_err(|_| TableError::UnspendableScript)?;
-        let script_len = script_pubkey.as_slice().len();
-        assert_eq!(
-            start_len - input.len(),
-            COIN_FIXED_ENCODED_SIZE
-                + crate::serialize::compact_size_length(script_len)
-                + script_len
-        );
-        Ok(ForestCoin::new(
-            value,
-            script_pubkey,
-            height,
-            is_coinbase,
-            out_num,
-        ))
-    }
-
-    fn skip_coin(input: &mut &[u8]) -> Result<(), TableError> {
-        let start_len = input.len();
-        let Some((fixed, mut rest)) = input.split_first_chunk::<COIN_FIXED_ENCODED_SIZE>() else {
-            return ForestCoin::decode_coin(input).map(|_| ());
-        };
-        let raw_value = i64::from_le_bytes([
-            fixed[0], fixed[1], fixed[2], fixed[3], fixed[4], fixed[5], fixed[6], fixed[7],
-        ]);
-        crate::transaction::Amount::from_satoshis(raw_value)
-            .map_err(|_| TableError::InvalidAmount(raw_value))?;
-        let raw_height = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]);
-        if raw_height == 0 {
-            return Err(TableError::ZeroHeight);
-        }
-        if fixed[12] > 1 {
-            return Err(TableError::InvalidCoinbaseFlag(fixed[12]));
-        }
         let script_len =
-            crate::serialize::read_compact_size(&mut rest).map_err(TableError::Serialize)?;
+            crate::serialize::read_compact_size(input).map_err(TableError::Serialize)?;
         if script_len > crate::script::SCRIPT_SIZE_MAX {
             return Err(TableError::Serialize(
                 crate::serialize::Error::StringTooLong {
@@ -385,23 +347,55 @@ impl ForestCoin {
                 },
             ));
         }
-        let Some((script, after_script)) = rest.split_at_checked(script_len) else {
+        let Some((script_pubkey, rest)) = input.split_at_checked(script_len) else {
             return Err(TableError::Serialize(
                 crate::serialize::Error::UnexpectedEnd,
             ));
         };
-        if script.first() == Some(&crate::script::OP_RETURN) {
+        if !crate::transaction::is_spendable_script(script_pubkey) {
             return Err(TableError::UnspendableScript);
         }
-        *input = after_script;
+        *input = rest;
         assert_eq!(
             start_len - input.len(),
             COIN_FIXED_ENCODED_SIZE
                 + crate::serialize::compact_size_length(script_len)
                 + script_len
         );
-        Ok(())
+        Ok(DecodedCoinRef {
+            value,
+            height,
+            is_coinbase,
+            out_num,
+            script_pubkey,
+        })
     }
+
+    fn decode_coin(input: &mut &[u8]) -> Result<ForestCoin, TableError> {
+        let decoded = ForestCoin::decode_coin_ref(input)?;
+        let script_pubkey =
+            crate::transaction::SpendableScript::new(decoded.script_pubkey.to_vec())
+                .expect("validated spendable script");
+        Ok(ForestCoin::new(
+            decoded.value,
+            script_pubkey,
+            decoded.height,
+            decoded.is_coinbase,
+            decoded.out_num,
+        ))
+    }
+
+    fn skip_coin(input: &mut &[u8]) -> Result<(), TableError> {
+        ForestCoin::decode_coin_ref(input).map(|_| ())
+    }
+}
+
+struct DecodedCoinRef<'a> {
+    value: crate::transaction::Amount,
+    height: std::num::NonZeroU32,
+    is_coinbase: bool,
+    out_num: OutNum,
+    script_pubkey: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2208,8 +2202,8 @@ fn encode_table_data_block(entries: &[TableEntry]) -> Result<Vec<u8>, ForestErro
     Ok(payload)
 }
 
-fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorruptReason> {
-    let Some((header, mut rest)) = bytes.split_first_chunk::<TABLE_DATA_HEADER_SIZE>() else {
+fn parse_table_data_header(bytes: &[u8]) -> Result<(usize, &[u8]), ForestCorruptReason> {
+    let Some((header, rest)) = bytes.split_first_chunk::<TABLE_DATA_HEADER_SIZE>() else {
         return Err(ForestCorruptReason::TableDataHeader);
     };
     if header[0..4] != TABLE_DATA_MAGIC {
@@ -2224,6 +2218,11 @@ fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorrup
     if entry_count > TABLE_DATA_ENTRIES_MAX {
         return Err(ForestCorruptReason::TableDataHeader);
     }
+    Ok((entry_count, rest))
+}
+
+fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorruptReason> {
+    let (entry_count, mut rest) = parse_table_data_header(bytes)?;
     let mut entries = Vec::with_capacity(decoded_entry_capacity(entry_count, rest.len()));
     let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
     for _ in 0..entry_count {
@@ -2260,32 +2259,21 @@ fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorrup
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct ScannedTableDataBlock {
-    entry_count: usize,
-    first_key: Option<crate::transaction::NonNullOutPoint>,
-    last_key: Option<crate::transaction::NonNullOutPoint>,
-    lookup: OwnedTableLookup,
+enum ScannedTableDataBlock {
+    Empty,
+    NonEmpty {
+        entry_count: std::num::NonZeroUsize,
+        first_key: crate::transaction::NonNullOutPoint,
+        last_key: crate::transaction::NonNullOutPoint,
+        lookup: OwnedTableLookup,
+    },
 }
 
 fn lookup_in_table_data_block(
     bytes: &[u8],
     target: crate::transaction::NonNullOutPoint,
 ) -> Result<ScannedTableDataBlock, ForestCorruptReason> {
-    let Some((header, mut rest)) = bytes.split_first_chunk::<TABLE_DATA_HEADER_SIZE>() else {
-        return Err(ForestCorruptReason::TableDataHeader);
-    };
-    if header[0..4] != TABLE_DATA_MAGIC {
-        return Err(ForestCorruptReason::TableDataHeader);
-    }
-    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-    if version != GRID_FORMAT_VERSION {
-        return Err(ForestCorruptReason::TableDataHeader);
-    }
-    let entry_count_u32 = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-    let entry_count = u32_to_usize(entry_count_u32);
-    if entry_count > TABLE_DATA_ENTRIES_MAX {
-        return Err(ForestCorruptReason::TableDataHeader);
-    }
+    let (entry_count, mut rest) = parse_table_data_header(bytes)?;
     let mut first_key: Option<crate::transaction::NonNullOutPoint> = None;
     let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
     let mut lookup = OwnedTableLookup::Miss;
@@ -2329,12 +2317,25 @@ fn lookup_in_table_data_block(
     if !rest.is_empty() {
         return Err(ForestCorruptReason::TableDataTrailingBytes);
     }
-    Ok(ScannedTableDataBlock {
-        entry_count,
-        first_key,
-        last_key: previous,
-        lookup,
-    })
+    match std::num::NonZeroUsize::new(entry_count) {
+        None => {
+            assert!(first_key.is_none());
+            assert!(previous.is_none());
+            assert_eq!(lookup, OwnedTableLookup::Miss);
+            Ok(ScannedTableDataBlock::Empty)
+        }
+        Some(entry_count) => {
+            let first_key = first_key.expect("non-empty block has first key");
+            let last_key = previous.expect("non-empty block has last key");
+            assert!(first_key <= last_key);
+            Ok(ScannedTableDataBlock::NonEmpty {
+                entry_count,
+                first_key,
+                last_key,
+                lookup,
+            })
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2462,15 +2463,13 @@ impl TableIndex {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WrittenTable {
-    pub(crate) root: crate::grid::BlockPointer,
-    pub(crate) is_indexed: bool,
-    pub(crate) data_block_count: u32,
+    storage: TableMetaStorage,
+    #[cfg(test)]
     pub(crate) block_addresses: Vec<crate::grid::BlockAddress>,
     pub(crate) entry_count: u32,
     pub(crate) byte_size: u64,
     pub(crate) min_key: Option<crate::transaction::NonNullOutPoint>,
     pub(crate) max_key: Option<crate::transaction::NonNullOutPoint>,
-    index: Option<TableIndex>,
 }
 
 fn partition_entries_for_blocks(entries: &[TableEntry]) -> (Vec<std::ops::Range<usize>>, u64) {
@@ -2513,15 +2512,13 @@ pub(crate) fn write_table_to_grid<G: GridWriter>(
         let payload = encode_table_data_block(entries)?;
         let root = grid.write_block(crate::grid::UserBlockKind::TableData, &payload)?;
         return Ok(WrittenTable {
-            root,
-            is_indexed: false,
-            data_block_count: 1,
+            storage: TableMetaStorage::SingleBlock { root },
+            #[cfg(test)]
             block_addresses: vec![root.address],
             entry_count,
             byte_size,
             min_key,
             max_key,
-            index: None,
         });
     }
 
@@ -2531,6 +2528,7 @@ pub(crate) fn write_table_to_grid<G: GridWriter>(
     };
 
     let mut chunks = Vec::with_capacity(ranges.len());
+    #[cfg(test)]
     let mut block_addresses = Vec::with_capacity(ranges.len() + 1);
     for range in ranges {
         let slice = &entries[range];
@@ -2539,6 +2537,7 @@ pub(crate) fn write_table_to_grid<G: GridWriter>(
         };
         let payload = encode_table_data_block(slice)?;
         let pointer = grid.write_block(crate::grid::UserBlockKind::TableData, &payload)?;
+        #[cfg(test)]
         block_addresses.push(pointer.address);
         chunks.push(TableIndexChunk {
             last_key: last_entry.outpoint(),
@@ -2553,19 +2552,24 @@ pub(crate) fn write_table_to_grid<G: GridWriter>(
     };
     let index_payload = index.encode()?;
     let root = grid.write_block(crate::grid::UserBlockKind::TableIndex, &index_payload)?;
-    block_addresses.insert(0, root.address);
-    assert_eq!(block_addresses.len(), u32_to_usize(data_block_count) + 1);
+    #[cfg(test)]
+    {
+        block_addresses.insert(0, root.address);
+        assert_eq!(block_addresses.len(), u32_to_usize(data_block_count) + 1);
+    }
+    assert_eq!(index.chunks.len(), u32_to_usize(data_block_count));
 
     Ok(WrittenTable {
-        root,
-        is_indexed: true,
-        data_block_count,
+        storage: TableMetaStorage::Indexed {
+            index_root: root,
+            index: std::sync::Arc::new(index),
+        },
+        #[cfg(test)]
         block_addresses,
         entry_count,
         byte_size,
         min_key,
         max_key,
-        index: Some(index),
     })
 }
 
@@ -2727,7 +2731,6 @@ enum TableMetaStorage {
     },
     Indexed {
         index_root: crate::grid::BlockPointer,
-        data_block_count: u32,
         index: std::sync::Arc<TableIndex>,
     },
 }
@@ -2736,14 +2739,14 @@ impl TableMetaStorage {
     fn as_descriptor(&self) -> TableStorage {
         match self {
             TableMetaStorage::SingleBlock { root } => TableStorage::SingleBlock { root: *root },
-            TableMetaStorage::Indexed {
-                index_root,
-                data_block_count,
-                ..
-            } => TableStorage::Indexed {
-                index_root: *index_root,
-                data_block_count: *data_block_count,
-            },
+            TableMetaStorage::Indexed { index_root, index } => {
+                assert!(index.chunks.len() >= 2);
+                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+                TableStorage::Indexed {
+                    index_root: *index_root,
+                    data_block_count: usize_to_u32(index.chunks.len()),
+                }
+            }
         }
     }
 
@@ -3416,7 +3419,6 @@ fn load_manifest_from_grid<G: GridReader>(
                     }
                     TableMetaStorage::Indexed {
                         index_root,
-                        data_block_count,
                         index: std::sync::Arc::new(index),
                     }
                 }
@@ -3573,33 +3575,33 @@ fn lookup_table_on_grid<G: BlockReader>(
         TableMetaStorage::SingleBlock { root } => {
             assert!(u32_to_usize(meta.entry_count.get()) <= TABLE_DATA_ENTRIES_MAX);
             let payload = grid.read_block(*root, crate::grid::UserBlockKind::TableData)?;
-            let scanned =
-                lookup_in_table_data_block(&payload, outpoint).map_err(ForestError::Corrupt)?;
-            let (Some(first), Some(last)) = (scanned.first_key, scanned.last_key) else {
+            let ScannedTableDataBlock::NonEmpty {
+                entry_count,
+                first_key,
+                last_key,
+                lookup,
+            } = lookup_in_table_data_block(&payload, outpoint).map_err(ForestError::Corrupt)?
+            else {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataBoundsMismatch,
                 ));
             };
-            if scanned.entry_count != u32_to_usize(meta.entry_count.get()) {
+            if entry_count.get() != u32_to_usize(meta.entry_count.get()) {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataCountMismatch,
                 ));
             }
-            if first != meta.min_key || last != meta.max_key {
+            if first_key != meta.min_key || last_key != meta.max_key {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataBoundsMismatch,
                 ));
             }
-            Ok(scanned.lookup)
+            Ok(lookup)
         }
-        TableMetaStorage::Indexed {
-            data_block_count,
-            index,
-            ..
-        } => {
-            if index.total_entries != meta.entry_count.get()
-                || index.chunks.len() != u32_to_usize(*data_block_count)
-            {
+        TableMetaStorage::Indexed { index, .. } => {
+            assert!(index.chunks.len() >= 2);
+            assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+            if index.total_entries != meta.entry_count.get() {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataCountMismatch,
                 ));
@@ -3621,31 +3623,36 @@ fn lookup_table_on_grid<G: BlockReader>(
             };
             let chunk_payload =
                 grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
-            let scanned = lookup_in_table_data_block(&chunk_payload, outpoint)
-                .map_err(ForestError::Corrupt)?;
-            let (Some(first), Some(last)) = (scanned.first_key, scanned.last_key) else {
+            let ScannedTableDataBlock::NonEmpty {
+                first_key,
+                last_key,
+                lookup,
+                ..
+            } = lookup_in_table_data_block(&chunk_payload, outpoint)
+                .map_err(ForestError::Corrupt)?
+            else {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataBoundsMismatch,
                 ));
             };
             if chunk_index == 0 {
-                if first != index.min_key {
+                if first_key != index.min_key {
                     return Err(ForestError::Corrupt(
                         ForestCorruptReason::TableDataBoundsMismatch,
                     ));
                 }
             } else {
                 let previous_chunk = &index.chunks[chunk_index - 1];
-                if first <= previous_chunk.last_key {
+                if first_key <= previous_chunk.last_key {
                     return Err(ForestError::Corrupt(ForestCorruptReason::TableDataUnsorted));
                 }
             }
-            if last != chunk.last_key {
+            if last_key != chunk.last_key {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataBoundsMismatch,
                 ));
             }
-            Ok(scanned.lookup)
+            Ok(lookup)
         }
     }
 }
@@ -3708,25 +3715,10 @@ fn write_table_meta_to_grid<G: GridWriter>(
         .expect("non-empty table has non-zero entry count");
     assert!(table.filter().contains(outpoint_key_hash(min_key)));
     assert!(table.filter().contains(outpoint_key_hash(max_key)));
-    let storage = if written.is_indexed {
-        assert!(u32_to_usize(written.data_block_count) >= 2);
-        let Some(index) = written.index else {
-            unreachable!("indexed written table retains table index");
-        };
-        TableMetaStorage::Indexed {
-            index_root: written.root,
-            data_block_count: written.data_block_count,
-            index: std::sync::Arc::new(index),
-        }
-    } else {
-        assert_eq!(written.data_block_count, 1);
-        assert!(written.index.is_none());
-        TableMetaStorage::SingleBlock { root: written.root }
-    };
     let (filter_len, filter_blocks) = write_filter_to_grid(grid, table.filter())?;
     Ok(TableMeta {
         id,
-        storage,
+        storage: written.storage,
         entry_count,
         byte_size: written.byte_size,
         min_key,
@@ -4647,15 +4639,25 @@ struct ActivePrefetchJob {
     failed: std::sync::atomic::AtomicBool,
 }
 
-struct PrefetchQueueState {
-    stopped: bool,
-    panicked: bool,
-    generation: u64,
-    active_job: Option<std::sync::Arc<ActivePrefetchJob>>,
+struct RunningPrefetchJob {
+    job: std::sync::Arc<ActivePrefetchJob>,
     worker_limit: usize,
     claimed_workers: usize,
     finished_workers: usize,
     results: Vec<PrefetchWorkerOutput>,
+}
+
+enum PrefetchPoolPhase {
+    Idle,
+    Running(RunningPrefetchJob),
+    Completed(Vec<PrefetchWorkerOutput>),
+    Stopped,
+    Panicked,
+}
+
+struct PrefetchQueueState {
+    generation: u64,
+    phase: PrefetchPoolPhase,
 }
 
 struct SharedPrefetchPool {
@@ -4701,8 +4703,7 @@ impl Drop for PrefetchPanicGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut state = lock_prefetch_state(&self.shared.state);
-            state.panicked = true;
-            state.active_job = None;
+            state.phase = PrefetchPoolPhase::Panicked;
             self.shared.worker_cv.notify_all();
             self.shared.caller_cv.notify_all();
         }
@@ -4741,32 +4742,41 @@ fn prefetch_worker_loop(shared: std::sync::Arc<SharedPrefetchPool>, mut last_gen
         let job = {
             let mut state = lock_prefetch_state(&shared.state);
             loop {
-                if state.stopped || state.panicked {
-                    guard.armed = false;
-                    return;
-                }
-                if state.generation != last_generation {
-                    let next_job = if state.claimed_workers < state.worker_limit {
-                        state.active_job.clone()
-                    } else {
-                        None
-                    };
-                    last_generation = state.generation;
-                    if let Some(job) = next_job {
-                        state.claimed_workers += 1;
-                        break job;
+                let current_generation = state.generation;
+                match &mut state.phase {
+                    PrefetchPoolPhase::Stopped | PrefetchPoolPhase::Panicked => {
+                        guard.armed = false;
+                        return;
                     }
+                    PrefetchPoolPhase::Running(running)
+                        if current_generation != last_generation =>
+                    {
+                        last_generation = current_generation;
+                        if running.claimed_workers < running.worker_limit {
+                            running.claimed_workers += 1;
+                            break std::sync::Arc::clone(&running.job);
+                        }
+                    }
+                    PrefetchPoolPhase::Idle
+                    | PrefetchPoolPhase::Running(_)
+                    | PrefetchPoolPhase::Completed(_) => {}
                 }
                 state = wait_prefetch_condvar(&shared.worker_cv, state);
             }
         };
         let output = run_prefetch_job_worker(&job);
+        drop(job);
         let mut state = lock_prefetch_state(&shared.state);
-        state.results.push(output);
-        state.finished_workers += 1;
-        if state.finished_workers == state.worker_limit {
-            state.active_job = None;
-            shared.caller_cv.notify_one();
+        if let PrefetchPoolPhase::Running(running) = &mut state.phase {
+            running.results.push(output);
+            running.finished_workers += 1;
+            assert!(running.finished_workers <= running.claimed_workers);
+            assert!(running.claimed_workers <= running.worker_limit);
+            if running.finished_workers == running.worker_limit {
+                let results = std::mem::take(&mut running.results);
+                state.phase = PrefetchPoolPhase::Completed(results);
+                shared.caller_cv.notify_one();
+            }
         }
     }
 }
@@ -4790,14 +4800,8 @@ impl PrefetchPool {
         PrefetchPool {
             shared: std::sync::Arc::new(SharedPrefetchPool {
                 state: std::sync::Mutex::new(PrefetchQueueState {
-                    stopped: false,
-                    panicked: false,
                     generation: 0,
-                    active_job: None,
-                    worker_limit: 0,
-                    claimed_workers: 0,
-                    finished_workers: 0,
-                    results: Vec::new(),
+                    phase: PrefetchPoolPhase::Idle,
                 }),
                 worker_cv: std::sync::Condvar::new(),
                 caller_cv: std::sync::Condvar::new(),
@@ -4819,6 +4823,8 @@ impl PrefetchPool {
     ) -> Result<(), ForestError> {
         assert!(worker_count >= 2);
         assert!(worker_count <= PREFETCH_IN_FLIGHT_CAP);
+        assert!(worker_count <= candidates.len());
+        let candidates_len = candidates.len();
         let mut workers = lock_prefetch_workers(&self.workers);
         let mut spawn_range = workers.len()..worker_count;
         if let Some(first_index) = spawn_range.next() {
@@ -4838,7 +4844,8 @@ impl PrefetchPool {
         if active_workers == 0 {
             for outpoint in candidates {
                 let found = lookup_manifest_on_grid(&grid, &manifest, outpoint)?;
-                entries.insert(outpoint, found);
+                let previous = entries.insert(outpoint, found);
+                assert!(previous.is_none());
             }
             return Ok(());
         }
@@ -4850,26 +4857,35 @@ impl PrefetchPool {
             next_index: std::sync::atomic::AtomicUsize::new(0),
             failed: std::sync::atomic::AtomicBool::new(false),
         });
-        let (outputs, panicked) = {
+        let outputs = {
             let mut state = lock_prefetch_state(&self.shared.state);
-            assert!(!state.stopped);
-            assert!(!state.panicked);
+            assert!(matches!(state.phase, PrefetchPoolPhase::Idle));
             state.generation = state.generation.wrapping_add(1);
-            state.worker_limit = active_workers;
-            state.claimed_workers = 0;
-            state.finished_workers = 0;
-            state.results.clear();
-            state.results.reserve(active_workers);
-            state.active_job = Some(job);
+            state.phase = PrefetchPoolPhase::Running(RunningPrefetchJob {
+                job,
+                worker_limit: active_workers,
+                claimed_workers: 0,
+                finished_workers: 0,
+                results: Vec::with_capacity(active_workers),
+            });
             self.shared.worker_cv.notify_all();
-            while !state.panicked && state.finished_workers < state.worker_limit {
+            while matches!(state.phase, PrefetchPoolPhase::Running(_)) {
                 state = wait_prefetch_condvar(&self.shared.caller_cv, state);
             }
-            (std::mem::take(&mut state.results), state.panicked)
+            match std::mem::replace(&mut state.phase, PrefetchPoolPhase::Idle) {
+                PrefetchPoolPhase::Completed(results) => Ok(results),
+                PrefetchPoolPhase::Panicked => {
+                    state.phase = PrefetchPoolPhase::Panicked;
+                    Err(())
+                }
+                PrefetchPoolPhase::Idle
+                | PrefetchPoolPhase::Running(_)
+                | PrefetchPoolPhase::Stopped => unreachable!("unexpected prefetch pool phase"),
+            }
         };
         drop(workers);
-        assert!(!panicked, "prefetch worker thread panicked");
-        merge_prefetch_outputs(outputs, entries)
+        let outputs = outputs.expect("prefetch worker thread panicked");
+        merge_prefetch_outputs(outputs, candidates_len, entries)
     }
 }
 
@@ -4877,8 +4893,7 @@ impl Drop for PrefetchPool {
     fn drop(&mut self) {
         {
             let mut state = lock_prefetch_state(&self.shared.state);
-            state.stopped = true;
-            state.active_job = None;
+            state.phase = PrefetchPoolPhase::Stopped;
         }
         self.shared.worker_cv.notify_all();
         let mut workers = lock_prefetch_workers(&self.workers);
@@ -4921,6 +4936,7 @@ fn collect_prefetch_candidates(
 
 fn merge_prefetch_outputs(
     worker_outputs: Vec<PrefetchWorkerOutput>,
+    expected_count: usize,
     entries: &mut std::collections::BTreeMap<
         crate::transaction::NonNullOutPoint,
         Option<ForestCoin>,
@@ -4934,36 +4950,31 @@ fn merge_prefetch_outputs(
         return Err(*error);
     }
 
+    let mut inserted = 0usize;
     for pairs in worker_outputs.into_iter().flatten() {
         for (outpoint, coin) in pairs {
-            entries.insert(outpoint, coin);
+            let previous = entries.insert(outpoint, coin);
+            assert!(previous.is_none());
+            inserted += 1;
         }
     }
+    assert_eq!(inserted, expected_count);
     Ok(())
 }
 
-fn prefetch_from_reader<G: GridReader + Sync>(
+fn prefetch_candidates_from_reader<G: GridReader + Sync>(
     grid: &G,
-    nursery: &Nursery,
     manifest: &LevelManifest,
-    outpoints: &[crate::transaction::NonNullOutPoint],
+    disk_candidates: &[crate::transaction::NonNullOutPoint],
     in_flight_max: usize,
-) -> Result<PrefetchedCoins, ForestError> {
-    assert!(in_flight_max >= 1);
+    entries: &mut std::collections::BTreeMap<
+        crate::transaction::NonNullOutPoint,
+        Option<ForestCoin>,
+    >,
+) -> Result<(), ForestError> {
+    assert!(in_flight_max >= 2);
     assert!(in_flight_max <= PREFETCH_IN_FLIGHT_CAP);
-    let (mut entries, disk_candidates) = collect_prefetch_candidates(nursery, manifest, outpoints);
-
-    if disk_candidates.is_empty() {
-        return Ok(PrefetchedCoins { entries });
-    }
-    if disk_candidates.len() == 1 || in_flight_max == 1 {
-        for outpoint in disk_candidates {
-            let found = lookup_manifest_on_grid(grid, manifest, outpoint)?;
-            entries.insert(outpoint, found);
-        }
-        return Ok(PrefetchedCoins { entries });
-    }
-
+    assert!(disk_candidates.len() >= 2);
     let worker_count = in_flight_max.min(disk_candidates.len());
     assert!(worker_count >= 2);
     assert!(worker_count <= in_flight_max);
@@ -4972,17 +4983,16 @@ fn prefetch_from_reader<G: GridReader + Sync>(
     let mut worker_outputs: Vec<PrefetchWorkerOutput> =
         (0..worker_count).map(|_| Ok(Vec::new())).collect();
 
-    let candidates_ref = &disk_candidates;
     let next_ref = &next_index;
     let failed_ref = &failed;
     let run_worker = |output: &mut PrefetchWorkerOutput| {
         let mut local = Vec::new();
-        for _ in 0..candidates_ref.len() {
+        for _ in 0..disk_candidates.len() {
             if failed_ref.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
             let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(&outpoint) = candidates_ref.get(index) else {
+            let Some(&outpoint) = disk_candidates.get(index) else {
                 break;
             };
             match lookup_manifest_on_grid(grid, manifest, outpoint) {
@@ -5014,7 +5024,40 @@ fn prefetch_from_reader<G: GridReader + Sync>(
     });
     worker_outputs.push(fallback_output);
 
-    merge_prefetch_outputs(worker_outputs, &mut entries)?;
+    merge_prefetch_outputs(worker_outputs, disk_candidates.len(), entries)
+}
+
+#[cfg(test)]
+fn prefetch_from_reader<G: GridReader + Sync>(
+    grid: &G,
+    nursery: &Nursery,
+    manifest: &LevelManifest,
+    outpoints: &[crate::transaction::NonNullOutPoint],
+    in_flight_max: usize,
+) -> Result<PrefetchedCoins, ForestError> {
+    assert!(in_flight_max >= 1);
+    assert!(in_flight_max <= PREFETCH_IN_FLIGHT_CAP);
+    let (mut entries, disk_candidates) = collect_prefetch_candidates(nursery, manifest, outpoints);
+
+    if disk_candidates.is_empty() {
+        return Ok(PrefetchedCoins { entries });
+    }
+    if disk_candidates.len() == 1 || in_flight_max == 1 {
+        for outpoint in disk_candidates {
+            let found = lookup_manifest_on_grid(grid, manifest, outpoint)?;
+            let previous = entries.insert(outpoint, found);
+            assert!(previous.is_none());
+        }
+        return Ok(PrefetchedCoins { entries });
+    }
+
+    prefetch_candidates_from_reader(
+        grid,
+        manifest,
+        &disk_candidates,
+        in_flight_max,
+        &mut entries,
+    )?;
     Ok(PrefetchedCoins { entries })
 }
 
@@ -5352,14 +5395,15 @@ impl ExternalCoinForest {
         if disk_candidates.len() == 1 || in_flight_max == 1 {
             for outpoint in disk_candidates {
                 let found = lookup_manifest_on_grid(&reader, &self.manifest, outpoint)?;
-                entries.insert(outpoint, found);
+                let previous = entries.insert(outpoint, found);
+                assert!(previous.is_none());
             }
             return Ok(PrefetchedCoins { entries });
         }
-        if let Some(sector_reader) = storage.sector_reader() {
+        if let Some(block_reader) = self.grid.block_reader(storage) {
             let worker_count = in_flight_max.min(disk_candidates.len());
             self.prefetch_pool.execute(
-                self.grid.block_reader(sector_reader),
+                block_reader,
                 std::sync::Arc::clone(&self.manifest),
                 disk_candidates,
                 worker_count,
@@ -5367,13 +5411,14 @@ impl ExternalCoinForest {
             )?;
             return Ok(PrefetchedCoins { entries });
         }
-        prefetch_from_reader(
+        prefetch_candidates_from_reader(
             &reader,
-            &self.nursery,
             &self.manifest,
-            outpoints,
+            &disk_candidates,
             in_flight_max,
-        )
+            &mut entries,
+        )?;
+        Ok(PrefetchedCoins { entries })
     }
 
     pub(crate) fn for_each_coin(
@@ -7947,22 +7992,22 @@ mod tests {
 
         let empty = super::Table::build(Vec::new()).unwrap();
         let written_empty = super::write_table_to_grid(&mut grid, &empty).unwrap();
-        assert!(!written_empty.is_indexed);
-        assert_eq!(written_empty.data_block_count, 1);
+        assert!(!written_empty.storage.is_indexed());
+        assert_eq!(written_empty.storage.data_block_count(), 1);
         assert_eq!(written_empty.block_addresses.len(), 1);
         assert_eq!(written_empty.entry_count, 0);
         assert_eq!(written_empty.byte_size, 0);
         assert_eq!(written_empty.min_key, None);
         assert_eq!(written_empty.max_key, None);
         assert_eq!(
-            super::read_table_from_grid(&grid, written_empty.root),
+            super::read_table_from_grid(&grid, written_empty.storage.root()),
             Ok(empty)
         );
 
         let small = make_sorted_table(1, 5, 32, true);
         let written_small = super::write_table_to_grid(&mut grid, &small).unwrap();
-        assert!(!written_small.is_indexed);
-        assert_eq!(written_small.data_block_count, 1);
+        assert!(!written_small.storage.is_indexed());
+        assert_eq!(written_small.storage.data_block_count(), 1);
         assert_eq!(written_small.block_addresses.len(), 1);
         assert_eq!(written_small.entry_count, 5);
         assert_eq!(written_small.min_key, Some(small.entries()[0].outpoint()));
@@ -7971,19 +8016,22 @@ mod tests {
             Some(small.entries().last().unwrap().outpoint())
         );
         assert_eq!(
-            super::read_table_from_grid(&grid, written_small.root),
+            super::read_table_from_grid(&grid, written_small.storage.root()),
             Ok(small.clone())
         );
 
         let multi = make_sorted_table(100, 16, 6_000, false);
         let written_multi = super::write_table_to_grid(&mut grid, &multi).unwrap();
-        assert!(written_multi.is_indexed);
-        assert!(written_multi.data_block_count >= 2);
+        assert!(written_multi.storage.is_indexed());
+        assert!(written_multi.storage.data_block_count() >= 2);
         assert_eq!(
             written_multi.block_addresses.len(),
-            usize::try_from(written_multi.data_block_count).unwrap() + 1
+            usize::try_from(written_multi.storage.data_block_count()).unwrap() + 1
         );
-        assert_eq!(written_multi.block_addresses[0], written_multi.root.address);
+        assert_eq!(
+            written_multi.block_addresses[0],
+            written_multi.storage.root().address
+        );
         assert_eq!(written_multi.entry_count, 16);
         assert_eq!(written_multi.min_key, Some(multi.entries()[0].outpoint()));
         assert_eq!(
@@ -7991,7 +8039,7 @@ mod tests {
             Some(multi.entries().last().unwrap().outpoint())
         );
         assert_eq!(
-            super::read_table_from_grid(&grid, written_multi.root),
+            super::read_table_from_grid(&grid, written_multi.storage.root()),
             Ok(multi.clone())
         );
 
@@ -8023,7 +8071,7 @@ mod tests {
             ))
         );
 
-        grid.checkpoint(Some(written_multi.root)).unwrap();
+        grid.checkpoint(Some(written_multi.storage.root())).unwrap();
 
         let bitrot_data_disk = grid.storage().reboot();
         bitrot_data_disk.corrupt_block_bit(
@@ -8034,7 +8082,7 @@ mod tests {
         );
         let bitrot_data_grid = crate::grid::Grid::open(bitrot_data_disk, file, capacity).unwrap();
         assert_eq!(
-            super::read_table_from_grid(&bitrot_data_grid, written_multi.root),
+            super::read_table_from_grid(&bitrot_data_grid, written_multi.storage.root()),
             Err(super::ForestError::Grid(crate::grid::GridError::Corrupt(
                 crate::grid::GridCorruptReason::BlockChecksumMismatch
             )))
@@ -8043,13 +8091,13 @@ mod tests {
         let bitrot_index_disk = grid.storage().reboot();
         bitrot_index_disk.corrupt_block_bit(
             file,
-            written_multi.root.address,
+            written_multi.storage.root().address,
             crate::grid::BLOCK_HEADER_SIZE + 1,
             0,
         );
         let bitrot_index_grid = crate::grid::Grid::open(bitrot_index_disk, file, capacity).unwrap();
         assert_eq!(
-            super::read_table_from_grid(&bitrot_index_grid, written_multi.root),
+            super::read_table_from_grid(&bitrot_index_grid, written_multi.storage.root()),
             Err(super::ForestError::Grid(crate::grid::GridError::Corrupt(
                 crate::grid::GridCorruptReason::BlockChecksumMismatch
             )))
@@ -10319,7 +10367,6 @@ mod tests {
             id: 9,
             storage: super::TableMetaStorage::Indexed {
                 index_root: p_bf_idx,
-                data_block_count: 2,
                 index: std::sync::Arc::new(bad_first_idx),
             },
             entry_count: std::num::NonZeroU32::new(2).unwrap(),
@@ -10369,7 +10416,6 @@ mod tests {
             id: 10,
             storage: super::TableMetaStorage::Indexed {
                 index_root: p_bs_idx,
-                data_block_count: 2,
                 index: std::sync::Arc::new(bad_second_idx),
             },
             entry_count: std::num::NonZeroU32::new(3).unwrap(),
@@ -10851,7 +10897,6 @@ mod tests {
         let mut unalloc_chunk_meta = indexed_meta.clone();
         unalloc_chunk_meta.storage = super::TableMetaStorage::Indexed {
             index_root: unalloc_idx_root,
-            data_block_count: indexed_meta.data_block_count(),
             index: std::sync::Arc::new(unalloc_chunk_idx),
         };
         let mut unalloc_chunk_manifest = super::LevelManifest::empty();
@@ -10882,7 +10927,6 @@ mod tests {
         second_meta.id = 0;
         second_meta.storage = super::TableMetaStorage::Indexed {
             index_root: second_idx_root,
-            data_block_count: indexed_meta.data_block_count(),
             index: std::sync::Arc::new(shared_chunk_idx),
         };
         second_meta.filter_len = second_flen;
@@ -11143,16 +11187,21 @@ mod tests {
         }
     }
 
-    impl crate::storage::SectorReader for ConcurrentCountingStorage {
+    #[derive(Debug)]
+    struct ConcurrentCountingFileReader {
+        storage: ConcurrentCountingStorage,
+        file: crate::storage::FileId,
+    }
+
+    impl crate::storage::SectorReader for ConcurrentCountingFileReader {
         fn read_sectors(
             &self,
-            file: crate::storage::FileId,
             start_sector: u64,
             out: &mut [crate::storage::Sector],
         ) -> Result<(), crate::storage::StorageError> {
             <ConcurrentCountingStorage as crate::storage::Storage>::read_sectors(
-                self,
-                file,
+                &self.storage,
+                self.file,
                 start_sector,
                 out,
             )
@@ -11160,8 +11209,14 @@ mod tests {
     }
 
     impl crate::storage::Storage for ConcurrentCountingStorage {
-        fn sector_reader(&self) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
-            Some(std::sync::Arc::new(self.clone()))
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            Some(std::sync::Arc::new(ConcurrentCountingFileReader {
+                storage: self.clone(),
+                file,
+            }))
         }
 
         fn read_sectors(
@@ -11892,6 +11947,9 @@ mod tests {
 
         let reference_lookup = |bytes: &[u8], target: crate::transaction::NonNullOutPoint| {
             let decoded = super::decode_table_data_block(bytes)?;
+            let Some(entry_count) = std::num::NonZeroUsize::new(decoded.len()) else {
+                return Ok(super::ScannedTableDataBlock::Empty);
+            };
             let lookup = match decoded.binary_search_by_key(&target, super::TableEntry::outpoint) {
                 Ok(idx) => match &decoded[idx].value {
                     super::TableValue::Coin(coin) => super::OwnedTableLookup::Coin(coin.clone()),
@@ -11899,10 +11957,10 @@ mod tests {
                 },
                 Err(_) => super::OwnedTableLookup::Miss,
             };
-            Ok(super::ScannedTableDataBlock {
-                entry_count: decoded.len(),
-                first_key: decoded.first().map(super::TableEntry::outpoint),
-                last_key: decoded.last().map(super::TableEntry::outpoint),
+            Ok(super::ScannedTableDataBlock::NonEmpty {
+                entry_count,
+                first_key: decoded[0].outpoint(),
+                last_key: decoded.last().unwrap().outpoint(),
                 lookup,
             })
         };
@@ -11913,24 +11971,25 @@ mod tests {
                 reference_lookup(&valid_block, probe)
             );
         }
-        assert_eq!(
-            super::lookup_in_table_data_block(&valid_block, ops[0])
-                .unwrap()
-                .lookup,
-            super::OwnedTableLookup::Coin(coin_a)
-        );
-        assert_eq!(
-            super::lookup_in_table_data_block(&valid_block, ops[2])
-                .unwrap()
-                .lookup,
-            super::OwnedTableLookup::Tombstone
-        );
-        assert_eq!(
-            super::lookup_in_table_data_block(&valid_block, ops[1])
-                .unwrap()
-                .lookup,
-            super::OwnedTableLookup::Miss
-        );
+        assert!(matches!(
+            super::lookup_in_table_data_block(&valid_block, ops[0]).unwrap(),
+            super::ScannedTableDataBlock::NonEmpty { lookup, .. }
+                if lookup == super::OwnedTableLookup::Coin(coin_a)
+        ));
+        assert!(matches!(
+            super::lookup_in_table_data_block(&valid_block, ops[2]).unwrap(),
+            super::ScannedTableDataBlock::NonEmpty {
+                lookup: super::OwnedTableLookup::Tombstone,
+                ..
+            }
+        ));
+        assert!(matches!(
+            super::lookup_in_table_data_block(&valid_block, ops[1]).unwrap(),
+            super::ScannedTableDataBlock::NonEmpty {
+                lookup: super::OwnedTableLookup::Miss,
+                ..
+            }
+        ));
 
         let empty_block = super::encode_table_data_block(&[]).unwrap();
         assert_eq!(
@@ -12124,6 +12183,8 @@ mod tests {
         storage.reset_stats();
         let second = reopened.prefetch(&storage, &keys, 4).unwrap();
         assert_eq!(second, first);
+        assert_eq!(std::sync::Arc::strong_count(&storage.inner), 1);
+        assert_eq!(std::sync::Arc::strong_count(&reopened.manifest), 1);
         let second_threads = storage.reader_threads();
         assert!(!second_threads.is_empty());
         assert!(second_threads.is_subset(&first_threads));
@@ -12131,6 +12192,7 @@ mod tests {
         storage.reset_stats();
         let bounded = reopened.prefetch(&storage, &keys, 2).unwrap();
         assert_eq!(bounded, first);
+        assert_eq!(std::sync::Arc::strong_count(&storage.inner), 1);
         let bounded_threads = storage.reader_threads();
         assert!(!bounded_threads.is_empty());
         assert!(bounded_threads.len() <= 2);
@@ -12155,7 +12217,10 @@ mod tests {
                 armed: false,
             };
         }
-        assert!(!super::lock_prefetch_state(&guard_pool.shared.state).panicked);
+        assert!(matches!(
+            super::lock_prefetch_state(&guard_pool.shared.state).phase,
+            super::PrefetchPoolPhase::Idle
+        ));
         {
             let _armed = super::PrefetchPanicGuard {
                 shared: &guard_pool.shared,
@@ -12163,14 +12228,14 @@ mod tests {
             };
         }
         let guard_state = super::lock_prefetch_state(&guard_pool.shared.state);
-        assert!(guard_state.panicked);
-        assert!(guard_state.active_job.is_none());
+        assert!(matches!(
+            guard_state.phase,
+            super::PrefetchPoolPhase::Panicked
+        ));
         drop(guard_state);
 
         let failed_job = super::ActivePrefetchJob {
-            grid: forest
-                .grid
-                .block_reader(crate::storage::Storage::sector_reader(&storage).unwrap()),
+            grid: forest.grid.block_reader(&storage).unwrap(),
             manifest: std::sync::Arc::clone(&forest.manifest),
             candidates: keys.clone(),
             next_index: std::sync::atomic::AtomicUsize::new(0),

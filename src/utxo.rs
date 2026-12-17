@@ -98,6 +98,12 @@ pub(crate) enum ScriptCheck {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bip30Check {
+    Enforce,
+    SkipPostBip34,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectedBlock {
     position: crate::chain::BlockPosition,
     transactions_count: std::num::NonZeroUsize,
@@ -478,8 +484,9 @@ pub(crate) fn decode_block_disconnect(
 fn collect_prefetch_outpoints(
     block: &crate::block::CheckedBlock,
     forest: &crate::utxo_forest::ExternalCoinForest,
-    enforce_bip30: bool,
+    bip30_check: Bip30Check,
 ) -> Vec<crate::transaction::NonNullOutPoint> {
+    let enforce_bip30 = bip30_check == Bip30Check::Enforce;
     let mut keys = Vec::new();
     let coinbase = block.coinbase();
     let coinbase_txid = coinbase.txid();
@@ -958,10 +965,17 @@ impl UtxoSet {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlock, ConnectError> {
+        let bip30_check = match self.network {
+            crate::chainparams::Network::Mainnet => Bip30Check::Enforce,
+            crate::chainparams::Network::Testnet4
+            | crate::chainparams::Network::Signet
+            | crate::chainparams::Network::Regtest => Bip30Check::SkipPostBip34,
+        };
         let outcome = self.connect_block_with_storage(
             None,
             block,
             script_check,
+            bip30_check,
             ancestor_median_time_past,
             script_pool,
         )?;
@@ -973,6 +987,7 @@ impl UtxoSet {
         storage: Option<&dyn crate::storage::Storage>,
         block: &crate::block::CheckedBlock,
         script_check: ScriptCheck,
+        bip30_check: Bip30Check,
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlockUndo, ConnectError> {
@@ -1001,16 +1016,24 @@ impl UtxoSet {
         let coinbase = block.coinbase();
         let rest = block.rest();
         let coinbase_txid = coinbase.txid();
-        let enforce_bip30 = height < self.network.bip34_height();
         let bip30_repeat = crate::chainparams::is_bip30_repeat(position);
         if bip30_repeat {
             assert_eq!(self.network, crate::chainparams::Network::Mainnet);
-            assert!(enforce_bip30);
+            assert_eq!(bip30_check, Bip30Check::Enforce);
+        }
+        if bip30_check == Bip30Check::SkipPostBip34 {
+            assert!(!bip30_repeat);
+            if self.network == crate::chainparams::Network::Mainnet {
+                assert!(height > self.network.bip34_height());
+                assert!(height < crate::chainparams::BIP34_IMPLIES_BIP30_LIMIT);
+            } else {
+                assert_eq!(self.network.bip34_height(), std::num::NonZeroUsize::MIN);
+            }
         }
 
         let prefetched = match (&self.backend, storage) {
             (CoinBackend::Forest { forest, .. }, Some(storage)) => {
-                let keys = collect_prefetch_outpoints(block, forest, enforce_bip30);
+                let keys = collect_prefetch_outpoints(block, forest, bip30_check);
                 Some(
                     forest
                         .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
@@ -1038,13 +1061,32 @@ impl UtxoSet {
             _ => unreachable!("prefetched state matches backend"),
         };
 
-        if enforce_bip30 {
-            if !bip30_repeat && has_unspent_output(&base, coinbase_txid, coinbase.outputs().len()) {
-                return Err(ConnectError::DuplicateTxId);
-            }
-            for transaction in rest {
-                if has_unspent_output(&base, transaction.txid(), transaction.outputs().len()) {
+        match bip30_check {
+            Bip30Check::Enforce => {
+                if !bip30_repeat
+                    && has_unspent_output(&base, coinbase_txid, coinbase.outputs().len())
+                {
                     return Err(ConnectError::DuplicateTxId);
+                }
+                for transaction in rest {
+                    if has_unspent_output(&base, transaction.txid(), transaction.outputs().len()) {
+                        return Err(ConnectError::DuplicateTxId);
+                    }
+                }
+            }
+            Bip30Check::SkipPostBip34 => {
+                assert!(!bip30_repeat);
+                if has_unspent_nursery_output(&base, coinbase_txid, coinbase.outputs().len()) {
+                    return Err(ConnectError::DuplicateTxId);
+                }
+                for transaction in rest {
+                    if has_unspent_nursery_output(
+                        &base,
+                        transaction.txid(),
+                        transaction.outputs().len(),
+                    ) {
+                        return Err(ConnectError::DuplicateTxId);
+                    }
                 }
             }
         }
@@ -1578,6 +1620,17 @@ impl<'a> OverlayBase<'a> {
     fn contains_key(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
         self.get(outpoint).is_some()
     }
+
+    fn contains_in_nursery(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
+        let nursery = match self {
+            OverlayBase::NurseryOnly(nursery) => *nursery,
+            OverlayBase::Forest { forest, .. } => forest.nursery(),
+        };
+        matches!(
+            nursery.get(outpoint),
+            crate::utxo_forest::NurseryLookup::Coin(_)
+        )
+    }
 }
 
 enum OverlayEntry {
@@ -1710,6 +1763,18 @@ fn has_unspent_output(
     (0u32..).take(outputs_count.get()).any(|vout| {
         let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
         base.contains_key(outpoint)
+    })
+}
+
+fn has_unspent_nursery_output(
+    base: &OverlayBase<'_>,
+    txid: bitcoin_hashes::sha256d::Hash,
+    outputs_count: std::num::NonZeroUsize,
+) -> bool {
+    assert!(outputs_count.get() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+    (0u32..).take(outputs_count.get()).any(|vout| {
+        let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
+        base.contains_in_nursery(outpoint)
     })
 }
 
@@ -2913,28 +2978,25 @@ pub(crate) mod fuzz {
         );
         assert!(!planned_block.coinbase_outputs.is_empty());
 
-        let enforce_bip30 = height_nonzero < network.bip34_height();
         let bip30_repeat = crate::chainparams::is_bip30_repeat(position);
-        if enforce_bip30 {
-            if !bip30_repeat
-                && has_unspent_model_output(
-                    model_coins,
-                    planned_block.coinbase_txid,
-                    planned_block.coinbase_outputs.len(),
-                )
-            {
+        if !bip30_repeat
+            && has_unspent_model_output(
+                model_coins,
+                planned_block.coinbase_txid,
+                planned_block.coinbase_outputs.len(),
+            )
+        {
+            return Err((
+                super::ConnectError::DuplicateTxId,
+                crate::transaction::Amount::ZERO,
+            ));
+        }
+        for tx in planned_block.rest {
+            if has_unspent_model_output(model_coins, tx.txid, tx.outputs.len()) {
                 return Err((
                     super::ConnectError::DuplicateTxId,
                     crate::transaction::Amount::ZERO,
                 ));
-            }
-            for tx in planned_block.rest {
-                if has_unspent_model_output(model_coins, tx.txid, tx.outputs.len()) {
-                    return Err((
-                        super::ConnectError::DuplicateTxId,
-                        crate::transaction::Amount::ZERO,
-                    ));
-                }
             }
         }
 
@@ -7176,7 +7238,8 @@ mod tests {
                 spent: Vec::new(),
                 overwritten: Vec::new(),
             });
-        let keys_in_nursery = super::collect_prefetch_outpoints(&b102, &forest, false);
+        let keys_in_nursery =
+            super::collect_prefetch_outpoints(&b102, &forest, super::Bip30Check::SkipPostBip34);
         assert!(keys_in_nursery.is_empty());
 
         let prep = forest
@@ -7184,7 +7247,8 @@ mod tests {
             .unwrap()
             .unwrap();
         forest.finish_flush(prep);
-        let keys_on_disk = super::collect_prefetch_outpoints(&b102, &forest, false);
+        let keys_on_disk =
+            super::collect_prefetch_outpoints(&b102, &forest, super::Bip30Check::SkipPostBip34);
         assert_eq!(keys_on_disk, vec![seed_nn]);
 
         let mut seed_bitset = crate::swiftsync::SpentBitset::all_spent(1);
@@ -7206,6 +7270,7 @@ mod tests {
                 Some(&forest_storage),
                 &b102,
                 super::ScriptCheck::Verify,
+                super::Bip30Check::SkipPostBip34,
                 |_| genesis.time + 100,
                 &mut script_pool,
             )
@@ -7530,10 +7595,15 @@ mod tests {
             Vec::new(),
         );
         assert!(b2_regtest.height() >= regtest.bip34_height());
-        let post_bip34_keys = super::collect_prefetch_outpoints(&b2_regtest, &forest, false);
+        let post_bip34_keys = super::collect_prefetch_outpoints(
+            &b2_regtest,
+            &forest,
+            super::Bip30Check::SkipPostBip34,
+        );
         assert!(post_bip34_keys.is_empty());
 
-        let pre_bip34_keys = super::collect_prefetch_outpoints(&b2_regtest, &forest, true);
+        let pre_bip34_keys =
+            super::collect_prefetch_outpoints(&b2_regtest, &forest, super::Bip30Check::Enforce);
         assert_eq!(pre_bip34_keys, vec![cb2_outpoint]);
 
         let reg_tx_on_disk = crate::transaction::Transaction::new(
@@ -7598,10 +7668,17 @@ mod tests {
             cb2.clone(),
             vec![reg_tx_on_disk.clone()],
         );
-        let post_reg_keys =
-            super::collect_prefetch_outpoints(&b2_with_reg, &forest_with_reg, false);
+        let post_reg_keys = super::collect_prefetch_outpoints(
+            &b2_with_reg,
+            &forest_with_reg,
+            super::Bip30Check::SkipPostBip34,
+        );
         assert_eq!(post_reg_keys, vec![cb1_outpoint]);
-        let pre_reg_keys = super::collect_prefetch_outpoints(&b2_with_reg, &forest_with_reg, true);
+        let pre_reg_keys = super::collect_prefetch_outpoints(
+            &b2_with_reg,
+            &forest_with_reg,
+            super::Bip30Check::Enforce,
+        );
         assert_eq!(pre_reg_keys, vec![cb2_outpoint, reg_out_disk, cb1_outpoint]);
 
         let mut forest_in_nursery = forest_with_reg.clone();
@@ -7633,9 +7710,69 @@ mod tests {
                 spent: Vec::new(),
                 overwritten: Vec::new(),
             });
-        let nursery_shadowed_keys =
-            super::collect_prefetch_outpoints(&b2_with_reg, &forest_in_nursery, true);
+        let nursery_shadowed_keys = super::collect_prefetch_outpoints(
+            &b2_with_reg,
+            &forest_in_nursery,
+            super::Bip30Check::Enforce,
+        );
         assert_eq!(nursery_shadowed_keys, vec![cb1_outpoint]);
+
+        let mut script_pool = crate::script_pool::ScriptPool::single_thread();
+        let mut utxo_nursery_dup_cb = super::UtxoSet::from_forest(
+            regtest,
+            1,
+            genesis.hash(),
+            4,
+            5,
+            None,
+            forest_in_nursery.clone(),
+        );
+        assert_eq!(
+            utxo_nursery_dup_cb
+                .connect_block_with_storage(
+                    Some(&storage_with_reg),
+                    &b2_regtest,
+                    super::ScriptCheck::Skip,
+                    super::Bip30Check::SkipPostBip34,
+                    |_| prev_mtp,
+                    &mut script_pool,
+                )
+                .err(),
+            Some(super::ConnectError::DuplicateTxId)
+        );
+
+        let cb3 = coinbase_tx(
+            regtest,
+            2,
+            3,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let b2_dup_reg_in_nursery = build_checked_block(
+            regtest,
+            2,
+            genesis.hash(),
+            prev_mtp,
+            cb3,
+            vec![reg_tx_on_disk],
+        );
+        let mut utxo_nursery_dup_reg =
+            super::UtxoSet::from_forest(regtest, 1, genesis.hash(), 4, 5, None, forest_in_nursery);
+        assert_eq!(
+            utxo_nursery_dup_reg
+                .connect_block_with_storage(
+                    Some(&storage_with_reg),
+                    &b2_dup_reg_in_nursery,
+                    super::ScriptCheck::Skip,
+                    super::Bip30Check::SkipPostBip34,
+                    |_| prev_mtp,
+                    &mut script_pool,
+                )
+                .err(),
+            Some(super::ConnectError::DuplicateTxId)
+        );
 
         let bip34_h = mainnet.bip34_height().get();
         let cb_at_bip34 = coinbase_tx(
@@ -7695,12 +7832,53 @@ mod tests {
             None,
             forest_at_bip34,
         );
-        let mut script_pool = crate::script_pool::ScriptPool::single_thread();
-        utxo_at_bip34
+        assert_eq!(
+            utxo_at_bip34
+                .connect_block_with_storage(
+                    Some(&storage_at_bip34),
+                    &b_at_bip34,
+                    super::ScriptCheck::Skip,
+                    super::Bip30Check::Enforce,
+                    |_| mainnet.genesis().time,
+                    &mut script_pool,
+                )
+                .err(),
+            Some(super::ConnectError::DuplicateTxId)
+        );
+
+        let after_bip34_h = bip34_h + 1;
+        let cb_after_bip34 = coinbase_tx(
+            mainnet,
+            after_bip34_h,
+            after_bip34_h as u32,
+            vec![crate::transaction::TxOut {
+                value: 1_250_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let b_after_bip34 = build_checked_block(
+            mainnet,
+            after_bip34_h,
+            mainnet.genesis().hash(),
+            mainnet.genesis().time,
+            cb_after_bip34,
+            Vec::new(),
+        );
+        let mut utxo_after_bip34 = super::UtxoSet::from_forest(
+            mainnet,
+            bip34_h,
+            mainnet.genesis().hash(),
+            2,
+            2,
+            None,
+            forest.clone(),
+        );
+        utxo_after_bip34
             .connect_block_with_storage(
-                Some(&storage_at_bip34),
-                &b_at_bip34,
+                Some(&storage),
+                &b_after_bip34,
                 super::ScriptCheck::Skip,
+                super::Bip30Check::SkipPostBip34,
                 |_| mainnet.genesis().time,
                 &mut script_pool,
             )
@@ -7713,6 +7891,7 @@ mod tests {
                 Some(&storage),
                 &b2_regtest,
                 super::ScriptCheck::Skip,
+                super::Bip30Check::SkipPostBip34,
                 |_| prev_mtp,
                 &mut script_pool,
             )
@@ -7782,6 +7961,7 @@ mod tests {
                     Some(&mainnet_storage),
                     &b2_mainnet,
                     super::ScriptCheck::Skip,
+                    super::Bip30Check::Enforce,
                     |_| mainnet_genesis.time,
                     &mut script_pool,
                 )

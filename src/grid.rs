@@ -1064,21 +1064,16 @@ fn read_grid_superblock_copy<S: crate::storage::Storage>(
 }
 
 fn read_block_sectors_with(
-    file: crate::storage::FileId,
     block_count_max: u64,
     address: BlockAddress,
-    read_fn: impl FnOnce(
-        crate::storage::FileId,
-        u64,
-        &mut [crate::storage::Sector],
-    ) -> Result<(), crate::storage::StorageError>,
+    read_fn: impl FnOnce(u64, &mut [crate::storage::Sector]) -> Result<(), crate::storage::StorageError>,
 ) -> Result<Vec<crate::storage::Sector>, GridError> {
     if address.get() > block_count_max {
         return Err(GridError::Corrupt(GridCorruptReason::AddressOutOfBounds));
     }
     let start_sector = block_start_sector(address);
     let mut sectors = vec![crate::storage::Sector::ZERO; BLOCK_SECTORS];
-    match read_fn(file, start_sector, &mut sectors) {
+    match read_fn(start_sector, &mut sectors) {
         Ok(()) => Ok(sectors),
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
             Err(GridError::Corrupt(GridCorruptReason::BlockTruncated))
@@ -1093,14 +1088,13 @@ fn read_block_sectors<S: crate::storage::Storage + ?Sized>(
     block_count_max: u64,
     address: BlockAddress,
 ) -> Result<Vec<crate::storage::Sector>, GridError> {
-    read_block_sectors_with(file, block_count_max, address, |file, start, out| {
+    read_block_sectors_with(block_count_max, address, |start, out| {
         storage.read_sectors(file, start, out)
     })
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedGridBlockReader {
-    file: crate::storage::FileId,
     block_count_max: u64,
     reader: std::sync::Arc<dyn crate::storage::SectorReader>,
 }
@@ -1111,17 +1105,15 @@ impl OwnedGridBlockReader {
         pointer: BlockPointer,
         expected_kind: UserBlockKind,
     ) -> Result<Vec<u8>, GridError> {
-        let sectors = read_block_sectors_with(
-            self.file,
-            self.block_count_max,
-            pointer.address,
-            |file, start, out| self.reader.read_sectors(file, start, out),
-        )?;
+        let sectors =
+            read_block_sectors_with(self.block_count_max, pointer.address, |start, out| {
+                self.reader.read_sectors(start, out)
+            })?;
         let header =
             verify_block_sectors(&sectors, pointer, ExpectedBlockKind::User(expected_kind))
                 .map_err(GridError::Corrupt)?;
-        const { assert!(u32::BITS <= usize::BITS) };
-        let payload_len = header.payload_len as usize;
+        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+        assert!(payload_len <= BLOCK_PAYLOAD_MAX);
         Ok(extract_block_payload(&sectors, payload_len))
     }
 }
@@ -1705,14 +1697,14 @@ impl ExternalGrid {
 
     pub(crate) fn block_reader(
         &self,
-        reader: std::sync::Arc<dyn crate::storage::SectorReader>,
-    ) -> OwnedGridBlockReader {
+        storage: &dyn crate::storage::Storage,
+    ) -> Option<OwnedGridBlockReader> {
         assert!(!self.needs_recovery);
-        OwnedGridBlockReader {
-            file: self.file,
+        let reader = storage.sector_reader(self.file)?;
+        Some(OwnedGridBlockReader {
             block_count_max: self.block_count_max,
             reader,
-        }
+        })
     }
 
     pub(crate) fn as_writer<'a>(
