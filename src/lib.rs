@@ -58,6 +58,7 @@ pub mod fuzz {
     pub use crate::bip324::fuzz::bip324;
     pub use crate::block::fuzz::block;
     pub use crate::blockfilter::fuzz::blockfilter;
+    pub use crate::config::fuzz::config_toml;
     pub use crate::grid::fuzz::grid;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;

@@ -1,0 +1,23 @@
+datadir = "/var/lib/elo"
+v1 = true
+asmap = "/etc/elo/asmap.dat"
+
+[main] # mainnet overrides
+metrics = 9091
+v1 = false
+
+[ testnet4 ]
+datadir = '/var/lib/elo-t4'
+blockfilterindex = false
+txindex = false
+no-asmap = true
+
+[signet]
+nursery-bytes = 33_554_432
+rpc-cookie = "/run/elo/signet.cookie"
+assumevalid = "0000000000000000000000000000000000000000000000000000000000000001"
+rpc = "127.0.0.1:38332"
+
+[regtest]
+no-asmap = false
+script-threads = 2

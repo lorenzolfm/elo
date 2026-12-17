@@ -1,0 +1,13 @@
+# global configuration
+	
+datadir = "/var/lib/elo" # trailing comment
+blockfilterindex = true
+txindex = true
+nursery-bytes = 67_108_864
+metrics = "127.0.0.1:9090"
+rpc = 8332
+rpc-cookie = '/run/elo/.cookie'
+assumevalid = 0
+v1 = true
+script-threads = 4
+asmap = "/etc/elo/asmap.dat"
