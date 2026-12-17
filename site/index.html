@@ -87,7 +87,7 @@
           <figure class="pipeline-figure">
             <svg class="pipeline-svg" viewBox="0 0 540 124" role="img" aria-labelledby="pipeline-title pipeline-desc">
               <title id="pipeline-title">elo sync and validation pipeline</title>
-              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 34 Prometheus metrics.</desc>
+              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 37 Prometheus metrics.</desc>
               <line x1="88" y1="42" x2="132" y2="42" class="pipe-line"/>
               <line x1="216" y1="42" x2="260" y2="42" class="pipe-line"/>
               <line x1="344" y1="42" x2="388" y2="42" class="pipe-line"/>
@@ -121,7 +121,7 @@
               </g>
               <g class="pipe-pill">
                 <rect x="184" y="86" width="166" height="28" rx="5"/>
-                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (34 metrics)</text>
+                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (37 metrics)</text>
               </g>
               <g class="pipe-pill">
                 <rect x="362" y="86" width="170" height="28" rx="5"/>
@@ -185,7 +185,7 @@
           <article class="card">
             <h3>Logfmt stdout &amp; Prometheus metrics</h3>
             <p>
-              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 34 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins, Coin Forest flushes and compactions, peer diversity, misbehavior, address relay, and per-command P2P traffic.
+              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 37 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins, Coin Forest flushes and compactions, peer diversity, misbehavior, address relay, and per-command P2P traffic.
             </p>
           </article>
 
@@ -275,7 +275,7 @@
               <li>Parallel block download across peers (16 in flight per peer), parallel script validation (legacy, P2SH, SegWit v0, Taproot) with <code>--assumevalid</code> and <code>--script-threads</code></li>
               <li>Crash-safe <code>--datadir</code> storage: headers, raw blocks, undo, mirrored A/B superblock, persistent UTXO Coin Forest (<code>--nursery-bytes</code>), optional BIP158 compact block filters (<code>--blockfilterindex</code>), and optional transaction indexes (<code>--txindex</code>)</li>
               <li>Embedded or custom ASMap (<code>--asmap</code> / <code>--no-asmap</code>) for network-group bucketing</li>
-              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 34 Prometheus metrics</li>
+              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 37 Prometheus metrics</li>
               <li>GHCR images for <code>elo</code> and <code>elo-fuzz</code>, tested against regtest <code>bitcoind</code></li>
             </ul>
           </article>
