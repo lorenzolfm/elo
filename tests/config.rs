@@ -168,3 +168,218 @@ fn cli_flag_error_still_prints_usage() {
     assert!(stderr.contains("usage: elo"), "{stderr}");
     assert!(stderr.contains("--help"), "{stderr}");
 }
+
+fn startup_events(dir: &std::path::Path, args: &[&str]) -> (String, String) {
+    use std::io::{BufRead, Read};
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .current_dir(dir)
+        .args(args)
+        .args(["--no-asmap", "--connect", "127.0.0.1:1", "regtest"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let mut lines = std::io::BufReader::new(stdout.take(2 * 16 * 1024)).lines();
+        sender.send((lines.next(), lines.next())).unwrap();
+    });
+    let result = receiver.recv_timeout(std::time::Duration::from_secs(30));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    reader.join().unwrap();
+    let (start, ready) = result.expect("timed out waiting for startup events");
+    (
+        start.expect("missing start event").unwrap(),
+        ready.expect("missing ready event").unwrap(),
+    )
+}
+
+fn assert_genesis_ready(ready: &str, indexes: &str) {
+    let elapsed = ready
+        .strip_prefix("level=info event=ready headers=0 blocks=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 elapsed_ms=")
+        .and_then(|rest| rest.strip_suffix(indexes))
+        .unwrap_or_else(|| panic!("unexpected ready event: {ready}"));
+    assert!(!elapsed.is_empty(), "{ready}");
+    assert!(elapsed.bytes().all(|byte| byte.is_ascii_digit()), "{ready}");
+}
+
+#[test]
+fn in_memory_startup_emits_start_and_ready_at_genesis() {
+    let (start, ready) = startup_events(std::path::Path::new("."), &["--script-threads", "2"]);
+    assert_eq!(
+        start,
+        format!(
+            "level=info event=start version={} network=regtest transport=v2 script_threads=2 storage=memory",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_genesis_ready(&ready, "");
+}
+
+#[test]
+fn datadir_startup_emits_start_with_auto_and_cli_config_and_ready_with_indexes() {
+    let dir = temp_dir("startup-events");
+    std::fs::write(dir.join("elo.toml"), "v1 = true\nscript-threads = 2\n").unwrap();
+    let (start, ready) =
+        startup_events(&dir, &["--datadir", ".", "--blockfilterindex", "--txindex"]);
+    assert_eq!(
+        start,
+        format!(
+            "level=info event=start version={} network=regtest transport=v1 script_threads=2 datadir=. config=./elo.toml config_source=auto",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_genesis_ready(&ready, " blockfilter=0 txpos=0 txid=0");
+
+    std::fs::write(
+        dir.join("custom.toml"),
+        "script-threads = 1\ndatadir = '.'\n",
+    )
+    .unwrap();
+    let (start, ready) = startup_events(&dir, &["--conf", "custom.toml"]);
+    assert_eq!(
+        start,
+        format!(
+            "level=info event=start version={} network=regtest transport=v2 script_threads=1 datadir=. config=custom.toml config_source=cli",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_genesis_ready(&ready, "");
+
+    let (start, ready) = startup_events(
+        &dir,
+        &[
+            "--datadir",
+            ".",
+            "--no-conf",
+            "--script-threads",
+            "1",
+            "--txindex",
+        ],
+    );
+    assert_eq!(
+        start,
+        format!(
+            "level=info event=start version={} network=regtest transport=v2 script_threads=1 datadir=.",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_genesis_ready(&ready, " txpos=0 txid=0");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn array_unknown_key_and_invalid_type_exit_with_code_2() {
+    let dir = temp_dir("array-errors");
+    let unknown = dir.join("unknown.toml");
+    std::fs::write(&unknown, "peers = [\"127.0.0.1:18444\"]\n").unwrap();
+    let stderr = config_diagnostic("--conf", &unknown);
+    assert!(stderr.contains("unknown key 'peers'"), "{stderr}");
+
+    let wrong_type = dir.join("wrong-type.toml");
+    std::fs::write(&wrong_type, "peer = \"127.0.0.1:18444\"\n").unwrap();
+    let stderr = config_diagnostic("--conf", &wrong_type);
+    assert!(
+        stderr.contains("expected array of strings for 'peer'"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn peer_errors_report_the_item_line_and_escape_controls_even_in_inactive_sections() {
+    let dir = temp_dir("peer-diagnostics");
+    let path = dir.join("elo.toml");
+    for key in ["peer", "connect"] {
+        for section in ["[main]", "[signet]"] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{section}
+{key} = [
+    "localhost",
+    "bad\nline\r\u001b[0m",
+]
+"#
+                ),
+            )
+            .unwrap();
+            let stderr = config_diagnostic("--datadir", &dir);
+            assert!(
+                stderr.starts_with(&format!("elo: {}:4: invalid peer ", path.display())),
+                "{stderr:?}"
+            );
+            assert!(stderr.contains(r"'bad\nline\r\u{1b}[0m'"), "{stderr:?}");
+            assert!(stderr.contains(&format!("for '{key}'")), "{stderr}");
+        }
+        std::fs::write(
+            &path,
+            format!("{key} = ['127.0.0.1',\r\n '127.0.0.1:8333']"),
+        )
+        .unwrap();
+        let stderr = config_diagnostic("--conf", &path);
+        assert_eq!(
+            stderr,
+            format!(
+                "elo: {}:2: duplicate peer '127.0.0.1:8333' for '{key}'\n",
+                path.display()
+            )
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn regtest_starts_from_conf_connect_and_multiline_peer_without_cli_flags() {
+    let dir = temp_dir("regtest-conf");
+    for (name, key) in [("connect.toml", "connect"), ("peer.toml", "peer")] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conf = dir.join(name);
+        std::fs::write(
+            &conf,
+            format!("[regtest]\n{key} = [\n  # local regtest peer\n  \"{addr}\",\n]\n"),
+        )
+        .unwrap();
+
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .args(["--conf", conf.to_str().unwrap(), "regtest"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut connected = false;
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok(_) => {
+                    connected = true;
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("accepting regtest peer from {name}: {error}");
+                }
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "elo exited early with {status}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(connected, "elo did not dial regtest peer from {name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

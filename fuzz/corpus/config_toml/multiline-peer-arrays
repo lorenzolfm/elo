@@ -1,0 +1,22 @@
+peer = [
+  "127.0.0.1:8333", # inline comment
+  # standalone comment
+  '[::1]:8333',
+]
+
+[main]
+peer = []
+
+[testnet4]
+connect = ["127.0.0.1:48333", "seed.example.test:48333"]
+
+[signet]
+peer = [ # signet peers
+  "127.0.0.1:38333",
+  "192.0.2.1:38333",
+] # trailing comment
+
+[regtest]
+connect = [
+  '127.0.0.1:18444',
+]

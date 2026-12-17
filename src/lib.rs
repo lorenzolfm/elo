@@ -9,6 +9,7 @@ mod block;
 mod block_download;
 mod blockfilter;
 pub mod chain;
+mod chain_owner;
 pub mod chainparams;
 pub mod config;
 mod grid;

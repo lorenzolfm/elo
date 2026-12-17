@@ -355,7 +355,7 @@ async fn exchange(
         let is_last_request = request_index + 1 == CONNECTION_REQUESTS_MAX;
         let step = tokio::time::timeout(
             config.exchange_timeout,
-            exchange_once(
+            exchange_once_async(
                 stream,
                 config,
                 answer,
@@ -383,7 +383,7 @@ async fn exchange(
     unreachable!("last request forces Connection::Close")
 }
 
-async fn exchange_once(
+async fn exchange_once_async(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     answer: &impl AsyncFn(Request<'_>) -> Response,

@@ -1,3 +1,5 @@
+use elo::config::peer_target;
+
 const USAGE: &str = "usage: elo [OPTIONS] <mainnet|testnet4|signet|regtest>";
 
 const VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
@@ -14,15 +16,26 @@ Arguments:
 
 Options:
   --conf <path>
-      Load TOML configuration from <path>.
+      Load TOML configuration from <path>. Mutually exclusive with --no-conf.
       Default: <datadir>/elo.toml if present.
+  --no-conf
+      Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
+      The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
       Store chain state, blocks, undo data, address table, and anchors under <path>/<network>/.
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
+      Mutually exclusive with --no-blockfilterindex.
+  --no-blockfilterindex
+      Disable BIP157/158 basic block filter index (overrides config).
+      Mutually exclusive with --blockfilterindex.
   --txindex
       Enable txpos and txid transaction indexes. Requires --datadir.
+      Mutually exclusive with --no-txindex.
+  --no-txindex
+      Disable txpos and txid transaction indexes (overrides config).
+      Mutually exclusive with --txindex.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -41,14 +54,21 @@ Options:
       Default: network-specific checkpoint.
   --v1
       Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
+      Mutually exclusive with --no-v1.
+  --no-v1
+      Use BIP324 v2 P2P transport with v1 fallback (overrides config).
+      Mutually exclusive with --v1.
   --script-threads <count>
       Number of script verification threads (1..=64).
       Default: CPUs - 1 clamped to 1..=64.
   --asmap <path>
-      Load a custom ASMap file. Mutually exclusive with --no-asmap.
+      Load a custom ASMap file. Mutually exclusive with --no-asmap and --embedded-asmap.
       Default: embedded ASMap.
   --no-asmap
-      Disable ASMap. Mutually exclusive with --asmap.
+      Disable ASMap. Mutually exclusive with --asmap and --embedded-asmap.
+  --embedded-asmap
+      Use the embedded ASMap (overrides config).
+      Mutually exclusive with --asmap and --no-asmap.
   --proxy <ip:port>
       Connect through a SOCKS5 proxy for all outbound connections.
   --onion <ip:port>
@@ -76,9 +96,12 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, metrics, rpc,
-rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap). Precedence from
-highest to lowest: CLI flags, active network section, global section, built-in
-defaults.
+rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap, peer, connect).
+Use a single-line or multi-line string array for peer or connect, up to 8
+targets per section. An empty peer array clears inherited targets. A connect
+array must have at least one target. CLI flags override the active network
+section, then global settings, then built-in defaults. Each peer or connect
+setting replaces the entire list and selects the corresponding mode.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -153,11 +176,18 @@ enum AsmapOption {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct ConfigFile {
+    path: std::path::PathBuf,
+    source: elo::logging::ConfigSource,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Options {
     network: elo::chainparams::Network,
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
     storage: Option<StorageOptions>,
+    config: Option<ConfigFile>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
     assume_valid: elo::chainparams::AssumeValid,
@@ -180,182 +210,269 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(pool) => pool,
         Err(error) => return exit(&format_args!("script threads: {error}")),
     };
-    let (chain, mut index_runner) = match &options.storage {
+    if let Err(error) = log(&elo::logging::Event::Start {
+        version: env!("CARGO_PKG_VERSION"),
+        network: options.network,
+        transport: options.transport,
+        script_threads: options.script_threads,
+        datadir: options
+            .storage
+            .as_ref()
+            .map(|storage| storage.datadir.as_path()),
+        config: options
+            .config
+            .as_ref()
+            .map(|config| (config.path.as_path(), config.source)),
+    }) {
+        return exit_stdout(error);
+    }
+    let open_started = std::time::Instant::now();
+    let (chain_owner, chain) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
-            let chain = match signals
-                .unless(
-                    elo::chain::Chain::open_async_with_nursery_bytes_and_progress(
-                        options.network,
-                        network_dir.clone(),
-                        clock(),
-                        options.assume_valid,
-                        storage.nursery_bytes,
-                        script_pool,
-                        |event| log(&elo::logging::Event::Migrate(event)),
-                    ),
+            let cancelled = std::sync::Arc::new(std::sync::OnceLock::new());
+            let stop_migration = cancelled.clone();
+            let mut opening = std::pin::pin!(
+                elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
+                    options.network,
+                    network_dir.clone(),
+                    clock(),
+                    options.assume_valid,
+                    storage.nursery_bytes,
+                    script_pool,
+                    move |event| {
+                        if let Some(&signal) = stop_migration.get() {
+                            return Err(Either::First(signal));
+                        }
+                        log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
+                    },
                 )
-                .await
-            {
-                Ok(Ok(chain)) => chain,
-                Ok(Err(elo::chain::OpenProgressError::Open(error))) => {
+            );
+            let opened = match signals.unless(opening.as_mut()).await {
+                Ok(opened) => opened,
+                Err(signal) => {
+                    cancelled.set(signal).expect("first signal while opening");
+                    match opening.await {
+                        Ok((owner, _)) => {
+                            return match owner.shutdown_without_flush().await {
+                                Ok(()) => stop(signal),
+                                Err(error) => exit(&format_args!("storage: {error}")),
+                            };
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            match opened {
+                Ok(opened) => opened,
+                Err(elo::chain::OpenChainProgressError::Open(error)) => {
                     return exit(&format_args!("storage: {}: {error}", network_dir.display()));
                 }
-                Ok(Err(elo::chain::OpenProgressError::Progress(error))) => {
+                Err(elo::chain::OpenChainProgressError::Progress(Either::Second(error))) => {
                     return exit_stdout(error);
                 }
-                Err(signal) => return stop(signal),
-            };
-            let runner = if storage.blockfilterindex || storage.txindex {
-                match elo::index::IndexRunner::open(
-                    chain.view(),
-                    elo::index::IndexConfig {
-                        blockfilterindex: storage.blockfilterindex,
-                        txindex: storage.txindex,
-                    },
-                ) {
-                    Ok(runner) => Some(runner),
-                    Err(error) => return exit(&format_args!("index: {error}")),
+                Err(elo::chain::OpenChainProgressError::Progress(Either::First(signal))) => {
+                    return stop(signal);
                 }
-            } else {
-                None
-            };
-            (chain, runner)
+            }
         }
-        None => (
-            elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
-            None,
-        ),
+        None => match elo::chain::ChainOwner::spawn_with_config(
+            options.network,
+            options.assume_valid,
+            script_pool,
+        ) {
+            Ok(opened) => opened,
+            Err(error) => return exit(&format_args!("chain: {error}")),
+        },
     };
-    if let Some((map, source)) = &asmap
-        && let Err(error) = log(&elo::logging::Event::Asmap {
+    let outcome = run_opened(&options, asmap, chain, signals, started, open_started).await;
+    let shutdown = match &outcome {
+        Err(RunFailure::Fatal(_) | RunFailure::Stdout(_)) => chain_owner.shutdown().await,
+        Ok(_) | Err(RunFailure::Storage(_) | RunFailure::Shutdown(_)) => {
+            chain_owner.shutdown_without_flush().await
+        }
+    };
+    match (outcome, shutdown) {
+        (Ok(Stopped::Rpc), Ok(())) => {
+            last(&elo::logging::Last::StopRpc);
+            std::process::ExitCode::SUCCESS
+        }
+        (Ok(Stopped::Signal(signal)), Ok(())) => stop(signal),
+        (Ok(_), Err(error)) => exit(&format_args!("storage: {error}")),
+        (Err(RunFailure::Stdout(error)), Ok(())) => exit_stdout(error),
+        (Err(reason), Ok(())) => exit(&reason),
+        (Err(reason), Err(error)) => exit(&format_args!("{reason}, shutdown: {error}")),
+    }
+}
+
+enum Stopped {
+    Rpc,
+    Signal(Signal),
+}
+
+enum RunFailure {
+    Fatal(String),
+    Storage(String),
+    Stdout(std::io::Error),
+    Shutdown(elo::node::ShutdownError),
+}
+
+impl RunFailure {
+    fn index(error: elo::index::IndexError) -> Self {
+        if error.is_storage() {
+            Self::Storage(format!("index: {error}"))
+        } else {
+            Self::Fatal(format!("index: {error}"))
+        }
+    }
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fatal(reason) | Self::Storage(reason) => f.write_str(reason),
+            Self::Stdout(error) => write!(f, "stdout: {error}"),
+            Self::Shutdown(error) => error.fmt(f),
+        }
+    }
+}
+
+async fn run_opened(
+    options: &Options,
+    asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
+    chain: elo::chain::ChainHandle,
+    mut signals: Signals,
+    started: std::time::Instant,
+    open_started: std::time::Instant,
+) -> Result<Stopped, RunFailure> {
+    let (mut index_runner, indexes) = match &options.storage {
+        Some(storage) if storage.blockfilterindex || storage.txindex => {
+            let (runner, heights) = elo::index::IndexRunner::open_handle_with_heights(
+                chain.clone(),
+                elo::index::IndexConfig {
+                    blockfilterindex: storage.blockfilterindex,
+                    txindex: storage.txindex,
+                },
+            )
+            .await
+            .map_err(RunFailure::index)?;
+            (Some(runner), heights)
+        }
+        _ => (None, elo::index::IndexHeights::default()),
+    };
+    let snapshot = chain.snapshot();
+    log(&elo::logging::Event::Ready {
+        headers: snapshot.tip().height(),
+        blocks: snapshot.block_count(),
+        hash: snapshot.best_block_hash(),
+        elapsed: open_started.elapsed(),
+        indexes,
+    })
+    .map_err(RunFailure::Stdout)?;
+    if let Some((map, source)) = &asmap {
+        log(&elo::logging::Event::Asmap {
             source: *source,
             asmap: map,
         })
-    {
-        return exit_stdout(error);
+        .map_err(RunFailure::Stdout)?;
     }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
-    let secret_key = match elo::addrman::random_secret_key() {
-        Ok(key) => key,
-        Err(error) => return exit(&format_args!("addrman: {error}")),
-    };
-    let addr_rng = match elo::addrman::SystemAddrRng::from_urandom() {
-        Ok(rng) => rng,
-        Err(error) => return exit(&format_args!("addrman: {error}")),
-    };
-    let addrman_dir = addrman_dir(&options);
+    let secret_key = elo::addrman::random_secret_key()
+        .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+    let addr_rng = elo::addrman::SystemAddrRng::from_urandom()
+        .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+    let addrman_dir = addrman_dir(options);
     let addrman = match &addrman_dir {
-        Some(dir) => match elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
-        {
-            Ok((addrman, outcome)) => {
-                if outcome == elo::addrman::LoadOutcome::Corrupt
-                    && let Err(error) = log(&elo::logging::Event::PeerCache(
-                        elo::logging::PeerCacheWarning::AddrManReset,
-                    ))
-                {
-                    return exit_stdout(error);
-                }
-                addrman
+        Some(dir) => {
+            let (addrman, outcome) =
+                elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
+                    .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+            if outcome == elo::addrman::LoadOutcome::Corrupt {
+                log(&elo::logging::Event::PeerCache(
+                    elo::logging::PeerCacheWarning::AddrManReset,
+                ))
+                .map_err(RunFailure::Stdout)?;
             }
-            Err(error) => return exit(&format_args!("addrman: {error}")),
-        },
+            addrman
+        }
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
     };
-    let anchors_dir = anchors_dir(&options);
+    let anchors_dir = anchors_dir(options);
     let (anchors, anchor_removal) = match &anchors_dir {
-        Some(dir) => match elo::anchors::prepare(dir, options.network) {
-            Ok(prepared) => prepared,
-            Err(error) => return exit(&format_args!("anchors: {error}")),
-        },
+        Some(dir) => elo::anchors::prepare(dir, options.network)
+            .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?,
         None => Default::default(),
     };
-    let peer_config = match options.peers.build_policy(anchors) {
-        Ok(config) => config.with_proxy(options.proxy),
-        Err(error) => return exit(&format_args!("peer manager: {error}")),
-    };
+    let peer_config = options
+        .peers
+        .build_policy(anchors)
+        .map_err(|error| RunFailure::Fatal(format!("peer manager: {error}")))?
+        .with_proxy(options.proxy);
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
-        return stop(signal);
+        return Ok(Stopped::Signal(signal));
     }
-    let metrics_listener = match options.metrics {
-        None => None,
-        Some(address) => match listen(address) {
-            Ok(bound) => Some(bound),
-            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
-        },
-    };
-    let anchors_outcome = match anchor_removal.commit_with_outcome() {
-        Ok(outcome) => outcome,
-        Err(error) => return exit(&format_args!("anchors: {error}")),
-    };
-    if anchors_outcome == elo::anchors::LoadOutcome::Corrupt
-        && let Err(error) = log(&elo::logging::Event::PeerCache(
+    let metrics_listener = options
+        .metrics
+        .map(|address| {
+            listen(address)
+                .map_err(|error| RunFailure::Fatal(format!("metrics: {address}: {error}")))
+        })
+        .transpose()?;
+    let anchors_outcome = anchor_removal
+        .commit_with_outcome()
+        .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?;
+    if anchors_outcome == elo::anchors::LoadOutcome::Corrupt {
+        log(&elo::logging::Event::PeerCache(
             elo::logging::PeerCacheWarning::AnchorsReset,
         ))
-    {
-        return exit_stdout(error);
+        .map_err(RunFailure::Stdout)?;
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     let rpc_stale_tip: std::rc::Rc<elo::node::RpcStaleTip> =
         std::rc::Rc::new(std::cell::Cell::new(false));
-    let rpc = match options.rpc {
+    let rpc = match &options.rpc {
         None => None,
         Some(rpc_options) => {
-            let (rpc_listener, address) = match listen_rpc(rpc_options.address) {
-                Ok(bound) => bound,
-                Err(error) => return exit(&format_args!("rpc: {}: {error}", rpc_options.address)),
-            };
+            let (rpc_listener, address) = listen_rpc(rpc_options.address).map_err(|error| {
+                RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.address))
+            })?;
             let peer_view = std::rc::Rc::clone(&rpc_peers);
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
-            let server = match elo::rpc::Server::start_with_proxy(
-                chain.view(),
+            let server = elo::rpc::Server::start_with_handle_and_proxy(
+                chain.clone(),
                 rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
-            ) {
-                Ok(server) => server,
-                Err(error) => {
-                    return exit(&format_args!(
-                        "rpc: {}: {error}",
-                        rpc_options.cookie.display()
-                    ));
-                }
-            };
-            Some((server, rpc_listener, address, rpc_options.cookie))
+            )
+            .map_err(|error| {
+                RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.cookie.display()))
+            })?;
+            Some((server, rpc_listener, address, &rpc_options.cookie))
         }
     };
     let listener = match metrics_listener {
         None => None,
         Some((listener, address)) => {
-            if let Err(error) = log(&elo::logging::Event::Metrics { address }) {
-                return exit_stdout(error);
-            }
+            log(&elo::logging::Event::Metrics { address }).map_err(RunFailure::Stdout)?;
             Some(listener)
         }
     };
     let rpc = match rpc {
         None => None,
         Some((server, rpc_listener, address, cookie)) => {
-            if let Err(error) = log(&elo::logging::Event::Rpc {
-                address,
-                cookie: &cookie,
-            }) {
-                return exit_stdout(error);
-            }
-            if let Some(event) = rpc_exposed_event(address)
-                && let Err(error) = log(&event)
-            {
-                return exit_stdout(error);
+            log(&elo::logging::Event::Rpc { address, cookie }).map_err(RunFailure::Stdout)?;
+            if let Some(event) = rpc_exposed_event(address) {
+                log(&event).map_err(RunFailure::Stdout)?;
             }
             Some((server, rpc_listener))
         }
     };
-    let metrics = elo::metrics::Metrics::new(&chain);
+    let metrics = elo::metrics::Metrics::from_handle(&chain);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
@@ -375,14 +492,14 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let index_chain = chain.view();
+    let index_chain = chain.clone();
     let index_serve = async {
         match &mut index_runner {
             Some(runner) => {
                 let mut throttle = elo::index::IndexProgressThrottle::default();
                 runner
                     .run(|progress| {
-                        let tip_height = index_chain.tip().height();
+                        let tip_height = index_chain.snapshot().tip().height();
                         if throttle.should_emit(progress, tip_height, tokio::time::Instant::now()) {
                             log(&elo::logging::Event::Index {
                                 name: progress.name.name(),
@@ -397,7 +514,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let mut node = elo::node::Node::new_with_proxy(
+    let mut node = elo::node::Node::new_with_handle(
         chain,
         peer_manager,
         addr_rng,
@@ -408,7 +525,8 @@ async fn run(options: Options) -> std::process::ExitCode {
         &rpc_peers,
         &rpc_stale_tip,
         addrman_dir,
-    );
+    )
+    .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?;
     let done = beside(
         serve,
         either(
@@ -417,51 +535,38 @@ async fn run(options: Options) -> std::process::ExitCode {
         ),
     )
     .await;
-    if let Some(runner) = &mut index_runner {
-        runner.drain().await;
-    }
-    match done {
-        Either::First(Err(elo::index::RunError::Index(error))) => {
-            if error.is_storage() {
-                node.drain_background().await;
-            } else {
-                node.drain_and_flush().await;
-            }
-            exit(&format_args!("index: {error}"))
-        }
-        Either::First(Err(elo::index::RunError::Stdout(error))) => {
-            node.drain_and_flush().await;
-            exit_stdout(error)
-        }
+    let mut outcome = match done {
+        Either::First(Err(elo::index::RunError::Index(error))) => Err(RunFailure::index(error)),
+        Either::First(Err(elo::index::RunError::Stdout(error)))
+        | Either::Second(Either::First(Err(error))) => Err(RunFailure::Stdout(error)),
         Either::First(Ok(never)) => match never {},
-        Either::Second(Either::First(Ok(()))) => {
-            if let Err(error) = node.shutdown(anchors_dir.as_deref()).await {
-                return exit(&error);
+        Either::Second(Either::First(Ok(()))) => Ok(Stopped::Rpc),
+        Either::Second(Either::Second(Err(signal))) => Ok(Stopped::Signal(signal)),
+        Either::Second(Either::Second(Ok(error))) => Err(match error {
+            elo::node::RunStop::Storage(reason) => RunFailure::Storage(reason),
+            elo::node::RunStop::Fatal(reason) => RunFailure::Fatal(reason),
+            elo::node::RunStop::Stdout(error) => RunFailure::Stdout(error),
+        }),
+    };
+    if let Some(runner) = &mut index_runner
+        && let Err(error) = runner.drain().await
+    {
+        outcome = Err(match outcome {
+            Err(reason) if matches!(reason, RunFailure::Storage(_)) || error.is_storage() => {
+                RunFailure::Storage(format!("{reason}, index: {error}"))
             }
-            last(&elo::logging::Last::StopRpc);
-            std::process::ExitCode::SUCCESS
-        }
-        Either::Second(Either::First(Err(error))) => {
-            node.drain_and_flush().await;
-            exit_stdout(error)
-        }
-        Either::Second(Either::Second(Err(signal))) => {
-            if let Err(error) = node.shutdown(anchors_dir.as_deref()).await {
-                return exit(&error);
-            }
-            stop(signal)
-        }
-        Either::Second(Either::Second(Ok(elo::node::RunStop::Fatal(reason)))) => {
-            node.drain_and_flush().await;
-            exit(&reason)
-        }
-        Either::Second(Either::Second(Ok(elo::node::RunStop::Storage(reason)))) => {
+            Err(reason) => RunFailure::Fatal(format!("{reason}, index: {error}")),
+            Ok(_) => RunFailure::index(error),
+        });
+    }
+    match outcome {
+        Ok(reason) => match node.shutdown(anchors_dir.as_deref()).await {
+            Ok(()) => Ok(reason),
+            Err(error) => Err(RunFailure::Shutdown(error)),
+        },
+        Err(error) => {
             node.drain_background().await;
-            exit(&reason)
-        }
-        Either::Second(Either::Second(Ok(elo::node::RunStop::Stdout(error)))) => {
-            node.drain_and_flush().await;
-            exit_stdout(error)
+            Err(error)
         }
     }
 }
@@ -821,6 +926,25 @@ fn take_value<'a>(
     Ok(value.as_os_str())
 }
 
+fn parse_switch(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<bool>,
+    [positive, negative]: [&'static str; 2],
+) -> Result<bool, ParseError> {
+    let enabled = name == positive.as_bytes();
+    let flag = if enabled { positive } else { negative };
+    assert_eq!(name, flag.as_bytes());
+    if inline.is_some() {
+        return Err(ParseError::UnexpectedValue(flag));
+    }
+    match previous {
+        None => Ok(enabled),
+        Some(value) if value == enabled => Err(ParseError::DuplicateFlag(flag)),
+        Some(_) => Err(ParseError::ConflictingFlags(positive, negative)),
+    }
+}
+
 fn parse_path(
     flag: &'static str,
     value: &std::ffi::OsStr,
@@ -917,6 +1041,11 @@ fn parse_assume_valid(
         .ok_or_else(|| ParseError::InvalidAssumeValid(value.to_string_lossy().into_owned()))
 }
 
+enum ConfOption {
+    File(std::path::PathBuf),
+    Disabled,
+}
+
 #[derive(Clone, Copy)]
 enum OptionSource<'a> {
     Cli,
@@ -993,14 +1122,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let mut conf = None;
     let mut datadir = None;
-    let mut blockfilterindex = false;
-    let mut txindex = false;
+    let mut blockfilterindex = None;
+    let mut txindex = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
     let mut assume_valid = None;
-    let mut force_v1 = false;
+    let mut force_v1 = None;
     let mut script_threads = None;
     let mut asmap = None;
     let mut proxy = None;
@@ -1047,12 +1176,33 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         return Ok(CliAction::Version);
                     }
-                    b"--conf" => {
-                        if conf.is_some() {
+                    b"--conf" => match conf {
+                        Some(ConfOption::File(_)) => {
                             return Err(ParseError::DuplicateFlag("--conf"));
                         }
-                        let value = take_value("--conf", inline, args, &mut index)?;
-                        conf = Some(parse_path("--conf", value)?);
+                        Some(ConfOption::Disabled) => {
+                            return Err(ParseError::ConflictingFlags("--conf", "--no-conf"));
+                        }
+                        None => {
+                            let value = take_value("--conf", inline, args, &mut index)?;
+                            conf = Some(ConfOption::File(parse_path("--conf", value)?));
+                        }
+                    },
+                    b"--no-conf" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-conf"));
+                        }
+                        match conf {
+                            Some(ConfOption::Disabled) => {
+                                return Err(ParseError::DuplicateFlag("--no-conf"));
+                            }
+                            Some(ConfOption::File(_)) => {
+                                return Err(ParseError::ConflictingFlags("--conf", "--no-conf"));
+                            }
+                            None => {
+                                conf = Some(ConfOption::Disabled);
+                            }
+                        }
                     }
                     b"--datadir" => {
                         if datadir.is_some() {
@@ -1061,23 +1211,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--datadir", inline, args, &mut index)?;
                         datadir = Some(parse_path("--datadir", value)?);
                     }
-                    b"--blockfilterindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--blockfilterindex"));
-                        }
-                        if blockfilterindex {
-                            return Err(ParseError::DuplicateFlag("--blockfilterindex"));
-                        }
-                        blockfilterindex = true;
+                    b"--blockfilterindex" | b"--no-blockfilterindex" => {
+                        blockfilterindex = Some(parse_switch(
+                            name,
+                            inline,
+                            blockfilterindex,
+                            ["--blockfilterindex", "--no-blockfilterindex"],
+                        )?);
                     }
-                    b"--txindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--txindex"));
-                        }
-                        if txindex {
-                            return Err(ParseError::DuplicateFlag("--txindex"));
-                        }
-                        txindex = true;
+                    b"--txindex" | b"--no-txindex" => {
+                        txindex = Some(parse_switch(
+                            name,
+                            inline,
+                            txindex,
+                            ["--txindex", "--no-txindex"],
+                        )?);
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -1114,14 +1262,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--assumevalid", inline, args, &mut index)?;
                         assume_valid = Some(parse_assume_valid(value)?);
                     }
-                    b"--v1" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--v1"));
-                        }
-                        if force_v1 {
-                            return Err(ParseError::DuplicateFlag("--v1"));
-                        }
-                        force_v1 = true;
+                    b"--v1" | b"--no-v1" => {
+                        force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
                     }
                     b"--script-threads" => {
                         if script_threads.is_some() {
@@ -1137,7 +1279,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         Some(AsmapOption::Disabled) => {
                             return Err(ParseError::ConflictingFlags("--asmap", "--no-asmap"));
                         }
-                        Some(AsmapOption::Embedded) | None => {
+                        Some(AsmapOption::Embedded) => {
+                            return Err(ParseError::ConflictingFlags(
+                                "--asmap",
+                                "--embedded-asmap",
+                            ));
+                        }
+                        None => {
                             let value = take_value("--asmap", inline, args, &mut index)?;
                             asmap = Some(AsmapOption::File(parse_path("--asmap", value)?));
                         }
@@ -1153,8 +1301,39 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             Some(AsmapOption::File(_)) => {
                                 return Err(ParseError::ConflictingFlags("--asmap", "--no-asmap"));
                             }
-                            Some(AsmapOption::Embedded) | None => {
+                            Some(AsmapOption::Embedded) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--no-asmap",
+                                    "--embedded-asmap",
+                                ));
+                            }
+                            None => {
                                 asmap = Some(AsmapOption::Disabled);
+                            }
+                        }
+                    }
+                    b"--embedded-asmap" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--embedded-asmap"));
+                        }
+                        match asmap {
+                            Some(AsmapOption::Embedded) => {
+                                return Err(ParseError::DuplicateFlag("--embedded-asmap"));
+                            }
+                            Some(AsmapOption::File(_)) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--asmap",
+                                    "--embedded-asmap",
+                                ));
+                            }
+                            Some(AsmapOption::Disabled) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--no-asmap",
+                                    "--embedded-asmap",
+                                ));
+                            }
+                            None => {
+                                asmap = Some(AsmapOption::Embedded);
                             }
                         }
                     }
@@ -1251,10 +1430,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
     };
     let loaded = match (conf, &datadir) {
-        (Some(path), _) => elo::config::load_required(&path).map(Some),
+        (Some(ConfOption::File(path)), _) => elo::config::load_required(&path)
+            .map(|config| Some((config, elo::logging::ConfigSource::Cli))),
+        (Some(ConfOption::Disabled), _) => Ok(None),
         (None, Some(dir)) => {
             let path = dir.join(elo::config::DEFAULT_FILE_NAME);
             elo::config::load_optional(&path)
+                .map(|file| file.map(|config| (config, elo::logging::ConfigSource::Auto)))
         }
         (None, None) => Ok(None),
     }
@@ -1264,12 +1446,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     })?;
 
     let mut datadir = datadir.map(|path| (path, OptionSource::Cli));
-    let mut blockfilterindex = blockfilterindex.then_some(OptionSource::Cli);
-    let mut txindex = txindex.then_some(OptionSource::Cli);
+    let mut blockfilterindex = blockfilterindex.map(|enabled| (enabled, OptionSource::Cli));
+    let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
-    if let Some(config) = &loaded {
+    let mut config_peers = None;
+    if let Some((config, _)) = &loaded {
         let section = config.for_network(network);
         let source = |line| OptionSource::Config(config, line);
         datadir = datadir.or_else(|| {
@@ -1279,12 +1462,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         });
         blockfilterindex = blockfilterindex.or(section
             .blockfilterindex
-            .filter(|entry| entry.value)
-            .map(|entry| source(entry.line)));
+            .map(|entry| (entry.value, source(entry.line))));
         txindex = txindex.or(section
             .txindex
-            .filter(|entry| entry.value)
-            .map(|entry| source(entry.line)));
+            .map(|entry| (entry.value, source(entry.line))));
         nursery_bytes = nursery_bytes.or(section
             .nursery_bytes
             .map(|entry| (entry.value, source(entry.line))));
@@ -1296,7 +1477,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
         assume_valid = assume_valid.or(section.assumevalid.map(|entry| entry.value));
-        force_v1 |= section.v1.is_some_and(|entry| entry.value);
+        force_v1 = force_v1.or(section.v1.map(|entry| entry.value));
         script_threads = script_threads.or(section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
             section.asmap.map(|entry| match entry.value {
@@ -1305,8 +1486,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 AsmapConfig::File(path) => AsmapOption::File(path.into()),
             })
         });
+        config_peers = section.peers.map(|entry| (config, entry));
     }
 
+    let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
+    let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let storage = match datadir {
         Some((datadir, source)) => Some((
@@ -1356,7 +1540,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     (network.cookie_path(&storage.datadir), *source, "datadir")
                 }
             };
-            if let Some(config) = &loaded
+            if let Some((config, _)) = &loaded
                 && cookie_overwrites_config(&config.path, &cookie)?
             {
                 return Err(source.error(
@@ -1384,19 +1568,36 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             let peers = parse_peer_targets("--connect", &raw, network)?;
             elo::node::PeerMode::ConnectOnly { peers }
         }
-        None => {
-            if network == elo::chainparams::Network::Regtest {
-                return Err(ParseError::MissingRegtestPeer);
+        None => match config_peers {
+            Some((config, entry)) => {
+                let mode = entry
+                    .value
+                    .into_mode(network)
+                    .map_err(|err| ParseError::Config(config.error(err.line, err.value)))?;
+                if mode.targets().is_empty() && network == elo::chainparams::Network::Regtest {
+                    return Err(ParseError::Config(
+                        config.error(entry.line, ConfigErrorKind::MissingRegtestPeer),
+                    ));
+                }
+                mode
             }
-            elo::node::PeerMode::Automatic {
-                manual_peers: Vec::new(),
+            None => {
+                if network == elo::chainparams::Network::Regtest {
+                    return Err(ParseError::MissingRegtestPeer);
+                }
+                elo::node::PeerMode::Automatic {
+                    manual_peers: Vec::new(),
+                }
             }
-        }
+        },
     };
-    let transport = if force_v1 {
-        elo::net::Transport::V1Only
-    } else {
-        elo::net::Transport::V2FallbackV1
+    let config = loaded.map(|(config, source)| ConfigFile {
+        path: config.path,
+        source,
+    });
+    let transport = match force_v1 {
+        Some(true) => elo::net::Transport::V1Only,
+        Some(false) | None => elo::net::Transport::V2FallbackV1,
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
     let proxy_config = elo::net::ProxyConfig {
@@ -1409,6 +1610,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         peers,
         transport,
         storage,
+        config,
         metrics,
         rpc,
         assume_valid,
@@ -1417,38 +1619,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         asmap,
         proxy: proxy_config,
     })))
-}
-
-fn peer_target(peer: &str, network: elo::chainparams::Network) -> Option<elo::node::PeerTarget> {
-    let target = if let Some(address) = address(peer, network.default_port()) {
-        let canonical = std::net::SocketAddr::new(address.ip().to_canonical(), address.port());
-        elo::node::PeerTarget::Address(elo::net::PeerAddress::new(canonical)?)
-    } else {
-        let (host, port) = match peer.split_once(':') {
-            Some((host, port)) => (host, port.parse().ok()?),
-            None => (peer, network.default_port()),
-        };
-        if let Some(pubkey) = elo::net::decode_tor_v3_host(host) {
-            elo::node::PeerTarget::Address(elo::net::PeerAddress::from_tor_v3(pubkey, port.get())?)
-        } else {
-            elo::node::PeerTarget::Name {
-                name: elo::net::Name::new(host)?,
-                port,
-            }
-        }
-    };
-    Some(target)
-}
-
-fn address(peer: &str, default_port: std::num::NonZeroU16) -> Option<std::net::SocketAddr> {
-    if let Ok(address) = peer.parse() {
-        return Some(address);
-    }
-    let ip = match peer.strip_prefix('[').and_then(|ip| ip.strip_suffix(']')) {
-        Some(ip) => std::net::IpAddr::V6(ip.parse().ok()?),
-        None => std::net::IpAddr::V4(peer.parse().ok()?),
-    };
-    Some(std::net::SocketAddr::from((ip, default_port.get())))
 }
 
 #[cfg(test)]
@@ -3307,6 +3477,7 @@ no-asmap = true
         let without_file = parse_options(&["--datadir", dir_str, "mainnet"]).unwrap();
         assert_eq!(without_file.transport, elo::net::Transport::V2FallbackV1);
         assert_eq!(without_file.metrics, None);
+        assert_eq!(without_file.config, None);
 
         std::fs::write(dir.join("elo.toml"), "v1 = true\nmetrics = 9095\n").unwrap();
         let with_file = parse_options(&["--datadir", dir_str, "mainnet"]).unwrap();
@@ -3314,6 +3485,13 @@ no-asmap = true
         assert_eq!(
             with_file.metrics,
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9095)))
+        );
+        assert_eq!(
+            with_file.config,
+            Some(super::ConfigFile {
+                path: dir.join("elo.toml"),
+                source: elo::logging::ConfigSource::Auto,
+            })
         );
 
         let explicit = dir.join("custom.toml");
@@ -3330,6 +3508,13 @@ no-asmap = true
         assert_eq!(
             with_explicit.metrics,
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9099)))
+        );
+        assert_eq!(
+            with_explicit.config,
+            Some(super::ConfigFile {
+                path: explicit,
+                source: elo::logging::ConfigSource::Cli,
+            })
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -3582,5 +3767,468 @@ no-asmap = true
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&bad_dir).unwrap();
+    }
+
+    #[test]
+    fn cli_negation_and_embedded_asmap_override_config() {
+        let dir = temp_dir("cli-negation");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+datadir = \"/from/conf\"
+blockfilterindex = true
+txindex = true
+v1 = true
+asmap = \"/from/conf/asmap.dat\"
+
+[testnet4]
+no-asmap = true
+",
+        )
+        .unwrap();
+
+        let conf_str = conf_path.to_str().unwrap();
+        let main_opts = parse_options(&[
+            "--conf",
+            conf_str,
+            "--no-blockfilterindex",
+            "--no-txindex",
+            "--no-v1",
+            "--embedded-asmap",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            main_opts.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/from/conf"),
+                blockfilterindex: false,
+                txindex: false,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        assert_eq!(main_opts.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(main_opts.asmap, super::AsmapOption::Embedded);
+
+        let t4_opts = parse_options(&["--conf", conf_str, "--embedded-asmap", "testnet4"]).unwrap();
+        assert_eq!(t4_opts.asmap, super::AsmapOption::Embedded);
+
+        let no_datadir_conf = dir.join("no-datadir.toml");
+        std::fs::write(
+            &no_datadir_conf,
+            "blockfilterindex = true\ntxindex = true\nv1 = true\n",
+        )
+        .unwrap();
+        let no_datadir_opts = parse_options(&[
+            "--conf",
+            no_datadir_conf.to_str().unwrap(),
+            "--no-blockfilterindex",
+            "--no-txindex",
+            "--no-v1",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(no_datadir_opts.storage, None);
+        assert_eq!(no_datadir_opts.transport, elo::net::Transport::V2FallbackV1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn negating_one_index_preserves_the_other_index_and_its_source() {
+        let dir = temp_dir("index-overrides");
+        let path = dir.join("elo.toml");
+        std::fs::write(&path, "txindex = true\n[main]\nblockfilterindex = true\n").unwrap();
+
+        for (flag, blockfilterindex, txindex, key, line) in [
+            ("--no-blockfilterindex", false, true, "txindex", 1),
+            ("--no-txindex", true, false, "blockfilterindex", 3),
+        ] {
+            let options =
+                parse_options(&["--datadir", dir.to_str().unwrap(), "mainnet", flag]).unwrap();
+            let storage = options.storage.unwrap();
+            assert_eq!(storage.blockfilterindex, blockfilterindex);
+            assert_eq!(storage.txindex, txindex);
+            assert_eq!(
+                parse_result(&["--conf", path.to_str().unwrap(), "mainnet", flag]),
+                Err(super::ParseError::Config(elo::config::ConfigError {
+                    path: path.clone(),
+                    line: Some(line),
+                    kind: elo::config::ConfigErrorKind::RequiresDatadir(key),
+                }))
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_conf_skips_datadir_autoload_and_cookie_check() {
+        let dir = temp_dir("no-conf");
+        let dir_str = dir.to_str().unwrap();
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+blockfilterindex = true
+txindex = true
+v1 = true
+metrics = 9095
+no-asmap = true
+",
+        )
+        .unwrap();
+
+        let opts = parse_options(&["--no-conf", "--datadir", dir_str, "mainnet"]).unwrap();
+        assert_eq!(
+            opts.storage,
+            Some(super::StorageOptions {
+                datadir: dir.clone(),
+                blockfilterindex: false,
+                txindex: false,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        assert_eq!(opts.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(opts.metrics, None);
+        assert_eq!(opts.asmap, super::AsmapOption::Embedded);
+
+        let rpc_opts = parse_options(&[
+            "--no-conf",
+            "--datadir",
+            dir_str,
+            "--rpc",
+            "8332",
+            "--rpc-cookie",
+            conf_path.to_str().unwrap(),
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            rpc_opts.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
+                cookie: conf_path.clone(),
+            })
+        );
+
+        std::fs::write(&conf_path, "not valid toml = = =\n").unwrap();
+        let invalid_skipped =
+            parse_options(&["--no-conf", "--datadir", dir_str, "mainnet"]).unwrap();
+        assert_eq!(invalid_skipped.transport, elo::net::Transport::V2FallbackV1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn negation_embedded_asmap_and_no_conf_validation_errors() {
+        for (arg, flag) in [
+            ("--no-conf=true", "--no-conf"),
+            ("--no-blockfilterindex=true", "--no-blockfilterindex"),
+            ("--no-txindex=true", "--no-txindex"),
+            ("--no-v1=true", "--no-v1"),
+            ("--embedded-asmap=true", "--embedded-asmap"),
+        ] {
+            assert_eq!(
+                parse_result(&[arg, "mainnet"]),
+                Err(super::ParseError::UnexpectedValue(flag))
+            );
+        }
+
+        for flag in [
+            "--no-conf",
+            "--no-blockfilterindex",
+            "--no-txindex",
+            "--no-v1",
+            "--embedded-asmap",
+        ] {
+            assert_eq!(
+                parse_result(&[flag, flag, "mainnet"]),
+                Err(super::ParseError::DuplicateFlag(flag))
+            );
+        }
+
+        for (args, first, second) in [
+            (
+                &["--conf", "a.toml", "--no-conf", "mainnet"][..],
+                "--conf",
+                "--no-conf",
+            ),
+            (
+                &["--no-conf", "--conf", "a.toml", "mainnet"][..],
+                "--conf",
+                "--no-conf",
+            ),
+            (
+                &["--blockfilterindex", "--no-blockfilterindex", "mainnet"][..],
+                "--blockfilterindex",
+                "--no-blockfilterindex",
+            ),
+            (
+                &["--no-blockfilterindex", "--blockfilterindex", "mainnet"][..],
+                "--blockfilterindex",
+                "--no-blockfilterindex",
+            ),
+            (
+                &["--txindex", "--no-txindex", "mainnet"][..],
+                "--txindex",
+                "--no-txindex",
+            ),
+            (
+                &["--no-txindex", "--txindex", "mainnet"][..],
+                "--txindex",
+                "--no-txindex",
+            ),
+            (&["--v1", "--no-v1", "mainnet"][..], "--v1", "--no-v1"),
+            (&["--no-v1", "--v1", "mainnet"][..], "--v1", "--no-v1"),
+            (
+                &["--asmap", "a.dat", "--embedded-asmap", "mainnet"][..],
+                "--asmap",
+                "--embedded-asmap",
+            ),
+            (
+                &["--embedded-asmap", "--asmap", "a.dat", "mainnet"][..],
+                "--asmap",
+                "--embedded-asmap",
+            ),
+            (
+                &["--no-asmap", "--embedded-asmap", "mainnet"][..],
+                "--no-asmap",
+                "--embedded-asmap",
+            ),
+            (
+                &["--embedded-asmap", "--no-asmap", "mainnet"][..],
+                "--no-asmap",
+                "--embedded-asmap",
+            ),
+        ] {
+            assert_eq!(
+                parse_result(args),
+                Err(super::ParseError::ConflictingFlags(first, second))
+            );
+        }
+    }
+
+    #[test]
+    fn config_peer_and_connect_arrays_and_precedence() {
+        let dir = temp_dir("peer-arrays");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+
+        std::fs::write(
+            &conf_path,
+            "\
+peer = [
+  \"127.0.0.1:8333\",
+  '[::1]:8333',
+]
+
+[main]
+peer = []
+
+[testnet4]
+connect = [\"127.0.0.1:48333\"]
+
+[regtest]
+connect = [
+  \"127.0.0.1:18444\",
+  \"127.0.0.2:18444\",
+]
+",
+        )
+        .unwrap();
+
+        let main_opts = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(
+            main_opts.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            }
+        );
+
+        let signet_opts = parse_options(&["--conf", conf_str, "signet"]).unwrap();
+        assert_eq!(
+            signet_opts.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    super::peer_target("127.0.0.1:8333", elo::chainparams::Network::Signet)
+                        .unwrap(),
+                    super::peer_target("[::1]:8333", elo::chainparams::Network::Signet).unwrap(),
+                ],
+            }
+        );
+
+        let t4_opts = parse_options(&["--conf", conf_str, "testnet4"]).unwrap();
+        assert_eq!(
+            t4_opts.peers,
+            elo::node::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::peer_target("127.0.0.1:48333", elo::chainparams::Network::Testnet4)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        let reg_opts = parse_options(&["--conf", conf_str, "regtest"]).unwrap();
+        assert_eq!(
+            reg_opts.peers,
+            elo::node::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::peer_target("127.0.0.1:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                    super::peer_target("127.0.0.2:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        let cli_peer_overrides_connect =
+            parse_options(&["--conf", conf_str, "--peer", "127.0.0.9:18444", "regtest"]).unwrap();
+        assert_eq!(
+            cli_peer_overrides_connect.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    super::peer_target("127.0.0.9:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        let cli_connect_overrides_peer =
+            parse_options(&["--conf", conf_str, "--connect", "127.0.0.9:38333", "signet"]).unwrap();
+        assert_eq!(
+            cli_connect_overrides_peer.peers,
+            elo::node::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::peer_target("127.0.0.9:38333", elo::chainparams::Network::Signet)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        std::fs::write(
+            &conf_path,
+            "\
+peer = [\"127.0.0.1:18444\"]
+
+[regtest]
+peer = []
+",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(4),
+                kind: elo::config::ConfigErrorKind::MissingRegtestPeer,
+            }))
+        );
+
+        let autoload_dir = temp_dir("regtest-autoload");
+        std::fs::write(
+            autoload_dir.join("elo.toml"),
+            "\
+[regtest]
+peer = [
+  \"127.0.0.1:18444\",
+]
+",
+        )
+        .unwrap();
+        let autoload_reg =
+            parse_options(&["--datadir", autoload_dir.to_str().unwrap(), "regtest"]).unwrap();
+        assert_eq!(
+            autoload_reg.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    super::peer_target("127.0.0.1:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&autoload_dir).unwrap();
+    }
+
+    #[test]
+    fn config_peer_validation_errors() {
+        let dir = temp_dir("peer-errors");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+
+        use elo::config::ConfigErrorKind;
+        let config_error = |line, kind| {
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(line),
+                kind,
+            }))
+        };
+        let nine_peers = (1..=9)
+            .map(|i| format!("\"127.0.0.{i}:18444\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for key in ["peer", "connect"] {
+            std::fs::write(&conf_path, format!("{key} = [{nine_peers}]\n")).unwrap();
+            assert_eq!(
+                parse_result(&["--conf", conf_str, "regtest"]),
+                config_error(1, ConfigErrorKind::TooManyPeers(key))
+            );
+        }
+
+        std::fs::write(&conf_path, "peer = [\"127.0.0.1:0\"]\n").unwrap();
+        for args in [
+            &["--conf", conf_str, "regtest"][..],
+            &["--conf", conf_str, "regtest", "--connect", "127.0.0.1"],
+        ] {
+            assert_eq!(
+                parse_result(args),
+                config_error(
+                    1,
+                    ConfigErrorKind::InvalidPeer {
+                        key: "peer",
+                        value: "127.0.0.1:0".to_owned(),
+                    }
+                )
+            );
+        }
+
+        std::fs::write(
+            &conf_path,
+            "connect = [\"127.0.0.1:18444\",\n \"127.0.0.1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            config_error(
+                2,
+                ConfigErrorKind::DuplicatePeer {
+                    key: "connect",
+                    value: "127.0.0.1".to_owned(),
+                }
+            )
+        );
+        let options =
+            parse_options(&["--conf", conf_str, "regtest", "--peer", "localhost"]).unwrap();
+        assert!(!options.peers.is_connect_only());
+        assert_eq!(options.peers.targets().len(), 1);
+
+        std::fs::write(&conf_path, "connect = []\n").unwrap();
+        assert!(matches!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                line: Some(1),
+                kind: elo::config::ConfigErrorKind::InvalidType {
+                    key: "connect",
+                    expected: "non-empty array of strings",
+                },
+                ..
+            }))
+        ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
