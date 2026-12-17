@@ -659,6 +659,7 @@ enum ParseError {
     RpcRequiresDatadirOrCookie,
     RpcCookieRequiresRpc,
     RequiresDatadir(&'static str),
+    CookieOverwritesConfig(std::path::PathBuf),
     Config(elo::config::ConfigError),
     ConfigIo {
         path: std::path::PathBuf,
@@ -726,6 +727,13 @@ impl std::fmt::Display for ParseError {
             }
             ParseError::RpcCookieRequiresRpc => write!(f, "'--rpc-cookie' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
+            ParseError::CookieOverwritesConfig(path) => {
+                write!(
+                    f,
+                    "RPC cookie would overwrite configuration file '{}'",
+                    path.display()
+                )
+            }
             ParseError::Config(error) => write!(f, "{error}"),
             ParseError::ConfigIo { path, message } => {
                 write!(f, "config: {}: {message}", path.display())
@@ -853,6 +861,30 @@ fn parse_peer_targets(
     }
     assert!(targets.len() <= elo::peer_manager::MANUAL_PEERS_MAX);
     Ok(targets)
+}
+
+fn check_cookie_paths(
+    config: &std::path::Path,
+    cookie: &std::path::Path,
+) -> Result<(), ParseError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let io_error = |path: &std::path::Path, error: std::io::Error| ParseError::ConfigIo {
+        path: path.to_owned(),
+        message: error.to_string(),
+    };
+    let source = config.metadata().map_err(|error| io_error(config, error))?;
+    for path in [cookie, &elo::rpc::cookie_temp_path(cookie)] {
+        let destination = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(path, error)),
+        };
+        if (source.dev(), source.ino()) == (destination.dev(), destination.ino()) {
+            return Err(ParseError::CookieOverwritesConfig(config.to_owned()));
+        }
+    }
+    Ok(())
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
@@ -1096,28 +1128,22 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             ));
         }
     };
-    let loaded = match (&conf, &datadir) {
-        (Some(path), _) => Some(elo::config::load_required(path)),
+    let loaded = match (conf, &datadir) {
+        (Some(path), _) => elo::config::load_required(&path).map(|config| Some((path, config))),
         (None, Some(dir)) => {
             let path = dir.join(elo::config::DEFAULT_FILE_NAME);
-            match elo::config::load_optional(&path) {
-                Ok(Some(config)) => Some(Ok(config)),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
-            }
+            elo::config::load_optional(&path).map(|config| config.map(|config| (path, config)))
         }
-        (None, None) => None,
-    };
-    let config_section = match loaded {
-        Some(Ok(config)) => config.for_network(network),
-        Some(Err(elo::config::LoadError::Io { path, message })) => {
-            return Err(ParseError::ConfigIo { path, message });
-        }
-        Some(Err(elo::config::LoadError::Parse(error))) => {
-            return Err(ParseError::Config(error));
-        }
-        None => elo::config::Section::default(),
-    };
+        (None, None) => Ok(None),
+    }
+    .map_err(|error| match error {
+        elo::config::LoadError::Io { path, message } => ParseError::ConfigIo { path, message },
+        elo::config::LoadError::Parse(error) => ParseError::Config(error),
+    })?;
+    let config_section = loaded
+        .as_ref()
+        .map(|(_, config)| config.for_network(network))
+        .unwrap_or_default();
     let datadir = match (datadir, config_section.datadir) {
         (Some(path), _) => Some(path),
         (None, Some(value)) => Some(parse_path("--datadir", std::ffi::OsStr::new(&value))?),
@@ -1198,6 +1224,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         (None, Some(_)) => return Err(ParseError::RpcCookieRequiresRpc),
         (None, None) => None,
     };
+    if let (Some((path, _)), Some(rpc)) = (loaded, &rpc) {
+        check_cookie_paths(&path, &rpc.cookie)?;
+    }
     let peers = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
             let manual_peers = parse_peer_targets("--peer", &raw, network)?;
@@ -2879,7 +2908,7 @@ no-asmap = false
         .unwrap();
         assert_eq!(reg_opts.asmap, super::AsmapOption::Embedded);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2975,7 +3004,7 @@ no-asmap = true
             super::AsmapOption::File(std::path::PathBuf::from("/from/cli/asmap.dat"))
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3011,7 +3040,45 @@ no-asmap = true
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9099)))
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_survives_cookie_and_temporary_path_collisions() {
+        let dir = temp_dir("cookie");
+        let path = dir.join("elo.toml");
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let contents = format!(
+            "rpc = 0\nrpc-cookie = '{}'\n",
+            alias.join("elo.toml").display()
+        );
+        std::fs::write(&path, &contents).unwrap();
+        assert_eq!(
+            parse_result(&["--datadir", dir.to_str().unwrap(), "mainnet"]),
+            Err(super::ParseError::CookieOverwritesConfig(path.clone()))
+        );
+        let cookie = dir.join("cookie");
+        std::fs::write(&cookie, "stale").unwrap();
+        assert_eq!(super::check_cookie_paths(&path, &cookie), Ok(()));
+        assert!(matches!(
+            super::check_cookie_paths(&path, &cookie.join("child")),
+            Err(super::ParseError::ConfigIo { .. })
+        ));
+        let temporary = dir.join("elo.toml.tmp");
+        std::fs::rename(&path, &temporary).unwrap();
+        assert_eq!(
+            parse_result(&[
+                "--conf",
+                temporary.to_str().unwrap(),
+                "--rpc-cookie",
+                path.to_str().unwrap(),
+                "mainnet"
+            ]),
+            Err(super::ParseError::CookieOverwritesConfig(temporary.clone()))
+        );
+        assert_eq!(std::fs::read_to_string(&temporary).unwrap(), contents);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3139,7 +3206,7 @@ no-asmap = true
             Err(super::ParseError::ConfigIo { .. })
         ));
 
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&bad_dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&bad_dir).unwrap();
     }
 }

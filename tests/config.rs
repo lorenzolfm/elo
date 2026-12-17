@@ -21,7 +21,7 @@ fn missing_explicit_conf_exits_with_code_1() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -36,5 +36,5 @@ fn invalid_toml_config_exits_with_code_2() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unknown key 'unknown_key'"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

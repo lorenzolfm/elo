@@ -2,10 +2,9 @@ pub const DEFAULT_FILE_NAME: &str = "elo.toml";
 
 pub const MAX_CONFIG_BYTES: usize = 65_536;
 
-const READ_LIMIT: u64 = 65_537;
+const READ_LIMIT: u64 = MAX_CONFIG_BYTES as u64 + 1;
 
 const _: () = assert!(MAX_CONFIG_BYTES == 64 * 1024);
-const _: () = assert!(READ_LIMIT == MAX_CONFIG_BYTES as u64 + 1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AsmapConfig {
@@ -105,7 +104,7 @@ pub enum LoadError {
 }
 
 pub fn load_required(path: &std::path::Path) -> Result<Config, LoadError> {
-    let file = std::fs::File::open(path).map_err(|error| LoadError::Io {
+    let file = open_config(path).map_err(|error| LoadError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
@@ -114,7 +113,7 @@ pub fn load_required(path: &std::path::Path) -> Result<Config, LoadError> {
 }
 
 pub fn load_optional(path: &std::path::Path) -> Result<Option<Config>, LoadError> {
-    let file = match std::fs::File::open(path) {
+    let file = match open_config(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -130,6 +129,29 @@ pub fn load_optional(path: &std::path::Path) -> Result<Option<Config>, LoadError
         .map_err(LoadError::Parse)
 }
 
+fn open_config(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::FileTypeExt;
+
+    if path.metadata()?.file_type().is_fifo() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "configuration cannot be a named pipe",
+        ));
+    }
+    std::fs::File::open(path)
+}
+
+fn check_size(size: usize, path: &std::path::Path) -> Result<(), ConfigError> {
+    if size > MAX_CONFIG_BYTES {
+        return Err(ConfigError {
+            path: path.to_path_buf(),
+            line: None,
+            kind: ConfigErrorKind::TooLarge,
+        });
+    }
+    Ok(())
+}
+
 fn read_bounded(file: std::fs::File, path: &std::path::Path) -> Result<String, LoadError> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -139,13 +161,8 @@ fn read_bounded(file: std::fs::File, path: &std::path::Path) -> Result<String, L
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(LoadError::Parse(ConfigError {
-            path: path.to_path_buf(),
-            line: None,
-            kind: ConfigErrorKind::TooLarge,
-        }));
-    }
+    assert!(bytes.len() <= MAX_CONFIG_BYTES + 1);
+    check_size(bytes.len(), path).map_err(LoadError::Parse)?;
     String::from_utf8(bytes).map_err(|_| {
         LoadError::Parse(ConfigError {
             path: path.to_path_buf(),
@@ -153,15 +170,6 @@ fn read_bounded(file: std::fs::File, path: &std::path::Path) -> Result<String, L
             kind: ConfigErrorKind::InvalidUtf8,
         })
     })
-}
-
-#[derive(Clone, Copy)]
-enum Target {
-    Global,
-    Main,
-    Testnet4,
-    Signet,
-    Regtest,
 }
 
 enum TomlValue {
@@ -172,12 +180,22 @@ enum TomlValue {
 
 impl Config {
     pub fn parse(text: &str, path: &std::path::Path) -> Result<Self, ConfigError> {
+        check_size(text.len(), path)?;
         let mut config = Config::default();
-        let mut target = Target::Global;
-        let mut seen_sections = [false; 4];
+        let mut section = &mut config.global;
+        let mut main = Some(&mut config.main);
+        let mut testnet4 = Some(&mut config.testnet4);
+        let mut signet = Some(&mut config.signet);
+        let mut regtest = Some(&mut config.regtest);
 
         for (index, raw_line) in text.lines().enumerate() {
             let line_number = index + 1;
+            if raw_line
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                return Err(error(path, line_number, ConfigErrorKind::Syntax));
+            }
             let trimmed = trim_toml_ws(raw_line);
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -190,11 +208,11 @@ impl Config {
                     return Err(error(path, line_number, ConfigErrorKind::Syntax));
                 }
                 let name = trim_toml_ws(inside);
-                let (next_target, slot) = match name {
-                    "main" => (Target::Main, 0),
-                    "testnet4" => (Target::Testnet4, 1),
-                    "signet" => (Target::Signet, 2),
-                    "regtest" => (Target::Regtest, 3),
+                section = match name {
+                    "main" => main.take(),
+                    "testnet4" => testnet4.take(),
+                    "signet" => signet.take(),
+                    "regtest" => regtest.take(),
                     _ => {
                         return Err(error(
                             path,
@@ -202,16 +220,14 @@ impl Config {
                             ConfigErrorKind::UnknownSection(name.to_owned()),
                         ));
                     }
-                };
-                if seen_sections[slot] {
-                    return Err(error(
+                }
+                .ok_or_else(|| {
+                    error(
                         path,
                         line_number,
                         ConfigErrorKind::DuplicateSection(name.to_owned()),
-                    ));
-                }
-                seen_sections[slot] = true;
-                target = next_target;
+                    )
+                })?;
                 continue;
             }
 
@@ -225,7 +241,6 @@ impl Config {
             let value_text = trim_toml_ws(raw_value);
             let value = parse_toml_value(value_text)
                 .ok_or_else(|| error(path, line_number, ConfigErrorKind::Syntax))?;
-            let section = config.section_mut(target);
             apply_key(section, key, value).map_err(|kind| error(path, line_number, kind))?;
         }
 
@@ -233,11 +248,12 @@ impl Config {
     }
 
     pub fn for_network(&self, network: crate::chainparams::Network) -> Section {
-        let specific = match network.rpc_chain_name() {
-            "main" => &self.main,
-            "testnet4" => &self.testnet4,
-            "signet" => &self.signet,
-            _ => &self.regtest,
+        use crate::chainparams::Network;
+        let specific = match network {
+            Network::Mainnet => &self.main,
+            Network::Testnet4 => &self.testnet4,
+            Network::Signet => &self.signet,
+            Network::Regtest => &self.regtest,
         };
         Section {
             datadir: specific
@@ -269,16 +285,6 @@ impl Config {
                 .clone()
                 .or_else(|| self.global.script_threads.clone()),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
-        }
-    }
-
-    fn section_mut(&mut self, target: Target) -> &mut Section {
-        match target {
-            Target::Global => &mut self.global,
-            Target::Main => &mut self.main,
-            Target::Testnet4 => &mut self.testnet4,
-            Target::Signet => &mut self.signet,
-            Target::Regtest => &mut self.regtest,
         }
     }
 }
@@ -332,12 +338,24 @@ fn parse_basic_string(rest: &str) -> Option<String> {
             '\\' => match chars.next()?.1 {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                escape @ ('u' | 'U') => {
+                    let width = if escape == 'u' { 4 } else { 8 };
+                    let mut code = 0_u32;
+                    for _ in 0..width {
+                        code = (code << 4) | chars.next()?.1.to_digit(16)?;
+                    }
+                    if code == 0 {
+                        return None;
+                    }
+                    out.push(char::from_u32(code)?);
+                }
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 _ => return None,
             },
-            c if c.is_control() && c != '\t' => return None,
             c => out.push(c),
         }
     }
@@ -354,7 +372,6 @@ fn parse_literal_string(rest: &str) -> Option<String> {
                 }
                 return Some(out);
             }
-            c if c.is_control() && c != '\t' => return None,
             c => out.push(c),
         }
     }
@@ -384,6 +401,7 @@ fn parse_toml_uint(token: &str) -> Option<String> {
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
+    digits.parse::<i64>().ok()?;
     Some(digits)
 }
 
@@ -686,8 +704,33 @@ script-threads = 2
     }
 
     #[test]
+    fn parses_standard_escapes_and_rejects_invalid_unicode() {
+        let config = parse(r#"datadir = "\u03BB\U0001f600\b\f""#).unwrap();
+        assert_eq!(config.global.datadir.as_deref(), Some("λ😀\x08\x0c"));
+        for escape in [r"\u123", r"\ud800", r"\U00110000", r"\u0000", r"\uZZZZ"] {
+            let text = format!("datadir = \"{escape}\"");
+            assert_eq!(parse(&text).unwrap_err().kind, ConfigErrorKind::Syntax);
+        }
+    }
+
+    #[test]
+    fn direct_parse_enforces_the_file_limit_in_bytes() {
+        let text = format!("#{} ", "é".repeat(MAX_CONFIG_BYTES / 2 - 1));
+        assert_eq!(text.len(), MAX_CONFIG_BYTES);
+        assert_eq!(parse(&text).unwrap(), Config::default());
+        assert_eq!(
+            parse(&(text + " ")).unwrap_err().kind,
+            ConfigErrorKind::TooLarge
+        );
+    }
+
+    #[test]
     fn rejects_invalid_toml_syntax_and_types() {
         for bad in [
+            "# comment\rv1 = true\n",
+            "v1 = true # bad\x00\n",
+            "[main\x1b]\n",
+            "assumevalid = 9223372036854775808\n",
             "[main\n",
             "[main] extra\n",
             "datadir = \"unclosed\n",
@@ -774,12 +817,12 @@ script-threads = 2
             super::load_optional(&valid.join("elo.toml")),
             Err(LoadError::Io { .. })
         ));
-        let _ = std::fs::remove_file(&valid);
+        std::fs::remove_file(&valid).unwrap();
 
         let exact_max = temp_path("exact-max.toml");
         std::fs::write(&exact_max, vec![b' '; MAX_CONFIG_BYTES]).unwrap();
         assert_eq!(super::load_required(&exact_max).unwrap(), Config::default());
-        let _ = std::fs::remove_file(&exact_max);
+        std::fs::remove_file(&exact_max).unwrap();
 
         let too_large = temp_path("too-large.toml");
         std::fs::write(&too_large, vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
@@ -791,7 +834,7 @@ script-threads = 2
                 kind: ConfigErrorKind::TooLarge,
             }))
         );
-        let _ = std::fs::remove_file(&too_large);
+        std::fs::remove_file(&too_large).unwrap();
 
         let bad_utf8 = temp_path("bad-utf8.toml");
         std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
@@ -803,6 +846,6 @@ script-threads = 2
                 kind: ConfigErrorKind::InvalidUtf8,
             }))
         );
-        let _ = std::fs::remove_file(&bad_utf8);
+        std::fs::remove_file(&bad_utf8).unwrap();
     }
 }

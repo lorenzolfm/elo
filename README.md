@@ -127,8 +127,16 @@ Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
 `v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
 defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
-sections. Precedence from highest to lowest is: CLI arguments, active network
-section, global section, and built-in defaults.
+sections. CLI arguments override the active network section, which overrides
+global settings. Omitted settings use built-in defaults.
+
+The loader accepts bare keys, single-line quoted strings, booleans, non-negative
+decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
+addresses that include a host. Use integers for `nursery-bytes` and
+`script-threads`. A port alone and `assumevalid = 0` can be integers.
+Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+Only use trusted data directories because an auto-loaded file can change
+listener addresses and file paths.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
