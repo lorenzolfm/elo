@@ -684,7 +684,7 @@ fn drift_checks_detect_removed_interfaces() {
     let live = scrape_live_metrics_families();
     let live_rpc = scrape_live_rpc_methods();
 
-    let missing_flag = readme.replacen("[--v1] ", "", 1);
+    let missing_flag = readme.replacen("[--v1 | --no-v1] ", "", 1);
     assert_ne!(missing_flag, readme);
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
 

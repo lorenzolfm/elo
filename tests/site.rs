@@ -335,7 +335,7 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
 
 fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), String> {
     let parse = find_block(main_rs, "fn parse(args:");
-    if !parse.contains("let mut force_v1 = false;")
+    if !parse.contains("let mut force_v1 = None;")
         || !parse.contains("elo::net::Transport::V2FallbackV1")
     {
         return Err("src/main.rs no longer defaults to Transport::V2FallbackV1".to_owned());
@@ -677,7 +677,7 @@ fn site_drift_checks_detect_stale_claims() {
     let stale_note = html.replacen("elo --version", "elo --version-old", 1);
     assert!(check_cli_parity(&stale_note, &main_rs, &help).is_err());
 
-    let missing_cli_flag = html.replacen("[--v1] ", "", 1);
+    let missing_cli_flag = html.replacen("[--v1 | --no-v1] ", "", 1);
     assert_ne!(missing_cli_flag, html);
     assert!(check_cli_parity(&missing_cli_flag, &main_rs, &help).is_err());
 
