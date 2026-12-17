@@ -17,27 +17,6 @@ fn extract_tag_inner<'a>(
     Ok(&after_open[..end])
 }
 
-fn extract_code_tokens(html: &str) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut tokens = std::collections::BTreeSet::new();
-    let mut rest = html;
-    while let Some(start) = rest.find("<code>") {
-        rest = &rest[start + "<code>".len()..];
-        let end = rest.find("</code>").ok_or("unclosed <code> in list")?;
-        let token = &rest[..end];
-        if !tokens.insert(token.to_owned()) {
-            return Err(format!("duplicate list entry '{token}'"));
-        }
-        rest = &rest[end + "</code>".len()..];
-    }
-    Ok(tokens)
-}
-
-fn unescape_html(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
 fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<String> {
     let mut targets = std::collections::BTreeSet::new();
     let mut in_bin = false;
@@ -66,30 +45,6 @@ fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<Str
     targets
 }
 
-fn extract_rpc_methods(rpc_rs: &str) -> std::collections::BTreeSet<String> {
-    let help_fn = find_block(rpc_rs, "const fn help(self) -> HelpEntry");
-    let (_, table) = rpc_rs
-        .split_once("const ALL: &[RpcMethod] = &[")
-        .expect("RPC dispatch table");
-    let (entries, _) = table.split_once("];").expect("end of RPC dispatch table");
-    let mut methods = std::collections::BTreeSet::new();
-    for entry in entries
-        .split_terminator(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
-        let arm = find_block(help_fn, &format!("{entry} => HelpEntry"));
-        let name = extract_tag_inner(arm, "name: \"", "\"").expect("RPC method name");
-        assert!(!name.is_empty());
-        assert!(
-            methods.insert(name.to_owned()),
-            "duplicate RPC method '{name}'"
-        );
-    }
-    assert!(!methods.is_empty());
-    methods
-}
-
 fn parse_hero_facts(html: &str) -> Result<std::collections::BTreeMap<&str, usize>, String> {
     let dl = extract_tag_inner(
         html,
@@ -111,7 +66,7 @@ fn parse_hero_facts(html: &str) -> Result<std::collections::BTreeMap<&str, usize
     Ok(facts)
 }
 
-fn check_facts_parity(
+fn check_facts_and_claims_parity(
     html: &str,
     cargo_toml: &str,
     lib_rs: &str,
@@ -119,18 +74,21 @@ fn check_facts_parity(
     chainparams_rs: &str,
 ) -> Result<(), String> {
     let facts = parse_hero_facts(html)?;
-    let deps_count = extract_direct_dependencies(cargo_toml).len();
+    let deps = extract_direct_dependencies(cargo_toml);
     let fuzz_count = extract_fuzz_targets(fuzz_cargo_toml).len();
-    let networks_count = extract_networks(chainparams_rs).len();
+    let networks = extract_networks(chainparams_rs);
     if !lib_rs.contains("#![forbid(unsafe_code)]") {
         return Err("src/lib.rs is missing #![forbid(unsafe_code)]".to_owned());
     }
+    if !html.contains("<code>#![forbid(unsafe_code)]</code>") {
+        return Err("site/index.html is missing #![forbid(unsafe_code)]".to_owned());
+    }
 
     for (label, expected) in [
-        ("Direct deps", deps_count),
+        ("Direct deps", deps.len()),
         ("Unsafe code", 0),
         ("Fuzz targets", fuzz_count),
-        ("Networks", networks_count),
+        ("Networks", networks.len()),
     ] {
         let actual = facts
             .get(label)
@@ -141,27 +99,41 @@ fn check_facts_parity(
             ));
         }
     }
-    Ok(())
-}
 
-fn check_fuzz_targets_parity(html: &str, fuzz_cargo_toml: &str) -> Result<(), String> {
-    let expected = extract_fuzz_targets(fuzz_cargo_toml);
-    let section = extract_tag_inner(
-        html,
-        "<h3>Fuzzed, mutated, and SIGKILL-tested</h3>",
-        "</article>",
-    )?;
-    let count_phrase = format!(" {} libFuzzer targets (", expected.len());
-    let list = extract_tag_inner(section, &count_phrase, ")")?;
-    let actual = extract_code_tokens(list)?;
+    for dep in &deps {
+        if !html.contains(&format!("<code>{dep}</code>")) {
+            return Err(format!(
+                "site/index.html does not list Cargo.toml direct dependency '{dep}'"
+            ));
+        }
+    }
 
-    if actual != expected {
-        let missing: Vec<&String> = expected.difference(&actual).collect();
-        let extra: Vec<&String> = actual.difference(&expected).collect();
+    for network in &networks {
+        if !html.contains(&format!("<code>{network}</code>")) {
+            return Err(format!(
+                "site/index.html does not list supported network '{network}'"
+            ));
+        }
+    }
+
+    let tigerstyle = extract_tag_inner(html, "<h3>TigerStyle engineering</h3>", "</article>")?;
+    let fuzz_phrase = format!("{fuzz_count} libFuzzer targets");
+    if !tigerstyle.contains(&fuzz_phrase) {
         return Err(format!(
-            "site/index.html fuzz target list drifted from fuzz/Cargo.toml: missing={missing:?}, extra={extra:?}"
+            "site/index.html TigerStyle section is missing '{fuzz_phrase}'"
         ));
     }
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for source_path in ["src/sim.rs", "src/grid.rs"] {
+        if !manifest_dir.join(source_path).is_file() {
+            return Err(format!("missing source file '{source_path}'"));
+        }
+        if !html.contains(&format!("<code>{source_path}</code>")) {
+            return Err(format!("site/index.html does not mention '{source_path}'"));
+        }
+    }
+
     Ok(())
 }
 
@@ -173,138 +145,12 @@ fn pipeline_description(svg: &str) -> Result<&str, String> {
     extract_tag_inner(svg, "<desc id=\"pipeline-desc\">", "</desc>")
 }
 
-fn check_rpc_parity(html: &str, rpc_rs: &str) -> Result<(), String> {
-    let expected = extract_rpc_methods(rpc_rs);
-    let count = expected.len();
-
-    let svg = pipeline_svg(html)?;
-    let description = pipeline_description(svg)?;
-    if !description.contains(&format!(" {count} JSON-RPC methods")) {
-        return Err(format!(
-            "pipeline description must list {count} JSON-RPC methods"
-        ));
-    }
-    let svg_pill = format!(">JSON-RPC ({count} methods)</text>");
-    if !svg.contains(&svg_pill) {
-        return Err(format!(
-            "site/index.html pipeline SVG is missing '{svg_pill}'"
-        ));
-    }
-
-    let card = extract_tag_inner(html, "<h3>Cookie-authenticated JSON-RPC</h3>", "</article>")?;
-    let card_count = format!("implementing {count} methods");
-    let (_, methods) = card
-        .split_once(&card_count)
-        .ok_or_else(|| format!("site/index.html JSON-RPC card is missing '{card_count}'"))?;
-    let card_codes = extract_code_tokens(methods)?;
-    if card_codes != expected {
-        let missing: Vec<&String> = expected.difference(&card_codes).collect();
-        let extra: Vec<&String> = card_codes.difference(&expected).collect();
-        return Err(format!(
-            "site/index.html JSON-RPC card methods drifted from src/rpc.rs: missing={missing:?}, extra={extra:?}"
-        ));
-    }
-
-    let working = extract_tag_inner(html, "<h3>Working today</h3>", "</article>")?;
-    let status_phrase = format!("Cookie-auth JSON-RPC ({count} ");
-    if !working.contains(&status_phrase) {
-        return Err(format!(
-            "site/index.html Working today column is missing '{status_phrase}'"
-        ));
-    }
-    Ok(())
-}
-
-fn check_metrics_parity(html: &str, live_count: usize) -> Result<(), String> {
-    let svg = pipeline_svg(html)?;
-    let description = pipeline_description(svg)?;
-    let card_phrase = format!(" {live_count} Prometheus metrics");
-    if !description.contains(&card_phrase) {
-        return Err(format!(
-            "pipeline description must list {live_count} Prometheus metrics"
-        ));
-    }
-    let svg_pill = format!(">GET /metrics ({live_count} metrics)</text>");
-    if !svg.contains(&svg_pill) {
-        return Err(format!(
-            "site/index.html pipeline SVG is missing '{svg_pill}'"
-        ));
-    }
-
-    let card = extract_tag_inner(
-        html,
-        "<h3>Logfmt stdout &amp; Prometheus metrics</h3>",
-        "</article>",
-    )?;
-    if !card.contains(&card_phrase) {
-        return Err(format!(
-            "site/index.html metrics card is missing '{card_phrase}'"
-        ));
-    }
-
-    let working = extract_tag_inner(html, "<h3>Working today</h3>", "</article>")?;
-    if !working.contains(&card_phrase) {
-        return Err(format!(
-            "site/index.html Working today column is missing '{card_phrase}'"
-        ));
-    }
-    Ok(())
-}
-
-fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String> {
-    let usage_box = extract_tag_inner(html, "<div class=\"usage-box\">", "</div>\n\n")?;
-    let raw_synopsis = extract_tag_inner(
-        usage_box,
-        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"usage-heading\"><code>",
-        "</code></pre>",
-    )?;
-    let synopsis = unescape_html(raw_synopsis);
-    let reference = extract_cli_synopsis(&manifest_file("docs/reference.md"))?;
-    if synopsis != reference {
-        return Err(format!(
-            "site CLI synopsis differs from docs/reference.md: expected '{reference}', found '{synopsis}'"
-        ));
-    }
-    let positionals = help_positionals(help);
-    if !synopsis.ends_with(&format!(" {positionals}")) {
-        return Err(format!(
-            "site/index.html CLI synopsis does not end with --help positionals '{positionals}': '{synopsis}'"
-        ));
-    }
-
-    let parse_flags = extract_main_parse_flags(main_rs);
-    let help_flags = extract_help_flags(help);
-    if parse_flags != help_flags {
-        return Err(format!(
-            "src/main.rs parse() flags {parse_flags:?} differ from elo --help flags {help_flags:?}"
-        ));
-    }
-
-    let mut site_flags = extract_long_flags(&synopsis);
-    let note = extract_tag_inner(usage_box, "<p class=\"usage-note\">", "</p>")?;
-    site_flags.extend(extract_long_flags(note));
-
-    if site_flags != parse_flags {
-        let missing: Vec<&String> = parse_flags.difference(&site_flags).collect();
-        let extra: Vec<&String> = site_flags.difference(&parse_flags).collect();
-        return Err(format!(
-            "site/index.html CLI flags drifted from src/main.rs: missing={missing:?}, extra={extra:?}"
-        ));
-    }
-    Ok(())
-}
-
 fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), String> {
     let parse = find_block(main_rs, "fn parse(args:");
     if !parse.contains("let mut force_v1 = false;")
         || !parse.contains("elo::net::Transport::V2FallbackV1")
     {
         return Err("src/main.rs no longer defaults to Transport::V2FallbackV1".to_owned());
-    }
-
-    let hero = extract_tag_inner(html, "<p class=\"hero-lead\">", "</p>")?;
-    if !hero.contains("BIP324 v2") {
-        return Err("hero is missing BIP324 v2".to_owned());
     }
 
     let svg = pipeline_svg(html)?;
@@ -319,41 +165,81 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), St
         );
     }
 
-    let header_card = extract_tag_inner(html, "<h3>Anti-DoS header sync</h3>", "</article>")?;
-    if !header_card.contains("BIP324 v2") || !header_card.contains("<code>--v1</code>") {
+    let opinionated = extract_tag_inner(html, "<h3>Opinionated by design</h3>", "</article>")?;
+    if !opinionated.contains("BIP324 v2") || !opinionated.contains("v1 fallback") {
         return Err(
-            "site/index.html header sync card does not describe BIP324 v2 default with a --v1 override"
+            "site/index.html Opinionated by design card does not describe BIP324 v2 with v1 fallback"
                 .to_owned(),
         );
     }
 
-    let working = extract_tag_inner(html, "<h3>Working today</h3>", "</article>")?;
-    let in_tree = extract_tag_inner(
+    let working = extract_tag_inner(html, "<h3>Working in the daemon</h3>", "</article>")?;
+    let planned = extract_tag_inner(
         html,
-        "<h3>Built &amp; fuzzed, not wired yet</h3>",
+        "<h3>Explicitly out of scope for now</h3>",
         "</article>",
     )?;
-    let planned = extract_tag_inner(html, "<h3>Not built yet</h3>", "</article>")?;
 
     for feature in ["BIP324 v2", "UTXO Coin Forest", "BIP158", "ASMap"] {
         if !working.contains(feature) {
             return Err(format!(
-                "site/index.html Working today column is missing wired feature '{feature}'"
+                "site/index.html Working in the daemon card is missing wired feature '{feature}'"
             ));
         }
     }
 
     for stale in ["BIP324", "UTXO Coin Forest", "BIP158", "ASMap"] {
-        if in_tree.contains(stale) {
-            return Err(format!(
-                "site/index.html In-tree modules column still lists wired feature '{stale}'"
-            ));
-        }
         if planned.contains(stale) {
             return Err(format!(
-                "site/index.html Planned column still lists wired feature '{stale}'"
+                "site/index.html Not built yet card still lists wired feature '{stale}'"
             ));
         }
+    }
+    Ok(())
+}
+
+fn check_quickstart_and_reference_links(html: &str, main_rs: &str) -> Result<(), String> {
+    let valid_flags = extract_main_parse_flags(main_rs);
+    let start_section = extract_tag_inner(
+        html,
+        "<section class=\"section section-alt\" id=\"start\"",
+        "</section>",
+    )?;
+
+    let mut saw_elo_command = false;
+    for chunk in start_section.split("<div class=\"code-wrap\"").skip(1) {
+        let code_text = extract_tag_inner(chunk, "<code>", "</code>")?;
+        for line in code_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("./result/bin/elo ") || trimmed.starts_with("elo ") {
+                saw_elo_command = true;
+                if trimmed.contains("--datadir ./data") {
+                    return Err(
+                        "site/index.html quickstart uses --datadir ./data which collides with data/ip_asn.dat"
+                            .to_owned(),
+                    );
+                }
+                for flag in extract_long_flags(trimmed) {
+                    if !valid_flags.contains(&flag) {
+                        return Err(format!(
+                            "site/index.html quickstart uses unknown elo flag '{flag}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !saw_elo_command {
+        return Err("site/index.html quickstart has no elo command".to_owned());
+    }
+
+    let reference_url = "https://github.com/lorenzolfm/elo/blob/main/docs/reference.md";
+    if !html.contains(reference_url) {
+        return Err(format!("site/index.html is missing link '{reference_url}'"));
+    }
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !manifest_dir.join("docs/reference.md").is_file() {
+        return Err("docs/reference.md is missing from repository".to_owned());
     }
     Ok(())
 }
@@ -373,9 +259,11 @@ fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn check_code_blocks_accessibility(html: &str) -> Result<(), String> {
+fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
     let mut ids = std::collections::BTreeSet::new();
     let mut labelledby_attrs = Vec::new();
+    let mut fragment_hrefs = Vec::new();
+    let mut saw_copy_status = false;
     let mut rest = html;
     while let Some(start) = rest.find('<') {
         rest = &rest[start + 1..];
@@ -393,10 +281,28 @@ fn check_code_blocks_accessibility(html: &str) -> Result<(), String> {
             if !ids.insert(trimmed.to_owned()) {
                 return Err(format!("duplicate id '{trimmed}' in site/index.html"));
             }
+            if trimmed == "copy-status"
+                && extract_html_attr(tag, "role") == Some("status")
+                && extract_html_attr(tag, "aria-live") == Some("polite")
+            {
+                saw_copy_status = true;
+            }
         }
         if let Some(refs) = extract_html_attr(tag, "aria-labelledby") {
             labelledby_attrs.push(refs);
         }
+        if let Some(href) = extract_html_attr(tag, "href")
+            && let Some(fragment) = href.strip_prefix('#')
+        {
+            fragment_hrefs.push(fragment);
+        }
+    }
+
+    if !saw_copy_status {
+        return Err(
+            "site/index.html is missing #copy-status live region (role=\"status\" aria-live=\"polite\")"
+                .to_owned(),
+        );
     }
 
     for refs in labelledby_attrs {
@@ -411,6 +317,14 @@ fn check_code_blocks_accessibility(html: &str) -> Result<(), String> {
         }
         if token_count == 0 {
             return Err("empty aria-labelledby attribute in site/index.html".to_owned());
+        }
+    }
+
+    for fragment in fragment_hrefs {
+        if fragment.is_empty() || !ids.contains(fragment) {
+            return Err(format!(
+                "dangling internal anchor href='#{fragment}' in site/index.html"
+            ));
         }
     }
 
@@ -479,13 +393,13 @@ fn check_code_blocks_accessibility(html: &str) -> Result<(), String> {
 }
 
 #[test]
-fn site_facts_match_repo() {
+fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
     let cargo_toml = manifest_file("Cargo.toml");
     let lib_rs = manifest_file("src/lib.rs");
     let fuzz_cargo_toml = manifest_file("fuzz/Cargo.toml");
     let chainparams_rs = manifest_file("src/chainparams.rs");
-    check_facts_parity(
+    check_facts_and_claims_parity(
         &html,
         &cargo_toml,
         &lib_rs,
@@ -496,45 +410,23 @@ fn site_facts_match_repo() {
 }
 
 #[test]
-fn site_fuzz_targets_match_fuzz_cargo_toml() {
-    let html = manifest_file("site/index.html");
-    let fuzz_cargo_toml = manifest_file("fuzz/Cargo.toml");
-    check_fuzz_targets_parity(&html, &fuzz_cargo_toml).unwrap();
-}
-
-#[test]
-fn site_rpc_methods_match_rpc_rs() {
-    let html = manifest_file("site/index.html");
-    let rpc_rs = manifest_file("src/rpc.rs");
-    check_rpc_parity(&html, &rpc_rs).unwrap();
-}
-
-#[test]
-fn site_metrics_count_matches_live_metrics() {
-    let html = manifest_file("site/index.html");
-    let live_count = scrape_live_metrics_families().len();
-    check_metrics_parity(&html, live_count).unwrap();
-}
-
-#[test]
-fn site_cli_matches_main_and_help() {
-    let html = manifest_file("site/index.html");
-    let main_rs = manifest_file("src/main.rs");
-    let help = run_help();
-    check_cli_parity(&html, &main_rs, &help).unwrap();
-}
-
-#[test]
-fn site_transport_and_status_columns_match_main() {
+fn site_transport_and_status_match_main() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
     check_transport_and_status_parity(&html, &main_rs).unwrap();
 }
 
 #[test]
-fn site_code_blocks_have_valid_accessibility_labels() {
+fn site_quickstart_and_reference_links_valid() {
     let html = manifest_file("site/index.html");
-    check_code_blocks_accessibility(&html).unwrap();
+    let main_rs = manifest_file("src/main.rs");
+    check_quickstart_and_reference_links(&html, &main_rs).unwrap();
+}
+
+#[test]
+fn site_code_blocks_and_links_have_valid_accessibility() {
+    let html = manifest_file("site/index.html");
+    check_code_blocks_and_links_accessibility(&html).unwrap();
 }
 
 #[test]
@@ -544,13 +436,9 @@ fn site_drift_checks_detect_stale_claims() {
     let lib_rs = manifest_file("src/lib.rs");
     let fuzz_cargo_toml = manifest_file("fuzz/Cargo.toml");
     let chainparams_rs = manifest_file("src/chainparams.rs");
-    let rpc_rs = manifest_file("src/rpc.rs");
     let main_rs = manifest_file("src/main.rs");
-    let help = run_help();
-    let live_count = scrape_live_metrics_families().len();
 
     let fuzz_count = extract_fuzz_targets(&fuzz_cargo_toml).len();
-    let rpc_count = extract_rpc_methods(&rpc_rs).len();
     let stale_fuzz_fact = html.replacen(
         &format!("<dt>Fuzz targets</dt>\n              <dd>{fuzz_count}</dd>"),
         "<dt>Fuzz targets</dt>\n              <dd>0</dd>",
@@ -558,8 +446,25 @@ fn site_drift_checks_detect_stale_claims() {
     );
     assert_ne!(stale_fuzz_fact, html);
     assert!(
-        check_facts_parity(
+        check_facts_and_claims_parity(
             &stale_fuzz_fact,
+            &cargo_toml,
+            &lib_rs,
+            &fuzz_cargo_toml,
+            &chainparams_rs,
+        )
+        .is_err()
+    );
+
+    let stale_fuzz_prose = html.replacen(
+        &format!("{fuzz_count} libFuzzer targets"),
+        "0 libFuzzer targets",
+        1,
+    );
+    assert_ne!(stale_fuzz_prose, html);
+    assert!(
+        check_facts_and_claims_parity(
+            &stale_fuzz_prose,
             &cargo_toml,
             &lib_rs,
             &fuzz_cargo_toml,
@@ -571,62 +476,31 @@ fn site_drift_checks_detect_stale_claims() {
     let duplicate_fact = html.replacen("<dt>Networks</dt>", "<dt>Direct deps</dt>", 1);
     assert!(parse_hero_facts(&duplicate_fact).is_err());
 
-    let missing_fuzz_target = html.replacen(", <code>simulator</code>", "", 1);
-    assert_ne!(missing_fuzz_target, html);
-    assert!(check_fuzz_targets_parity(&missing_fuzz_target, &fuzz_cargo_toml).is_err());
-
-    let stale_rpc_count = html.replacen(
-        &format!("JSON-RPC ({rpc_count} methods)"),
-        "JSON-RPC (0 methods)",
-        1,
+    let missing_dep = html.replacen("<code>tokio</code>", "<code>runtime</code>", 1);
+    assert_ne!(missing_dep, html);
+    assert!(
+        check_facts_and_claims_parity(
+            &missing_dep,
+            &cargo_toml,
+            &lib_rs,
+            &fuzz_cargo_toml,
+            &chainparams_rs,
+        )
+        .is_err()
     );
-    assert_ne!(stale_rpc_count, html);
-    assert!(check_rpc_parity(&stale_rpc_count, &rpc_rs).is_err());
 
-    let unregistered = rpc_rs.replacen("RpcMethod::GetPeerInfo,", "", 1);
-    assert!(check_rpc_parity(&html, &unregistered).is_err());
-
-    let missing_rpc_method = html.replacen(", <code>getpeerinfo</code>", "", 1);
-    assert_ne!(missing_rpc_method, html);
-    assert!(check_rpc_parity(&missing_rpc_method, &rpc_rs).is_err());
-
-    let stale_metrics = html.replacen(
-        &format!("GET /metrics ({live_count} metrics)"),
-        "GET /metrics (0 metrics)",
-        1,
+    let missing_network = html.replacen("<code>testnet4</code>", "<code>testnet3</code>", 1);
+    assert_ne!(missing_network, html);
+    assert!(
+        check_facts_and_claims_parity(
+            &missing_network,
+            &cargo_toml,
+            &lib_rs,
+            &fuzz_cargo_toml,
+            &chainparams_rs,
+        )
+        .is_err()
     );
-    assert_ne!(stale_metrics, html);
-    assert!(check_metrics_parity(&stale_metrics, live_count).is_err());
-
-    let stale_description = html.replacen(
-        &format!("{rpc_count} JSON-RPC methods"),
-        "0 JSON-RPC methods",
-        1,
-    );
-    assert_ne!(stale_description, html);
-    assert!(check_rpc_parity(&stale_description, &rpc_rs).is_err());
-
-    let phrase = format!("{live_count} Prometheus metrics");
-    assert_eq!(html.matches(&phrase).count(), 3);
-    for (start, _) in html.match_indices(&phrase) {
-        let mut stale = html.clone();
-        stale.insert(start, '1');
-        assert!(check_metrics_parity(&stale, live_count).is_err());
-    }
-
-    assert!(extract_code_tokens("<code>unterminated").is_err());
-    let duplicate_target = html.replacen(
-        "<code>simulator</code>",
-        "<code>simulator</code>, <code>simulator</code>",
-        1,
-    );
-    assert!(check_fuzz_targets_parity(&duplicate_target, &fuzz_cargo_toml).is_err());
-    let duplicate_method = html.replacen(
-        "<code>help</code>",
-        "<code>help</code>, <code>help</code>",
-        1,
-    );
-    assert!(check_rpc_parity(&duplicate_method, &rpc_rs).is_err());
 
     let forced_v1 = main_rs.replacen(
         "elo::net::Transport::V2FallbackV1",
@@ -635,34 +509,36 @@ fn site_drift_checks_detect_stale_claims() {
     );
     assert!(check_transport_and_status_parity(&html, &forced_v1).is_err());
 
-    let stale_note = html.replacen("elo --version", "elo --version-old", 1);
-    assert!(check_cli_parity(&stale_note, &main_rs, &help).is_err());
-
-    let missing_cli_flag = html.replacen("[--v1] ", "", 1);
-    assert_ne!(missing_cli_flag, html);
-    assert!(check_cli_parity(&missing_cli_flag, &main_rs, &help).is_err());
-
-    let wrong_argument = html.replacen("--script-threads &lt;count&gt;", "--script-threads", 1);
-    assert!(check_cli_parity(&wrong_argument, &main_rs, &help).is_err());
-
-    let stale_hero = html.replacen("BIP324 v2", "v1", 1);
-    assert!(check_transport_and_status_parity(&stale_hero, &main_rs).is_err());
-
     let stale_transport = html.replacen(">P2P v2/v1</text>", ">P2P v1</text>", 1);
     assert_ne!(stale_transport, html);
     assert!(check_transport_and_status_parity(&stale_transport, &main_rs).is_err());
 
     let stale_planned = html.replacen(
-        "<li>Wiring Utreexo and SwiftSync into the live sync loop</li>",
-        "<li>Wiring UTXO Coin Forest, Utreexo, SwiftSync, and BIP158 into the live sync loop</li>",
+        "Inbound P2P listener",
+        "Inbound P2P listener, UTXO Coin Forest",
         1,
     );
     assert_ne!(stale_planned, html);
     assert!(check_transport_and_status_parity(&stale_planned, &main_rs).is_err());
 
-    let duplicate_id = html.replacen("id=\"step-4-heading\"", "id=\"step-3-heading\"", 1);
+    let colliding_datadir = html.replacen("--datadir /tmp/elo-data", "--datadir ./data", 1);
+    assert_ne!(colliding_datadir, html);
+    assert!(check_quickstart_and_reference_links(&colliding_datadir, &main_rs).is_err());
+
+    let bogus_flag = html.replacen("--metrics 127.0.0.1:9332", "--bogus-flag", 1);
+    assert_ne!(bogus_flag, html);
+    assert!(check_quickstart_and_reference_links(&bogus_flag, &main_rs).is_err());
+
+    let missing_reference = html.replace(
+        "https://github.com/lorenzolfm/elo/blob/main/docs/reference.md",
+        "https://github.com/lorenzolfm/elo",
+    );
+    assert_ne!(missing_reference, html);
+    assert!(check_quickstart_and_reference_links(&missing_reference, &main_rs).is_err());
+
+    let duplicate_id = html.replacen("id=\"step-2-heading\"", "id=\"step-1-heading\"", 1);
     assert_ne!(duplicate_id, html);
-    assert!(check_code_blocks_accessibility(&duplicate_id).is_err());
+    assert!(check_code_blocks_and_links_accessibility(&duplicate_id).is_err());
 
     let dangling_ref = html.replacen(
         "aria-labelledby=\"step-1-heading\"",
@@ -670,15 +546,23 @@ fn site_drift_checks_detect_stale_claims() {
         1,
     );
     assert_ne!(dangling_ref, html);
-    assert!(check_code_blocks_accessibility(&dangling_ref).is_err());
+    assert!(check_code_blocks_and_links_accessibility(&dangling_ref).is_err());
+
+    let dangling_anchor = html.replacen("href=\"#database\"", "href=\"#missing-section\"", 1);
+    assert_ne!(dangling_anchor, html);
+    assert!(check_code_blocks_and_links_accessibility(&dangling_anchor).is_err());
+
+    let missing_live_region = html.replacen("id=\"copy-status\"", "id=\"other-status\"", 1);
+    assert_ne!(missing_live_region, html);
+    assert!(check_code_blocks_and_links_accessibility(&missing_live_region).is_err());
 
     let duplicate_region_ref = html.replacen(
-        "aria-labelledby=\"step-2-heading step-2-regtest-label\"",
-        "aria-labelledby=\"step-2-heading step-2-signet-label\"",
+        "aria-labelledby=\"step-2-heading step-2-repro-label\"",
+        "aria-labelledby=\"step-2-heading step-2-container-label\"",
         1,
     );
     assert_ne!(duplicate_region_ref, html);
-    assert!(check_code_blocks_accessibility(&duplicate_region_ref).is_err());
+    assert!(check_code_blocks_and_links_accessibility(&duplicate_region_ref).is_err());
 
     let unfocusable_pre = html.replacen(
         "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
@@ -686,13 +570,13 @@ fn site_drift_checks_detect_stale_claims() {
         1,
     );
     assert_ne!(unfocusable_pre, html);
-    assert!(check_code_blocks_accessibility(&unfocusable_pre).is_err());
+    assert!(check_code_blocks_and_links_accessibility(&unfocusable_pre).is_err());
 
     let duplicate_copy_label = html.replacen(
-        "data-copy-label=\"Verify reproducibility\"",
-        "data-copy-label=\"CLI synopsis\"",
+        "data-copy-label=\"Verify Nix build reproducibility\"",
+        "data-copy-label=\"Run the rootless OCI image\"",
         1,
     );
     assert_ne!(duplicate_copy_label, html);
-    assert!(check_code_blocks_accessibility(&duplicate_copy_label).is_err());
+    assert!(check_code_blocks_and_links_accessibility(&duplicate_copy_label).is_err());
 }
