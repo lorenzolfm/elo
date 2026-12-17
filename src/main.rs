@@ -30,6 +30,7 @@ Options:
       Requires --datadir or --rpc-cookie.
   --rpc-cookie <path>
       Path for RPC cookie authentication file. Requires --rpc.
+      Missing parent directories are created with owner-only access.
       Default: <datadir>/[<network>/].cookie.
   --assumevalid <hash|0>
       Skip script checks up to the given block hash, or 0 to verify all scripts.
@@ -57,8 +58,10 @@ Options:
   -V, --version
       Print version information and exit.
 
-Value options accept both --flag value and --flag=value. Options may appear
-before or after the network argument. Use -- to end option parsing.
+For --metrics and --rpc, localhost:<port> binds 127.0.0.1:<port>.
+Value options accept both --flag value and --flag=value. Use --flag=value
+for paths that look like options, such as --datadir=-data.
+Options may appear before or after the network argument. Use -- to end option parsing.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -697,7 +700,7 @@ impl std::fmt::Display for ParseError {
 }
 
 fn rpc_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Event<'static>> {
-    if address.ip().is_loopback() {
+    if address.ip().to_canonical().is_loopback() {
         None
     } else {
         Some(elo::logging::Event::RpcExposed { address })
@@ -2114,9 +2117,7 @@ mod tests {
     }
 
     #[test]
-    fn help_version_double_dash_and_raw_unix_paths_are_handled() {
-        use std::os::unix::ffi::OsStrExt;
-
+    fn help_version_and_double_dash_are_handled() {
         for args in [
             &["--help"][..],
             &["-h"],
@@ -2173,7 +2174,10 @@ mod tests {
             parse_result(&["--", "--"]),
             Err(super::ParseError::UnknownNetwork(String::from("--")))
         );
+    }
 
+    #[test]
+    fn flag_like_values_require_inline_syntax() {
         assert_eq!(
             parse_options(&["--datadir", "--help", "regtest", "--connect", "127.0.0.1"]),
             Err(super::ParseError::MissingValue("--datadir"))
@@ -2265,7 +2269,10 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
 
+    #[test]
+    fn rpc_localhost_alias_matches_the_ipv4_loopback() {
         let rpc_localhost = parse_options(&[
             "--rpc",
             "localhost:8332",
@@ -2293,7 +2300,17 @@ mod tests {
             .unwrap(),
             rpc_localhost
         );
+    }
 
+    #[test]
+    fn rpc_exposure_warning_excludes_native_and_mapped_loopback() {
+        let mapped_loopback = "[::ffff:127.0.0.1]:8332".parse().unwrap();
+        assert!(super::rpc_exposed_event(mapped_loopback).is_none());
+        let mapped_external = "[::ffff:192.0.2.1]:8332".parse().unwrap();
+        assert!(matches!(
+            super::rpc_exposed_event(mapped_external),
+            Some(elo::logging::Event::RpcExposed { address }) if address == mapped_external
+        ));
         assert!(
             super::rpc_exposed_event(std::net::SocketAddr::from(([127, 0, 0, 1], 8332))).is_none()
         );
@@ -2322,6 +2339,11 @@ mod tests {
         assert!(
             super::rpc_exposed_event(std::net::SocketAddr::from(([192, 0, 2, 1], 8332))).is_some()
         );
+    }
+
+    #[test]
+    fn raw_unix_paths_are_handled() {
+        use std::os::unix::ffi::OsStrExt;
 
         let raw_datadir = std::ffi::OsStr::from_bytes(b"/tmp/elo-\xff/data");
         let raw_cookie = std::ffi::OsStr::from_bytes(b"/tmp/elo-\xfe/.cookie");
