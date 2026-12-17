@@ -119,12 +119,13 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Pass `--no-conf` to disable automatic loading.
 Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
 `v1`, `script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
@@ -149,6 +150,9 @@ replaces the entire configured list and selects the corresponding mode.
 `connect` requires at least one target and disables automatic discovery.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+elo checks for collisions only with a loaded configuration. With `--no-conf`,
+pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
+and deletes it on clean shutdown.
 Only use trusted data directories because an auto-loaded file can change
 listener addresses, file paths, and outbound peers.
 
@@ -168,10 +172,13 @@ elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
-v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
+v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
+restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
-`--script-threads <count>` sets the script verification thread count, and
-`--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap.
+`--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
+configuration. `--script-threads <count>` sets the script verification thread count,
+and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
+disables ASMap, or restores the embedded ASMap.
 `--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
 randomized RFC 1929 credentials for stream isolation and disables OS DNS
 resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
