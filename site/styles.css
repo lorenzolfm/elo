@@ -778,7 +778,8 @@ h3 code {
 }
 
 .code-wrap {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   margin-top: auto;
   background: var(--code-bg);
   color: var(--code-ink);
@@ -790,26 +791,37 @@ h3 code {
   margin-top: 0;
 }
 
+.code-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0.45rem 0.55rem;
+  background: var(--code-surface);
+  background: color-mix(in srgb, var(--code-surface) 50%, var(--code-bg));
+  border-bottom: 1px solid var(--code-border);
+  border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0;
+}
+
 .code-wrap pre {
   margin: 0;
-  padding: 0.95rem 1.05rem;
+  padding: 0.85rem 1.05rem 0.95rem;
   overflow-x: auto;
   scrollbar-color: var(--code-border) transparent;
   scrollbar-width: thin;
   font-size: 0.82rem;
   line-height: 1.65;
+  border-radius: calc(var(--radius) - 1px);
+}
+
+.code-wrap > .code-toolbar + pre {
+  border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px);
 }
 
 .code-wrap pre:focus-visible {
   outline: 2.5px solid var(--code-accent);
   outline-offset: -3px;
-  border-radius: calc(var(--radius) - 1px);
 }
 
 .copy-btn {
-  position: absolute;
-  top: 0.6rem;
-  right: 0.6rem;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -835,14 +847,6 @@ h3 code {
 
 .copy-btn:focus-visible {
   outline-color: var(--code-accent);
-}
-
-.code-wrap.has-copy {
-  padding-right: 5.75rem;
-}
-
-.code-wrap.has-copy pre {
-  padding-right: 0.75rem;
 }
 
 .copy-fallback {

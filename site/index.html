@@ -327,11 +327,11 @@
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">1</span>
-              <h3>Build &amp; run all CI gates</h3>
+              <h3 id="step-1-heading">Build &amp; run all CI gates</h3>
             </div>
             <p class="step-desc">Clone the repository, build <code>./result/bin/elo</code>, or run clippy, tests, formatting, comment lint, and fuzz corpus replay.</p>
             <div class="code-wrap" data-copy-label="Build and run all CI gates">
-              <pre tabindex="0" role="region" aria-label="Build and run all CI gates commands"><code>git clone https://github.com/lorenzolfm/elo.git
+              <pre tabindex="0" role="region" aria-labelledby="step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
 cd elo
 nix build
 nix flake check</code></pre>
@@ -341,20 +341,20 @@ nix flake check</code></pre>
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">2</span>
-              <h3>Run the daemon</h3>
+              <h3 id="step-2-heading">Run the daemon</h3>
             </div>
             <p class="step-desc">Sync from a network&rsquo;s DNS seeds with persistent storage and Prometheus metrics, or point at a local regtest peer with JSON-RPC enabled.</p>
             <div class="code-stack">
               <div class="code-group">
-                <p class="code-label">Signet</p>
+                <p class="code-label" id="step-2-signet-label">Signet</p>
                 <div class="code-wrap" data-copy-label="Run the daemon (signet)">
-                  <pre tabindex="0" role="region" aria-label="Run the daemon on signet command"><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet</code></pre>
+                  <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-signet-label"><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet</code></pre>
                 </div>
               </div>
               <div class="code-group">
-                <p class="code-label">Regtest</p>
+                <p class="code-label" id="step-2-regtest-label">Regtest</p>
                 <div class="code-wrap" data-copy-label="Run the daemon (regtest)">
-                  <pre tabindex="0" role="region" aria-label="Run the daemon on regtest command"><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 --connect 127.0.0.1:18444 regtest</code></pre>
+                  <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-regtest-label"><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 --connect 127.0.0.1:18444 regtest</code></pre>
                 </div>
               </div>
             </div>
@@ -363,11 +363,11 @@ nix flake check</code></pre>
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">3</span>
-              <h3>Or run the hardened image</h3>
+              <h3 id="step-3-heading">Or run the hardened image</h3>
             </div>
             <p class="step-desc">Build and load the rootless OCI image (UID <code>65534</code>) or pull <code>ghcr.io/lorenzolfm/elo:main</code>.</p>
             <div class="code-wrap" data-copy-label="Run the hardened image">
-              <pre tabindex="0" role="region" aria-label="Run the hardened container image commands"><code>nix build .#elo-image &amp;&amp; docker load --input result
+              <pre tabindex="0" role="region" aria-labelledby="step-3-heading"><code>nix build .#elo-image &amp;&amp; docker load --input result
 docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 127.0.0.1 regtest</code></pre>
             </div>
           </article>
@@ -375,20 +375,20 @@ docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 12
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">4</span>
-              <h3>Verify reproducibility</h3>
+              <h3 id="step-4-heading">Verify reproducibility</h3>
             </div>
             <p class="step-desc">Rebuild the package and its compiled dependencies and fail if the output bytes differ.</p>
             <div class="code-wrap" data-copy-label="Verify reproducibility">
-              <pre tabindex="0" role="region" aria-label="Verify reproducibility commands"><code>nix build .#elo .#elo.cargoArtifacts
+              <pre tabindex="0" role="region" aria-labelledby="step-4-heading"><code>nix build .#elo .#elo.cargoArtifacts
 nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
             </div>
           </article>
         </div>
 
         <div class="usage-box">
-          <h3>CLI synopsis</h3>
+          <h3 id="usage-heading">CLI synopsis</h3>
           <div class="code-wrap" data-copy-label="CLI synopsis">
-            <pre tabindex="0" role="region" aria-label="CLI synopsis"><code>elo [--conf &lt;path&gt;] [--datadir &lt;path&gt;] [--blockfilterindex] [--txindex] [--nursery-bytes &lt;bytes&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid &lt;hash|0&gt;] [--v1] [--script-threads &lt;count&gt;] [--asmap &lt;path&gt; | --no-asmap] [--peer &lt;host[:port]&gt; | --connect &lt;host[:port]&gt;] &lt;mainnet|testnet4|signet|regtest&gt;</code></pre>
+            <pre tabindex="0" role="region" aria-labelledby="usage-heading"><code>elo [--conf &lt;path&gt;] [--datadir &lt;path&gt;] [--blockfilterindex] [--txindex] [--nursery-bytes &lt;bytes&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid &lt;hash|0&gt;] [--v1] [--script-threads &lt;count&gt;] [--asmap &lt;path&gt; | --no-asmap] [--peer &lt;host[:port]&gt; | --connect &lt;host[:port]&gt;] &lt;mainnet|testnet4|signet|regtest&gt;</code></pre>
           </div>
           <p class="usage-note">
             IPv6 peers use brackets such as <code>[::1]:8333</code>. <code>regtest</code> has no DNS seeds so it requires <code>--peer</code> or <code>--connect</code>; <code>--rpc</code> requires <code>--datadir</code> or <code>--rpc-cookie</code>; <code>--blockfilterindex</code>, <code>--txindex</code>, and <code>--nursery-bytes</code> require <code>--datadir</code>. Run <code>elo --help</code> or <code>elo --version</code> for full usage and version details.
