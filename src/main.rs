@@ -76,9 +76,11 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, metrics, rpc,
-rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap). Precedence from
-highest to lowest: CLI flags, active network section, global section, built-in
-defaults.
+rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap, peer, connect).
+Use single-line or multi-line string arrays for peer and connect. Precedence
+from highest to lowest: CLI flags, active network section, global section,
+built-in defaults. An active network section's peer or connect replaces the
+global setting, and CLI --peer or --connect replaces the configuration file.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -1338,14 +1340,42 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             let peers = parse_peer_targets("--connect", &raw, network)?;
             elo::node::PeerMode::ConnectOnly { peers }
         }
-        None => {
-            if network == elo::chainparams::Network::Regtest {
-                return Err(ParseError::MissingRegtestPeer);
+        None => match config_section.peers {
+            Some(elo::config::PeerConfig::Peer(entries)) => {
+                if entries.len() > elo::peer_manager::MANUAL_PEERS_MAX {
+                    return Err(ParseError::TooManyPeers {
+                        flag: "--peer",
+                        limit: elo::peer_manager::MANUAL_PEERS_MAX,
+                    });
+                }
+                let raw: Vec<&std::ffi::OsStr> = entries.iter().map(std::ffi::OsStr::new).collect();
+                let manual_peers = parse_peer_targets("--peer", &raw, network)?;
+                if manual_peers.is_empty() && network == elo::chainparams::Network::Regtest {
+                    return Err(ParseError::MissingRegtestPeer);
+                }
+                elo::node::PeerMode::Automatic { manual_peers }
             }
-            elo::node::PeerMode::Automatic {
-                manual_peers: Vec::new(),
+            Some(elo::config::PeerConfig::Connect(entries)) => {
+                assert!(!entries.is_empty());
+                if entries.len() > elo::peer_manager::MANUAL_PEERS_MAX {
+                    return Err(ParseError::TooManyPeers {
+                        flag: "--connect",
+                        limit: elo::peer_manager::MANUAL_PEERS_MAX,
+                    });
+                }
+                let raw: Vec<&std::ffi::OsStr> = entries.iter().map(std::ffi::OsStr::new).collect();
+                let peers = parse_peer_targets("--connect", &raw, network)?;
+                elo::node::PeerMode::ConnectOnly { peers }
             }
-        }
+            None => {
+                if network == elo::chainparams::Network::Regtest {
+                    return Err(ParseError::MissingRegtestPeer);
+                }
+                elo::node::PeerMode::Automatic {
+                    manual_peers: Vec::new(),
+                }
+            }
+        },
     };
     let transport = if force_v1 {
         elo::net::Transport::V1Only
@@ -3473,5 +3503,210 @@ no-asmap = true
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&bad_dir).unwrap();
+    }
+
+    #[test]
+    fn config_peer_and_connect_arrays_and_precedence() {
+        let dir = temp_dir("peer-arrays");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+
+        std::fs::write(
+            &conf_path,
+            "\
+peer = [
+  \"127.0.0.1:8333\",
+  '[::1]:8333',
+]
+
+[main]
+peer = []
+
+[testnet4]
+connect = [\"127.0.0.1:48333\"]
+
+[regtest]
+connect = [
+  \"127.0.0.1:18444\",
+  \"127.0.0.2:18444\",
+]
+",
+        )
+        .unwrap();
+
+        let main_opts = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(
+            main_opts.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            }
+        );
+
+        let signet_opts = parse_options(&["--conf", conf_str, "signet"]).unwrap();
+        assert_eq!(
+            signet_opts.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    super::peer_target("127.0.0.1:8333", elo::chainparams::Network::Signet)
+                        .unwrap(),
+                    super::peer_target("[::1]:8333", elo::chainparams::Network::Signet).unwrap(),
+                ],
+            }
+        );
+
+        let t4_opts = parse_options(&["--conf", conf_str, "testnet4"]).unwrap();
+        assert_eq!(
+            t4_opts.peers,
+            elo::node::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::peer_target("127.0.0.1:48333", elo::chainparams::Network::Testnet4)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        let reg_opts = parse_options(&["--conf", conf_str, "regtest"]).unwrap();
+        assert_eq!(
+            reg_opts.peers,
+            elo::node::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::peer_target("127.0.0.1:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                    super::peer_target("127.0.0.2:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        let cli_peer_overrides_connect =
+            parse_options(&["--conf", conf_str, "--peer", "127.0.0.9:18444", "regtest"]).unwrap();
+        assert_eq!(
+            cli_peer_overrides_connect.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    super::peer_target("127.0.0.9:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        let cli_connect_overrides_peer =
+            parse_options(&["--conf", conf_str, "--connect", "127.0.0.9:38333", "signet"]).unwrap();
+        assert_eq!(
+            cli_connect_overrides_peer.peers,
+            elo::node::PeerMode::ConnectOnly {
+                peers: vec![
+                    super::peer_target("127.0.0.9:38333", elo::chainparams::Network::Signet)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        std::fs::write(
+            &conf_path,
+            "\
+peer = [\"127.0.0.1:18444\"]
+
+[regtest]
+peer = []
+",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::MissingRegtestPeer)
+        );
+
+        let autoload_dir = temp_dir("regtest-autoload");
+        std::fs::write(
+            autoload_dir.join("elo.toml"),
+            "\
+[regtest]
+peer = [
+  \"127.0.0.1:18444\",
+]
+",
+        )
+        .unwrap();
+        let autoload_reg =
+            parse_options(&["--datadir", autoload_dir.to_str().unwrap(), "regtest"]).unwrap();
+        assert_eq!(
+            autoload_reg.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    super::peer_target("127.0.0.1:18444", elo::chainparams::Network::Regtest)
+                        .unwrap(),
+                ],
+            }
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&autoload_dir).unwrap();
+    }
+
+    #[test]
+    fn config_peer_validation_errors() {
+        let dir = temp_dir("peer-errors");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+
+        let nine_peers = (1..=9)
+            .map(|i| format!("\"127.0.0.{i}:18444\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(&conf_path, format!("peer = [{nine_peers}]\n")).unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::TooManyPeers {
+                flag: "--peer",
+                limit: elo::peer_manager::MANUAL_PEERS_MAX,
+            })
+        );
+
+        std::fs::write(&conf_path, format!("connect = [{nine_peers}]\n")).unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::TooManyPeers {
+                flag: "--connect",
+                limit: elo::peer_manager::MANUAL_PEERS_MAX,
+            })
+        );
+
+        std::fs::write(&conf_path, "peer = [\"127.0.0.1:0\"]\n").unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::InvalidPeer {
+                flag: "--peer",
+                value: "127.0.0.1:0".to_owned(),
+            })
+        );
+
+        std::fs::write(
+            &conf_path,
+            "connect = [\"127.0.0.1:18444\", \"127.0.0.1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::DuplicatePeer {
+                flag: "--connect",
+                value: "127.0.0.1".to_owned(),
+            })
+        );
+
+        std::fs::write(&conf_path, "connect = []\n").unwrap();
+        assert!(matches!(
+            parse_result(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                line: Some(1),
+                kind: elo::config::ConfigErrorKind::InvalidType {
+                    key: "connect",
+                    expected: "non-empty array of strings",
+                },
+                ..
+            }))
+        ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -62,6 +62,90 @@ fn check_cli_parity(readme: &str, main_rs: &str, help: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn extract_config_keys(config_rs: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let apply_key = find_block(config_rs, "fn apply_key(");
+    let match_key = find_block(apply_key, "match key");
+    let mut keys = std::collections::BTreeSet::new();
+    for (pattern, _) in split_match_arms(match_key) {
+        if let Some(inner) = pattern.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            && !keys.insert(inner.to_owned())
+        {
+            return Err(format!("duplicate config key '{inner}' in src/config.rs"));
+        }
+    }
+    if keys.is_empty() {
+        return Err("no config keys extracted from src/config.rs".to_owned());
+    }
+    Ok(keys)
+}
+
+fn extract_help_config_keys(help: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let marker = "Supported keys match the runtime";
+    let start = help
+        .find(marker)
+        .ok_or_else(|| "elo --help missing supported config keys list".to_owned())?;
+    let rest = &help[start + marker.len()..];
+    let open = rest
+        .find('(')
+        .ok_or_else(|| "elo --help missing '(' in supported config keys list".to_owned())?;
+    let after_open = &rest[open + 1..];
+    let close = after_open
+        .find(')')
+        .ok_or_else(|| "elo --help missing ')' in supported config keys list".to_owned())?;
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in after_open[..close].split(',') {
+        let key = entry.trim();
+        if !key.is_empty() {
+            keys.insert(key.to_owned());
+        }
+    }
+    if keys.is_empty() {
+        return Err("no config keys extracted from elo --help".to_owned());
+    }
+    Ok(keys)
+}
+
+fn extract_readme_config_keys(readme: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let intro = readme_intro(readme);
+    let marker = "Supported TOML keys match the";
+    let start = intro
+        .find(marker)
+        .ok_or_else(|| "README.md intro missing supported TOML keys list".to_owned())?;
+    let rest = &intro[start + marker.len()..];
+    let open = rest
+        .find('(')
+        .ok_or_else(|| "README.md intro missing '(' in supported TOML keys list".to_owned())?;
+    let after_open = &rest[open + 1..];
+    let close = after_open
+        .find(')')
+        .ok_or_else(|| "README.md intro missing ')' in supported TOML keys list".to_owned())?;
+    let keys: std::collections::BTreeSet<String> = backtick_tokens(&after_open[..close])
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if keys.is_empty() {
+        return Err("no config keys extracted from README.md".to_owned());
+    }
+    Ok(keys)
+}
+
+fn check_config_parity(readme: &str, config_rs: &str, help: &str) -> Result<(), String> {
+    let code_keys = extract_config_keys(config_rs)?;
+    let help_keys = extract_help_config_keys(help)?;
+    if help_keys != code_keys {
+        return Err(format!(
+            "elo --help config keys {help_keys:?} differ from src/config.rs keys {code_keys:?}"
+        ));
+    }
+    let readme_keys = extract_readme_config_keys(readme)?;
+    if readme_keys != code_keys {
+        return Err(format!(
+            "README.md config keys {readme_keys:?} differ from src/config.rs keys {code_keys:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn check_cookie_paths(source: &str, text: &str) -> Result<(), String> {
     let normalized = text
         .replace('`', "")
@@ -655,6 +739,14 @@ fn readme_cli_matches_main() {
 }
 
 #[test]
+fn readme_config_keys_match_config() {
+    let readme = manifest_file("README.md");
+    let config_rs = manifest_file("src/config.rs");
+    let help = run_help();
+    check_config_parity(&readme, &config_rs, &help).unwrap();
+}
+
+#[test]
 fn readme_log_table_matches_logging() {
     let readme = manifest_file("README.md");
     let logging_rs = manifest_file("src/logging.rs");
@@ -679,6 +771,7 @@ fn readme_rpc_table_matches_rpc() {
 fn drift_checks_detect_removed_interfaces() {
     let readme = manifest_file("README.md");
     let main_rs = manifest_file("src/main.rs");
+    let config_rs = manifest_file("src/config.rs");
     let logging_rs = manifest_file("src/logging.rs");
     let help = run_help();
     let live = scrape_live_metrics_families();
@@ -687,6 +780,14 @@ fn drift_checks_detect_removed_interfaces() {
     let missing_flag = readme.replacen("[--v1] ", "", 1);
     assert_ne!(missing_flag, readme);
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
+
+    let missing_config_key = readme.replacen(", and `connect`", "", 1);
+    assert_ne!(missing_config_key, readme);
+    assert!(check_config_parity(&missing_config_key, &config_rs, &help).is_err());
+
+    let missing_help_config_key = help.replacen(", connect", "", 1);
+    assert_ne!(missing_help_config_key, help);
+    assert!(check_config_parity(&readme, &config_rs, &missing_help_config_key).is_err());
 
     let missing_cookie_rule = readme.replacen("`<datadir>/.cookie`", "`<datadir>/cookie`", 1);
     assert_ne!(missing_cookie_rule, readme);

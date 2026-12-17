@@ -123,17 +123,23 @@ elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nurse
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
-Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
-`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
-defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
-sections. CLI arguments override the active network section, which overrides
-global settings. Omitted settings use built-in defaults.
+`v1`, `script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
+top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`[regtest]` table sections. CLI arguments override the active network section,
+which overrides global settings. Omitted settings use built-in defaults.
 
-The loader accepts bare keys, single-line quoted strings, booleans, non-negative
-decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
-addresses that include a host. Use integers for `nursery-bytes` and
-`script-threads`. A port alone and `assumevalid = 0` can be integers.
+The loader accepts bare keys, single-line quoted strings, single-line and
+multi-line arrays of quoted strings (with optional trailing commas and `#`
+comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
+comments. Quote paths, hashes, and addresses that include a host. Use integers
+for `nursery-bytes` and `script-threads`. A port alone and `assumevalid = 0`
+can be integers. Use arrays of strings for `peer` and `connect` (at most 8
+entries, mutually exclusive in the same section). `peer = []` clears inherited
+global peers, while `connect` requires at least one target. An active network
+section's `peer` or `connect` replaces the global setting, and any CLI `--peer`
+or `--connect` replaces the configuration file setting.
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 Only use trusted data directories because an auto-loaded file can change
 listener addresses and file paths.
@@ -188,7 +194,7 @@ data) and falling back to `<seed>`, taking at most 32 routable addresses into
 the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
-`--connect`.
+`--connect` (or `peer` or `connect` in `elo.toml`).
 
 Without `--connect` and with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the addresses of the connected block-relay-only peers (up to 2) to
