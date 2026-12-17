@@ -1113,19 +1113,10 @@ impl Bip324Cipher {
                 actual: contents.len(),
             });
         }
-        let mut header = [0u8; HEADER_LEN];
-        let result = self.recv_p.decrypt_split(input, aad, &mut header, contents);
-        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
-            self.recv_state = RecvState::AwaitingLength;
-            assert_eq!(self.recv_l.chunk_counter, self.recv_p.packet_counter);
-            assert_eq!(self.recv_l.rekey_counter, self.recv_p.rekey_counter);
-        }
-        result?;
-        Ok(if (header[0] & IGNORE_BIT) != 0 {
-            PacketKind::Decoy
-        } else {
-            PacketKind::Genuine
-        })
+        let mut buffer = input.to_vec();
+        let kind = self.decrypt_in_place(&mut buffer, aad)?;
+        contents.copy_from_slice(&buffer[HEADER_LEN..HEADER_LEN + contents_len]);
+        Ok(kind)
     }
 
     pub(crate) fn decrypt_in_place(

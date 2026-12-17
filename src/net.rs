@@ -1480,8 +1480,10 @@ impl PeerSocket {
                     assert_eq!(permit.bytes(), message.wire_length());
                     break (message, permit);
                 }
-                if transport.pending_wire_length().is_none() {
-                    self.in_progress_permit = None;
+                if transport.pending_wire_length().is_none()
+                    && self.in_progress_permit.take().is_some()
+                {
+                    tokio::task::yield_now().await;
                 }
             },
         };
@@ -3495,6 +3497,14 @@ mod tests {
                 Some(crate::bip324::PACKET_EXPANSION)
             );
             drop(held);
+
+            {
+                let mut receive = std::pin::pin!(socket.receive_bounded(&peer_budget));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
+            }
+            assert_eq!(budget.peer_receive_bytes(peer), 0);
+            assert!(socket.in_progress_permit.is_none());
 
             let (message, permit) =
                 tokio::time::timeout(timeout, socket.receive_bounded(&peer_budget))
