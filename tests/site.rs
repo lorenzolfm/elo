@@ -530,6 +530,47 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn css_base_property<'a>(mut css: &'a str, selector: &str, property: &str) -> Option<&'a str> {
+    assert!(!selector.is_empty());
+    assert!(!property.is_empty());
+    let mut value = None;
+    while let Some((selectors, after_open)) = css.split_once('{') {
+        let body = find_block(css, "{");
+        css = &after_open[body.len() + 1..];
+        if !selectors
+            .split(',')
+            .any(|candidate| candidate.trim() == selector)
+        {
+            continue;
+        }
+        for declaration in body.split(';') {
+            let Some((name, candidate)) = declaration.split_once(':') else {
+                continue;
+            };
+            if name.trim() == property {
+                value = Some(candidate.trim());
+            }
+        }
+    }
+    value
+}
+
+fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
+    for (selector, property, expected) in [
+        (".code-wrap", "min-width", "0"),
+        (".code-wrap pre", "white-space", "pre-wrap"),
+        (".code-wrap pre", "overflow-wrap", "anywhere"),
+    ] {
+        let actual = css_base_property(css, selector, property);
+        if actual != Some(expected) {
+            return Err(format!(
+                "site/styles.css {selector} expected '{property}: {expected}', got {actual:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -566,6 +607,39 @@ fn site_quickstart_and_reference_links_valid() {
 fn site_code_blocks_and_links_have_valid_accessibility() {
     let html = manifest_file("site/index.html");
     check_code_blocks_and_links_accessibility(&html).unwrap();
+}
+
+#[test]
+fn site_code_blocks_wrap_long_lines() {
+    let css = manifest_file("site/styles.css");
+    check_code_blocks_wrapping(&css).unwrap();
+}
+
+#[test]
+fn site_code_block_wrapping_detects_drift() {
+    let css = ".card, .code-wrap { min-width: 0; }
+               .code-wrap pre { overflow-wrap: anywhere; white-space: pre-wrap; }";
+    check_code_blocks_wrapping(css).unwrap();
+
+    for declaration in [
+        "min-width: 0;",
+        "white-space: pre-wrap;",
+        "overflow-wrap: anywhere;",
+    ] {
+        let missing = css.replace(declaration, "");
+        assert_ne!(missing, css);
+        assert!(
+            check_code_blocks_wrapping(&missing).is_err(),
+            "{declaration}"
+        );
+    }
+
+    let overridden = css.replace("pre-wrap;", "pre-wrap; white-space: pre;");
+    assert!(check_code_blocks_wrapping(&overridden).is_err());
+    let overridden = format!("{css} .code-wrap pre {{ overflow-wrap: normal; }}");
+    assert!(check_code_blocks_wrapping(&overridden).is_err());
+    let print_only = format!("@media print {{ {css} }}");
+    assert!(check_code_blocks_wrapping(&print_only).is_err());
 }
 
 #[test]

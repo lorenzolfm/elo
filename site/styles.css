@@ -793,6 +793,8 @@ h3 code,
 .code-wrap pre {
   margin: 0;
   padding: 0.85rem 1.05rem 0.95rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   overflow-x: auto;
   scrollbar-color: var(--code-border) transparent;
   scrollbar-width: thin;
