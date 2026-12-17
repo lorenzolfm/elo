@@ -16,6 +16,157 @@ pub enum AsmapConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerKind {
+    Peer,
+    Connect,
+}
+
+impl PeerKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Peer => "peer",
+            Self::Connect => "connect",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerConfig {
+    kind: PeerKind,
+    entries: Vec<Spanned<PeerEndpoint>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PeerHost {
+    Address(crate::net::NetAddr),
+    Name(crate::net::Name),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerEndpoint {
+    host: PeerHost,
+    port: Option<std::num::NonZeroU16>,
+}
+
+impl PeerEndpoint {
+    fn parse(text: &str) -> Option<Self> {
+        use crate::net::NetAddr;
+        let (host, port) = if let Ok(socket) = text.parse::<std::net::SocketAddr>() {
+            (
+                PeerHost::Address(socket.ip().into()),
+                Some(std::num::NonZeroU16::new(socket.port())?),
+            )
+        } else if let Some(ip) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            (
+                PeerHost::Address(ip.parse::<std::net::Ipv6Addr>().ok()?.into()),
+                None,
+            )
+        } else if let Ok(ip) = text.parse::<std::net::Ipv4Addr>() {
+            (PeerHost::Address(ip.into()), None)
+        } else {
+            let (host, port) = match text.split_once(':') {
+                Some((host, port)) => (host, Some(port.parse().ok()?)),
+                None => (text, None),
+            };
+            let host = match crate::net::decode_tor_v3_host(host) {
+                Some(pubkey) => PeerHost::Address(NetAddr::TorV3(pubkey)),
+                None => PeerHost::Name(crate::net::Name::new(host)?),
+            };
+            (host, port)
+        };
+        if let PeerHost::Address(address) = host {
+            if address.is_unspecified() {
+                return None;
+            }
+            assert_eq!(address, address.canonical());
+        }
+        Some(Self { host, port })
+    }
+
+    fn into_target(self, network: crate::chainparams::Network) -> crate::node::PeerTarget {
+        let port = self.port.unwrap_or_else(|| network.default_port());
+        match self.host {
+            PeerHost::Address(address) => {
+                let socket = crate::net::NetSocketAddr::new(address, port.get());
+                let peer = crate::net::PeerAddress::from_net_socket(socket)
+                    .expect("parsed peer has a specified address and nonzero port");
+                assert_eq!(peer.net_socket_addr(), socket);
+                crate::node::PeerTarget::Address(peer)
+            }
+            PeerHost::Name(name) => crate::node::PeerTarget::Name { name, port },
+        }
+    }
+}
+
+impl std::fmt::Display for PeerEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.host {
+            PeerHost::Address(crate::net::NetAddr::V6(ip)) => write!(f, "[{ip}]")?,
+            PeerHost::Address(address) => write!(f, "{address}")?,
+            PeerHost::Name(name) => write!(f, "{name}")?,
+        }
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn peer_target(
+    text: &str,
+    network: crate::chainparams::Network,
+) -> Option<crate::node::PeerTarget> {
+    Some(PeerEndpoint::parse(text)?.into_target(network))
+}
+
+impl PeerConfig {
+    fn check_duplicates(
+        &self,
+        network: Option<crate::chainparams::Network>,
+    ) -> Result<(), Spanned<ConfigErrorKind>> {
+        assert!(self.entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
+        let default = network.map(|network| network.default_port());
+        for (index, entry) in self.entries.iter().enumerate() {
+            if self.entries[..index].iter().any(|prior| {
+                prior.value.host == entry.value.host
+                    && prior.value.port.or(default) == entry.value.port.or(default)
+            }) {
+                return Err(Spanned {
+                    line: entry.line,
+                    value: ConfigErrorKind::DuplicatePeer {
+                        key: self.kind.key(),
+                        value: entry.value.to_string(),
+                    },
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_mode(
+        self,
+        network: crate::chainparams::Network,
+    ) -> Result<crate::node::PeerMode, Spanned<ConfigErrorKind>> {
+        self.check_duplicates(Some(network))?;
+        let peers = self
+            .entries
+            .into_iter()
+            .map(|entry| entry.value.into_target(network))
+            .collect::<Vec<_>>();
+        assert!(peers.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
+        Ok(match self.kind {
+            PeerKind::Peer => crate::node::PeerMode::Automatic {
+                manual_peers: peers,
+            },
+            PeerKind::Connect => {
+                assert!(!peers.is_empty());
+                crate::node::PeerMode::ConnectOnly { peers }
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spanned<T> {
     pub value: T,
     pub line: NonZeroUsize,
@@ -42,6 +193,7 @@ pub struct Section {
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
+    pub peers: Option<Spanned<PeerConfig>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +226,16 @@ pub enum ConfigErrorKind {
         key: &'static str,
         value: String,
     },
+    InvalidPeer {
+        key: &'static str,
+        value: String,
+    },
+    DuplicatePeer {
+        key: &'static str,
+        value: String,
+    },
+    TooManyPeers(&'static str),
+    MissingRegtestPeer,
     InvalidAssumeValid(String),
     InvalidNurseryBytes(String),
     InvalidScriptThreads(String),
@@ -128,6 +290,23 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "invalid address '{}' for '{key}' (expected <port> or <ip>:<port>)",
                 value.escape_debug()
+            ),
+            ConfigErrorKind::InvalidPeer { key, value } => write!(
+                f,
+                "invalid peer '{}' for '{key}' (expected IPv4, [IPv6], or hostname with optional :port)",
+                value.escape_debug()
+            ),
+            ConfigErrorKind::DuplicatePeer { key, value } => {
+                write!(f, "duplicate peer '{}' for '{key}'", value.escape_debug())
+            }
+            ConfigErrorKind::TooManyPeers(key) => write!(
+                f,
+                "expected at most {} peers for '{key}'",
+                crate::peer_manager::MANUAL_PEERS_MAX
+            ),
+            ConfigErrorKind::MissingRegtestPeer => write!(
+                f,
+                "regtest has no DNS seeds and requires at least one target in 'peer' or 'connect'"
             ),
             ConfigErrorKind::InvalidAssumeValid(value) => write!(
                 f,
@@ -244,6 +423,7 @@ enum TomlValue {
     String(String),
     Bool(bool),
     Integer(String),
+    Array(Vec<Spanned<PeerEndpoint>>),
 }
 
 impl Config {
@@ -259,12 +439,10 @@ impl Config {
         let mut signet = Some(&mut config.signet);
         let mut regtest = Some(&mut config.regtest);
 
-        for (index, raw_line) in text.lines().enumerate() {
+        let mut lines = text.lines().enumerate();
+        while let Some((index, raw_line)) = lines.next() {
             let line_number = index + 1;
-            if raw_line
-                .bytes()
-                .any(|byte| byte.is_ascii_control() && byte != b'\t')
-            {
+            if has_forbidden_control(raw_line) {
                 return Err(error(path, line_number, ConfigErrorKind::Syntax));
             }
             let trimmed = trim_toml_ws(raw_line);
@@ -310,12 +488,49 @@ impl Config {
                 return Err(error(path, line_number, ConfigErrorKind::MalformedLine));
             }
             let value_text = trim_toml_ws(raw_value);
-            let value = parse_toml_value(value_text)
-                .ok_or_else(|| error(path, line_number, ConfigErrorKind::Syntax))?;
+            let value = if let Some(after_open) = value_text.strip_prefix('[') {
+                let peer_key = match key {
+                    "peer" => Some("peer"),
+                    "connect" => Some("connect"),
+                    _ => None,
+                };
+                let mut items = Vec::new();
+                parse_string_array(after_open, line_number, &mut lines, |item, line| {
+                    if let Some(key) = peer_key {
+                        if items.len() == crate::peer_manager::MANUAL_PEERS_MAX {
+                            return Err(ConfigErrorKind::TooManyPeers(key));
+                        }
+                        let endpoint = PeerEndpoint::parse(&item)
+                            .ok_or(ConfigErrorKind::InvalidPeer { key, value: item })?;
+                        items.push(Spanned::new(endpoint, line));
+                    }
+                    Ok(())
+                })
+                .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                TomlValue::Array(items)
+            } else {
+                parse_toml_value(value_text)
+                    .ok_or_else(|| error(path, line_number, ConfigErrorKind::Syntax))?
+            };
             apply_key(section, key, value, line_number)
                 .map_err(|kind| error(path, line_number, kind))?;
         }
 
+        use crate::chainparams::Network;
+        for (network, section) in [
+            (None, &config.global),
+            (Some(Network::Mainnet), &config.main),
+            (Some(Network::Testnet4), &config.testnet4),
+            (Some(Network::Signet), &config.signet),
+            (Some(Network::Regtest), &config.regtest),
+        ] {
+            if let Some(peers) = &section.peers {
+                peers
+                    .value
+                    .check_duplicates(network)
+                    .map_err(|err| config.error(err.line, err.value))?;
+            }
+        }
         Ok(config)
     }
 
@@ -349,6 +564,7 @@ impl Config {
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
+            peers: specific.peers.clone().or_else(|| self.global.peers.clone()),
         }
     }
 }
@@ -359,6 +575,11 @@ fn error(path: &std::path::Path, line: usize, kind: ConfigErrorKind) -> ConfigEr
         line: Some(line),
         kind,
     }
+}
+
+fn has_forbidden_control(line: &str) -> bool {
+    line.bytes()
+        .any(|byte| byte.is_ascii_control() && byte != b'\t')
 }
 
 fn trim_toml_ws(text: &str) -> &str {
@@ -372,10 +593,12 @@ fn is_trailing_ws_or_comment(text: &str) -> bool {
 
 fn parse_toml_value(input: &str) -> Option<TomlValue> {
     if let Some(rest) = input.strip_prefix('"') {
-        return parse_basic_string(rest).map(TomlValue::String);
+        let (value, trailing) = parse_basic_string_prefix(rest)?;
+        return is_trailing_ws_or_comment(trailing).then_some(TomlValue::String(value));
     }
     if let Some(rest) = input.strip_prefix('\'') {
-        return parse_literal_string(rest).map(TomlValue::String);
+        let (value, trailing) = parse_literal_string_prefix(rest)?;
+        return is_trailing_ws_or_comment(trailing).then_some(TomlValue::String(value));
     }
     let token = match input.split_once('#') {
         Some((before, _)) => trim_toml_ws(before),
@@ -388,17 +611,65 @@ fn parse_toml_value(input: &str) -> Option<TomlValue> {
     }
 }
 
-fn parse_basic_string(rest: &str) -> Option<String> {
+fn parse_string_array(
+    initial: &str,
+    key_line: usize,
+    lines: &mut std::iter::Enumerate<std::str::Lines<'_>>,
+    mut push: impl FnMut(String, usize) -> Result<(), ConfigErrorKind>,
+) -> Result<(), (usize, ConfigErrorKind)> {
+    assert!(key_line > 0);
+    assert!(key_line <= MAX_CONFIG_BYTES);
+    let mut expect_comma_or_close = false;
+    let mut line_number = key_line;
+    let mut rest = initial;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with('#') {
+            let Some((index, raw_line)) = lines.next() else {
+                return Err((line_number, ConfigErrorKind::Syntax));
+            };
+            line_number = index + 1;
+            if has_forbidden_control(raw_line) {
+                return Err((line_number, ConfigErrorKind::Syntax));
+            }
+            rest = raw_line;
+            continue;
+        }
+        if let Some(after_close) = rest.strip_prefix(']') {
+            if !is_trailing_ws_or_comment(after_close) {
+                return Err((line_number, ConfigErrorKind::Syntax));
+            }
+            return Ok(());
+        }
+        if expect_comma_or_close {
+            let Some(after_comma) = rest.strip_prefix(',') else {
+                return Err((line_number, ConfigErrorKind::Syntax));
+            };
+            rest = after_comma;
+            expect_comma_or_close = false;
+            continue;
+        }
+        let (item, after_item) = if let Some(after_quote) = rest.strip_prefix('"') {
+            parse_basic_string_prefix(after_quote).ok_or((line_number, ConfigErrorKind::Syntax))?
+        } else if let Some(after_quote) = rest.strip_prefix('\'') {
+            parse_literal_string_prefix(after_quote)
+                .ok_or((line_number, ConfigErrorKind::Syntax))?
+        } else {
+            return Err((line_number, ConfigErrorKind::Syntax));
+        };
+        assert!(after_item.len() < rest.len());
+        push(item, line_number).map_err(|kind| (line_number, kind))?;
+        rest = after_item;
+        expect_comma_or_close = true;
+    }
+}
+
+fn parse_basic_string_prefix(rest: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut chars = rest.char_indices();
     while let Some((index, ch)) = chars.next() {
         match ch {
-            '"' => {
-                if !is_trailing_ws_or_comment(&rest[index + 1..]) {
-                    return None;
-                }
-                return Some(out);
-            }
+            '"' => return Some((out, &rest[index + 1..])),
             '\\' => match chars.next()?.1 {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
@@ -426,16 +697,11 @@ fn parse_basic_string(rest: &str) -> Option<String> {
     None
 }
 
-fn parse_literal_string(rest: &str) -> Option<String> {
+fn parse_literal_string_prefix(rest: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     for (index, ch) in rest.char_indices() {
         match ch {
-            '\'' => {
-                if !is_trailing_ws_or_comment(&rest[index + 1..]) {
-                    return None;
-                }
-                return Some(out);
-            }
+            '\'' => return Some((out, &rest[index + 1..])),
             c => out.push(c),
         }
     }
@@ -506,11 +772,42 @@ fn expect_string_or_integer(
 ) -> Result<String, ConfigErrorKind> {
     match value {
         TomlValue::String(text) | TomlValue::Integer(text) => Ok(text),
-        TomlValue::Bool(_) => Err(ConfigErrorKind::InvalidType {
+        TomlValue::Bool(_) | TomlValue::Array(_) => Err(ConfigErrorKind::InvalidType {
             key,
             expected: "string or integer",
         }),
     }
+}
+
+fn set_peers(
+    section: &mut Section,
+    kind: PeerKind,
+    value: TomlValue,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
+    let key = kind.key();
+    let TomlValue::Array(entries) = value else {
+        return Err(ConfigErrorKind::InvalidType {
+            key,
+            expected: "array of strings",
+        });
+    };
+    if let Some(previous) = &section.peers {
+        return Err(if previous.value.kind == kind {
+            ConfigErrorKind::DuplicateKey(key)
+        } else {
+            ConfigErrorKind::ConflictingKeys("peer", "connect")
+        });
+    }
+    if kind == PeerKind::Connect && entries.is_empty() {
+        return Err(ConfigErrorKind::InvalidType {
+            key,
+            expected: "non-empty array of strings",
+        });
+    }
+    assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
+    section.peers = Some(Spanned::new(PeerConfig { kind, entries }, line));
+    Ok(())
 }
 
 pub fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
@@ -650,6 +947,8 @@ fn apply_key(
                 }
             }
         }
+        "peer" => set_peers(section, PeerKind::Peer, value, line),
+        "connect" => set_peers(section, PeerKind::Connect, value, line),
         _ => Err(ConfigErrorKind::UnknownKey(key.to_owned())),
     }
 }
@@ -675,6 +974,7 @@ pub(crate) mod fuzz {
             v1,
             script_threads,
             asmap,
+            peers,
         } = section;
         if let Some(datadir) = datadir {
             assert!(datadir.line.get() <= line_count);
@@ -714,6 +1014,19 @@ pub(crate) mod fuzz {
             assert!(asmap.line.get() <= line_count);
             if let super::AsmapConfig::File(path) = &asmap.value {
                 assert_path(path);
+            }
+        }
+        if let Some(peers) = peers {
+            assert!(peers.line.get() <= line_count);
+            let entries = &peers.value.entries;
+            assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
+            if peers.value.kind == super::PeerKind::Connect {
+                assert!(!entries.is_empty());
+            }
+            for entry in entries {
+                assert!(entry.line >= peers.line);
+                assert!(entry.line.get() <= line_count);
+                assert!(!entry.value.to_string().contains('\0'));
             }
         }
     }
@@ -763,6 +1076,20 @@ pub(crate) mod fuzz {
             left.asmap.as_ref().map(|entry| &entry.value),
             right.asmap.as_ref().map(|entry| &entry.value)
         );
+        let values = |section: &super::Section| {
+            section.peers.as_ref().map(|peers| {
+                (
+                    peers.value.kind,
+                    peers
+                        .value
+                        .entries
+                        .iter()
+                        .map(|entry| entry.value.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        assert_eq!(values(left), values(right));
     }
 
     fn assert_configs_equal_values(left: &super::Config, right: &super::Config) {
@@ -801,6 +1128,20 @@ pub(crate) mod fuzz {
         assert!(out.ends_with('"'));
     }
 
+    fn push_string_array(out: &mut String, peers: &super::PeerConfig) {
+        let entries = &peers.entries;
+        assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
+        out.push_str(peers.kind.key());
+        out.push_str(" = [");
+        for (index, entry) in entries.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            push_escaped_string(out, &entry.value.to_string());
+        }
+        out.push_str("]\n");
+    }
+
     fn push_section_toml(
         out: &mut String,
         network: Option<crate::chainparams::Network>,
@@ -831,6 +1172,7 @@ pub(crate) mod fuzz {
             v1,
             script_threads,
             asmap,
+            peers,
         } = section;
         if let Some(datadir) = datadir {
             out.push_str("datadir = ");
@@ -902,6 +1244,9 @@ pub(crate) mod fuzz {
             Some(super::AsmapConfig::Disabled) => out.push_str("no-asmap = true\n"),
             Some(super::AsmapConfig::Embedded) => out.push_str("no-asmap = false\n"),
             None => {}
+        }
+        if let Some(peers) = peers {
+            push_string_array(out, &peers.value);
         }
         assert!(out.is_empty() || out.ends_with('\n'));
     }
@@ -995,6 +1340,13 @@ pub(crate) mod fuzz {
                             .clone()
                             .or_else(|| config.global.asmap.clone())
                     );
+                    assert_eq!(
+                        resolved.peers,
+                        specific
+                            .peers
+                            .clone()
+                            .or_else(|| config.global.peers.clone())
+                    );
                 }
                 let canonical = serialize_canonical(&config);
                 if canonical.len() <= super::MAX_CONFIG_BYTES {
@@ -1064,7 +1416,8 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::{
-        AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, Spanned,
+        AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, PeerKind,
+        Spanned,
     };
     use crate::chainparams::Network;
 
@@ -1403,6 +1756,269 @@ script-threads = 2
                 expected: "string or integer",
             }
         );
+    }
+
+    #[test]
+    fn parses_single_and_multiline_peer_and_connect_arrays() {
+        let toml = "\
+peer = [
+  # comment before first item
+  \"127.0.0.1:8333\", # inline comment
+
+  '[::1]:8333',
+  \"seed.example.test:8333\", # trailing comma
+] # comment after close
+
+[main]
+peer = []
+
+[testnet4]
+connect = [\"127.0.0.1:48333\", '192.0.2.1:48333'] # single line
+
+[signet]
+peer = [\"127.0.0.1:38333\",
+  \"127.0.0.2:38333\"
+]
+
+[regtest]
+connect = [ # comment after open
+  \"127.0.0.1:18444\"
+  ,
+  '127.0.0.2:18444'
+]
+";
+        let config = parse(toml).unwrap();
+
+        let check = |section: &super::Section, key_line, kind, entries: &[(usize, &str)]| {
+            let peers = section.peers.as_ref().unwrap();
+            assert_eq!(peers.line.get(), key_line);
+            assert_eq!(peers.value.kind, kind);
+            assert_eq!(peers.value.entries.len(), entries.len());
+            for (entry, &(line, text)) in peers.value.entries.iter().zip(entries) {
+                assert_eq!(entry.line.get(), line);
+                assert_eq!(entry.value.to_string(), text);
+            }
+        };
+        check(
+            &config.global,
+            1,
+            PeerKind::Peer,
+            &[
+                (3, "127.0.0.1:8333"),
+                (5, "[::1]:8333"),
+                (6, "seed.example.test:8333"),
+            ],
+        );
+        check(
+            &config.for_network(Network::Mainnet),
+            10,
+            PeerKind::Peer,
+            &[],
+        );
+        check(
+            &config.for_network(Network::Testnet4),
+            13,
+            PeerKind::Connect,
+            &[(13, "127.0.0.1:48333"), (13, "192.0.2.1:48333")],
+        );
+        check(
+            &config.for_network(Network::Signet),
+            16,
+            PeerKind::Peer,
+            &[(16, "127.0.0.1:38333"), (17, "127.0.0.2:38333")],
+        );
+        check(
+            &config.for_network(Network::Regtest),
+            21,
+            PeerKind::Connect,
+            &[(22, "127.0.0.1:18444"), (24, "127.0.0.2:18444")],
+        );
+
+        let mut strings = Vec::new();
+        super::parse_string_array(
+            r#""a,b]c#d\"e", 'x,y]z#w']"#,
+            1,
+            &mut "".lines().enumerate(),
+            |item, line| {
+                assert_eq!(line, 1);
+                strings.push(item);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(strings, ["a,b]c#d\"e", "x,y]z#w"]);
+    }
+
+    #[test]
+    fn peer_arrays_validate_each_section_and_defer_global_default_ports() {
+        for key in ["peer", "connect"] {
+            let eight = (1..=crate::peer_manager::MANUAL_PEERS_MAX)
+                .map(|i| format!("'127.0.0.{i}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let config = parse(&format!("[signet]\n{key} = [{eight}]")).unwrap();
+            let mode = config
+                .signet
+                .peers
+                .unwrap()
+                .value
+                .into_mode(Network::Signet)
+                .unwrap();
+            assert_eq!(mode.targets().len(), crate::peer_manager::MANUAL_PEERS_MAX);
+            assert_eq!(mode.is_connect_only(), key == "connect");
+
+            let err = parse(&format!("[signet]\n{key} = [{eight},\n 'example.org']")).unwrap_err();
+            assert_eq!(err.line, Some(3));
+            assert_eq!(err.kind, ConfigErrorKind::TooManyPeers(key));
+
+            let err = parse(&format!(
+                "[testnet4]\n{key} = ['[::ffff:127.0.0.1]',\n '127.0.0.1:48333']"
+            ))
+            .unwrap_err();
+            assert_eq!(err.line, Some(3));
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::DuplicatePeer {
+                    key,
+                    value: "127.0.0.1:48333".to_owned()
+                }
+            );
+
+            let err = parse(&format!("{key} = ['[::1]',\n '[0:0:0:0:0:0:0:1]']")).unwrap_err();
+            assert_eq!(err.line, Some(2));
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::DuplicatePeer {
+                    key,
+                    value: "[::1]".to_owned()
+                }
+            );
+        }
+        let config = parse("connect = ['localhost',\n 'localhost:8333']").unwrap();
+        let peers = config.global.peers.unwrap().value;
+        let err = peers.clone().into_mode(Network::Mainnet).unwrap_err();
+        assert_eq!(err.line.get(), 2);
+        assert_eq!(
+            err.value,
+            ConfigErrorKind::DuplicatePeer {
+                key: "connect",
+                value: "localhost:8333".to_owned()
+            }
+        );
+        let mode = peers.into_mode(Network::Regtest).unwrap();
+        assert!(mode.is_connect_only());
+        assert_eq!(mode.targets().len(), 2);
+        assert_ne!(mode.targets()[0], mode.targets()[1]);
+    }
+
+    #[test]
+    fn rejects_peer_array_errors_with_accurate_kinds_and_lines() {
+        let err = parse("peers = [\"127.0.0.1:18444\"]\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(err.kind, ConfigErrorKind::UnknownKey("peers".to_owned()));
+
+        let err = parse("peer = \"127.0.0.1:18444\"\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "peer",
+                expected: "array of strings",
+            }
+        );
+        assert!(
+            err.to_string()
+                .contains("expected array of strings for 'peer'"),
+            "{err}"
+        );
+
+        let err = parse("connect = 123\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "connect",
+                expected: "array of strings",
+            }
+        );
+
+        let err = parse("datadir = [\"/tmp/a\"]\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "datadir",
+                expected: "string",
+            }
+        );
+
+        let err = parse("metrics = [\"127.0.0.1:9090\"]\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "metrics",
+                expected: "string or integer",
+            }
+        );
+
+        let err = parse("connect = []\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "connect",
+                expected: "non-empty array of strings",
+            }
+        );
+
+        let err =
+            parse("peer = [\"127.0.0.1:18444\"]\npeer = [\"127.0.0.2:18444\"]\n").unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(err.kind, ConfigErrorKind::DuplicateKey("peer"));
+
+        let err = parse("connect = [\"127.0.0.1:18444\"]\nconnect = [\"127.0.0.2:18444\"]\n")
+            .unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(err.kind, ConfigErrorKind::DuplicateKey("connect"));
+
+        let err =
+            parse("peer = [\n  \"127.0.0.1:18444\",\n]\nconnect = [\n  \"127.0.0.2:18444\",\n]\n")
+                .unwrap_err();
+        assert_eq!(err.line, Some(4));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::ConflictingKeys("peer", "connect")
+        );
+
+        let err =
+            parse("connect = [\"127.0.0.1:18444\"]\npeer = [\"127.0.0.2:18444\"]\n").unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::ConflictingKeys("peer", "connect")
+        );
+
+        for (bad, expected_line) in [
+            (
+                "peer = [\n  \"127.0.0.1:18444\"\n  \"127.0.0.2:18444\"\n]\n",
+                3,
+            ),
+            ("peer = [\n  123,\n]\n", 2),
+            ("peer = [\n  \"127.0.0.1:18444\",\n  true,\n]\n", 3),
+            ("peer = [\n  [\"127.0.0.1:18444\"],\n]\n", 2),
+            ("peer = [\n  { host = \"127.0.0.1\" },\n]\n", 2),
+            ("peer = [,]\n", 1),
+            ("peer = [\"a\",, \"b\"]\n", 1),
+            ("peer = [\"a\"] extra\n", 1),
+            ("peer = [\n  \"a\",\n", 2),
+            ("peer = [\n  \"a\",\x01\n]\n", 2),
+            ("peer = [\"\\u0000\"]\n", 1),
+        ] {
+            let err = parse(bad).unwrap_err();
+            assert_eq!(err.kind, ConfigErrorKind::Syntax, "input={bad:?}");
+            assert_eq!(err.line, Some(expected_line), "input={bad:?}");
+        }
     }
 
     #[test]
