@@ -1107,7 +1107,14 @@ impl UtxoSet {
         let first_out_num = crate::utxo_forest::OutNum::new(self.next_out_num)
             .ok_or(ConnectError::OutNumOverflow)?;
         let mut next_out_num = first_out_num.get();
-        let mut overlay = Overlay::new(base);
+        let outputs_count =
+            usize::try_from(out_count.get()).expect("block output count fits in usize");
+        let inputs_count: usize = rest
+            .iter()
+            .map(|transaction| transaction.inputs_count().get())
+            .sum();
+        assert!(inputs_count <= crate::transaction::TX_INPUTS_COUNT_MAX);
+        let mut overlay = Overlay::with_capacity(base, outputs_count + inputs_count);
         overlay.add_coinbase(
             coinbase_txid,
             coinbase.outputs(),
@@ -1204,15 +1211,13 @@ impl UtxoSet {
         let coins_count_before = self.coins_count;
         let changes = overlay.into_changes();
         let changes_len = changes.len();
-        let mut created_pairs = Vec::new();
-        let mut created_keys = Vec::new();
-        let mut spent = Vec::new();
+        let mut created_pairs = Vec::with_capacity(changes_len.min(outputs_count));
+        let mut spent = Vec::with_capacity(changes_len.min(inputs_count));
         let mut overwritten = Vec::new();
         let mut overwritten_changes = Vec::new();
         for (outpoint, entry) in changes {
             match entry {
                 OverlayEntry::Added(coin) => {
-                    created_keys.push(outpoint);
                     created_pairs.push((outpoint, coin));
                 }
                 OverlayEntry::Spent(previous) => {
@@ -1238,7 +1243,6 @@ impl UtxoSet {
         if !bip30_repeat {
             assert!(overwritten.is_empty());
         }
-        created_keys.sort_unstable();
         created_pairs.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         spent.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         overwritten.sort_unstable_by_key(|(outpoint, _)| *outpoint);
@@ -1288,11 +1292,17 @@ impl UtxoSet {
 
         let block_changes = crate::utxo_forest::BlockChanges {
             created: created_pairs,
-            spent: spent.clone(),
+            spent,
             overwritten: overwritten_changes,
         };
         let nursery_undo = match &mut self.backend {
             CoinBackend::NurseryOnly { nursery, undo, .. } => {
+                let created_keys = block_changes
+                    .created
+                    .iter()
+                    .map(|(outpoint, _)| *outpoint)
+                    .collect();
+                let spent = block_changes.spent.clone();
                 let nursery_undo = nursery.apply_block(block_changes);
                 undo.push(BlockUndo {
                     block_hash,
@@ -1648,10 +1658,16 @@ struct Overlay<'a> {
 }
 
 impl<'a> Overlay<'a> {
-    fn new(base: OverlayBase<'a>) -> Overlay<'a> {
+    fn with_capacity(base: OverlayBase<'a>, capacity: usize) -> Overlay<'a> {
+        assert!(capacity > 0);
+        assert!(
+            capacity
+                <= crate::transaction::TX_OUTPUTS_COUNT_MAX
+                    + crate::transaction::TX_INPUTS_COUNT_MAX
+        );
         Overlay {
             base,
-            changes: std::collections::HashMap::new(),
+            changes: std::collections::HashMap::with_capacity(capacity),
         }
     }
 
@@ -7968,5 +7984,170 @@ mod tests {
                 .err(),
             Some(super::ConnectError::DuplicateTxId)
         );
+    }
+
+    #[test]
+    fn nursery_only_and_forest_connect_block_match_undo_and_nursery_state() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let storage = crate::grid::sim::SimStorage::new();
+        let cfg = crate::utxo_forest::ForestConfig::for_chain(
+            crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET,
+        );
+        let forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            256,
+            cfg,
+        )
+        .unwrap();
+
+        let mut nursery_utxo = super::UtxoSet::new(regtest);
+        let mut forest_utxo = super::UtxoSet::from_forest(
+            regtest,
+            0,
+            genesis.hash(),
+            0,
+            0,
+            Some(crate::swiftsync::SpentBitset::new()),
+            forest,
+        );
+        let mut script_pool = crate::script_pool::ScriptPool::single_thread();
+
+        let output = |value| crate::transaction::TxOut {
+            value,
+            script_pubkey: vec![0x51],
+        };
+        let spend = |inputs: Vec<_>, values: &[i64]| {
+            crate::transaction::Transaction::new(
+                1,
+                inputs
+                    .into_iter()
+                    .map(|(txid, vout)| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint { txid, vout },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                values.iter().copied().map(output).collect(),
+                0,
+            )
+            .unwrap()
+        };
+        let mut connect =
+            |nursery: &mut super::UtxoSet, forest: &mut super::UtxoSet, outputs, transactions| {
+                let height = nursery.height() + 1;
+                let block = build_checked_block(
+                    regtest,
+                    height,
+                    nursery.best_block(),
+                    genesis.time,
+                    coinbase_tx(regtest, height, u32::try_from(height).unwrap(), outputs),
+                    transactions,
+                );
+                let nursery_outcome = nursery
+                    .connect_block_with_storage(
+                        None,
+                        &block,
+                        super::ScriptCheck::Skip,
+                        super::Bip30Check::Enforce,
+                        |_| genesis.time,
+                        &mut script_pool,
+                    )
+                    .unwrap();
+                let forest_outcome = forest
+                    .connect_block_with_storage(
+                        Some(&storage),
+                        &block,
+                        super::ScriptCheck::Skip,
+                        super::Bip30Check::Enforce,
+                        |_| genesis.time,
+                        &mut script_pool,
+                    )
+                    .unwrap();
+                assert_eq!(nursery_outcome.raw_undo, forest_outcome.raw_undo);
+                assert_eq!(
+                    nursery_outcome.batch_rollback.nursery_undo,
+                    forest_outcome.batch_rollback.nursery_undo
+                );
+                assert_eq!(nursery.height(), forest.height());
+                assert_eq!(nursery.best_block(), forest.best_block());
+                assert_eq!(nursery.coins_count(), forest.coins_count());
+                assert_eq!(nursery.next_out_num(), forest.next_out_num());
+                assert_eq!(nursery.spent_bitset(), forest.spent_bitset());
+                assert_eq!(nursery.nursery(), forest.nursery());
+
+                let decoded =
+                    super::decode_block_disconnect(&block, &forest_outcome.raw_undo).unwrap();
+                let super::CoinBackend::NurseryOnly { undo, .. } = &nursery.backend else {
+                    panic!("expected NurseryOnly");
+                };
+                let tip = undo.last().unwrap();
+                assert_eq!(tip.created, decoded.created);
+                assert_eq!(tip.spent, decoded.spent);
+                assert_eq!(tip.overwritten, decoded.overwritten);
+                assert_eq!(tip.spent.capacity(), tip.spent.len());
+                (
+                    block.coinbase().txid(),
+                    nursery_outcome.batch_rollback,
+                    forest_outcome.batch_rollback,
+                )
+            };
+
+        let (first, _, _) = connect(
+            &mut nursery_utxo,
+            &mut forest_utxo,
+            vec![
+                output(2_000_000_000),
+                output(3_000_000_000),
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0x42],
+                },
+            ],
+            Vec::new(),
+        );
+        let reward = || vec![output(5_000_000_000)];
+        let (second, _, _) = connect(&mut nursery_utxo, &mut forest_utxo, reward(), Vec::new());
+        for _ in 3..=super::COINBASE_MATURITY_BLOCKS {
+            connect(&mut nursery_utxo, &mut forest_utxo, reward(), Vec::new());
+        }
+        let before_spends = nursery_utxo.clone();
+
+        let split = spend(
+            vec![(first, 0), (first, 1)],
+            &[2_500_000_000, 2_400_000_000],
+        );
+        let split_id = split.txid();
+        let child = spend(
+            vec![(split_id, 0)],
+            &[800_000_000, 700_000_000, 900_000_000],
+        );
+        let child_id = child.txid();
+        connect(
+            &mut nursery_utxo,
+            &mut forest_utxo,
+            reward(),
+            vec![split, child],
+        );
+        let nursery_before = nursery_utxo.clone();
+        let forest_before = forest_utxo.clone();
+
+        let combine = spend(
+            vec![(split_id, 1), (child_id, 0), (child_id, 2), (second, 0)],
+            &[4_000_000_000, 5_000_000_000],
+        );
+        let (_, nursery_rollback, forest_rollback) =
+            connect(&mut nursery_utxo, &mut forest_utxo, reward(), vec![combine]);
+        nursery_utxo.rollback_batch_block(nursery_rollback);
+        forest_utxo.rollback_batch_block(forest_rollback);
+        assert_eq!(nursery_utxo, nursery_before);
+        assert_eq!(forest_utxo, forest_before);
+
+        nursery_utxo.disconnect_tip(super::DisconnectTip {
+            block_hash: nursery_before.best_block(),
+            prev_hash: before_spends.best_block(),
+        });
+        assert_eq!(nursery_utxo, before_spends);
     }
 }
