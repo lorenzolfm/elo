@@ -104,17 +104,16 @@ fn main() -> std::process::ExitCode {
         Err(ParseError::ConfigIo { path, message }) => {
             return exit(&format_args!("config: {}: {message}", path.display()));
         }
-        Err(ParseError::Config(error)) => {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "elo: {error}");
-            return std::process::ExitCode::from(EXIT_USAGE);
-        }
         Err(error) => {
             use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "elo: {error}\n{USAGE}\nTry 'elo --help' for more information."
-            );
+            let mut stderr = std::io::stderr().lock();
+            let _ = match error {
+                ParseError::Config(error) => writeln!(stderr, "elo: {error}"),
+                _ => writeln!(
+                    stderr,
+                    "elo: {error}\n{USAGE}\nTry 'elo --help' for more information."
+                ),
+            };
             return std::process::ExitCode::from(EXIT_USAGE);
         }
     };
@@ -838,7 +837,7 @@ fn parse_bind_address(
 ) -> Result<std::net::SocketAddr, ParseError> {
     value
         .to_str()
-        .and_then(bind_address)
+        .and_then(elo::config::bind_address)
         .ok_or_else(|| ParseError::InvalidAddress {
             flag,
             value: value.to_string_lossy().into_owned(),
@@ -888,30 +887,25 @@ fn parse_onlynet(
     Ok(())
 }
 
-fn parse_nursery_bytes_str(text: &str) -> Option<std::num::NonZeroUsize> {
-    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
 fn parse_nursery_bytes(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsize, ParseError> {
     let invalid = || ParseError::InvalidNurseryBytes(value.to_string_lossy().into_owned());
     let text = value.to_str().ok_or_else(invalid)?;
-    parse_nursery_bytes_str(text).ok_or_else(invalid)
-}
-
-fn parse_script_threads_str(text: &str) -> Option<elo::script_pool::ScriptThreads> {
-    let count: usize = text.parse().ok()?;
-    elo::script_pool::ScriptThreads::new(count)
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    text.parse().map_err(|_| invalid())
 }
 
 fn parse_script_threads(
     value: &std::ffi::OsStr,
 ) -> Result<elo::script_pool::ScriptThreads, ParseError> {
     let invalid = || ParseError::InvalidScriptThreads(value.to_string_lossy().into_owned());
-    let text = value.to_str().ok_or_else(invalid)?;
-    parse_script_threads_str(text).ok_or_else(invalid)
+    let count: usize = value
+        .to_str()
+        .ok_or_else(invalid)?
+        .parse()
+        .map_err(|_| invalid())?;
+    elo::script_pool::ScriptThreads::new(count).ok_or_else(invalid)
 }
 
 fn parse_assume_valid(
@@ -923,86 +917,19 @@ fn parse_assume_valid(
         .ok_or_else(|| ParseError::InvalidAssumeValid(value.to_string_lossy().into_owned()))
 }
 
-fn validate_config(config: &elo::config::Config) -> Result<(), ParseError> {
-    use elo::config::{AsmapConfig, ConfigErrorKind};
-
-    for section in config.sections() {
-        if let Some(datadir) = &section.datadir
-            && datadir.value.is_empty()
-        {
-            return Err(ParseError::Config(
-                config.error(datadir.line, ConfigErrorKind::EmptyPath("datadir")),
-            ));
-        }
-        if let Some(nursery_bytes) = &section.nursery_bytes
-            && parse_nursery_bytes_str(&nursery_bytes.value).is_none()
-        {
-            return Err(ParseError::Config(config.error(
-                nursery_bytes.line,
-                ConfigErrorKind::InvalidNurseryBytes(nursery_bytes.value.clone()),
-            )));
-        }
-        if let Some(metrics) = &section.metrics
-            && bind_address(&metrics.value).is_none()
-        {
-            return Err(ParseError::Config(config.error(
-                metrics.line,
-                ConfigErrorKind::InvalidAddress {
-                    key: "metrics",
-                    value: metrics.value.clone(),
-                },
-            )));
-        }
-        if let Some(rpc) = &section.rpc
-            && bind_address(&rpc.value).is_none()
-        {
-            return Err(ParseError::Config(config.error(
-                rpc.line,
-                ConfigErrorKind::InvalidAddress {
-                    key: "rpc",
-                    value: rpc.value.clone(),
-                },
-            )));
-        }
-        if let Some(rpc_cookie) = &section.rpc_cookie
-            && rpc_cookie.value.is_empty()
-        {
-            return Err(ParseError::Config(
-                config.error(rpc_cookie.line, ConfigErrorKind::EmptyPath("rpc-cookie")),
-            ));
-        }
-        if let Some(assumevalid) = &section.assumevalid
-            && elo::chainparams::AssumeValid::parse(&assumevalid.value).is_none()
-        {
-            return Err(ParseError::Config(config.error(
-                assumevalid.line,
-                ConfigErrorKind::InvalidAssumeValid(assumevalid.value.clone()),
-            )));
-        }
-        if let Some(script_threads) = &section.script_threads
-            && parse_script_threads_str(&script_threads.value).is_none()
-        {
-            return Err(ParseError::Config(config.error(
-                script_threads.line,
-                ConfigErrorKind::InvalidScriptThreads(script_threads.value.clone()),
-            )));
-        }
-        if let Some(asmap) = &section.asmap
-            && let AsmapConfig::File(path) = &asmap.value
-            && path.is_empty()
-        {
-            return Err(ParseError::Config(
-                config.error(asmap.line, ConfigErrorKind::EmptyPath("asmap")),
-            ));
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+enum OptionSource<'a> {
+    Cli,
+    Config(&'a elo::config::Config, std::num::NonZeroUsize),
 }
 
-#[derive(Clone, Copy)]
-enum OptionSource {
-    Cli,
-    Config(usize),
+impl OptionSource<'_> {
+    fn error(self, cli: ParseError, kind: elo::config::ConfigErrorKind) -> ParseError {
+        match self {
+            Self::Cli => cli,
+            Self::Config(config, line) => ParseError::Config(config.error(line, kind)),
+        }
+    }
 }
 
 enum PeerFlagKind {
@@ -1036,10 +963,10 @@ fn parse_peer_targets(
     Ok(targets)
 }
 
-fn check_cookie_paths(
+fn cookie_overwrites_config(
     config: &std::path::Path,
     cookie: &std::path::Path,
-) -> Result<(), ParseError> {
+) -> Result<bool, ParseError> {
     use std::os::unix::fs::MetadataExt;
 
     let io_error = |path: &std::path::Path, error: std::io::Error| ParseError::ConfigIo {
@@ -1054,13 +981,14 @@ fn check_cookie_paths(
             Err(error) => return Err(io_error(path, error)),
         };
         if (source.dev(), source.ino()) == (destination.dev(), destination.ino()) {
-            return Err(ParseError::CookieOverwritesConfig(config.to_owned()));
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
+    use elo::config::{AsmapConfig, ConfigErrorKind};
     use std::os::unix::ffi::OsStrExt;
 
     let mut conf = None;
@@ -1334,175 +1262,119 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         elo::config::LoadError::Io { path, message } => ParseError::ConfigIo { path, message },
         elo::config::LoadError::Parse(error) => ParseError::Config(error),
     })?;
+
+    let mut datadir = datadir.map(|path| (path, OptionSource::Cli));
+    let mut blockfilterindex = blockfilterindex.then_some(OptionSource::Cli);
+    let mut txindex = txindex.then_some(OptionSource::Cli);
+    let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
+    let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
+    let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
     if let Some(config) = &loaded {
-        validate_config(config)?;
-    }
-    let config_section = loaded
-        .as_ref()
-        .map(|config| config.for_network(network))
-        .unwrap_or_default();
-    let datadir = match (datadir, config_section.datadir) {
-        (Some(path), _) => Some(path),
-        (None, Some(entry)) => Some(std::path::PathBuf::from(entry.value)),
-        (None, None) => None,
-    };
-    let blockfilterindex_source = if blockfilterindex {
-        Some(OptionSource::Cli)
-    } else {
-        config_section
+        let section = config.for_network(network);
+        let source = |line| OptionSource::Config(config, line);
+        datadir = datadir.or_else(|| {
+            section
+                .datadir
+                .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        blockfilterindex = blockfilterindex.or(section
             .blockfilterindex
             .filter(|entry| entry.value)
-            .map(|entry| OptionSource::Config(entry.line))
-    };
-    let txindex_source = if txindex {
-        Some(OptionSource::Cli)
-    } else {
-        config_section
+            .map(|entry| source(entry.line)));
+        txindex = txindex.or(section
             .txindex
             .filter(|entry| entry.value)
-            .map(|entry| OptionSource::Config(entry.line))
-    };
-    let nursery_bytes = match (nursery_bytes, config_section.nursery_bytes) {
-        (Some(bytes), _) => Some((bytes, OptionSource::Cli)),
-        (None, Some(entry)) => {
-            let bytes = parse_nursery_bytes_str(&entry.value)
-                .expect("validated config nursery-bytes must parse");
-            Some((bytes, OptionSource::Config(entry.line)))
-        }
-        (None, None) => None,
-    };
-    let metrics = match (metrics, config_section.metrics) {
-        (Some(address), _) => Some(address),
-        (None, Some(entry)) => {
-            Some(bind_address(&entry.value).expect("validated config metrics address must parse"))
-        }
-        (None, None) => None,
-    };
-    let rpc_address = match (rpc_address, config_section.rpc) {
-        (Some(address), _) => Some((address, OptionSource::Cli)),
-        (None, Some(entry)) => {
-            let address =
-                bind_address(&entry.value).expect("validated config rpc address must parse");
-            Some((address, OptionSource::Config(entry.line)))
-        }
-        (None, None) => None,
-    };
-    let rpc_cookie = match (rpc_cookie, config_section.rpc_cookie) {
-        (Some(path), _) => Some((path, OptionSource::Cli)),
-        (None, Some(entry)) => Some((
-            std::path::PathBuf::from(entry.value),
-            OptionSource::Config(entry.line),
-        )),
-        (None, None) => None,
-    };
-    let assume_valid = match (assume_valid, config_section.assumevalid) {
-        (Some(value), _) => Some(value),
-        (None, Some(entry)) => Some(
-            elo::chainparams::AssumeValid::parse(&entry.value)
-                .expect("validated config assumevalid must parse"),
-        ),
-        (None, None) => None,
-    };
-    let force_v1 = force_v1 || config_section.v1.is_some_and(|entry| entry.value);
-    let script_threads = match (script_threads, config_section.script_threads) {
-        (Some(threads), _) => Some(threads),
-        (None, Some(entry)) => Some(
-            parse_script_threads_str(&entry.value)
-                .expect("validated config script-threads must parse"),
-        ),
-        (None, None) => None,
-    };
-    let asmap = match (asmap, config_section.asmap) {
-        (Some(option), _) => Some(option),
-        (None, Some(entry)) => Some(match entry.value {
-            elo::config::AsmapConfig::Embedded => AsmapOption::Embedded,
-            elo::config::AsmapConfig::Disabled => AsmapOption::Disabled,
-            elo::config::AsmapConfig::File(value) => {
-                AsmapOption::File(std::path::PathBuf::from(value))
-            }
-        }),
-        (None, None) => None,
-    };
-    let config_error = |line, kind| {
-        let config = loaded
-            .as_ref()
-            .expect("config source requires loaded config");
-        ParseError::Config(config.error(line, kind))
-    };
+            .map(|entry| source(entry.line)));
+        nursery_bytes = nursery_bytes.or(section
+            .nursery_bytes
+            .map(|entry| (entry.value, source(entry.line))));
+        metrics = metrics.or(section.metrics.map(|entry| entry.value));
+        rpc_address = rpc_address.or(section.rpc.map(|entry| (entry.value, source(entry.line))));
+        rpc_cookie = rpc_cookie.or_else(|| {
+            section
+                .rpc_cookie
+                .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        assume_valid = assume_valid.or(section.assumevalid.map(|entry| entry.value));
+        force_v1 |= section.v1.is_some_and(|entry| entry.value);
+        script_threads = script_threads.or(section.script_threads.map(|entry| entry.value));
+        asmap = asmap.or_else(|| {
+            section.asmap.map(|entry| match entry.value {
+                AsmapConfig::Embedded => AsmapOption::Embedded,
+                AsmapConfig::Disabled => AsmapOption::Disabled,
+                AsmapConfig::File(path) => AsmapOption::File(path.into()),
+            })
+        });
+    }
+
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
-    let storage = match (
-        datadir,
-        blockfilterindex_source,
-        txindex_source,
-        nursery_bytes,
-    ) {
-        (Some(datadir), blockfilterindex, txindex, budget) => Some(StorageOptions {
-            datadir,
-            blockfilterindex: blockfilterindex.is_some(),
-            txindex: txindex.is_some(),
-            nursery_bytes: budget
-                .map(|(bytes, _)| bytes)
-                .unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
-        }),
-        (None, Some(OptionSource::Cli), _, _) => {
-            return Err(ParseError::RequiresDatadir("--blockfilterindex"));
+    let storage = match datadir {
+        Some((datadir, source)) => Some((
+            StorageOptions {
+                datadir,
+                blockfilterindex: blockfilterindex.is_some(),
+                txindex: txindex.is_some(),
+                nursery_bytes: nursery_bytes
+                    .map(|(bytes, _)| bytes)
+                    .unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
+            },
+            source,
+        )),
+        None => {
+            if let Some(source) = blockfilterindex {
+                return Err(source.error(
+                    ParseError::RequiresDatadir("--blockfilterindex"),
+                    ConfigErrorKind::RequiresDatadir("blockfilterindex"),
+                ));
+            }
+            if let Some(source) = txindex {
+                return Err(source.error(
+                    ParseError::RequiresDatadir("--txindex"),
+                    ConfigErrorKind::RequiresDatadir("txindex"),
+                ));
+            }
+            if let Some((_, source)) = nursery_bytes {
+                return Err(source.error(
+                    ParseError::RequiresDatadir("--nursery-bytes"),
+                    ConfigErrorKind::RequiresDatadir("nursery-bytes"),
+                ));
+            }
+            None
         }
-        (None, Some(OptionSource::Config(line)), _, _) => {
-            return Err(config_error(
-                line,
-                elo::config::ConfigErrorKind::RequiresDatadir("blockfilterindex"),
-            ));
-        }
-        (None, None, Some(OptionSource::Cli), _) => {
-            return Err(ParseError::RequiresDatadir("--txindex"));
-        }
-        (None, None, Some(OptionSource::Config(line)), _) => {
-            return Err(config_error(
-                line,
-                elo::config::ConfigErrorKind::RequiresDatadir("txindex"),
-            ));
-        }
-        (None, None, None, Some((_, OptionSource::Cli))) => {
-            return Err(ParseError::RequiresDatadir("--nursery-bytes"));
-        }
-        (None, None, None, Some((_, OptionSource::Config(line)))) => {
-            return Err(config_error(
-                line,
-                elo::config::ConfigErrorKind::RequiresDatadir("nursery-bytes"),
-            ));
-        }
-        (None, None, None, None) => None,
     };
     let rpc = match (rpc_address, rpc_cookie) {
-        (Some((address, _)), Some((cookie, _))) => Some(RpcOptions { address, cookie }),
-        (Some((address, source)), None) => {
-            let Some(storage) = storage.as_ref() else {
-                return Err(match source {
-                    OptionSource::Cli => ParseError::RpcRequiresDatadirOrCookie,
-                    OptionSource::Config(line) => config_error(
-                        line,
-                        elo::config::ConfigErrorKind::RpcRequiresDatadirOrCookie,
-                    ),
-                });
+        (Some((address, rpc_source)), cookie) => {
+            let (cookie, source, key) = match cookie {
+                Some((path, source)) => (path, source, "rpc-cookie"),
+                None => {
+                    let Some((storage, source)) = &storage else {
+                        return Err(rpc_source.error(
+                            ParseError::RpcRequiresDatadirOrCookie,
+                            ConfigErrorKind::RpcRequiresDatadirOrCookie,
+                        ));
+                    };
+                    (network.cookie_path(&storage.datadir), *source, "datadir")
+                }
             };
-            Some(RpcOptions {
-                address,
-                cookie: network.cookie_path(&storage.datadir),
-            })
+            if let Some(config) = &loaded
+                && cookie_overwrites_config(&config.path, &cookie)?
+            {
+                return Err(source.error(
+                    ParseError::CookieOverwritesConfig(config.path.clone()),
+                    ConfigErrorKind::CookieOverwritesConfig(key),
+                ));
+            }
+            Some(RpcOptions { address, cookie })
         }
         (None, Some((_, source))) => {
-            return Err(match source {
-                OptionSource::Cli => ParseError::RpcCookieRequiresRpc,
-                OptionSource::Config(line) => {
-                    config_error(line, elo::config::ConfigErrorKind::RpcCookieRequiresRpc)
-                }
-            });
+            return Err(source.error(
+                ParseError::RpcCookieRequiresRpc,
+                ConfigErrorKind::RpcCookieRequiresRpc,
+            ));
         }
         (None, None) => None,
     };
-    if let (Some(config), Some(rpc)) = (loaded.as_ref(), &rpc) {
-        check_cookie_paths(&config.path, &rpc.cookie)?;
-    }
+    let storage = storage.map(|(storage, _)| storage);
     let peers = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
             let manual_peers = parse_peer_targets("--peer", &raw, network)?;
@@ -1545,25 +1417,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         asmap,
         proxy: proxy_config,
     })))
-}
-
-fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
-    if let Ok(port) = text.parse() {
-        return Some(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            port,
-        )));
-    }
-    if let Some((host, port)) = text.split_once(':')
-        && host.eq_ignore_ascii_case("localhost")
-    {
-        let port = port.parse().ok()?;
-        return Some(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            port,
-        )));
-    }
-    text.parse().ok()
 }
 
 fn peer_target(peer: &str, network: elo::chainparams::Network) -> Option<elo::node::PeerTarget> {
@@ -3495,13 +3348,17 @@ no-asmap = true
         std::fs::write(&path, &contents).unwrap();
         assert_eq!(
             parse_result(&["--datadir", dir.to_str().unwrap(), "mainnet"]),
-            Err(super::ParseError::CookieOverwritesConfig(path.clone()))
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: path.clone(),
+                line: Some(2),
+                kind: elo::config::ConfigErrorKind::CookieOverwritesConfig("rpc-cookie"),
+            }))
         );
         let cookie = dir.join("cookie");
         std::fs::write(&cookie, "stale").unwrap();
-        assert_eq!(super::check_cookie_paths(&path, &cookie), Ok(()));
+        assert_eq!(super::cookie_overwrites_config(&path, &cookie), Ok(false));
         assert!(matches!(
-            super::check_cookie_paths(&path, &cookie.join("child")),
+            super::cookie_overwrites_config(&path, &cookie.join("child")),
             Err(super::ParseError::ConfigIo { .. })
         ));
         let temporary = dir.join("elo.toml.tmp");
@@ -3570,6 +3427,10 @@ no-asmap = true
         let merged_txindex =
             parse_options(&["--conf", conf_str, "--datadir", "/var/lib/elo", "mainnet"]).unwrap();
         assert!(merged_txindex.storage.unwrap().txindex);
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--txindex", "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
 
         std::fs::write(&conf_path, "\nnursery-bytes = 1024\n").unwrap();
         assert_eq!(
@@ -3628,6 +3489,20 @@ no-asmap = true
             config_err(
                 1,
                 elo::config::ConfigErrorKind::InvalidScriptThreads("0".to_owned())
+            )
+        );
+
+        let too_many_threads = elo::script_pool::SCRIPT_THREADS_MAX + 1;
+        std::fs::write(
+            &conf_path,
+            format!("script-threads = {too_many_threads}\n[main]\nscript-threads = 1\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--script-threads", "2", "mainnet"]),
+            config_err(
+                1,
+                elo::config::ConfigErrorKind::InvalidScriptThreads(too_many_threads.to_string())
             )
         );
 
