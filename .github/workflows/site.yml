@@ -11,14 +11,16 @@ on:
 permissions: {}
 
 jobs:
-  deploy:
-    name: build and deploy site
+  image:
+    name: build and attest site image
     if: ${{ github.repository == 'lorenzolfm/elo' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
-      group: site-deploy
+      group: site-image
       cancel-in-progress: false
+    outputs:
+      digest: ${{ steps.validate.outputs.digest }}
     permissions:
       contents: read
       id-token: write
@@ -67,21 +69,63 @@ jobs:
           tags: docker.io/lorenzolfm/elo-site:${{ github.sha }}
 
       - name: Validate image digest
+        id: validate
         if: ${{ steps.freshness.outputs.deploy == 'true' }}
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
           [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          remote_digest="$(docker buildx imagetools inspect "docker.io/lorenzolfm/elo-site:$GITHUB_SHA" \
+            --format '{{.Manifest.Digest}}')"
+          [[ $remote_digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$remote_digest" = "$DIGEST"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Attest image provenance
         if: ${{ steps.freshness.outputs.deploy == 'true' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-name: docker.io/lorenzolfm/elo-site
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.validate.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
+
+  deploy:
+    name: deploy site
+    needs: image
+    if: ${{ github.repository == 'lorenzolfm/elo' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.image.outputs.digest != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: site-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout elo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check deploy freshness and validate digest
+        id: freshness
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          latest_site_sha="$(git log --max-count=1 --format=%H origin/main -- site .github/workflows/site.yml)"
+          [[ $latest_site_sha =~ ^[0-9a-f]{40}$ ]]
+          if ! git merge-base --is-ancestor "$latest_site_sha" "$GITHUB_SHA"; then
+            echo "::notice::skipping stale deploy: origin/main has newer site commit $latest_site_sha"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout homelab
         if: ${{ steps.freshness.outputs.deploy == 'true' }}
@@ -97,7 +141,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           SHA: ${{ github.sha }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ needs.image.outputs.digest }}
         run: >-
           python3 .github/scripts/image_deploy.py
           --app elo-site --source lorenzolfm/elo --sha "$SHA"
