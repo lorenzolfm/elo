@@ -2318,8 +2318,8 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
-        fn sector_reader(&self) -> crate::storage::SectorReader {
-            self.inner.sector_reader()
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
         }
     }
 

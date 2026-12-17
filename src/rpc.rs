@@ -5609,8 +5609,8 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
-        fn sector_reader(&self) -> crate::storage::SectorReader {
-            crate::storage::SectorReader::new(std::sync::Arc::new(self.clone()))
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            crate::storage::BlockSectorReader::new(std::sync::Arc::new(self.clone()))
         }
     }
 
