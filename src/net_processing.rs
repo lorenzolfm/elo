@@ -364,7 +364,7 @@ impl std::fmt::Display for PeerError {
 impl std::error::Error for PeerError {}
 
 fn our_version(
-    peer: impl Into<crate::net::NetSocketAddr>,
+    peer: impl Into<crate::net::RemoteAddr>,
     timestamp: i64,
     nonce: u64,
 ) -> crate::protocol::Version {
@@ -407,7 +407,7 @@ pub(crate) enum HandshakeMachineStep {
 
 impl HandshakeMachine {
     pub(crate) fn begin(
-        peer: impl Into<crate::net::NetSocketAddr>,
+        peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
         nonce: u64,
     ) -> (HandshakeMachine, HandshakeOutbound) {

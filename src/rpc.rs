@@ -666,7 +666,7 @@ impl ConnectionType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
     id: u64,
-    address: crate::net::NetSocketAddr,
+    address: crate::net::RemoteAddr,
     services: crate::protocol::ServiceFlags,
     version: i32,
     subver: String,
@@ -690,7 +690,7 @@ pub struct PeerInfo {
 impl PeerInfo {
     pub fn outbound(
         id: u64,
-        address: impl Into<crate::net::NetSocketAddr>,
+        address: impl Into<crate::net::RemoteAddr>,
         version: &crate::protocol::Version,
         conntime: u64,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
@@ -1508,8 +1508,8 @@ impl Server {
                     ),
                     (
                         String::from("network"),
-                        crate::json::Value::String(String::from(net_addr_network_name(
-                            peer.address.addr(),
+                        crate::json::Value::String(String::from(remote_addr_network_name(
+                            &peer.address,
                         ))),
                     ),
                     (
@@ -1892,6 +1892,19 @@ fn sanitize_subver(bytes: &[u8]) -> String {
     }
     assert!(out.len() <= bytes.len());
     out
+}
+
+fn remote_addr_network_name(addr: &crate::net::RemoteAddr) -> &'static str {
+    match addr {
+        crate::net::RemoteAddr::Socket(sock) => net_addr_network_name(sock.addr()),
+        crate::net::RemoteAddr::Domain { host, .. } => {
+            if crate::net::is_onion_host(host) {
+                "onion"
+            } else {
+                "not_publicly_routable"
+            }
+        }
+    }
 }
 
 fn net_addr_network_name(addr: crate::net::NetAddr) -> &'static str {
@@ -5417,6 +5430,13 @@ mod tests {
         .unwrap();
         let tor_peer_addr =
             crate::net::NetSocketAddr::tor_v3([0x44_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+        let port = std::num::NonZeroU16::new(8333).unwrap();
+        let proxied_clearnet_domain = crate::net::RemoteAddr::domain(
+            &crate::net::Name::new("node.example.invalid").unwrap(),
+            port,
+        );
+        let proxied_onion_domain =
+            crate::net::RemoteAddr::domain(&crate::net::Name::new("short.onion").unwrap(), port);
 
         for (index, (proxy, exp_v4, exp_v6, exp_onion)) in cases.into_iter().enumerate() {
             let cookie = temp_cookie(&format!("proxy-info-{index}"));
@@ -5429,11 +5449,35 @@ mod tests {
                 super::ConnectionType::OutboundFullRelay,
                 None,
             );
+            let clearnet_domain_peer = super::PeerInfo::outbound(
+                2,
+                proxied_clearnet_domain.clone(),
+                &version,
+                1_700_000_000,
+                None,
+                super::ConnectionType::Manual,
+                None,
+            );
+            let onion_domain_peer = super::PeerInfo::outbound(
+                3,
+                proxied_onion_domain.clone(),
+                &version,
+                1_700_000_000,
+                None,
+                super::ConnectionType::Manual,
+                None,
+            );
             let server = super::Server::start_with_proxy(
                 chain.view(),
                 cookie,
                 std::time::Instant::now(),
-                move || vec![peer_info.clone()],
+                move || {
+                    vec![
+                        peer_info.clone(),
+                        clearnet_domain_peer.clone(),
+                        onion_domain_peer.clone(),
+                    ]
+                },
                 || false,
                 proxy,
             )
@@ -5489,6 +5533,19 @@ mod tests {
             assert_eq!(
                 field(&peer_list[0], "addr").as_str(),
                 Some(tor_peer_addr.to_string().as_str())
+            );
+            assert_eq!(
+                field(&peer_list[1], "network").as_str(),
+                Some("not_publicly_routable")
+            );
+            assert_eq!(
+                field(&peer_list[1], "addr").as_str(),
+                Some("node.example.invalid:8333")
+            );
+            assert_eq!(field(&peer_list[2], "network").as_str(), Some("onion"));
+            assert_eq!(
+                field(&peer_list[2], "addr").as_str(),
+                Some("short.onion:8333")
             );
         }
     }

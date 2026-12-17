@@ -5,6 +5,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+const SOCKS5_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+const _: () = assert!(SOCKS5_CONNECT_TIMEOUT.as_secs() > CONNECT_TIMEOUT.as_secs());
+const _: () =
+    assert!(SOCKS5_CONNECT_TIMEOUT.as_secs() < crate::peer_manager::DIAL_TIMEOUT_SECS_DEFAULT);
+
 const DIAL_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SYNC_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -306,11 +312,16 @@ const TORV3_HOST_LEN: usize = TORV3_BASE32_LEN + ONION_SUFFIX.len();
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 const _: () = assert!(TORV3_RAW_LEN == 35);
+const _: () = assert!(TORV3_RAW_LEN.is_multiple_of(5));
+const _: () = assert!(TORV3_BASE32_LEN.is_multiple_of(8));
 const _: () = assert!(TORV3_RAW_LEN * 8 == TORV3_BASE32_LEN * 5);
 const _: () = assert!(TORV3_HOST_LEN == 62);
 
 const KECCAK_ROUNDS: usize = 24;
 const SHA3_256_RATE: usize = 136;
+
+const _: () = assert!(SHA3_256_RATE.is_multiple_of(8));
+const _: () = assert!(SHA3_256_RATE / 8 <= 25);
 
 const KECCAK_RC: [u64; KECCAK_ROUNDS] = [
     0x0000_0000_0000_0001,
@@ -390,6 +401,7 @@ fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
             }
         }
     }
+    assert!(offset < SHA3_256_RATE);
     if offset == SHA3_256_RATE - 1 {
         block[offset] = 0x86;
     } else {
@@ -428,7 +440,8 @@ pub fn encode_tor_v3_host(pubkey: &[u8; TORV3_PUBKEY_LEN]) -> String {
     for chunk in raw.as_chunks::<5>().0 {
         let bits = u64::from_be_bytes([0, 0, 0, chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]);
         for shift in (0..8).rev() {
-            let idx = usize::try_from((bits >> (shift * 5)) & 0x1f).unwrap_or(0);
+            let idx =
+                usize::try_from((bits >> (shift * 5)) & 0x1f).expect("5-bit value fits in usize");
             host.push(char::from(BASE32_ALPHABET[idx]));
         }
     }
@@ -447,10 +460,12 @@ fn decode_base32_char(byte: u8) -> Option<u8> {
 
 pub fn decode_tor_v3_host(host: &str) -> Option<[u8; TORV3_PUBKEY_LEN]> {
     let lower = host.strip_suffix('.').unwrap_or(host);
-    if lower.len() != TORV3_BASE32_LEN + ONION_SUFFIX.len() {
+    if !lower.is_ascii() || lower.len() != TORV3_HOST_LEN {
         return None;
     }
     let (encoded, suffix) = lower.split_at(TORV3_BASE32_LEN);
+    assert_eq!(encoded.len(), TORV3_BASE32_LEN);
+    assert_eq!(suffix.len(), ONION_SUFFIX.len());
     if !suffix.eq_ignore_ascii_case(ONION_SUFFIX) {
         return None;
     }
@@ -482,9 +497,13 @@ pub fn decode_tor_v3_host(host: &str) -> Option<[u8; TORV3_PUBKEY_LEN]> {
 }
 
 pub fn is_onion_host(host: &str) -> bool {
-    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    let trimmed = host
+        .as_bytes()
+        .strip_suffix(b".")
+        .unwrap_or(host.as_bytes());
     trimmed.len() > ONION_SUFFIX.len()
-        && trimmed[trimmed.len() - ONION_SUFFIX.len()..].eq_ignore_ascii_case(ONION_SUFFIX)
+        && trimmed[trimmed.len() - ONION_SUFFIX.len()..]
+            .eq_ignore_ascii_case(ONION_SUFFIX.as_bytes())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -689,6 +708,147 @@ impl std::fmt::Display for NetSocketAddr {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RemoteAddr {
+    Socket(NetSocketAddr),
+    Domain {
+        host: String,
+        port: std::num::NonZeroU16,
+    },
+}
+
+impl RemoteAddr {
+    pub fn domain(name: &Name, port: std::num::NonZeroU16) -> Self {
+        let host = name
+            .0
+            .strip_suffix('.')
+            .unwrap_or(&name.0)
+            .to_ascii_lowercase();
+        assert!(!host.is_empty());
+        assert!(host.len() <= NAME_LENGTH_MAX);
+        Self::Domain { host, port }
+    }
+
+    pub fn canonical(&self) -> Self {
+        match self {
+            Self::Socket(addr) => Self::Socket(addr.canonical()),
+            Self::Domain { host, port } => Self::Domain {
+                host: host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase(),
+                port: *port,
+            },
+        }
+    }
+
+    pub const fn net_socket_addr(&self) -> Option<NetSocketAddr> {
+        match self {
+            Self::Socket(addr) => Some(*addr),
+            Self::Domain { .. } => None,
+        }
+    }
+
+    pub const fn socket_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Socket(addr) => addr.socket_addr(),
+            Self::Domain { .. } => None,
+        }
+    }
+
+    pub const fn source_net_addr(&self) -> NetAddr {
+        match self {
+            Self::Socket(addr) => addr.addr(),
+            Self::Domain { .. } => NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        }
+    }
+
+    pub fn as_ref(&self) -> RemoteAddrRef<'_> {
+        match self {
+            Self::Socket(addr) => RemoteAddrRef::Socket(*addr),
+            Self::Domain { host, port } => RemoteAddrRef::Domain { host, port: *port },
+        }
+    }
+}
+
+impl From<NetSocketAddr> for RemoteAddr {
+    fn from(addr: NetSocketAddr) -> Self {
+        Self::Socket(addr)
+    }
+}
+
+impl From<std::net::SocketAddr> for RemoteAddr {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        Self::Socket(NetSocketAddr::from_socket_addr(addr))
+    }
+}
+
+impl PartialEq<std::net::SocketAddr> for RemoteAddr {
+    fn eq(&self, other: &std::net::SocketAddr) -> bool {
+        match self {
+            Self::Socket(addr) => addr == other,
+            Self::Domain { .. } => false,
+        }
+    }
+}
+
+impl PartialEq<NetSocketAddr> for RemoteAddr {
+    fn eq(&self, other: &NetSocketAddr) -> bool {
+        match self {
+            Self::Socket(addr) => addr.canonical() == other.canonical(),
+            Self::Domain { .. } => false,
+        }
+    }
+}
+
+impl std::fmt::Display for RemoteAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socket(addr) => write!(f, "{addr}"),
+            Self::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteAddrRef<'a> {
+    Socket(NetSocketAddr),
+    Domain {
+        host: &'a str,
+        port: std::num::NonZeroU16,
+    },
+}
+
+impl RemoteAddrRef<'_> {
+    pub fn to_owned_addr(self) -> RemoteAddr {
+        match self {
+            Self::Socket(addr) => RemoteAddr::Socket(addr),
+            Self::Domain { host, port } => RemoteAddr::Domain {
+                host: host.to_owned(),
+                port,
+            },
+        }
+    }
+}
+
+impl From<NetSocketAddr> for RemoteAddrRef<'_> {
+    fn from(addr: NetSocketAddr) -> Self {
+        Self::Socket(addr)
+    }
+}
+
+impl From<std::net::SocketAddr> for RemoteAddrRef<'_> {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        Self::Socket(NetSocketAddr::from_socket_addr(addr))
+    }
+}
+
+impl std::fmt::Display for RemoteAddrRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socket(addr) => write!(f, "{addr}"),
+            Self::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeerAddress(NetSocketAddr);
 
@@ -812,13 +972,7 @@ impl ProxyConfig {
     }
 
     pub const fn is_network_limited(self, network: crate::addr_relay::AddrNetwork) -> bool {
-        match network {
-            crate::addr_relay::AddrNetwork::Ipv4 => !self.onlynet.ipv4,
-            crate::addr_relay::AddrNetwork::Ipv6 => !self.onlynet.ipv6,
-            crate::addr_relay::AddrNetwork::Onion => {
-                !self.onlynet.onion || self.onion_proxy().is_none()
-            }
-        }
+        !self.is_network_reachable(network)
     }
 
     pub const fn is_network_reachable(self, network: crate::addr_relay::AddrNetwork) -> bool {
@@ -1051,7 +1205,6 @@ impl std::fmt::Display for LookupError {
 const SOCKS5_VERSION: u8 = 0x05;
 const SOCKS5_AUTH_NONE: u8 = 0x00;
 const SOCKS5_AUTH_USERPASS: u8 = 0x02;
-const SOCKS5_AUTH_NO_ACCEPTABLE: u8 = 0xff;
 const SOCKS5_USERPASS_VERSION: u8 = 0x01;
 const SOCKS5_CMD_CONNECT: u8 = 0x01;
 const SOCKS5_ATYP_IPV4: u8 = 0x01;
@@ -1074,7 +1227,9 @@ pub enum Socks5Error {
     AuthFailed(u8),
     ReplyFailed(u8),
     InvalidAddressType(u8),
+    EmptyDomain,
     DomainTooLong(usize),
+    Timeout,
 }
 
 impl std::fmt::Display for Socks5Error {
@@ -1104,7 +1259,13 @@ impl std::fmt::Display for Socks5Error {
             Socks5Error::InvalidAddressType(atyp) => {
                 write!(f, "socks5 invalid address type {atyp:#04x}")
             }
+            Socks5Error::EmptyDomain => write!(f, "socks5 domain is empty"),
             Socks5Error::DomainTooLong(len) => write!(f, "socks5 domain length {len} exceeds 255"),
+            Socks5Error::Timeout => write!(
+                f,
+                "socks5 connect took longer than {} s",
+                SOCKS5_CONNECT_TIMEOUT.as_secs()
+            ),
         }
     }
 }
@@ -1141,7 +1302,7 @@ impl std::fmt::Display for ConnectError {
 pub enum HandshakeError {
     Lookup(LookupError),
     Connect {
-        address: NetSocketAddr,
+        address: RemoteAddr,
         addresses_count: usize,
         error: ConnectError,
     },
@@ -1268,7 +1429,7 @@ pub async fn lookup_seed(
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Vec<PeerAddress>, LookupError> {
     assert!(!seed.is_empty());
-    lookup_seed_addresses(&Seed(seed), port, discouraged)
+    lookup_seed_addresses(&Seed(seed), port, AllowedNetworks::ALL, discouraged)
         .await
         .map(Addresses::into_vec)
 }
@@ -1276,9 +1437,10 @@ pub async fn lookup_seed(
 async fn lookup_seed_addresses(
     seed: &Seed,
     port: std::num::NonZeroU16,
+    allowed: AllowedNetworks,
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Addresses, LookupError> {
-    lookup_seed_with(seed, port, discouraged, |host, port| async move {
+    lookup_seed_with(seed, port, allowed, discouraged, |host, port| async move {
         Ok(lookup(&host, port).await?.collect::<Vec<_>>())
     })
     .await
@@ -1287,6 +1449,7 @@ async fn lookup_seed_addresses(
 async fn lookup_seed_with<F, Fut, I>(
     seed: &Seed,
     port: std::num::NonZeroU16,
+    allowed: AllowedNetworks,
     discouraged: Option<&crate::misbehavior::Discouraged>,
     mut resolver: F,
 ) -> Result<Addresses, LookupError>
@@ -1297,12 +1460,14 @@ where
 {
     let services_name = seed.services_name();
     let services = resolver(services_name, port).await;
-    match services.and_then(|answers| seed_order(answers, discouraged)) {
+    match services.and_then(|answers| seed_order(answers, allowed, discouraged)) {
         Ok(addresses) => Ok(addresses),
         Err(error @ LookupError::Timeout { .. }) => Err(error),
-        Err(LookupError::Failed(_) | LookupError::Empty) => {
-            seed_order(resolver(seed.0.to_owned(), port).await?, discouraged)
-        }
+        Err(LookupError::Failed(_) | LookupError::Empty) => seed_order(
+            resolver(seed.0.to_owned(), port).await?,
+            allowed,
+            discouraged,
+        ),
     }
 }
 
@@ -1311,16 +1476,25 @@ enum DialTarget {
     Address(PeerAddress),
     Socks5Domain {
         proxy: std::net::SocketAddr,
-        host: String,
+        host: Name,
         port: std::num::NonZeroU16,
     },
+}
+
+impl DialTarget {
+    fn remote_addr(&self) -> RemoteAddr {
+        match self {
+            DialTarget::Address(address) => RemoteAddr::Socket(address.0),
+            DialTarget::Socks5Domain { host, port, .. } => RemoteAddr::domain(host, *port),
+        }
+    }
 }
 
 enum DialPlan {
     Addresses(Addresses),
     Socks5Domain {
         proxy: std::net::SocketAddr,
-        host: String,
+        host: Name,
         port: std::num::NonZeroU16,
     },
 }
@@ -1338,9 +1512,8 @@ async fn resolve_dial_plan(
         }
         Destination::Name { name, port } => {
             if let Some(pubkey) = decode_tor_v3_host(&name.0) {
-                let Some(peer) = PeerAddress::from_tor_v3(pubkey, port.get()) else {
-                    return Err(HandshakeError::Lookup(LookupError::Empty));
-                };
+                let peer = PeerAddress::from_tor_v3(pubkey, port.get())
+                    .expect("decoded Tor v3 host and non-zero port form a valid peer address");
                 return dial_order::<1>(std::iter::once(peer), discouraged)
                     .map(DialPlan::Addresses)
                     .map_err(HandshakeError::Lookup);
@@ -1348,36 +1521,27 @@ async fn resolve_dial_plan(
             if is_onion_host(&name.0) {
                 if !proxy.onlynet.onion {
                     return Err(HandshakeError::Connect {
-                        address: NetSocketAddr::new(
-                            NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                            port.get(),
-                        ),
+                        address: RemoteAddr::domain(name, *port),
                         addresses_count: 1,
                         error: ConnectError::NetworkDisabled,
                     });
                 }
                 let Some(onion_proxy) = proxy.onion_proxy() else {
                     return Err(HandshakeError::Connect {
-                        address: NetSocketAddr::new(
-                            NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                            port.get(),
-                        ),
+                        address: RemoteAddr::domain(name, *port),
                         addresses_count: 1,
                         error: ConnectError::NoProxy,
                     });
                 };
                 return Ok(DialPlan::Socks5Domain {
                     proxy: onion_proxy,
-                    host: name.0.clone(),
+                    host: name.clone(),
                     port: *port,
                 });
             }
             if !proxy.onlynet.allows_clearnet() {
                 return Err(HandshakeError::Connect {
-                    address: NetSocketAddr::new(
-                        NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                        port.get(),
-                    ),
+                    address: RemoteAddr::domain(name, *port),
                     addresses_count: 1,
                     error: ConnectError::NetworkDisabled,
                 });
@@ -1385,7 +1549,7 @@ async fn resolve_dial_plan(
             if let Some(proxy_addr) = proxy.proxy {
                 return Ok(DialPlan::Socks5Domain {
                     proxy: proxy_addr,
-                    host: name.0.clone(),
+                    host: name.clone(),
                     port: *port,
                 });
             }
@@ -1401,7 +1565,7 @@ async fn resolve_dial_plan(
             if !proxy.allows_dns_seeds() {
                 return Err(HandshakeError::Lookup(LookupError::Empty));
             }
-            lookup_seed_addresses(seed, *port, discouraged)
+            lookup_seed_addresses(seed, *port, proxy.onlynet, discouraged)
                 .await
                 .map(DialPlan::Addresses)
                 .map_err(HandshakeError::Lookup)
@@ -1448,11 +1612,13 @@ fn name_order(
 
 fn seed_order(
     answers: impl IntoIterator<Item = std::net::SocketAddr>,
+    allowed: AllowedNetworks,
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Addresses, LookupError> {
     let routable = answers
         .into_iter()
         .filter_map(PeerAddress::new)
+        .filter(|address| allowed.allows_net_addr(address.net_addr()))
         .filter(|address| {
             address
                 .net_addr()
@@ -1492,7 +1658,7 @@ async fn connect_target(
             proxy: proxy_addr,
             host,
             port,
-        } => connect_socks5(*proxy_addr, Socks5Target::Domain(host, port.get()), true).await,
+        } => connect_socks5(*proxy_addr, Socks5Target::Domain(&host.0, port.get()), true).await,
     }
 }
 
@@ -1580,14 +1746,23 @@ pub async fn connect_socks5(
     target: Socks5Target<'_>,
     randomize_credentials: bool,
 ) -> Result<tokio::net::TcpStream, ConnectError> {
+    connect_socks5_with_timeout(proxy, target, randomize_credentials, SOCKS5_CONNECT_TIMEOUT).await
+}
+
+async fn connect_socks5_with_timeout(
+    proxy: std::net::SocketAddr,
+    target: Socks5Target<'_>,
+    randomize_credentials: bool,
+    timeout: std::time::Duration,
+) -> Result<tokio::net::TcpStream, ConnectError> {
     match tokio::time::timeout(
-        CONNECT_TIMEOUT,
+        timeout,
         socks5_handshake(proxy, target, randomize_credentials),
     )
     .await
     {
         Ok(result) => result,
-        Err(_elapsed) => Err(ConnectError::Timeout),
+        Err(_elapsed) => Err(ConnectError::Socks5(Socks5Error::Timeout)),
     }
 }
 
@@ -1596,12 +1771,17 @@ async fn socks5_handshake(
     target: Socks5Target<'_>,
     randomize_credentials: bool,
 ) -> Result<tokio::net::TcpStream, ConnectError> {
-    if let Socks5Target::Domain(domain, _) = target
-        && (domain.is_empty() || domain.len() > SOCKS5_DOMAIN_LEN_MAX)
-    {
-        return Err(ConnectError::Socks5(Socks5Error::DomainTooLong(
-            domain.len(),
-        )));
+    assert!(proxy.port() != 0);
+    assert!(!proxy.ip().to_canonical().is_unspecified());
+    if let Socks5Target::Domain(domain, _) = target {
+        if domain.is_empty() {
+            return Err(ConnectError::Socks5(Socks5Error::EmptyDomain));
+        }
+        if domain.len() > SOCKS5_DOMAIN_LEN_MAX {
+            return Err(ConnectError::Socks5(Socks5Error::DomainTooLong(
+                domain.len(),
+            )));
+        }
     }
     let mut stream = tokio::net::TcpStream::connect(proxy)
         .await
@@ -1637,9 +1817,10 @@ async fn socks5_handshake(
             let (user, pass) = socks5_random_credentials().map_err(ConnectError::Io)?;
             let mut auth_req = [0u8; 3 + SOCKS5_CRED_BYTES * 4];
             auth_req[0] = SOCKS5_USERPASS_VERSION;
-            auth_req[1] = u8::try_from(user.len()).unwrap_or(u8::MAX);
+            auth_req[1] = u8::try_from(user.len()).expect("SOCKS5 username length fits in u8");
             auth_req[2..2 + user.len()].copy_from_slice(&user);
-            auth_req[2 + user.len()] = u8::try_from(pass.len()).unwrap_or(u8::MAX);
+            auth_req[2 + user.len()] =
+                u8::try_from(pass.len()).expect("SOCKS5 password length fits in u8");
             auth_req[3 + user.len()..3 + user.len() + pass.len()].copy_from_slice(&pass);
             stream
                 .write_all(&auth_req)
@@ -1655,39 +1836,42 @@ async fn socks5_handshake(
             }
         }
         other => {
-            let _ = SOCKS5_AUTH_NO_ACCEPTABLE;
             return Err(ConnectError::Socks5(Socks5Error::NoAcceptableAuth(other)));
         }
     }
 
-    let mut req = Vec::with_capacity(SOCKS5_CONNECT_REQ_MAX);
-    req.push(SOCKS5_VERSION);
-    req.push(SOCKS5_CMD_CONNECT);
-    req.push(0x00);
-    match target {
+    let mut req = [0u8; SOCKS5_CONNECT_REQ_MAX];
+    req[0] = SOCKS5_VERSION;
+    req[1] = SOCKS5_CMD_CONNECT;
+    req[2] = 0x00;
+    let req_len = match target {
         Socks5Target::Ipv4(v4, port) => {
-            req.push(SOCKS5_ATYP_IPV4);
-            req.extend_from_slice(&v4.octets());
-            req.extend_from_slice(&port.to_be_bytes());
+            req[3] = SOCKS5_ATYP_IPV4;
+            req[4..8].copy_from_slice(&v4.octets());
+            req[8..10].copy_from_slice(&port.to_be_bytes());
+            10
         }
         Socks5Target::Ipv6(v6, port) => {
-            req.push(SOCKS5_ATYP_IPV6);
-            req.extend_from_slice(&v6.octets());
-            req.extend_from_slice(&port.to_be_bytes());
+            req[3] = SOCKS5_ATYP_IPV6;
+            req[4..20].copy_from_slice(&v6.octets());
+            req[20..22].copy_from_slice(&port.to_be_bytes());
+            22
         }
         Socks5Target::Domain(domain, port) => {
-            let Ok(len) = u8::try_from(domain.len()) else {
-                return Err(ConnectError::Socks5(Socks5Error::DomainTooLong(
-                    domain.len(),
-                )));
-            };
-            req.push(SOCKS5_ATYP_DOMAIN);
-            req.push(len);
-            req.extend_from_slice(domain.as_bytes());
-            req.extend_from_slice(&port.to_be_bytes());
+            let len = u8::try_from(domain.len()).expect("validated SOCKS5 domain fits in u8");
+            let end = 5 + domain.len();
+            req[3] = SOCKS5_ATYP_DOMAIN;
+            req[4] = len;
+            req[5..end].copy_from_slice(domain.as_bytes());
+            req[end..end + 2].copy_from_slice(&port.to_be_bytes());
+            end + 2
         }
-    }
-    stream.write_all(&req).await.map_err(ConnectError::Io)?;
+    };
+    assert!(req_len <= req.len());
+    stream
+        .write_all(&req[..req_len])
+        .await
+        .map_err(ConnectError::Io)?;
 
     let mut reply_head = [0u8; 4];
     stream
@@ -2153,7 +2337,7 @@ pub(crate) enum OwnerToConn {
 #[derive(Debug)]
 pub(crate) enum ConnToOwner {
     V2Fallback {
-        address: NetSocketAddr,
+        address: RemoteAddr,
     },
     DialAttempt {
         destination: Destination,
@@ -2166,7 +2350,7 @@ pub(crate) enum ConnToOwner {
     Connected {
         peer_id: crate::peer_manager::PeerId,
         destination: Destination,
-        address: NetSocketAddr,
+        address: RemoteAddr,
         role: crate::peer_manager::PeerRole,
         version: crate::protocol::Version,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
@@ -2205,6 +2389,10 @@ pub(crate) enum ConnToOwner {
     },
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection task needs peer metadata, network, transport, proxy config, owner channels, and receive byte budget"
+)]
 pub(crate) fn spawn_connection(
     peer_id: crate::peer_manager::PeerId,
     destination: Destination,
@@ -2236,10 +2424,13 @@ pub(crate) fn spawn_connection(
 pub(crate) fn spawn_seed_lookup(
     seed: &'static str,
     port: std::num::NonZeroU16,
+    allowed: AllowedNetworks,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let result = lookup_seed(seed, port, None).await;
+        let result = lookup_seed_addresses(&Seed(seed), port, allowed, None)
+            .await
+            .map(Addresses::into_vec);
         let _ = to_owner
             .send(ConnToOwner::SeedLookup { seed, port, result })
             .await;
@@ -2441,7 +2632,7 @@ async fn connect_plan_for_task(
     plan: &DialPlan,
     proxy: ProxyConfig,
     to_owner: &tokio::sync::mpsc::Sender<ConnToOwner>,
-) -> Result<(DialTarget, NetSocketAddr, tokio::net::TcpStream), HandshakeError> {
+) -> Result<(DialTarget, tokio::net::TcpStream), HandshakeError> {
     match plan {
         DialPlan::Addresses(addresses) => {
             let Addresses { before, last } = addresses;
@@ -2450,7 +2641,7 @@ async fn connect_plan_for_task(
             let mut throttle = DialProgressThrottle::default();
             for (index, &address) in before.iter().enumerate() {
                 match connect_with_proxy(address, proxy).await {
-                    Ok(stream) => return Ok((DialTarget::Address(address), address.0, stream)),
+                    Ok(stream) => return Ok((DialTarget::Address(address), stream)),
                     Err(error) => {
                         if throttle.should_emit(tokio::time::Instant::now()) {
                             let _ = to_owner.try_send(ConnToOwner::DialAttempt {
@@ -2466,9 +2657,9 @@ async fn connect_plan_for_task(
                 }
             }
             match connect_with_proxy(*last, proxy).await {
-                Ok(stream) => Ok((DialTarget::Address(*last), last.0, stream)),
+                Ok(stream) => Ok((DialTarget::Address(*last), stream)),
                 Err(error) => Err(HandshakeError::Connect {
-                    address: last.0,
+                    address: RemoteAddr::Socket(last.0),
                     addresses_count,
                     error,
                 }),
@@ -2479,19 +2670,18 @@ async fn connect_plan_for_task(
             host,
             port,
         } => {
-            let reported = NetSocketAddr::from_socket_addr(*proxy_addr);
-            match connect_socks5(*proxy_addr, Socks5Target::Domain(host, port.get()), true).await {
+            match connect_socks5(*proxy_addr, Socks5Target::Domain(&host.0, port.get()), true).await
+            {
                 Ok(stream) => Ok((
                     DialTarget::Socks5Domain {
                         proxy: *proxy_addr,
                         host: host.clone(),
                         port: *port,
                     },
-                    reported,
                     stream,
                 )),
                 Err(error) => Err(HandshakeError::Connect {
-                    address: reported,
+                    address: RemoteAddr::domain(host, *port),
                     addresses_count: 1,
                     error,
                 }),
@@ -2502,11 +2692,10 @@ async fn connect_plan_for_task(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "connection handshake needs dial target, address, stream, transport choice, proxy config, network, and traffic logs"
+    reason = "connection handshake needs dial target, stream, transport choice, proxy config, network, and traffic logs"
 )]
 async fn run_connection_handshake(
-    target: DialTarget,
-    address: NetSocketAddr,
+    target: &DialTarget,
     stream: tokio::net::TcpStream,
     try_v2: bool,
     proxy: ProxyConfig,
@@ -2519,7 +2708,6 @@ async fn run_connection_handshake(
         HANDSHAKE_TIMEOUT,
         exchange_handshake(
             target,
-            address,
             stream,
             try_v2,
             proxy,
@@ -2535,11 +2723,10 @@ async fn run_connection_handshake(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "handshake exchange needs dial target, address, stream, transport and proxy config, network, fallback flag, and traffic logs"
+    reason = "handshake exchange needs dial target, stream, transport and proxy config, network, fallback flag, and traffic logs"
 )]
 async fn exchange_handshake(
-    target: DialTarget,
-    address: NetSocketAddr,
+    target: &DialTarget,
     stream: tokio::net::TcpStream,
     try_v2: bool,
     proxy: ProxyConfig,
@@ -2548,14 +2735,15 @@ async fn exchange_handshake(
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
 ) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
+    let address = target.remote_addr();
     let mut socket = if try_v2 {
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
             V2Attempt::FallbackV1 => {
                 *v2_fallback = true;
-                let v1_stream = connect_target(&target, proxy).await.map_err(|error| {
+                let v1_stream = connect_target(target, proxy).await.map_err(|error| {
                     HandshakeError::Connect {
-                        address,
+                        address: address.clone(),
                         addresses_count: 1,
                         error,
                     }
@@ -2652,7 +2840,7 @@ async fn run_connection(
             return;
         }
     };
-    let (target, address, stream) =
+    let (target, stream) =
         match connect_plan_for_task(&destination, role, &plan, proxy, &to_owner).await {
             Ok(connected) => connected,
             Err(error) => {
@@ -2669,13 +2857,13 @@ async fn run_connection(
                 return;
             }
         };
+    let address = target.remote_addr();
     let try_v2 = crate::transport::should_try_v2(transport, None);
     let mut v2_fallback = false;
     let mut handshake_sent = Vec::new();
     let mut handshake_received = Vec::new();
     let exchanged = run_connection_handshake(
-        target,
-        address,
+        &target,
         stream,
         try_v2,
         proxy,
@@ -2688,7 +2876,9 @@ async fn run_connection(
     if v2_fallback {
         assert!(try_v2);
         if to_owner
-            .send(ConnToOwner::V2Fallback { address })
+            .send(ConnToOwner::V2Fallback {
+                address: address.clone(),
+            })
             .await
             .is_err()
         {
@@ -3068,10 +3258,9 @@ mod tests {
             let mut v2_fallback = false;
             let mut sent = Vec::new();
             let mut received = Vec::new();
-            let target = super::PeerAddress::new(peer).unwrap();
+            let target = super::DialTarget::Address(super::PeerAddress::new(peer).unwrap());
             let handshake = super::run_connection_handshake(
-                super::DialTarget::Address(target),
-                target.net_socket_addr(),
+                &target,
                 stream,
                 try_v2,
                 super::ProxyConfig::default(),
@@ -3299,7 +3488,7 @@ mod tests {
         for addresses in [[refused, listening], [listening, refused]] {
             let (to_owner, _rx) = tokio::sync::mpsc::channel(8);
             let plan = super::DialPlan::Addresses(dial(&addresses));
-            let (_target, address, _stream) = block_on(super::connect_plan_for_task(
+            let (target, _stream) = block_on(super::connect_plan_for_task(
                 &destination(listening),
                 crate::peer_manager::PeerRole::Manual,
                 &plan,
@@ -3307,7 +3496,7 @@ mod tests {
                 &to_owner,
             ))
             .unwrap();
-            assert_eq!(address, listening, "{addresses:?}");
+            assert_eq!(target.remote_addr(), listening, "{addresses:?}");
         }
     }
 
@@ -3392,7 +3581,7 @@ mod tests {
     #[test]
     fn seed_order_keeps_at_most_the_seed_count_max_of_the_routable_answers() {
         let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
-        let result = super::seed_order([loopback], None);
+        let result = super::seed_order([loopback], super::AllowedNetworks::ALL, None);
         assert!(
             matches!(result, Err(super::LookupError::Empty)),
             "{result:?}"
@@ -3401,7 +3590,11 @@ mod tests {
         let answers: Vec<std::net::SocketAddr> = (1..=super::SEED_ADDRESSES_COUNT_MAX + 1)
             .map(|port| std::net::SocketAddr::from(([1, 1, 1, 1], u16::try_from(port).unwrap())))
             .collect();
-        let kept = super::seed_order([loopback].into_iter().chain(answers.iter().copied()), None);
+        let kept = super::seed_order(
+            [loopback].into_iter().chain(answers.iter().copied()),
+            super::AllowedNetworks::ALL,
+            None,
+        );
         let mut kept = dialed(kept.unwrap());
         kept.sort_unstable_by_key(|address| address.0);
         assert_eq!(
@@ -3419,7 +3612,12 @@ mod tests {
             dropped.ip(),
             Some(crate::misbehavior::Violation::InvalidHeader),
         );
-        let addresses = super::seed_order([kept, dropped], Some(&discouraged)).unwrap();
+        let addresses = super::seed_order(
+            [kept, dropped],
+            super::AllowedNetworks::ALL,
+            Some(&discouraged),
+        )
+        .unwrap();
         assert_eq!(dialed(addresses), peer_addresses(&[kept]));
         let addresses = super::name_order([kept, dropped], Some(&discouraged)).unwrap();
         assert_eq!(dialed(addresses), peer_addresses(&[kept]));
@@ -3446,7 +3644,7 @@ mod tests {
             };
             assert_eq!(resolved.last, peer);
         }
-        let result = super::seed_order([dropped], Some(&discouraged));
+        let result = super::seed_order([dropped], super::AllowedNetworks::ALL, Some(&discouraged));
         assert!(
             matches!(result, Err(super::LookupError::Empty)),
             "{result:?}"
@@ -4340,40 +4538,58 @@ mod tests {
 
         let seed = super::Seed("seed.example.");
         let mut queried = Vec::new();
-        let ok = block_on(super::lookup_seed_with(&seed, port, None, |host, _| {
-            queried.push(host.clone());
-            async move {
-                if host == "x9.seed.example." {
-                    Ok(vec![addr1])
-                } else {
-                    Ok(vec![addr2])
+        let ok = block_on(super::lookup_seed_with(
+            &seed,
+            port,
+            super::AllowedNetworks::ALL,
+            None,
+            |host, _| {
+                queried.push(host.clone());
+                async move {
+                    if host == "x9.seed.example." {
+                        Ok(vec![addr1])
+                    } else {
+                        Ok(vec![addr2])
+                    }
                 }
-            }
-        }))
+            },
+        ))
         .unwrap();
         assert_eq!(queried, vec!["x9.seed.example."]);
         assert_eq!(ok.into_vec(), vec![p1]);
 
         let mut queried_fallback = Vec::new();
-        let fallback = block_on(super::lookup_seed_with(&seed, port, None, |host, _| {
-            queried_fallback.push(host.clone());
-            async move {
-                if host == "x9.seed.example." {
-                    Err(super::LookupError::Empty)
-                } else {
-                    Ok(vec![addr2])
+        let fallback = block_on(super::lookup_seed_with(
+            &seed,
+            port,
+            super::AllowedNetworks::ALL,
+            None,
+            |host, _| {
+                queried_fallback.push(host.clone());
+                async move {
+                    if host == "x9.seed.example." {
+                        Err(super::LookupError::Empty)
+                    } else {
+                        Ok(vec![addr2])
+                    }
                 }
-            }
-        }))
+            },
+        ))
         .unwrap();
         assert_eq!(queried_fallback, vec!["x9.seed.example.", "seed.example."]);
         assert_eq!(fallback.into_vec(), vec![p2]);
 
         let mut queried_timeout = Vec::new();
-        let timed_out = block_on(super::lookup_seed_with(&seed, port, None, |host, _| {
-            queried_timeout.push(host.clone());
-            async move { Err::<Vec<std::net::SocketAddr>, _>(super::LookupError::Timeout { host }) }
-        }));
+        let timed_out = block_on(super::lookup_seed_with(
+            &seed,
+            port,
+            super::AllowedNetworks::ALL,
+            None,
+            |host, _| {
+                queried_timeout.push(host.clone());
+                async move { Err::<Vec<std::net::SocketAddr>, _>(super::LookupError::Timeout { host }) }
+            },
+        ));
         assert_eq!(queried_timeout, vec!["x9.seed.example."]);
         assert!(matches!(timed_out, Err(super::LookupError::Timeout { .. })));
 
@@ -4490,7 +4706,7 @@ mod tests {
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             let plan = super::DialPlan::Addresses(addresses);
-            let (_target, connected_addr, _stream) = super::connect_plan_for_task(
+            let (target, _stream) = super::connect_plan_for_task(
                 &dest,
                 crate::peer_manager::PeerRole::Manual,
                 &plan,
@@ -4499,7 +4715,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(connected_addr, open_addr);
+            assert_eq!(target.remote_addr(), open_addr);
             match rx.try_recv().unwrap() {
                 super::ConnToOwner::DialAttempt {
                     role,
@@ -5514,7 +5730,7 @@ mod tests {
                     .unwrap_err();
             assert!(matches!(
                 empty_err,
-                super::ConnectError::Socks5(super::Socks5Error::DomainTooLong(0))
+                super::ConnectError::Socks5(super::Socks5Error::EmptyDomain)
             ));
 
             let oversized_domain = "a".repeat(super::SOCKS5_DOMAIN_LEN_MAX + 1);
@@ -5635,9 +5851,19 @@ mod tests {
                 .contains("0x09")
         );
         assert!(
+            super::Socks5Error::EmptyDomain
+                .to_string()
+                .contains("empty")
+        );
+        assert!(
             super::Socks5Error::DomainTooLong(256)
                 .to_string()
                 .contains("256")
+        );
+        assert!(
+            super::Socks5Error::Timeout
+                .to_string()
+                .contains(&super::SOCKS5_CONNECT_TIMEOUT.as_secs().to_string())
         );
         assert!(super::ConnectError::NoProxy.to_string().contains("SOCKS5"));
         assert!(
@@ -5645,5 +5871,162 @@ mod tests {
                 .to_string()
                 .contains("disabled")
         );
+    }
+
+    #[test]
+    fn tor_v3_utf8_boundaries_socks5_timeout_seed_onlynet_and_remote_addr_domain() {
+        let utf8_62_straddling_56 = format!("{}éonion", "a".repeat(55));
+        assert_eq!(utf8_62_straddling_56.len(), super::TORV3_HOST_LEN);
+        assert_eq!(super::decode_tor_v3_host(&utf8_62_straddling_56), None);
+        assert!(!super::is_onion_host("aaa€€a"));
+        assert!(super::is_onion_host("é.onion"));
+
+        let port = std::num::NonZeroU16::new(8333).unwrap();
+        let name = super::Name::new("Node.Example.COM.").unwrap();
+        let domain = super::RemoteAddr::domain(&name, port);
+        assert_eq!(domain.to_string(), "node.example.com:8333");
+        assert_eq!(domain.net_socket_addr(), None);
+        assert_eq!(domain.socket_addr(), None);
+        assert_eq!(
+            domain.source_net_addr(),
+            super::NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(domain.as_ref().to_string(), "node.example.com:8333");
+        assert_eq!(domain.as_ref().to_owned_addr(), domain);
+        let raw_domain = super::RemoteAddr::Domain {
+            host: String::from("Node.Example.COM."),
+            port,
+        };
+        assert_eq!(raw_domain.canonical(), domain);
+
+        let sock = std::net::SocketAddr::from(([198, 51, 100, 9], 8333));
+        let net_sock = super::NetSocketAddr::from(sock);
+        let remote_sock = super::RemoteAddr::from(sock);
+        assert_eq!(remote_sock, sock);
+        assert_eq!(remote_sock, net_sock);
+        assert_ne!(domain, sock);
+        assert_ne!(domain, net_sock);
+        assert_eq!(remote_sock.net_socket_addr(), Some(net_sock));
+        assert_eq!(remote_sock.socket_addr(), Some(sock));
+        assert_eq!(remote_sock.source_net_addr(), net_sock.addr());
+        assert_eq!(remote_sock.to_string(), "198.51.100.9:8333");
+        assert_eq!(remote_sock.as_ref().to_string(), "198.51.100.9:8333");
+        assert_eq!(remote_sock.as_ref().to_owned_addr(), remote_sock);
+        assert_eq!(
+            super::RemoteAddrRef::from(net_sock).to_owned_addr(),
+            remote_sock
+        );
+        assert_eq!(
+            super::RemoteAddrRef::from(sock).to_owned_addr(),
+            remote_sock
+        );
+
+        let (_machine, outbound) =
+            crate::net_processing::HandshakeMachine::begin(domain.clone(), 1_700_000_000, 42);
+        let crate::net_processing::HandshakeOutbound::Version(payload) = outbound else {
+            panic!("expected Version outbound");
+        };
+        let decoded_version =
+            <crate::protocol::Version as crate::serialize::Decode>::decode(&mut payload.as_slice())
+                .unwrap();
+        assert_eq!(
+            decoded_version.addr_recv,
+            crate::protocol::Address::new(
+                crate::protocol::ServiceFlags::NONE,
+                std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+            )
+        );
+
+        let mut seed_answers: Vec<std::net::SocketAddr> = (1_u16..=40)
+            .map(|p| std::net::SocketAddr::from(([1, 1, 1, 1], p)))
+            .collect();
+        let v6_a = std::net::SocketAddr::new("2606:4700:4700::1111".parse().unwrap(), 8333);
+        let v6_b = std::net::SocketAddr::new("2606:4700:4700::1001".parse().unwrap(), 8333);
+        seed_answers.push(v6_a);
+        seed_answers.push(v6_b);
+        let only_v6 = super::AllowedNetworks {
+            ipv4: false,
+            ipv6: true,
+            onion: false,
+        };
+        let filtered = super::seed_order(seed_answers, only_v6, None).unwrap();
+        let mut kept = dialed(filtered);
+        kept.sort_unstable_by_key(|address| address.0);
+        assert_eq!(kept, peer_addresses(&[v6_b, v6_a]));
+
+        let onion_only_cfg = super::ProxyConfig {
+            proxy: None,
+            onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
+            onlynet: super::AllowedNetworks {
+                ipv4: false,
+                ipv6: false,
+                onion: true,
+            },
+        };
+        let name_dest = super::Destination::Name {
+            name: name.clone(),
+            port,
+        };
+        let rejected = block_on(super::resolve_dial_plan(&name_dest, onion_only_cfg, None));
+        assert!(matches!(
+            rejected,
+            Err(super::HandshakeError::Connect {
+                ref address,
+                error: super::ConnectError::NetworkDisabled,
+                ..
+            }) if *address == domain
+        ));
+
+        let closed_proxy = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let proxy_plan = super::DialPlan::Socks5Domain {
+            proxy: closed_proxy,
+            host: name.clone(),
+            port,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let connect_err = block_on(super::connect_plan_for_task(
+            &name_dest,
+            crate::peer_manager::PeerRole::Manual,
+            &proxy_plan,
+            super::ProxyConfig {
+                proxy: Some(closed_proxy),
+                onion: None,
+                onlynet: super::AllowedNetworks::ALL,
+            },
+            &tx,
+        ));
+        assert!(matches!(
+            connect_err,
+            Err(super::HandshakeError::Connect {
+                ref address,
+                error: super::ConnectError::Io(_),
+                ..
+            }) if *address == domain
+        ));
+
+        let silent_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_addr = silent_proxy.local_addr().unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let (_stream, _) = silent_proxy.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let timeout_err = block_on(async {
+            super::connect_socks5_with_timeout(
+                silent_addr,
+                super::Socks5Target::Domain("node.example.invalid", 8333),
+                true,
+                std::time::Duration::from_millis(25),
+            )
+            .await
+            .unwrap_err()
+        });
+        accept_thread.join().unwrap();
+        assert!(matches!(
+            timeout_err,
+            super::ConnectError::Socks5(super::Socks5Error::Timeout)
+        ));
     }
 }

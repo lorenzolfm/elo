@@ -49,29 +49,29 @@ pub enum Event<'a> {
         failure: Option<crate::net::DialAttempt<'a>>,
     },
     Version {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         role: crate::peer_manager::PeerRole,
         asn: Option<std::num::NonZeroU32>,
         version: &'a crate::protocol::Version,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
     },
     V2Fallback {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
     },
     Sync {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         progress: crate::net::SyncProgress,
     },
     Tip {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         tip: &'a crate::chain::Tip,
     },
     Block {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         block: &'a crate::utxo::ConnectedBlock,
     },
     Stall {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         stall: crate::net::StallWarning,
     },
     StaleTip {
@@ -97,7 +97,7 @@ pub enum Event<'a> {
     },
     Migrate(crate::storage::MigrationEvent),
     ProofFailed {
-        peer: crate::net::NetSocketAddr,
+        peer: crate::net::RemoteAddrRef<'a>,
         height: u32,
         hash: bitcoin_hashes::sha256d::Hash,
         reason: &'a dyn std::fmt::Display,

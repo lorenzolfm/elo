@@ -31,7 +31,10 @@ impl NetGroup {
             NetGroup::Ipv4Prefix16([a, b]) => [GROUP_TAG_IPV4, a, b, 0, 0],
             NetGroup::Ipv6Prefix32([a, b, c, d]) => [GROUP_TAG_IPV6, a, b, c, d],
             NetGroup::Local => [GROUP_TAG_LOCAL, 0, 0, 0, 0],
-            NetGroup::TorV3(prefix) => [GROUP_TAG_TORV3, prefix, 0, 0, 0],
+            NetGroup::TorV3(prefix) => {
+                assert!(prefix < 16);
+                [GROUP_TAG_TORV3, prefix, 0, 0, 0]
+            }
         }
     }
 
@@ -53,7 +56,11 @@ pub trait GroupMapper {
         match addr {
             crate::net::NetAddr::V4(v4) => self.group(std::net::IpAddr::V4(v4)),
             crate::net::NetAddr::V6(v6) => self.group(std::net::IpAddr::V6(v6)),
-            crate::net::NetAddr::TorV3(pubkey) => NetGroup::TorV3(pubkey[0] >> 4),
+            crate::net::NetAddr::TorV3(pubkey) => {
+                let nibble = pubkey[0] >> 4;
+                assert!(nibble < 16);
+                NetGroup::TorV3(nibble)
+            }
         }
     }
 }

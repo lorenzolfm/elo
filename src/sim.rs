@@ -8227,7 +8227,7 @@ mod tests {
             !sim.manager()
                 .inner()
                 .peers()
-                .any(|peer| peer.addr() == honest_live)
+                .any(|peer| *peer.addr() == honest_live)
         );
 
         let live_online_at = warmup_at.saturating_add(super::SimDuration::from_secs(10));
@@ -8443,7 +8443,10 @@ mod tests {
             recovered_anchors: 0,
         };
         for peer in pm.peers() {
-            let attacker = peer.addr().ip().is_some_and(is_eclipse_attacker_ip);
+            let attacker = peer
+                .addr()
+                .socket_addr()
+                .is_some_and(|sock| is_eclipse_attacker_ip(sock.ip()));
             match peer.role() {
                 super::PeerRole::OutboundFull => {
                     if attacker {
@@ -8458,7 +8461,11 @@ mod tests {
                     } else {
                         share.honest_block_relay += 1;
                     }
-                    if pre_restart_anchors.contains(&peer.addr()) {
+                    if peer
+                        .addr()
+                        .net_socket_addr()
+                        .is_some_and(|sock| pre_restart_anchors.contains(&sock))
+                    {
                         share.recovered_anchors += 1;
                     }
                 }

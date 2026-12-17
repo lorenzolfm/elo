@@ -378,7 +378,7 @@ impl std::fmt::Display for DisconnectReason {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum PeerEvent<'a> {
     Connected {
         peer: PeerId,
@@ -388,7 +388,7 @@ pub enum PeerEvent<'a> {
     },
     ConnectedNamedManual {
         peer: PeerId,
-        addr: crate::net::NetSocketAddr,
+        addr: crate::net::RemoteAddr,
         now_secs: u64,
     },
     DialFailed {
@@ -465,10 +465,10 @@ pub struct NewAddr {
     pub time_penalty_secs: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectedPeer {
     peer: PeerId,
-    addr: crate::net::NetSocketAddr,
+    addr: crate::net::RemoteAddr,
     group: crate::netgroup::NetGroup,
     role: ActiveRole,
     connected_at_secs: u64,
@@ -478,39 +478,39 @@ pub struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
-    pub const fn peer(self) -> PeerId {
+    pub const fn peer(&self) -> PeerId {
         self.peer
     }
 
-    pub const fn addr(self) -> crate::net::NetSocketAddr {
-        self.addr
+    pub fn addr(&self) -> &crate::net::RemoteAddr {
+        &self.addr
     }
 
-    pub const fn group(self) -> crate::netgroup::NetGroup {
+    pub const fn group(&self) -> crate::netgroup::NetGroup {
         self.group
     }
 
-    pub const fn role(self) -> PeerRole {
+    pub const fn role(&self) -> PeerRole {
         self.role.to_peer_role()
     }
 
-    pub(crate) const fn active_role(self) -> ActiveRole {
+    pub(crate) const fn active_role(&self) -> ActiveRole {
         self.role
     }
 
-    pub const fn connected_at_secs(self) -> u64 {
+    pub const fn connected_at_secs(&self) -> u64 {
         self.connected_at_secs
     }
 
-    pub const fn last_block_at_secs(self) -> Option<u64> {
+    pub const fn last_block_at_secs(&self) -> Option<u64> {
         self.last_block_at_secs
     }
 
-    pub const fn addr_accepted(self) -> u64 {
+    pub const fn addr_accepted(&self) -> u64 {
         self.addr_accepted
     }
 
-    pub const fn addr_rate_limited(self) -> u64 {
+    pub const fn addr_rate_limited(&self) -> u64 {
         self.addr_rate_limited
     }
 }
@@ -532,9 +532,9 @@ impl AddrRelay {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ActivePeer {
-    addr: crate::net::NetSocketAddr,
+    addr: crate::net::RemoteAddr,
     group: crate::netgroup::NetGroup,
     role: ActiveRole,
     connected_at_secs: u64,
@@ -710,7 +710,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return Some(selected.addr);
         }
         for _ in 0..SELECT_ATTEMPTS_MAX {
-            let selected = self.addrman.select(true, now_secs, rng)?;
+            let selected = self
+                .addrman
+                .select_reachable(self.proxy, true, now_secs, rng)?;
             if self.is_feeler_candidate_eligible(selected.addr) {
                 return Some(selected.addr);
             }
@@ -767,12 +769,21 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         count
     }
 
+    pub fn reachable_addr_count(&self) -> usize {
+        self.addrman.reachable_len(self.proxy)
+    }
+
     pub fn block_relay_only_addrs(&self) -> Vec<crate::net::NetSocketAddr> {
         let addrs: Vec<crate::net::NetSocketAddr> = self
             .peers
             .values()
             .filter(|active| active.role == ActiveRole::Automatic(AutomaticRole::BlockRelayOnly))
-            .map(|active| active.addr)
+            .map(|active| {
+                active
+                    .addr
+                    .net_socket_addr()
+                    .expect("block-relay-only peer has concrete socket address")
+            })
             .collect();
         assert!(addrs.len() <= BLOCK_RELAY_ONLY_MAX);
         addrs
@@ -994,7 +1005,13 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     }
 
     fn is_addr_connected(&self, addr: crate::net::NetSocketAddr) -> bool {
-        self.peers.values().any(|active| active.addr == addr)
+        self.peers
+            .values()
+            .any(|active| active.addr.net_socket_addr() == Some(addr))
+    }
+
+    fn is_remote_connected(&self, addr: &crate::net::RemoteAddr) -> bool {
+        self.peers.values().any(|active| active.addr == *addr)
     }
 
     fn is_automatic_group_connected(&self, group: crate::netgroup::NetGroup) -> bool {
@@ -1061,7 +1078,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     fn to_connected_peer(peer: PeerId, active: &ActivePeer) -> ConnectedPeer {
         ConnectedPeer {
             peer,
-            addr: active.addr,
+            addr: active.addr.clone(),
             group: active.group,
             role: active.role,
             connected_at_secs: active.connected_at_secs,
@@ -1258,7 +1275,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let previous = self.peers.insert(
             peer,
             ActivePeer {
-                addr: canonical,
+                addr: crate::net::RemoteAddr::Socket(canonical),
                 group,
                 role: active_role,
                 connected_at_secs: now_secs,
@@ -1289,13 +1306,19 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     fn on_connected_named_manual(
         &mut self,
         peer: PeerId,
-        addr: crate::net::NetSocketAddr,
+        addr: crate::net::RemoteAddr,
         now_secs: u64,
         actions: &mut Vec<PeerAction>,
     ) {
         assert!(!self.peers.contains_key(&peer));
-        let canonical = canonical_socket(addr);
-        if crate::net::PeerAddress::from_net_socket(canonical).is_none() {
+        let canonical = addr.canonical();
+        let valid = match &canonical {
+            crate::net::RemoteAddr::Socket(sock) => {
+                crate::net::PeerAddress::from_net_socket(*sock).is_some()
+            }
+            crate::net::RemoteAddr::Domain { host, .. } => !host.is_empty(),
+        };
+        if !valid {
             actions.push(PeerAction::Disconnect {
                 peer,
                 reason: DisconnectReason::InvalidAddress,
@@ -1309,7 +1332,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             });
             return;
         }
-        if self.is_addr_connected(canonical) || self.is_manual_addr(canonical) {
+        if self.is_remote_connected(&canonical)
+            || canonical
+                .net_socket_addr()
+                .is_some_and(|sock| self.is_manual_addr(sock))
+        {
             actions.push(PeerAction::Disconnect {
                 peer,
                 reason: DisconnectReason::DuplicateAddress,
@@ -1323,8 +1350,13 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             });
             return;
         }
-        let _ = self.pending_dials.remove(&canonical);
-        let group = self.addrman.group_net(canonical.addr());
+        let group = match canonical.net_socket_addr() {
+            Some(sock) => {
+                let _ = self.pending_dials.remove(&sock);
+                self.addrman.group_net(sock.addr())
+            }
+            None => crate::netgroup::NetGroup::Local,
+        };
         let relays_addresses = self.peer_relays_addresses(ActiveRole::NamedManual);
         let addr_relay = relays_addresses.then(|| AddrRelay::new(now_secs));
         let previous = self.peers.insert(
@@ -1385,10 +1417,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             Ok(pair) => pair,
             Err(error) => {
                 if active.role.is_automatic_outbound() {
-                    self.discouraged.punish(
-                        active.addr.addr(),
-                        crate::misbehavior::Violation::of_addr(error),
-                    );
+                    let sock = active
+                        .addr
+                        .net_socket_addr()
+                        .expect("automatic peer has concrete socket address");
+                    self.discouraged
+                        .punish(sock.addr(), crate::misbehavior::Violation::of_addr(error));
                 }
                 let removed = self.remove_peer(peer);
                 assert!(removed.is_some());
@@ -1411,7 +1445,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .rate_limited
             .checked_add(rate_limited)
             .expect("rate limited address count overflow");
-        let source = active.addr.addr();
+        let source = active.addr.source_net_addr();
         for &entry in received.accepted() {
             let last_seen = crate::addrman::sanitize_addr_time(entry.time, now_secs);
             self.addrman.add(
@@ -1536,7 +1570,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .expect("selected victim peer is connected");
         assert_eq!(self.slot_counts().full_outbound, self.full_slots_limit());
         assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
-        self.addrman.connected(active.addr, now_secs);
+        let sock = active
+            .addr
+            .net_socket_addr()
+            .expect("evicted full outbound peer has concrete socket address");
+        self.addrman.connected(sock, now_secs);
         actions.push(PeerAction::Disconnect {
             peer: victim,
             reason: DisconnectReason::ExtraOutboundEvicted,
@@ -1553,7 +1591,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return;
         };
         if active.role.is_automatic_outbound() {
-            self.discouraged.punish(active.addr.addr(), Some(violation));
+            let sock = active
+                .addr
+                .net_socket_addr()
+                .expect("automatic peer has concrete socket address");
+            self.discouraged.punish(sock.addr(), Some(violation));
         }
         actions.push(PeerAction::Disconnect {
             peer,
@@ -1566,7 +1608,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return;
         };
         if active.role.is_automatic_outbound() {
-            self.addrman.connected(active.addr, now_secs);
+            let sock = active
+                .addr
+                .net_socket_addr()
+                .expect("automatic peer has concrete socket address");
+            self.addrman.connected(sock, now_secs);
         }
     }
 
@@ -1689,7 +1735,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         rng: &mut impl crate::addrman::AddrRng,
     ) -> Option<crate::net::NetSocketAddr> {
         for _ in 0..SELECT_ATTEMPTS_MAX {
-            let selected = self.addrman.select(false, now_secs, rng)?;
+            let selected = self
+                .addrman
+                .select_reachable(self.proxy, false, now_secs, rng)?;
             if self.is_automatic_candidate_eligible(selected.addr) {
                 return Some(canonical_socket(selected.addr));
             }
@@ -1792,21 +1840,48 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             assert_eq!(self.stale_tip.extra, ExtraOutboundState::Idle);
         }
 
-        let mut seen_addrs = std::collections::BTreeSet::new();
+        let mut seen_addrs: std::collections::BTreeSet<crate::net::RemoteAddr> =
+            std::collections::BTreeSet::new();
         let mut seen_auto_groups = std::collections::BTreeSet::new();
         for active in self.peers.values() {
-            assert_eq!(active.addr, canonical_socket(active.addr));
-            assert_eq!(active.group, self.addrman.group_net(active.addr.addr()));
-            assert!(seen_addrs.insert(active.addr));
+            assert_eq!(active.addr, active.addr.canonical());
+            match &active.addr {
+                crate::net::RemoteAddr::Socket(sock) => {
+                    assert_eq!(active.group, self.addrman.group_net(sock.addr()));
+                }
+                crate::net::RemoteAddr::Domain { host, .. } => {
+                    assert!(!host.is_empty());
+                    assert_eq!(active.role, ActiveRole::NamedManual);
+                    assert_eq!(active.group, crate::netgroup::NetGroup::Local);
+                }
+            }
+            assert!(seen_addrs.insert(active.addr.clone()));
             assert_eq!(
                 active.addr_relay.is_some(),
                 self.peer_relays_addresses(active.role)
             );
             match active.role {
-                ActiveRole::Manual => assert!(self.is_manual_addr(active.addr)),
-                ActiveRole::NamedManual => assert!(!self.is_manual_addr(active.addr)),
+                ActiveRole::Manual => {
+                    let sock = active
+                        .addr
+                        .net_socket_addr()
+                        .expect("static manual peer has concrete socket address");
+                    assert!(self.is_manual_addr(sock));
+                }
+                ActiveRole::NamedManual => {
+                    assert!(
+                        !active
+                            .addr
+                            .net_socket_addr()
+                            .is_some_and(|sock| self.is_manual_addr(sock))
+                    );
+                }
                 ActiveRole::Automatic(_) => {
-                    assert!(!self.is_manual_addr(active.addr));
+                    let sock = active
+                        .addr
+                        .net_socket_addr()
+                        .expect("automatic peer has concrete socket address");
+                    assert!(!self.is_manual_addr(sock));
                     assert!(seen_auto_groups.insert(active.group));
                 }
             }
@@ -1815,7 +1890,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         for (&addr, pending_dial) in &self.pending_dials {
             assert_eq!(addr, canonical_socket(addr));
             assert_eq!(pending_dial.group, self.addrman.group_net(addr.addr()));
-            assert!(seen_addrs.insert(addr));
+            assert!(seen_addrs.insert(crate::net::RemoteAddr::Socket(addr)));
             if pending_dial.role == ActiveRole::Manual {
                 assert!(self.is_manual_addr(addr));
             } else {
@@ -2212,7 +2287,7 @@ mod tests {
             assert_eq!(actions, expected_actions);
             let view = mgr.peer(peer).unwrap();
             assert_eq!(view.peer(), peer);
-            assert_eq!(view.addr(), addr);
+            assert_eq!(*view.addr(), addr);
             assert_eq!(view.group(), mgr.group(addr.addr()));
             assert_eq!(view.role(), role);
             assert_eq!(view.connected_at_secs(), 1_002);
@@ -3547,7 +3622,7 @@ mod tests {
         connect_mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(1),
-                addr: v4(0, 0, 0, 0, 8333),
+                addr: v4(0, 0, 0, 0, 8333).into(),
                 now_secs: 100,
             },
             &mut rng,
@@ -3564,7 +3639,7 @@ mod tests {
         connect_mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(1),
-                addr: named_addr,
+                addr: named_addr.into(),
                 now_secs: 100,
             },
             &mut rng,
@@ -3581,7 +3656,7 @@ mod tests {
         connect_mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(2),
-                addr: extra_addr,
+                addr: extra_addr.into(),
                 now_secs: 100,
             },
             &mut rng,
@@ -3635,7 +3710,7 @@ mod tests {
         mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(10),
-                addr: static_addr,
+                addr: static_addr.into(),
                 now_secs: 102,
             },
             &mut rng,
@@ -3653,7 +3728,7 @@ mod tests {
         mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(11),
-                addr: named_addr,
+                addr: named_addr.into(),
                 now_secs: 102,
             },
             &mut rng,
@@ -3685,7 +3760,7 @@ mod tests {
         no_named_mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(1),
-                addr: named_addr,
+                addr: named_addr.into(),
                 now_secs: 100,
             },
             &mut rng,
@@ -3806,7 +3881,7 @@ mod tests {
         mgr.handle(
             super::PeerEvent::ConnectedNamedManual {
                 peer: super::PeerId::new(1),
-                addr: named_addr,
+                addr: named_addr.into(),
                 now_secs: 100,
             },
             &mut rng,
@@ -3849,13 +3924,166 @@ mod tests {
     }
 
     #[test]
+    fn proxy_config_filters_automatic_and_feeler_selection_by_network() {
+        let mut rng = TestRng::new(777);
+        let now = 1_700_000_000_u64;
+        let tor_addr =
+            crate::net::NetSocketAddr::tor_v3([0x22_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+        let clear_addr = v4(45, 7, 0, 1, 8333);
+
+        let mut am_no_proxy = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        assert!(am_no_proxy.add(tor_addr, 1, now, tor_addr.addr(), 0, now, &mut rng));
+        let mut mgr_no_proxy =
+            super::PeerManager::new(super::PeerManagerConfig::default_automatic(), am_no_proxy);
+        let mut actions = Vec::new();
+        mgr_no_proxy.handle(
+            super::PeerEvent::Tick { now_secs: now },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr_no_proxy.select_feeler_addr(now, &mut rng), None);
+
+        let mut am_onion = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        for octet in 1_u8..=100 {
+            let clear = v4(46, octet, 0, 1, 8333);
+            assert!(am_onion.add(clear, 1, now, clear.addr(), 0, now, &mut rng));
+        }
+        assert!(am_onion.add(clear_addr, 1, now, clear_addr.addr(), 0, now, &mut rng));
+        assert!(am_onion.add(tor_addr, 1, now, tor_addr.addr(), 0, now, &mut rng));
+        let onion_proxy = crate::net::ProxyConfig {
+            proxy: None,
+            onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
+            onlynet: crate::net::AllowedNetworks {
+                ipv4: false,
+                ipv6: false,
+                onion: true,
+            },
+        };
+        let cfg_onion = super::PeerManagerConfig::default_automatic().with_proxy(onion_proxy);
+        let mut mgr_onion = super::PeerManager::new(cfg_onion, am_onion);
+        assert_eq!(mgr_onion.reachable_addr_count(), 1);
+        assert_eq!(mgr_onion.select_feeler_addr(now, &mut rng), Some(tor_addr));
+        actions.clear();
+        mgr_onion.handle(
+            super::PeerEvent::Tick { now_secs: now },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Dial {
+                addr: tor_addr,
+                role: super::PeerRole::OutboundFull,
+            }]
+        );
+
+        let port = std::num::NonZeroU16::new(8333).unwrap();
+        let domain_a =
+            crate::net::RemoteAddr::domain(&crate::net::Name::new("a.example.com").unwrap(), port);
+        let domain_a_upper = crate::net::RemoteAddr::Domain {
+            host: String::from("A.EXAMPLE.COM."),
+            port,
+        };
+        let domain_b =
+            crate::net::RemoteAddr::domain(&crate::net::Name::new("b.example.com").unwrap(), port);
+        let empty_domain = crate::net::RemoteAddr::Domain {
+            host: String::new(),
+            port,
+        };
+        let cfg_domains = super::PeerManagerConfig::new_with_named_manual(
+            super::PeerPolicy::connect_only(Vec::<crate::net::NetSocketAddr>::new()),
+            2,
+            10,
+        )
+        .unwrap();
+        let mut mgr_domains = super::PeerManager::new(
+            cfg_domains,
+            make_addrman(
+                crate::chainparams::Network::Mainnet,
+                crate::netgroup::NetGroupManager::disabled(),
+            ),
+        );
+        actions.clear();
+        mgr_domains.handle(
+            super::PeerEvent::ConnectedNamedManual {
+                peer: super::PeerId::new(1),
+                addr: empty_domain,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+                reason: super::DisconnectReason::InvalidAddress,
+            }]
+        );
+        actions.clear();
+        mgr_domains.handle(
+            super::PeerEvent::ConnectedNamedManual {
+                peer: super::PeerId::new(1),
+                addr: domain_a.clone(),
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        mgr_domains.handle(
+            super::PeerEvent::ConnectedNamedManual {
+                peer: super::PeerId::new(2),
+                addr: domain_b.clone(),
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr_domains.slot_counts().manual, 2);
+        assert_eq!(
+            mgr_domains.peer(super::PeerId::new(1)).unwrap().addr(),
+            &domain_a
+        );
+        assert_eq!(
+            mgr_domains.peer(super::PeerId::new(2)).unwrap().addr(),
+            &domain_b
+        );
+        mgr_domains.handle(
+            super::PeerEvent::ConnectedNamedManual {
+                peer: super::PeerId::new(3),
+                addr: domain_a_upper,
+                now_secs: now,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            vec![super::PeerAction::Disconnect {
+                peer: super::PeerId::new(3),
+                reason: super::DisconnectReason::DuplicateAddress,
+            }]
+        );
+    }
+
+    #[test]
     fn stale_tip_opens_one_extra_outbound_peer_and_evicts_least_recent_block_peer() {
         let mut rng = TestRng::new(1981);
         let mut addrman = make_addrman(
             crate::chainparams::Network::Mainnet,
             crate::netgroup::NetGroupManager::disabled(),
         );
-        let addrs: Vec<crate::net::NetSocketAddr> = (1_u8..=14).map(|i| v4(44, i, 0, 1, 8333)).collect();
+        let addrs: Vec<crate::net::NetSocketAddr> =
+            (1_u8..=14).map(|i| v4(44, i, 0, 1, 8333)).collect();
         seed_addrs(&mut addrman, &addrs, 10_000, &mut rng);
 
         let mut mgr =
@@ -4139,7 +4367,8 @@ mod tests {
             crate::chainparams::Network::Mainnet,
             crate::netgroup::NetGroupManager::disabled(),
         );
-        let addrs: Vec<crate::net::NetSocketAddr> = (1_u8..=8).map(|i| v4(55, i, 0, 1, 8333)).collect();
+        let addrs: Vec<crate::net::NetSocketAddr> =
+            (1_u8..=8).map(|i| v4(55, i, 0, 1, 8333)).collect();
         let manual_addr = v4(66, 1, 0, 1, 8333);
         seed_addrs(&mut addrman, &addrs, 20_000, &mut rng);
 
@@ -4147,7 +4376,7 @@ mod tests {
             super::PeerPolicy::Automatic {
                 full_slots: 2,
                 block_relay_slots: 1,
-                manual_peers: vec![manual_addr.into()],
+                manual_peers: vec![manual_addr],
                 anchors: Vec::new(),
             },
             super::DIAL_TIMEOUT_SECS_DEFAULT,
@@ -4492,7 +4721,8 @@ mod tests {
             crate::chainparams::Network::Mainnet,
             crate::netgroup::NetGroupManager::disabled(),
         );
-        let addrs: Vec<crate::net::NetSocketAddr> = (1_u8..=4).map(|i| v4(77, i, 0, 1, 8333)).collect();
+        let addrs: Vec<crate::net::NetSocketAddr> =
+            (1_u8..=4).map(|i| v4(77, i, 0, 1, 8333)).collect();
         seed_addrs(&mut addrman, &addrs, 30_000, &mut rng);
         let cfg = super::PeerManagerConfig::new(
             super::PeerPolicy::Automatic {
@@ -4600,7 +4830,8 @@ mod tests {
             crate::chainparams::Network::Mainnet,
             crate::netgroup::NetGroupManager::disabled(),
         );
-        let addrs: Vec<crate::net::NetSocketAddr> = (1_u8..=6).map(|i| v4(88, i, 0, 1, 8333)).collect();
+        let addrs: Vec<crate::net::NetSocketAddr> =
+            (1_u8..=6).map(|i| v4(88, i, 0, 1, 8333)).collect();
         seed_addrs(&mut addrman, &addrs, 40_000, &mut rng);
         let cfg = super::PeerManagerConfig::new(
             super::PeerPolicy::Automatic {
@@ -4710,7 +4941,8 @@ mod tests {
             crate::chainparams::Network::Mainnet,
             crate::netgroup::NetGroupManager::disabled(),
         );
-        let addrs: Vec<crate::net::NetSocketAddr> = (1_u8..=6).map(|i| v4(89, i, 0, 1, 8333)).collect();
+        let addrs: Vec<crate::net::NetSocketAddr> =
+            (1_u8..=6).map(|i| v4(89, i, 0, 1, 8333)).collect();
         seed_addrs(&mut addrman, &addrs, 50_000, &mut rng);
         let cfg = super::PeerManagerConfig::new(
             super::PeerPolicy::Automatic {
@@ -4892,7 +5124,8 @@ mod tests {
             crate::chainparams::Network::Mainnet,
             crate::netgroup::NetGroupManager::disabled(),
         );
-        let addrs: Vec<crate::net::NetSocketAddr> = (1_u8..=4).map(|i| v4(45, i, 0, 1, 8333)).collect();
+        let addrs: Vec<crate::net::NetSocketAddr> =
+            (1_u8..=4).map(|i| v4(45, i, 0, 1, 8333)).collect();
         seed_addrs(&mut addrman, &addrs, 10_000, &mut rng);
 
         let mut mgr = super::PeerManager::new(
@@ -5029,62 +5262,5 @@ mod tests {
             &mut actions,
         );
         assert!(!connect_only.is_stale_tip());
-    }
-
-    #[test]
-    fn proxy_config_filters_automatic_and_feeler_selection_by_network() {
-        let mut rng = TestRng::new(777);
-        let now = 1_700_000_000_u64;
-        let tor_addr =
-            crate::net::NetSocketAddr::tor_v3([0x22_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
-        let clear_addr = v4(45, 7, 0, 1, 8333);
-
-        let mut am_no_proxy = make_addrman(
-            crate::chainparams::Network::Mainnet,
-            crate::netgroup::NetGroupManager::disabled(),
-        );
-        assert!(am_no_proxy.add(tor_addr, 1, now, tor_addr.addr(), 0, now, &mut rng));
-        let mut mgr_no_proxy =
-            super::PeerManager::new(super::PeerManagerConfig::default_automatic(), am_no_proxy);
-        let mut actions = Vec::new();
-        mgr_no_proxy.handle(
-            super::PeerEvent::Tick { now_secs: now },
-            &mut rng,
-            &mut actions,
-        );
-        assert!(actions.is_empty());
-        assert_eq!(mgr_no_proxy.select_feeler_addr(now, &mut rng), None);
-
-        let mut am_onion = make_addrman(
-            crate::chainparams::Network::Mainnet,
-            crate::netgroup::NetGroupManager::disabled(),
-        );
-        assert!(am_onion.add(clear_addr, 1, now, clear_addr.addr(), 0, now, &mut rng));
-        assert!(am_onion.add(tor_addr, 1, now, tor_addr.addr(), 0, now, &mut rng));
-        let onion_proxy = crate::net::ProxyConfig {
-            proxy: None,
-            onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
-            onlynet: crate::net::AllowedNetworks {
-                ipv4: false,
-                ipv6: false,
-                onion: true,
-            },
-        };
-        let cfg_onion = super::PeerManagerConfig::default_automatic().with_proxy(onion_proxy);
-        let mut mgr_onion = super::PeerManager::new(cfg_onion, am_onion);
-        assert_eq!(mgr_onion.select_feeler_addr(now, &mut rng), Some(tor_addr));
-        actions.clear();
-        mgr_onion.handle(
-            super::PeerEvent::Tick { now_secs: now },
-            &mut rng,
-            &mut actions,
-        );
-        assert_eq!(
-            actions,
-            vec![super::PeerAction::Dial {
-                addr: tor_addr,
-                role: super::PeerRole::OutboundFull,
-            }]
-        );
     }
 }

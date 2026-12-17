@@ -1118,8 +1118,25 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
+    pub fn reachable_len(&self, proxy: crate::net::ProxyConfig) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| proxy.allows_net_addr(entry.addr.addr()))
+            .count()
+    }
+
     pub fn select(&self, new_only: bool, now: u64, rng: &mut impl AddrRng) -> Option<SelectedAddr> {
-        self.select_filtered(0, new_only, now, rng)
+        self.select_filtered(0, new_only, now, rng, |_| true)
+    }
+
+    pub fn select_reachable(
+        &self,
+        proxy: crate::net::ProxyConfig,
+        new_only: bool,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Option<SelectedAddr> {
+        self.select_filtered(0, new_only, now, rng, |addr| proxy.allows_net_addr(addr))
     }
 
     pub fn select_with_services(
@@ -1131,7 +1148,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     ) -> Option<SelectedAddr> {
         assert!(required_services != 0);
         assert!(is_acceptable_services(required_services));
-        self.select_filtered(required_services, new_only, now, rng)
+        self.select_filtered(required_services, new_only, now, rng, |_| true)
     }
 
     fn select_filtered(
@@ -1140,6 +1157,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         new_only: bool,
         now: u64,
         rng: &mut impl AddrRng,
+        allow_addr: impl Fn(crate::net::NetAddr) -> bool,
     ) -> Option<SelectedAddr> {
         if self.is_empty() {
             return None;
@@ -1158,7 +1176,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         };
 
         let matches = |entry: &AddrEntry| -> bool {
-            is_acceptable_services(entry.services)
+            allow_addr(entry.addr.addr())
+                && is_acceptable_services(entry.services)
                 && (entry.services & required_services) == required_services
         };
 
