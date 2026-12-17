@@ -238,7 +238,7 @@ level=info event=stop signal=SIGTERM
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
-| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`) |
+| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
 | `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
