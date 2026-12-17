@@ -1272,10 +1272,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
 
         let mut contender =
             Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
-        let exit = contender
-            .stdout
-            .recv_timeout(END_TIMEOUT)
-            .expect("second elo on locked datadir wrote no exit line");
+        let exit = contender.event("exit", END_TIMEOUT);
         assert!(
             exit.starts_with(&format!(
                 "level=error event=exit reason=\"storage: {}: data directory is locked by another process\"",
@@ -1346,10 +1343,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
 
     {
         let mut corrupt = Elo::start_with(&["--datadir", datadir_arg, "--peer", &peer, "regtest"]);
-        let exit = corrupt
-            .stdout
-            .recv_timeout(END_TIMEOUT)
-            .expect("elo on corrupt utxo_grid wrote no exit line");
+        let exit = corrupt.event("exit", END_TIMEOUT);
         assert!(
             exit.starts_with(&format!(
                 "level=error event=exit reason=\"storage: {}: corrupt store: corrupt utxo grid\"",
