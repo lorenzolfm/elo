@@ -117,8 +117,26 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
+
+With `--conf <path>`, elo loads runtime options from a TOML configuration file
+(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
+automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
+`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
+defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
+sections. CLI arguments override the active network section, which overrides
+global settings. Omitted settings use built-in defaults.
+
+The loader accepts bare keys, single-line quoted strings, booleans, non-negative
+decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
+addresses that include a host. Use integers for `nursery-bytes` and
+`script-threads`. A port alone and `assumevalid = 0` can be integers.
+Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+Only use trusted data directories because an auto-loaded file can change
+listener addresses and file paths.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
@@ -130,7 +148,8 @@ block so a peer can resend it. Without `--datadir`, state stays only in memory.
 For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
 JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
-`--rpc-cookie` requires `--rpc` and defaults to `<datadir>/[<network>/].cookie`.
+`--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
+and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`.
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
@@ -198,7 +217,7 @@ container runtime, reads stdout and adds the time. elo sends nothing to a log se
 
 ```text
 level=info event=dial destination=127.0.0.1:18444 role=manual
-level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual
+level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual transport=v1
 level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
 level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
 level=info event=stop signal=SIGTERM
@@ -208,7 +227,8 @@ level=info event=stop signal=SIGTERM
 | --- | --- | --- |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
-| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role`, and `asn` when ASMap maps the peer IP |
+| `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |
+| `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
@@ -262,6 +282,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
 | `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
+| `elo_peer_transport` | gauge | 1 for `version="v2"` if any peer uses v2, `version="v1"` if all connected peers use v1, or `version="none"` if disconnected. Other versions read 0 |
+| `elo_peer_v2_fallbacks_total` | counter | Plaintext v1 retries after a BIP324 v2 handshake, including failed retries |
 | `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
 | `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, or `manual`) |
@@ -278,6 +300,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
 | `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
+| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `evicted` for newer connections before the answer |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for 8 newer connections before the answer |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received
@@ -312,6 +335,60 @@ the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go 
 does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay with the chain.
 With `--datadir`, elo replays stored blocks on start, so `elo_block_height`, `elo_utxo_coins` and
 `elo_blocks_connected_total` start at the replayed state.
+
+## RPC
+
+With `--rpc`, elo serves JSON-RPC at `POST /`. The flag takes a port on `127.0.0.1`, or an address
+and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bound address and
+cookie path in an `rpc` line before it dials. Another path gets `404`, and another method gets
+`405` with `Allow: POST`.
+
+Keep RPC on loopback. HTTP Basic sends the cookie credentials over unencrypted HTTP.
+Each `POST /` requires credentials from the cookie file in
+`__cookie__:<hex>` format (32 random bytes from `/dev/urandom` encoded as 64 lowercase hex digits).
+Missing or invalid credentials return `401` with `WWW-Authenticate: Basic realm="jsonrpc"`. By
+default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
+`<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`, or to the path passed to
+`--rpc-cookie <path>`. elo creates the cookie file atomically with mode `0600` and deletes it on a
+clean stop.
+
+```sh
+curl --config - \
+  --header 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
+  http://127.0.0.1:8332/ <<EOF
+user = "$(cat /path/to/datadir/.cookie)"
+EOF
+```
+
+elo accepts JSON-RPC 1.0 (when `jsonrpc` is omitted, `null`, or `"1.0"`) and JSON-RPC 2.0
+(`"jsonrpc": "2.0"`), with either positional array or named object `params`. JSON-RPC 2.0
+notifications (requests without `id`) return `204 No Content`. Batch requests (JSON arrays of
+request objects) return a JSON array of replies, `[]` for an empty batch, or `204 No Content` when
+every item in the batch is a JSON-RPC 2.0 notification. For single requests, JSON-RPC 2.0 errors
+return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP status codes
+(`400` for invalid requests, `404` for unknown methods, and `500` for other RPC errors).
+
+Request bodies are capped at 64 KiB. Batches exceeding 64 requests or 16 MiB of serialized replies
+return HTTP `400`. Each request/response exchange times out after 30 s. Call `help "<command>"`
+for argument types, defaults, parameter aliases, and return schemas.
+
+| Category | Synopsis | Summary |
+| --- | --- | --- |
+| `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
+| `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |
+| `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
+| `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
+| `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
+| `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
+| `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
+| `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
+| `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
+| `Control` | `stop` | Request a graceful shutdown of elo. |
+| `Control` | `uptime` | Returns the total uptime of the server in seconds. |
+| `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
+| `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
+| `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 
 ## Build
 

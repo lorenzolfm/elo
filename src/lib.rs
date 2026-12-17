@@ -10,6 +10,7 @@ mod block_download;
 mod blockfilter;
 pub mod chain;
 pub mod chainparams;
+pub mod config;
 mod grid;
 mod headerssync;
 mod http;
