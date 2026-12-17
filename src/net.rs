@@ -2681,48 +2681,40 @@ impl PeerSocket {
                     *filled += count;
                 }
             }
-            crate::transport::PeerFraming::V2(transport) => {
-                let mut buf = [0u8; crate::transport::V2_READ_BUF_LEN];
-                loop {
-                    if let (None, Some(wire_length)) =
-                        (&self.in_progress_permit, transport.pending_wire_length())
-                    {
-                        self.in_progress_permit = Some(budget.acquire(wire_length).await);
-                    }
-                    let result = if transport.has_unread() {
-                        transport.feed_unread_step()
-                    } else {
-                        let want = transport.next_read_len().min(buf.len());
-                        assert!(want > 0);
-                        let count = self
-                            .stream
-                            .read(&mut buf[..want])
-                            .await
-                            .map_err(ReceiveError::Io)?;
-                        if count == 0 {
-                            return Err(ReceiveError::Closed);
-                        }
-                        let mut slice = &buf[..count];
-                        let result = transport.feed(&mut slice);
-                        assert!(slice.is_empty());
-                        result
-                    };
-                    if let Some(message) = result.map_err(|error| {
-                        self.in_progress_permit = None;
-                        ReceiveError::Transport(error)
-                    })? {
-                        let permit = self
-                            .in_progress_permit
-                            .take()
-                            .expect("v2 payload read holds receive permit");
-                        assert_eq!(permit.bytes(), message.wire_length());
-                        break (message, permit);
-                    }
-                    if transport.pending_wire_length().is_none() {
-                        self.in_progress_permit = None;
-                    }
+            crate::transport::PeerFraming::V2(transport) => loop {
+                if let (None, Some(wire_length)) =
+                    (&self.in_progress_permit, transport.pending_wire_length())
+                {
+                    self.in_progress_permit = Some(budget.acquire(wire_length).await);
                 }
-            }
+                let result = if transport.has_unread() {
+                    transport.feed_unread_step()
+                } else {
+                    let buf = transport.next_read_buf();
+                    assert!(!buf.is_empty());
+                    let count = self.stream.read(buf).await.map_err(ReceiveError::Io)?;
+                    if count == 0 {
+                        return Err(ReceiveError::Closed);
+                    }
+                    transport.advance(count)
+                };
+                if let Some(message) = result.map_err(|error| {
+                    self.in_progress_permit = None;
+                    ReceiveError::Transport(error)
+                })? {
+                    let permit = self
+                        .in_progress_permit
+                        .take()
+                        .expect("v2 payload read holds receive permit");
+                    assert_eq!(permit.bytes(), message.wire_length());
+                    break (message, permit);
+                }
+                if transport.pending_wire_length().is_none()
+                    && self.in_progress_permit.take().is_some()
+                {
+                    tokio::task::yield_now().await;
+                }
+            },
         };
         self.traffic.record_recv(message.wire_length(), clock());
         Ok((message, permit))
@@ -4963,6 +4955,14 @@ mod tests {
                 Some(crate::bip324::PACKET_EXPANSION)
             );
             drop(held);
+
+            {
+                let mut receive = std::pin::pin!(socket.receive_bounded(&peer_budget));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
+            }
+            assert_eq!(budget.peer_receive_bytes(peer), 0);
+            assert!(socket.in_progress_permit.is_none());
 
             let (message, permit) =
                 tokio::time::timeout(timeout, socket.receive_bounded(&peer_budget))

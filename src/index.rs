@@ -6,6 +6,10 @@ pub(crate) const BATCH_BLOCKS_MAX: usize = 64;
 pub(crate) enum IndexErrorKind {
     NoStore,
     Storage(crate::storage::StorageError),
+    CorruptBlockMeta {
+        start_height: usize,
+        end_height: usize,
+    },
     CorruptBlock {
         height: usize,
     },
@@ -54,6 +58,15 @@ impl std::fmt::Display for IndexError {
         match self.0 {
             IndexErrorKind::NoStore => write!(f, "index requires persistent storage"),
             IndexErrorKind::Storage(error) => write!(f, "{error}"),
+            IndexErrorKind::CorruptBlockMeta {
+                start_height,
+                end_height,
+            } => {
+                write!(
+                    f,
+                    "corrupt block metadata while reading heights {start_height}..={end_height}"
+                )
+            }
             IndexErrorKind::CorruptBlock { height } => {
                 write!(f, "stored block at height {height} is corrupt")
             }
@@ -458,10 +471,7 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
 }
 
 trait IndexChainAccess {
-    fn is_commit_in_flight(&self) -> bool;
-    fn committed_blocks_height(&self) -> Option<usize>;
     fn committed_block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash>;
-    fn network(&self) -> crate::chainparams::Network;
     fn with_store<R>(&self, f: impl FnOnce(&crate::storage::HeaderStore) -> R) -> Option<R>;
     fn with_store_mut<R>(
         &mut self,
@@ -470,20 +480,8 @@ trait IndexChainAccess {
 }
 
 impl IndexChainAccess for crate::chain::ChainView {
-    fn is_commit_in_flight(&self) -> bool {
-        crate::chain::ChainView::is_commit_in_flight(self)
-    }
-
-    fn committed_blocks_height(&self) -> Option<usize> {
-        crate::chain::ChainView::committed_blocks_height(self)
-    }
-
     fn committed_block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
         crate::chain::ChainView::committed_block_hash(self, height)
-    }
-
-    fn network(&self) -> crate::chainparams::Network {
-        crate::chain::ChainView::network(self)
     }
 
     fn with_store<R>(&self, f: impl FnOnce(&crate::storage::HeaderStore) -> R) -> Option<R> {
@@ -499,20 +497,8 @@ impl IndexChainAccess for crate::chain::ChainView {
 }
 
 impl IndexChainAccess for crate::chain::ChainInner {
-    fn is_commit_in_flight(&self) -> bool {
-        crate::chain::ChainInner::is_commit_in_flight(self)
-    }
-
-    fn committed_blocks_height(&self) -> Option<usize> {
-        crate::chain::ChainInner::committed_blocks_height(self)
-    }
-
     fn committed_block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
         crate::chain::ChainInner::committed_block_hash(self, height)
-    }
-
-    fn network(&self) -> crate::chainparams::Network {
-        crate::chain::ChainAccess::network(self)
     }
 
     fn with_store<R>(&self, f: impl FnOnce(&crate::storage::HeaderStore) -> R) -> Option<R> {
@@ -850,21 +836,172 @@ pub(crate) type BlockFilterConsumer = LaggingConsumer<BlockFilterBackend>;
 pub(crate) type TxposConsumer = LaggingConsumer<TxposBackend>;
 pub(crate) type TxidConsumer = LaggingConsumer<TxidBackend>;
 
+#[cfg(test)]
 pub(crate) fn step_consumer(
+    chain: &crate::chain::ChainView,
+    consumer: &mut dyn IndexConsumer,
+    batch_max: usize,
+) -> Result<StepOutcome, IndexError> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut step = std::pin::pin!(step_consumer_async(chain, consumer, batch_max));
+    for _ in 0..batch_max {
+        if let std::task::Poll::Ready(result) = step.as_mut().poll(&mut context) {
+            return result;
+        }
+    }
+    panic!("a stable chain needs at most one poll per block")
+}
+
+const SLICE_BLOCKS_MAX: usize = 4;
+
+const SLICE_BYTES_MAX: usize = 1024 * 1024;
+
+fn rewind_consumer(
+    chain: &mut impl IndexChainAccess,
+    consumer: &mut dyn IndexConsumer,
+    committed_height: usize,
+    tip: ConsumerTip,
+    batch_max: usize,
+) -> Result<StepOutcome, IndexError> {
+    let mut height = tip.height;
+    let mut rewound = 0usize;
+    let mut reached_common = false;
+    while rewound < batch_max {
+        let Some(height_nz) = std::num::NonZeroUsize::new(height) else {
+            let Some(genesis_hash) = chain
+                .with_store(|store| consumer.block_hash_at(store, 0))
+                .ok_or(IndexError::new(IndexErrorKind::NoStore))??
+            else {
+                return Err(consumer.corrupt_meta_error(0));
+            };
+            if chain.committed_block_hash(0) != Some(genesis_hash) {
+                return Err(consumer.corrupt_meta_error(0));
+            }
+            reached_common = true;
+            break;
+        };
+        let Some(consumer_hash) = chain
+            .with_store(|store| consumer.block_hash_at(store, height))
+            .ok_or(IndexError::new(IndexErrorKind::NoStore))??
+        else {
+            return Err(consumer.corrupt_meta_error(height));
+        };
+        if chain.committed_block_hash(height) == Some(consumer_hash) {
+            reached_common = true;
+            break;
+        }
+        consumer.on_disconnect(DisconnectedBlock {
+            height: height_nz,
+            block_hash: consumer_hash,
+        })?;
+        height -= 1;
+        rewound += 1;
+    }
+    assert!(rewound >= 1);
+    chain
+        .with_store_mut(|store| consumer.commit(store))
+        .ok_or(IndexError::new(IndexErrorKind::NoStore))??;
+    let Some(new_tip) = consumer.committed_tip() else {
+        panic!("rewound consumer retains genesis tip");
+    };
+    assert_eq!(new_tip.height, height);
+    assert!(new_tip.height < tip.height);
+    if reached_common {
+        assert!(new_tip.height <= committed_height);
+        assert_eq!(
+            chain.committed_block_hash(new_tip.height),
+            Some(new_tip.block_hash)
+        );
+    }
+    Ok(StepOutcome::Rewound { height })
+}
+
+fn load_block_metas(
+    chain: &impl IndexChainAccess,
+    start_height: usize,
+    end_height: usize,
+) -> Result<Vec<crate::storage::BlockMeta>, IndexError> {
+    assert!(start_height <= end_height);
+    let start_nz =
+        std::num::NonZeroUsize::new(start_height).expect("metadata starts after genesis");
+    let end_nz = std::num::NonZeroUsize::new(end_height).expect("metadata starts after genesis");
+    let read_result = chain
+        .with_store(|store| store.block_metas_in_range(start_nz, end_nz))
+        .ok_or(IndexError::new(IndexErrorKind::NoStore))?;
+    match read_result {
+        Ok(metas) => {
+            assert_eq!(metas.len(), end_height - start_height + 1);
+            Ok(metas)
+        }
+        Err(crate::storage::ReadBlockError::Io(error)) => {
+            Err(IndexError::new(IndexErrorKind::Storage(error)))
+        }
+        Err(crate::storage::ReadBlockError::Corrupt) => {
+            Err(IndexError::new(IndexErrorKind::CorruptBlockMeta {
+                start_height,
+                end_height,
+            }))
+        }
+    }
+}
+
+fn connect_block_with_meta(
+    chain: &impl IndexChainAccess,
+    consumer: &mut dyn IndexConsumer,
+    height: usize,
+    meta: &crate::storage::BlockMeta,
+) -> Result<(bitcoin_hashes::sha256d::Hash, usize), IndexError> {
+    let height_nz = std::num::NonZeroUsize::new(height).expect("connected block follows genesis");
+    let Some(expected_hash) = chain.committed_block_hash(height) else {
+        return Err(IndexError::new(IndexErrorKind::NoStore));
+    };
+    let read_result = chain
+        .with_store(|store| store.read_block_and_undo_with_meta(meta))
+        .ok_or(IndexError::new(IndexErrorKind::NoStore))?;
+    let (raw_block, raw_undo) = match read_result {
+        Ok(data) => data,
+        Err(crate::storage::ReadBlockError::Io(error)) => {
+            return Err(IndexError::new(IndexErrorKind::Storage(error)));
+        }
+        Err(crate::storage::ReadBlockError::Corrupt) => {
+            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+        }
+    };
+    let raw_bytes = raw_block.len().saturating_add(raw_undo.len());
+    let mut slice = raw_block.as_slice();
+    let Ok(block) = crate::block::Block::decode(&mut slice) else {
+        return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+    };
+    if !slice.is_empty() || block.header.hash() != expected_hash || block.transactions.is_none() {
+        return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+    }
+    consumer.on_connect(&ConnectedBlock {
+        height: height_nz,
+        block_hash: expected_hash,
+        block: &block,
+        raw_block: &raw_block,
+        raw_undo: &raw_undo,
+    })?;
+    Ok((expected_hash, raw_bytes))
+}
+
+struct PendingStep<'a>(&'a mut dyn IndexConsumer);
+
+impl Drop for PendingStep<'_> {
+    fn drop(&mut self) {
+        self.0.rollback();
+    }
+}
+
+async fn step_consumer_async(
     chain: &crate::chain::ChainView,
     consumer: &mut dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<StepOutcome, IndexError> {
     assert!(batch_max >= 1);
     assert!(batch_max <= BATCH_BLOCKS_MAX);
-    let mut chain_view = chain.clone();
-    match step_consumer_inner(&mut chain_view, consumer, batch_max) {
-        Ok(outcome) => Ok(outcome),
-        Err(error) => {
-            consumer.rollback();
-            Err(error)
-        }
-    }
+    let step = PendingStep(consumer);
+    step_consumer_async_inner(chain, step.0, batch_max).await
 }
 
 pub(crate) fn step_consumer_on_inner(
@@ -874,22 +1011,16 @@ pub(crate) fn step_consumer_on_inner(
 ) -> Result<StepOutcome, IndexError> {
     assert!(batch_max >= 1);
     assert!(batch_max <= BATCH_BLOCKS_MAX);
-    match step_consumer_inner(chain, consumer, batch_max) {
-        Ok(outcome) => {
-            if !matches!(outcome, StepOutcome::Idle) {
-                chain.publish_snapshot();
-            }
-            Ok(outcome)
-        }
-        Err(error) => {
-            consumer.rollback();
-            Err(error)
-        }
+    let step = PendingStep(consumer);
+    let outcome = step_consumer_on_inner_body(chain, step.0, batch_max)?;
+    if !matches!(outcome, StepOutcome::Idle) {
+        chain.publish_snapshot();
     }
+    Ok(outcome)
 }
 
-fn step_consumer_inner(
-    chain: &mut impl IndexChainAccess,
+fn step_consumer_on_inner_body(
+    chain: &mut crate::chain::ChainInner,
     consumer: &mut dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<StepOutcome, IndexError> {
@@ -903,112 +1034,39 @@ fn step_consumer_inner(
     if let Some(tip) = consumer.committed_tip()
         && chain.committed_block_hash(tip.height) != Some(tip.block_hash)
     {
-        let mut height = tip.height;
-        let mut rewound = 0usize;
-        let mut reached_common = false;
-        while rewound < batch_max {
-            let Some(height_nz) = std::num::NonZeroUsize::new(height) else {
-                let Some(genesis_hash) = chain
-                    .with_store(|store| consumer.block_hash_at(store, 0))
-                    .ok_or(IndexError::new(IndexErrorKind::NoStore))??
-                else {
-                    return Err(consumer.corrupt_meta_error(0));
-                };
-                if chain.committed_block_hash(0) != Some(genesis_hash) {
-                    return Err(consumer.corrupt_meta_error(0));
-                }
-                reached_common = true;
-                break;
-            };
-            let Some(consumer_hash) = chain
-                .with_store(|store| consumer.block_hash_at(store, height))
-                .ok_or(IndexError::new(IndexErrorKind::NoStore))??
-            else {
-                return Err(consumer.corrupt_meta_error(height));
-            };
-            if chain.committed_block_hash(height) == Some(consumer_hash) {
-                reached_common = true;
-                break;
-            }
-            consumer.on_disconnect(DisconnectedBlock {
-                height: height_nz,
-                block_hash: consumer_hash,
-            })?;
-            height -= 1;
-            rewound += 1;
-        }
-        assert!(rewound >= 1);
-        chain
-            .with_store_mut(|store| consumer.commit(store))
-            .ok_or(IndexError::new(IndexErrorKind::NoStore))??;
-        let new_tip = consumer
-            .committed_tip()
-            .expect("rewound consumer retains genesis tip");
-        assert_eq!(new_tip.height, height);
-        assert!(new_tip.height < tip.height);
-        if reached_common {
-            assert!(new_tip.height <= committed_height);
-            assert_eq!(
-                chain.committed_block_hash(new_tip.height),
-                Some(new_tip.block_hash)
-            );
-        }
-        return Ok(StepOutcome::Rewound { height });
+        return rewind_consumer(chain, consumer, committed_height, tip, batch_max);
     }
 
-    let mut remaining = batch_max;
-    let mut did_work = false;
-    let start_height = match consumer.committed_tip() {
+    let (mut pending_tip, mut remaining) = match consumer.committed_tip() {
         None => {
             consumer.on_genesis(chain.network())?;
-            did_work = true;
-            remaining -= 1;
-            1
+            (
+                ConsumerTip {
+                    height: 0,
+                    block_hash: chain.network().genesis().hash(),
+                },
+                batch_max - 1,
+            )
         }
         Some(tip) => {
             assert!(tip.height <= committed_height);
-            tip.height + 1
+            (tip, batch_max)
         }
     };
 
-    let end_height = committed_height.min(start_height.saturating_sub(1).saturating_add(remaining));
-    for height in start_height..=end_height {
-        let height_nz =
-            std::num::NonZeroUsize::new(height).expect("connected block height is nonzero");
-        let expected_hash = chain
-            .committed_block_hash(height)
-            .expect("height within committed_height has block hash");
-        let read_result = chain
-            .with_store(|store| store.read_block_and_undo(height_nz))
-            .ok_or(IndexError::new(IndexErrorKind::NoStore))?;
-        let (_, raw_block, raw_undo) = match read_result {
-            Ok(data) => data,
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(IndexError::new(IndexErrorKind::Storage(error)));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => {
-                return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
-            }
-        };
-        let mut slice = raw_block.as_slice();
-        let Ok(block) = crate::block::Block::decode(&mut slice) else {
-            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
-        };
-        if !slice.is_empty() || block.header.hash() != expected_hash || block.transactions.is_none()
-        {
-            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+    let start_height = pending_tip.height + 1;
+    let end_height = committed_height.min(pending_tip.height.saturating_add(remaining));
+    if start_height <= end_height {
+        let metas = load_block_metas(chain, start_height, end_height)?;
+        for (offset, meta) in metas.iter().enumerate() {
+            let height = start_height + offset;
+            let (block_hash, _) = connect_block_with_meta(chain, consumer, height, meta)?;
+            pending_tip = ConsumerTip { height, block_hash };
+            remaining -= 1;
         }
-        consumer.on_connect(&ConnectedBlock {
-            height: height_nz,
-            block_hash: expected_hash,
-            block: &block,
-            raw_block: &raw_block,
-            raw_undo: &raw_undo,
-        })?;
-        did_work = true;
     }
 
-    if !did_work {
+    if remaining == batch_max {
         return Ok(StepOutcome::Idle);
     }
 
@@ -1016,12 +1074,103 @@ fn step_consumer_inner(
         .with_store_mut(|store| consumer.commit(store))
         .ok_or(IndexError::new(IndexErrorKind::NoStore))??;
 
-    let new_tip = consumer
-        .committed_tip()
-        .expect("advanced consumer has committed tip");
-    assert!(new_tip.height <= committed_height);
+    assert_eq!(consumer.committed_tip(), Some(pending_tip));
+    assert!(pending_tip.height <= committed_height);
     Ok(StepOutcome::Advanced {
-        height: new_tip.height,
+        height: pending_tip.height,
+    })
+}
+
+async fn step_consumer_async_inner(
+    chain: &crate::chain::ChainView,
+    consumer: &mut dyn IndexConsumer,
+    batch_max: usize,
+) -> Result<StepOutcome, IndexError> {
+    if chain.is_commit_in_flight() {
+        return Ok(StepOutcome::Idle);
+    }
+    let Some(mut committed_height) = chain.committed_blocks_height() else {
+        return Err(IndexError::new(IndexErrorKind::NoStore));
+    };
+
+    if let Some(tip) = consumer.committed_tip()
+        && chain.committed_block_hash(tip.height) != Some(tip.block_hash)
+    {
+        let mut chain_view = chain.clone();
+        return rewind_consumer(&mut chain_view, consumer, committed_height, tip, batch_max);
+    }
+
+    let (mut pending_tip, mut remaining) = match consumer.committed_tip() {
+        None => {
+            consumer.on_genesis(chain.network())?;
+            (
+                ConsumerTip {
+                    height: 0,
+                    block_hash: chain.network().genesis().hash(),
+                },
+                batch_max - 1,
+            )
+        }
+        Some(tip) => {
+            assert!(tip.height <= committed_height);
+            (tip, batch_max)
+        }
+    };
+
+    let mut slice_blocks = 0usize;
+    let mut slice_bytes = 0usize;
+
+    'load: loop {
+        let start_height = pending_tip.height + 1;
+        let end_height = committed_height.min(pending_tip.height.saturating_add(remaining));
+        if start_height > end_height {
+            break;
+        }
+        let batch_generation = chain.change_generation();
+        let metas = load_block_metas(chain, start_height, end_height)?;
+        for (offset, meta) in metas.iter().enumerate() {
+            let height = start_height + offset;
+            let (block_hash, raw_bytes) = connect_block_with_meta(chain, consumer, height, meta)?;
+            pending_tip = ConsumerTip { height, block_hash };
+            remaining -= 1;
+            slice_blocks += 1;
+            slice_bytes = slice_bytes.saturating_add(raw_bytes);
+
+            let has_more = offset + 1 < metas.len();
+            if has_more && (slice_blocks >= SLICE_BLOCKS_MAX || slice_bytes >= SLICE_BYTES_MAX) {
+                yield_now().await;
+                slice_blocks = 0;
+                slice_bytes = 0;
+                while chain.is_commit_in_flight() {
+                    chain.wait_change(chain.change_generation()).await;
+                }
+                let Some(next_committed_height) = chain.committed_blocks_height() else {
+                    return Err(IndexError::new(IndexErrorKind::NoStore));
+                };
+                if chain.committed_block_hash(pending_tip.height) != Some(pending_tip.block_hash) {
+                    return Ok(StepOutcome::Idle);
+                }
+                committed_height = next_committed_height;
+                if chain.change_generation() != batch_generation {
+                    continue 'load;
+                }
+            }
+        }
+        break;
+    }
+
+    if remaining == batch_max {
+        return Ok(StepOutcome::Idle);
+    }
+
+    chain
+        .with_store_mut(|store| consumer.commit(store))
+        .ok_or(IndexError::new(IndexErrorKind::NoStore))??;
+
+    assert_eq!(consumer.committed_tip(), Some(pending_tip));
+    assert!(pending_tip.height <= committed_height);
+    Ok(StepOutcome::Advanced {
+        height: pending_tip.height,
     })
 }
 
@@ -1117,7 +1266,8 @@ impl IndexRunner {
                 let generation = chain.change_generation();
                 let mut any_work = false;
                 for consumer in consumers.iter_mut() {
-                    match step_consumer(chain, consumer.as_mut(), BATCH_BLOCKS_MAX)
+                    match step_consumer_async(chain, consumer.as_mut(), BATCH_BLOCKS_MAX)
+                        .await
                         .map_err(RunError::Index)?
                     {
                         StepOutcome::Idle => {}
@@ -1659,6 +1809,20 @@ mod tests {
         let view = chain.view();
         let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
         assert_eq!(super::IndexConsumer::name(&consumer), "blockfilter");
+
+        let second_sector = crate::storage::SECTOR_SIZE + 10;
+        shared
+            .disk()
+            .corrupt_bit(crate::storage::FileId::BlockMeta, second_sector, 0);
+        let error = super::step_consumer(&view, &mut consumer, 50).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "corrupt block metadata while reading heights 1..=49"
+        );
+        assert_eq!(consumer.effective_tip(), None);
+        shared
+            .disk()
+            .corrupt_bit(crate::storage::FileId::BlockMeta, second_sector, 0);
 
         assert_eq!(
             super::step_consumer(&view, &mut consumer, 50),
@@ -3265,6 +3429,442 @@ mod tests {
         assert_eq!(
             super::step_consumer(&rb_view, &mut txid_consumer, 8),
             Ok(super::StepOutcome::Advanced { height: 1 })
+        );
+    }
+
+    #[test]
+    fn index_runner_yields_mid_batch_and_produces_identical_filters_to_step_consumer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let mut prev = network.genesis();
+            let mut blocks = Vec::new();
+            for height in 1..=20 {
+                let cb = make_coinbase(
+                    height,
+                    height as u32,
+                    vec![crate::transaction::TxOut {
+                        value: 5_000_000_000,
+                        script_pubkey: vec![0x51, (height & 0xff) as u8],
+                    }],
+                );
+                let block = mine_block(prev, cb, Vec::new());
+                prev = block.header;
+                blocks.push(block);
+            }
+
+            let (mut sync_chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            connect_blocks_on_chain(&mut sync_chain, 1, &blocks);
+            let sync_view = sync_chain.view();
+            let mut sync_consumer = sync_view
+                .with_store(super::BlockFilterConsumer::open)
+                .unwrap();
+            for height in 0..=20 {
+                assert_eq!(
+                    super::step_consumer(&sync_view, &mut sync_consumer, 1),
+                    Ok(super::StepOutcome::Advanced { height })
+                );
+            }
+
+            let (mut async_chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            connect_blocks_on_chain(&mut async_chain, 1, &blocks);
+            let mut runner = super::IndexRunner::with_block_filter(async_chain.view()).unwrap();
+            let commits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let commits_ref = std::rc::Rc::clone(&commits);
+            let polls_before_commit = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let polls_ref = std::rc::Rc::clone(&polls_before_commit);
+
+            let run_future = async move {
+                let _ = runner
+                    .run(|name, height| {
+                        commits_ref.borrow_mut().push((name, height));
+                        Ok(())
+                    })
+                    .await;
+            };
+            let driver = async {
+                loop {
+                    if !commits.borrow().is_empty() {
+                        break;
+                    }
+                    polls_ref.set(polls_ref.get() + 1);
+                    super::yield_now().await;
+                }
+            };
+
+            let mut run_pin = std::pin::pin!(run_future);
+            let mut driver_pin = std::pin::pin!(driver);
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                std::future::poll_fn(|context| {
+                    let _ = run_pin.as_mut().poll(context);
+                    if driver_pin.as_mut().poll(context).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await;
+            assert!(done.is_ok());
+            assert_eq!(commits.borrow().as_slice(), &[("blockfilter", 20)]);
+            assert!(polls_before_commit.get() >= 4);
+
+            for height in 0..=20 {
+                assert_eq!(
+                    async_chain.read_block_filter(height),
+                    sync_chain.read_block_filter(height)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn index_runner_waits_on_mid_batch_commit_in_flight_and_rolls_back_on_reorg() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=13 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks[..12]);
+
+        let mut runner = super::IndexRunner::with_block_filter(chain.view()).unwrap();
+        let commits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let commits_ref = std::rc::Rc::clone(&commits);
+
+        let run_future = async move {
+            let _ = runner
+                .run(|name, height| {
+                    commits_ref.borrow_mut().push((name, height));
+                    Ok(())
+                })
+                .await;
+        };
+        let mut run_pin = std::pin::pin!(run_future);
+
+        assert!(run_pin.as_mut().poll(&mut ctx).is_pending());
+        assert!(commits.borrow().is_empty());
+
+        let step = chain
+            .prepare_extend(
+                crate::fixtures::headers_batch(&[blocks[12].header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let crate::chain::ChainStep::Pending(token, commit) = step else {
+            panic!("persistent chain extend must yield a pending commit");
+        };
+        assert!(chain.view().is_commit_in_flight());
+        assert!(run_pin.as_mut().poll(&mut ctx).is_pending());
+        assert!(run_pin.as_mut().poll(&mut ctx).is_pending());
+        assert!(commits.borrow().is_empty());
+
+        let completed = commit.run();
+        chain.finish_header_commit(token, completed).unwrap();
+        assert!(!chain.view().is_commit_in_flight());
+
+        for _ in 0..16 {
+            let _ = run_pin.as_mut().poll(&mut ctx);
+            if !commits.borrow().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(commits.borrow().as_slice(), &[("blockfilter", 12)]);
+        assert_eq!(chain.filter_height(), Some(12));
+
+        let checked_13 = checked_block(&chain, 13, &blocks[12]);
+        chain.connect_blocks(&checked_13, &[]).unwrap();
+        chain.flush().unwrap();
+
+        let mut tail_blocks = Vec::new();
+        let mut tail_prev = blocks[12].header;
+        for height in 14..=24 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let block = mine_block(tail_prev, cb, Vec::new());
+            tail_prev = block.header;
+            tail_blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 14, &tail_blocks);
+
+        assert!(run_pin.as_mut().poll(&mut ctx).is_pending());
+        assert!(run_pin.as_mut().poll(&mut ctx).is_pending());
+        assert_eq!(commits.borrow().len(), 1);
+
+        let mut fork_prev = blocks[6].header;
+        let mut fork_blocks = Vec::new();
+        for height in 8..=25 {
+            let cb = make_coinbase(
+                height,
+                500 + height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x52],
+                }],
+            );
+            let block = mine_block(fork_prev, cb, Vec::new());
+            fork_prev = block.header;
+            fork_blocks.push(block);
+        }
+        let fork_headers: Vec<_> = fork_blocks.iter().map(|block| block.header).collect();
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let checked_fork: Vec<_> = fork_blocks
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| checked_block(&chain, 8 + offset, block))
+            .collect();
+        let (first, rest) = checked_fork.split_first().unwrap();
+        let rest_refs: Vec<_> = rest.iter().collect();
+        chain.connect_blocks(first, &rest_refs).unwrap();
+        chain.flush().unwrap();
+
+        for _ in 0..32 {
+            let _ = run_pin.as_mut().poll(&mut ctx);
+            if commits.borrow().len() >= 3 {
+                break;
+            }
+        }
+        assert_eq!(
+            commits.borrow().as_slice(),
+            &[("blockfilter", 12), ("blockfilter", 7), ("blockfilter", 25),]
+        );
+        assert_eq!(chain.filter_height(), Some(25));
+        assert_eq!(
+            chain.read_block_filter(25).unwrap().unwrap().block_hash,
+            fork_blocks.last().unwrap().header.hash()
+        );
+    }
+
+    #[test]
+    fn step_consumer_async_rolls_back_cancelled_slices_and_honors_batch_limits() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=10 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51, height as u8],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+
+        {
+            let mut cancelled =
+                std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 10));
+            assert!(cancelled.as_mut().poll(&mut ctx).is_pending());
+        }
+        assert_eq!(consumer.effective_tip(), None);
+        assert_eq!(chain.filter_height(), None);
+
+        {
+            let mut first = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 5));
+            assert_eq!(
+                first.as_mut().poll(&mut ctx),
+                std::task::Poll::Ready(Ok(super::StepOutcome::Advanced { height: 4 }))
+            );
+        }
+        {
+            let mut cancelled = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 6));
+            assert!(cancelled.as_mut().poll(&mut ctx).is_pending());
+        }
+        assert_eq!(
+            consumer.effective_tip(),
+            super::IndexConsumer::committed_tip(&consumer)
+        );
+        assert_eq!(chain.filter_height(), Some(4));
+        let mut second = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 6));
+        assert!(second.as_mut().poll(&mut ctx).is_pending());
+        assert_eq!(
+            second.as_mut().poll(&mut ctx),
+            std::task::Poll::Ready(Ok(super::StepOutcome::Advanced { height: 10 }))
+        );
+    }
+
+    #[test]
+    fn step_consumer_async_yields_on_slice_bytes_max_and_resets_counter() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=4 {
+            let script_pubkey = if height <= 2 {
+                let mut script = vec![0x6a];
+                script.resize(600_000, height as u8);
+                script
+            } else {
+                vec![0x51, height as u8]
+            };
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey,
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        let genesis_outcome = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 1));
+            match fut.as_mut().poll(&mut ctx) {
+                std::task::Poll::Ready(res) => res,
+                std::task::Poll::Pending => panic!("genesis-only step must not yield"),
+            }
+        };
+        assert_eq!(
+            genesis_outcome,
+            Ok(super::StepOutcome::Advanced { height: 0 })
+        );
+
+        let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 8));
+        assert!(fut.as_mut().poll(&mut ctx).is_pending());
+        assert_eq!(
+            fut.as_mut().poll(&mut ctx),
+            std::task::Poll::Ready(Ok(super::StepOutcome::Advanced { height: 4 }))
+        );
+    }
+
+    #[test]
+    fn step_consumer_async_reloads_metas_on_mid_batch_change_and_caps_remaining() {
+        use std::future::Future;
+
+        let waker = std::task::Waker::noop();
+        let mut ctx = std::task::Context::from_waker(waker);
+
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let mut prev = network.genesis();
+        let mut blocks = Vec::new();
+        for height in 1..=8 {
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51, height as u8],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let view = chain.view();
+        let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        let genesis_outcome = {
+            let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 1));
+            match fut.as_mut().poll(&mut ctx) {
+                std::task::Poll::Ready(res) => res,
+                std::task::Poll::Pending => panic!("genesis-only step must not yield"),
+            }
+        };
+        assert_eq!(
+            genesis_outcome,
+            Ok(super::StepOutcome::Advanced { height: 0 })
+        );
+
+        let mut fut = std::pin::pin!(super::step_consumer_async(&view, &mut consumer, 8));
+        assert!(fut.as_mut().poll(&mut ctx).is_pending());
+
+        let mut fork_prev = blocks[3].header;
+        let mut fork_blocks = Vec::new();
+        for height in 5..=12 {
+            let cb = make_coinbase(
+                height,
+                700 + height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x52, height as u8, 0xaa],
+                }],
+            );
+            let block = mine_block(fork_prev, cb, Vec::new());
+            fork_prev = block.header;
+            fork_blocks.push(block);
+        }
+        let fork_headers: Vec<_> = fork_blocks.iter().map(|block| block.header).collect();
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        let checked_fork: Vec<_> = fork_blocks
+            .iter()
+            .enumerate()
+            .map(|(offset, block)| checked_block(&chain, 5 + offset, block))
+            .collect();
+        let (first, rest) = checked_fork.split_first().unwrap();
+        let rest_refs: Vec<_> = rest.iter().collect();
+        chain.connect_blocks(first, &rest_refs).unwrap();
+        chain.flush().unwrap();
+
+        assert_eq!(
+            fut.as_mut().poll(&mut ctx),
+            std::task::Poll::Ready(Ok(super::StepOutcome::Advanced { height: 8 }))
+        );
+        assert_eq!(
+            chain.read_block_filter(8).unwrap().unwrap().block_hash,
+            fork_blocks[3].header.hash()
         );
     }
 }
