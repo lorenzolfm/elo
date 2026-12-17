@@ -363,13 +363,18 @@ impl std::fmt::Display for PeerError {
 
 impl std::error::Error for PeerError {}
 
-fn our_version(peer: std::net::SocketAddr, timestamp: i64, nonce: u64) -> crate::protocol::Version {
+fn our_version(
+    peer: impl Into<crate::net::RemoteAddr>,
+    timestamp: i64,
+    nonce: u64,
+) -> crate::protocol::Version {
     let unspecified = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    let addr_recv = peer.into().socket_addr().unwrap_or(unspecified);
     crate::protocol::Version {
         version: crate::protocol::PROTOCOL_VERSION,
         services: crate::protocol::ServiceFlags::NONE,
         timestamp,
-        addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, peer),
+        addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_recv),
         addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, unspecified),
         nonce,
         user_agent: crate::protocol::UserAgent::elo(),
@@ -402,7 +407,7 @@ pub(crate) enum HandshakeMachineStep {
 
 impl HandshakeMachine {
     pub(crate) fn begin(
-        peer: std::net::SocketAddr,
+        peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
         nonce: u64,
     ) -> (HandshakeMachine, HandshakeOutbound) {

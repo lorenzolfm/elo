@@ -34,15 +34,17 @@ const TOKENS_TENTHS_MAX: u64 = 10_000;
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(IPV4_LENGTH == 4);
 const _: () = assert!(IPV6_LENGTH == 16);
+const _: () = assert!(TORV3_LENGTH == 32);
 const _: () = assert!(IPV4_LENGTH < 0xfd);
 const _: () = assert!(IPV6_LENGTH < 0xfd);
+const _: () = assert!(TORV3_LENGTH < 0xfd);
 #[cfg(any(test, fuzzing))]
 const _: () = assert!(ADDR_V1_ENTRY_BYTES == 30);
 #[cfg(any(test, fuzzing))]
 const _: () = assert!(ADDR_V2_ENTRY_FIXED_BYTES == 8);
 #[cfg(any(test, fuzzing))]
 const _: () = assert!(
-    3 + crate::p2p_bounds::ADDR_COUNT_MAX * (ADDR_V2_ENTRY_FIXED_BYTES + 9 + IPV6_LENGTH)
+    3 + crate::p2p_bounds::ADDR_COUNT_MAX * (ADDR_V2_ENTRY_FIXED_BYTES + 9 + TORV3_LENGTH)
         <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize
 );
 const _: () =
@@ -81,7 +83,7 @@ impl std::error::Error for AddrError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireAddr {
-    pub addr: std::net::SocketAddr,
+    pub addr: crate::net::NetSocketAddr,
     pub services: u64,
     pub time: u32,
 }
@@ -102,6 +104,23 @@ impl AddrFormat {
             Some(Self::V2)
         } else {
             None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AddrNetwork {
+    Ipv4,
+    Ipv6,
+    Onion,
+}
+
+impl AddrNetwork {
+    pub fn from_net_addr(addr: crate::net::NetAddr) -> Self {
+        match addr.to_canonical() {
+            crate::net::NetAddr::V4(_) => Self::Ipv4,
+            crate::net::NetAddr::V6(_) => Self::Ipv6,
+            crate::net::NetAddr::TorV3(_) => Self::Onion,
         }
     }
 }
@@ -206,19 +225,26 @@ pub(crate) fn encode_v1(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
         return Err(AddrError::TooMany(addrs.len()));
     }
     assert!(addrs.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
-    let count_len = crate::serialize::compact_size_length(addrs.len());
-    let expected_len = count_len + addrs.len() * ADDR_V1_ENTRY_BYTES;
+    let v1_count = addrs
+        .iter()
+        .filter(|entry| entry.addr.ip().is_some())
+        .count();
+    let count_len = crate::serialize::compact_size_length(v1_count);
+    let expected_len = count_len + v1_count * ADDR_V1_ENTRY_BYTES;
     assert!(expected_len <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
     let mut out = Vec::with_capacity(expected_len);
-    crate::serialize::write_compact_size(&mut out, addrs.len());
+    crate::serialize::write_compact_size(&mut out, v1_count);
     for entry in addrs {
+        let Some(ip) = entry.addr.ip() else {
+            continue;
+        };
         entry.time.encode(&mut out);
         entry.services.encode(&mut out);
-        let ip = match entry.addr.ip().to_canonical() {
+        let ip_bytes = match ip.to_canonical() {
             std::net::IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
             std::net::IpAddr::V6(v6) => v6.octets(),
         };
-        ip.encode(&mut out);
+        ip_bytes.encode(&mut out);
         entry.addr.port().to_be_bytes().encode(&mut out);
     }
     assert_eq!(out.len(), expected_len);
@@ -233,13 +259,14 @@ pub(crate) fn encode_v2(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     assert!(addrs.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
     let mut expected_len = crate::serialize::compact_size_length(addrs.len());
     for entry in addrs {
-        let ip_len = match entry.addr.ip().to_canonical() {
-            std::net::IpAddr::V4(_) => IPV4_LENGTH,
-            std::net::IpAddr::V6(_) => IPV6_LENGTH,
+        let addr_len = match entry.addr.addr().to_canonical() {
+            crate::net::NetAddr::V4(_) => IPV4_LENGTH,
+            crate::net::NetAddr::V6(_) => IPV6_LENGTH,
+            crate::net::NetAddr::TorV3(_) => TORV3_LENGTH,
         };
         expected_len += ADDR_V2_ENTRY_FIXED_BYTES
             + crate::serialize::compact_u64_length(entry.services)
-            + ip_len;
+            + addr_len;
     }
     assert!(expected_len <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
     let mut out = Vec::with_capacity(expected_len);
@@ -247,20 +274,27 @@ pub(crate) fn encode_v2(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     for entry in addrs {
         entry.time.encode(&mut out);
         crate::serialize::write_compact_u64(&mut out, entry.services);
-        match entry.addr.ip().to_canonical() {
-            std::net::IpAddr::V4(v4) => {
+        match entry.addr.addr().to_canonical() {
+            crate::net::NetAddr::V4(v4) => {
                 NETWORK_IPV4.encode(&mut out);
                 u8::try_from(IPV4_LENGTH)
                     .expect("IPV4_LENGTH fits in u8")
                     .encode(&mut out);
                 v4.octets().encode(&mut out);
             }
-            std::net::IpAddr::V6(v6) => {
+            crate::net::NetAddr::V6(v6) => {
                 NETWORK_IPV6.encode(&mut out);
                 u8::try_from(IPV6_LENGTH)
                     .expect("IPV6_LENGTH fits in u8")
                     .encode(&mut out);
                 v6.octets().encode(&mut out);
+            }
+            crate::net::NetAddr::TorV3(pubkey) => {
+                NETWORK_TORV3.encode(&mut out);
+                u8::try_from(TORV3_LENGTH)
+                    .expect("TORV3_LENGTH fits in u8")
+                    .encode(&mut out);
+                pubkey.encode(&mut out);
             }
         }
         entry.addr.port().to_be_bytes().encode(&mut out);
@@ -300,7 +334,7 @@ pub(crate) fn decode_v1(input: &mut &[u8]) -> Result<Vec<WireAddr>, AddrError> {
         let port = read_port(input)?;
         let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)).to_canonical();
         addresses.push(WireAddr {
-            addr: std::net::SocketAddr::new(ip, port),
+            addr: crate::net::NetSocketAddr::from_socket_addr(std::net::SocketAddr::new(ip, port)),
             services,
             time,
         });
@@ -327,27 +361,30 @@ pub(crate) fn decode_v2(input: &mut &[u8]) -> Result<Vec<WireAddr>, AddrError> {
             .ok_or(AddrError::Payload(crate::serialize::Error::UnexpectedEnd))?;
         *input = rest;
         let port = read_port(input)?;
-        let ip = match network {
+        let addr = match network {
             NETWORK_IPV4 => match *bytes {
-                [a, b, c, d] => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))),
+                [a, b, c, d] => Some(crate::net::NetAddr::V4(std::net::Ipv4Addr::new(a, b, c, d))),
                 _ => return Err(AddrError::AddressLength { network, length }),
             },
             NETWORK_IPV6 => match <[u8; 16]>::try_from(bytes) {
                 Ok(octets) if octets[..12] == IPV4_IN_IPV6_PREFIX => None,
-                Ok(octets) => Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))),
+                Ok(octets) => Some(crate::net::NetAddr::V6(std::net::Ipv6Addr::from(octets))),
                 Err(_) => return Err(AddrError::AddressLength { network, length }),
             },
-            NETWORK_TORV3 if length == TORV3_LENGTH => None,
+            NETWORK_TORV3 => match <[u8; 32]>::try_from(bytes) {
+                Ok(pubkey) => Some(crate::net::NetAddr::TorV3(pubkey)),
+                Err(_) => return Err(AddrError::AddressLength { network, length }),
+            },
             NETWORK_I2P if length == I2P_LENGTH => None,
             NETWORK_CJDNS if length == CJDNS_LENGTH => None,
-            NETWORK_TORV3 | NETWORK_I2P | NETWORK_CJDNS => {
+            NETWORK_I2P | NETWORK_CJDNS => {
                 return Err(AddrError::AddressLength { network, length });
             }
             _ => None,
         };
-        if let Some(ip) = ip {
+        if let Some(addr) = addr {
             addresses.push(WireAddr {
-                addr: std::net::SocketAddr::new(ip, port),
+                addr: crate::net::NetSocketAddr::new(addr, port),
                 services,
                 time,
             });
@@ -398,7 +435,7 @@ pub(crate) mod fuzz {
             &mut self,
             msg_type: crate::protocol::MessageType,
             payload: &[u8],
-            decoded: Result<Vec<std::net::SocketAddr>, super::AddrError>,
+            decoded: Result<Vec<crate::net::NetSocketAddr>, super::AddrError>,
         ) {
             let before = self.bucket;
             assert!(before.tokens_tenths <= BUCKET_TENTHS_MAX);
@@ -412,7 +449,7 @@ pub(crate) mod fuzz {
                     );
                     let kept = received.accepted().len();
                     assert_eq!(kept + received.rate_limited(), addresses.len());
-                    let received_addrs: Vec<std::net::SocketAddr> =
+                    let received_addrs: Vec<crate::net::NetSocketAddr> =
                         received.accepted().iter().map(|entry| entry.addr).collect();
                     assert_eq!(received_addrs, addresses[..kept]);
                     let tokens_count = usize::try_from(refilled / super::ADDRESS_COST_TENTHS)
@@ -454,7 +491,9 @@ pub(crate) mod fuzz {
                 1 => Tail::TooMany,
                 2 => match KNOWN_LENGTHS.iter().find(|(network, _)| *network == choice) {
                     Some(&(network, length))
-                        if network != super::NETWORK_IPV4 && network != super::NETWORK_IPV6 =>
+                        if network != super::NETWORK_IPV4
+                            && network != super::NETWORK_IPV6
+                            && network != super::NETWORK_TORV3 =>
                     {
                         Tail::Dropped { network, length }
                     }
@@ -599,7 +638,7 @@ pub(crate) mod fuzz {
     fn decode(
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
-    ) -> Result<Vec<std::net::SocketAddr>, super::AddrError> {
+    ) -> Result<Vec<crate::net::NetSocketAddr>, super::AddrError> {
         let mut input = payload;
         let entries = if msg_type == crate::protocol::ADDRV2 {
             super::decode_v2(&mut input)?
@@ -610,12 +649,12 @@ pub(crate) mod fuzz {
         Ok(entries.into_iter().map(|entry| entry.addr).collect())
     }
 
-    fn check_addresses(addresses: &[std::net::SocketAddr]) {
+    fn check_addresses(addresses: &[crate::net::NetSocketAddr]) {
         assert!(addresses.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
         for address in addresses {
-            match address.ip() {
-                std::net::IpAddr::V4(_) => {}
-                std::net::IpAddr::V6(ip) => assert_eq!(ip.to_ipv4_mapped(), None, "{address}"),
+            match address.addr() {
+                crate::net::NetAddr::V4(_) | crate::net::NetAddr::TorV3(_) => {}
+                crate::net::NetAddr::V6(ip) => assert_eq!(ip.to_ipv4_mapped(), None, "{address}"),
             }
         }
     }
@@ -632,7 +671,7 @@ pub(crate) mod fuzz {
             .expect("the encode writes the checksum")
     }
 
-    fn written_addresses(data: &[u8], count: usize) -> Vec<std::net::SocketAddr> {
+    fn written_addresses(data: &[u8], count: usize) -> Vec<crate::net::NetSocketAddr> {
         let mut bytes = data.iter().copied().cycle();
         (0..count)
             .map(|_| {
@@ -648,18 +687,22 @@ pub(crate) mod fuzz {
                     .expect("an entry holds an ip");
                 let port = <[u8; 2]>::try_from(port).expect("an entry holds a port");
                 let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*ip)).to_canonical();
-                std::net::SocketAddr::new(ip, u16::from_be_bytes(port))
+                crate::net::NetSocketAddr::from_socket_addr(std::net::SocketAddr::new(
+                    ip,
+                    u16::from_be_bytes(port),
+                ))
             })
             .collect()
     }
 
-    fn v1_payload(addresses: &[std::net::SocketAddr], count: usize) -> Vec<u8> {
+    fn v1_payload(addresses: &[crate::net::NetSocketAddr], count: usize) -> Vec<u8> {
         let mut payload = Vec::new();
         crate::serialize::write_compact_size(&mut payload, count);
         for (index, address) in addresses.iter().enumerate() {
-            let ip = match address.ip() {
-                std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
-                std::net::IpAddr::V6(ip) => ip,
+            let ip = match address.addr() {
+                crate::net::NetAddr::V4(ip) => ip.to_ipv6_mapped(),
+                crate::net::NetAddr::V6(ip) => ip,
+                crate::net::NetAddr::TorV3(_) => continue,
             };
             payload.extend(
                 u32::try_from(index)
@@ -674,7 +717,7 @@ pub(crate) mod fuzz {
     }
 
     fn v2_payload(
-        addresses: &[std::net::SocketAddr],
+        addresses: &[crate::net::NetSocketAddr],
         count: usize,
         tail: Option<(u8, usize)>,
     ) -> Vec<u8> {
@@ -687,14 +730,18 @@ pub(crate) mod fuzz {
                     .to_le_bytes(),
             );
             crate::serialize::write_compact_size(&mut payload, index);
-            match address.ip() {
-                std::net::IpAddr::V4(ip) => {
+            match address.addr() {
+                crate::net::NetAddr::V4(ip) => {
                     payload.extend([super::NETWORK_IPV4, 4]);
                     payload.extend(ip.octets());
                 }
-                std::net::IpAddr::V6(ip) => {
+                crate::net::NetAddr::V6(ip) => {
                     payload.extend([super::NETWORK_IPV6, 16]);
                     payload.extend(ip.octets());
+                }
+                crate::net::NetAddr::TorV3(pubkey) => {
+                    payload.extend([super::NETWORK_TORV3, 32]);
+                    payload.extend(pubkey);
                 }
             }
             payload.extend(address.port().to_be_bytes());
@@ -824,7 +871,7 @@ mod tests {
     fn accept_all(
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
-    ) -> Result<Vec<std::net::SocketAddr>, super::AddrError> {
+    ) -> Result<Vec<crate::net::NetSocketAddr>, super::AddrError> {
         Ok(accept_all_entries(msg_type, payload)?
             .into_iter()
             .map(|entry| entry.addr)
@@ -848,17 +895,17 @@ mod tests {
     fn core_addr_and_addrv2_vectors_decode_to_the_same_addresses() {
         let expected = vec![
             super::ReceivedAddr {
-                addr: localhost(0),
+                addr: localhost(0).into(),
                 services: 0,
                 time: 0x4966_bc61,
             },
             super::ReceivedAddr {
-                addr: localhost(0x00f1),
+                addr: localhost(0x00f1).into(),
                 services: 1,
                 time: 0x8376_6279,
             },
             super::ReceivedAddr {
-                addr: localhost(0xf1f2),
+                addr: localhost(0xf1f2).into(),
                 services: 0x0448,
                 time: u32::MAX,
             },
@@ -884,7 +931,10 @@ mod tests {
         let addresses = [v4(7), localhost(8333)];
         assert_eq!(
             accept_all(crate::protocol::ADDR, &v1_payload(&addresses)),
-            Ok(addresses.to_vec())
+            Ok(addresses
+                .into_iter()
+                .map(crate::net::NetSocketAddr::from)
+                .collect())
         );
     }
 
@@ -905,8 +955,9 @@ mod tests {
         assert_eq!(
             accept_all(crate::protocol::ADDRV2, &payload),
             Ok(vec![
-                std::net::SocketAddr::from(([1, 2, 3, 4], 8333)),
-                localhost(8333),
+                std::net::SocketAddr::from(([1, 2, 3, 4], 8333)).into(),
+                crate::net::NetSocketAddr::tor_v3([0xaa; 32], 8333),
+                localhost(8333).into(),
             ])
         );
     }
@@ -951,7 +1002,9 @@ mod tests {
         payload.extend(8333_u16.to_be_bytes());
         assert_eq!(
             accept_all(crate::protocol::ADDRV2, &payload),
-            Ok(vec![std::net::SocketAddr::from(([1, 2, 3, 4], 8333))])
+            Ok(vec![
+                std::net::SocketAddr::from(([1, 2, 3, 4], 8333)).into()
+            ])
         );
     }
 
@@ -981,7 +1034,10 @@ mod tests {
         let full = vec![v4(1); crate::p2p_bounds::ADDR_COUNT_MAX];
         assert_eq!(
             accept_all(crate::protocol::ADDR, &v1_payload(&full)),
-            Ok(full)
+            Ok(full
+                .into_iter()
+                .map(crate::net::NetSocketAddr::from)
+                .collect())
         );
         let entries =
             vec![v2_entry(super::NETWORK_IPV4, &[1, 2, 3, 4]); crate::p2p_bounds::ADDR_COUNT_MAX];
@@ -1099,17 +1155,17 @@ mod tests {
     fn encode_matches_core_vectors_and_roundtrips_v1_v2_and_empty_messages() {
         let entries = [
             super::WireAddr {
-                addr: localhost(0),
+                addr: localhost(0).into(),
                 services: 0,
                 time: 0x4966_bc61,
             },
             super::WireAddr {
-                addr: localhost(0x00f1),
+                addr: localhost(0x00f1).into(),
                 services: 1,
                 time: 0x8376_6279,
             },
             super::WireAddr {
-                addr: localhost(0xf1f2),
+                addr: localhost(0xf1f2).into(),
                 services: 0x0448,
                 time: u32::MAX,
             },
@@ -1129,12 +1185,12 @@ mod tests {
         );
         let mixed = [
             super::WireAddr {
-                addr: v4(1),
+                addr: v4(1).into(),
                 services: u64::MAX,
                 time: 1_700_000_000,
             },
             super::WireAddr {
-                addr: mapped_v4,
+                addr: mapped_v4.into(),
                 services: 0x1_0000,
                 time: 42,
             },
@@ -1142,7 +1198,8 @@ mod tests {
                 addr: std::net::SocketAddr::new(
                     std::net::IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
                     18333,
-                ),
+                )
+                .into(),
                 services: 9,
                 time: 0,
             },
@@ -1150,7 +1207,7 @@ mod tests {
         let expected_canonical = [
             mixed[0],
             super::WireAddr {
-                addr: v4(9),
+                addr: v4(9).into(),
                 services: 0x1_0000,
                 time: 42,
             },
@@ -1173,7 +1230,7 @@ mod tests {
 
         let max_entries = vec![
             super::WireAddr {
-                addr: v4(2),
+                addr: v4(2).into(),
                 services: 9,
                 time: 1,
             };
@@ -1183,7 +1240,7 @@ mod tests {
         assert!(super::encode_v2(&max_entries).is_ok());
         let mut over = max_entries;
         over.push(super::WireAddr {
-            addr: v4(3),
+            addr: v4(3).into(),
             services: 9,
             time: 2,
         });
@@ -1226,5 +1283,33 @@ mod tests {
             super::check_ignored_addr_count(&over),
             Err(super::AddrError::TooMany(1_001))
         );
+    }
+
+    #[test]
+    fn addrv2_roundtrips_tor_v3_while_v1_skips_it() {
+        let tor_pubkey = [0x3c_u8; crate::net::TORV3_PUBKEY_LEN];
+        let tor_addr = crate::net::NetSocketAddr::tor_v3(tor_pubkey, 8333);
+        let entries = [
+            super::WireAddr {
+                addr: v4(10).into(),
+                services: 9,
+                time: 1_700_000_000,
+            },
+            super::WireAddr {
+                addr: tor_addr,
+                services: 1,
+                time: 1_700_000_100,
+            },
+        ];
+
+        let encoded_v2 = super::encode_v2(&entries).unwrap();
+        let mut cursor_v2 = encoded_v2.as_slice();
+        assert_eq!(super::decode_v2(&mut cursor_v2).unwrap(), entries);
+        assert!(cursor_v2.is_empty());
+
+        let encoded_v1 = super::encode_v1(&entries).unwrap();
+        let mut cursor_v1 = encoded_v1.as_slice();
+        assert_eq!(super::decode_v1(&mut cursor_v1).unwrap(), vec![entries[0]]);
+        assert!(cursor_v1.is_empty());
     }
 }

@@ -199,8 +199,8 @@ impl Violation {
 
 #[derive(Debug, Default)]
 pub struct Discouraged {
-    order: std::collections::VecDeque<std::net::IpAddr>,
-    members: std::collections::HashSet<std::net::IpAddr>,
+    order: std::collections::VecDeque<crate::net::NetAddr>,
+    members: std::collections::HashSet<crate::net::NetAddr>,
 }
 
 impl Discouraged {
@@ -208,8 +208,8 @@ impl Discouraged {
         Discouraged::default()
     }
 
-    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
-        self.members.contains(&ip.to_canonical())
+    pub fn contains(&self, addr: impl Into<crate::net::NetAddr>) -> bool {
+        self.members.contains(&addr.into().to_canonical())
     }
 
     pub fn len(&self) -> usize {
@@ -221,17 +221,21 @@ impl Discouraged {
         self.len() == 0
     }
 
-    pub(crate) fn punish(&mut self, ip: std::net::IpAddr, violation: Option<Violation>) {
+    pub(crate) fn punish(
+        &mut self,
+        addr: impl Into<crate::net::NetAddr>,
+        violation: Option<Violation>,
+    ) {
         match violation.map(Violation::penalty) {
-            Some(Penalty::DisconnectAndDiscourage) => self.discourage(ip),
+            Some(Penalty::DisconnectAndDiscourage) => self.discourage(addr),
             Some(Penalty::Disconnect) | None => {}
         }
     }
 
-    pub fn discourage(&mut self, ip: std::net::IpAddr) {
+    pub fn discourage(&mut self, addr: impl Into<crate::net::NetAddr>) {
         assert_eq!(self.order.len(), self.members.len());
         assert!(self.order.len() <= DISCOURAGED_MAX);
-        let canonical = ip.to_canonical();
+        let canonical = addr.into().to_canonical();
         if self.members.contains(&canonical) {
             return;
         }
@@ -317,7 +321,10 @@ mod tests {
         assert_eq!(discouraged.order.len(), super::DISCOURAGED_MAX);
         assert!(discouraged.contains(ip(0)));
         discouraged.discourage(ip(0));
-        assert_eq!(discouraged.order.front(), Some(&ip(0)));
+        assert_eq!(
+            discouraged.order.front().copied(),
+            Some(crate::net::NetAddr::from_ip(ip(0)))
+        );
         discouraged.discourage(ip(max));
         assert_eq!(discouraged.order.len(), super::DISCOURAGED_MAX);
         assert!(!discouraged.contains(ip(0)));

@@ -666,7 +666,7 @@ impl ConnectionType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerInfo {
     id: u64,
-    address: std::net::SocketAddr,
+    address: crate::net::RemoteAddr,
     services: crate::protocol::ServiceFlags,
     version: i32,
     subver: String,
@@ -690,7 +690,7 @@ pub struct PeerInfo {
 impl PeerInfo {
     pub fn outbound(
         id: u64,
-        address: std::net::SocketAddr,
+        address: impl Into<crate::net::RemoteAddr>,
         version: &crate::protocol::Version,
         conntime: u64,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
@@ -702,7 +702,7 @@ impl PeerInfo {
             .expect("clamped offset fits in i64");
         PeerInfo {
             id,
-            address,
+            address: address.into(),
             services: version.services(),
             version: version.version(),
             subver: sanitize_subver(version.user_agent().as_bytes()),
@@ -759,6 +759,7 @@ pub struct Server {
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stale_tip: Box<dyn Fn() -> bool>,
+    proxy: crate::net::ProxyConfig,
     stop: std::cell::Cell<bool>,
 }
 
@@ -766,6 +767,7 @@ impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
             .field("cookie", &self.cookie.path)
+            .field("proxy", &self.proxy)
             .field("stop", &self.stop.get())
             .finish()
     }
@@ -779,6 +781,24 @@ impl Server {
         peers: impl Fn() -> Vec<PeerInfo> + 'static,
         stale_tip: impl Fn() -> bool + 'static,
     ) -> Result<Server, std::io::Error> {
+        Self::start_with_proxy(
+            chain,
+            cookie_path,
+            started,
+            peers,
+            stale_tip,
+            crate::net::ProxyConfig::default(),
+        )
+    }
+
+    pub fn start_with_proxy(
+        chain: crate::chain::ChainView,
+        cookie_path: std::path::PathBuf,
+        started: std::time::Instant,
+        peers: impl Fn() -> Vec<PeerInfo> + 'static,
+        stale_tip: impl Fn() -> bool + 'static,
+        proxy: crate::net::ProxyConfig,
+    ) -> Result<Server, std::io::Error> {
         let cookie = CookieFile::create(cookie_path)?;
         Ok(Server {
             chain,
@@ -786,6 +806,7 @@ impl Server {
             started,
             peers: Box::new(peers),
             stale_tip: Box::new(stale_tip),
+            proxy,
             stop: std::cell::Cell::new(false),
         })
     }
@@ -1351,14 +1372,40 @@ impl Server {
         let warnings = self.warnings(&peers);
         let local_services = crate::protocol::ServiceFlags::NONE;
         let networks = [
-            ("ipv4", false, true),
-            ("ipv6", false, true),
-            ("onion", true, false),
-            ("i2p", true, false),
-            ("cjdns", true, false),
+            (
+                "ipv4",
+                self.proxy
+                    .is_network_limited(crate::addr_relay::AddrNetwork::Ipv4),
+                self.proxy
+                    .is_network_reachable(crate::addr_relay::AddrNetwork::Ipv4),
+                self.proxy
+                    .network_proxy(crate::addr_relay::AddrNetwork::Ipv4),
+            ),
+            (
+                "ipv6",
+                self.proxy
+                    .is_network_limited(crate::addr_relay::AddrNetwork::Ipv6),
+                self.proxy
+                    .is_network_reachable(crate::addr_relay::AddrNetwork::Ipv6),
+                self.proxy
+                    .network_proxy(crate::addr_relay::AddrNetwork::Ipv6),
+            ),
+            (
+                "onion",
+                self.proxy
+                    .is_network_limited(crate::addr_relay::AddrNetwork::Onion),
+                self.proxy
+                    .is_network_reachable(crate::addr_relay::AddrNetwork::Onion),
+                self.proxy
+                    .network_proxy(crate::addr_relay::AddrNetwork::Onion),
+            ),
+            ("i2p", true, false, None),
+            ("cjdns", true, false, None),
         ]
         .into_iter()
-        .map(|(name, limited, reachable)| {
+        .map(|(name, limited, reachable, proxy)| {
+            let proxy_str = proxy.map(|addr| addr.to_string()).unwrap_or_default();
+            let randomize = proxy.is_some();
             crate::json::Value::Object(vec![
                 (
                     String::from("name"),
@@ -1369,13 +1416,10 @@ impl Server {
                     String::from("reachable"),
                     crate::json::Value::Bool(reachable),
                 ),
-                (
-                    String::from("proxy"),
-                    crate::json::Value::String(String::new()),
-                ),
+                (String::from("proxy"), crate::json::Value::String(proxy_str)),
                 (
                     String::from("proxy_randomize_credentials"),
-                    crate::json::Value::Bool(false),
+                    crate::json::Value::Bool(randomize),
                 ),
             ])
         })
@@ -1464,8 +1508,8 @@ impl Server {
                     ),
                     (
                         String::from("network"),
-                        crate::json::Value::String(String::from(ip_network_name(
-                            peer.address.ip(),
+                        crate::json::Value::String(String::from(remote_addr_network_name(
+                            &peer.address,
                         ))),
                     ),
                     (
@@ -1848,6 +1892,27 @@ fn sanitize_subver(bytes: &[u8]) -> String {
     }
     assert!(out.len() <= bytes.len());
     out
+}
+
+fn remote_addr_network_name(addr: &crate::net::RemoteAddr) -> &'static str {
+    match addr {
+        crate::net::RemoteAddr::Socket(sock) => net_addr_network_name(sock.addr()),
+        crate::net::RemoteAddr::Domain { host, .. } => {
+            if crate::net::is_onion_host(host) {
+                "onion"
+            } else {
+                "not_publicly_routable"
+            }
+        }
+    }
+}
+
+fn net_addr_network_name(addr: crate::net::NetAddr) -> &'static str {
+    match addr.to_canonical() {
+        crate::net::NetAddr::V4(v4) => ip_network_name(std::net::IpAddr::V4(v4)),
+        crate::net::NetAddr::V6(v6) => ip_network_name(std::net::IpAddr::V6(v6)),
+        crate::net::NetAddr::TorV3(_) => "onion",
+    }
 }
 
 fn ip_network_name(ip: std::net::IpAddr) -> &'static str {
@@ -2298,6 +2363,7 @@ pub(crate) mod fuzz {
                 started: std::time::Instant::now(),
                 peers: Box::new(Vec::new),
                 stale_tip: Box::new(|| false),
+                proxy: crate::net::ProxyConfig::default(),
                 stop: std::cell::Cell::new(false),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
@@ -5317,5 +5383,170 @@ mod tests {
         let expected_reversed: String =
             raw.iter().rev().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(reversed, expected_reversed);
+    }
+
+    #[test]
+    fn getnetworkinfo_reports_live_proxy_and_onlynet_state() {
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let proxy_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9050));
+        let onion_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9150));
+
+        let cases = [
+            (
+                crate::net::ProxyConfig::default(),
+                (false, true, "", false),
+                (false, true, "", false),
+                (true, false, "", false),
+            ),
+            (
+                crate::net::ProxyConfig {
+                    proxy: Some(proxy_addr),
+                    onion: None,
+                    onlynet: crate::net::AllowedNetworks::ALL,
+                },
+                (false, true, "127.0.0.1:9050", true),
+                (false, true, "127.0.0.1:9050", true),
+                (false, true, "127.0.0.1:9050", true),
+            ),
+            (
+                crate::net::ProxyConfig {
+                    proxy: None,
+                    onion: Some(onion_addr),
+                    onlynet: crate::net::AllowedNetworks {
+                        ipv4: false,
+                        ipv6: false,
+                        onion: true,
+                    },
+                },
+                (true, false, "", false),
+                (true, false, "", false),
+                (false, true, "127.0.0.1:9150", true),
+            ),
+        ];
+
+        let version = <crate::protocol::Version as crate::serialize::Decode>::decode(
+            &mut crate::fixtures::version_payload().as_slice(),
+        )
+        .unwrap();
+        let tor_peer_addr =
+            crate::net::NetSocketAddr::tor_v3([0x44_u8; crate::net::TORV3_PUBKEY_LEN], 8333);
+        let port = std::num::NonZeroU16::new(8333).unwrap();
+        let proxied_clearnet_domain = crate::net::RemoteAddr::domain(
+            &crate::net::Name::new("node.example.invalid").unwrap(),
+            port,
+        );
+        let proxied_onion_domain =
+            crate::net::RemoteAddr::domain(&crate::net::Name::new("short.onion").unwrap(), port);
+
+        for (index, (proxy, exp_v4, exp_v6, exp_onion)) in cases.into_iter().enumerate() {
+            let cookie = temp_cookie(&format!("proxy-info-{index}"));
+            let peer_info = super::PeerInfo::outbound(
+                1,
+                tor_peer_addr,
+                &version,
+                1_700_000_000,
+                None,
+                super::ConnectionType::OutboundFullRelay,
+                None,
+            );
+            let clearnet_domain_peer = super::PeerInfo::outbound(
+                2,
+                proxied_clearnet_domain.clone(),
+                &version,
+                1_700_000_000,
+                None,
+                super::ConnectionType::Manual,
+                None,
+            );
+            let onion_domain_peer = super::PeerInfo::outbound(
+                3,
+                proxied_onion_domain.clone(),
+                &version,
+                1_700_000_000,
+                None,
+                super::ConnectionType::Manual,
+                None,
+            );
+            let server = super::Server::start_with_proxy(
+                chain.view(),
+                cookie,
+                std::time::Instant::now(),
+                move || {
+                    vec![
+                        peer_info.clone(),
+                        clearnet_domain_peer.clone(),
+                        onion_domain_peer.clone(),
+                    ]
+                },
+                || false,
+                proxy,
+            )
+            .unwrap();
+            let auth = format!(
+                "Basic {}",
+                encode_base64(server.cookie.credentials.as_bytes())
+            );
+            let net_info = ok_json(post(
+                &server,
+                Some(&auth),
+                r#"{"jsonrpc":"2.0","id":1,"method":"getnetworkinfo","params":[]}"#,
+            ));
+            let result = field(&net_info, "result");
+            let crate::json::Value::Array(networks) = field(result, "networks") else {
+                panic!("expected networks array");
+            };
+            let check = |name: &str, expected: (bool, bool, &str, bool)| {
+                let entry = networks
+                    .iter()
+                    .find(|n| field(n, "name").as_str() == Some(name))
+                    .unwrap();
+                assert_eq!(
+                    field(entry, "limited").as_bool(),
+                    Some(expected.0),
+                    "{name}"
+                );
+                assert_eq!(
+                    field(entry, "reachable").as_bool(),
+                    Some(expected.1),
+                    "{name}"
+                );
+                assert_eq!(field(entry, "proxy").as_str(), Some(expected.2), "{name}");
+                assert_eq!(
+                    field(entry, "proxy_randomize_credentials").as_bool(),
+                    Some(expected.3),
+                    "{name}"
+                );
+            };
+            check("ipv4", exp_v4);
+            check("ipv6", exp_v6);
+            check("onion", exp_onion);
+
+            let peers_resp = ok_json(post(
+                &server,
+                Some(&auth),
+                r#"{"jsonrpc":"2.0","id":2,"method":"getpeerinfo","params":[]}"#,
+            ));
+            let crate::json::Value::Array(peer_list) = field(&peers_resp, "result") else {
+                panic!("expected peer array");
+            };
+            assert_eq!(field(&peer_list[0], "network").as_str(), Some("onion"));
+            assert_eq!(
+                field(&peer_list[0], "addr").as_str(),
+                Some(tor_peer_addr.to_string().as_str())
+            );
+            assert_eq!(
+                field(&peer_list[1], "network").as_str(),
+                Some("not_publicly_routable")
+            );
+            assert_eq!(
+                field(&peer_list[1], "addr").as_str(),
+                Some("node.example.invalid:8333")
+            );
+            assert_eq!(field(&peer_list[2], "network").as_str(), Some("onion"));
+            assert_eq!(
+                field(&peer_list[2], "addr").as_str(),
+                Some("short.onion:8333")
+            );
+        }
     }
 }

@@ -95,8 +95,8 @@ the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
 shows no such tip within 2 min. A tip at genesis never starts this timer. It
 also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
 elo sends `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
-the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4 and
-IPv6 addresses. It ignores the addresses from an anchor. It disconnects and
+the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4,
+IPv6, and Tor v3 addresses. It ignores the addresses from an anchor. It disconnects and
 discourages a peer that sends more than 1000 addresses in one message. It accepts 1 address each 10 s
 from a peer, up to 1000, plus 1000 for the reply to `getaddr`, and drops the
 others. Accepted addresses go into the address manager's New and Tried tables
@@ -117,7 +117,7 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
@@ -157,7 +157,13 @@ network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--script-threads <count>` sets the script verification thread count, and
-`--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap. Value
+`--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap.
+`--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
+randomized RFC 1929 credentials for stream isolation and disables OS DNS
+resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
+routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
+`--proxy` if set). `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
+to the specified network(s) and may be repeated. Value
 options accept both `--flag value` and `--flag=value`. For paths starting with
 `--` or a dash followed by an ASCII letter, use `--flag=value` (for example,
 `--datadir=-data`). Run `elo --help` for the full list of options.

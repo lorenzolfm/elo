@@ -5,17 +5,18 @@ const _: () = assert!(ANCHORS_MAX <= u8::MAX as usize);
 const FILENAME: &str = "anchors.dat";
 const FILENAME_TMP: &str = "anchors.dat.tmp";
 
-const FILE_MAGIC: [u8; 8] = *b"ELOANCH1";
+const FILE_MAGIC: [u8; 8] = *b"ELOANCH2";
 const KIND_IPV4: u8 = 4;
 const KIND_IPV6: u8 = 6;
+const KIND_TORV3: u8 = 8;
 const CHECKSUM_LEN: usize = 32;
 const HEADER_LEN: usize = 13;
 const FILE_BYTES_MIN: usize = 45;
-const FILE_BYTES_MAX: usize = 83;
-const READ_BYTES_MAX: u64 = 84;
+const FILE_BYTES_MAX: usize = 115;
+const READ_BYTES_MAX: u64 = 116;
 
 const _: () = assert!(FILE_BYTES_MIN == HEADER_LEN + CHECKSUM_LEN);
-const _: () = assert!(FILE_BYTES_MAX == HEADER_LEN + ANCHORS_MAX * 19 + CHECKSUM_LEN);
+const _: () = assert!(FILE_BYTES_MAX == HEADER_LEN + ANCHORS_MAX * 35 + CHECKSUM_LEN);
 const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +43,7 @@ enum DecodeError {
 pub fn save(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
-    anchors: &[std::net::SocketAddr],
+    anchors: &[crate::net::NetSocketAddr],
 ) -> Result<(), std::io::Error> {
     let encoded = encode(network, anchors);
     let tmp_path = dir.join(FILENAME_TMP);
@@ -118,26 +119,28 @@ fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
 #[cfg(any(test, fuzzing))]
 pub(crate) fn round_trip(
     network: crate::chainparams::Network,
-    anchors: &[std::net::SocketAddr],
-) -> Vec<std::net::SocketAddr> {
+    anchors: &[crate::net::NetSocketAddr],
+) -> Vec<crate::net::NetSocketAddr> {
     let encoded = encode(network, anchors);
     let recovered: Vec<_> = decode(network, &encoded)
         .expect("saved anchors decode")
         .into_iter()
-        .map(crate::net::PeerAddress::socket_addr)
+        .map(crate::net::PeerAddress::net_socket_addr)
         .collect();
     assert_eq!(recovered, anchors);
     recovered
 }
 
-fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]) -> Vec<u8> {
-    let mut unique: Vec<std::net::SocketAddr> = Vec::with_capacity(ANCHORS_MAX);
+fn encode(network: crate::chainparams::Network, anchors: &[crate::net::NetSocketAddr]) -> Vec<u8> {
+    let mut unique: Vec<crate::net::NetSocketAddr> = Vec::with_capacity(ANCHORS_MAX);
     for &address in anchors {
         if unique.len() == ANCHORS_MAX {
             break;
         }
-        let canonical = std::net::SocketAddr::new(address.ip().to_canonical(), address.port());
-        if crate::net::PeerAddress::new(canonical).is_some() && !unique.contains(&canonical) {
+        let canonical = address.to_canonical();
+        if crate::net::PeerAddress::from_net_socket(canonical).is_some()
+            && !unique.contains(&canonical)
+        {
             unique.push(canonical);
         }
     }
@@ -149,14 +152,18 @@ fn encode(network: crate::chainparams::Network, anchors: &[std::net::SocketAddr]
     out.extend_from_slice(&network.magic());
     out.push(u8::try_from(unique.len()).unwrap_or(u8::MAX));
     for address in unique {
-        match address.ip() {
-            std::net::IpAddr::V4(v4) => {
+        match address.addr() {
+            crate::net::NetAddr::V4(v4) => {
                 out.push(KIND_IPV4);
                 out.extend_from_slice(&v4.octets());
             }
-            std::net::IpAddr::V6(v6) => {
+            crate::net::NetAddr::V6(v6) => {
                 out.push(KIND_IPV6);
                 out.extend_from_slice(&v6.octets());
+            }
+            crate::net::NetAddr::TorV3(pubkey) => {
+                out.push(KIND_TORV3);
+                out.extend_from_slice(&pubkey);
             }
         }
         out.extend_from_slice(&address.port().to_be_bytes());
@@ -205,20 +212,29 @@ fn decode(
             return Err(DecodeError::TooShort);
         };
         cursor = rest;
-        let ip = match kind {
+        let addr = match kind {
             KIND_IPV4 => {
                 let Some((octets, rest)) = cursor.split_first_chunk::<4>() else {
                     return Err(DecodeError::TooShort);
                 };
                 cursor = rest;
-                std::net::IpAddr::V4(std::net::Ipv4Addr::from(*octets))
+                crate::net::NetAddr::V4(std::net::Ipv4Addr::from(*octets))
             }
             KIND_IPV6 => {
                 let Some((octets, rest)) = cursor.split_first_chunk::<16>() else {
                     return Err(DecodeError::TooShort);
                 };
                 cursor = rest;
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(*octets)).to_canonical()
+                crate::net::NetAddr::from(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(*octets)).to_canonical(),
+                )
+            }
+            KIND_TORV3 => {
+                let Some((pubkey, rest)) = cursor.split_first_chunk::<32>() else {
+                    return Err(DecodeError::TooShort);
+                };
+                cursor = rest;
+                crate::net::NetAddr::TorV3(*pubkey)
             }
             other => return Err(DecodeError::InvalidKind(other)),
         };
@@ -226,8 +242,8 @@ fn decode(
             return Err(DecodeError::TooShort);
         };
         cursor = rest;
-        let address = std::net::SocketAddr::new(ip, u16::from_be_bytes(*port));
-        let Some(anchor) = crate::net::PeerAddress::new(address) else {
+        let address = crate::net::NetSocketAddr::new(addr, u16::from_be_bytes(*port));
+        let Some(anchor) = crate::net::PeerAddress::from_net_socket(address) else {
             return Err(DecodeError::InvalidAddress);
         };
         if anchors.contains(&anchor) {
@@ -244,26 +260,32 @@ fn decode(
 
 #[cfg(test)]
 mod tests {
-    fn v4(last: u8, port: u16) -> std::net::SocketAddr {
-        std::net::SocketAddr::new(
+    fn v4(last: u8, port: u16) -> crate::net::NetSocketAddr {
+        crate::net::NetSocketAddr::from(std::net::SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, last)),
             port,
-        )
+        ))
     }
 
-    fn v6(last: u16, port: u16) -> std::net::SocketAddr {
-        std::net::SocketAddr::new(
+    fn v6(last: u16, port: u16) -> crate::net::NetSocketAddr {
+        crate::net::NetSocketAddr::from(std::net::SocketAddr::new(
             std::net::IpAddr::V6(std::net::Ipv6Addr::new(
                 0x2606, 0x4700, 0x4700, 0, 0, 0, 0, last,
             )),
             port,
-        )
+        ))
     }
 
-    fn peers(addresses: &[std::net::SocketAddr]) -> Vec<crate::net::PeerAddress> {
+    fn tor(tag: u8, port: u16) -> crate::net::NetSocketAddr {
+        let mut key = [tag; crate::net::TORV3_PUBKEY_LEN];
+        key[0] = tag.max(1);
+        crate::net::NetSocketAddr::tor_v3(key, port)
+    }
+
+    fn peers(addresses: &[crate::net::NetSocketAddr]) -> Vec<crate::net::PeerAddress> {
         addresses
             .iter()
-            .map(|&address| crate::net::PeerAddress::new(address).unwrap())
+            .map(|&address| crate::net::PeerAddress::from_net_socket(address).unwrap())
             .collect()
     }
 
@@ -302,15 +324,17 @@ mod tests {
         assert_eq!(super::decode(net, &empty), Ok(Vec::new()));
 
         let a1 = v4(1, 8333);
-        let a1_mapped = std::net::SocketAddr::new(
+        let a1_mapped = crate::net::NetSocketAddr::from(std::net::SocketAddr::new(
             std::net::IpAddr::V6(std::net::Ipv4Addr::new(198, 51, 100, 1).to_ipv6_mapped()),
             8333,
-        );
+        ));
         let a2 = v6(0x1111, 8333);
         let a3 = v4(3, 8333);
         let port_zero = v4(4, 0);
-        let unspecified =
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8333);
+        let unspecified = crate::net::NetSocketAddr::from(std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            8333,
+        ));
 
         let encoded = super::encode(net, &[port_zero, unspecified, a1, a1_mapped, a2, a3]);
         assert_eq!(super::decode(net, &encoded), Ok(peers(&[a1, a2])));
@@ -318,11 +342,11 @@ mod tests {
         let one = super::encode(net, &[a1_mapped]);
         assert_eq!(super::decode(net, &one), Ok(peers(&[a1])));
 
-        let max_len = super::encode(net, &[v6(1, 8333), v6(2, 8333)]);
+        let max_len = super::encode(net, &[tor(1, 8333), tor(2, 8333)]);
         assert_eq!(max_len.len(), super::FILE_BYTES_MAX);
         assert_eq!(
             super::decode(net, &max_len),
-            Ok(peers(&[v6(1, 8333), v6(2, 8333)]))
+            Ok(peers(&[tor(1, 8333), tor(2, 8333)]))
         );
     }
 
@@ -505,5 +529,35 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(super::save(&dir, net, &anchors).is_err());
+    }
+
+    #[test]
+    fn tor_v3_anchors_save_load_and_old_magic_falls_back_to_empty() {
+        let dir = temp_dir("torv3");
+        let net = crate::chainparams::Network::Mainnet;
+        let path = dir.join(super::FILENAME);
+
+        let onion_a = tor(0x11, 8333);
+        let onion_b = tor(0x22, 9333);
+        let zero_onion = crate::net::NetSocketAddr::tor_v3([0; crate::net::TORV3_PUBKEY_LEN], 8333);
+        super::save(&dir, net, &[zero_onion, onion_a, onion_b]).unwrap();
+        let loaded = super::load(&dir, net).unwrap();
+        assert_eq!(loaded, peers(&[onion_a, onion_b]));
+        assert!(!path.exists());
+
+        let mut old_magic_body = Vec::new();
+        old_magic_body.extend_from_slice(b"ELOANCH1");
+        old_magic_body.extend_from_slice(&net.magic());
+        old_magic_body.push(0);
+        let old_file = sign(old_magic_body);
+        assert_eq!(
+            super::decode(net, &old_file),
+            Err(super::DecodeError::BadMagic)
+        );
+        std::fs::write(&path, &old_file).unwrap();
+        assert_eq!(super::load(&dir, net).unwrap(), Vec::new());
+        assert!(!path.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -49,6 +49,12 @@ Options:
       Default: embedded ASMap.
   --no-asmap
       Disable ASMap. Mutually exclusive with --asmap.
+  --proxy <ip:port>
+      Connect through a SOCKS5 proxy for all outbound connections.
+  --onion <ip:port>
+      Connect to Tor v3 (.onion) peers through a SOCKS5 proxy.
+  --onlynet <ipv4|ipv6|onion>
+      Only connect to peers on the specified network. Repeatable.
   --peer <host[:port]>
       Connect to an additional peer as IPv4, [IPv6], or hostname with optional :port.
       Repeatable up to 8 times. Exempt from automatic slot and network-group limits.
@@ -153,6 +159,7 @@ struct Options {
     assume_valid: elo::chainparams::AssumeValid,
     script_threads: elo::script_pool::ScriptThreads,
     asmap: AsmapOption,
+    proxy: elo::net::ProxyConfig,
 }
 
 async fn run(options: Options) -> std::process::ExitCode {
@@ -260,7 +267,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         None => Default::default(),
     };
     let peer_config = match options.peers.build_policy(anchors) {
-        Ok(config) => config,
+        Ok(config) => config.with_proxy(options.proxy),
         Err(error) => return exit(&format_args!("peer manager: {error}")),
     };
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
@@ -299,12 +306,13 @@ async fn run(options: Options) -> std::process::ExitCode {
             };
             let peer_view = std::rc::Rc::clone(&rpc_peers);
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
-            let server = match elo::rpc::Server::start(
+            let server = match elo::rpc::Server::start_with_proxy(
                 chain.view(),
                 rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
+                options.proxy,
             ) {
                 Ok(server) => server,
                 Err(error) => {
@@ -385,12 +393,13 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let mut node = elo::node::Node::new(
+    let mut node = elo::node::Node::new_with_proxy(
         chain,
         peer_manager,
         addr_rng,
         &options.peers,
         options.transport,
+        options.proxy,
         &metrics,
         &rpc_peers,
         &rpc_stale_tip,
@@ -653,6 +662,11 @@ enum ParseError {
         flag: &'static str,
         value: String,
     },
+    InvalidProxyAddress {
+        flag: &'static str,
+        value: String,
+    },
+    InvalidOnlyNet(String),
     InvalidAssumeValid(String),
     InvalidNurseryBytes(String),
     InvalidScriptThreads(String),
@@ -697,6 +711,14 @@ impl std::fmt::Display for ParseError {
             ParseError::InvalidAddress { flag, value } => write!(
                 f,
                 "invalid address '{value}' for '{flag}' (expected <port> or <ip>:<port>)"
+            ),
+            ParseError::InvalidProxyAddress { flag, value } => write!(
+                f,
+                "invalid proxy address '{value}' for '{flag}' (expected <ip>:<port>)"
+            ),
+            ParseError::InvalidOnlyNet(value) => write!(
+                f,
+                "invalid network '{value}' for '--onlynet' (expected ipv4, ipv6, or onion)"
             ),
             ParseError::InvalidAssumeValid(value) => write!(
                 f,
@@ -818,6 +840,49 @@ fn parse_bind_address(
         })
 }
 
+fn parse_proxy_address(
+    flag: &'static str,
+    value: &std::ffi::OsStr,
+) -> Result<std::net::SocketAddr, ParseError> {
+    let parsed: Option<std::net::SocketAddr> = value
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .filter(|addr: &std::net::SocketAddr| {
+            addr.port() != 0 && !addr.ip().to_canonical().is_unspecified()
+        });
+    parsed.ok_or_else(|| ParseError::InvalidProxyAddress {
+        flag,
+        value: value.to_string_lossy().into_owned(),
+    })
+}
+
+fn parse_onlynet(
+    value: &std::ffi::OsStr,
+    allowed: &mut Option<elo::net::AllowedNetworks>,
+) -> Result<(), ParseError> {
+    enum OnlyNetChoice {
+        Ipv4,
+        Ipv6,
+        Onion,
+    }
+    let text = value
+        .to_str()
+        .ok_or_else(|| ParseError::InvalidOnlyNet(value.to_string_lossy().into_owned()))?;
+    let choice = match text {
+        "ipv4" => OnlyNetChoice::Ipv4,
+        "ipv6" => OnlyNetChoice::Ipv6,
+        "onion" => OnlyNetChoice::Onion,
+        _ => return Err(ParseError::InvalidOnlyNet(text.to_owned())),
+    };
+    let networks = allowed.get_or_insert(elo::net::AllowedNetworks::NONE);
+    match choice {
+        OnlyNetChoice::Ipv4 => networks.ipv4 = true,
+        OnlyNetChoice::Ipv6 => networks.ipv6 = true,
+        OnlyNetChoice::Onion => networks.onion = true,
+    }
+    Ok(())
+}
+
 fn parse_nursery_bytes(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsize, ParseError> {
     let invalid = || ParseError::InvalidNurseryBytes(value.to_string_lossy().into_owned());
     let text = value.to_str().ok_or_else(invalid)?;
@@ -918,6 +983,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut force_v1 = false;
     let mut script_threads = None;
     let mut asmap = None;
+    let mut proxy = None;
+    let mut onion = None;
+    let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
@@ -1069,6 +1137,24 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                                 asmap = Some(AsmapOption::Disabled);
                             }
                         }
+                    }
+                    b"--proxy" => {
+                        if proxy.is_some() {
+                            return Err(ParseError::DuplicateFlag("--proxy"));
+                        }
+                        let value = take_value("--proxy", inline, args, &mut index)?;
+                        proxy = Some(parse_proxy_address("--proxy", value)?);
+                    }
+                    b"--onion" => {
+                        if onion.is_some() {
+                            return Err(ParseError::DuplicateFlag("--onion"));
+                        }
+                        let value = take_value("--onion", inline, args, &mut index)?;
+                        onion = Some(parse_proxy_address("--onion", value)?);
+                    }
+                    b"--onlynet" => {
+                        let value = take_value("--onlynet", inline, args, &mut index)?;
+                        parse_onlynet(value, &mut onlynet)?;
                     }
                     b"--peer" => {
                         let value = take_value("--peer", inline, args, &mut index)?;
@@ -1267,6 +1353,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         elo::net::Transport::V2FallbackV1
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
+    let proxy_config = elo::net::ProxyConfig {
+        proxy,
+        onion,
+        onlynet: onlynet.unwrap_or(elo::net::AllowedNetworks::ALL),
+    };
     Ok(CliAction::Run(Box::new(Options {
         network,
         peers,
@@ -1278,6 +1369,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
         asmap,
+        proxy: proxy_config,
     })))
 }
 
@@ -1309,9 +1401,13 @@ fn peer_target(peer: &str, network: elo::chainparams::Network) -> Option<elo::no
             Some((host, port)) => (host, port.parse().ok()?),
             None => (peer, network.default_port()),
         };
-        elo::node::PeerTarget::Name {
-            name: elo::net::Name::new(host)?,
-            port,
+        if let Some(pubkey) = elo::net::decode_tor_v3_host(host) {
+            elo::node::PeerTarget::Address(elo::net::PeerAddress::from_tor_v3(pubkey, port.get())?)
+        } else {
+            elo::node::PeerTarget::Name {
+                name: elo::net::Name::new(host)?,
+                port,
+            }
         }
     };
     Some(target)
@@ -1382,7 +1478,7 @@ mod tests {
             ),
             (
                 elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Connect {
-                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)).into(),
                     addresses_count: 1,
                     error: elo::net::ConnectError::Timeout,
                 }),
@@ -2570,6 +2666,9 @@ mod tests {
             "--asmap",
             "--no-asmap",
             "--peer",
+            "--proxy",
+            "--onion",
+            "--onlynet",
             "--connect",
             "-h, --help",
             "-V, --version",
@@ -2590,6 +2689,11 @@ mod tests {
                 flag: "--rpc",
                 value: String::from("bad"),
             },
+            super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("bad"),
+            },
+            super::ParseError::InvalidOnlyNet(String::from("i2p")),
             super::ParseError::InvalidAssumeValid(String::from("xyz")),
             super::ParseError::InvalidNurseryBytes(String::from("0")),
             super::ParseError::InvalidScriptThreads(String::from("0")),
@@ -2808,6 +2912,149 @@ mod tests {
             parse_options(&["--txindex"]),
             Err(super::ParseError::MissingNetwork)
         );
+    }
+
+    #[test]
+    fn proxy_onion_and_onlynet_flags_and_tor_v3_peer_targets_parse_cleanly() {
+        let parsed = parse_options(&[
+            "--proxy",
+            "127.0.0.1:9050",
+            "--onion=127.0.0.1:9150",
+            "--onlynet",
+            "onion",
+            "--onlynet=ipv6",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.proxy.proxy,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
+        assert_eq!(
+            parsed.proxy.onion,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9150)))
+        );
+        assert!(!parsed.proxy.onlynet.ipv4);
+        assert!(parsed.proxy.onlynet.ipv6);
+        assert!(parsed.proxy.onlynet.onion);
+
+        let pubkey = [0x5a_u8; elo::net::TORV3_PUBKEY_LEN];
+        let onion_host = elo::net::encode_tor_v3_host(&pubkey);
+        let onion_with_port = format!("{onion_host}:9333");
+        let with_onion_peers = parse_options(&[
+            "--onion",
+            "127.0.0.1:9050",
+            "mainnet",
+            "--peer",
+            &onion_host,
+            "--peer",
+            &onion_with_port,
+        ])
+        .unwrap();
+        assert_eq!(
+            with_onion_peers.peers,
+            elo::node::PeerMode::Automatic {
+                manual_peers: vec![
+                    elo::node::PeerTarget::Address(
+                        elo::net::PeerAddress::from_tor_v3(pubkey, 8333).unwrap()
+                    ),
+                    elo::node::PeerTarget::Address(
+                        elo::net::PeerAddress::from_tor_v3(pubkey, 9333).unwrap()
+                    ),
+                ],
+            }
+        );
+
+        assert_eq!(
+            parse_options(&["--proxy", "not-an-addr", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("not-an-addr"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "127.0.0.1:0", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("127.0.0.1:0"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "0.0.0.0:9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("0.0.0.0:9050"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--onion", "[::]:9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--onion",
+                value: String::from("[::]:9050"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "[::ffff:0.0.0.0]:9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("[::ffff:0.0.0.0]:9050"),
+            })
+        );
+        let utf8_62 = format!("{}éonion", "a".repeat(55));
+        assert_eq!(
+            parse_options(&["--peer", &utf8_62, "mainnet"]),
+            Err(super::ParseError::InvalidPeer {
+                flag: "--peer",
+                value: utf8_62,
+            })
+        );
+        let mut onlynet_unchanged = None;
+        assert_eq!(
+            super::parse_onlynet(std::ffi::OsStr::new("i2p"), &mut onlynet_unchanged),
+            Err(super::ParseError::InvalidOnlyNet(String::from("i2p")))
+        );
+        assert_eq!(onlynet_unchanged, None);
+        assert_eq!(
+            parse_options(&["--onion", "bad", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--onion",
+                value: String::from("bad"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--onlynet", "i2p", "mainnet"]),
+            Err(super::ParseError::InvalidOnlyNet(String::from("i2p")))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--proxy",
+                "127.0.0.1:9050",
+                "--proxy",
+                "127.0.0.1:9051",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--proxy"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--onion",
+                "127.0.0.1:9050",
+                "--onion",
+                "127.0.0.1:9051",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--onion"))
+        );
+        let repeated_onlynet =
+            parse_options(&["--onlynet", "onion", "--onlynet", "onion", "mainnet"]).unwrap();
+        assert!(!repeated_onlynet.proxy.onlynet.ipv4);
+        assert!(!repeated_onlynet.proxy.onlynet.ipv6);
+        assert!(repeated_onlynet.proxy.onlynet.onion);
+
+        let only_ipv4 = parse_options(&["--onlynet", "ipv4", "mainnet"]).unwrap();
+        assert!(only_ipv4.proxy.onlynet.ipv4);
+        assert!(!only_ipv4.proxy.onlynet.ipv6);
+        assert!(!only_ipv4.proxy.onlynet.onion);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
