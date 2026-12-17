@@ -11,6 +11,7 @@ mod blockfilter;
 pub mod chain;
 mod chain_owner;
 pub mod chainparams;
+pub mod config;
 mod grid;
 mod headerssync;
 mod http;

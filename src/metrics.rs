@@ -102,6 +102,16 @@ const PEER_STATE: Definition = Definition::gauge(
     "The step of the connection to the peer: 1 for the step it is in, 0 for each other.",
 );
 
+const PEER_TRANSPORT: Definition = Definition::gauge(
+    "elo_peer_transport",
+    "1 for the highest connected P2P transport version or none when disconnected, 0 for all others.",
+);
+
+const PEER_V2_FALLBACKS: Definition = Definition::counter(
+    "elo_peer_v2_fallbacks_total",
+    "Plaintext v1 retries after a BIP324 v2 handshake, including failed retries.",
+);
+
 const PEER_STALL_SECONDS: Definition = Definition::gauge(
     "elo_peer_stall_seconds",
     "The age in seconds of the longest active peer stall warning, or 0 when no stall is active.",
@@ -185,6 +195,11 @@ const METRICS_FAILURES: Definition = Definition::counter(
     "The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.",
 );
 
+const RPC_FAILURES: Definition = Definition::counter(
+    "elo_rpc_failures_total",
+    "The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.",
+);
+
 #[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
@@ -193,6 +208,8 @@ pub struct Metrics {
     snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
+    peer_transport: std::cell::Cell<Option<PeerTransport>>,
+    peer_v2_fallbacks: std::cell::Cell<u64>,
     reconnects: std::cell::Cell<u64>,
     peer_pool: std::cell::Cell<PeerPoolSnapshot>,
     peer_connects: [std::cell::Cell<u64>; crate::peer_manager::PeerRole::ALL.len()],
@@ -206,6 +223,16 @@ pub struct Metrics {
     io_failures: std::cell::Cell<u64>,
     timeout_failures: std::cell::Cell<u64>,
     evicted_failures: std::cell::Cell<u64>,
+    rpc_accept_failures: std::cell::Cell<u64>,
+    rpc_io_failures: std::cell::Cell<u64>,
+    rpc_timeout_failures: std::cell::Cell<u64>,
+    rpc_evicted_failures: std::cell::Cell<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PeerTransport {
+    V1,
+    V2,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,6 +353,8 @@ impl Metrics {
             snapshot: None,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
+            peer_transport: std::cell::Cell::new(None),
+            peer_v2_fallbacks: std::cell::Cell::new(0),
             reconnects: std::cell::Cell::new(0),
             peer_pool: std::cell::Cell::new(PeerPoolSnapshot::default()),
             peer_connects: [const { std::cell::Cell::new(0) };
@@ -340,6 +369,10 @@ impl Metrics {
             io_failures: std::cell::Cell::new(0),
             timeout_failures: std::cell::Cell::new(0),
             evicted_failures: std::cell::Cell::new(0),
+            rpc_accept_failures: std::cell::Cell::new(0),
+            rpc_io_failures: std::cell::Cell::new(0),
+            rpc_timeout_failures: std::cell::Cell::new(0),
+            rpc_evicted_failures: std::cell::Cell::new(0),
         }
     }
 
@@ -353,6 +386,8 @@ impl Metrics {
             snapshot: Some(snapshot),
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
+            peer_transport: std::cell::Cell::new(None),
+            peer_v2_fallbacks: std::cell::Cell::new(0),
             reconnects: std::cell::Cell::new(0),
             peer_pool: std::cell::Cell::new(PeerPoolSnapshot::default()),
             peer_connects: [const { std::cell::Cell::new(0) };
@@ -367,6 +402,10 @@ impl Metrics {
             io_failures: std::cell::Cell::new(0),
             timeout_failures: std::cell::Cell::new(0),
             evicted_failures: std::cell::Cell::new(0),
+            rpc_accept_failures: std::cell::Cell::new(0),
+            rpc_io_failures: std::cell::Cell::new(0),
+            rpc_timeout_failures: std::cell::Cell::new(0),
+            rpc_evicted_failures: std::cell::Cell::new(0),
         }
     }
 
@@ -453,6 +492,7 @@ impl Metrics {
         assert!(progress.tip().work() >= self.progress.get().tip().work());
         assert!(progress.utxo().height() <= self.progress.get().utxo().height());
         self.peer.set(PeerState::Wait);
+        self.peer_transport.set(None);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress(progress);
     }
@@ -463,12 +503,32 @@ impl Metrics {
         assert_eq!(progress.chain_id(), self.chain_id);
         assert!(progress.tip().work() >= self.progress.get().tip().work());
         self.peer.set(PeerState::Wait);
+        self.peer_transport.set(None);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress.set(progress);
     }
 
     pub(crate) fn set_peer_state(&self, state: PeerState) {
         self.peer.set(state);
+    }
+
+    pub(crate) fn set_peer_transport(&self, transport: Option<PeerTransport>) {
+        self.peer_transport.set(transport);
+    }
+
+    pub(crate) fn record_v2_fallback(&self) {
+        self.peer_v2_fallbacks
+            .set(self.peer_v2_fallbacks.get().saturating_add(1));
+    }
+
+    pub fn rpc_failed(&self, failure: crate::rpc::Failure) {
+        let failures = match failure {
+            crate::rpc::Failure::Accept => &self.rpc_accept_failures,
+            crate::rpc::Failure::Io => &self.rpc_io_failures,
+            crate::rpc::Failure::Timeout => &self.rpc_timeout_failures,
+            crate::rpc::Failure::Evicted => &self.rpc_evicted_failures,
+        };
+        failures.set(failures.get().saturating_add(1));
     }
 
     pub(crate) fn record_reconnect(&self) {
@@ -556,7 +616,7 @@ impl Metrics {
         }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.text_at(std::time::Instant::now())
     }
 
@@ -627,6 +687,17 @@ impl Metrics {
         for state in PeerState::ALL {
             family.sample_labelled("state", state.name(), u8::from(state == peer));
         }
+        let mut family = text.family(PEER_TRANSPORT);
+        let transport = self.peer_transport.get();
+        for (name, version) in [
+            ("none", None),
+            ("v1", Some(PeerTransport::V1)),
+            ("v2", Some(PeerTransport::V2)),
+        ] {
+            family.sample_labelled("version", name, u8::from(version == transport));
+        }
+        text.family(PEER_V2_FALLBACKS)
+            .sample(self.peer_v2_fallbacks.get());
         text.family(PEER_STALL_SECONDS)
             .sample(progress.peer_stall_seconds_at(now));
         text.family(RECONNECTS).sample(self.reconnects.get());
@@ -678,6 +749,15 @@ impl Metrics {
             ("rate_limited", &self.addresses_rate_limited),
         ] {
             family.sample_labelled("outcome", outcome, count.get());
+        }
+        let mut family = text.family(RPC_FAILURES);
+        for (kind, failures) in [
+            ("accept", &self.rpc_accept_failures),
+            ("io", &self.rpc_io_failures),
+            ("timeout", &self.rpc_timeout_failures),
+            ("evicted", &self.rpc_evicted_failures),
+        ] {
+            family.sample_labelled("kind", kind, failures.get());
         }
         let mut family = text.family(METRICS_FAILURES);
         for (kind, failures) in [
@@ -882,6 +962,7 @@ impl Family<'_> {
     ) {
         let name = self.name;
         assert!(!label.is_empty(), "{name}");
+        assert!(!label.as_bytes()[0].is_ascii_digit(), "{name}");
         assert!(label.bytes().all(name_byte), "{name}");
         assert!(!label_value.contains(['"', '\\', '\n']), "{name}");
         let written = write!(self.text.text, "{name}{{{label}=\"{label_value}\"}} ");
@@ -891,7 +972,7 @@ impl Family<'_> {
 }
 
 const fn name_byte(byte: u8) -> bool {
-    byte.is_ascii_lowercase() || byte == b'_'
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
 }
 
 #[cfg(test)]
@@ -951,6 +1032,14 @@ elo_utreexo_blocks_waiting_proof 0
 ";
 
     const EXPECTED_END: &str = "\
+# HELP elo_peer_transport 1 for the highest connected P2P transport version or none when disconnected, 0 for all others.
+# TYPE elo_peer_transport gauge
+elo_peer_transport{version=\"none\"} 1
+elo_peer_transport{version=\"v1\"} 0
+elo_peer_transport{version=\"v2\"} 0
+# HELP elo_peer_v2_fallbacks_total Plaintext v1 retries after a BIP324 v2 handshake, including failed retries.
+# TYPE elo_peer_v2_fallbacks_total counter
+elo_peer_v2_fallbacks_total 0
 # HELP elo_peer_stall_seconds The age in seconds of the longest active peer stall warning, or 0 when no stall is active.
 # TYPE elo_peer_stall_seconds gauge
 elo_peer_stall_seconds 0
@@ -1012,6 +1101,11 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     const EXPECTED_FAILURES_HEAD: &str = "\
 # HELP elo_metrics_failures_total The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.
 # TYPE elo_metrics_failures_total counter
+";
+
+    const EXPECTED_RPC_FAILURES_HEAD: &str = "\
+# HELP elo_rpc_failures_total The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.
+# TYPE elo_rpc_failures_total counter
 ";
 
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
@@ -1200,6 +1294,15 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         )
     }
 
+    fn rpc_failures(accept: u8, io: u8, timeout: u8, evicted: u8) -> String {
+        format!(
+            "elo_rpc_failures_total{{kind=\"accept\"}} {accept}\n\
+             elo_rpc_failures_total{{kind=\"io\"}} {io}\n\
+             elo_rpc_failures_total{{kind=\"timeout\"}} {timeout}\n\
+             elo_rpc_failures_total{{kind=\"evicted\"}} {evicted}\n"
+        )
+    }
+
     fn traffic(family: usize, counts: [u64; 16]) -> String {
         let name = [
             "elo_peer_received_messages_total",
@@ -1230,12 +1333,13 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; 16]),
             traffic(1, [0; 16]),
             traffic(2, [0; 16]),
             traffic(3, [0; 16]),
+            rpc_failures(0, 0, 0, 0),
             failures(0, 0, 0, 0)
         );
         assert_eq!(metrics().text(), expected);
@@ -1945,6 +2049,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             ("b", "a\nb"),
             ("", "c"),
             ("B", "c"),
+            ("2b", "c"),
             ("b-c", "c"),
         ] {
             let sampled = std::panic::catch_unwind(|| {
@@ -1956,10 +2061,10 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         }
         let mut text = super::Text::new();
         text.family(super::Definition::gauge("elo_a", "A."))
-            .sample_labelled("b", "c_d", 0_u8);
+            .sample_labelled("b2", "c_d", 0_u8);
         assert_eq!(
             text.end(),
-            "# HELP elo_a A.\n# TYPE elo_a gauge\nelo_a{b=\"c_d\"} 0\n"
+            "# HELP elo_a A.\n# TYPE elo_a gauge\nelo_a{b2=\"c_d\"} 0\n"
         );
     }
 
@@ -2154,6 +2259,63 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 .text()
                 .contains("elo_utreexo_blocks_waiting_proof 0\n")
         );
+    }
+
+    #[test]
+    fn peer_transport_updates_and_resets_to_none_on_peer_wait() {
+        let chain = chain_at(0);
+        let metrics = super::Metrics::new(&chain);
+        assert!(metrics.text().contains(
+            "elo_peer_transport{version=\"none\"} 1\n\
+                 elo_peer_transport{version=\"v1\"} 0\n\
+                 elo_peer_transport{version=\"v2\"} 0\n"
+        ));
+        metrics.set_peer_transport(Some(super::PeerTransport::V2));
+        assert!(metrics.text().contains(
+            "elo_peer_transport{version=\"none\"} 0\n\
+                 elo_peer_transport{version=\"v1\"} 0\n\
+                 elo_peer_transport{version=\"v2\"} 1\n"
+        ));
+        metrics.record_v2_fallback();
+        metrics.set_peer_transport(Some(super::PeerTransport::V1));
+        let text = metrics.text();
+        assert!(
+            text.contains(
+                "elo_peer_transport{version=\"none\"} 0\n\
+                 elo_peer_transport{version=\"v1\"} 1\n\
+                 elo_peer_transport{version=\"v2\"} 0\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("elo_peer_v2_fallbacks_total 1\n"), "{text}");
+        metrics.peer_wait(&chain);
+        let reset = metrics.text();
+        assert!(
+            reset.contains(
+                "elo_peer_transport{version=\"none\"} 1\n\
+                 elo_peer_transport{version=\"v1\"} 0\n\
+                 elo_peer_transport{version=\"v2\"} 0\n"
+            ),
+            "{reset}"
+        );
+        assert!(reset.contains("elo_peer_v2_fallbacks_total 1\n"), "{reset}");
+    }
+
+    #[test]
+    fn rpc_failed_increments_each_failure_kind() {
+        let metrics = metrics();
+        metrics.rpc_failed(crate::rpc::Failure::Accept);
+        metrics.rpc_failed(crate::rpc::Failure::Io);
+        metrics.rpc_failed(crate::rpc::Failure::Io);
+        metrics.rpc_failed(crate::rpc::Failure::Timeout);
+        metrics.rpc_failed(crate::rpc::Failure::Timeout);
+        metrics.rpc_failed(crate::rpc::Failure::Timeout);
+        metrics.rpc_failed(crate::rpc::Failure::Evicted);
+        metrics.rpc_failed(crate::rpc::Failure::Evicted);
+        metrics.rpc_failed(crate::rpc::Failure::Evicted);
+        metrics.rpc_failed(crate::rpc::Failure::Evicted);
+        let text = metrics.text();
+        assert!(text.contains(&rpc_failures(1, 2, 3, 4)), "{text}");
     }
 
     #[test]

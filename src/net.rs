@@ -2443,6 +2443,9 @@ pub(crate) enum OwnerToConn {
 
 #[derive(Debug)]
 pub(crate) enum ConnToOwner {
+    V2Fallback {
+        address: std::net::SocketAddr,
+    },
     DialAttempt {
         destination: Destination,
         role: crate::peer_manager::PeerRole,
@@ -2763,12 +2766,21 @@ async fn run_connection_handshake(
     stream: tokio::net::TcpStream,
     try_v2: bool,
     network: crate::chainparams::Network,
+    v2_fallback: &mut bool,
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
 ) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        exchange_handshake(address, stream, try_v2, network, sent, received),
+        exchange_handshake(
+            address,
+            stream,
+            try_v2,
+            network,
+            v2_fallback,
+            sent,
+            received,
+        ),
     )
     .await
     .map_err(|_| HandshakeError::HandshakeTimeout)?
@@ -2779,6 +2791,7 @@ async fn exchange_handshake(
     stream: tokio::net::TcpStream,
     try_v2: bool,
     network: crate::chainparams::Network,
+    v2_fallback: &mut bool,
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
 ) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
@@ -2786,6 +2799,7 @@ async fn exchange_handshake(
         match v2_handshake_stream(stream, network).await? {
             V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
             V2Attempt::FallbackV1 => {
+                *v2_fallback = true;
                 let v1_stream =
                     connect(address)
                         .await
@@ -2903,6 +2917,7 @@ async fn run_connection(
             }
         };
     let try_v2 = crate::transport::should_try_v2(transport, None);
+    let mut v2_fallback = false;
     let mut handshake_sent = Vec::new();
     let mut handshake_received = Vec::new();
     let exchanged = run_connection_handshake(
@@ -2910,10 +2925,21 @@ async fn run_connection(
         stream,
         try_v2,
         network,
+        &mut v2_fallback,
         &mut handshake_sent,
         &mut handshake_received,
     )
     .await;
+    if v2_fallback {
+        assert!(try_v2);
+        if to_owner
+            .send(ConnToOwner::V2Fallback { address: address.0 })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let (mut socket, version) = match exchanged {
         Ok(ready) => ready,
         Err(error) => {
@@ -3307,6 +3333,7 @@ mod tests {
             let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
             tokio::time::pause();
             let start = tokio::time::Instant::now();
+            let mut v2_fallback = false;
             let mut sent = Vec::new();
             let mut received = Vec::new();
             let handshake = super::run_connection_handshake(
@@ -3314,12 +3341,14 @@ mod tests {
                 stream,
                 try_v2,
                 crate::chainparams::Network::Regtest,
+                &mut v2_fallback,
                 &mut sent,
                 &mut received,
             );
             let result = tokio::time::timeout(super::HANDSHAKE_TIMEOUT * 2, handshake)
                 .await
                 .expect("handshake deadline was not enforced");
+            assert!(!v2_fallback);
             assert!(
                 matches!(result, Err(super::HandshakeError::HandshakeTimeout)),
                 "{:?}",
@@ -4113,6 +4142,10 @@ mod tests {
         let (session_id, version) = block_on(async {
             let (cmd_tx, mut rx, handle) =
                 spawn_test_connection(peer, super::Transport::V2FallbackV1);
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                super::ConnToOwner::V2Fallback { address } if address == peer
+            ));
             let super::ConnToOwner::Connected {
                 version,
                 session_id,
@@ -4127,6 +4160,37 @@ mod tests {
         });
         assert_eq!(session_id, None);
         assert_eq!(version.version(), 70016);
+        peer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn v2_fallback_is_reported_even_when_the_v1_handshake_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut header = [0; crate::transport::MESSAGE_HEADER_SIZE];
+                stream.read_exact(&mut header).unwrap();
+            }
+        });
+        block_on(async {
+            let (_cmd_tx, mut rx, handle) =
+                spawn_test_connection(peer, super::Transport::V2FallbackV1);
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                super::ConnToOwner::V2Fallback { address } if address == peer
+            ));
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                super::ConnToOwner::DialFailed { .. }
+            ));
+            handle.await.unwrap();
+            assert!(rx.recv().await.is_none());
+        });
         peer_thread.join().unwrap();
     }
 
