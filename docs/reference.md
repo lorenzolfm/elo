@@ -126,20 +126,32 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file;
 pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
-`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
-defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
-sections. CLI arguments override the active network section, which overrides
-global settings. Omitted settings use built-in defaults.
+`v1`, `script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
+top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`[regtest]` table sections. CLI arguments override the active network section,
+which overrides global settings. Omitted settings use built-in defaults.
 
-The loader accepts bare keys, single-line quoted strings, booleans, non-negative
-decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
-addresses that include a host. Use integers for `nursery-bytes` and
-`script-threads`. A port alone and `assumevalid = 0` can be integers.
+The loader accepts bare keys, single-line quoted strings, single-line and
+multi-line arrays of quoted strings (with optional trailing commas and `#`
+comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
+comments. Quote paths, hashes, and addresses that include a host. Use integers
+for `nursery-bytes` and `script-threads`. A port alone and `assumevalid = 0`
+can be integers.
+
+Use either `peer` or `connect` in each section. Each takes an array of up to 8
+distinct targets in the same format as its CLI flag. The loader checks every
+section, including inactive sections. Omitted ports use the network default,
+so a global list can contain a duplicate on one network and be valid on another.
+The active network's list replaces the global list. CLI `--peer` or `--connect`
+replaces the entire configured list and selects the corresponding mode.
+`peer = []` clears inherited targets and restores automatic discovery.
+`connect` requires at least one target and disables automatic discovery.
+
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 Only use trusted data directories because an auto-loaded file can change
-listener addresses and file paths.
+listener addresses, file paths, and outbound peers.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
@@ -185,7 +197,7 @@ addresses, in a random order, and dials them in that order until one takes the
 connect. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-Without `--connect`, elo fills its 8 full outbound and 2 block-relay-only slots
+In automatic mode, elo fills its 8 full outbound and 2 block-relay-only slots
 from its address table (enforcing at most one automatic outbound connection per
 netgroup). It queries DNS seeds
 only when the table has fewer than 1000 addresses or after 60 s with no
@@ -194,9 +206,9 @@ data) and falling back to `<seed>`, taking at most 32 routable addresses into
 the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
-`--connect`.
+`--connect` (or `peer` or `connect` in `elo.toml`).
 
-Without `--connect` and with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
+In automatic mode with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the addresses of the connected block-relay-only peers (up to 2) to
 `<path>/<network>/anchors.dat`. On the
 next start, elo reads that file, deletes it, and dials those addresses first
