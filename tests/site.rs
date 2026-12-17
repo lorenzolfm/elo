@@ -517,6 +517,173 @@ fn check_code_blocks_accessibility(html: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn strip_html_tags(fragment: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(fragment.len());
+    let mut rest = fragment;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start + 1..];
+        let end = rest.find('>').ok_or("unclosed HTML tag in log line")?;
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(unescape_html(&out))
+}
+
+fn extract_hero_log_lines(html: &str) -> Result<Vec<String>, String> {
+    let list = extract_tag_inner(html, "<ul class=\"log-lines\">", "</ul>")?;
+    let mut lines = Vec::new();
+    let mut rest = list;
+    while let Some(start) = rest.find("<li>") {
+        rest = &rest[start + "<li>".len()..];
+        let end = rest.find("</li>").ok_or("unclosed <li> in .log-lines")?;
+        let line = strip_html_tags(&rest[..end])?.trim().to_owned();
+        if line.is_empty() {
+            return Err("empty <li> in .log-lines".to_owned());
+        }
+        lines.push(line);
+        rest = &rest[end + "</li>".len()..];
+    }
+    if lines.is_empty() {
+        return Err("site/index.html .log-lines has no <li> entries".to_owned());
+    }
+    Ok(lines)
+}
+
+fn extract_readme_log_sample(readme: &str) -> Result<Vec<String>, String> {
+    let marker = "\n## Log\n";
+    let start = readme
+        .find(marker)
+        .map(|index| index + marker.len())
+        .ok_or_else(|| "missing section '## Log' in README.md".to_owned())?;
+    let rest = &readme[start..];
+    let section = match rest.find("\n## ") {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    let sample = extract_tag_inner(section, "```text\n", "\n```")?;
+    let lines: Vec<String> = sample
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        return Err("README.md Log sample is empty".to_owned());
+    }
+    Ok(lines)
+}
+
+fn extract_version_required_keys(
+    logging_rs: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let impl_block = find_block(logging_rs, "impl Event<'_>");
+    let line_block = find_block(impl_block, "fn line(&self)");
+    let start = line_block
+        .find("Event::Version")
+        .ok_or_else(|| "missing Event::Version arm in src/logging.rs".to_owned())?;
+    let body = find_block(&line_block[start..], "=>");
+    let mut keys = std::collections::BTreeSet::new();
+    let mut rest = body;
+    let marker = "line.field(\"";
+    while let Some(pos) = rest.find(marker) {
+        rest = &rest[pos + marker.len()..];
+        let end = rest
+            .find('"')
+            .ok_or_else(|| "unclosed field literal in Event::Version".to_owned())?;
+        let key = &rest[..end];
+        if !matches!(key, "asn" | "session_id") {
+            keys.insert(key.to_owned());
+        }
+        rest = &rest[end + 1..];
+    }
+    if keys.is_empty() {
+        return Err("no Event::Version fields parsed from src/logging.rs".to_owned());
+    }
+    Ok(keys)
+}
+
+fn parse_logfmt_keys(line: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let key_start = index;
+        while index < bytes.len() && bytes[index] != b'=' && !bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' || index == key_start {
+            return Err(format!("malformed logfmt token in '{line}'"));
+        }
+        let key = &line[key_start..index];
+        if !keys.insert(key.to_owned()) {
+            return Err(format!("duplicate logfmt key '{key}' in '{line}'"));
+        }
+        index += 1;
+        if index < bytes.len() && bytes[index] == b'"' {
+            index += 1;
+            let mut escaped = false;
+            while index < bytes.len() {
+                let b = bytes[index];
+                index += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+            }
+        } else {
+            while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+        }
+    }
+    Ok(keys)
+}
+
+fn check_hero_logfmt_parity(html: &str, readme: &str, logging_rs: &str) -> Result<(), String> {
+    let hero_lines = extract_hero_log_lines(html)?;
+    let readme_lines = extract_readme_log_sample(readme)?;
+    let matches_readme = readme_lines
+        .windows(hero_lines.len())
+        .any(|window| window == hero_lines.as_slice());
+    if !matches_readme {
+        return Err(format!(
+            "site/index.html hero .log-lines drifted from README.md Log sample:\nhero: {hero_lines:#?}\nreadme: {readme_lines:#?}"
+        ));
+    }
+
+    let version_line = hero_lines
+        .iter()
+        .find(|line| {
+            line.split_ascii_whitespace()
+                .any(|token| token == "event=version")
+        })
+        .ok_or_else(|| {
+            "site/index.html hero .log-lines is missing an event=version line".to_owned()
+        })?;
+    let actual_keys = parse_logfmt_keys(version_line)?;
+    let required_keys = extract_version_required_keys(logging_rs)?;
+    let missing: Vec<&String> = required_keys
+        .iter()
+        .filter(|key| !actual_keys.contains(*key))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "site/index.html hero event=version line is missing required Event::Version keys {missing:?}: '{version_line}'"
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn site_facts_match_repo() {
     let html = manifest_file("site/index.html");
@@ -574,6 +741,14 @@ fn site_transport_and_status_columns_match_main() {
 fn site_code_blocks_have_valid_accessibility_labels() {
     let html = manifest_file("site/index.html");
     check_code_blocks_accessibility(&html).unwrap();
+}
+
+#[test]
+fn site_hero_logfmt_matches_readme_and_logging() {
+    let html = manifest_file("site/index.html");
+    let readme = manifest_file("README.md");
+    let logging_rs = manifest_file("src/logging.rs");
+    check_hero_logfmt_parity(&html, &readme, &logging_rs).unwrap();
 }
 
 #[test]
@@ -734,4 +909,26 @@ fn site_drift_checks_detect_stale_claims() {
     );
     assert_ne!(duplicate_copy_label, html);
     assert!(check_code_blocks_accessibility(&duplicate_copy_label).is_err());
+
+    let readme = manifest_file("README.md");
+    let logging_rs = manifest_file("src/logging.rs");
+
+    let missing_role = html.replacen(" <span class=\"k\">role</span>=manual", "", 1);
+    assert_ne!(missing_role, html);
+    assert!(check_hero_logfmt_parity(&missing_role, &readme, &logging_rs).is_err());
+
+    let missing_transport = html.replacen(" <span class=\"k\">transport</span>=v1", "", 1);
+    assert_ne!(missing_transport, html);
+    assert!(check_hero_logfmt_parity(&missing_transport, &readme, &logging_rs).is_err());
+
+    let readme_missing_role = readme.replacen(" role=manual", "", 1);
+    assert_ne!(readme_missing_role, readme);
+    assert!(check_hero_logfmt_parity(&missing_role, &readme_missing_role, &logging_rs).is_err());
+
+    let readme_missing_transport = readme.replacen(" transport=v1", "", 1);
+    assert_ne!(readme_missing_transport, readme);
+    assert!(
+        check_hero_logfmt_parity(&missing_transport, &readme_missing_transport, &logging_rs)
+            .is_err()
+    );
 }

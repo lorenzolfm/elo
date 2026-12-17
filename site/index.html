@@ -86,47 +86,50 @@
           </div>
 
           <figure class="pipeline-figure">
-            <svg class="pipeline-svg" viewBox="0 0 540 124" role="img" aria-labelledby="pipeline-title pipeline-desc">
+            <svg class="pipeline-svg" viewBox="0 0 540 138" role="img" aria-labelledby="pipeline-title pipeline-desc">
               <title id="pipeline-title">elo sync and validation pipeline</title>
               <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 37 Prometheus metrics.</desc>
-              <line x1="88" y1="42" x2="132" y2="42" class="pipe-line"/>
-              <line x1="216" y1="42" x2="260" y2="42" class="pipe-line"/>
-              <line x1="344" y1="42" x2="388" y2="42" class="pipe-line"/>
-              <line x1="452" y1="68" x2="452" y2="86" class="pipe-line-muted"/>
-              <line x1="270" y1="86" x2="452" y2="86" class="pipe-line-muted"/>
+              <line x1="94" y1="42" x2="124" y2="42" class="pipe-line"/>
+              <line x1="214" y1="42" x2="244" y2="42" class="pipe-line"/>
+              <line x1="356" y1="42" x2="386" y2="42" class="pipe-line"/>
+              <line x1="459" y1="68" x2="459" y2="83" class="pipe-line-muted"/>
+              <line x1="90" y1="83" x2="459" y2="83" class="pipe-line-muted"/>
+              <line x1="90" y1="83" x2="90" y2="98" class="pipe-line-muted"/>
+              <line x1="267" y1="83" x2="267" y2="98" class="pipe-line-muted"/>
+              <line x1="447" y1="83" x2="447" y2="98" class="pipe-line-muted"/>
 
               <g class="pipe-node">
-                <rect x="8" y="16" width="84" height="52" rx="6"/>
-                <text x="50" y="38" text-anchor="middle" class="pipe-label">P2P v2/v1</text>
-                <text x="50" y="54" text-anchor="middle" class="pipe-sub">x9.&lt;seed&gt;</text>
+                <rect x="8" y="16" width="86" height="52" rx="6"/>
+                <text x="51" y="38" text-anchor="middle" class="pipe-label">P2P v2/v1</text>
+                <text x="51" y="54" text-anchor="middle" class="pipe-sub">x9.&lt;seed&gt;</text>
               </g>
               <g class="pipe-node">
-                <rect x="132" y="16" width="88" height="52" rx="6"/>
-                <text x="176" y="38" text-anchor="middle" class="pipe-label">Presync</text>
-                <text x="176" y="54" text-anchor="middle" class="pipe-sub">salted 1-bit</text>
+                <rect x="124" y="16" width="90" height="52" rx="6"/>
+                <text x="169" y="38" text-anchor="middle" class="pipe-label">Presync</text>
+                <text x="169" y="54" text-anchor="middle" class="pipe-sub">salted 1-bit</text>
               </g>
               <g class="pipe-node">
-                <rect x="260" y="16" width="88" height="52" rx="6"/>
-                <text x="304" y="38" text-anchor="middle" class="pipe-label">Blocks</text>
-                <text x="304" y="54" text-anchor="middle" class="pipe-sub">Taproot + UTXO</text>
+                <rect x="244" y="16" width="112" height="52" rx="6"/>
+                <text x="300" y="38" text-anchor="middle" class="pipe-label">Blocks</text>
+                <text x="300" y="54" text-anchor="middle" class="pipe-sub">Taproot + UTXO</text>
               </g>
               <g class="pipe-node pipe-node-accent">
-                <rect x="388" y="16" width="144" height="52" rx="6"/>
-                <text x="460" y="38" text-anchor="middle" class="pipe-label">Mirrored A/B Disk</text>
-                <text x="460" y="54" text-anchor="middle" class="pipe-sub">4 KiB sectors + undo</text>
+                <rect x="386" y="16" width="146" height="52" rx="6"/>
+                <text x="459" y="38" text-anchor="middle" class="pipe-label">Mirrored A/B Disk</text>
+                <text x="459" y="54" text-anchor="middle" class="pipe-sub">4 KiB sectors + undo</text>
               </g>
 
               <g class="pipe-pill">
-                <rect x="8" y="86" width="164" height="28" rx="5"/>
-                <text x="90" y="104" text-anchor="middle" class="pipe-sub">stdout: logfmt &le; 16 KiB</text>
+                <rect x="8" y="98" width="164" height="28" rx="5"/>
+                <text x="90" y="116" text-anchor="middle" class="pipe-sub">stdout: logfmt &le; 16 KiB</text>
               </g>
               <g class="pipe-pill">
-                <rect x="184" y="86" width="166" height="28" rx="5"/>
-                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (37 metrics)</text>
+                <rect x="184" y="98" width="166" height="28" rx="5"/>
+                <text x="267" y="116" text-anchor="middle" class="pipe-sub">GET /metrics (37 metrics)</text>
               </g>
               <g class="pipe-pill">
-                <rect x="362" y="86" width="170" height="28" rx="5"/>
-                <text x="447" y="104" text-anchor="middle" class="pipe-sub">JSON-RPC (14 methods)</text>
+                <rect x="362" y="98" width="170" height="28" rx="5"/>
+                <text x="447" y="116" text-anchor="middle" class="pipe-sub">JSON-RPC (14 methods)</text>
               </g>
             </svg>
           </figure>
@@ -134,7 +137,7 @@
           <figure class="log-sample" aria-label="Example stdout logfmt output from regtest">
             <figcaption class="log-header">stdout &middot; logfmt</figcaption>
             <ul class="log-lines">
-              <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">version</span> <span class="k">peer</span>=127.0.0.1:18444 <span class="k">version</span>=70016 <span class="k">services</span>=0000000000000c09 <span class="k">user_agent</span>=/Satoshi:31.1.0/ <span class="k">start_height</span>=0 <span class="k">relay</span>=true</li>
+              <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">version</span> <span class="k">peer</span>=127.0.0.1:18444 <span class="k">version</span>=70016 <span class="k">services</span>=0000000000000c09 <span class="k">user_agent</span>=/Satoshi:31.1.0/ <span class="k">start_height</span>=0 <span class="k">relay</span>=true <span class="k">role</span>=manual <span class="k">transport</span>=v1</li>
               <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">tip</span> <span class="k">peer</span>=127.0.0.1:18444 <span class="k">height</span>=0 <span class="k">hash</span>=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 <span class="k">work</span>=0000000000000000000000000000000000000000000000000000000000000002</li>
               <li><span class="k">level</span>=warn <span class="k">event</span>=<span class="ev">end</span> <span class="k">destination</span>=127.0.0.1:18444 <span class="k">reason</span>="the peer closed the connection" <span class="k">wait_ms</span>=5000</li>
               <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">stop</span> <span class="k">signal</span>=SIGTERM</li>
