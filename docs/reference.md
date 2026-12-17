@@ -119,26 +119,42 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--conf <path>] [--datadir <path>] [--blockfilterindex] [--txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1] [--script-threads <count>] [--asmap <path> | --no-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--assumevalid <hash|0>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
-Supported TOML keys match the 12 runtime flags (`datadir`, `blockfilterindex`,
+Pass `--no-conf` to disable automatic loading.
+Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `assumevalid`,
-`v1`, `script-threads`, `asmap`, and `no-asmap`), placed at top level for global
-defaults or under `[main]`, `[testnet4]`, `[signet]`, and `[regtest]` table
-sections. CLI arguments override the active network section, which overrides
-global settings. Omitted settings use built-in defaults.
+`v1`, `script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
+top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`[regtest]` table sections. CLI arguments override the active network section,
+which overrides global settings. Omitted settings use built-in defaults.
 
-The loader accepts bare keys, single-line quoted strings, booleans, non-negative
-decimal integers up to 2⁶³ − 1, and `#` comments. Quote paths, hashes, and
-addresses that include a host. Use integers for `nursery-bytes` and
-`script-threads`. A port alone and `assumevalid = 0` can be integers.
+The loader accepts bare keys, single-line quoted strings, single-line and
+multi-line arrays of quoted strings (with optional trailing commas and `#`
+comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
+comments. Quote paths, hashes, and addresses that include a host. Use integers
+for `nursery-bytes` and `script-threads`. A port alone and `assumevalid = 0`
+can be integers.
+
+Use either `peer` or `connect` in each section. Each takes an array of up to 8
+distinct targets in the same format as its CLI flag. The loader checks every
+section, including inactive sections. Omitted ports use the network default,
+so a global list can contain a duplicate on one network and be valid on another.
+The active network's list replaces the global list. CLI `--peer` or `--connect`
+replaces the entire configured list and selects the corresponding mode.
+`peer = []` clears inherited targets and restores automatic discovery.
+`connect` requires at least one target and disables automatic discovery.
+
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+elo checks for collisions only with a loaded configuration. With `--no-conf`,
+pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
+and deletes it on clean shutdown.
 Only use trusted data directories because an auto-loaded file can change
-listener addresses and file paths.
+listener addresses, file paths, and outbound peers.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
@@ -156,10 +172,13 @@ elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
-v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
+v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
+restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
-`--script-threads <count>` sets the script verification thread count, and
-`--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap.
+`--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
+configuration. `--script-threads <count>` sets the script verification thread count,
+and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
+disables ASMap, or restores the embedded ASMap.
 `--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
 randomized RFC 1929 credentials for stream isolation and disables OS DNS
 resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
@@ -181,7 +200,7 @@ addresses, in a random order, and dials them in that order until one takes the
 connect. A failed lookup is an `end`, and elo looks up the name again
 after the wait.
 
-Without `--connect`, elo fills its 8 full outbound and 2 block-relay-only slots
+In automatic mode, elo fills its 8 full outbound and 2 block-relay-only slots
 from its address table (enforcing at most one automatic outbound connection per
 netgroup). It queries DNS seeds
 only when the table has fewer than 1000 addresses or after 60 s with no
@@ -190,9 +209,9 @@ data) and falling back to `<seed>`, taking at most 32 routable addresses into
 the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
-`--connect`.
+`--connect` (or `peer` or `connect` in `elo.toml`).
 
-Without `--connect` and with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
+In automatic mode with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the addresses of the connected block-relay-only peers (up to 2) to
 `<path>/<network>/anchors.dat`. On the
 next start, elo reads that file, deletes it, and dials those addresses first
@@ -233,6 +252,8 @@ level=info event=stop signal=SIGTERM
 
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
+| `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |
