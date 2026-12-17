@@ -371,15 +371,9 @@ async fn run(options: Options) -> std::process::ExitCode {
                 runner
                     .run(|progress| {
                         let tip_height = index_chain.tip().height();
-                        if throttle.should_emit(
-                            progress.name,
-                            progress.height,
-                            tip_height,
-                            progress.rewound,
-                            tokio::time::Instant::now(),
-                        ) {
+                        if throttle.should_emit(progress, tip_height, tokio::time::Instant::now()) {
                             log(&elo::logging::Event::Index {
-                                name: progress.name,
+                                name: progress.name.name(),
                                 height: progress.height,
                             })
                         } else {

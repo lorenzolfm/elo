@@ -1336,11 +1336,13 @@ impl ChainView {
         self.inner.borrow().network()
     }
 
+    #[cfg(test)]
     pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
         let store = self.shared_store()?;
         Some(lock_header_store(&store).staged_blocks_height())
     }
 
+    #[cfg(test)]
     pub(crate) fn committed_block_hash(
         &self,
         height: usize,
@@ -1351,6 +1353,10 @@ impl ChainView {
         };
         let staged_height = lock_header_store(store).staged_blocks_height();
         (height <= staged_height).then(|| inner.header_at(height).hash())
+    }
+
+    pub(crate) fn header_hash_at(&self, height: usize) -> bitcoin_hashes::sha256d::Hash {
+        self.inner.borrow().header_at(height).hash()
     }
 
     pub(crate) fn shared_store(&self) -> Option<SharedHeaderStore> {
@@ -4067,8 +4073,8 @@ impl ChainInner {
             }
             StoreState::Persistent(store) => {
                 let connected_height = self.connected_height();
-                let guard = lock_header_store(store);
                 if height.get() <= connected_height {
+                    let guard = lock_header_store(store);
                     assert_eq!(guard.staged_blocks_height(), connected_height);
                     guard
                 } else {
