@@ -16,15 +16,26 @@ Arguments:
 
 Options:
   --conf <path>
-      Load TOML configuration from <path>.
+      Load TOML configuration from <path>. Mutually exclusive with --no-conf.
       Default: <datadir>/elo.toml if present.
+  --no-conf
+      Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
+      The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
       Store chain state, blocks, undo data, address table, and anchors under <path>/<network>/.
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
+      Mutually exclusive with --no-blockfilterindex.
+  --no-blockfilterindex
+      Disable BIP157/158 basic block filter index (overrides config).
+      Mutually exclusive with --blockfilterindex.
   --txindex
       Enable txpos and txid transaction indexes. Requires --datadir.
+      Mutually exclusive with --no-txindex.
+  --no-txindex
+      Disable txpos and txid transaction indexes (overrides config).
+      Mutually exclusive with --txindex.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -43,14 +54,21 @@ Options:
       Default: network-specific checkpoint.
   --v1
       Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
+      Mutually exclusive with --no-v1.
+  --no-v1
+      Use BIP324 v2 P2P transport with v1 fallback (overrides config).
+      Mutually exclusive with --v1.
   --script-threads <count>
       Number of script verification threads (1..=64).
       Default: CPUs - 1 clamped to 1..=64.
   --asmap <path>
-      Load a custom ASMap file. Mutually exclusive with --no-asmap.
+      Load a custom ASMap file. Mutually exclusive with --no-asmap and --embedded-asmap.
       Default: embedded ASMap.
   --no-asmap
-      Disable ASMap. Mutually exclusive with --asmap.
+      Disable ASMap. Mutually exclusive with --asmap and --embedded-asmap.
+  --embedded-asmap
+      Use the embedded ASMap (overrides config).
+      Mutually exclusive with --asmap and --no-asmap.
   --proxy <ip:port>
       Connect through a SOCKS5 proxy for all outbound connections.
   --onion <ip:port>
@@ -861,6 +879,25 @@ fn take_value<'a>(
     Ok(value.as_os_str())
 }
 
+fn parse_switch(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<bool>,
+    [positive, negative]: [&'static str; 2],
+) -> Result<bool, ParseError> {
+    let enabled = name == positive.as_bytes();
+    let flag = if enabled { positive } else { negative };
+    assert_eq!(name, flag.as_bytes());
+    if inline.is_some() {
+        return Err(ParseError::UnexpectedValue(flag));
+    }
+    match previous {
+        None => Ok(enabled),
+        Some(value) if value == enabled => Err(ParseError::DuplicateFlag(flag)),
+        Some(_) => Err(ParseError::ConflictingFlags(positive, negative)),
+    }
+}
+
 fn parse_path(
     flag: &'static str,
     value: &std::ffi::OsStr,
@@ -957,6 +994,11 @@ fn parse_assume_valid(
         .ok_or_else(|| ParseError::InvalidAssumeValid(value.to_string_lossy().into_owned()))
 }
 
+enum ConfOption {
+    File(std::path::PathBuf),
+    Disabled,
+}
+
 #[derive(Clone, Copy)]
 enum OptionSource<'a> {
     Cli,
@@ -1033,14 +1075,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let mut conf = None;
     let mut datadir = None;
-    let mut blockfilterindex = false;
-    let mut txindex = false;
+    let mut blockfilterindex = None;
+    let mut txindex = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
     let mut assume_valid = None;
-    let mut force_v1 = false;
+    let mut force_v1 = None;
     let mut script_threads = None;
     let mut asmap = None;
     let mut proxy = None;
@@ -1087,12 +1129,33 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         return Ok(CliAction::Version);
                     }
-                    b"--conf" => {
-                        if conf.is_some() {
+                    b"--conf" => match conf {
+                        Some(ConfOption::File(_)) => {
                             return Err(ParseError::DuplicateFlag("--conf"));
                         }
-                        let value = take_value("--conf", inline, args, &mut index)?;
-                        conf = Some(parse_path("--conf", value)?);
+                        Some(ConfOption::Disabled) => {
+                            return Err(ParseError::ConflictingFlags("--conf", "--no-conf"));
+                        }
+                        None => {
+                            let value = take_value("--conf", inline, args, &mut index)?;
+                            conf = Some(ConfOption::File(parse_path("--conf", value)?));
+                        }
+                    },
+                    b"--no-conf" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-conf"));
+                        }
+                        match conf {
+                            Some(ConfOption::Disabled) => {
+                                return Err(ParseError::DuplicateFlag("--no-conf"));
+                            }
+                            Some(ConfOption::File(_)) => {
+                                return Err(ParseError::ConflictingFlags("--conf", "--no-conf"));
+                            }
+                            None => {
+                                conf = Some(ConfOption::Disabled);
+                            }
+                        }
                     }
                     b"--datadir" => {
                         if datadir.is_some() {
@@ -1101,23 +1164,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--datadir", inline, args, &mut index)?;
                         datadir = Some(parse_path("--datadir", value)?);
                     }
-                    b"--blockfilterindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--blockfilterindex"));
-                        }
-                        if blockfilterindex {
-                            return Err(ParseError::DuplicateFlag("--blockfilterindex"));
-                        }
-                        blockfilterindex = true;
+                    b"--blockfilterindex" | b"--no-blockfilterindex" => {
+                        blockfilterindex = Some(parse_switch(
+                            name,
+                            inline,
+                            blockfilterindex,
+                            ["--blockfilterindex", "--no-blockfilterindex"],
+                        )?);
                     }
-                    b"--txindex" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--txindex"));
-                        }
-                        if txindex {
-                            return Err(ParseError::DuplicateFlag("--txindex"));
-                        }
-                        txindex = true;
+                    b"--txindex" | b"--no-txindex" => {
+                        txindex = Some(parse_switch(
+                            name,
+                            inline,
+                            txindex,
+                            ["--txindex", "--no-txindex"],
+                        )?);
                     }
                     b"--nursery-bytes" => {
                         if nursery_bytes.is_some() {
@@ -1154,14 +1215,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         let value = take_value("--assumevalid", inline, args, &mut index)?;
                         assume_valid = Some(parse_assume_valid(value)?);
                     }
-                    b"--v1" => {
-                        if inline.is_some() {
-                            return Err(ParseError::UnexpectedValue("--v1"));
-                        }
-                        if force_v1 {
-                            return Err(ParseError::DuplicateFlag("--v1"));
-                        }
-                        force_v1 = true;
+                    b"--v1" | b"--no-v1" => {
+                        force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
                     }
                     b"--script-threads" => {
                         if script_threads.is_some() {
@@ -1177,7 +1232,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         Some(AsmapOption::Disabled) => {
                             return Err(ParseError::ConflictingFlags("--asmap", "--no-asmap"));
                         }
-                        Some(AsmapOption::Embedded) | None => {
+                        Some(AsmapOption::Embedded) => {
+                            return Err(ParseError::ConflictingFlags(
+                                "--asmap",
+                                "--embedded-asmap",
+                            ));
+                        }
+                        None => {
                             let value = take_value("--asmap", inline, args, &mut index)?;
                             asmap = Some(AsmapOption::File(parse_path("--asmap", value)?));
                         }
@@ -1193,8 +1254,39 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             Some(AsmapOption::File(_)) => {
                                 return Err(ParseError::ConflictingFlags("--asmap", "--no-asmap"));
                             }
-                            Some(AsmapOption::Embedded) | None => {
+                            Some(AsmapOption::Embedded) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--no-asmap",
+                                    "--embedded-asmap",
+                                ));
+                            }
+                            None => {
                                 asmap = Some(AsmapOption::Disabled);
+                            }
+                        }
+                    }
+                    b"--embedded-asmap" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--embedded-asmap"));
+                        }
+                        match asmap {
+                            Some(AsmapOption::Embedded) => {
+                                return Err(ParseError::DuplicateFlag("--embedded-asmap"));
+                            }
+                            Some(AsmapOption::File(_)) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--asmap",
+                                    "--embedded-asmap",
+                                ));
+                            }
+                            Some(AsmapOption::Disabled) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--no-asmap",
+                                    "--embedded-asmap",
+                                ));
+                            }
+                            None => {
+                                asmap = Some(AsmapOption::Embedded);
                             }
                         }
                     }
@@ -1296,7 +1388,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         elo::logging::ConfigSource::Auto
     };
     let loaded = match (conf, &datadir) {
-        (Some(path), _) => elo::config::load_required(&path).map(Some),
+        (Some(ConfOption::File(path)), _) => elo::config::load_required(&path).map(Some),
+        (Some(ConfOption::Disabled), _) => Ok(None),
         (None, Some(dir)) => {
             let path = dir.join(elo::config::DEFAULT_FILE_NAME);
             elo::config::load_optional(&path)
@@ -1309,8 +1402,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     })?;
 
     let mut datadir = datadir.map(|path| (path, OptionSource::Cli));
-    let mut blockfilterindex = blockfilterindex.then_some(OptionSource::Cli);
-    let mut txindex = txindex.then_some(OptionSource::Cli);
+    let mut blockfilterindex = blockfilterindex.map(|enabled| (enabled, OptionSource::Cli));
+    let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
@@ -1325,12 +1418,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         });
         blockfilterindex = blockfilterindex.or(section
             .blockfilterindex
-            .filter(|entry| entry.value)
-            .map(|entry| source(entry.line)));
+            .map(|entry| (entry.value, source(entry.line))));
         txindex = txindex.or(section
             .txindex
-            .filter(|entry| entry.value)
-            .map(|entry| source(entry.line)));
+            .map(|entry| (entry.value, source(entry.line))));
         nursery_bytes = nursery_bytes.or(section
             .nursery_bytes
             .map(|entry| (entry.value, source(entry.line))));
@@ -1342,7 +1433,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
         assume_valid = assume_valid.or(section.assumevalid.map(|entry| entry.value));
-        force_v1 |= section.v1.is_some_and(|entry| entry.value);
+        force_v1 = force_v1.or(section.v1.map(|entry| entry.value));
         script_threads = script_threads.or(section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
             section.asmap.map(|entry| match entry.value {
@@ -1354,6 +1445,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         config_peers = section.peers.map(|entry| (config, entry));
     }
 
+    let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
+    let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let storage = match datadir {
         Some((datadir, source)) => Some((
@@ -1458,10 +1551,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         path: config.path,
         source: config_source,
     });
-    let transport = if force_v1 {
-        elo::net::Transport::V1Only
-    } else {
-        elo::net::Transport::V2FallbackV1
+    let transport = match force_v1 {
+        Some(true) => elo::net::Transport::V1Only,
+        Some(false) | None => elo::net::Transport::V2FallbackV1,
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
     let proxy_config = elo::net::ProxyConfig {
@@ -3631,6 +3723,247 @@ no-asmap = true
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&bad_dir).unwrap();
+    }
+
+    #[test]
+    fn cli_negation_and_embedded_asmap_override_config() {
+        let dir = temp_dir("cli-negation");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+datadir = \"/from/conf\"
+blockfilterindex = true
+txindex = true
+v1 = true
+asmap = \"/from/conf/asmap.dat\"
+
+[testnet4]
+no-asmap = true
+",
+        )
+        .unwrap();
+
+        let conf_str = conf_path.to_str().unwrap();
+        let main_opts = parse_options(&[
+            "--conf",
+            conf_str,
+            "--no-blockfilterindex",
+            "--no-txindex",
+            "--no-v1",
+            "--embedded-asmap",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            main_opts.storage,
+            Some(super::StorageOptions {
+                datadir: std::path::PathBuf::from("/from/conf"),
+                blockfilterindex: false,
+                txindex: false,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        assert_eq!(main_opts.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(main_opts.asmap, super::AsmapOption::Embedded);
+
+        let t4_opts = parse_options(&["--conf", conf_str, "--embedded-asmap", "testnet4"]).unwrap();
+        assert_eq!(t4_opts.asmap, super::AsmapOption::Embedded);
+
+        let no_datadir_conf = dir.join("no-datadir.toml");
+        std::fs::write(
+            &no_datadir_conf,
+            "blockfilterindex = true\ntxindex = true\nv1 = true\n",
+        )
+        .unwrap();
+        let no_datadir_opts = parse_options(&[
+            "--conf",
+            no_datadir_conf.to_str().unwrap(),
+            "--no-blockfilterindex",
+            "--no-txindex",
+            "--no-v1",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(no_datadir_opts.storage, None);
+        assert_eq!(no_datadir_opts.transport, elo::net::Transport::V2FallbackV1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn negating_one_index_preserves_the_other_index_and_its_source() {
+        let dir = temp_dir("index-overrides");
+        let path = dir.join("elo.toml");
+        std::fs::write(&path, "txindex = true\n[main]\nblockfilterindex = true\n").unwrap();
+
+        for (flag, blockfilterindex, txindex, key, line) in [
+            ("--no-blockfilterindex", false, true, "txindex", 1),
+            ("--no-txindex", true, false, "blockfilterindex", 3),
+        ] {
+            let options =
+                parse_options(&["--datadir", dir.to_str().unwrap(), "mainnet", flag]).unwrap();
+            let storage = options.storage.unwrap();
+            assert_eq!(storage.blockfilterindex, blockfilterindex);
+            assert_eq!(storage.txindex, txindex);
+            assert_eq!(
+                parse_result(&["--conf", path.to_str().unwrap(), "mainnet", flag]),
+                Err(super::ParseError::Config(elo::config::ConfigError {
+                    path: path.clone(),
+                    line: Some(line),
+                    kind: elo::config::ConfigErrorKind::RequiresDatadir(key),
+                }))
+            );
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_conf_skips_datadir_autoload_and_cookie_check() {
+        let dir = temp_dir("no-conf");
+        let dir_str = dir.to_str().unwrap();
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+blockfilterindex = true
+txindex = true
+v1 = true
+metrics = 9095
+no-asmap = true
+",
+        )
+        .unwrap();
+
+        let opts = parse_options(&["--no-conf", "--datadir", dir_str, "mainnet"]).unwrap();
+        assert_eq!(
+            opts.storage,
+            Some(super::StorageOptions {
+                datadir: dir.clone(),
+                blockfilterindex: false,
+                txindex: false,
+                nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            })
+        );
+        assert_eq!(opts.transport, elo::net::Transport::V2FallbackV1);
+        assert_eq!(opts.metrics, None);
+        assert_eq!(opts.asmap, super::AsmapOption::Embedded);
+
+        let rpc_opts = parse_options(&[
+            "--no-conf",
+            "--datadir",
+            dir_str,
+            "--rpc",
+            "8332",
+            "--rpc-cookie",
+            conf_path.to_str().unwrap(),
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            rpc_opts.rpc,
+            Some(super::RpcOptions {
+                address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
+                cookie: conf_path.clone(),
+            })
+        );
+
+        std::fs::write(&conf_path, "not valid toml = = =\n").unwrap();
+        let invalid_skipped =
+            parse_options(&["--no-conf", "--datadir", dir_str, "mainnet"]).unwrap();
+        assert_eq!(invalid_skipped.transport, elo::net::Transport::V2FallbackV1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn negation_embedded_asmap_and_no_conf_validation_errors() {
+        for (arg, flag) in [
+            ("--no-conf=true", "--no-conf"),
+            ("--no-blockfilterindex=true", "--no-blockfilterindex"),
+            ("--no-txindex=true", "--no-txindex"),
+            ("--no-v1=true", "--no-v1"),
+            ("--embedded-asmap=true", "--embedded-asmap"),
+        ] {
+            assert_eq!(
+                parse_result(&[arg, "mainnet"]),
+                Err(super::ParseError::UnexpectedValue(flag))
+            );
+        }
+
+        for flag in [
+            "--no-conf",
+            "--no-blockfilterindex",
+            "--no-txindex",
+            "--no-v1",
+            "--embedded-asmap",
+        ] {
+            assert_eq!(
+                parse_result(&[flag, flag, "mainnet"]),
+                Err(super::ParseError::DuplicateFlag(flag))
+            );
+        }
+
+        for (args, first, second) in [
+            (
+                &["--conf", "a.toml", "--no-conf", "mainnet"][..],
+                "--conf",
+                "--no-conf",
+            ),
+            (
+                &["--no-conf", "--conf", "a.toml", "mainnet"][..],
+                "--conf",
+                "--no-conf",
+            ),
+            (
+                &["--blockfilterindex", "--no-blockfilterindex", "mainnet"][..],
+                "--blockfilterindex",
+                "--no-blockfilterindex",
+            ),
+            (
+                &["--no-blockfilterindex", "--blockfilterindex", "mainnet"][..],
+                "--blockfilterindex",
+                "--no-blockfilterindex",
+            ),
+            (
+                &["--txindex", "--no-txindex", "mainnet"][..],
+                "--txindex",
+                "--no-txindex",
+            ),
+            (
+                &["--no-txindex", "--txindex", "mainnet"][..],
+                "--txindex",
+                "--no-txindex",
+            ),
+            (&["--v1", "--no-v1", "mainnet"][..], "--v1", "--no-v1"),
+            (&["--no-v1", "--v1", "mainnet"][..], "--v1", "--no-v1"),
+            (
+                &["--asmap", "a.dat", "--embedded-asmap", "mainnet"][..],
+                "--asmap",
+                "--embedded-asmap",
+            ),
+            (
+                &["--embedded-asmap", "--asmap", "a.dat", "mainnet"][..],
+                "--asmap",
+                "--embedded-asmap",
+            ),
+            (
+                &["--no-asmap", "--embedded-asmap", "mainnet"][..],
+                "--no-asmap",
+                "--embedded-asmap",
+            ),
+            (
+                &["--embedded-asmap", "--no-asmap", "mainnet"][..],
+                "--no-asmap",
+                "--embedded-asmap",
+            ),
+        ] {
+            assert_eq!(
+                parse_result(args),
+                Err(super::ParseError::ConflictingFlags(first, second))
+            );
+        }
     }
 
     #[test]

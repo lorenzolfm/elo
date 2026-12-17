@@ -174,8 +174,8 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), St
     assert!(!html.is_empty());
     assert!(!main_rs.is_empty());
     let parse = find_block(main_rs, "fn parse(args:");
-    if !parse.contains("let mut force_v1 = false;")
-        || !parse.contains("elo::net::Transport::V2FallbackV1")
+    if !parse.contains("let mut force_v1 = None;")
+        || !parse.contains("Some(false) | None => elo::net::Transport::V2FallbackV1")
     {
         return Err("src/main.rs no longer defaults to Transport::V2FallbackV1".to_owned());
     }
@@ -731,6 +731,14 @@ fn site_drift_checks_detect_stale_claims() {
     );
     assert_ne!(forced_v1, main_rs);
     assert!(check_transport_and_status_parity(&html, &forced_v1).is_err());
+
+    let default_v1 = main_rs.replacen(
+        "Some(false) | None => elo::net::Transport::V2FallbackV1",
+        "Some(false) => elo::net::Transport::V2FallbackV1, None => elo::net::Transport::V1Only",
+        1,
+    );
+    assert_ne!(default_v1, main_rs);
+    assert!(check_transport_and_status_parity(&html, &default_v1).is_err());
 
     let stale_transport = html.replacen(">P2P v2/v1</text>", ">P2P v1</text>", 1);
     assert_ne!(stale_transport, html);

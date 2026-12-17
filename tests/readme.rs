@@ -1228,7 +1228,7 @@ fn drift_checks_detect_removed_interfaces() {
         .is_err()
     );
 
-    let missing_flag = reference.replacen("[--v1] ", "", 1);
+    let missing_flag = reference.replacen("[--v1 | --no-v1] ", "", 1);
     assert_ne!(missing_flag, reference);
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
 
