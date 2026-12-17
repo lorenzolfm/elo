@@ -354,6 +354,81 @@ impl PeerUsage {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MemoryResource {
+    ReceiveBuffer,
+    SendQueue,
+    PendingGetData,
+}
+
+impl MemoryResource {
+    const fn units_max(self) -> usize {
+        match self {
+            Self::ReceiveBuffer => RECEIVE_BUFFER_BYTES_MAX,
+            Self::SendQueue => SEND_QUEUE_BYTES_MAX,
+            Self::PendingGetData => PENDING_GETDATA_MAX,
+        }
+    }
+
+    const fn unit_bytes(self) -> usize {
+        match self {
+            Self::ReceiveBuffer | Self::SendQueue => 1,
+            Self::PendingGetData => INV_ENTRY_BYTES,
+        }
+    }
+
+    const fn violation(self, used: usize, requested: usize) -> BoundViolation {
+        let units_max = self.units_max();
+        assert!(used <= units_max);
+        if let Some(total) = used.checked_add(requested) {
+            assert!(total > units_max);
+        }
+        match self {
+            Self::ReceiveBuffer => BoundViolation::ReceiveBuffer { used, requested },
+            Self::SendQueue => BoundViolation::SendQueue { used, requested },
+            Self::PendingGetData => BoundViolation::PendingGetData {
+                pending: used,
+                requested,
+            },
+        }
+    }
+
+    fn slot_mut(self, usage: &mut PeerUsage) -> &mut usize {
+        let slot = match self {
+            Self::ReceiveBuffer => &mut usage.receive_buffer_bytes,
+            Self::SendQueue => &mut usage.send_queue_bytes,
+            Self::PendingGetData => &mut usage.pending_getdata,
+        };
+        assert!(*slot <= self.units_max());
+        slot
+    }
+}
+
+const _: () = assert!(matches!(
+    MemoryResource::ReceiveBuffer
+        .units_max()
+        .checked_mul(MemoryResource::ReceiveBuffer.unit_bytes()),
+    Some(RECEIVE_BUFFER_BYTES_MAX)
+));
+const _: () = assert!(matches!(
+    MemoryResource::SendQueue
+        .units_max()
+        .checked_mul(MemoryResource::SendQueue.unit_bytes()),
+    Some(SEND_QUEUE_BYTES_MAX)
+));
+const _: () = assert!(matches!(
+    MemoryResource::PendingGetData
+        .units_max()
+        .checked_mul(MemoryResource::PendingGetData.unit_bytes()),
+    Some(PENDING_GETDATA_BYTES_MAX)
+));
+const _: () = assert!(
+    MemoryResource::ReceiveBuffer.units_max() * MemoryResource::ReceiveBuffer.unit_bytes()
+        + MemoryResource::SendQueue.units_max() * MemoryResource::SendQueue.unit_bytes()
+        + MemoryResource::PendingGetData.units_max() * MemoryResource::PendingGetData.unit_bytes()
+        == PEER_MEMORY_BYTES_MAX
+);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResourceTracker {
     peers: std::collections::BTreeMap<PeerId, PeerUsage>,
@@ -460,46 +535,85 @@ impl ResourceTracker {
         }
     }
 
-    pub(crate) fn charge_receive_buffer(
+    fn charge_memory(
         &mut self,
         peer: PeerId,
-        bytes: usize,
+        resource: MemoryResource,
+        amount: usize,
     ) -> Result<(), PeerBoundError> {
         self.assert_invariants();
         let Some(slot) = self.peers.get_mut(&peer) else {
             return Err(PeerBoundError::UnknownPeer(peer));
         };
-        let used = slot.receive_buffer_bytes;
-        assert!(used <= RECEIVE_BUFFER_BYTES_MAX);
-        let Some(next_peer) = used
-            .checked_add(bytes)
-            .filter(|&total| total <= RECEIVE_BUFFER_BYTES_MAX)
-        else {
-            return self.cut(
-                peer,
-                BoundViolation::ReceiveBuffer {
-                    used,
-                    requested: bytes,
-                },
-            );
+        let units_max = resource.units_max();
+        let used = *resource.slot_mut(slot);
+        assert!(used <= units_max);
+        let Some(next_units) = used.checked_add(amount).filter(|&total| total <= units_max) else {
+            return self.cut(peer, resource.violation(used, amount));
         };
+        let delta_bytes = amount
+            .checked_mul(resource.unit_bytes())
+            .expect("bounded peer charge fits in usize");
         let global_used = self.global_memory_bytes;
-        let next_global = global_used + bytes;
-        if next_global > GLOBAL_MEMORY_BYTES_MAX {
+        let Some(next_global) = global_used
+            .checked_add(delta_bytes)
+            .filter(|&total| total <= GLOBAL_MEMORY_BYTES_MAX)
+        else {
             return self.cut(
                 peer,
                 BoundViolation::GlobalMemory {
                     used: global_used,
-                    requested: bytes,
+                    requested: delta_bytes,
                 },
             );
-        }
-        slot.receive_buffer_bytes = next_peer;
+        };
+        let slot_units = resource.slot_mut(slot);
+        *slot_units = next_units;
+        assert!(*slot_units <= units_max);
         self.global_memory_bytes = next_global;
-        assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         assert!(self.global_memory_bytes >= slot.memory_bytes());
         self.assert_invariants();
         Ok(())
+    }
+
+    fn release_memory(
+        &mut self,
+        peer: PeerId,
+        resource: MemoryResource,
+        amount: usize,
+    ) -> Result<(), ReleaseError> {
+        self.assert_invariants();
+        let Some(slot) = self.peers.get_mut(&peer) else {
+            return Err(ReleaseError::UnknownPeer(peer));
+        };
+        let units_max = resource.units_max();
+        let slot_units = resource.slot_mut(slot);
+        let held = *slot_units;
+        assert!(held <= units_max);
+        let Some(next_units) = held.checked_sub(amount) else {
+            return Err(ReleaseError::Underflow {
+                held,
+                released: amount,
+            });
+        };
+        let delta_bytes = amount
+            .checked_mul(resource.unit_bytes())
+            .expect("bounded peer release fits in usize");
+        assert!(self.global_memory_bytes >= delta_bytes);
+        *slot_units = next_units;
+        assert!(*slot_units <= units_max);
+        self.global_memory_bytes -= delta_bytes;
+        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        self.assert_invariants();
+        Ok(())
+    }
+
+    pub(crate) fn charge_receive_buffer(
+        &mut self,
+        peer: PeerId,
+        bytes: usize,
+    ) -> Result<(), PeerBoundError> {
+        self.charge_memory(peer, MemoryResource::ReceiveBuffer, bytes)
     }
 
     pub(crate) fn release_receive_buffer(
@@ -507,23 +621,7 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), ReleaseError> {
-        self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
-            return Err(ReleaseError::UnknownPeer(peer));
-        };
-        assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
-        let Some(next_peer) = slot.receive_buffer_bytes.checked_sub(bytes) else {
-            return Err(ReleaseError::Underflow {
-                held: slot.receive_buffer_bytes,
-                released: bytes,
-            });
-        };
-        assert!(self.global_memory_bytes >= bytes);
-        slot.receive_buffer_bytes = next_peer;
-        self.global_memory_bytes -= bytes;
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
-        self.assert_invariants();
-        Ok(())
+        self.release_memory(peer, MemoryResource::ReceiveBuffer, bytes)
     }
 
     #[cfg_attr(
@@ -538,41 +636,7 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), PeerBoundError> {
-        self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
-            return Err(PeerBoundError::UnknownPeer(peer));
-        };
-        let used = slot.send_queue_bytes;
-        assert!(used <= SEND_QUEUE_BYTES_MAX);
-        let Some(next_peer) = used
-            .checked_add(bytes)
-            .filter(|&total| total <= SEND_QUEUE_BYTES_MAX)
-        else {
-            return self.cut(
-                peer,
-                BoundViolation::SendQueue {
-                    used,
-                    requested: bytes,
-                },
-            );
-        };
-        let global_used = self.global_memory_bytes;
-        let next_global = global_used + bytes;
-        if next_global > GLOBAL_MEMORY_BYTES_MAX {
-            return self.cut(
-                peer,
-                BoundViolation::GlobalMemory {
-                    used: global_used,
-                    requested: bytes,
-                },
-            );
-        }
-        slot.send_queue_bytes = next_peer;
-        self.global_memory_bytes = next_global;
-        assert!(slot.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
-        self.assert_invariants();
-        Ok(())
+        self.charge_memory(peer, MemoryResource::SendQueue, bytes)
     }
 
     #[cfg_attr(
@@ -587,23 +651,7 @@ impl ResourceTracker {
         peer: PeerId,
         bytes: usize,
     ) -> Result<(), ReleaseError> {
-        self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
-            return Err(ReleaseError::UnknownPeer(peer));
-        };
-        assert!(slot.send_queue_bytes <= SEND_QUEUE_BYTES_MAX);
-        let Some(next_peer) = slot.send_queue_bytes.checked_sub(bytes) else {
-            return Err(ReleaseError::Underflow {
-                held: slot.send_queue_bytes,
-                released: bytes,
-            });
-        };
-        assert!(self.global_memory_bytes >= bytes);
-        slot.send_queue_bytes = next_peer;
-        self.global_memory_bytes -= bytes;
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
-        self.assert_invariants();
-        Ok(())
+        self.release_memory(peer, MemoryResource::SendQueue, bytes)
     }
 
     #[cfg_attr(
@@ -683,42 +731,7 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), PeerBoundError> {
-        self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
-            return Err(PeerBoundError::UnknownPeer(peer));
-        };
-        let pending = slot.pending_getdata;
-        assert!(pending <= PENDING_GETDATA_MAX);
-        let Some(next_count) = pending
-            .checked_add(count)
-            .filter(|&total| total <= PENDING_GETDATA_MAX)
-        else {
-            return self.cut(
-                peer,
-                BoundViolation::PendingGetData {
-                    pending,
-                    requested: count,
-                },
-            );
-        };
-        let delta_bytes = count * INV_ENTRY_BYTES;
-        let global_used = self.global_memory_bytes;
-        let next_global = global_used + delta_bytes;
-        if next_global > GLOBAL_MEMORY_BYTES_MAX {
-            return self.cut(
-                peer,
-                BoundViolation::GlobalMemory {
-                    used: global_used,
-                    requested: delta_bytes,
-                },
-            );
-        }
-        slot.pending_getdata = next_count;
-        self.global_memory_bytes = next_global;
-        assert!(slot.pending_getdata <= PENDING_GETDATA_MAX);
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
-        self.assert_invariants();
-        Ok(())
+        self.charge_memory(peer, MemoryResource::PendingGetData, count)
     }
 
     #[cfg_attr(
@@ -733,24 +746,7 @@ impl ResourceTracker {
         peer: PeerId,
         count: usize,
     ) -> Result<(), ReleaseError> {
-        self.assert_invariants();
-        let Some(slot) = self.peers.get_mut(&peer) else {
-            return Err(ReleaseError::UnknownPeer(peer));
-        };
-        assert!(slot.pending_getdata <= PENDING_GETDATA_MAX);
-        let Some(next_count) = slot.pending_getdata.checked_sub(count) else {
-            return Err(ReleaseError::Underflow {
-                held: slot.pending_getdata,
-                released: count,
-            });
-        };
-        let delta_bytes = count * INV_ENTRY_BYTES;
-        assert!(self.global_memory_bytes >= delta_bytes);
-        slot.pending_getdata = next_count;
-        self.global_memory_bytes -= delta_bytes;
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
-        self.assert_invariants();
-        Ok(())
+        self.release_memory(peer, MemoryResource::PendingGetData, count)
     }
 
     #[cfg_attr(

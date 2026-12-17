@@ -64,7 +64,7 @@ const TXID_FILTER_HEADER_SIZE: usize = 16;
 
 const TXID_FILTER_ENCODED_SIZE_MAX: usize = TXID_FILTER_HEADER_SIZE + 24_000_000;
 
-const TXID_TABLE_KEYS_TARGET_DEFAULT: usize = 524_288;
+pub(crate) const TXID_TABLE_KEYS_TARGET_DEFAULT: usize = 524_288;
 
 const TXID_TABLE_KEYS_MAX: usize = 1_048_576;
 
@@ -74,7 +74,7 @@ const TXID_LEVEL_FANOUT: usize = 10;
 
 const TXID_COMPACTION_STEPS_MAX: usize = 8;
 
-const TXID_PREFIX_CANDIDATES_MAX: usize = 4096;
+pub(crate) const TXID_PREFIX_CANDIDATES_MAX: usize = 4096;
 
 const TX_OFFSET_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
 

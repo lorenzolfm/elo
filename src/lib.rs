@@ -27,6 +27,7 @@ pub mod node;
 mod p2p_bounds;
 pub mod peer_manager;
 mod pow;
+#[cfg(test)]
 mod probes;
 mod protocol;
 pub mod rpc;
@@ -41,9 +42,13 @@ pub mod swiftsync;
 mod transaction;
 mod transport;
 mod txindex;
+#[cfg(any(test, fuzzing))]
 mod utreexo;
+#[cfg(any(test, fuzzing))]
 mod utreexo_bridge;
+#[cfg(test)]
 mod utreexo_client;
+#[cfg(any(test, fuzzing))]
 mod utreexo_forest;
 mod utxo;
 mod utxo_forest;
@@ -58,6 +63,7 @@ pub mod fuzz {
     pub use crate::bip324::fuzz::bip324;
     pub use crate::block::fuzz::block;
     pub use crate::blockfilter::fuzz::blockfilter;
+    pub use crate::config::fuzz::config_toml;
     pub use crate::grid::fuzz::grid;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;

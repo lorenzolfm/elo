@@ -824,8 +824,8 @@ pub(crate) struct NurseryBlockUndo {
     overwritten: Vec<RestoredCoinUndo>,
 }
 
+#[cfg(any(test, fuzzing))]
 struct PlannedFlush {
-    #[cfg(any(test, fuzzing))]
     exact_bytes: usize,
     entries: Vec<TableEntry>,
 }
@@ -1188,7 +1188,7 @@ impl Nursery {
         self.assert_bytes_consistent();
     }
 
-    fn plan_flush_all(&self, flush_bytes_max: usize, entries_max: u32) -> Vec<PlannedFlush> {
+    fn plan_flush_all(&self, flush_bytes_max: usize, entries_max: u32) -> Vec<Vec<TableEntry>> {
         assert!(flush_bytes_max >= 1);
         assert!(entries_max > 0);
         assert!(entries_max <= TABLE_ENTRIES_MAX);
@@ -1205,11 +1205,7 @@ impl Nursery {
                 && (current_bytes.saturating_add(entry_mem) > flush_bytes_max
                     || current.len() >= entries_max_usize)
             {
-                batches.push(PlannedFlush {
-                    #[cfg(any(test, fuzzing))]
-                    exact_bytes: current_bytes,
-                    entries: current,
-                });
+                batches.push(current);
                 current = Vec::new();
                 current_bytes = 0;
             }
@@ -1223,13 +1219,9 @@ impl Nursery {
             current.push(TableEntry::new(outpoint, value));
         }
         if !current.is_empty() {
-            batches.push(PlannedFlush {
-                #[cfg(any(test, fuzzing))]
-                exact_bytes: current_bytes,
-                entries: current,
-            });
+            batches.push(current);
         }
-        let total_entries: usize = batches.iter().map(|batch| batch.entries.len()).sum();
+        let total_entries: usize = batches.iter().map(Vec::len).sum();
         assert_eq!(total_entries, self.entries.len());
         batches
     }
@@ -1261,10 +1253,12 @@ impl Nursery {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn take_flush_batch(&mut self, flush_bytes_min: usize) -> Vec<TableEntry> {
         self.take_flush_batch_with_entries_max(flush_bytes_min, TABLE_ENTRIES_MAX)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn plan_flush_batch(&self, flush_bytes_max: usize, entries_max: u32) -> Option<PlannedFlush> {
         assert!(entries_max > 0);
         assert!(entries_max <= TABLE_ENTRIES_MAX);
@@ -1312,12 +1306,12 @@ impl Nursery {
             assert!(pair[0].outpoint() < pair[1].outpoint());
         }
         Some(PlannedFlush {
-            #[cfg(any(test, fuzzing))]
             exact_bytes: extracted_bytes,
             entries,
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     fn take_flush_batch_with_entries_max(
         &mut self,
         flush_bytes_min: usize,
@@ -1794,10 +1788,7 @@ fn compact_tables_with_entries_max(
     Table::build_with_entries_max(merged, entries_max)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
+#[cfg(test)]
 pub(crate) fn lookup_tables<'a>(
     tables: &[&'a Table],
     outpoint: crate::transaction::NonNullOutPoint,
@@ -1812,10 +1803,7 @@ pub(crate) fn lookup_tables<'a>(
     None
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
+#[cfg(test)]
 pub(crate) fn lookup_coin<'a>(
     nursery: &'a Nursery,
     tables: &[&'a Table],
@@ -1925,11 +1913,8 @@ fn decode_block_pointer(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to chainstate in #133")
-)]
 pub(crate) enum ForestCorruptReason {
+    #[cfg(any(test, fuzzing))]
     BlockKindMismatch,
     TableDataHeader,
     TableDataTruncated,
@@ -1966,6 +1951,7 @@ pub(crate) enum ForestCorruptReason {
 impl std::fmt::Display for ForestCorruptReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(any(test, fuzzing))]
             ForestCorruptReason::BlockKindMismatch => {
                 write!(f, "unexpected grid block kind for utxo forest")
             }
@@ -2487,6 +2473,7 @@ fn read_indexed_table_entries_from_grid<G: GridReader>(
     Ok((entries, addresses, index))
 }
 
+#[cfg(any(test, fuzzing))]
 fn read_indexed_table_from_grid<G: GridReader>(
     grid: &G,
     index_address: crate::grid::BlockAddress,
@@ -2498,10 +2485,7 @@ fn read_indexed_table_from_grid<G: GridReader>(
     Ok((table, addresses, index))
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "tested directly via Grid<S>")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn read_table_from_grid<G: GridReader>(
     grid: &G,
     root: crate::grid::BlockPointer,
@@ -4859,7 +4843,7 @@ impl ExternalCoinForest {
     fn prepare_flush_batches(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
-        batches: Vec<PlannedFlush>,
+        batches: Vec<Vec<TableEntry>>,
         force_init: bool,
     ) -> Result<Option<PreparedForestFlush>, ForestError> {
         if self.grid.needs_recovery() {
@@ -4886,8 +4870,8 @@ impl ExternalCoinForest {
         }
 
         let mut built_tables = Vec::with_capacity(batches.len());
-        for batch in batches {
-            built_tables.push(Table::build(batch.entries)?);
+        for entries in batches {
+            built_tables.push(Table::build(entries)?);
         }
 
         let write_outcome = (|| -> Result<
@@ -10931,11 +10915,11 @@ mod tests {
         assert_eq!(tiny_batches.len(), 3);
         let exact_two = nursery.plan_flush_all(single_mem * 2, 10);
         assert_eq!(exact_two.len(), 2);
-        assert_eq!(exact_two[0].entries.len(), 2);
-        assert_eq!(exact_two[1].entries.len(), 1);
+        assert_eq!(exact_two[0].len(), 2);
+        assert_eq!(exact_two[1].len(), 1);
         let by_entries_max = nursery.plan_flush_all(total_mem * 4, 2);
         assert_eq!(by_entries_max.len(), 2);
-        assert_eq!(by_entries_max[0].entries.len(), 2);
+        assert_eq!(by_entries_max[0].len(), 2);
 
         let file = crate::storage::FileId::UtxoGrid;
         let capacity = 256u64;

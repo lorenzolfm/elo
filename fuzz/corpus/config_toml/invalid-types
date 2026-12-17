@@ -1,0 +1,4 @@
+datadir = 123
+v1 = "yes"
+nursery-bytes = "64"
+rpc = true

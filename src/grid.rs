@@ -136,6 +136,7 @@ impl BlockKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpectedBlockKind {
     FreeSet,
+    #[cfg(any(test, fuzzing))]
     AnyUser,
     User(UserBlockKind),
 }
@@ -144,6 +145,7 @@ impl ExpectedBlockKind {
     const fn matches(self, actual: BlockKind) -> bool {
         match (self, actual) {
             (ExpectedBlockKind::FreeSet, BlockKind::FreeSet) => true,
+            #[cfg(any(test, fuzzing))]
             (ExpectedBlockKind::AnyUser, BlockKind::User(_)) => true,
             (ExpectedBlockKind::User(expected), BlockKind::User(found)) => {
                 BlockKind::User(expected).to_u32() == BlockKind::User(found).to_u32()
@@ -1457,6 +1459,7 @@ pub(crate) trait GridReader {
         expected_kind: UserBlockKind,
     ) -> Result<Vec<u8>, GridError>;
 
+    #[cfg(any(test, fuzzing))]
     fn read_user_block(&self, pointer: BlockPointer)
     -> Result<(UserBlockKind, Vec<u8>), GridError>;
 
@@ -1733,6 +1736,7 @@ impl ExternalGrid {
         Ok(extract_block_payload(&sectors, payload_len))
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn read_user_block(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -1859,6 +1863,7 @@ impl GridReader for ExternalGridRef<'_> {
         self.grid.read_block(self.storage, pointer, expected_kind)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn read_user_block(
         &self,
         pointer: BlockPointer,

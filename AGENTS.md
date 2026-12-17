@@ -53,6 +53,7 @@ nix build --no-link --print-build-logs .#elo-clippy
 nix build --no-link --print-build-logs .#elo-test
 nix build --no-link --print-build-logs .#elo-fuzz
 nix build --no-link --print-build-logs .#elo-fuzz-image
+nix build --no-link --print-build-logs .#elo-mutants-image
 nix build --no-link --print-build-logs .#checks.x86_64-linux.elo-site
 nix build --no-link --print-build-logs .#elo-image
 nix build --no-link --print-build-logs .#elo

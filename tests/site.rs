@@ -294,7 +294,7 @@ fn check_cli_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String>
     let usage_box = extract_tag_inner(html, "<div class=\"usage-box\">", "</div>\n\n")?;
     let raw_synopsis = extract_tag_inner(
         usage_box,
-        "<pre tabindex=\"0\" role=\"region\" aria-label=\"CLI synopsis\"><code>",
+        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"usage-heading\"><code>",
         "</code></pre>",
     )?;
     let synopsis = unescape_html(raw_synopsis);
@@ -397,6 +397,126 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), St
     Ok(())
 }
 
+fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let pattern = format!("{name}=\"");
+    let mut rest = tag;
+    while let Some(pos) = rest.find(&pattern) {
+        let preceded_by_space = pos > 0 && rest.as_bytes()[pos - 1].is_ascii_whitespace();
+        let after = &rest[pos + pattern.len()..];
+        if preceded_by_space {
+            let end = after.find('"')?;
+            return Some(&after[..end]);
+        }
+        rest = after;
+    }
+    None
+}
+
+fn check_code_blocks_accessibility(html: &str) -> Result<(), String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut labelledby_attrs = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start + 1..];
+        let end = rest.find('>').ok_or("unclosed HTML tag")?;
+        let tag = &rest[..end];
+        rest = &rest[end + 1..];
+        if tag.starts_with('/') || tag.starts_with('!') {
+            continue;
+        }
+        if let Some(id) = extract_html_attr(tag, "id") {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                return Err("empty id attribute in site/index.html".to_owned());
+            }
+            if !ids.insert(trimmed.to_owned()) {
+                return Err(format!("duplicate id '{trimmed}' in site/index.html"));
+            }
+        }
+        if let Some(refs) = extract_html_attr(tag, "aria-labelledby") {
+            labelledby_attrs.push(refs);
+        }
+    }
+
+    for refs in labelledby_attrs {
+        let mut token_count = 0usize;
+        for token in refs.split_ascii_whitespace() {
+            token_count += 1;
+            if !ids.contains(token) {
+                return Err(format!(
+                    "dangling aria-labelledby reference '{token}' in site/index.html"
+                ));
+            }
+        }
+        if token_count == 0 {
+            return Err("empty aria-labelledby attribute in site/index.html".to_owned());
+        }
+    }
+
+    let mut copy_labels = std::collections::BTreeSet::new();
+    let mut region_refs = std::collections::BTreeSet::new();
+    let mut block_count = 0usize;
+    for chunk in html.split("<div class=\"code-wrap\"").skip(1) {
+        block_count += 1;
+        let open_end = chunk.find('>').ok_or("unclosed .code-wrap opening tag")?;
+        let wrap_tag = &chunk[..open_end];
+        let copy_label = extract_html_attr(wrap_tag, "data-copy-label")
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .ok_or("code-wrap missing non-empty data-copy-label")?;
+        if !copy_labels.insert(copy_label) {
+            return Err(format!("duplicate data-copy-label '{copy_label}'"));
+        }
+
+        let after_open = &chunk[open_end + 1..];
+        let body_end = after_open
+            .find("</div>")
+            .ok_or("unclosed .code-wrap element")?;
+        let body = &after_open[..body_end];
+        if body.matches("<pre").count() != 1 {
+            return Err(format!(
+                "code-wrap '{copy_label}' must contain exactly one <pre>"
+            ));
+        }
+        let pre_start = body.find("<pre").ok_or("code-wrap missing <pre>")?;
+        let pre_rest = &body[pre_start + 1..];
+        let pre_end = pre_rest.find('>').ok_or("unclosed <pre> tag")?;
+        let pre_tag = &pre_rest[..pre_end];
+        if extract_html_attr(pre_tag, "tabindex") != Some("0") {
+            return Err(format!(
+                "code-wrap '{copy_label}' <pre> missing tabindex=\"0\""
+            ));
+        }
+        if extract_html_attr(pre_tag, "role") != Some("region") {
+            return Err(format!(
+                "code-wrap '{copy_label}' <pre> missing role=\"region\""
+            ));
+        }
+        let labelledby = extract_html_attr(pre_tag, "aria-labelledby")
+            .ok_or_else(|| format!("code-wrap '{copy_label}' <pre> missing aria-labelledby"))?;
+        let normalized_refs: Vec<&str> = labelledby.split_ascii_whitespace().collect();
+        if normalized_refs.is_empty() {
+            return Err(format!(
+                "code-wrap '{copy_label}' <pre> has empty aria-labelledby"
+            ));
+        }
+        if !region_refs.insert(normalized_refs) {
+            return Err(format!(
+                "code-wrap '{copy_label}' <pre> reuses aria-labelledby '{labelledby}'"
+            ));
+        }
+        let code_text = extract_tag_inner(&pre_rest[pre_end + 1..], "<code>", "</code>")?;
+        if code_text.trim().is_empty() {
+            return Err(format!("code-wrap '{copy_label}' has empty <code>"));
+        }
+    }
+
+    if block_count == 0 {
+        return Err("site/index.html has no .code-wrap blocks".to_owned());
+    }
+    Ok(())
+}
+
 #[test]
 fn site_facts_match_repo() {
     let html = manifest_file("site/index.html");
@@ -448,6 +568,12 @@ fn site_transport_and_status_columns_match_main() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
     check_transport_and_status_parity(&html, &main_rs).unwrap();
+}
+
+#[test]
+fn site_code_blocks_have_valid_accessibility_labels() {
+    let html = manifest_file("site/index.html");
+    check_code_blocks_accessibility(&html).unwrap();
 }
 
 #[test]
@@ -572,4 +698,40 @@ fn site_drift_checks_detect_stale_claims() {
     );
     assert_ne!(stale_planned, html);
     assert!(check_transport_and_status_parity(&stale_planned, &main_rs).is_err());
+
+    let duplicate_id = html.replacen("id=\"step-4-heading\"", "id=\"step-3-heading\"", 1);
+    assert_ne!(duplicate_id, html);
+    assert!(check_code_blocks_accessibility(&duplicate_id).is_err());
+
+    let dangling_ref = html.replacen(
+        "aria-labelledby=\"step-1-heading\"",
+        "aria-labelledby=\"missing-heading\"",
+        1,
+    );
+    assert_ne!(dangling_ref, html);
+    assert!(check_code_blocks_accessibility(&dangling_ref).is_err());
+
+    let duplicate_region_ref = html.replacen(
+        "aria-labelledby=\"step-2-heading step-2-regtest-label\"",
+        "aria-labelledby=\"step-2-heading step-2-signet-label\"",
+        1,
+    );
+    assert_ne!(duplicate_region_ref, html);
+    assert!(check_code_blocks_accessibility(&duplicate_region_ref).is_err());
+
+    let unfocusable_pre = html.replacen(
+        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
+        "<pre role=\"region\" aria-labelledby=\"step-1-heading\">",
+        1,
+    );
+    assert_ne!(unfocusable_pre, html);
+    assert!(check_code_blocks_accessibility(&unfocusable_pre).is_err());
+
+    let duplicate_copy_label = html.replacen(
+        "data-copy-label=\"Verify reproducibility\"",
+        "data-copy-label=\"CLI synopsis\"",
+        1,
+    );
+    assert_ne!(duplicate_copy_label, html);
+    assert!(check_code_blocks_accessibility(&duplicate_copy_label).is_err());
 }

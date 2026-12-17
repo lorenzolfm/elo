@@ -1,11 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to utreexo compact-state sync in follow-up slices of #123"
-    )
-)]
-
 pub(crate) const UPROOF_HEADER_OVERHEAD_BYTES: usize = 32 + 5 + 5 + 5;
 
 const SCRIPT_LEN_COMPACT_SIZE_MAX: usize = 3;
