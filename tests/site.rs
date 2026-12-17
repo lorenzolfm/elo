@@ -237,7 +237,7 @@ fn datadir_collides_with_repo_data(path: &str) -> bool {
 fn extract_quickstart_elo_args(line: &str) -> Option<Vec<&str>> {
     let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
     let first = *tokens.first()?;
-    if first == "./result/bin/elo" || first == "elo" {
+    if first == "./target/release/elo" || first == "./result/bin/elo" || first == "elo" {
         return Some(tokens[1..].to_vec());
     }
     if first == "docker" && tokens.get(1) == Some(&"run") {
@@ -841,8 +841,8 @@ fn site_drift_checks_detect_stale_claims() {
     assert!(check_code_blocks_and_links_accessibility(&missing_live_region).is_err());
 
     let duplicate_region_ref = html.replacen(
-        "aria-labelledby=\"step-2-heading step-2-repro-label\"",
-        "aria-labelledby=\"step-2-heading step-2-container-label\"",
+        "aria-labelledby=\"step-2-heading step-2-regtest-label\"",
+        "aria-labelledby=\"step-2-heading step-2-signet-label\"",
         1,
     );
     assert_ne!(duplicate_region_ref, html);
@@ -858,7 +858,7 @@ fn site_drift_checks_detect_stale_claims() {
 
     let duplicate_copy_label = html.replacen(
         "data-copy-label=\"Verify Nix build reproducibility\"",
-        "data-copy-label=\"Run the rootless OCI image\"",
+        "data-copy-label=\"Run the rootless OCI image (signet)\"",
         1,
     );
     assert_ne!(duplicate_copy_label, html);
