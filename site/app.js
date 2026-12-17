@@ -19,6 +19,13 @@
     failed: "Failed",
   });
 
+  const COPY_CONTEXT_PREFIX = Object.freeze({
+    idle: " ",
+    copying: " ",
+    copied: " ",
+    failed: " to copy ",
+  });
+
   const COPY_TRANSITIONS = Object.freeze({
     idle: Object.freeze(["copying"]),
     copying: Object.freeze(["copied", "failed"]),
@@ -156,10 +163,25 @@
 
   function transition_copy_state(controller, next_state) {
     assert(Object.hasOwn(COPY_LABEL, next_state), "unknown copy state");
+    assert(Object.hasOwn(COPY_CONTEXT_PREFIX, next_state), "unknown copy context state");
     assert(
       COPY_TRANSITIONS[controller.state].includes(next_state),
       `illegal copy state transition: ${controller.state} -> ${next_state}`,
     );
+    assert(
+      controller.label_span.parentNode === controller.button,
+      "copy label span must belong to copy button",
+    );
+    assert(
+      controller.context_span.parentNode === controller.button,
+      "copy context span must belong to copy button",
+    );
+    assert(
+      !controller.button.hasAttribute("aria-label"),
+      "copy button must derive name from DOM",
+    );
+    assert(typeof controller.copy_label === "string", "copy label must be a string");
+    assert(controller.copy_label.length > 0, "copy label must be non-empty");
 
     if (controller.reset_timer_id !== null) {
       window.clearTimeout(controller.reset_timer_id);
@@ -167,7 +189,8 @@
     }
 
     controller.state = next_state;
-    controller.button.textContent = COPY_LABEL[next_state];
+    controller.label_span.textContent = COPY_LABEL[next_state];
+    controller.context_span.textContent = `${COPY_CONTEXT_PREFIX[next_state]}${controller.copy_label}`;
     controller.button.setAttribute("aria-busy", String(next_state === COPY_STATE.COPYING));
 
     if (next_state === COPY_STATE.COPIED || next_state === COPY_STATE.FAILED) {
@@ -200,11 +223,22 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "copy-btn";
-    button.textContent = COPY_LABEL[COPY_STATE.IDLE];
-    button.setAttribute("aria-label", `Copy: ${copy_label}`);
+    const label_span = document.createElement("span");
+    label_span.textContent = COPY_LABEL[COPY_STATE.IDLE];
+
+    const context_span = document.createElement("span");
+    context_span.className = "sr-only";
+    context_span.textContent = `${COPY_CONTEXT_PREFIX[COPY_STATE.IDLE]}${copy_label}`;
+
+    button.append(label_span, context_span);
+    assert(label_span.parentNode === button, "copy label span must belong to copy button");
+    assert(context_span.parentNode === button, "copy context span must belong to copy button");
 
     const controller = {
       button,
+      label_span,
+      context_span,
+      copy_label,
       state: COPY_STATE.IDLE,
       reset_timer_id: null,
     };
