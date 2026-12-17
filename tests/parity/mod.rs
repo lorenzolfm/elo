@@ -4,15 +4,54 @@ pub(super) fn manifest_file(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
-pub(super) fn readme_intro(readme: &str) -> &str {
-    match readme.find("\n## ") {
-        Some(end) => &readme[..end],
-        None => readme,
+pub(super) fn extract_direct_dependencies(cargo_toml: &str) -> std::collections::BTreeSet<String> {
+    let mut deps = std::collections::BTreeSet::new();
+    let mut in_dependencies = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_dependencies = trimmed == "[dependencies]";
+            continue;
+        }
+        if in_dependencies
+            && !trimmed.is_empty()
+            && let Some((name, _)) = trimmed.split_once('=')
+        {
+            let name = name.trim();
+            if !name.is_empty() {
+                deps.insert(name.to_owned());
+            }
+        }
+    }
+    assert!(
+        !deps.is_empty(),
+        "no direct dependencies parsed from Cargo.toml"
+    );
+    deps
+}
+
+pub(super) fn extract_networks(chainparams_rs: &str) -> std::collections::BTreeSet<String> {
+    let body = find_block(chainparams_rs, "pub enum Network");
+    let mut networks = std::collections::BTreeSet::new();
+    for line in body.lines() {
+        let variant = line.trim().trim_end_matches(',');
+        if !variant.is_empty() && variant.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            networks.insert(variant.to_ascii_lowercase());
+        }
+    }
+    assert!(!networks.is_empty(), "no Network variants parsed");
+    networks
+}
+
+pub(super) fn reference_intro(reference: &str) -> &str {
+    match reference.find("\n## ") {
+        Some(end) => &reference[..end],
+        None => reference,
     }
 }
 
-pub(super) fn extract_cli_synopsis(readme: &str) -> Result<String, String> {
-    let intro = readme_intro(readme);
+pub(super) fn extract_cli_synopsis(reference: &str) -> Result<String, String> {
+    let intro = reference_intro(reference);
     let mut in_sh = false;
     for line in intro.lines() {
         let trimmed = line.trim();
@@ -31,7 +70,7 @@ pub(super) fn extract_cli_synopsis(readme: &str) -> Result<String, String> {
             }
         }
     }
-    Err("missing CLI synopsis in README.md".to_owned())
+    Err("missing CLI synopsis in docs/reference.md".to_owned())
 }
 
 pub(super) fn find_block<'a>(source: &'a str, marker: &str) -> &'a str {
