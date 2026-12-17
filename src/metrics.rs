@@ -104,12 +104,12 @@ const PEER_STATE: Definition = Definition::gauge(
 
 const PEER_TRANSPORT: Definition = Definition::gauge(
     "elo_peer_transport",
-    "The active P2P transport version: 1 for the active version, 0 for each other.",
+    "1 for the highest connected P2P transport version or none when disconnected, 0 for all others.",
 );
 
 const PEER_V2_FALLBACKS: Definition = Definition::counter(
     "elo_peer_v2_fallbacks_total",
-    "The BIP324 v2 handshakes that fell back to plaintext v1.",
+    "Plaintext v1 retries after a BIP324 v2 handshake, including failed retries.",
 );
 
 const PEER_STALL_SECONDS: Definition = Definition::gauge(
@@ -207,7 +207,7 @@ pub struct Metrics {
     progress: std::cell::Cell<crate::net_processing::Progress>,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
-    peer_transport: std::cell::Cell<PeerTransport>,
+    peer_transport: std::cell::Cell<Option<PeerTransport>>,
     peer_v2_fallbacks: std::cell::Cell<u64>,
     reconnects: std::cell::Cell<u64>,
     peer_pool: std::cell::Cell<PeerPoolSnapshot>,
@@ -228,23 +228,10 @@ pub struct Metrics {
     rpc_evicted_failures: std::cell::Cell<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PeerTransport {
-    None,
     V1,
     V2,
-}
-
-impl PeerTransport {
-    const ALL: [PeerTransport; 3] = [PeerTransport::None, PeerTransport::V1, PeerTransport::V2];
-
-    fn name(self) -> &'static str {
-        match self {
-            PeerTransport::None => "none",
-            PeerTransport::V1 => "v1",
-            PeerTransport::V2 => "v2",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -364,7 +351,7 @@ impl Metrics {
             progress: std::cell::Cell::new(progress),
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
-            peer_transport: std::cell::Cell::new(PeerTransport::None),
+            peer_transport: std::cell::Cell::new(None),
             peer_v2_fallbacks: std::cell::Cell::new(0),
             reconnects: std::cell::Cell::new(0),
             peer_pool: std::cell::Cell::new(PeerPoolSnapshot::default()),
@@ -470,7 +457,7 @@ impl Metrics {
         assert!(progress.tip().work() >= self.progress.get().tip().work());
         assert!(progress.utxo().height() <= self.progress.get().utxo().height());
         self.peer.set(PeerState::Wait);
-        self.peer_transport.set(PeerTransport::None);
+        self.peer_transport.set(None);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress(progress);
     }
@@ -479,7 +466,7 @@ impl Metrics {
         self.peer.set(state);
     }
 
-    pub(crate) fn set_peer_transport(&self, transport: PeerTransport) {
+    pub(crate) fn set_peer_transport(&self, transport: Option<PeerTransport>) {
         self.peer_transport.set(transport);
     }
 
@@ -645,8 +632,12 @@ impl Metrics {
         }
         let mut family = text.family(PEER_TRANSPORT);
         let transport = self.peer_transport.get();
-        for version in PeerTransport::ALL {
-            family.sample_labelled("version", version.name(), u8::from(version == transport));
+        for (name, version) in [
+            ("none", None),
+            ("v1", Some(PeerTransport::V1)),
+            ("v2", Some(PeerTransport::V2)),
+        ] {
+            family.sample_labelled("version", name, u8::from(version == transport));
         }
         text.family(PEER_V2_FALLBACKS)
             .sample(self.peer_v2_fallbacks.get());
@@ -984,12 +975,12 @@ elo_utreexo_blocks_waiting_proof 0
 ";
 
     const EXPECTED_END: &str = "\
-# HELP elo_peer_transport The active P2P transport version: 1 for the active version, 0 for each other.
+# HELP elo_peer_transport 1 for the highest connected P2P transport version or none when disconnected, 0 for all others.
 # TYPE elo_peer_transport gauge
 elo_peer_transport{version=\"none\"} 1
 elo_peer_transport{version=\"v1\"} 0
 elo_peer_transport{version=\"v2\"} 0
-# HELP elo_peer_v2_fallbacks_total The BIP324 v2 handshakes that fell back to plaintext v1.
+# HELP elo_peer_v2_fallbacks_total Plaintext v1 retries after a BIP324 v2 handshake, including failed retries.
 # TYPE elo_peer_v2_fallbacks_total counter
 elo_peer_v2_fallbacks_total 0
 # HELP elo_peer_stall_seconds The age in seconds of the longest active peer stall warning, or 0 when no stall is active.
@@ -2001,6 +1992,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             ("b", "a\nb"),
             ("", "c"),
             ("B", "c"),
+            ("2b", "c"),
             ("b-c", "c"),
         ] {
             let sampled = std::panic::catch_unwind(|| {
@@ -2012,10 +2004,10 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         }
         let mut text = super::Text::new();
         text.family(super::Definition::gauge("elo_a", "A."))
-            .sample_labelled("b", "c_d", 0_u8);
+            .sample_labelled("b2", "c_d", 0_u8);
         assert_eq!(
             text.end(),
-            "# HELP elo_a A.\n# TYPE elo_a gauge\nelo_a{b=\"c_d\"} 0\n"
+            "# HELP elo_a A.\n# TYPE elo_a gauge\nelo_a{b2=\"c_d\"} 0\n"
         );
     }
 
@@ -2221,14 +2213,14 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                  elo_peer_transport{version=\"v1\"} 0\n\
                  elo_peer_transport{version=\"v2\"} 0\n"
         ));
-        metrics.set_peer_transport(super::PeerTransport::V2);
+        metrics.set_peer_transport(Some(super::PeerTransport::V2));
         assert!(metrics.text().contains(
             "elo_peer_transport{version=\"none\"} 0\n\
                  elo_peer_transport{version=\"v1\"} 0\n\
                  elo_peer_transport{version=\"v2\"} 1\n"
         ));
         metrics.record_v2_fallback();
-        metrics.set_peer_transport(super::PeerTransport::V1);
+        metrics.set_peer_transport(Some(super::PeerTransport::V1));
         let text = metrics.text();
         assert!(
             text.contains(

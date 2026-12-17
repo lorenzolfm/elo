@@ -1214,6 +1214,9 @@ pub(crate) enum OwnerToConn {
 
 #[derive(Debug)]
 pub(crate) enum ConnToOwner {
+    V2Fallback {
+        address: std::net::SocketAddr,
+    },
     DialAttempt {
         destination: Destination,
         role: crate::peer_manager::PeerRole,
@@ -1229,7 +1232,6 @@ pub(crate) enum ConnToOwner {
         role: crate::peer_manager::PeerRole,
         version: crate::protocol::Version,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
-        v2_fallback: bool,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
         traffic: ConnTraffic,
@@ -1238,7 +1240,6 @@ pub(crate) enum ConnToOwner {
         peer_id: crate::peer_manager::PeerId,
         destination: Destination,
         role: crate::peer_manager::PeerRole,
-        v2_fallback: bool,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
         error: HandshakeError,
@@ -1661,7 +1662,6 @@ async fn run_connection(
                     peer_id,
                     destination,
                     role,
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     error: HandshakeError::Lookup(error),
@@ -1679,7 +1679,6 @@ async fn run_connection(
                         peer_id,
                         destination,
                         role,
-                        v2_fallback: false,
                         handshake_sent: Vec::new(),
                         handshake_received: Vec::new(),
                         error,
@@ -1702,6 +1701,16 @@ async fn run_connection(
         &mut handshake_received,
     )
     .await;
+    if v2_fallback {
+        assert!(try_v2);
+        if to_owner
+            .send(ConnToOwner::V2Fallback { address: address.0 })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let (mut socket, version) = match exchanged {
         Ok(ready) => ready,
         Err(error) => {
@@ -1710,7 +1719,6 @@ async fn run_connection(
                     peer_id,
                     destination,
                     role,
-                    v2_fallback,
                     handshake_sent,
                     handshake_received,
                     error,
@@ -1729,7 +1737,6 @@ async fn run_connection(
             role,
             version,
             session_id,
-            v2_fallback,
             handshake_sent,
             handshake_received,
             traffic,
@@ -2826,14 +2833,12 @@ mod tests {
             let super::ConnToOwner::Connected {
                 version,
                 session_id,
-                v2_fallback,
                 ..
             } = rx.recv().await.unwrap()
             else {
                 panic!("expected Connected");
             };
             assert_eq!(version.version(), 70016);
-            assert!(!v2_fallback);
             let sid = session_id.unwrap();
             for outbound in [
                 crate::net_processing::PeerOutbound::GetAddr,
@@ -2881,13 +2886,16 @@ mod tests {
             let _ = second.read_to_end(&mut rest);
         });
 
-        let (session_id, v2_fallback, version) = block_on(async {
+        let (session_id, version) = block_on(async {
             let (cmd_tx, mut rx, handle) =
                 spawn_test_connection(peer, super::Transport::V2FallbackV1);
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                super::ConnToOwner::V2Fallback { address } if address == peer
+            ));
             let super::ConnToOwner::Connected {
                 version,
                 session_id,
-                v2_fallback,
                 ..
             } = rx.recv().await.unwrap()
             else {
@@ -2895,11 +2903,41 @@ mod tests {
             };
             let _ = cmd_tx.send(super::OwnerToConn::Disconnect).await;
             handle.await.unwrap();
-            (session_id, v2_fallback, version)
+            (session_id, version)
         });
         assert_eq!(session_id, None);
-        assert!(v2_fallback);
         assert_eq!(version.version(), 70016);
+        peer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn v2_fallback_is_reported_even_when_the_v1_handshake_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut header = [0; crate::transport::MESSAGE_HEADER_SIZE];
+                stream.read_exact(&mut header).unwrap();
+            }
+        });
+        block_on(async {
+            let (_cmd_tx, mut rx, handle) =
+                spawn_test_connection(peer, super::Transport::V2FallbackV1);
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                super::ConnToOwner::V2Fallback { address } if address == peer
+            ));
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                super::ConnToOwner::DialFailed { .. }
+            ));
+            handle.await.unwrap();
+            assert!(rx.recv().await.is_none());
+        });
         peer_thread.join().unwrap();
     }
 

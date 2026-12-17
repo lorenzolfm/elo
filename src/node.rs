@@ -830,25 +830,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         )
     }
 
-    fn aggregate_peer_transport(&self) -> crate::metrics::PeerTransport {
-        if self
-            .connected
-            .values()
-            .any(|session| session.meta.transport == crate::metrics::PeerTransport::V2)
-        {
-            return crate::metrics::PeerTransport::V2;
-        }
-        if !self.connected.is_empty() {
-            return crate::metrics::PeerTransport::V1;
-        }
-        crate::metrics::PeerTransport::None
-    }
-
     fn refresh_metrics(&self, now: std::time::Instant) {
         let state = self.aggregate_peer_state();
         self.metrics.set_peer_state(state);
-        self.metrics
-            .set_peer_transport(self.aggregate_peer_transport());
+        let transport = self
+            .connected
+            .values()
+            .map(|session| session.meta.transport)
+            .max();
+        self.metrics.set_peer_transport(transport);
         self.metrics
             .set_peer_pool(crate::metrics::PeerPoolSnapshot {
                 slots: self.peer_manager.slot_counts(),
@@ -1256,18 +1246,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 })
                 .map_err(RunStop::Stdout)?;
             }
+            crate::net::ConnToOwner::V2Fallback { address } => {
+                self.metrics.record_v2_fallback();
+                on_log(&crate::logging::Event::V2Fallback { peer: address })
+                    .map_err(RunStop::Stdout)?;
+            }
             crate::net::ConnToOwner::DialFailed {
                 peer_id,
                 destination,
                 role,
-                v2_fallback,
                 handshake_sent,
                 handshake_received,
                 error,
             } => {
-                if v2_fallback {
-                    self.metrics.record_v2_fallback();
-                }
                 for (msg_type, wire_length) in handshake_sent {
                     self.metrics.sent(msg_type, wire_length);
                 }
@@ -1334,14 +1325,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 role,
                 version,
                 session_id,
-                v2_fallback,
                 handshake_sent,
                 handshake_received,
                 traffic,
             } => {
-                if v2_fallback {
-                    self.metrics.record_v2_fallback();
-                }
                 for (msg_type, wire_length) in handshake_sent {
                     self.metrics.sent(msg_type, wire_length);
                 }
@@ -1506,10 +1493,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let now = tokio::time::Instant::now().into_std();
                 self.update_rpc_stats(peer_id, now);
                 self.refresh_metrics(now);
-                if v2_fallback {
-                    on_log(&crate::logging::Event::V2Fallback { peer: address })
-                        .map_err(RunStop::Stdout)?;
-                }
                 on_log(&crate::logging::Event::Version {
                     peer: address,
                     role,
@@ -4305,7 +4288,6 @@ mod tests {
                         crate::net::PeerAddress::new(manual_addr).unwrap(),
                     ),
                     role: crate::peer_manager::PeerRole::Manual,
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     error: crate::net::HandshakeError::Closed,
@@ -4333,7 +4315,6 @@ mod tests {
                     peer_id: named_id,
                     destination: node.manual_targets[1].destination(),
                     role: crate::peer_manager::PeerRole::Manual,
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     error: crate::net::HandshakeError::NetProcessing(
@@ -4370,7 +4351,6 @@ mod tests {
                     role: crate::peer_manager::PeerRole::Manual,
                     version: fake_version(),
                     session_id: None,
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     traffic: crate::net::ConnTraffic::default(),
@@ -5108,7 +5088,6 @@ mod tests {
                         role: crate::peer_manager::PeerRole::Manual,
                         version: fake_version(),
                         session_id: None,
-                        v2_fallback: false,
                         handshake_sent: Vec::new(),
                         handshake_received: Vec::new(),
                         traffic: crate::net::ConnTraffic::default(),
@@ -5953,7 +5932,6 @@ mod tests {
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     version: fake_version(),
                     session_id: None,
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     traffic: crate::net::ConnTraffic::default(),
@@ -6019,7 +5997,6 @@ mod tests {
                     role: crate::peer_manager::PeerRole::OutboundFull,
                     version: fake_version(),
                     session_id: None,
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     traffic: crate::net::ConnTraffic::default(),
@@ -7618,6 +7595,13 @@ mod tests {
                 },
             );
             node.handle_conn_event(
+                crate::net::ConnToOwner::V2Fallback { address: addr1 },
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert!(metrics.text().contains("elo_peer_v2_fallbacks_total 1\n"));
+            node.handle_conn_event(
                 crate::net::ConnToOwner::Connected {
                     peer_id: id1,
                     destination: dest1,
@@ -7625,7 +7609,6 @@ mod tests {
                     role: crate::peer_manager::PeerRole::Manual,
                     version: fake_version(),
                     session_id: None,
-                    v2_fallback: true,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     traffic: crate::net::ConnTraffic::default(),
@@ -7686,7 +7669,6 @@ mod tests {
                     role: crate::peer_manager::PeerRole::Manual,
                     version: fake_version(),
                     session_id: Some(sid),
-                    v2_fallback: false,
                     handshake_sent: Vec::new(),
                     handshake_received: Vec::new(),
                     traffic: crate::net::ConnTraffic::default(),
@@ -7726,13 +7708,18 @@ mod tests {
             assert!(m2.contains("elo_peer_v2_fallbacks_total 1\n"), "{m2}");
 
             node.drop_connected_peer(
-                id1,
+                id2,
                 &super::PeerEnd::Run(crate::net::RunError::Closed),
                 &mut on_log,
             )
             .unwrap();
+            assert!(
+                metrics
+                    .text()
+                    .contains("elo_peer_transport{version=\"v1\"} 1\n")
+            );
             node.drop_connected_peer(
-                id2,
+                id1,
                 &super::PeerEnd::Run(crate::net::RunError::Closed),
                 &mut on_log,
             )
@@ -8857,7 +8844,6 @@ mod tests {
                         role,
                         version: fake_version(),
                         session_id: None,
-                        v2_fallback: false,
                         handshake_sent: Vec::new(),
                         handshake_received: Vec::new(),
                         traffic: crate::net::ConnTraffic::default(),
@@ -8980,7 +8966,6 @@ mod tests {
                         role: crate::peer_manager::PeerRole::Manual,
                         version: fake_version(),
                         session_id: None,
-                        v2_fallback: false,
                         handshake_sent: Vec::new(),
                         handshake_received: Vec::new(),
                         traffic: crate::net::ConnTraffic::default(),

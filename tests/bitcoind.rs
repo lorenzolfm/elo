@@ -255,6 +255,10 @@ fn v2_connection_to_bitcoind_uses_bip324_and_matches_session_id() {
         "{elo_session_id}"
     );
     assert_eq!(string_field(&core_peers, "session_id"), elo_session_id);
+    assert!(elo.events("v2_fallback").is_empty());
+    let versions = elo.events("version");
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].ends_with(&format!(" transport=v2 session_id={elo_session_id}")));
 }
 
 #[test]
@@ -267,6 +271,17 @@ fn v2_falls_back_to_v1_against_v1_only_bitcoind() {
     elo.tip_at(bitcoind.peer, 1, block_1);
     assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
 
+    assert_eq!(
+        elo.events("v2_fallback"),
+        [format!(
+            "level=warn event=v2_fallback peer={}",
+            bitcoind.peer
+        )]
+    );
+    let versions = elo.events("version");
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].ends_with(" transport=v1"));
+
     let peer_info = bitcoind.cli(&["getpeerinfo"]);
     assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v1");
 }
@@ -277,6 +292,11 @@ fn v1_flag_forces_v1_against_v2_bitcoind() {
     let elo = Elo::start_with(&["--v1", "--peer", &bitcoind.peer.to_string(), "regtest"]);
     elo.event("tip", SYNC_TIMEOUT);
     assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
+
+    assert!(elo.events("v2_fallback").is_empty());
+    let versions = elo.events("version");
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].ends_with(" transport=v1"));
 
     let peer_info = bitcoind.cli(&["getpeerinfo"]);
     assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v1");

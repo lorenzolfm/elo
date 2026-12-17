@@ -209,7 +209,7 @@ level=info event=stop signal=SIGTERM
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |
-| `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake fell back to plaintext v1 |
+| `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip. When script checks were skipped under `--assumevalid`, also `scripts=skipped` |
@@ -231,7 +231,7 @@ level=info event=stop signal=SIGTERM
 The names of the events and of the fields are an interface, so a rename breaks the dashboards and
 alerts that match on them. `src/logging.rs` holds all of them. A value with a space, a `=`, a `"` or
 a control character is in quotes, with escapes. A value is at most 260 bytes, so a line is at most
-20 KiB, whatever the peer sends. When a write to stdout fails, elo writes the `exit` line to stderr
+16 KiB, whatever the peer sends. When a write to stdout fails, elo writes the `exit` line to stderr
 only, because the write that failed can leave part of its line on stdout. When the write of a
 `stop`, `exit` or `panic` line fails, elo writes that line to stderr, and the exit code stays. When
 stdout is closed before elo starts, Rust opens `/dev/null` in its place, so each line is lost and
@@ -263,8 +263,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
 | `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
-| `elo_peer_transport` | gauge | 1 for the active P2P transport version, and 0 for each other. The `version` label is `none`, `v1`, or `v2` |
-| `elo_peer_v2_fallbacks_total` | counter | The BIP324 v2 handshakes that fell back to plaintext v1 |
+| `elo_peer_transport` | gauge | 1 for `version="v2"` if any peer uses v2, `version="v1"` if all connected peers use v1, or `version="none"` if disconnected. Other versions read 0 |
+| `elo_peer_v2_fallbacks_total` | counter | Plaintext v1 retries after a BIP324 v2 handshake, including failed retries |
 | `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
 | `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, or `manual`) |

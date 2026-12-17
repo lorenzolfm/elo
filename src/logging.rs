@@ -17,9 +17,11 @@ const ESCAPE_LENGTH_MAX: usize = 6;
 const FIELD_LENGTH_MAX: usize =
     1 + KEY_LENGTH_MAX + 1 + 2 + ESCAPE_LENGTH_MAX * VALUE_LENGTH_MAX + CUT_MARK.len();
 
-const LINE_LENGTH_MAX: usize = FIELDS_COUNT_MAX * FIELD_LENGTH_MAX;
+const PREFIX_LENGTH_MAX: usize = 32;
 
-const _: () = assert!(LINE_LENGTH_MAX <= 20 * 1024);
+const LINE_LENGTH_MAX: usize = PREFIX_LENGTH_MAX + (FIELDS_COUNT_MAX - 2) * FIELD_LENGTH_MAX + 1;
+
+const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
 
 #[derive(Clone, Copy)]
 pub enum AsmapSource<'a> {
@@ -173,9 +175,7 @@ impl Event<'_> {
     }
 
     fn line(&self) -> String {
-        let mut line = Line::default();
-        line.field("level", self.level().name());
-        line.field("event", self.name());
+        let mut line = Line::new(self.level(), self.name());
         match *self {
             Event::Asmap { source, asmap } => {
                 match source {
@@ -392,9 +392,7 @@ impl Last<'_> {
     }
 
     fn line(&self) -> String {
-        let mut line = Line::default();
-        line.field("level", self.level().name());
-        line.field("event", self.name());
+        let mut line = Line::new(self.level(), self.name());
         match *self {
             Last::Exit { reason } | Last::Panic { reason } => line.field("reason", reason),
             Last::Stdout { error } => line.field("reason", format_args!("stdout: {error}")),
@@ -422,13 +420,23 @@ impl Level {
     }
 }
 
-#[derive(Default)]
 struct Line {
     text: String,
     fields_count: usize,
 }
 
 impl Line {
+    fn new(level: Level, event: &'static str) -> Self {
+        let mut line = Self {
+            text: String::new(),
+            fields_count: 0,
+        };
+        line.field("level", level.name());
+        line.field("event", event);
+        assert!(line.text.len() <= PREFIX_LENGTH_MAX, "{event}");
+        line
+    }
+
     fn field(&mut self, key: &'static str, value: impl std::fmt::Display) {
         assert!(
             self.fields_count < FIELDS_COUNT_MAX,
@@ -981,8 +989,8 @@ mod tests {
     #[test]
     fn the_longest_line_is_the_maximum() {
         let value = "\u{1}".repeat(super::VALUE_LENGTH_MAX + 1);
-        let mut line = super::Line::default();
-        for _ in 0..super::FIELDS_COUNT_MAX {
+        let mut line = super::Line::new(super::Level::Error, "abcdefghijklmn");
+        for _ in 2..super::FIELDS_COUNT_MAX {
             line.field("abcdefghijklmnop", &value);
         }
         let line = line.end();
@@ -990,8 +998,11 @@ mod tests {
             "abcdefghijklmnop=\"{}...\"",
             r"\u0001".repeat(super::VALUE_LENGTH_MAX)
         );
-        let fields = vec![field; super::FIELDS_COUNT_MAX];
-        assert_eq!(line, format!("{}\n", fields.join(" ")));
+        let fields = vec![field; super::FIELDS_COUNT_MAX - 2];
+        assert_eq!(
+            line,
+            format!("level=error event=abcdefghijklmn {}\n", fields.join(" "))
+        );
         assert_eq!(line.len(), super::LINE_LENGTH_MAX);
     }
 
