@@ -6,6 +6,8 @@ const _: () = assert!(crate::net::DESTINATION_LENGTH_MAX <= VALUE_LENGTH_MAX);
 
 const CUT_MARK: &str = "...";
 
+const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback address";
+
 const FIELDS_COUNT_MAX: usize = 10;
 
 const KEY_LENGTH_MAX: usize = 16;
@@ -77,6 +79,9 @@ pub enum Event<'a> {
         address: std::net::SocketAddr,
         cookie: &'a std::path::Path,
     },
+    RpcExposed {
+        address: std::net::SocketAddr,
+    },
     RpcFailure {
         kind: crate::rpc::Failure,
     },
@@ -129,6 +134,7 @@ impl Event<'_> {
             Event::StaleTip { .. } => "stale_tip",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
+            Event::RpcExposed { .. } => "rpc_exposed",
             Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
@@ -152,6 +158,7 @@ impl Event<'_> {
             | Event::Migrate(_) => Level::Info,
             Event::Stall { .. }
             | Event::StaleTip { .. }
+            | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
             | Event::ProofFailed { .. }
             | Event::PeerCache(_)
@@ -247,6 +254,10 @@ impl Event<'_> {
             Event::Rpc { address, cookie } => {
                 line.field("address", address);
                 line.field("cookie", cookie.display());
+            }
+            Event::RpcExposed { address } => {
+                line.field("address", address);
+                line.field("reason", RPC_EXPOSED_REASON);
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
@@ -787,6 +798,18 @@ mod tests {
                     cookie: std::path::Path::new("/var/lib/my elo/.cookie"),
                 },
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
+            ),
+            (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 8332)),
+                },
+                "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
+            ),
+            (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 18443)),
+                },
+                "level=warn event=rpc_exposed address=[::]:18443 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
             ),
             (
                 super::Event::RpcFailure {

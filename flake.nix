@@ -63,6 +63,10 @@
           filter = path: type:
             asmapFilter path type
             || baseNameOf path == "README.md"
+            || (type == "directory" && baseNameOf path == "site")
+            || pkgs.lib.hasSuffix "/site/index.html" path
+            || (type == "directory" && baseNameOf path == "fuzz")
+            || pkgs.lib.hasSuffix "/fuzz/Cargo.toml" path
             || pkgs.lib.hasSuffix "/tests/fixtures" path
             || pkgs.lib.hasInfix "/tests/fixtures/" path;
         };
