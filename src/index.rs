@@ -70,6 +70,8 @@ impl IndexProgressThrottle {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IndexErrorKind {
+    ChainClosed,
+    AlreadyRunning,
     NoStore,
     Storage(crate::storage::StorageError),
     CorruptBlockMeta {
@@ -122,6 +124,8 @@ impl IndexError {
 impl std::fmt::Display for IndexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
+            IndexErrorKind::ChainClosed => write!(f, "chain owner thread is not running"),
+            IndexErrorKind::AlreadyRunning => write!(f, "index runner already active"),
             IndexErrorKind::NoStore => write!(f, "index requires persistent storage"),
             IndexErrorKind::Storage(error) => write!(f, "{error}"),
             IndexErrorKind::CorruptBlockMeta {
@@ -1301,6 +1305,9 @@ enum RunnerState {
     },
 }
 
+pub(crate) type IndexBatchReply =
+    tokio::sync::oneshot::Receiver<Result<Vec<IndexProgress>, IndexError>>;
+
 enum IndexRunnerMode {
     Sync {
         chain: crate::chain::ChainView,
@@ -1309,6 +1316,8 @@ enum IndexRunnerMode {
     Handle {
         chain: crate::chain::ChainHandle,
         watch: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        in_flight: Option<IndexBatchReply>,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
     },
 }
 
@@ -1397,17 +1406,27 @@ impl IndexRunner {
         config: IndexConfig,
     ) -> Result<(IndexRunner, IndexHeights), IndexError> {
         assert!(config.blockfilterindex || config.txindex);
+        let guard = chain
+            .indexes
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| IndexError::new(IndexErrorKind::AlreadyRunning))?;
         match chain.open_indexes(config).await {
             Ok(Ok(heights)) => {
                 let watch = chain.watch_receiver();
                 let runner = IndexRunner {
-                    mode: IndexRunnerMode::Handle { chain, watch },
+                    mode: IndexRunnerMode::Handle {
+                        chain,
+                        watch,
+                        in_flight: None,
+                        _guard: guard,
+                    },
                 };
                 Ok((runner, heights))
             }
             Ok(Err(error)) => Err(error),
             Err(crate::chain::ChainCallError::Closed) => {
-                Err(IndexError::new(IndexErrorKind::NoStore))
+                Err(IndexError::new(IndexErrorKind::ChainClosed))
             }
         }
     }
@@ -1508,14 +1527,29 @@ impl IndexRunner {
         };
     }
 
-    pub async fn drain(&mut self) {
+    async fn finish_index_batch(
+        in_flight: &mut Option<IndexBatchReply>,
+    ) -> Result<Vec<IndexProgress>, IndexError> {
+        let result = in_flight.as_mut().expect("index batch pending").await;
+        *in_flight = None;
+        result.map_err(|_| IndexError::new(IndexErrorKind::ChainClosed))?
+    }
+
+    pub async fn drain(&mut self) -> Result<(), IndexError> {
         match &mut self.mode {
             IndexRunnerMode::Sync { state, .. } => {
-                let _drained = Self::await_in_flight(state).await;
+                if let Some((_, outcome)) = Self::await_in_flight(state).await {
+                    outcome?;
+                }
                 assert!(matches!(state, RunnerState::Idle(_)));
             }
-            IndexRunnerMode::Handle { .. } => {}
+            IndexRunnerMode::Handle { in_flight, .. } => {
+                if in_flight.is_some() {
+                    Self::finish_index_batch(in_flight).await?;
+                }
+            }
         }
+        Ok(())
     }
 
     pub async fn run(
@@ -1568,19 +1602,30 @@ impl IndexRunner {
                     }
                 }
             }
-            IndexRunnerMode::Handle { chain, watch } => loop {
-                let _ = watch.borrow_and_update();
-                let commits = match chain.step_indexes(BATCH_BLOCKS_MAX).await {
-                    Ok(Ok(commits)) => commits,
-                    Ok(Err(error)) => return Err(RunError::Index(error)),
-                    Err(crate::chain::ChainCallError::Closed) => {
-                        return std::future::pending().await;
-                    }
-                };
+            IndexRunnerMode::Handle {
+                chain,
+                watch,
+                in_flight,
+                ..
+            } => loop {
+                if in_flight.is_none() {
+                    watch.borrow_and_update();
+                    let batch = chain
+                        .start_index_batch(BATCH_BLOCKS_MAX)
+                        .await
+                        .map_err(|_| {
+                            RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
+                        })?;
+                    *in_flight = Some(batch);
+                }
+                let commits = Self::finish_index_batch(in_flight)
+                    .await
+                    .map_err(RunError::Index)?;
+                assert!(commits.len() <= IndexName::COUNT);
                 if commits.is_empty() {
-                    if watch.changed().await.is_err() {
-                        return std::future::pending().await;
-                    }
+                    watch.changed().await.map_err(|_| {
+                        RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
+                    })?;
                 } else {
                     for progress in commits {
                         on_commit(progress).map_err(RunError::Stdout)?;
@@ -3904,6 +3949,45 @@ mod tests {
     }
 
     #[test]
+    fn handle_runner_drain_reports_a_cancelled_runs_pending_write_error() {
+        let network = crate::chainparams::Network::Regtest;
+        let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
+            network,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let (reply, batch) = tokio::sync::oneshot::channel();
+        let mut runner = super::IndexRunner {
+            mode: super::IndexRunnerMode::Handle {
+                watch: chain.watch_receiver(),
+                _guard: chain.indexes.clone().try_lock_owned().unwrap(),
+                chain,
+                in_flight: Some(batch),
+            },
+        };
+        let error = super::IndexError::from(crate::storage::StorageError::from_io(
+            crate::storage::FileId::FilterMeta,
+            crate::storage::Operation::Write,
+            &std::io::Error::from(std::io::ErrorKind::StorageFull),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            {
+                let mut run = std::pin::pin!(runner.run(|_| Ok(())));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(run.as_mut(), &mut cx).is_pending());
+            }
+            reply.send(Err(error)).unwrap();
+            assert_eq!(runner.drain().await, Err(error));
+            runner.drain().await.unwrap();
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn index_runner_offloads_off_runtime_thread_releases_lock_and_drains_on_shutdown() {
         use std::future::Future;
 
@@ -4014,7 +4098,7 @@ mod tests {
                 cvar.notify_all();
             });
 
-            runner.drain().await;
+            runner.drain().await.unwrap();
             release_thread.join().unwrap();
 
             assert!(matches!(
@@ -4306,7 +4390,7 @@ mod tests {
                     },
                 },
             };
-            runner.drain().await;
+            runner.drain().await.unwrap();
         });
     }
 

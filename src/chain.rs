@@ -460,7 +460,6 @@ pub(crate) trait ChainAccess {
         token: PendingCommitToken<T>,
         completed: CompletedStoreCommit,
     ) -> Result<T, ExtendError>;
-    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1424,7 +1423,6 @@ impl Chain {
         self.inner.borrow().blocks_scripts_skipped()
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1555,7 +1553,6 @@ impl ChainAccess for Chain {
         Chain::finish_header_commit(self, token, completed)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1674,7 +1671,6 @@ impl ChainAccess for ChainInner {
         ChainInner::finish_header_commit(self, token, completed)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -2393,12 +2389,21 @@ impl ChainInner {
 
     pub(crate) fn publish_snapshot(&self) {
         if let Some(tx) = &self.snapshot_tx {
-            tx.send_replace(self.snapshot());
+            let snapshot = self.snapshot();
+            tx.send_if_modified(|previous| {
+                if *previous == snapshot {
+                    return false;
+                }
+                *previous = snapshot;
+                true
+            });
         }
     }
 
     pub(crate) fn snapshot(&self) -> ChainSnapshot {
         let blocks = self.connected_height();
+        assert!(self.blocks_connected >= u64::try_from(blocks).expect("usize fits in u64"));
+        assert!(self.blocks_scripts_skipped <= self.blocks_connected);
         let header = *self.header_at(blocks);
         let network = self.network();
         let Some(best_block_target) = crate::pow::target_bytes(header.bits, network) else {
@@ -4053,8 +4058,6 @@ impl ChainInner {
         }
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
-        drop(store);
-        self.notify_change();
         Ok(())
     }
 
@@ -9118,11 +9121,16 @@ mod tests {
             )
             .unwrap();
 
+        let (tx, snapshots) = tokio::sync::watch::channel(chain.inner.borrow().snapshot());
+        chain.inner.borrow_mut().attach_snapshot_sender(tx);
         for (index, block) in blocks.iter().enumerate() {
             let height = index + 1;
             let c_disk = decode_checked(&chain, height, block);
             let c_ref = decode_checked(&reference, height, block);
             chain.connect_blocks(&c_disk, &[]).unwrap();
+            let published = *snapshots.borrow();
+            assert_eq!(published.block_count(), height);
+            assert_eq!(published.blocks_connected(), height as u64);
             reference.connect_blocks(&c_ref, &[]).unwrap();
         }
         assert_eq!(chain.utxo_stats().unwrap(), reference.utxo_stats().unwrap());

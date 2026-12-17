@@ -812,7 +812,6 @@ pub(crate) enum SyncedReceived {
     NoReply,
     Pong(u64),
     Tip(crate::chain::Tip),
-    #[cfg(any(test, fuzzing))]
     Blocks(ConnectedBlocks),
 }
 
@@ -1179,9 +1178,9 @@ impl Progress {
         let blocks_connected = snapshot.blocks_connected();
         let blocks_scripts_skipped = snapshot.blocks_scripts_skipped();
         assert!(utxo.height() <= tip.height());
-        assert!(blocks_connected >= utxo.height() as u64);
+        assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
         assert!(blocks_scripts_skipped <= blocks_connected);
-        assert!(blocks_in_flight <= BLOCKS_WINDOW_MAX);
+        assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
         assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
         if utxo.height() == 0 {
             assert_eq!(forest.nursery_bytes, 0);
@@ -1289,7 +1288,7 @@ impl Progress {
         blocks_in_flight: usize,
         peer_stall: Option<TrackedStall>,
     ) -> Progress {
-        assert!(blocks_in_flight <= BLOCKS_WINDOW_MAX);
+        assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
         self.blocks_in_flight = blocks_in_flight;
         self.peer_stall = peer_stall;
         self
@@ -1360,10 +1359,6 @@ impl PostSyncDownload {
         }
     }
 
-    fn low_work_download(&self, chain: &impl crate::chain::ChainAccess) -> Option<LowWorkDownload> {
-        self.low_work_download_at(chain.tip().height())
-    }
-
     fn low_work_download_at(&self, tip_height: usize) -> Option<LowWorkDownload> {
         match self {
             PostSyncDownload::BranchPresync(sync) => {
@@ -1415,10 +1410,6 @@ impl InitialDownload {
             InitialDownload::Redownload(redownload) => Some(redownload.last_hash()),
             InitialDownload::PostSync(download) => download.branch_hash(),
         }
-    }
-
-    fn low_work_download(&self, chain: &impl crate::chain::ChainAccess) -> Option<LowWorkDownload> {
-        self.low_work_download_at(chain.tip().height())
     }
 
     fn low_work_download_at(&self, tip_height: usize) -> Option<LowWorkDownload> {
@@ -2078,7 +2069,6 @@ impl SyncingState {
 }
 
 impl SyncedState {
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn low_work_download(
         &self,
         chain: &impl crate::chain::ChainAccess,
@@ -2199,7 +2189,6 @@ impl SyncedState {
         }
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn receive_step<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
         mut self,
         chain: &mut C,
@@ -2489,7 +2478,6 @@ impl SyncedState {
             .wake(now)
             .map_or(wake, |chain_sync_wake| chain_sync_wake.min(wake));
         assert!(!matches!(sync, PostSyncState::Due(_)));
-        #[cfg(any(test, fuzzing))]
         assert!(
             blocks
                 .as_deref()
@@ -2515,7 +2503,6 @@ impl SyncedState {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 fn receive_block_message(
     chain: &mut impl crate::chain::ChainAccess,
     blocks: Option<&mut Blocks>,
@@ -2598,7 +2585,6 @@ impl Blocks {
         Blocks { window: None }
     }
 
-    #[cfg(any(test, fuzzing))]
     fn match_block(
         &self,
         chain: &impl crate::chain::ChainAccess,
@@ -2612,7 +2598,6 @@ impl Blocks {
         Some(matched)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn accept_block(
         &mut self,
         chain: &mut impl crate::chain::ChainAccess,
@@ -3691,93 +3676,6 @@ fn receive_announcement<C: crate::chain::ChainAccess>(
     }
 }
 
-struct SyncedChainInner<'a> {
-    chain: &'a mut crate::chain::ChainInner,
-    blocks: &'a mut Blocks,
-}
-
-impl SyncedChainInner<'_> {
-    fn apply_reorg(&mut self, fork_height: usize) {
-        let connected_height = crate::chain::ChainAccess::connected_height(self.chain);
-        assert!(connected_height <= fork_height);
-        self.blocks.reorg(fork_height, connected_height);
-    }
-
-    fn apply_reorg_if_needed(&mut self, extended: &crate::chain::Extended) {
-        if let crate::chain::Extended::Reorged { fork_height, .. } = *extended {
-            self.apply_reorg(fork_height);
-        }
-    }
-}
-
-impl ChainStore for SyncedChainInner<'_> {
-    type Chain = crate::chain::ChainInner;
-
-    fn chain(&self) -> &crate::chain::ChainInner {
-        self.chain
-    }
-
-    fn prepare_extend_on_locator(
-        &mut self,
-        headers: crate::protocol::Headers,
-        clock: u64,
-        work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError> {
-        let step = self
-            .chain
-            .prepare_extend_on_locator(headers, clock, work_min)?;
-        if let Some(crate::chain::ExtendStep::Done(extended)) = &step {
-            self.apply_reorg_if_needed(extended);
-        }
-        Ok(step)
-    }
-
-    fn prepare_extend_branch(
-        &mut self,
-        branch: crate::chain::Branch,
-        headers: crate::protocol::Headers,
-        clock: u64,
-        work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        let step = self
-            .chain
-            .prepare_extend_branch(branch, headers, clock, work_min)?;
-        if let crate::chain::ExtendStep::Done(extended) = &step {
-            self.apply_reorg_if_needed(extended);
-        }
-        Ok(step)
-    }
-
-    fn prepare_extend_low_work_branch(
-        &mut self,
-        start: crate::chain::SyncStart,
-        headers: Vec<crate::block::BlockHeader>,
-        full: bool,
-        clock: u64,
-        work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        let step = self
-            .chain
-            .prepare_extend_low_work_branch(start, headers, full, clock, work_min)?;
-        if let crate::chain::ExtendStep::Done(extended) = &step {
-            self.apply_reorg_if_needed(extended);
-        }
-        Ok(step)
-    }
-
-    fn finish_extended(
-        &mut self,
-        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
-        completed: crate::chain::CompletedStoreCommit,
-    ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError> {
-        let committed = self.chain.finish_header_commit(token, completed)?;
-        if let crate::chain::CommittedExtended::Reorged { fork_height, .. } = committed {
-            self.apply_reorg(fork_height);
-        }
-        Ok(committed)
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct OwnerHandshake {
     machine: HandshakeMachine,
@@ -3787,30 +3685,15 @@ pub(crate) struct OwnerHandshake {
 }
 
 #[derive(Debug)]
-pub(crate) struct OwnerSyncing {
-    sync: InitialSync,
-    sync_timer: HeadersSyncTimer,
-    work_min: crate::pow::Work,
-    salt: Option<crate::headerssync::Salt>,
-    branch_tip: Option<crate::chain::BranchTip>,
-    best: Option<PeerBest>,
-}
-
-#[derive(Debug)]
 pub(crate) struct OwnerSynced {
-    sync: PostSyncState,
-    send_headers: SendHeadersState,
+    state: SyncedState,
     blocks: Blocks,
-    work_min: crate::pow::Work,
-    salt: Option<crate::headerssync::Salt>,
-    branch_tip: Option<crate::chain::BranchTip>,
-    chain_sync: ChainSync,
 }
 
 #[derive(Debug)]
 pub(crate) enum OwnerPeer {
     Handshake(Box<OwnerHandshake>),
-    Syncing(Box<OwnerSyncing>),
+    Syncing(Box<SyncingState>),
     Synced(Box<OwnerSynced>),
 }
 
@@ -3911,32 +3794,14 @@ impl OwnerPeer {
                 OwnerHandshakeReply::Reply(outbound),
             )),
             HandshakeMachineStep::Done(theirs, addr_format) => {
-                let (download, salt) =
-                    if crate::chain::ChainAccess::tip(chain).work() < handshake.work_min {
-                        (InitialDownload::Genesis(handshake.salt), None)
-                    } else {
-                        (
-                            InitialDownload::PostSync(PostSyncDownload::on_tip(
-                                chain,
-                                handshake.work_min,
-                            )),
-                            Some(handshake.salt),
-                        )
-                    };
-                let sync_timer = HeadersSyncTimer::Unstarted(headers_sync_timeout(
+                let syncing = SyncingState::new(
+                    chain,
+                    handshake.work_min,
+                    handshake.salt,
                     handshake.timestamp,
-                    chain.tip_time(),
-                ));
-                let low_work = download.low_work_download(chain);
-                let progress = Progress::from_chain_access(chain, low_work, 0, None);
-                let syncing = OwnerSyncing {
-                    sync: InitialSync::Due(download),
-                    sync_timer,
-                    work_min: handshake.work_min,
-                    salt,
-                    branch_tip: None,
-                    best: None,
-                };
+                );
+                let progress =
+                    Progress::from_chain_access(chain, syncing.low_work_download(chain), 0, None);
                 Ok((
                     OwnerPeer::Syncing(Box::new(syncing)),
                     OwnerHandshakeReply::Done(Box::new((theirs, addr_format, progress))),
@@ -4003,159 +3868,36 @@ impl OwnerPeer {
         message: &crate::transport::Message,
         clock: u64,
     ) -> Result<(OwnerPeer, OwnerSyncingEvent), PeerError> {
-        let OwnerPeer::Syncing(mut syncing) = self else {
+        let OwnerPeer::Syncing(syncing) = self else {
             return Err(PeerError::UnsolicitedHeaders);
         };
-        let msg_type = message.msg_type();
-        if msg_type == crate::protocol::HEADERS {
-            let mut input = message.payload();
-            let headers =
-                crate::protocol::Headers::decode(&mut input).map_err(PeerError::Headers)?;
-            let last = headers.last().map(crate::block::BlockHeader::hash);
-            let next = match syncing.sync {
-                InitialSync::Outstanding {
-                    download,
-                    sent,
-                    tip,
-                } => {
-                    assert_eq!(crate::chain::ChainAccess::tip(chain).hash(), tip);
-                    match receive_initial_answer(
-                        chain,
-                        None,
-                        syncing.work_min,
-                        &mut syncing.salt,
-                        &mut syncing.branch_tip,
-                        download,
-                        headers,
-                        clock,
-                    )? {
-                        InitialAnswer::Ready(Answer::Next(next)) => next,
-                        InitialAnswer::Ready(Answer::Skipped(download)) => {
-                            syncing.best = best_after(
-                                syncing.best,
-                                last,
-                                crate::chain::ChainAccess::tip(chain),
-                            );
-                            let low_work = download.low_work_download(chain);
-                            syncing.sync = InitialSync::Outstanding {
-                                download,
-                                sent,
-                                tip,
-                            };
-                            let progress = Progress::from_chain_access(chain, low_work, 0, None);
-                            return Ok((
-                                OwnerPeer::Syncing(syncing),
-                                OwnerSyncingEvent::NoReply(progress),
-                            ));
-                        }
-                        InitialAnswer::Pending(kind, commit) => {
-                            let completed = commit.run();
-                            match kind {
-                                SyncingCommitKind::Genesis { token, salt } => {
-                                    chain
-                                        .finish_header_commit(token, completed)
-                                        .map_err(PeerError::Extend)?;
-                                    assert!(syncing.salt.replace(salt).is_none());
-                                    if crate::chain::ChainAccess::tip(chain).work()
-                                        >= syncing.work_min
-                                    {
-                                        None
-                                    } else {
-                                        return Err(PeerError::ChainWorkTooLow);
-                                    }
-                                }
-                                SyncingCommitKind::RedownloadMore { token, redownload } => {
-                                    chain
-                                        .finish_header_commit(token, completed)
-                                        .map_err(PeerError::Extend)?;
-                                    Some(InitialDownload::Redownload(redownload))
-                                }
-                                SyncingCommitKind::RedownloadDone { token, full } => {
-                                    chain
-                                        .finish_header_commit(token, completed)
-                                        .map_err(PeerError::Extend)?;
-                                    let next = InitialDownload::PostSync(PostSyncDownload::on_tip(
-                                        chain,
-                                        syncing.work_min,
-                                    ));
-                                    full.then_some(next)
-                                }
-                                SyncingCommitKind::PostSync { token } => {
-                                    let committed = chain
-                                        .finish_header_commit(token, completed)
-                                        .map_err(PeerError::Extend)?;
-                                    let next = InitialDownload::PostSync(PostSyncDownload::on_tip(
-                                        chain,
-                                        syncing.work_min,
-                                    ));
-                                    committed.is_full().then_some(next)
-                                }
-                            }
-                        }
-                    }
-                }
-                InitialSync::Due(_) => return Err(PeerError::UnsolicitedHeaders),
-            };
-            let best = best_after(syncing.best, last, crate::chain::ChainAccess::tip(chain));
-            match next {
-                Some(download) => {
-                    let low_work = download.low_work_download(chain);
-                    let progress = Progress::from_chain_access(chain, low_work, 0, None);
-                    syncing.sync = InitialSync::Due(download);
-                    syncing.best = best;
-                    Ok((
-                        OwnerPeer::Syncing(syncing),
-                        OwnerSyncingEvent::NoReply(progress),
-                    ))
-                }
-                None => {
-                    let tip = crate::chain::ChainAccess::tip(chain);
-                    assert!(tip.work() >= syncing.work_min);
-                    let progress = Progress::from_chain_access(chain, None, 0, None);
-                    let synced = OwnerSynced {
-                        sync: PostSyncState::Synced,
-                        send_headers: SendHeadersState::Unsent,
-                        blocks: Blocks::new(),
-                        work_min: syncing.work_min,
-                        salt: syncing.salt,
-                        branch_tip: syncing.branch_tip,
-                        chain_sync: ChainSync {
-                            best,
-                            timer: ChainSyncTimer::Off,
-                        },
-                    };
-                    Ok((
-                        OwnerPeer::Synced(Box::new(synced)),
-                        OwnerSyncingEvent::Synced(tip, progress),
-                    ))
-                }
+        let now = std::time::Instant::now();
+        let received = match syncing.receive_step(chain, None, message, clock, now)? {
+            SyncingStateStep::Done(received) => received,
+            SyncingStateStep::Commit(pending, commit) => {
+                pending.finish(chain, None, commit.run())?
             }
-        } else if msg_type == crate::protocol::BLOCK {
-            let mut input = message.payload();
-            crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-            let progress = syncing.progress(chain);
-            Ok((
-                OwnerPeer::Syncing(syncing),
-                OwnerSyncingEvent::NoReply(progress),
-            ))
-        } else if msg_type == crate::protocol::INV {
-            let mut input = message.payload();
-            crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
-            let progress = syncing.progress(chain);
-            Ok((
-                OwnerPeer::Syncing(syncing),
-                OwnerSyncingEvent::NoReply(progress),
-            ))
-        } else if msg_type == crate::protocol::WTXIDRELAY {
-            Err(PeerError::LateWtxidRelay)
-        } else if msg_type == crate::protocol::SENDADDRV2 {
-            Err(PeerError::LateSendAddrV2)
-        } else {
-            let progress = syncing.progress(chain);
-            Ok((
-                OwnerPeer::Syncing(syncing),
-                OwnerSyncingEvent::NoReply(progress),
-            ))
+        };
+        match received {
+            SyncingStateReceived::NoReply(next) => {
+                let progress = next.progress(chain, now);
+                Ok((
+                    OwnerPeer::Syncing(Box::new(next)),
+                    OwnerSyncingEvent::NoReply(progress),
+                ))
+            }
+            SyncingStateReceived::Synced(state, tip) => {
+                let progress = Progress::from_chain_access(chain, None, 0, None);
+                let synced = OwnerSynced {
+                    state: *state,
+                    blocks: Blocks::new(),
+                };
+                Ok((
+                    OwnerPeer::Synced(Box::new(synced)),
+                    OwnerSyncingEvent::Synced(tip, progress),
+                ))
+            }
+            SyncingStateReceived::Pong(..) => unreachable!("reactor handles ping"),
         }
     }
 
@@ -4167,13 +3909,14 @@ impl OwnerPeer {
         let OwnerPeer::Synced(synced) = self else {
             return Err(PeerError::HeadersTimeout);
         };
-        let is_synced = matches!(synced.sync, PostSyncState::Synced);
+        let is_synced = matches!(synced.state.sync, PostSyncState::Synced);
         let (chain_sync, ask, chain_sync_stall) =
             synced
+                .state
                 .chain_sync
                 .tick(now, crate::chain::ChainAccess::tip(chain), is_synced)?;
-        synced.chain_sync = chain_sync;
-        let current_sync = std::mem::replace(&mut synced.sync, PostSyncState::Synced);
+        synced.state.chain_sync = chain_sync;
+        let current_sync = std::mem::replace(&mut synced.state.sync, PostSyncState::Synced);
         let (sync, locator) = match current_sync {
             PostSyncState::Synced if ask => (
                 PostSyncState::Due(PostSyncDownload::Chain),
@@ -4233,21 +3976,21 @@ impl OwnerPeer {
                 )
             }
             PostSyncState::Synced => {
-                assert!(crate::chain::ChainAccess::tip(chain).work() >= synced.work_min);
+                assert!(crate::chain::ChainAccess::tip(chain).work() >= synced.state.work_min);
                 let (get_data, blocks_wake, block_stall) =
                     synced.blocks.tick_request(now, chain)?;
                 if let Some(stall) = block_stall {
                     stalls.push(stall);
                 }
                 let current_send_headers =
-                    std::mem::replace(&mut synced.send_headers, SendHeadersState::Unsent);
+                    std::mem::replace(&mut synced.state.send_headers, SendHeadersState::Unsent);
                 let (send_headers, action) = current_send_headers.request(get_data)?;
-                synced.send_headers = send_headers;
+                synced.state.send_headers = send_headers;
                 (PostSyncState::Synced, action, blocks_wake)
             }
         };
-        synced.sync = next_sync;
-        let wake = match (sync_wake, synced.chain_sync.wake(now)) {
+        synced.state.sync = next_sync;
+        let wake = match (sync_wake, synced.state.chain_sync.wake(now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -4273,235 +4016,54 @@ impl OwnerPeer {
     }
 
     pub(crate) fn synced_receive(
-        &mut self,
+        self,
         chain: &mut crate::chain::ChainInner,
         message: &crate::transport::Message,
         clock: u64,
-    ) -> Result<OwnerSyncedReply, PeerError> {
-        let now = std::time::Instant::now();
-        let event = self.synced_receive_event(chain, message, clock, now)?;
-        let OwnerPeer::Synced(synced) = self else {
+    ) -> Result<(OwnerPeer, OwnerSyncedReply), PeerError> {
+        let OwnerPeer::Synced(mut synced) = self else {
             return Err(PeerError::UnsolicitedHeaders);
         };
-        Ok(OwnerSyncedReply {
+        let now = std::time::Instant::now();
+        let step =
+            synced
+                .state
+                .receive_step(chain, &mut synced.blocks, true, message, clock, now)?;
+        let (state, received) = match step {
+            SyncedStateStep::Done(state, received) => (state, received),
+            SyncedStateStep::Commit(pending, commit) => {
+                pending.finish(chain, &mut synced.blocks, commit.run())?
+            }
+        };
+        synced.state = state;
+        let progress = synced.progress(chain, now);
+        let event = match received {
+            SyncedReceived::NoReply => OwnerSyncedEvent::NoReply(progress),
+            SyncedReceived::Tip(tip) => OwnerSyncedEvent::Tip(tip, progress),
+            SyncedReceived::Blocks(blocks) => OwnerSyncedEvent::Blocks(blocks, progress),
+            SyncedReceived::Pong(_) => unreachable!("reactor handles ping"),
+        };
+        let reply = OwnerSyncedReply {
             event,
             in_flight: synced.blocks.in_flight_heights(),
             active_stall: synced.active_stall(now),
-        })
-    }
-
-    fn synced_receive_event(
-        &mut self,
-        chain: &mut crate::chain::ChainInner,
-        message: &crate::transport::Message,
-        clock: u64,
-        now: std::time::Instant,
-    ) -> Result<OwnerSyncedEvent, PeerError> {
-        let OwnerPeer::Synced(synced) = self else {
-            return Err(PeerError::UnsolicitedHeaders);
         };
-        let msg_type = message.msg_type();
-        if msg_type == crate::protocol::HEADERS {
-            let mut input = message.payload();
-            let headers =
-                crate::protocol::Headers::decode(&mut input).map_err(PeerError::Headers)?;
-            let last = headers.last().map(crate::block::BlockHeader::hash);
-            let current_sync = std::mem::replace(&mut synced.sync, PostSyncState::Synced);
-            let next = match current_sync {
-                PostSyncState::Outstanding {
-                    download,
-                    sent,
-                    tip,
-                } => {
-                    assert_eq!(crate::chain::ChainAccess::tip(chain).hash(), tip);
-                    let mut synced_chain = SyncedChainInner {
-                        chain,
-                        blocks: &mut synced.blocks,
-                    };
-                    let mut context = PostSyncContext {
-                        chain: &mut synced_chain,
-                        work_min: synced.work_min,
-                        salt: &mut synced.salt,
-                        branch_tip: &mut synced.branch_tip,
-                    };
-                    match context.receive_answer(download, headers, clock)? {
-                        PostSyncAnswer::Ready(Answer::Next(next)) => next,
-                        PostSyncAnswer::Ready(Answer::Skipped(download)) => {
-                            synced.chain_sync.best = best_after(
-                                synced.chain_sync.best,
-                                last,
-                                crate::chain::ChainAccess::tip(chain),
-                            );
-                            synced.sync = PostSyncState::Outstanding {
-                                download,
-                                sent,
-                                tip,
-                            };
-                            let progress = synced.progress(chain, now);
-                            return Ok(OwnerSyncedEvent::NoReply(progress));
-                        }
-                        PostSyncAnswer::Pending(token, commit) => {
-                            let completed = commit.run();
-                            let committed = synced_chain
-                                .finish_extended(token, completed)
-                                .map_err(PeerError::Extend)?;
-                            let next =
-                                PostSyncDownload::on_tip(synced_chain.chain(), synced.work_min);
-                            committed.is_full().then_some(next)
-                        }
-                    }
-                }
-                PostSyncState::Synced => {
-                    match receive_announcement(
-                        chain,
-                        synced.work_min,
-                        &mut synced.branch_tip,
-                        headers,
-                        clock,
-                    )? {
-                        AnnouncementStep::Ready(next) => next,
-                        AnnouncementStep::Pending {
-                            token,
-                            commit,
-                            full,
-                        } => {
-                            let completed = commit.run();
-                            chain
-                                .finish_header_commit(token, completed)
-                                .map_err(PeerError::Extend)?;
-                            let next = PostSyncDownload::on_tip(chain, synced.work_min);
-                            full.then_some(next)
-                        }
-                    }
-                }
-                PostSyncState::Due(_) => return Err(PeerError::UnsolicitedHeaders),
-            };
-            synced.chain_sync.best = best_after(
-                synced.chain_sync.best,
-                last,
-                crate::chain::ChainAccess::tip(chain),
-            );
-            match next {
-                Some(download) => {
-                    synced.sync = PostSyncState::Due(download);
-                    let progress = synced.progress(chain, now);
-                    Ok(OwnerSyncedEvent::NoReply(progress))
-                }
-                None => {
-                    let tip = crate::chain::ChainAccess::tip(chain);
-                    assert!(tip.work() >= synced.work_min);
-                    synced.sync = PostSyncState::Synced;
-                    let progress = synced.progress(chain, now);
-                    Ok(OwnerSyncedEvent::Tip(tip, progress))
-                }
-            }
-        } else if msg_type == crate::protocol::BLOCK {
-            let mut input = message.payload();
-            let header = crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-            if !synced.send_headers.take_reply(header.hash()) {
-                let progress = synced.progress(chain, now);
-                return Ok(OwnerSyncedEvent::NoReply(progress));
-            }
-            let Some(matched) = synced.blocks.match_header(header) else {
-                let progress = synced.progress(chain, now);
-                return Ok(OwnerSyncedEvent::NoReply(progress));
-            };
-            assert_eq!(
-                crate::chain::ChainAccess::block_position(chain, matched.position().height()),
-                Some(matched.position())
-            );
-            let block = matched.decode_body(&mut input).map_err(PeerError::Block)?;
-            let checked = block.check().map_err(|error| match error {
-                crate::block::CheckError::Mutated(error) => PeerError::BlockMutation(error),
-                crate::block::CheckError::Invalid(error) => PeerError::BlockInvalid(error),
-            })?;
-            let connected_before = crate::chain::ChainAccess::connected_height(chain);
-            synced.blocks.assert_window(connected_before);
-            let expected = connected_before + 1;
-            let position = checked.position();
-            let height = position.height().get();
-            assert!(height >= expected);
-            if height > expected {
-                assert!(height < expected + BLOCKS_WINDOW_MAX);
-                synced.blocks.buffer(checked);
-                synced.blocks.assert_window(connected_before);
-                let progress = synced.progress(chain, now);
-                return Ok(OwnerSyncedEvent::NoReply(progress));
-            }
-            assert_eq!(height, expected);
-            let buffered: Vec<_> = synced.blocks.contiguous_buffered(position).collect();
-            let (first, rest) = chain
-                .connect_blocks(&checked, &buffered)
-                .map_err(PeerError::BlockConnect)?;
-            assert!(rest.len() < BLOCKS_WINDOW_MAX);
-            synced.blocks.commit_oldest(position, rest.len());
-            synced
-                .blocks
-                .assert_window(crate::chain::ChainAccess::connected_height(chain));
-            let progress = synced.progress(chain, now);
-            Ok(OwnerSyncedEvent::Blocks(
-                ConnectedBlocks { first, rest },
-                progress,
-            ))
-        } else if msg_type == crate::protocol::INV {
-            let mut input = message.payload();
-            let inv = crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
-            if inv.has_block() && matches!(synced.sync, PostSyncState::Synced) {
-                synced.sync = PostSyncState::Due(PostSyncDownload::on_tip(chain, synced.work_min));
-            }
-            let progress = synced.progress(chain, now);
-            Ok(OwnerSyncedEvent::NoReply(progress))
-        } else if msg_type == crate::protocol::WTXIDRELAY {
-            Err(PeerError::LateWtxidRelay)
-        } else if msg_type == crate::protocol::SENDADDRV2 {
-            Err(PeerError::LateSendAddrV2)
-        } else {
-            let progress = synced.progress(chain, now);
-            Ok(OwnerSyncedEvent::NoReply(progress))
-        }
-    }
-}
-
-impl OwnerSyncing {
-    fn progress(&self, chain: &crate::chain::ChainInner) -> Progress {
-        let low_work_download = match &self.sync {
-            InitialSync::Due(download) | InitialSync::Outstanding { download, .. } => {
-                download.low_work_download(chain)
-            }
-        };
-        Progress::from_chain_access(chain, low_work_download, 0, None)
+        Ok((OwnerPeer::Synced(synced), reply))
     }
 }
 
 impl OwnerSynced {
     fn active_stall(&self, now: std::time::Instant) -> Option<StallWarning> {
-        let candidates = [
-            self.blocks
-                .stall_elapsed(now)
-                .map(|elapsed| StallWarning::new(StallKind::Block, elapsed)),
-            self.chain_sync
-                .stall_elapsed(now)
-                .map(|elapsed| StallWarning::new(StallKind::ChainSync, elapsed)),
-        ];
-        candidates
-            .into_iter()
-            .flatten()
-            .max_by_key(|stall| stall.elapsed())
+        self.state.active_stall(Some(&self.blocks), now)
     }
 
     fn progress(&self, chain: &crate::chain::ChainInner, now: std::time::Instant) -> Progress {
-        let low_work_download = match &self.sync {
-            PostSyncState::Due(download) | PostSyncState::Outstanding { download, .. } => {
-                download.low_work_download(chain)
-            }
-            PostSyncState::Synced => None,
-        };
         let stall = self
             .active_stall(now)
             .map(|stall| TrackedStall::new(stall, now));
         Progress::from_chain_access(
             chain,
-            low_work_download,
+            self.state.low_work_download(chain),
             self.blocks.in_flight_count(),
             stall,
         )
@@ -10317,6 +9879,69 @@ mod tests {
     }
 
     #[test]
+    fn owner_peer_enforces_activity_limits_across_initial_sync() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut chain = crate::chain::ChainInner::new_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let start = |chain: &mut crate::chain::ChainInner| {
+            let work = chain.snapshot().tip().work();
+            let (peer, _, _) = super::OwnerPeer::begin_handshake(
+                chain,
+                std::net::SocketAddr::from(([127, 0, 0, 1], 18444)),
+                crate::fixtures::CLOCK.try_into().unwrap(),
+                7,
+                work,
+                crate::headerssync::Salt::new([1, 2], 0),
+            )
+            .unwrap();
+            let (peer, _) = peer
+                .handshake_receive(chain, &version_message(|_| {}))
+                .unwrap();
+            let verack = message(&crate::transport::encode(
+                network,
+                crate::protocol::VERACK,
+                &[],
+            ));
+            let (mut peer, _) = peer.handshake_receive(chain, &verack).unwrap();
+            let (request, _) = peer.syncing_tick(chain, std::time::Instant::now()).unwrap();
+            assert!(request.is_some());
+            peer
+        };
+        let clock = crate::fixtures::CLOCK;
+        let mut peer = start(&mut chain);
+        let block = block_message(&blocks_on(&network.genesis(), 1, 1, 0)[0]);
+        for _ in 0..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+            (peer, _) = peer.syncing_receive(&mut chain, &block, clock).unwrap();
+        }
+        let (peer, event) = peer
+            .syncing_receive(&mut chain, &headers_message(&[]), clock)
+            .unwrap();
+        assert!(matches!(event, super::OwnerSyncingEvent::Synced(_, _)));
+        assert_eq!(
+            peer.synced_receive(&mut chain, &block, clock).unwrap_err(),
+            super::PeerError::UnsolicitedBlockFlood
+        );
+
+        let mut peer = start(&mut chain);
+        let headers = crate::fixtures::headers_on_genesis(2);
+        let detached = headers_message(&headers[1..]);
+        for _ in 0..crate::p2p_bounds::UNCONNECTED_HEADERS_MESSAGES_MAX {
+            (peer, _) = peer.syncing_receive(&mut chain, &detached, clock).unwrap();
+        }
+        let (peer, _) = peer
+            .syncing_receive(&mut chain, &headers_message(&[]), clock)
+            .unwrap();
+        assert_eq!(
+            peer.synced_receive(&mut chain, &detached, clock)
+                .unwrap_err(),
+            super::PeerError::UnconnectedHeaders
+        );
+    }
+
+    #[test]
     fn owner_peer_handshake_syncing_synced_and_reorg_paths() {
         let network = crate::chainparams::Network::Regtest;
         let peer_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
@@ -10495,26 +10120,28 @@ mod tests {
             crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         );
-        let (peer, _, _) = super::OwnerPeer::begin_handshake(
-            &mut chain_inner,
-            peer_addr,
-            clock_i64,
-            15,
-            genesis_work,
-            salt(),
-        )
-        .unwrap();
-        let (peer, _) = peer
-            .handshake_receive(&mut chain_inner, &their_ver)
+        let synced_peer = |chain_inner: &mut crate::chain::ChainInner| {
+            let (peer, _, _) = super::OwnerPeer::begin_handshake(
+                chain_inner,
+                peer_addr,
+                clock_i64,
+                15,
+                genesis_work,
+                salt(),
+            )
             .unwrap();
-        let (mut peer, _) = peer.handshake_receive(&mut chain_inner, &verack).unwrap();
-        let _ = peer.syncing_tick(&chain_inner, t0).unwrap();
-        let b_headers = headers_message(&[blocks[0].header, blocks[1].header]);
-        let (mut peer, ev) = peer
-            .syncing_receive(&mut chain_inner, &b_headers, crate::fixtures::CLOCK)
-            .unwrap();
-        assert!(matches!(ev, super::OwnerSyncingEvent::Synced(_, _)));
+            let (peer, _) = peer.handshake_receive(chain_inner, &their_ver).unwrap();
+            let (mut peer, _) = peer.handshake_receive(chain_inner, &verack).unwrap();
+            let _ = peer.syncing_tick(chain_inner, t0).unwrap();
+            let b_headers = headers_message(&[blocks[0].header, blocks[1].header]);
+            let (peer, ev) = peer
+                .syncing_receive(chain_inner, &b_headers, crate::fixtures::CLOCK)
+                .unwrap();
+            assert!(matches!(ev, super::OwnerSyncingEvent::Synced(_, _)));
 
+            peer
+        };
+        let mut peer = synced_peer(&mut chain_inner);
         let ticked = peer.synced_tick(&chain_inner, t0).unwrap();
         assert!(
             ticked
@@ -10526,23 +10153,23 @@ mod tests {
 
         let wtxid = make_msg(crate::protocol::WTXIDRELAY, &[]);
         assert_eq!(
-            peer.synced_receive(&mut chain_inner, &wtxid, crate::fixtures::CLOCK)
+            synced_peer(&mut chain_inner)
+                .synced_receive(&mut chain_inner, &wtxid, crate::fixtures::CLOCK)
                 .unwrap_err(),
             super::PeerError::LateWtxidRelay
         );
         let sendaddrv2 = make_msg(crate::protocol::SENDADDRV2, &[]);
         assert_eq!(
-            peer.synced_receive(&mut chain_inner, &sendaddrv2, crate::fixtures::CLOCK)
+            synced_peer(&mut chain_inner)
+                .synced_receive(&mut chain_inner, &sendaddrv2, crate::fixtures::CLOCK)
                 .unwrap_err(),
             super::PeerError::LateSendAddrV2
         );
         let unknown = make_msg(crate::protocol::NOTFOUND, &[]);
-        assert!(matches!(
-            peer.synced_receive(&mut chain_inner, &unknown, crate::fixtures::CLOCK)
-                .unwrap()
-                .event,
-            super::OwnerSyncedEvent::NoReply(_)
-        ));
+        let (mut peer, reply) = peer
+            .synced_receive(&mut chain_inner, &unknown, crate::fixtures::CLOCK)
+            .unwrap();
+        assert!(matches!(reply.event, super::OwnerSyncedEvent::NoReply(_)));
         let ticked_after_unknown = peer.synced_tick(&chain_inner, t0).unwrap();
         assert!(
             !ticked_after_unknown
@@ -10552,19 +10179,17 @@ mod tests {
         );
 
         let b2_msg = block_message(&blocks[1]);
-        let ev_b2 = peer
+        let (peer, ev_b2) = peer
             .synced_receive(&mut chain_inner, &b2_msg, crate::fixtures::CLOCK)
-            .unwrap()
-            .event;
-        assert!(matches!(ev_b2, super::OwnerSyncedEvent::NoReply(_)));
+            .unwrap();
+        assert!(matches!(ev_b2.event, super::OwnerSyncedEvent::NoReply(_)));
         assert_eq!(crate::chain::ChainAccess::connected_height(&chain_inner), 0);
 
         let b1_msg = block_message(&blocks[0]);
-        let ev_b1 = peer
+        let (peer, ev_b1) = peer
             .synced_receive(&mut chain_inner, &b1_msg, crate::fixtures::CLOCK)
-            .unwrap()
-            .event;
-        match ev_b1 {
+            .unwrap();
+        match ev_b1.event {
             super::OwnerSyncedEvent::Blocks(connected, _) => {
                 let (first, rest) = connected.into_parts();
                 assert_eq!(first.height().get(), 1);
@@ -10577,12 +10202,10 @@ mod tests {
 
         let inv_payload = inv_block_payload(blocks[1].header.hash());
         let inv_msg = make_msg(crate::protocol::INV, &inv_payload);
-        assert!(matches!(
-            peer.synced_receive(&mut chain_inner, &inv_msg, crate::fixtures::CLOCK)
-                .unwrap()
-                .event,
-            super::OwnerSyncedEvent::NoReply(_)
-        ));
+        let (mut peer, reply) = peer
+            .synced_receive(&mut chain_inner, &inv_msg, crate::fixtures::CLOCK)
+            .unwrap();
+        assert!(matches!(reply.event, super::OwnerSyncedEvent::NoReply(_)));
         let ticked_inv = peer.synced_tick(&chain_inner, t0).unwrap();
         assert!(
             ticked_inv
@@ -10592,12 +10215,10 @@ mod tests {
         );
         assert_eq!(ticked_inv.wake, Some(t0 + super::HEADERS_TIMEOUT));
         let empty_hdrs = headers_message(&[]);
-        assert!(matches!(
-            peer.synced_receive(&mut chain_inner, &empty_hdrs, crate::fixtures::CLOCK)
-                .unwrap()
-                .event,
-            super::OwnerSyncedEvent::Tip(_, _)
-        ));
+        let (_, reply) = peer
+            .synced_receive(&mut chain_inner, &empty_hdrs, crate::fixtures::CLOCK)
+            .unwrap();
+        assert!(matches!(reply.event, super::OwnerSyncedEvent::Tip(_, _)));
 
         let fork_a = crate::fixtures::headers_on_genesis(1);
         let mut fork_b_hdrs = Vec::new();
@@ -10673,7 +10294,8 @@ mod tests {
             crate::protocol::INV,
             &inv_block_payload(fork_b_hdrs[2].hash()),
         );
-        peer.synced_receive(&mut reorg_inner, &reorg_inv, crate::fixtures::CLOCK)
+        let (mut peer, _) = peer
+            .synced_receive(&mut reorg_inner, &reorg_inv, crate::fixtures::CLOCK)
             .unwrap();
         let ticked_gh = peer.synced_tick(&reorg_inner, t0).unwrap();
         assert!(
@@ -10682,15 +10304,14 @@ mod tests {
                 .iter()
                 .any(|o| matches!(o, super::PeerOutbound::GetHeaders(_)))
         );
-        let ev_reorg = peer
+        let (mut peer, ev_reorg) = peer
             .synced_receive(
                 &mut reorg_inner,
                 &headers_message(&fork_b_hdrs),
                 crate::fixtures::CLOCK,
             )
-            .unwrap()
-            .event;
-        assert!(matches!(ev_reorg, super::OwnerSyncedEvent::Tip(t, _) if t.height() == 3));
+            .unwrap();
+        assert!(matches!(ev_reorg.event, super::OwnerSyncedEvent::Tip(t, _) if t.height() == 3));
         let ticked_b = peer.synced_tick(&reorg_inner, t0).unwrap();
         let requested_b = ticked_b.outbounds.iter().find_map(|o| match o {
             super::PeerOutbound::GetData(gd) => Some(gd.clone()),

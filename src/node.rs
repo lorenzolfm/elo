@@ -60,7 +60,8 @@ impl PeerEnd {
                 crate::net::HandshakeError::Salt(_)
                 | crate::net::HandshakeError::Entropy(_)
                 | crate::net::HandshakeError::Storage(_)
-                | crate::net::HandshakeError::ChainClosed,
+                | crate::net::HandshakeError::ChainClosed
+                | crate::net::HandshakeError::ChainBusy,
             )
             | PeerEnd::Run(crate::net::RunError::Storage(_) | crate::net::RunError::ChainClosed) => {
                 false
@@ -566,6 +567,31 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     start_unix_secs: u64,
 }
 
+pub struct HandleNode<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> {
+    node: Node<'a, G, R>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> HandleNode<'_, G, R> {
+    pub async fn run(
+        &mut self,
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
+    ) -> RunStop {
+        self.node.run(on_log).await
+    }
+
+    pub async fn shutdown(
+        &mut self,
+        anchors_dir: Option<&std::path::Path>,
+    ) -> Result<(), ShutdownError> {
+        self.node.shutdown(anchors_dir).await
+    }
+
+    pub async fn drain_background(&mut self) {
+        self.node.drain_background().await;
+    }
+}
+
 impl<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Drop for Node<'_, G, R> {
     fn drop(&mut self) {
         self.abort_all_tasks();
@@ -647,8 +673,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         rpc_peers: &'a RpcPeers,
         rpc_stale_tip: &'a RpcStaleTip,
         addrman_dir: Option<std::path::PathBuf>,
-    ) -> Self {
-        Self::new_inner(
+    ) -> Result<HandleNode<'a, G, R>, tokio::sync::TryLockError> {
+        let guard = chain.peers.clone().try_lock_owned()?;
+        let node = Self::new_inner(
             NodeChain::Handle(chain),
             peer_manager,
             rng,
@@ -659,7 +686,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             rpc_peers,
             rpc_stale_tip,
             addrman_dir,
-        )
+        );
+        Ok(HandleNode {
+            node,
+            _guard: guard,
+        })
     }
 
     #[expect(
@@ -800,16 +831,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
-    pub async fn drain_and_flush(&mut self) {
-        self.drain_background().await;
+    async fn flush(&mut self) -> Result<(), ShutdownError> {
         match &mut self.chain {
-            NodeChain::Direct(chain) => {
-                let _ = chain.flush();
-            }
-            NodeChain::Handle(handle) => {
-                let _ = handle.flush().await;
-            }
+            NodeChain::Direct(chain) => chain.flush().map_err(ShutdownError::Storage),
+            NodeChain::Handle(handle) => match handle.flush().await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(ShutdownError::Storage(error)),
+                Err(crate::chain_owner::ChainCallError::Closed) => Err(ShutdownError::ChainClosed),
+            },
         }
+    }
+
+    pub async fn drain_and_flush(&mut self) -> Result<(), ShutdownError> {
+        self.drain_background().await;
+        self.flush().await
     }
 
     pub async fn shutdown(
@@ -835,15 +870,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .filter_map(|session| session.meta.address.net_socket_addr())
             .collect();
         self.abort_all_tasks();
-        let flush_result = match &mut self.chain {
-            NodeChain::Direct(chain) => chain.flush().map_err(ShutdownError::Storage),
-            NodeChain::Handle(handle) => match handle.flush().await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(ShutdownError::Storage(error)),
-                Err(crate::chain_owner::ChainCallError::Closed) => Err(ShutdownError::ChainClosed),
-            },
-        };
-        if let Err(error) = flush_result {
+        if let Err(error) = self.flush().await {
             if let Some(handle) = self.in_flight_addrman_save.take() {
                 let _ = handle.await;
             }
@@ -1720,6 +1747,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.execute_peer_actions(actions, on_log)?;
                 self.tick_peer(peer_id, on_log).await?;
             }
+            crate::net::ConnToOwner::PongSent {
+                peer_id,
+                ping_bytes,
+                pong_bytes,
+                traffic,
+            } => {
+                self.metrics.received(crate::protocol::PING, ping_bytes);
+                self.metrics.sent(crate::protocol::PONG, pong_bytes);
+                if let Some(session) = self.connected.get_mut(&peer_id) {
+                    session.meta.traffic = traffic;
+                    self.update_rpc_stats(peer_id, tokio::time::Instant::now().into_std());
+                }
+            }
             crate::net::ConnToOwner::Sent {
                 peer_id,
                 msg_type,
@@ -2262,7 +2302,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         Ok((next, crate::net_processing::SyncedReceived::Tip(tip))) => {
                             Ok((PeerSync::Synced(next), PeerMessageOutcome::Tip(tip)))
                         }
-                        #[cfg(any(test, fuzzing))]
                         Ok((_, crate::net_processing::SyncedReceived::Blocks(_))) => {
                             unreachable!("non-block message cannot return connected blocks");
                         }
@@ -2896,6 +2935,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     );
                 }
                 let end = PeerEnd::Run(error);
+                if let Some(stop) = end.stop(self.is_exclusive_single_peer()) {
+                    end.record_metrics(self.metrics);
+                    meta.handle.abort();
+                    return Err(stop);
+                }
                 self.finish_drop_peer(peer_id, meta, &end, on_log)?;
                 Ok(PeerTickOutcome::Dropped)
             }
@@ -5967,7 +6011,7 @@ mod tests {
                 Some(dir.path().to_path_buf()),
             );
 
-            node.drain_and_flush().await;
+            node.drain_and_flush().await.unwrap();
             assert_eq!(node.chain().forest_metrics().nursery_bytes, 0);
             assert!(node.chain().forest_metrics().flushes_total > 0);
             assert!(!dir.path().join("anchors.dat").exists());

@@ -24,6 +24,7 @@ pub enum OpenChainError {
     Spawn(std::io::Error),
     Open(crate::storage::OpenError),
     ChannelClosed,
+    ThreadPanicked,
 }
 
 impl std::fmt::Display for OpenChainError {
@@ -31,6 +32,7 @@ impl std::fmt::Display for OpenChainError {
         match self {
             OpenChainError::Spawn(error) => write!(f, "spawn chain thread: {error}"),
             OpenChainError::Open(error) => write!(f, "{error}"),
+            OpenChainError::ThreadPanicked => write!(f, "chain thread panicked during open"),
             OpenChainError::ChannelClosed => write!(f, "chain thread stopped during open"),
         }
     }
@@ -373,14 +375,16 @@ enum ChainCommand {
 
 #[derive(Clone, Debug)]
 pub struct ChainHandle {
+    pub(crate) peers: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
 }
 
 #[derive(Debug)]
 pub struct ChainOwner {
-    tx: Option<tokio::sync::mpsc::Sender<ChainCommand>>,
-    join: Option<std::thread::JoinHandle<()>>,
+    tx: tokio::sync::mpsc::Sender<ChainCommand>,
+    join: std::thread::JoinHandle<()>,
 }
 
 impl ChainOwner {
@@ -399,15 +403,21 @@ impl ChainOwner {
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || owner_loop(inner, cmd_rx))
             .map_err(ChainThreadError::Spawn)?;
+        Ok(Self::with_handle(cmd_tx, snapshot_rx, join))
+    }
+
+    fn with_handle(
+        tx: tokio::sync::mpsc::Sender<ChainCommand>,
+        snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        join: std::thread::JoinHandle<()>,
+    ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
-            tx: cmd_tx.clone(),
-            snapshot: snapshot_rx,
+            tx: tx.clone(),
+            snapshot,
+            peers: Default::default(),
+            indexes: Default::default(),
         };
-        let owner = ChainOwner {
-            tx: Some(cmd_tx),
-            join: Some(join),
-        };
-        Ok((owner, handle))
+        (Self { tx, join }, handle)
     }
 
     pub async fn open_with_nursery_bytes(
@@ -480,30 +490,19 @@ impl ChainOwner {
             })
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
-        let snapshot_rx = match open_rx.await {
-            Ok(Ok(snapshot_rx)) => snapshot_rx,
+        let failure = match open_rx.await {
+            Ok(Ok(snapshot)) => return Ok(Self::with_handle(cmd_tx, snapshot, join)),
             Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
-                let _ = join.join();
-                return Err(OpenChainProgressError::Open(OpenChainError::Open(error)));
+                OpenChainProgressError::Open(OpenChainError::Open(error))
             }
             Ok(Err(crate::chain::OpenProgressError::Progress(error))) => {
-                let _ = join.join();
-                return Err(OpenChainProgressError::Progress(error));
+                OpenChainProgressError::Progress(error)
             }
-            Err(_) => {
-                let _ = join.join();
-                return Err(OpenChainProgressError::Open(OpenChainError::ChannelClosed));
-            }
+            Err(_) => OpenChainProgressError::Open(OpenChainError::ChannelClosed),
         };
-        let handle = ChainHandle {
-            tx: cmd_tx.clone(),
-            snapshot: snapshot_rx,
-        };
-        let owner = ChainOwner {
-            tx: Some(cmd_tx),
-            join: Some(join),
-        };
-        Ok((owner, handle))
+        join.join()
+            .map_err(|_| OpenChainProgressError::Open(OpenChainError::ThreadPanicked))?;
+        Err(failure)
     }
 
     pub async fn shutdown(self) -> Result<(), ChainShutdownError> {
@@ -514,23 +513,18 @@ impl ChainOwner {
         self.shutdown_inner(false).await
     }
 
-    async fn shutdown_inner(mut self, flush: bool) -> Result<(), ChainShutdownError> {
-        let tx = self.tx.take().ok_or(ChainShutdownError::ChannelClosed)?;
-        let join = self.join.take().ok_or(ChainShutdownError::ChannelClosed)?;
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        tx.send(ChainCommand::Shutdown {
-            flush,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| ChainShutdownError::ChannelClosed)?;
-        drop(tx);
-        let flush_result = reply_rx
-            .await
-            .map_err(|_| ChainShutdownError::ChannelClosed)?;
-        join.join()
+    async fn shutdown_inner(self, flush: bool) -> Result<(), ChainShutdownError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let sent = self.tx.send(ChainCommand::Shutdown { flush, reply }).await;
+        drop(self.tx);
+        let result = match sent {
+            Ok(()) => result.await.map_err(|_| ChainShutdownError::ChannelClosed),
+            Err(_) => Err(ChainShutdownError::ChannelClosed),
+        };
+        self.join
+            .join()
             .map_err(|_| ChainShutdownError::ThreadPanicked)?;
-        flush_result.map_err(ChainShutdownError::Storage)
+        result?.map_err(ChainShutdownError::Storage)
     }
 }
 
@@ -549,16 +543,26 @@ impl ChainHandle {
         self.snapshot.clone()
     }
 
+    async fn start_call<R>(
+        &self,
+        make_cmd: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> ChainCommand,
+    ) -> Result<tokio::sync::oneshot::Receiver<R>, ChainCallError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(make_cmd(reply))
+            .await
+            .map_err(|_| ChainCallError::Closed)?;
+        Ok(result)
+    }
+
     async fn call<R>(
         &self,
         make_cmd: impl FnOnce(tokio::sync::oneshot::Sender<R>) -> ChainCommand,
     ) -> Result<R, ChainCallError> {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(make_cmd(reply_tx))
+        self.start_call(make_cmd)
+            .await?
             .await
-            .map_err(|_| ChainCallError::Closed)?;
-        reply_rx.await.map_err(|_| ChainCallError::Closed)
+            .map_err(|_| ChainCallError::Closed)
     }
 
     pub(crate) async fn block_hash(
@@ -630,12 +634,11 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn step_indexes(
+    pub(crate) async fn start_index_batch(
         &self,
         batch_max: usize,
-    ) -> Result<Result<Vec<crate::index::IndexProgress>, crate::index::IndexError>, ChainCallError>
-    {
-        self.call(|reply| ChainCommand::StepIndexes { batch_max, reply })
+    ) -> Result<crate::index::IndexBatchReply, ChainCallError> {
+        self.start_call(|reply| ChainCommand::StepIndexes { batch_max, reply })
             .await
     }
 
@@ -846,7 +849,7 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) fn try_send_syncing_receive(
+    pub(crate) async fn send_syncing_receive(
         &self,
         message: crate::transport::Message,
         clock: u64,
@@ -854,23 +857,14 @@ impl ChainHandle {
         tokio::sync::oneshot::Receiver<
             Result<crate::net_processing::OwnerSyncingEvent, crate::net_processing::PeerError>,
         >,
-        tokio::sync::mpsc::error::TrySendError<crate::transport::Message>,
+        ChainCallError,
     > {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        match self.tx.try_send(ChainCommand::PeerSyncingReceive {
+        self.start_call(|reply| ChainCommand::PeerSyncingReceive {
             message,
             clock,
-            reply: reply_tx,
-        }) {
-            Ok(()) => Ok(reply_rx),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(
-                ChainCommand::PeerSyncingReceive { message, .. },
-            )) => Err(tokio::sync::mpsc::error::TrySendError::Full(message)),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(
-                ChainCommand::PeerSyncingReceive { message, .. },
-            )) => Err(tokio::sync::mpsc::error::TrySendError::Closed(message)),
-            Err(_) => unreachable!("try_send returns the same command variant"),
-        }
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn peer_synced_tick(
@@ -884,7 +878,7 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) fn try_send_synced_receive(
+    pub(crate) async fn send_synced_receive(
         &self,
         message: crate::transport::Message,
         clock: u64,
@@ -892,23 +886,14 @@ impl ChainHandle {
         tokio::sync::oneshot::Receiver<
             Result<crate::net_processing::OwnerSyncedReply, crate::net_processing::PeerError>,
         >,
-        tokio::sync::mpsc::error::TrySendError<crate::transport::Message>,
+        ChainCallError,
     > {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        match self.tx.try_send(ChainCommand::PeerSyncedReceive {
+        self.start_call(|reply| ChainCommand::PeerSyncedReceive {
             message,
             clock,
-            reply: reply_tx,
-        }) {
-            Ok(()) => Ok(reply_rx),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(
-                ChainCommand::PeerSyncedReceive { message, .. },
-            )) => Err(tokio::sync::mpsc::error::TrySendError::Full(message)),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(
-                ChainCommand::PeerSyncedReceive { message, .. },
-            )) => Err(tokio::sync::mpsc::error::TrySendError::Closed(message)),
-            Err(_) => unreachable!("try_send returns the same command variant"),
-        }
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn peer_end(&self) {
@@ -1328,10 +1313,16 @@ fn owner_loop(
                 clock,
                 reply,
             } => {
-                let result = match &mut peer {
-                    Some(active) => active.synced_receive(&mut inner, &message, clock),
-                    None => Err(crate::net_processing::PeerError::UnsolicitedHeaders),
-                };
+                let result =
+                    match peer.take() {
+                        Some(active) => active.synced_receive(&mut inner, &message, clock).map(
+                            |(next, reply)| {
+                                peer = Some(next);
+                                reply
+                            },
+                        ),
+                        None => Err(crate::net_processing::PeerError::UnsolicitedHeaders),
+                    };
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }
@@ -1425,7 +1416,11 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
-            .block_on(future)
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(25), future)
+                    .await
+                    .expect("chain owner test timed out")
+            })
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -1837,7 +1832,7 @@ mod tests {
                     if work.as_mut().poll(cx).is_ready() {
                         return std::task::Poll::Ready(());
                     }
-                    let _ = server.as_mut().poll(cx);
+                    assert!(server.as_mut().poll(cx).is_pending());
                     std::task::Poll::Pending
                 })
                 .await;
@@ -1890,6 +1885,14 @@ mod tests {
                 .await
                 .unwrap();
 
+            assert!(matches!(
+                crate::index::IndexRunner::with_block_filter_handle(handle.clone())
+                    .await
+                    .err()
+                    .map(|error| error.kind()),
+                Some(crate::index::IndexErrorKind::AlreadyRunning)
+            ));
+
             handle
                 .extend_headers(crate::fixtures::headers_batch(&headers_a), clock)
                 .await
@@ -1926,17 +1929,21 @@ mod tests {
                 };
                 let mut index_fut = std::pin::pin!(index_fut);
                 let mut wait_fut = std::pin::pin!(wait_fut);
-                std::future::poll_fn(|cx| {
-                    if wait_fut.as_mut().poll(cx).is_ready() {
-                        return std::task::Poll::Ready(());
-                    }
-                    match index_fut.as_mut().poll(cx) {
-                        std::task::Poll::Ready(Err(error)) => panic!("index error: {error:?}"),
-                        std::task::Poll::Ready(Ok(never)) => match never {},
-                        std::task::Poll::Pending => std::task::Poll::Pending,
-                    }
-                })
-                .await;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    std::future::poll_fn(|cx| {
+                        if wait_fut.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(());
+                        }
+                        match index_fut.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Err(error)) => panic!("index error: {error:?}"),
+                            std::task::Poll::Ready(Ok(never)) => match never {},
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    }),
+                )
+                .await
+                .expect("index must reach target");
             }
 
             let indexed_heights = std::cell::RefCell::new(Vec::new());
@@ -1982,7 +1989,23 @@ mod tests {
                 .unwrap();
             assert_eq!(filter_10.block_hash, fork_blocks[5].header.hash());
 
+            runner.drain().await.unwrap();
+            drop(runner);
+            let mut runner = crate::index::IndexRunner::with_block_filter_handle(handle.clone())
+                .await
+                .unwrap();
             owner.shutdown().await.unwrap();
+            assert!(matches!(runner.run(|_| Ok(())).await,
+                Err(crate::index::RunError::Index(error)) if error.kind() == crate::index::IndexErrorKind::ChainClosed));
+            drop(runner);
+            assert_eq!(
+                crate::index::IndexRunner::with_block_filter_handle(handle.clone())
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                crate::index::IndexErrorKind::ChainClosed
+            );
         });
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2002,7 +2025,6 @@ mod tests {
 
         let blocks_for_peer = blocks.clone();
         let headers_for_peer = headers.clone();
-        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
         let peer_thread = std::thread::spawn(move || {
             let network = crate::chainparams::Network::Regtest;
             let (mut stream, _) = listener.accept().unwrap();
@@ -2084,8 +2106,7 @@ mod tests {
                 max_pong_rtt < std::time::Duration::from_millis(500),
                 "pong RTT too high: {max_pong_rtt:?}"
             );
-            let _ = close_rx.recv();
-            drop(stream);
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
         });
 
         block_on(async {
@@ -2125,7 +2146,6 @@ mod tests {
                 }
             }
             assert_eq!(handle.snapshot().block_count(), 12);
-            let _ = close_tx.send(());
             let ended = synced.next().await;
             assert!(matches!(ended, Err(crate::net::RunError::Closed)));
             owner.shutdown().await.unwrap();
@@ -2133,6 +2153,83 @@ mod tests {
 
         peer_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_metrics_cover_the_whole_download_window() {
+        let (owner, handle) = super::ChainOwner::spawn_with_config(
+            crate::chainparams::Network::Regtest,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::from_handle(&handle);
+        for count in [
+            crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX + 1,
+            crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW,
+        ] {
+            let progress = crate::net_processing::Progress::from_snapshot_with_peer(
+                handle.snapshot(),
+                None,
+                count,
+                None,
+            );
+            metrics.progress(progress);
+            assert_eq!(
+                metric_value(&metrics.text(), "elo_blocks_in_flight"),
+                count as u64
+            );
+        }
+        block_on(owner.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn full_command_queue_resumes_senders_and_reports_closure() {
+        let network = crate::chainparams::Network::Regtest;
+        let (owner, mut handle) = super::ChainOwner::spawn_with_config(
+            network,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        handle.tx = tx;
+        block_on(async {
+            handle.peer_end().await;
+            let mut send = std::pin::pin!(handle.start_index_batch(1));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                rx.recv().await,
+                Some(super::ChainCommand::PeerEnd)
+            ));
+            let batch = send.await.unwrap();
+            let Some(super::ChainCommand::StepIndexes { reply, batch_max }) = rx.recv().await
+            else {
+                panic!("expected a batch once queue capacity is available");
+            };
+            assert_eq!(batch_max, 1);
+            reply.send(Ok(Vec::new())).unwrap();
+            assert!(batch.await.unwrap().unwrap().is_empty());
+            drop(rx);
+            assert!(matches!(
+                handle.start_index_batch(1).await,
+                Err(super::ChainCallError::Closed)
+            ));
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn shutdown_reports_a_panicked_owner_even_when_the_queue_is_closed() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let join = std::thread::spawn(|| panic!("simulated owner failure"));
+        let owner = super::ChainOwner { tx, join };
+        assert!(matches!(
+            block_on(owner.shutdown_without_flush()),
+            Err(super::ChainShutdownError::ThreadPanicked)
+        ));
     }
 
     #[test]
@@ -2152,7 +2249,9 @@ mod tests {
         let verack_msg = crate::transport::check_payload(verack_header, Vec::new()).unwrap();
 
         block_on(async {
+            let watch = handle.watch_receiver();
             handle.flush().await.unwrap().unwrap();
+            assert!(!watch.has_changed().unwrap());
             let _ = handle
                 .peer_begin_handshake(
                     peer_addr,

@@ -91,7 +91,7 @@ fn build_regtest_chain(count: usize, outputs_count: usize) -> Vec<([u8; 80], [u8
             if hash[31] < 0x7f {
                 break (candidate, hash);
             }
-            nonce = nonce.wrapping_add(1);
+            nonce = nonce.checked_add(1).expect("regtest nonce space exhausted");
         };
         let mut raw_block = Vec::with_capacity(80 + 1 + tx.len());
         raw_block.extend_from_slice(&header);
@@ -195,9 +195,32 @@ fn rpc_post(addr: std::net::SocketAddr, cookie: &str, body: &str) -> std::io::Re
     Ok(response)
 }
 
+fn wait_for_connected_blocks(
+    rpc_addr: std::net::SocketAddr,
+    datadir: &std::path::Path,
+) -> (String, usize) {
+    let cookie_path = datadir.join("regtest").join(".cookie");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let request = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for connected blocks"
+        );
+        if let Ok(cookie) = std::fs::read_to_string(&cookie_path)
+            && let Ok(response) = rpc_post(rpc_addr, &cookie, request)
+            && let Some((_, result)) = response.split_once(r#""result":"#)
+            && let Ok(height) = result.split([',', '}']).next().unwrap().parse::<usize>()
+            && height >= 4
+        {
+            return (cookie, height);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn spawn_mock_peer(
     blocks: Vec<([u8; 80], [u8; 32], Vec<u8>)>,
-    sent_blocks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     stop_peer: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -206,12 +229,15 @@ fn spawn_mock_peer(
         let Ok((mut stream, _)) = listener.accept() else {
             return;
         };
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-        let _ = send_v1_msg(
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        send_v1_msg(
             &mut stream,
             b"version",
             &version_payload(blocks.len() as i32),
-        );
+        )
+        .unwrap();
         let mut headers_sent = false;
         while !stop_peer.load(std::sync::atomic::Ordering::Acquire) {
             let (command, payload) = match read_v1_msg(&mut stream) {
@@ -228,7 +254,7 @@ fn spawn_mock_peer(
             };
             match command.as_str() {
                 "version" => {
-                    let _ = send_v1_msg(&mut stream, b"verack", &[]);
+                    send_v1_msg(&mut stream, b"verack", &[]).unwrap();
                 }
                 "getheaders" => {
                     let out = if !headers_sent {
@@ -257,14 +283,11 @@ fn spawn_mock_peer(
                             if send_v1_msg(&mut stream, b"block", raw).is_err() {
                                 return;
                             }
-                            sent_blocks.fetch_add(1, std::sync::atomic::Ordering::Release);
                             std::thread::sleep(std::time::Duration::from_millis(15));
                         }
                     }
                 }
-                "ping" => {
-                    let _ = send_v1_msg(&mut stream, b"pong", &payload);
-                }
+                "ping" if send_v1_msg(&mut stream, b"pong", &payload).is_err() => return,
                 _ => {}
             }
         }
@@ -321,19 +344,17 @@ fn reopen_and_verify_datadir(datadir: &std::path::Path) -> usize {
 #[test]
 fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
     let datadir = unique_temp_dir("stop-rpc");
-    let cookie_path = datadir.join("regtest").join(".cookie");
     let rpc_addr = free_loopback_addr();
     let blocks = build_regtest_chain(40, 2_500);
-    let sent_blocks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop_peer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (peer_addr, peer_thread) = spawn_mock_peer(blocks, sent_blocks.clone(), stop_peer.clone());
+    let (peer_addr, peer_thread) = spawn_mock_peer(blocks, stop_peer.clone());
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
         .args([
             "--datadir",
             datadir.to_str().unwrap(),
             "--nursery-bytes",
-            "65536",
+            "67108864",
             "--blockfilterindex",
             "--v1",
             "--rpc",
@@ -350,21 +371,7 @@ fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
         .spawn()
         .unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let cookie = loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for cookie and active block sync"
-        );
-        if sent_blocks.load(std::sync::atomic::Ordering::Acquire) >= 4
-            && let Ok(contents) = std::fs::read_to_string(&cookie_path)
-            && !contents.trim().is_empty()
-        {
-            break contents;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-
+    let (cookie, connected) = wait_for_connected_blocks(rpc_addr, &datadir);
     let response = rpc_post(
         rpc_addr,
         &cookie,
@@ -381,8 +388,8 @@ fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
 
     let reopened_blocks = reopen_and_verify_datadir(&datadir);
     assert!(
-        reopened_blocks >= 1,
-        "expected flushed blocks on reopen, got {reopened_blocks}"
+        reopened_blocks >= connected,
+        "expected at least {connected} flushed blocks on reopen, got {reopened_blocks}"
     );
     let _ = std::fs::remove_dir_all(&datadir);
 }
@@ -390,19 +397,21 @@ fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
 #[test]
 fn sigint_during_active_sync_flushes_and_reopens_cleanly() {
     let datadir = unique_temp_dir("sigint");
+    let rpc_addr = free_loopback_addr();
     let blocks = build_regtest_chain(40, 2_500);
-    let sent_blocks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop_peer = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (peer_addr, peer_thread) = spawn_mock_peer(blocks, sent_blocks.clone(), stop_peer.clone());
+    let (peer_addr, peer_thread) = spawn_mock_peer(blocks, stop_peer.clone());
 
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
         .args([
             "--datadir",
             datadir.to_str().unwrap(),
             "--nursery-bytes",
-            "65536",
+            "67108864",
             "--blockfilterindex",
             "--v1",
+            "--rpc",
+            &rpc_addr.to_string(),
             "--script-threads",
             "1",
             "--no-asmap",
@@ -415,15 +424,7 @@ fn sigint_during_active_sync_flushes_and_reopens_cleanly() {
         .spawn()
         .unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while sent_blocks.load(std::sync::atomic::Ordering::Acquire) < 4 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for active block sync before SIGINT"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-
+    let (_, connected) = wait_for_connected_blocks(rpc_addr, &datadir);
     let kill_status = std::process::Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()
@@ -437,8 +438,8 @@ fn sigint_during_active_sync_flushes_and_reopens_cleanly() {
 
     let reopened_blocks = reopen_and_verify_datadir(&datadir);
     assert!(
-        reopened_blocks >= 1,
-        "expected flushed blocks on reopen, got {reopened_blocks}"
+        reopened_blocks >= connected,
+        "expected at least {connected} flushed blocks on reopen, got {reopened_blocks}"
     );
     let _ = std::fs::remove_dir_all(&datadir);
 }

@@ -346,44 +346,24 @@ impl PeerState {
 impl Metrics {
     pub fn new(chain: &crate::chain::Chain) -> Metrics {
         let progress = crate::net_processing::Progress::on_chain(chain);
-        Metrics {
-            chain_id: progress.chain_id(),
-            tip: std::cell::Cell::new(progress.tip()),
-            progress: std::cell::Cell::new(progress),
-            snapshot: None,
-            utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
-            peer: std::cell::Cell::new(PeerState::Dial),
-            peer_transport: std::cell::Cell::new(None),
-            peer_v2_fallbacks: std::cell::Cell::new(0),
-            reconnects: std::cell::Cell::new(0),
-            peer_pool: std::cell::Cell::new(PeerPoolSnapshot::default()),
-            peer_connects: [const { std::cell::Cell::new(0) };
-                crate::peer_manager::PeerRole::ALL.len()],
-            peer_disconnects: [const { std::cell::Cell::new(0) }; DisconnectCause::ALL.len()],
-            peer_misbehavior: std::cell::Cell::new(0),
-            received: Traffic::new(),
-            sent: Traffic::new(),
-            addresses_accepted: std::cell::Cell::new(0),
-            addresses_rate_limited: std::cell::Cell::new(0),
-            accept_failures: std::cell::Cell::new(0),
-            io_failures: std::cell::Cell::new(0),
-            timeout_failures: std::cell::Cell::new(0),
-            evicted_failures: std::cell::Cell::new(0),
-            rpc_accept_failures: std::cell::Cell::new(0),
-            rpc_io_failures: std::cell::Cell::new(0),
-            rpc_timeout_failures: std::cell::Cell::new(0),
-            rpc_evicted_failures: std::cell::Cell::new(0),
-        }
+        Self::from_progress(progress, None)
     }
 
     pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
         let snapshot = handle.watch_receiver();
         let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
+        Self::from_progress(progress, Some(snapshot))
+    }
+
+    fn from_progress(
+        progress: crate::net_processing::Progress,
+        snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+    ) -> Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
-            snapshot: Some(snapshot),
+            snapshot,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             peer_transport: std::cell::Cell::new(None),
@@ -632,11 +612,9 @@ impl Metrics {
         text.family(TIP_WORK).sample(tip.work().decimal());
         let stored_progress = self.progress.get();
         let progress = match &self.snapshot {
-            Some(snapshot) => crate::net_processing::Progress::from_snapshot(
+            Some(snapshot) => crate::net_processing::Progress::from_snapshot_with_peer(
                 *snapshot.borrow(),
                 stored_progress.low_work_download(),
-            )
-            .with_peer_state(
                 stored_progress.blocks_in_flight(),
                 stored_progress.peer_stall(),
             ),
