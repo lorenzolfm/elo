@@ -449,12 +449,16 @@ async fn run_opened(
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
-                index_config,
             )
             .map_err(|error| {
                 RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.cookie.display()))
             })?;
-            Some((server, rpc_listener, address, &rpc_options.cookie))
+            Some((
+                server.with_indexes(index_config),
+                rpc_listener,
+                address,
+                &rpc_options.cookie,
+            ))
         }
     };
     let listener = match metrics_listener {
@@ -474,7 +478,7 @@ async fn run_opened(
             Some((server, rpc_listener))
         }
     };
-    let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config, indexes);
+    let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
@@ -501,7 +505,6 @@ async fn run_opened(
                 let mut throttle = elo::index::IndexProgressThrottle::default();
                 runner
                     .run(|progress| {
-                        metrics.set_index_height(progress.name, progress.height);
                         let tip_height = index_chain.snapshot().tip().height();
                         if throttle.should_emit(progress, tip_height, tokio::time::Instant::now()) {
                             log(&elo::logging::Event::Index {

@@ -207,6 +207,31 @@ pub(crate) enum ReadStoredBlockError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadIndexError {
+    CommitInFlight,
+    BlockNotFound,
+    BlockNotConnected,
+    FilterNotFound,
+    TransactionNotFound,
+    Index(crate::index::IndexError),
+}
+
+#[derive(Debug)]
+pub(crate) struct IndexedTransaction {
+    pub(crate) stored: crate::index::StoredTransaction,
+    pub(crate) transaction: crate::transaction::Transaction,
+    pub(crate) block_time: u32,
+    pub(crate) confirmations: std::num::NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActiveIndexHeights {
+    pub(crate) blockfilter: Option<usize>,
+    pub(crate) txpos: Option<usize>,
+    pub(crate) txid: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
     HeightMismatch { requested: usize, connected: usize },
     Hintsfile(crate::swiftsync::HintsfileError),
@@ -307,6 +332,7 @@ impl DisconnectStep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainSnapshot {
+    pub(crate) indexes: ActiveIndexHeights,
     chain_id: ChainId,
     network: crate::chainparams::Network,
     tip: Tip,
@@ -1121,7 +1147,12 @@ impl Chain {
         &self,
         txid: [u8; 32],
     ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
-        self.inner.borrow().read_transaction_by_txid(txid)
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
+        Ok(self
+            .inner
+            .borrow()
+            .lookup_transaction(hash)?
+            .map(|(stored, _)| stored))
     }
 
     #[cfg(test)]
@@ -1754,30 +1785,29 @@ impl ChainView {
         self.inner.borrow().read_block(hash)
     }
 
-    pub(crate) fn filter_height(&self) -> Option<usize> {
-        self.inner.borrow().filter_height()
+    pub(crate) fn index_status(&self) -> Result<(usize, ActiveIndexHeights), ReadIndexError> {
+        let inner = self.inner.borrow();
+        if inner.is_commit_in_flight() {
+            return Err(ReadIndexError::CommitInFlight);
+        }
+        let indexes = inner
+            .with_store(|store| inner.active_indexes(store))
+            .unwrap_or_default();
+        Ok((inner.connected_height(), indexes))
     }
 
-    pub(crate) fn read_block_filter(
+    pub(crate) fn read_filter_by_hash(
         &self,
-        height: usize,
-    ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
-        self.inner.borrow().read_block_filter(height)
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<crate::index::StoredFilter, ReadIndexError> {
+        self.inner.borrow().read_filter_by_hash(hash)
     }
 
-    pub(crate) fn txpos_height(&self) -> Option<usize> {
-        self.inner.borrow().txpos_height()
-    }
-
-    pub(crate) fn txid_height(&self) -> Option<usize> {
-        self.inner.borrow().txid_height()
-    }
-
-    pub(crate) fn read_transaction_by_txid(
+    pub(crate) fn read_indexed_transaction(
         &self,
-        txid: [u8; 32],
-    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
-        self.inner.borrow().read_transaction_by_txid(txid)
+        txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<IndexedTransaction, ReadIndexError> {
+        self.inner.borrow().read_indexed_transaction(txid)
     }
 
     pub(crate) fn network(&self) -> crate::chainparams::Network {
@@ -2436,11 +2466,11 @@ impl ChainInner {
             unreachable!("a header of the chain has bits with no target");
         };
         let best_block_median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
-        let size_on_disk = match &self.store {
-            StoreState::Persistent(store) => lock_header_store(store).size_on_disk(),
-            StoreState::Memory | StoreState::CommitInFlight => 0,
-        };
+        let (size_on_disk, indexes) = self
+            .with_store(|store| (store.size_on_disk(), self.active_indexes(store)))
+            .unwrap_or_default();
         ChainSnapshot {
+            indexes,
             chain_id: self.id,
             network,
             tip: self.tip(),
@@ -2498,14 +2528,56 @@ impl ChainInner {
         self.publish_snapshot();
     }
 
+    fn active_index_height(
+        &self,
+        height: usize,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<usize> {
+        (height <= self.connected_height() && self.header_heights.get(&hash) == Some(&height))
+            .then_some(height)
+    }
+
+    fn active_indexes(&self, store: &crate::storage::HeaderStore) -> ActiveIndexHeights {
+        ActiveIndexHeights {
+            blockfilter: store
+                .filter_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash)),
+            txpos: store
+                .txpos_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash)),
+            txid: store
+                .txid_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash)),
+        }
+    }
+
+    pub(crate) fn read_filter_by_hash(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<crate::index::StoredFilter, ReadIndexError> {
+        if self.is_commit_in_flight() {
+            return Err(ReadIndexError::CommitInFlight);
+        }
+        let height = self
+            .header_height(hash)
+            .ok_or(ReadIndexError::BlockNotFound)?;
+        if height > self.connected_height() {
+            return Err(ReadIndexError::BlockNotConnected);
+        }
+        let filter = self
+            .read_block_filter(height)
+            .map_err(ReadIndexError::Index)?
+            .ok_or(ReadIndexError::FilterNotFound)?;
+        assert_eq!(filter.block_hash, hash);
+        Ok(filter)
+    }
+
     pub(crate) fn filter_height(&self) -> Option<usize> {
         let StoreState::Persistent(store) = &self.store else {
             return None;
         };
         let tip = lock_header_store(store).filter_tip()?;
-        (tip.height <= self.connected_height()
-            && self.header_at(tip.height).hash() == tip.block_hash)
-            .then_some(tip.height)
+        self.active_index_height(tip.height, tip.block_hash)
     }
 
     pub(crate) fn read_block_filter(
@@ -2562,9 +2634,7 @@ impl ChainInner {
             return None;
         };
         let tip = lock_header_store(store).txpos_tip()?;
-        (tip.height <= self.connected_height()
-            && self.header_at(tip.height).hash() == tip.block_hash)
-            .then_some(tip.height)
+        self.active_index_height(tip.height, tip.block_hash)
     }
 
     pub(crate) fn txid_height(&self) -> Option<usize> {
@@ -2572,15 +2642,41 @@ impl ChainInner {
             return None;
         };
         let tip = lock_header_store(store).txid_tip()?;
-        (tip.height <= self.connected_height()
-            && self.header_at(tip.height).hash() == tip.block_hash)
-            .then_some(tip.height)
+        self.active_index_height(tip.height, tip.block_hash)
     }
 
-    pub(crate) fn read_transaction_by_txid(
+    pub(crate) fn read_indexed_transaction(
         &self,
-        txid: [u8; 32],
-    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
+        txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<IndexedTransaction, ReadIndexError> {
+        if self.is_commit_in_flight() {
+            return Err(ReadIndexError::CommitInFlight);
+        }
+        let (stored, transaction) = self
+            .lookup_transaction(txid)
+            .map_err(ReadIndexError::Index)?
+            .ok_or(ReadIndexError::TransactionNotFound)?;
+        assert_eq!(stored.txid, txid);
+        let header = self.header_at(stored.block_height);
+        assert_eq!(header.hash(), stored.block_hash);
+        Ok(IndexedTransaction {
+            confirmations: self.confirmations(stored.block_height),
+            block_time: header.time,
+            stored,
+            transaction,
+        })
+    }
+
+    fn lookup_transaction(
+        &self,
+        target_txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        Option<(
+            crate::index::StoredTransaction,
+            crate::transaction::Transaction,
+        )>,
+        crate::index::IndexError,
+    > {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(None);
         };
@@ -2591,7 +2687,7 @@ impl ChainInner {
         if store.txid_tip().is_none() {
             return Ok(None);
         }
-        let target_txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
+        let txid = target_txid.as_byte_array();
         let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
         prefix.copy_from_slice(&txid[..crate::txindex::TXID_PREFIX_BYTES]);
         let candidates = match store.find_txid_candidates(prefix) {
@@ -2693,12 +2789,15 @@ impl ChainInner {
                 ));
             }
             if tx.txid() == target_txid {
-                return Ok(Some(crate::index::StoredTransaction {
-                    txid: target_txid,
-                    block_hash: expected_hash,
-                    block_height: height,
-                    bytes: raw_tx,
-                }));
+                return Ok(Some((
+                    crate::index::StoredTransaction {
+                        txid: target_txid,
+                        block_hash: expected_hash,
+                        block_height: height,
+                        bytes: raw_tx,
+                    },
+                    tx,
+                )));
             }
         }
         Ok(None)
@@ -4518,16 +4617,20 @@ impl ChainInner {
         Some(*self.header_at(height))
     }
 
+    fn confirmations(&self, height: usize) -> std::num::NonZeroU64 {
+        let connected_height = self.connected_height();
+        assert!(height <= connected_height);
+        let count = u64::try_from(connected_height - height + 1).expect("confirmations fit in u64");
+        std::num::NonZeroU64::new(count).expect("connected block has at least one confirmation")
+    }
+
     pub(crate) fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
         let height = self.header_height(hash)?;
         let header = *self.header_at(height);
         let connected_height = self.connected_height();
         assert_eq!(self.connected_tx_counts.len(), connected_height + 1);
         let status = if height <= connected_height {
-            let confirmations =
-                u64::try_from(connected_height - height + 1).expect("confirmations fit in u64");
-            let confirmations = std::num::NonZeroU64::new(confirmations)
-                .expect("connected block has at least one confirmation");
+            let confirmations = self.confirmations(height);
             let next_hash = (height < connected_height).then(|| self.header_at(height + 1).hash());
             HeaderStatus::Connected {
                 confirmations,

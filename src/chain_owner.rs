@@ -205,19 +205,16 @@ enum ChainCommand {
             Result<Option<crate::index::StoredFilter>, crate::index::IndexError>,
         >,
     },
-    IsCommitInFlight {
-        reply: tokio::sync::oneshot::Sender<bool>,
-    },
-    TxposHeight {
-        reply: tokio::sync::oneshot::Sender<Option<usize>>,
-    },
-    TxidHeight {
-        reply: tokio::sync::oneshot::Sender<Option<usize>>,
-    },
-    ReadTransactionByTxid {
-        txid: [u8; 32],
+    ReadFilterByHash {
+        hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
-            Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
+            Result<crate::index::StoredFilter, crate::chain::ReadIndexError>,
+        >,
+    },
+    ReadIndexedTransaction {
+        txid: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::IndexedTransaction, crate::chain::ReadIndexError>,
         >,
     },
     OpenIndexes {
@@ -641,27 +638,33 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn is_commit_in_flight(&self) -> Result<bool, ChainCallError> {
-        self.call(|reply| ChainCommand::IsCommitInFlight { reply })
+    pub(crate) fn index_status(
+        &self,
+    ) -> Result<(usize, crate::chain::ActiveIndexHeights), ChainCallError> {
+        if self.tx.is_closed() {
+            return Err(ChainCallError::Closed);
+        }
+        let snapshot = self.snapshot();
+        Ok((snapshot.block_count(), snapshot.indexes))
+    }
+
+    pub(crate) async fn read_filter_by_hash(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<crate::index::StoredFilter, crate::chain::ReadIndexError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::ReadFilterByHash { hash, reply })
             .await
     }
 
-    pub(crate) async fn txpos_height(&self) -> Result<Option<usize>, ChainCallError> {
-        self.call(|reply| ChainCommand::TxposHeight { reply }).await
-    }
-
-    pub(crate) async fn txid_height(&self) -> Result<Option<usize>, ChainCallError> {
-        self.call(|reply| ChainCommand::TxidHeight { reply }).await
-    }
-
-    pub(crate) async fn read_transaction_by_txid(
+    pub(crate) async fn read_indexed_transaction(
         &self,
-        txid: [u8; 32],
+        txid: bitcoin_hashes::sha256d::Hash,
     ) -> Result<
-        Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
+        Result<crate::chain::IndexedTransaction, crate::chain::ReadIndexError>,
         ChainCallError,
     > {
-        self.call(|reply| ChainCommand::ReadTransactionByTxid { txid, reply })
+        self.call(|reply| ChainCommand::ReadIndexedTransaction { txid, reply })
             .await
     }
 
@@ -1038,17 +1041,11 @@ fn owner_loop(
             ChainCommand::ReadBlockFilter { height, reply } => {
                 let _ = reply.send(inner.read_block_filter(height));
             }
-            ChainCommand::IsCommitInFlight { reply } => {
-                let _ = reply.send(inner.is_commit_in_flight());
+            ChainCommand::ReadFilterByHash { hash, reply } => {
+                let _ = reply.send(inner.read_filter_by_hash(hash));
             }
-            ChainCommand::TxposHeight { reply } => {
-                let _ = reply.send(inner.txpos_height());
-            }
-            ChainCommand::TxidHeight { reply } => {
-                let _ = reply.send(inner.txid_height());
-            }
-            ChainCommand::ReadTransactionByTxid { txid, reply } => {
-                let _ = reply.send(inner.read_transaction_by_txid(txid));
+            ChainCommand::ReadIndexedTransaction { txid, reply } => {
+                let _ = reply.send(inner.read_indexed_transaction(txid));
             }
             ChainCommand::OpenIndexes { config, reply } => {
                 let result = match inner
@@ -1997,11 +1994,24 @@ mod tests {
                 .expect("index must reach target");
             }
 
+            let metrics = crate::metrics::Metrics::from_handle_with_indexes(
+                &handle,
+                crate::index::IndexConfig {
+                    blockfilterindex: true,
+                    txindex: false,
+                },
+            );
             let indexed_heights = std::cell::RefCell::new(Vec::new());
 
             run_to_height(&mut runner, handle.clone(), 8, &indexed_heights).await;
             let filter_8_a = handle.read_block_filter(8).await.unwrap().unwrap().unwrap();
             assert_eq!(filter_8_a.block_hash, chain_a[7].header.hash());
+            assert_eq!(handle.snapshot().indexes.blockfilter, Some(8));
+            assert!(
+                metrics
+                    .text()
+                    .contains("elo_index_height{name=\"blockfilter\"} 8\n")
+            );
 
             let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
             let extended = handle
@@ -2028,7 +2038,31 @@ mod tests {
                     .unwrap();
             }
 
+            assert_eq!(handle.snapshot().indexes.blockfilter, None);
+            let lagging = metrics.text();
+            assert!(lagging.contains("elo_index_height{name=\"blockfilter\"} 0\n"));
+            assert!(lagging.contains("elo_index_lag_blocks{name=\"blockfilter\"} 10\n"));
+            assert_eq!(
+                handle
+                    .read_filter_by_hash(fork_blocks[3].header.hash())
+                    .await
+                    .unwrap(),
+                Err(crate::chain::ReadIndexError::FilterNotFound)
+            );
             run_to_height(&mut runner, handle.clone(), 10, &indexed_heights).await;
+            assert_eq!(handle.snapshot().indexes.blockfilter, Some(10));
+            assert!(
+                metrics
+                    .text()
+                    .contains("elo_index_lag_blocks{name=\"blockfilter\"} 0\n")
+            );
+            assert_eq!(
+                handle
+                    .read_filter_by_hash(filter_8_a.block_hash)
+                    .await
+                    .unwrap(),
+                Err(crate::chain::ReadIndexError::BlockNotFound)
+            );
             let filter_8_b = handle.read_block_filter(8).await.unwrap().unwrap().unwrap();
             assert_eq!(filter_8_b.block_hash, fork_blocks[3].header.hash());
             assert_ne!(filter_8_b.block_hash, filter_8_a.block_hash);
@@ -2387,67 +2421,40 @@ mod tests {
                     .unwrap();
             }
 
-            let mut bf = false;
-            let mut tp = false;
-            let mut ti = false;
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                runner.run(|progress| {
-                    match progress.name {
-                        crate::index::IndexName::BlockFilter if progress.height == 2 => bf = true,
-                        crate::index::IndexName::Txpos if progress.height == 2 => tp = true,
-                        crate::index::IndexName::Txid if progress.height == 2 => ti = true,
-                        _ => {}
-                    }
-                    if bf && tp && ti {
-                        Err(std::io::Error::other("done"))
-                    } else {
-                        Ok(())
-                    }
-                }),
-            )
-            .await;
-            runner.drain().await.unwrap();
+            runner.run_all_to_height(2).await;
 
-            assert!(!handle.is_commit_in_flight().await.unwrap());
-            assert_eq!(handle.filter_height().await.unwrap(), Some(2));
-            assert_eq!(handle.txpos_height().await.unwrap(), Some(2));
-            assert_eq!(handle.txid_height().await.unwrap(), Some(2));
-            assert!(
-                handle
-                    .read_block_filter(1)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_some()
-            );
-            assert!(
-                handle
-                    .read_transaction_by_txid(*block1_txid.as_byte_array())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_some()
-            );
+            let snapshot = handle.snapshot();
+            assert_eq!(snapshot.indexes.blockfilter, Some(2));
+            assert_eq!(snapshot.indexes.txpos, Some(2));
+            assert_eq!(snapshot.indexes.txid, Some(2));
+            let filter = handle
+                .read_filter_by_hash(block1_hash)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(filter.block_hash, block1_hash);
+            let indexed = handle
+                .read_indexed_transaction(block1_txid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexed.stored.block_hash, block1_hash);
+            assert_eq!(indexed.transaction.txid(), block1_txid);
+            assert_eq!(indexed.confirmations.get(), 2);
+            assert_eq!(indexed.block_time, headers[0].time);
 
-            let metrics_enabled = crate::metrics::Metrics::from_handle_with_indexes(
-                &handle,
-                index_config,
-                crate::index::IndexHeights {
-                    blockfilter: Some(1),
-                    transactions: Some(crate::index::TransactionIndexHeights { txpos: 1, txid: 2 }),
-                },
-            );
+            let metrics_enabled =
+                crate::metrics::Metrics::from_handle_with_indexes(&handle, index_config);
             let enabled_text = metrics_enabled.text();
             for expected in [
                 "elo_index_enabled{name=\"blockfilter\"} 1\n",
                 "elo_index_enabled{name=\"txpos\"} 1\n",
                 "elo_index_enabled{name=\"txid\"} 1\n",
-                "elo_index_height{name=\"blockfilter\"} 1\n",
-                "elo_index_height{name=\"txpos\"} 1\n",
+                "elo_index_height{name=\"blockfilter\"} 2\n",
+                "elo_index_height{name=\"txpos\"} 2\n",
                 "elo_index_height{name=\"txid\"} 2\n",
-                "elo_index_lag_blocks{name=\"blockfilter\"} 1\n",
-                "elo_index_lag_blocks{name=\"txpos\"} 1\n",
+                "elo_index_lag_blocks{name=\"blockfilter\"} 0\n",
+                "elo_index_lag_blocks{name=\"txpos\"} 0\n",
                 "elo_index_lag_blocks{name=\"txid\"} 0\n",
             ] {
                 assert!(
@@ -2456,14 +2463,7 @@ mod tests {
                 );
             }
 
-            let metrics_disabled = crate::metrics::Metrics::from_handle_with_indexes(
-                &handle,
-                crate::index::IndexConfig::default(),
-                crate::index::IndexHeights {
-                    blockfilter: Some(2),
-                    transactions: Some(crate::index::TransactionIndexHeights { txpos: 2, txid: 2 }),
-                },
-            );
+            let metrics_disabled = crate::metrics::Metrics::from_handle(&handle);
             let disabled_text = metrics_disabled.text();
             for expected in [
                 "elo_index_enabled{name=\"blockfilter\"} 0\n",
@@ -2491,9 +2491,9 @@ mod tests {
                 Vec::new,
                 || false,
                 crate::net::ProxyConfig::default(),
-                index_config,
             )
-            .unwrap();
+            .unwrap()
+            .with_indexes(index_config);
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
             let auth = encode_base64(cookie.as_bytes());
 
@@ -2576,22 +2576,16 @@ mod tests {
             server_res.unwrap().unwrap();
 
             owner.shutdown().await.unwrap();
+            assert_eq!(
+                handle.index_status(),
+                Err(crate::chain::ChainCallError::Closed)
+            );
             assert!(matches!(
-                handle.is_commit_in_flight().await,
+                handle.read_filter_by_hash(block1_hash).await,
                 Err(crate::chain::ChainCallError::Closed)
             ));
             assert!(matches!(
-                handle.txpos_height().await,
-                Err(crate::chain::ChainCallError::Closed)
-            ));
-            assert!(matches!(
-                handle.txid_height().await,
-                Err(crate::chain::ChainCallError::Closed)
-            ));
-            assert!(matches!(
-                handle
-                    .read_transaction_by_txid(*block1_txid.as_byte_array())
-                    .await,
+                handle.read_indexed_transaction(block1_txid).await,
                 Err(crate::chain::ChainCallError::Closed)
             ));
         });

@@ -2544,6 +2544,14 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
             assert!(body.contains(expected), "missing {expected} in:\n{body}");
         }
 
+        assert_eq!(elo_cli(&["getindexinfo", ""]), index_info);
+        let genesis_hash = bitcoind.cli(&["getblockhash", "0"]);
+        let genesis = bitcoind.cli(&["getblock", genesis_hash.trim_end(), "1"]);
+        let genesis_txid = array_string(&genesis, "tx", 0);
+        let excluded = elo_rpc(&["getrawtransaction", genesis_txid]);
+        assert!(!excluded.status.success());
+        assert!(String::from_utf8_lossy(&excluded.stderr).contains("error code: -5"));
+
         let live_hex = elo_cli(&["getrawtransaction", legacy_txid, "false"]);
         assert_eq!(
             live_hex.trim_end(),
@@ -2554,6 +2562,36 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let live_json = elo_cli(&["getrawtransaction", legacy_txid, "true"]);
         assert_eq!(string_field(&live_json, "txid"), legacy_txid);
         assert_eq!(string_field(&live_json, "blockhash"), block_103_hash);
+        assert!(!live_json.contains("\"in_active_chain\""));
+        let args = ["getrawtransaction", cb1_txid, "true", hash_1.trim_end()];
+        let expected = bitcoind.cli(&args);
+        let actual = elo_cli(&args);
+        for field in [
+            "in_active_chain",
+            "blockhash",
+            "confirmations",
+            "time",
+            "blocktime",
+            "txid",
+            "hash",
+            "version",
+            "size",
+            "vsize",
+            "weight",
+            "locktime",
+            "hex",
+            "coinbase",
+        ] {
+            assert_eq!(
+                raw_field(&actual, field),
+                raw_field(&expected, field),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            array_strings(&actual, "txinwitness"),
+            array_strings(&expected, "txinwitness")
+        );
         for stale_txid in stale_104_txids.iter().chain(stale_105_txids.iter()) {
             let out = elo_rpc(&["getrawtransaction", stale_txid, "false"]);
             assert!(

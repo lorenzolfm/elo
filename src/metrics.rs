@@ -104,7 +104,7 @@ const INDEX_ENABLED: Definition = Definition::gauge(
 
 const INDEX_HEIGHT: Definition = Definition::gauge(
     "elo_index_height",
-    "The highest block height committed by each background index, or 0 when disabled or not yet indexed.",
+    "The active tip height of each background index, or 0 when disabled, empty or awaiting rewind.",
 );
 
 const INDEX_LAG_BLOCKS: Definition = Definition::gauge(
@@ -216,14 +216,19 @@ const RPC_FAILURES: Definition = Definition::counter(
 );
 
 #[derive(Debug)]
+enum MetricsSource {
+    Local(std::cell::Cell<crate::chain::ActiveIndexHeights>),
+    Handle(tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>),
+}
+
+#[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
-    snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+    source: MetricsSource,
+    indexes: crate::index::IndexConfig,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
-    index_enabled: [bool; crate::index::IndexName::COUNT],
-    index_heights: [std::cell::Cell<usize>; crate::index::IndexName::COUNT],
     peer: std::cell::Cell<PeerState>,
     peer_transport: std::cell::Cell<Option<PeerTransport>>,
     peer_v2_fallbacks: std::cell::Cell<u64>,
@@ -370,77 +375,47 @@ impl Metrics {
         indexes: crate::index::IndexConfig,
     ) -> Metrics {
         let progress = crate::net_processing::Progress::on_chain(chain);
-        let index_enabled = [indexes.blockfilterindex, indexes.txindex, indexes.txindex];
-        let index_heights = [
-            std::cell::Cell::new(if indexes.blockfilterindex {
-                chain.filter_height().unwrap_or(0)
-            } else {
-                0
-            }),
-            std::cell::Cell::new(if indexes.txindex {
-                chain.txpos_height().unwrap_or(0)
-            } else {
-                0
-            }),
-            std::cell::Cell::new(if indexes.txindex {
-                chain.txid_height().unwrap_or(0)
-            } else {
-                0
-            }),
-        ];
-        Self::from_progress(progress, None, index_enabled, index_heights)
+        let heights = if indexes.blockfilterindex || indexes.txindex {
+            chain
+                .view()
+                .index_status()
+                .map(|(_, heights)| heights)
+                .unwrap_or_default()
+        } else {
+            crate::chain::ActiveIndexHeights::default()
+        };
+        Self::from_progress(
+            progress,
+            MetricsSource::Local(std::cell::Cell::new(heights)),
+            indexes,
+        )
     }
 
     pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
-        Self::from_handle_with_indexes(
-            handle,
-            crate::index::IndexConfig::default(),
-            crate::index::IndexHeights::default(),
-        )
+        Self::from_handle_with_indexes(handle, crate::index::IndexConfig::default())
     }
 
     pub fn from_handle_with_indexes(
         handle: &crate::chain::ChainHandle,
         indexes: crate::index::IndexConfig,
-        heights: crate::index::IndexHeights,
     ) -> Metrics {
         let snapshot = handle.watch_receiver();
         let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
-        let index_enabled = [indexes.blockfilterindex, indexes.txindex, indexes.txindex];
-        let index_heights = [
-            std::cell::Cell::new(if indexes.blockfilterindex {
-                heights.blockfilter.unwrap_or(0)
-            } else {
-                0
-            }),
-            std::cell::Cell::new(if indexes.txindex {
-                heights.transactions.map_or(0, |tx| tx.txpos)
-            } else {
-                0
-            }),
-            std::cell::Cell::new(if indexes.txindex {
-                heights.transactions.map_or(0, |tx| tx.txid)
-            } else {
-                0
-            }),
-        ];
-        Self::from_progress(progress, Some(snapshot), index_enabled, index_heights)
+        Self::from_progress(progress, MetricsSource::Handle(snapshot), indexes)
     }
 
     fn from_progress(
         progress: crate::net_processing::Progress,
-        snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
-        index_enabled: [bool; crate::index::IndexName::COUNT],
-        index_heights: [std::cell::Cell<usize>; crate::index::IndexName::COUNT],
+        source: MetricsSource,
+        indexes: crate::index::IndexConfig,
     ) -> Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
-            snapshot,
+            source,
+            indexes,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
-            index_enabled,
-            index_heights,
             peer: std::cell::Cell::new(PeerState::Dial),
             peer_transport: std::cell::Cell::new(None),
             peer_v2_fallbacks: std::cell::Cell::new(0),
@@ -527,9 +502,25 @@ impl Metrics {
     }
 
     pub fn set_index_height(&self, name: crate::index::IndexName, height: usize) {
-        let slot = name.slot();
-        assert!(self.index_enabled[slot]);
-        self.index_heights[slot].set(height);
+        let MetricsSource::Local(heights) = &self.source else {
+            return;
+        };
+        let mut active = heights.get();
+        match name {
+            crate::index::IndexName::BlockFilter => {
+                assert!(self.indexes.blockfilterindex);
+                active.blockfilter = Some(height);
+            }
+            crate::index::IndexName::Txpos => {
+                assert!(self.indexes.txindex);
+                active.txpos = Some(height);
+            }
+            crate::index::IndexName::Txid => {
+                assert!(self.indexes.txindex);
+                active.txid = Some(height);
+            }
+        }
+        heights.set(active);
     }
 
     pub fn peer_dial(&self) {
@@ -693,14 +684,18 @@ impl Metrics {
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
         let stored_progress = self.progress.get();
-        let progress = match &self.snapshot {
-            Some(snapshot) => crate::net_processing::Progress::from_snapshot_with_peer(
-                *snapshot.borrow(),
-                stored_progress.low_work_download(),
-                stored_progress.blocks_in_flight(),
-                stored_progress.peer_stall(),
-            ),
-            None => stored_progress,
+        let (progress, heights) = match &self.source {
+            MetricsSource::Handle(receiver) => {
+                let snapshot = *receiver.borrow();
+                let progress = crate::net_processing::Progress::from_snapshot_with_peer(
+                    snapshot,
+                    stored_progress.low_work_download(),
+                    stored_progress.blocks_in_flight(),
+                    stored_progress.peer_stall(),
+                );
+                (progress, snapshot.indexes)
+            }
+            MetricsSource::Local(heights) => (stored_progress, heights.get()),
         };
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
@@ -742,34 +737,28 @@ impl Metrics {
             .sample(forest.compaction_bytes_total);
         text.family(UTREEXO_BLOCKS_WAITING_PROOF)
             .sample(self.utreexo_blocks_waiting_proof.get());
+        let indexes = crate::index::IndexName::ALL.map(|name| {
+            let (enabled, height) = match name {
+                crate::index::IndexName::BlockFilter => {
+                    (self.indexes.blockfilterindex, heights.blockfilter)
+                }
+                crate::index::IndexName::Txpos => (self.indexes.txindex, heights.txpos),
+                crate::index::IndexName::Txid => (self.indexes.txindex, heights.txid),
+            };
+            (name.name(), enabled.then_some(height.unwrap_or(0)))
+        });
         let mut family = text.family(INDEX_ENABLED);
-        for name in crate::index::IndexName::ALL {
-            family.sample_labelled(
-                "name",
-                name.name(),
-                u8::from(self.index_enabled[name.slot()]),
-            );
+        for (name, height) in indexes {
+            family.sample_labelled("name", name, u8::from(height.is_some()));
         }
         let mut family = text.family(INDEX_HEIGHT);
-        for name in crate::index::IndexName::ALL {
-            let slot = name.slot();
-            let height = if self.index_enabled[slot] {
-                self.index_heights[slot].get()
-            } else {
-                0
-            };
-            family.sample_labelled("name", name.name(), height);
+        for (name, height) in indexes {
+            family.sample_labelled("name", name, height.unwrap_or(0));
         }
         let mut family = text.family(INDEX_LAG_BLOCKS);
-        let block_height = utxo.height();
-        for name in crate::index::IndexName::ALL {
-            let slot = name.slot();
-            let lag = if self.index_enabled[slot] {
-                block_height.saturating_sub(self.index_heights[slot].get())
-            } else {
-                0
-            };
-            family.sample_labelled("name", name.name(), lag);
+        for (name, height) in indexes {
+            let lag = height.map_or(0, |height| utxo.height().saturating_sub(height));
+            family.sample_labelled("name", name, lag);
         }
         let mut family = text.family(PEER_STATE);
         let peer = self.peer.get();
@@ -1121,7 +1110,7 @@ elo_utreexo_blocks_waiting_proof 0
 elo_index_enabled{name=\"blockfilter\"} 0
 elo_index_enabled{name=\"txpos\"} 0
 elo_index_enabled{name=\"txid\"} 0
-# HELP elo_index_height The highest block height committed by each background index, or 0 when disabled or not yet indexed.
+# HELP elo_index_height The active tip height of each background index, or 0 when disabled, empty or awaiting rewind.
 # TYPE elo_index_height gauge
 elo_index_height{name=\"blockfilter\"} 0
 elo_index_height{name=\"txpos\"} 0
@@ -2616,29 +2605,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             .unwrap();
         runtime.block_on(async {
             let mut runner = crate::index::IndexRunner::open(chain.view(), all_enabled).unwrap();
-            let mut bf_done = false;
-            let mut txpos_done = false;
-            let mut txid_done = false;
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                runner.run(|progress| {
-                    match progress.name {
-                        crate::index::IndexName::BlockFilter if progress.height == 2 => {
-                            bf_done = true
-                        }
-                        crate::index::IndexName::Txpos if progress.height == 2 => txpos_done = true,
-                        crate::index::IndexName::Txid if progress.height == 2 => txid_done = true,
-                        _ => {}
-                    }
-                    if bf_done && txpos_done && txid_done {
-                        Err(std::io::Error::other("done"))
-                    } else {
-                        Ok(())
-                    }
-                }),
-            )
-            .await;
-            runner.drain().await.unwrap();
+            runner.run_all_to_height(2).await;
         });
 
         let reopened_metrics = super::Metrics::new_with_indexes(&chain, all_enabled);
@@ -2658,6 +2625,22 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 synced.contains(expected),
                 "missing {expected} in:\n{synced}"
             );
+        }
+
+        let only_tx = crate::index::IndexConfig {
+            blockfilterindex: false,
+            txindex: true,
+        };
+        for (config, filter_height, tx_height) in [(only_filter, 2, 0), (only_tx, 0, 2)] {
+            let text = super::Metrics::new_with_indexes(&chain, config).text();
+            for (name, height) in [
+                ("blockfilter", filter_height),
+                ("txpos", tx_height),
+                ("txid", tx_height),
+            ] {
+                let expected = format!("elo_index_height{{name=\"{name}\"}} {height}\n");
+                assert!(text.contains(&expected), "missing {expected} in:\n{text}");
+            }
         }
 
         let _ = std::fs::remove_dir_all(&dir);

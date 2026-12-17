@@ -311,7 +311,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
 | `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
-| `elo_index_height` | gauge | The highest block height committed by each background index, or 0 when disabled or not yet indexed, by `name` |
+| `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
 | `elo_peer_transport` | gauge | 1 for `version="v2"` if any peer uses v2, `version="v1"` if all connected peers use v1, or `version="none"` if disconnected. Other versions read 0 |
@@ -424,6 +424,15 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw confirmed transaction data as hex (verbosity 0) or a JSON object (verbosity 1). Requires --txindex or blockhash. |
+
+`getindexinfo` accepts `txindex` or `basic block filter index`. An empty name returns all
+enabled indexes. The transaction index reports the lower of its `txpos` and `txid` heights.
+During a reorganization, an index whose tip has left the active chain reports height 0
+and `synced: false` until it rewinds to an active block.
+
+`getrawtransaction` excludes the genesis coinbase. With a block hash, it searches the
+specified connected block even when `--txindex` is disabled. Verbose results include
+`in_active_chain` only when a block hash was supplied.
 
 ## Build
 

@@ -387,19 +387,17 @@ impl Witness {
         Some(item)
     }
 
-    pub(crate) fn items(&self) -> Vec<&[u8]> {
-        let WitnessStack::NonEmpty { count, bytes } = &self.0 else {
-            return Vec::new();
+    pub(crate) fn items(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let (count, mut input) = match &self.0 {
+            WitnessStack::Empty => (0, &[][..]),
+            WitnessStack::NonEmpty { count, bytes } => (count.get(), bytes.as_slice()),
         };
-        assert!(bytes.len() >= count.get());
-        let mut input = bytes.as_slice();
-        let mut items = Vec::with_capacity(count.get());
-        while let Ok(item) = crate::serialize::read_bytes(&mut input) {
-            items.push(item);
-        }
-        assert_eq!(items.len(), count.get());
-        assert!(input.is_empty());
-        items
+        assert!(count <= input.len());
+        (0..count).map(move |index| {
+            let item = crate::serialize::read_bytes(&mut input).expect("validated witness stack");
+            assert_eq!(input.is_empty(), index + 1 == count);
+            item
+        })
     }
 
     pub(crate) fn encoded_size(&self) -> usize {
@@ -1365,8 +1363,11 @@ impl Transaction {
 
     pub(crate) fn weight(&self) -> usize {
         let base = self.size_without_witness();
-        let total = self.size_with_witness();
-        base * (WITNESS_SCALE_FACTOR - 1) + total
+        let witness = self.witness_bytes();
+        let weight = base * WITNESS_SCALE_FACTOR + witness;
+        assert!(weight >= base + witness);
+        assert!(weight <= (base + witness) * WITNESS_SCALE_FACTOR);
+        weight
     }
 
     pub(crate) fn has_witness(&self) -> bool {

@@ -27,7 +27,7 @@ impl IndexName {
         }
     }
 
-    pub(crate) const fn slot(self) -> usize {
+    const fn slot(self) -> usize {
         match self {
             IndexName::BlockFilter => 0,
             IndexName::Txpos => 1,
@@ -1553,6 +1553,33 @@ impl IndexRunner {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_all_to_height(&mut self, height: usize) {
+        let mut caught_up = [false; IndexName::COUNT];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.run(|progress| {
+                assert!(progress.height <= height);
+                caught_up[progress.name.slot()] = progress.height == height;
+                if caught_up.iter().all(|&ready| ready) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }),
+        )
+        .await
+        .expect("all indexes must reach the requested height");
+        assert!(
+            matches!(
+                result,
+                Err(RunError::Stdout(ref error)) if error.kind() == std::io::ErrorKind::Interrupted
+            ),
+            "{result:?}"
+        );
+        assert!(caught_up.iter().all(|&ready| ready));
+        self.drain().await.unwrap();
     }
 
     pub async fn run(
