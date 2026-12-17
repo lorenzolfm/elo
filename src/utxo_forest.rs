@@ -966,15 +966,18 @@ impl Nursery {
     }
 
     pub(crate) fn apply_block(&mut self, block: BlockChanges) -> NurseryBlockUndo {
-        let mut touched = std::collections::BTreeSet::new();
-        for (outpoint, _) in &block.created {
-            assert!(touched.insert(*outpoint));
-        }
-        for (outpoint, _) in &block.spent {
-            assert!(touched.insert(*outpoint));
-        }
-        for item in &block.overwritten {
-            assert!(touched.insert(item.outpoint));
+        #[cfg(any(debug_assertions, test))]
+        {
+            let mut touched = std::collections::BTreeSet::new();
+            for (outpoint, _) in &block.created {
+                assert!(touched.insert(*outpoint));
+            }
+            for (outpoint, _) in &block.spent {
+                assert!(touched.insert(*outpoint));
+            }
+            for item in &block.overwritten {
+                assert!(touched.insert(item.outpoint));
+            }
         }
 
         let next_generation = self
