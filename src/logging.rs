@@ -6,6 +6,8 @@ const _: () = assert!(crate::net::DESTINATION_LENGTH_MAX <= VALUE_LENGTH_MAX);
 
 const CUT_MARK: &str = "...";
 
+const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback address";
+
 const FIELDS_COUNT_MAX: usize = 10;
 
 const KEY_LENGTH_MAX: usize = 16;
@@ -23,6 +25,13 @@ const _: () = assert!(LINE_LENGTH_MAX <= 16 * 1024);
 pub enum AsmapSource<'a> {
     Embedded,
     File(&'a std::path::Path),
+}
+
+#[derive(Clone, Copy)]
+pub enum PeerCacheWarning<'a> {
+    AddrManSave(&'a std::io::Error),
+    AddrManReset,
+    AnchorsReset,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +79,9 @@ pub enum Event<'a> {
         address: std::net::SocketAddr,
         cookie: &'a std::path::Path,
     },
+    RpcExposed {
+        address: std::net::SocketAddr,
+    },
     RpcFailure {
         kind: crate::rpc::Failure,
     },
@@ -84,6 +96,7 @@ pub enum Event<'a> {
         hash: bitcoin_hashes::sha256d::Hash,
         reason: &'a dyn std::fmt::Display,
     },
+    PeerCache(PeerCacheWarning<'a>),
     End {
         destination: &'a crate::net::Destination,
         reason: &'a dyn std::fmt::Display,
@@ -121,10 +134,12 @@ impl Event<'_> {
             Event::StaleTip { .. } => "stale_tip",
             Event::Metrics { .. } => "metrics",
             Event::Rpc { .. } => "rpc",
+            Event::RpcExposed { .. } => "rpc_exposed",
             Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
             Event::ProofFailed { .. } => "proof_failed",
+            Event::PeerCache(_) => "peer_cache",
             Event::End { .. } => "end",
         }
     }
@@ -143,8 +158,10 @@ impl Event<'_> {
             | Event::Migrate(_) => Level::Info,
             Event::Stall { .. }
             | Event::StaleTip { .. }
+            | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
             | Event::ProofFailed { .. }
+            | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
         }
     }
@@ -238,6 +255,10 @@ impl Event<'_> {
                 line.field("address", address);
                 line.field("cookie", cookie.display());
             }
+            Event::RpcExposed { address } => {
+                line.field("address", address);
+                line.field("reason", RPC_EXPOSED_REASON);
+            }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
                 line.field("name", name);
@@ -302,6 +323,16 @@ impl Event<'_> {
                 line.field("peer", peer);
                 line.field("height", height);
                 line.field("hash", crate::chain::hash_display(hash));
+                line.field("reason", reason);
+            }
+            Event::PeerCache(warning) => {
+                let (file, action, reason): (_, _, &dyn std::fmt::Display) = match warning {
+                    PeerCacheWarning::AddrManSave(error) => ("addrman.dat", "save", error),
+                    PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
+                    PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
+                };
+                line.field("file", file);
+                line.field("action", action);
                 line.field("reason", reason);
             }
             Event::End {
@@ -769,6 +800,18 @@ mod tests {
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
             ),
             (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 8332)),
+                },
+                "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
+            ),
+            (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 18443)),
+                },
+                "level=warn event=rpc_exposed address=[::]:18443 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
+            ),
+            (
                 super::Event::RpcFailure {
                     kind: crate::rpc::Failure::Accept,
                 },
@@ -798,6 +841,16 @@ mod tests {
                     height: 7,
                 },
                 "level=info event=index name=blockfilter height=7",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::AddrManSave(
+                    &std::io::Error::other("disk full"),
+                )),
+                "level=warn event=peer_cache file=addrman.dat action=save reason=\"disk full\"",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::AnchorsReset),
+                "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {

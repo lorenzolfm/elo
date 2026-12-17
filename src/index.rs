@@ -46,6 +46,10 @@ impl IndexProgressThrottle {
 pub(crate) enum IndexErrorKind {
     NoStore,
     Storage(crate::storage::StorageError),
+    CorruptBlockMeta {
+        start_height: usize,
+        end_height: usize,
+    },
     CorruptBlock {
         height: usize,
     },
@@ -75,6 +79,10 @@ pub(crate) enum IndexErrorKind {
 pub struct IndexError(IndexErrorKind);
 
 impl IndexError {
+    pub const fn is_storage(self) -> bool {
+        matches!(self.0, IndexErrorKind::Storage(_))
+    }
+
     pub(crate) const fn new(kind: IndexErrorKind) -> IndexError {
         IndexError(kind)
     }
@@ -90,6 +98,15 @@ impl std::fmt::Display for IndexError {
         match self.0 {
             IndexErrorKind::NoStore => write!(f, "index requires persistent storage"),
             IndexErrorKind::Storage(error) => write!(f, "{error}"),
+            IndexErrorKind::CorruptBlockMeta {
+                start_height,
+                end_height,
+            } => {
+                write!(
+                    f,
+                    "corrupt block metadata while reading heights {start_height}..={end_height}"
+                )
+            }
             IndexErrorKind::CorruptBlock { height } => {
                 write!(f, "stored block at height {height} is corrupt")
             }
@@ -1041,44 +1058,72 @@ fn execute_consumer_batch_inner(
                 consumer.on_genesis(network)?;
                 did_work = true;
             }
-            for (height_nz, expected_hash) in blocks {
-                let height = height_nz.get();
-                let read_result = {
+            if !blocks.is_empty() {
+                let start_nz = blocks[0].0;
+                let end_nz = blocks[blocks.len() - 1].0;
+                let metas_result = {
                     let guard = crate::chain::lock_header_store(&store);
                     if store_snapshot_stale(&guard, reorg_epoch) {
                         drop(guard);
                         consumer.rollback();
                         return Ok(StepOutcome::Idle);
                     }
-                    guard.read_block_and_undo(height_nz)
+                    guard.block_metas_in_range(start_nz, end_nz)
                 };
-                let (_, raw_block, raw_undo) = match read_result {
-                    Ok(data) => data,
+                let metas = match metas_result {
+                    Ok(metas) => {
+                        assert_eq!(metas.len(), blocks.len());
+                        metas
+                    }
                     Err(crate::storage::ReadBlockError::Io(error)) => {
                         return Err(IndexError::new(IndexErrorKind::Storage(error)));
                     }
                     Err(crate::storage::ReadBlockError::Corrupt) => {
-                        return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+                        return Err(IndexError::new(IndexErrorKind::CorruptBlockMeta {
+                            start_height: start_nz.get(),
+                            end_height: end_nz.get(),
+                        }));
                     }
                 };
-                let mut slice = raw_block.as_slice();
-                let Ok(block) = crate::block::Block::decode(&mut slice) else {
-                    return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
-                };
-                if !slice.is_empty()
-                    || block.header.hash() != expected_hash
-                    || block.transactions.is_none()
-                {
-                    return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+                for ((height_nz, expected_hash), meta) in blocks.into_iter().zip(metas.iter()) {
+                    let height = height_nz.get();
+                    let read_result = {
+                        let guard = crate::chain::lock_header_store(&store);
+                        if store_snapshot_stale(&guard, reorg_epoch) {
+                            drop(guard);
+                            consumer.rollback();
+                            return Ok(StepOutcome::Idle);
+                        }
+                        guard.read_block_and_undo_with_meta(meta)
+                    };
+                    let (raw_block, raw_undo) = match read_result {
+                        Ok(data) => data,
+                        Err(crate::storage::ReadBlockError::Io(error)) => {
+                            return Err(IndexError::new(IndexErrorKind::Storage(error)));
+                        }
+                        Err(crate::storage::ReadBlockError::Corrupt) => {
+                            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+                        }
+                    };
+                    let mut slice = raw_block.as_slice();
+                    let Ok(block) = crate::block::Block::decode(&mut slice) else {
+                        return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+                    };
+                    if !slice.is_empty()
+                        || block.header.hash() != expected_hash
+                        || block.transactions.is_none()
+                    {
+                        return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+                    }
+                    consumer.on_connect(&ConnectedBlock {
+                        height: height_nz,
+                        block_hash: expected_hash,
+                        block: &block,
+                        raw_block: &raw_block,
+                        raw_undo: &raw_undo,
+                    })?;
+                    did_work = true;
                 }
-                consumer.on_connect(&ConnectedBlock {
-                    height: height_nz,
-                    block_hash: expected_hash,
-                    block: &block,
-                    raw_block: &raw_block,
-                    raw_undo: &raw_undo,
-                })?;
-                did_work = true;
             }
 
             if !did_work {
@@ -1787,6 +1832,20 @@ mod tests {
         let mut consumer = view.with_store(super::BlockFilterConsumer::open).unwrap();
         assert_eq!(super::IndexConsumer::name(&consumer), "blockfilter");
 
+        let second_sector = crate::storage::SECTOR_SIZE + 10;
+        shared
+            .disk()
+            .corrupt_bit(crate::storage::FileId::BlockMeta, second_sector, 0);
+        let error = super::step_consumer(&view, &mut consumer, 50).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "corrupt block metadata while reading heights 1..=49"
+        );
+        assert_eq!(consumer.effective_tip(), None);
+        shared
+            .disk()
+            .corrupt_bit(crate::storage::FileId::BlockMeta, second_sector, 0);
+
         assert_eq!(
             super::step_consumer(&view, &mut consumer, 50),
             Ok(super::StepOutcome::Advanced { height: 49 })
@@ -1980,6 +2039,10 @@ mod tests {
             crate::storage::FileId::FilterMeta,
             crate::storage::Operation::Write,
             &std::io::Error::new(std::io::ErrorKind::StorageFull, "full"),
+        );
+        assert!(super::IndexError::from(io_err).is_storage());
+        assert!(
+            !super::IndexError::new(super::IndexErrorKind::CorruptBlock { height: 1 }).is_storage()
         );
         for kind in [
             super::IndexErrorKind::NoStore,
@@ -3585,6 +3648,95 @@ mod tests {
             let recorded_threads = thread_ids.lock().unwrap().clone();
             assert!(!recorded_threads.is_empty());
             assert!(recorded_threads.iter().all(|id| *id != runtime_thread));
+        });
+    }
+
+    #[test]
+    fn index_runner_produces_identical_filters_to_step_consumer() {
+        use std::future::Future;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let mut prev = network.genesis();
+            let mut blocks = Vec::new();
+            for height in 1..=20 {
+                let cb = make_coinbase(
+                    height,
+                    height as u32,
+                    vec![crate::transaction::TxOut {
+                        value: 5_000_000_000,
+                        script_pubkey: vec![0x51, (height & 0xff) as u8],
+                    }],
+                );
+                let block = mine_block(prev, cb, Vec::new());
+                prev = block.header;
+                blocks.push(block);
+            }
+
+            let (mut sync_chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            connect_blocks_on_chain(&mut sync_chain, 1, &blocks);
+            let sync_view = sync_chain.view();
+            let mut sync_consumer = sync_view
+                .with_store(super::BlockFilterConsumer::open)
+                .unwrap();
+            for height in 0..=20 {
+                assert_eq!(
+                    super::step_consumer(&sync_view, &mut sync_consumer, 1),
+                    Ok(super::StepOutcome::Advanced { height })
+                );
+            }
+
+            let (mut async_chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            connect_blocks_on_chain(&mut async_chain, 1, &blocks);
+            let mut runner = super::IndexRunner::with_block_filter(async_chain.view()).unwrap();
+            let commits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let commits_ref = std::rc::Rc::clone(&commits);
+
+            let run_future = async move {
+                let _ = runner
+                    .run(|progress| {
+                        commits_ref
+                            .borrow_mut()
+                            .push((progress.name, progress.height));
+                        Ok(())
+                    })
+                    .await;
+            };
+            let driver = async {
+                loop {
+                    if !commits.borrow().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+
+            let mut run_pin = std::pin::pin!(run_future);
+            let mut driver_pin = std::pin::pin!(driver);
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                std::future::poll_fn(|context| {
+                    let _ = run_pin.as_mut().poll(context);
+                    if driver_pin.as_mut().poll(context).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                    std::task::Poll::Pending
+                }),
+            )
+            .await;
+            assert!(done.is_ok());
+            assert_eq!(commits.borrow().as_slice(), &[("blockfilter", 20)]);
+
+            for height in 0..=20 {
+                assert_eq!(
+                    async_chain.read_block_filter(height),
+                    sync_chain.read_block_filter(height)
+                );
+            }
         });
     }
 

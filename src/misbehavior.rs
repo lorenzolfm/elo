@@ -98,8 +98,7 @@ impl Violation {
             crate::addr_relay::AddrError::TooMany(_) => Some(Violation::OversizedAddrMessage),
             crate::addr_relay::AddrError::AddressLength { .. }
             | crate::addr_relay::AddrError::AddressTooLong(_)
-            | crate::addr_relay::AddrError::Payload(_)
-            | crate::addr_relay::AddrError::TrailingBytes(_) => None,
+            | crate::addr_relay::AddrError::Payload(_) => None,
         }
     }
 

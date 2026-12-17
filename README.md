@@ -103,12 +103,15 @@ others. Accepted addresses go into the address manager's New and Tried tables
 keyed by a random per-node secret key. With `--datadir`, elo persists the
 secret key and both tables in a checksummed file at
 `<path>/<network>/addrman.dat` every 15 min when modified and on a clean stop.
-A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo starts
-with an empty table and a new secret key and falls back to seeds. When a
-connection ends, elo logs the reason, waits and dials
-again. The first wait is 5 s. Each failed lookup, dial or handshake doubles
-the next wait, up to 60 s. A connection that completes the handshake sets the
-next wait back to 5 s. Each connection logs the `version` and the `tip` again. The
+A missing, torn, corrupt or too large `addrman.dat` is non-fatal: elo logs a
+`peer_cache` warning when a corrupt file is reset, starts with an empty table
+and a new secret key, and falls back to seeds. A failed periodic save of
+`addrman.dat` is also non-fatal: elo logs a `peer_cache` warning and retries on
+the next 15 min interval. If a periodic save fails during shutdown, elo
+still attempts the final write. When a connection ends, elo logs the reason,
+waits and dials again. The first wait is 5 s. Each failed lookup, dial or
+handshake doubles the next wait, up to 60 s. A connection that completes the
+handshake sets the next wait back to 5 s. Each connection logs the `version` and the `tip` again. The
 chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
@@ -124,17 +127,21 @@ process at a time. On start, elo checks every stored header, truncates any torn
 tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
 block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
-With `--rpc [<ip>:]<port>`, elo serves JSON-RPC (port alone binds
-`127.0.0.1:<port>`) and requires `--datadir` or `--rpc-cookie <path>`.
+For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
+`127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
+JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/[<network>/].cookie`.
+elo creates missing cookie directories with owner-only access and leaves
+existing directory permissions unchanged.
 `--assumevalid <hash|0>` skips script checks up to that block hash (default: the
 network checkpoint), or verifies all scripts when set to `0`. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--script-threads <count>` sets the script verification thread count, and
 `--asmap <path>` or `--no-asmap` overrides or disables the embedded ASMap. Value
-options accept both `--flag value` and `--flag=value`; `elo --help` lists all
-options.
+options accept both `--flag value` and `--flag=value`. For paths starting with
+`--` or a dash followed by an ASCII letter, use `--flag=value` (for example,
+`--datadir=-data`). Run `elo --help` for the full list of options.
 
 `--peer <host[:port]>` adds a manual peer (repeatable up to 8, exempt from the
 automatic slot and netgroup limits) alongside the 8 full outbound and 2
@@ -164,7 +171,8 @@ the addresses of the connected block-relay-only peers (up to 2) to
 next start, elo reads that file, deletes it, and dials those addresses first
 into the block-relay-only slots, before it looks up a seed. A connection to an
 anchor relays blocks only: no addresses. A missing, torn, corrupt or too large
-file gives no anchors and is not an error. A crash leaves no file, so elo does
+file gives no anchors. elo logs a `peer_cache` warning for a torn, corrupt or
+too large file. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
 
@@ -175,12 +183,12 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-or write of `addrman.dat` hits an I/O fault, or the read or delete of
-`anchors.dat` at a start or its write at a stop fails. elo also exits with 1
-when the peer that you name is on a different network (wrong magic), has a
-protocol version that is too old, or does not serve witness blocks: a new dial
-cannot change these. A seed peer with these faults gives a new dial. A bug
-panics: elo logs the panic and exits with 101. Bad usage exits with 2.
+of `addrman.dat` at a start or its write at a stop hits an I/O fault, or the
+read or delete of `anchors.dat` at a start or its write at a stop fails. elo
+also exits with 1 when the peer that you name is on a different network
+(wrong magic), has a protocol version that is too old, or does not serve
+witness blocks. A new dial cannot change these. A seed peer with these faults
+gives a new dial. A bug panics: elo logs the panic and exits with 101. Bad usage exits with 2.
 `-h`/`--help` and `-V`/`--version` print to stdout and exit with 0.
 
 ## Log
@@ -208,10 +216,12 @@ level=info event=stop signal=SIGTERM
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
+| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
