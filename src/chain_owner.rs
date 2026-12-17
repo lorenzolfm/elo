@@ -210,7 +210,7 @@ enum ChainCommand {
     StepIndexes {
         batch_max: usize,
         reply: tokio::sync::oneshot::Sender<
-            Result<Vec<(&'static str, usize)>, crate::index::IndexError>,
+            Result<Vec<crate::index::IndexProgress>, crate::index::IndexError>,
         >,
     },
     RestartIfBelow {
@@ -631,7 +631,8 @@ impl ChainHandle {
     pub(crate) async fn step_indexes(
         &self,
         batch_max: usize,
-    ) -> Result<Result<Vec<(&'static str, usize)>, crate::index::IndexError>, ChainCallError> {
+    ) -> Result<Result<Vec<crate::index::IndexProgress>, crate::index::IndexError>, ChainCallError>
+    {
         self.call(|reply| ChainCommand::StepIndexes { batch_max, reply })
             .await
     }
@@ -1047,11 +1048,19 @@ fn owner_loop(
                             batch_max,
                         ) {
                             Ok(crate::index::StepOutcome::Idle) => {}
-                            Ok(
-                                crate::index::StepOutcome::Advanced { height }
-                                | crate::index::StepOutcome::Rewound { height },
-                            ) => {
-                                commits.push((consumer.name(), height));
+                            Ok(crate::index::StepOutcome::Advanced { height }) => {
+                                commits.push(crate::index::IndexProgress {
+                                    name: consumer.name(),
+                                    height,
+                                    rewound: false,
+                                });
+                            }
+                            Ok(crate::index::StepOutcome::Rewound { height }) => {
+                                commits.push(crate::index::IndexProgress {
+                                    name: consumer.name(),
+                                    height,
+                                    rewound: true,
+                                });
                             }
                             Err(error) => {
                                 err = Some(error);
@@ -1908,8 +1917,8 @@ mod tests {
                 target: usize,
                 heights: &std::cell::RefCell<Vec<usize>>,
             ) {
-                let index_fut = runner.run(|_name, height| {
-                    heights.borrow_mut().push(height);
+                let index_fut = runner.run(|progress| {
+                    heights.borrow_mut().push(progress.height);
                     Ok::<(), std::io::Error>(())
                 });
                 let wait_fut = async {

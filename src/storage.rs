@@ -4871,6 +4871,8 @@ pub(crate) struct HeaderStore {
     staged: StagedBlocks,
     segment_sectors_max: u32,
     needs_recovery: bool,
+    commit_in_flight: bool,
+    reorg_epoch: u64,
 }
 
 pub(crate) enum V3MigrationOutcome {
@@ -5302,6 +5304,8 @@ fn finish_migration_to_v5(
         staged,
         segment_sectors_max,
         needs_recovery: false,
+        commit_in_flight: false,
+        reorg_epoch: 0,
     })
 }
 
@@ -5959,6 +5963,8 @@ impl HeaderStore {
                 staged,
                 segment_sectors_max,
                 needs_recovery: false,
+                commit_in_flight: false,
+                reorg_epoch: 0,
             };
             return Ok(OpenedStore::Ready {
                 store: Box::new(store),
@@ -6154,6 +6160,8 @@ impl HeaderStore {
             staged,
             segment_sectors_max,
             needs_recovery: false,
+            commit_in_flight: false,
+            reorg_epoch: 0,
         };
         Ok(OpenedStore::Ready {
             store: Box::new(store),
@@ -6563,6 +6571,7 @@ impl HeaderStore {
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
             self.staged.reset_to_cursor_truncating(new_blocks);
+            self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
         } else {
             self.discard_staged_blocks_to(fork_height.min(self.staged_blocks_height()));
         }
@@ -6759,10 +6768,26 @@ impl HeaderStore {
         Ok(())
     }
 
+    pub(crate) fn is_commit_in_flight(&self) -> bool {
+        self.commit_in_flight
+    }
+
+    pub(crate) fn set_commit_in_flight(&mut self, in_flight: bool) {
+        assert_ne!(self.commit_in_flight, in_flight);
+        self.commit_in_flight = in_flight;
+    }
+
+    pub(crate) fn reorg_epoch(&self) -> u64 {
+        self.reorg_epoch
+    }
+
     pub(crate) fn discard_staged_blocks_to(&mut self, target_height: usize) {
         let committed = self.blocks_height();
         assert!(target_height >= committed);
         assert!(target_height <= self.staged_blocks_height());
+        if target_height < self.staged_blocks_height() {
+            self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
+        }
         let keep = target_height - committed;
         self.staged.metas.truncate(keep);
         if let Some(last) = self.staged.metas.last() {
@@ -22156,6 +22181,55 @@ mod tests {
             super::Storage::file_bytes(store.storage(), super::FileId::TxposDir).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn discard_staged_blocks_to_increments_reorg_epoch_only_when_shrinking() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(4);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared), network, 2).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+
+        let (b1, u1) = (synthetic_payload(1, 300), synthetic_payload(51, 90));
+        let (b2, u2) = (synthetic_payload(2, 300), synthetic_payload(52, 90));
+        store
+            .stage_blocks(&[
+                super::BlockRecord {
+                    raw_block: &b1,
+                    raw_undo: &u1,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+                super::BlockRecord {
+                    raw_block: &b2,
+                    raw_undo: &u2,
+                    tx_count: 1,
+                    out_count: 1,
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.staged_blocks_height(), 2);
+
+        let epoch0 = store.reorg_epoch();
+        store.discard_staged_blocks_to(2);
+        assert_eq!(store.reorg_epoch(), epoch0);
+        assert_eq!(store.staged_blocks_height(), 2);
+
+        store.discard_staged_blocks_to(1);
+        assert_eq!(store.reorg_epoch(), epoch0.wrapping_add(1));
+        assert_eq!(store.staged_blocks_height(), 1);
     }
 
     #[test]
