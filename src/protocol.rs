@@ -12,28 +12,39 @@ const INV_TYPE_BLOCK: u32 = 2;
 
 const INV_TYPE_WITNESS_BLOCK: u32 = 0x4000_0002;
 
+#[cfg(test)]
 pub(crate) const INV_TYPE_UTREEXO_FLAG: u32 = 1 << 24;
 
+#[cfg(test)]
 pub(crate) const INV_TYPE_UTREEXO_BLOCK: u32 = 0x0100_0002;
 
+#[cfg(any(test, fuzzing))]
 pub(crate) const GETUPROOF_MASK_TARGETS: u8 = 0x01;
 
+#[cfg(any(test, fuzzing))]
 pub(crate) const GETUPROOF_MASK_PROOF_HASHES: u8 = 0x02;
 
+#[cfg(any(test, fuzzing))]
 pub(crate) const GETUPROOF_MASK_LEAF_DATA: u8 = 0x04;
 
+#[cfg(test)]
 pub(crate) const GETUPROOF_MASK_ALL: u8 = 0x07;
 
+#[cfg(any(test, fuzzing))]
 pub(crate) const PROOF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_HASHES_MAX.div_ceil(8);
 
+#[cfg(any(test, fuzzing))]
 pub(crate) const LEAF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_TARGETS_MAX.div_ceil(8);
 
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
+#[cfg(test)]
 const _: () = assert!(INV_TYPE_UTREEXO_BLOCK == INV_TYPE_BLOCK | INV_TYPE_UTREEXO_FLAG);
+#[cfg(test)]
 const _: () = assert!(
     GETUPROOF_MASK_ALL
         == GETUPROOF_MASK_TARGETS | GETUPROOF_MASK_PROOF_HASHES | GETUPROOF_MASK_LEAF_DATA
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     32 + 1 + 5 + PROOF_BITMAP_BYTES_MAX + 5 + LEAF_BITMAP_BYTES_MAX
         <= crate::transport::PAYLOAD_LENGTH_MAX as usize
@@ -124,6 +135,7 @@ impl MessageType {
         &self.0
     }
 
+    #[cfg(test)]
     pub(crate) const fn const_eq(self, other: Self) -> bool {
         let mut index = 0;
         while index < MESSAGE_TYPE_SIZE {
@@ -145,21 +157,9 @@ impl ServiceFlags {
     pub(crate) const WITNESS: Self = Self(1 << 3);
     pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
     pub(crate) const P2P_V2: Self = Self(1 << 11);
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge handshake in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) const UTREEXO: Self = Self(1 << 12);
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge handshake in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) const UTREEXO_ARCHIVE: Self = Self(1 << 13);
     pub(crate) const ALL_BITS: Self = Self(u64::MAX);
 
@@ -172,24 +172,12 @@ impl ServiceFlags {
         self.0 & required.0 == required.0
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to utreexo client in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) const fn is_all_bits(self) -> bool {
         self.0 == Self::ALL_BITS.0
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to utreexo client in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) const fn is_plausible_utreexo(self) -> bool {
         !self.is_all_bits() && self.has(Self::UTREEXO)
     }
@@ -569,13 +557,7 @@ impl std::fmt::Display for InvError {
 
 impl std::error::Error for InvError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotFoundError {
     Payload(crate::serialize::Error),
@@ -583,6 +565,7 @@ pub(crate) enum NotFoundError {
     TrailingBytes(usize),
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for NotFoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -597,41 +580,25 @@ impl std::fmt::Display for NotFoundError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for NotFoundError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InvItem {
     pub(crate) inv_type: u32,
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NotFound {
     items: Vec<InvItem>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl NotFound {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
         Self {
             items: vec![InvItem {
@@ -641,24 +608,11 @@ impl NotFound {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn items(&self) -> &[InvItem] {
         &self.items
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, NotFoundError> {
         let count = crate::serialize::read_compact_size(input).map_err(NotFoundError::Payload)?;
         if crate::p2p_bounds::check_inv_count(count).is_err() {
@@ -675,13 +629,6 @@ impl NotFound {
         Ok(Self { items })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, NotFoundError> {
         let mut input = bytes;
         let not_found = Self::decode(&mut input)?;
@@ -692,6 +639,7 @@ impl NotFound {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl Encode for NotFound {
     fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.items.len() <= INV_COUNT_MAX);
@@ -707,26 +655,14 @@ impl Encode for NotFound {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn bitmap_bit_set(bitmap: &[u8], index: usize) -> bool {
     bitmap
         .get(index / 8)
         .is_some_and(|&byte| (byte & (1u8 << (index % 8))) != 0)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 const BITMAP_BITS_MAX: usize =
     if crate::utreexo::PROOF_HASHES_MAX > crate::utreexo::PROOF_TARGETS_MAX {
         crate::utreexo::PROOF_HASHES_MAX
@@ -734,13 +670,7 @@ const BITMAP_BITS_MAX: usize =
         crate::utreexo::PROOF_TARGETS_MAX
     };
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 pub(crate) fn bitmap_from_range(start: usize, end: usize) -> Vec<u8> {
     assert!(start <= end);
     assert!(end <= BITMAP_BITS_MAX);
@@ -757,23 +687,11 @@ pub(crate) fn bitmap_from_range(start: usize, end: usize) -> Vec<u8> {
     bitmap
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompactScriptBytes(Vec<u8>);
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 impl CompactScriptBytes {
     pub(crate) fn new(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
         if script.len() > crate::script::SCRIPT_SIZE_MAX {
@@ -791,13 +709,7 @@ impl CompactScriptBytes {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompactScriptPubKey {
     Other(CompactScriptBytes),
@@ -807,21 +719,8 @@ pub(crate) enum CompactScriptPubKey {
     WitnessV0ScriptHash,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 impl CompactScriptPubKey {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn other(script: Vec<u8>) -> Result<Self, UtreexoProofError> {
         CompactScriptBytes::new(script).map(Self::Other)
     }
@@ -887,13 +786,7 @@ impl CompactScriptPubKey {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompactLeafData {
     header_code: u32,
@@ -901,14 +794,8 @@ pub(crate) struct CompactLeafData {
     script_pubkey: CompactScriptPubKey,
 }
 
+#[cfg(any(test, fuzzing))]
 impl CompactLeafData {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn new(
         height: u32,
         is_coinbase: bool,
@@ -923,68 +810,30 @@ impl CompactLeafData {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn height(&self) -> u32 {
         self.header_code >> 1
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn is_coinbase(&self) -> bool {
         (self.header_code & 1) != 0
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn amount(&self) -> crate::transaction::Amount {
         self.amount
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn script_pubkey(&self) -> &CompactScriptPubKey {
         &self.script_pubkey
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn encoded_size(&self) -> usize {
         size_of::<u32>() + size_of::<i64>() + self.script_pubkey.encoded_size()
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
         self.header_code.encode(out);
@@ -993,13 +842,6 @@ impl CompactLeafData {
         assert_eq!(out.len() - start, self.encoded_size());
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
         let header_code = u32::decode(input).map_err(UtreexoProofError::Payload)?;
         let raw_amount = i64::decode(input).map_err(UtreexoProofError::Payload)?;
@@ -1014,13 +856,7 @@ impl CompactLeafData {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GetUtreexoProofError {
     Payload(crate::serialize::Error),
@@ -1029,6 +865,7 @@ pub(crate) enum GetUtreexoProofError {
     TrailingBytes(usize),
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for GetUtreexoProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1046,15 +883,10 @@ impl std::fmt::Display for GetUtreexoProofError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for GetUtreexoProofError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GetUtreexoProof {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -1063,14 +895,9 @@ pub(crate) struct GetUtreexoProof {
     leaf_bitmap: Vec<u8>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl GetUtreexoProof {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn all(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
         Self {
             block_hash,
@@ -1080,13 +907,6 @@ impl GetUtreexoProof {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn partial(
         block_hash: bitcoin_hashes::sha256d::Hash,
         request_mask: u8,
@@ -1113,112 +933,43 @@ impl GetUtreexoProof {
         })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.block_hash
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn request_mask(&self) -> u8 {
         self.request_mask
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn requests_targets(&self) -> bool {
         (self.request_mask & GETUPROOF_MASK_TARGETS) != 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn requests_all_proof_hashes(&self) -> bool {
         (self.request_mask & GETUPROOF_MASK_PROOF_HASHES) != 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn requests_all_leaf_data(&self) -> bool {
         (self.request_mask & GETUPROOF_MASK_LEAF_DATA) != 0
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn proof_bitmap(&self) -> &[u8] {
         &self.proof_bitmap
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn leaf_bitmap(&self) -> &[u8] {
         &self.leaf_bitmap
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn is_proof_hash_requested(&self, index: usize) -> bool {
         self.requests_all_proof_hashes() || bitmap_bit_set(&self.proof_bitmap, index)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn is_leaf_data_requested(&self, index: usize) -> bool {
         self.requests_all_leaf_data() || bitmap_bit_set(&self.leaf_bitmap, index)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.proof_bitmap.len() <= PROOF_BITMAP_BYTES_MAX);
         assert!(self.leaf_bitmap.len() <= LEAF_BITMAP_BYTES_MAX);
@@ -1228,13 +979,6 @@ impl GetUtreexoProof {
         crate::serialize::write_string(out, &self.leaf_bitmap);
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let len = 32
             + 1
@@ -1248,13 +992,6 @@ impl GetUtreexoProof {
         out
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, GetUtreexoProofError> {
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetUtreexoProofError::Payload)?;
@@ -1273,13 +1010,6 @@ impl GetUtreexoProof {
         })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, GetUtreexoProofError> {
         let mut input = bytes;
         let request = Self::decode(&mut input)?;
@@ -1290,13 +1020,7 @@ impl GetUtreexoProof {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 fn read_limited_bitmap(
     input: &mut &[u8],
     max: usize,
@@ -1318,13 +1042,7 @@ fn read_limited_bitmap(
     Ok(bytes.to_vec())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UtreexoProofError {
     Payload(crate::serialize::Error),
@@ -1338,6 +1056,7 @@ pub(crate) enum UtreexoProofError {
     TrailingBytes(usize),
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for UtreexoProofError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1370,15 +1089,10 @@ impl std::fmt::Display for UtreexoProofError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for UtreexoProofError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UtreexoProofMessage {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -1387,14 +1101,8 @@ pub(crate) struct UtreexoProofMessage {
     leaf_data: Vec<CompactLeafData>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl UtreexoProofMessage {
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn new(
         block_hash: bitcoin_hashes::sha256d::Hash,
         proof_hashes: Vec<crate::utreexo::Hash>,
@@ -1433,57 +1141,22 @@ impl UtreexoProofMessage {
         })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.block_hash
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn proof_hashes(&self) -> &[crate::utreexo::Hash] {
         &self.proof_hashes
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn targets(&self) -> &[u64] {
         &self.targets
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn leaf_data(&self) -> &[CompactLeafData] {
         &self.leaf_data
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn encoded_size(&self) -> usize {
         assert!(self.proof_hashes.len() <= crate::utreexo::PROOF_HASHES_MAX);
         assert!(self.targets.len() <= crate::utreexo::PROOF_TARGETS_MAX);
@@ -1506,13 +1179,6 @@ impl UtreexoProofMessage {
             + leaves_bytes
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.proof_hashes.len() <= crate::utreexo::PROOF_HASHES_MAX);
         assert!(self.targets.len() <= crate::utreexo::PROOF_TARGETS_MAX);
@@ -1534,13 +1200,6 @@ impl UtreexoProofMessage {
         assert_eq!(out.len() - start, self.encoded_size());
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let size = self.encoded_size();
         let mut out = Vec::with_capacity(size);
@@ -1549,13 +1208,6 @@ impl UtreexoProofMessage {
         out
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, UtreexoProofError> {
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(UtreexoProofError::Payload)?;
@@ -1613,13 +1265,6 @@ impl UtreexoProofMessage {
         })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, UtreexoProofError> {
         let mut input = bytes;
         let proof = Self::decode(&mut input)?;

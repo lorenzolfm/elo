@@ -1,3 +1,5 @@
+mod rpc_auth;
+
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -255,6 +257,10 @@ fn v2_connection_to_bitcoind_uses_bip324_and_matches_session_id() {
         "{elo_session_id}"
     );
     assert_eq!(string_field(&core_peers, "session_id"), elo_session_id);
+    assert!(elo.events("v2_fallback").is_empty());
+    let versions = elo.events("version");
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].ends_with(&format!(" transport=v2 session_id={elo_session_id}")));
 }
 
 #[test]
@@ -267,6 +273,17 @@ fn v2_falls_back_to_v1_against_v1_only_bitcoind() {
     elo.tip_at(bitcoind.peer, 1, block_1);
     assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
 
+    assert_eq!(
+        elo.events("v2_fallback"),
+        [format!(
+            "level=warn event=v2_fallback peer={}",
+            bitcoind.peer
+        )]
+    );
+    let versions = elo.events("version");
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].ends_with(" transport=v1"));
+
     let peer_info = bitcoind.cli(&["getpeerinfo"]);
     assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v1");
 }
@@ -277,6 +294,11 @@ fn v1_flag_forces_v1_against_v2_bitcoind() {
     let elo = Elo::start_with(&["--v1", "--peer", &bitcoind.peer.to_string(), "regtest"]);
     elo.event("tip", SYNC_TIMEOUT);
     assert!(elo.events("end").is_empty(), "{:?}", elo.events("end"));
+
+    assert!(elo.events("v2_fallback").is_empty());
+    let versions = elo.events("version");
+    assert_eq!(versions.len(), 1);
+    assert!(versions[0].ends_with(" transport=v1"));
 
     let peer_info = bitcoind.cli(&["getpeerinfo"]);
     assert_eq!(string_field(&peer_info, "transport_protocol_type"), "v1");
@@ -2377,12 +2399,10 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let _ = elo.tip_at(bitcoind.peer, 105, &stale_105_hash);
         let _ = elo.index_at("txpos", 105);
         let _ = elo.index_at("txid", 105);
-        for name in ["txpos_meta", "txid_meta", "txid_grid"] {
-            assert!(
-                datadir.0.join("regtest").join(name).exists(),
-                "missing {name} file when --txindex is enabled"
-            );
-        }
+        assert!(
+            datadir.0.join("regtest").join("txpos_meta").exists(),
+            "missing txpos_meta file when --txindex is enabled"
+        );
 
         bitcoind.cli(&["invalidateblock", &stale_104_hash]);
         let replacement_spend =
@@ -2401,6 +2421,12 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         let _ = elo.index_at("txid", 106);
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
+        for name in ["txpos_meta", "txid_meta", "txid_grid"] {
+            assert!(
+                datadir.0.join("regtest").join(name).exists(),
+                "missing {name} file when --txindex is enabled"
+            );
+        }
     }
 
     let now = std::time::SystemTime::now()
@@ -2489,34 +2515,10 @@ fn display_hex_to_bytes(hex: &str) -> [u8; 32] {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = usize::from(chunk[0]);
-        let b1 = usize::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = usize::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(TABLE[(triple >> 18) & 0x3f]));
-        out.push(char::from(TABLE[(triple >> 12) & 0x3f]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[(triple >> 6) & 0x3f])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[triple & 0x3f])
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 fn rpc_batch(bitcoind: &Bitcoind, method: &str, hex_items: &[String]) {
     let cookie =
         std::fs::read_to_string(bitcoind.datadir.0.join("regtest").join(".cookie")).unwrap();
-    let auth = base64_encode(cookie.trim().as_bytes());
+    let auth = rpc_auth::base64_encode(cookie.trim().as_bytes());
     let mut body = String::from("[");
     for (index, item) in hex_items.iter().enumerate() {
         if index > 0 {
@@ -3251,7 +3253,10 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert!(elo_cli(&["help", "getblock"]).starts_with("getblock \"blockhash\" ( verbosity )\n\n"));
     assert_eq!(
         elo_cli(&["help", "unknown_rpc"]),
-        bitcoind.cli(&["help", "unknown_rpc"])
+        format!(
+            "{}Run 'help' to list all commands.\n",
+            bitcoind.cli(&["help", "unknown_rpc"])
+        )
     );
 
     bitcoind.cli(&["-named", "disconnectnode", "nodeid=0"]);

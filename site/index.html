@@ -29,6 +29,7 @@
         <a class="brand" href="#top">
           <img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">
           <span class="brand-name">elo</span>
+          <span class="sr-only">home</span>
         </a>
         <span class="brand-tag">bitcoin daemon</span>
       </div>
@@ -69,7 +70,7 @@
             </div>
             <div class="fact">
               <dt>Fuzz targets</dt>
-              <dd>20</dd>
+              <dd>21</dd>
             </div>
             <div class="fact">
               <dt>Networks</dt>
@@ -87,7 +88,7 @@
           <figure class="pipeline-figure">
             <svg class="pipeline-svg" viewBox="0 0 540 124" role="img" aria-labelledby="pipeline-title pipeline-desc">
               <title id="pipeline-title">elo sync and validation pipeline</title>
-              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 34 Prometheus metrics.</desc>
+              <desc id="pipeline-desc">DNS seeds resolve peers to a BIP324 v2 handshake with v1 fallback, followed by two-pass low-work header presync, witness block and script validation, and mirrored A/B disk persistence with 14 JSON-RPC methods and 37 Prometheus metrics.</desc>
               <line x1="88" y1="42" x2="132" y2="42" class="pipe-line"/>
               <line x1="216" y1="42" x2="260" y2="42" class="pipe-line"/>
               <line x1="344" y1="42" x2="388" y2="42" class="pipe-line"/>
@@ -121,7 +122,7 @@
               </g>
               <g class="pipe-pill">
                 <rect x="184" y="86" width="166" height="28" rx="5"/>
-                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (34 metrics)</text>
+                <text x="267" y="104" text-anchor="middle" class="pipe-sub">GET /metrics (37 metrics)</text>
               </g>
               <g class="pipe-pill">
                 <rect x="362" y="86" width="170" height="28" rx="5"/>
@@ -130,15 +131,15 @@
             </svg>
           </figure>
 
-          <div class="log-sample" aria-label="Example stdout logfmt output from regtest">
-            <div class="log-header">stdout &middot; logfmt</div>
+          <figure class="log-sample" aria-label="Example stdout logfmt output from regtest">
+            <figcaption class="log-header">stdout &middot; logfmt</figcaption>
             <ul class="log-lines">
               <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">version</span> <span class="k">peer</span>=127.0.0.1:18444 <span class="k">version</span>=70016 <span class="k">services</span>=0000000000000c09 <span class="k">user_agent</span>=/Satoshi:31.1.0/ <span class="k">start_height</span>=0 <span class="k">relay</span>=true</li>
               <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">tip</span> <span class="k">peer</span>=127.0.0.1:18444 <span class="k">height</span>=0 <span class="k">hash</span>=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 <span class="k">work</span>=0000000000000000000000000000000000000000000000000000000000000002</li>
               <li><span class="k">level</span>=warn <span class="k">event</span>=<span class="ev">end</span> <span class="k">destination</span>=127.0.0.1:18444 <span class="k">reason</span>="the peer closed the connection" <span class="k">wait_ms</span>=5000</li>
               <li><span class="k">level</span>=info <span class="k">event</span>=<span class="ev">stop</span> <span class="k">signal</span>=SIGTERM</li>
             </ul>
-          </div>
+          </figure>
         </aside>
       </div>
     </section>
@@ -185,7 +186,7 @@
           <article class="card">
             <h3>Logfmt stdout &amp; Prometheus metrics</h3>
             <p>
-              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 34 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins, Coin Forest flushes and compactions, peer diversity, misbehavior, address relay, and per-command P2P traffic.
+              Writes one bounded <code>logfmt</code> line per event to stdout (capped at 16 KiB regardless of peer input) and optionally serves 37 Prometheus metrics at <code>GET /metrics</code> covering header heights, presync and redownload progress, connected blocks, UTXO coins, Coin Forest flushes and compactions, peer diversity, misbehavior, address relay, and per-command P2P traffic.
             </p>
           </article>
 
@@ -235,7 +236,7 @@
             <div class="principle-body">
               <h3>Fuzzed, mutated, and SIGKILL-tested</h3>
               <p>
-                20 libFuzzer targets (<code>frame</code>, <code>compact_size</code>, <code>headers</code>, <code>version</code>, <code>block</code>, <code>machines</code>, <code>utxo</code>, <code>grid</code>, <code>blockfilter</code>, <code>bip324</code>, <code>utxo_forest</code>, <code>swiftsync</code>, <code>utreexo</code>, <code>utreexo_forest</code>, <code>rpc</code>, <code>storage</code>, <code>v2_frame</code>, <code>asmap</code>, <code>addr</code>, <code>simulator</code>) replay committed corpora on every CI run. PR diffs face <code>cargo-mutants</code>, and crash tests kill <code>elo</code> with <code>SIGKILL</code> mid-sync against <code>bitcoind</code>.
+                21 libFuzzer targets (<code>frame</code>, <code>compact_size</code>, <code>headers</code>, <code>version</code>, <code>block</code>, <code>machines</code>, <code>utxo</code>, <code>grid</code>, <code>blockfilter</code>, <code>bip324</code>, <code>utxo_forest</code>, <code>swiftsync</code>, <code>utreexo</code>, <code>utreexo_forest</code>, <code>rpc</code>, <code>storage</code>, <code>v2_frame</code>, <code>asmap</code>, <code>addr</code>, <code>simulator</code>, <code>config_toml</code>) replay committed corpora on every CI run. PR diffs face <code>cargo-mutants</code>, and crash tests kill <code>elo</code> with <code>SIGKILL</code> mid-sync against <code>bitcoind</code>.
               </p>
             </div>
           </article>
@@ -275,7 +276,7 @@
               <li>Parallel block download across peers (16 in flight per peer), parallel script validation (legacy, P2SH, SegWit v0, Taproot) with <code>--assumevalid</code> and <code>--script-threads</code></li>
               <li>Crash-safe <code>--datadir</code> storage: headers, raw blocks, undo, mirrored A/B superblock, persistent UTXO Coin Forest (<code>--nursery-bytes</code>), optional BIP158 compact block filters (<code>--blockfilterindex</code>), and optional transaction indexes (<code>--txindex</code>)</li>
               <li>Embedded or custom ASMap (<code>--asmap</code> / <code>--no-asmap</code>) for network-group bucketing</li>
-              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 34 Prometheus metrics</li>
+              <li>Cookie-auth JSON-RPC (14 blockchain, control, and network methods), logfmt stdout, and 37 Prometheus metrics</li>
               <li>GHCR images for <code>elo</code> and <code>elo-fuzz</code>, tested against regtest <code>bitcoind</code></li>
             </ul>
           </article>
@@ -327,11 +328,11 @@
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">1</span>
-              <h3>Build &amp; run all CI gates</h3>
+              <h3 id="step-1-heading">Build &amp; run all CI gates</h3>
             </div>
             <p class="step-desc">Clone the repository, build <code>./result/bin/elo</code>, or run clippy, tests, formatting, comment lint, and fuzz corpus replay.</p>
             <div class="code-wrap" data-copy-label="Build and run all CI gates">
-              <pre tabindex="0" role="region" aria-label="Build and run all CI gates commands"><code>git clone https://github.com/lorenzolfm/elo.git
+              <pre tabindex="0" role="region" aria-labelledby="step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
 cd elo
 nix build
 nix flake check</code></pre>
@@ -341,20 +342,20 @@ nix flake check</code></pre>
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">2</span>
-              <h3>Run the daemon</h3>
+              <h3 id="step-2-heading">Run the daemon</h3>
             </div>
             <p class="step-desc">Sync from a network&rsquo;s DNS seeds with persistent storage and Prometheus metrics, or point at a local regtest peer with JSON-RPC enabled.</p>
             <div class="code-stack">
               <div class="code-group">
-                <p class="code-label">Signet</p>
+                <p class="code-label" id="step-2-signet-label">Signet</p>
                 <div class="code-wrap" data-copy-label="Run the daemon (signet)">
-                  <pre tabindex="0" role="region" aria-label="Run the daemon on signet command"><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet</code></pre>
+                  <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-signet-label"><code>./result/bin/elo --datadir ./data --metrics 127.0.0.1:9332 signet</code></pre>
                 </div>
               </div>
               <div class="code-group">
-                <p class="code-label">Regtest</p>
+                <p class="code-label" id="step-2-regtest-label">Regtest</p>
                 <div class="code-wrap" data-copy-label="Run the daemon (regtest)">
-                  <pre tabindex="0" role="region" aria-label="Run the daemon on regtest command"><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 --connect 127.0.0.1:18444 regtest</code></pre>
+                  <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-regtest-label"><code>./result/bin/elo --datadir ./data --rpc 127.0.0.1:18443 --connect 127.0.0.1:18444 regtest</code></pre>
                 </div>
               </div>
             </div>
@@ -363,11 +364,11 @@ nix flake check</code></pre>
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">3</span>
-              <h3>Or run the hardened image</h3>
+              <h3 id="step-3-heading">Or run the hardened image</h3>
             </div>
             <p class="step-desc">Build and load the rootless OCI image (UID <code>65534</code>) or pull <code>ghcr.io/lorenzolfm/elo:main</code>.</p>
             <div class="code-wrap" data-copy-label="Run the hardened image">
-              <pre tabindex="0" role="region" aria-label="Run the hardened container image commands"><code>nix build .#elo-image &amp;&amp; docker load --input result
+              <pre tabindex="0" role="region" aria-labelledby="step-3-heading"><code>nix build .#elo-image &amp;&amp; docker load --input result
 docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 127.0.0.1 regtest</code></pre>
             </div>
           </article>
@@ -375,20 +376,20 @@ docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 12
           <article class="step-card">
             <div class="step-head">
               <span class="step-num">4</span>
-              <h3>Verify reproducibility</h3>
+              <h3 id="step-4-heading">Verify reproducibility</h3>
             </div>
             <p class="step-desc">Rebuild the package and its compiled dependencies and fail if the output bytes differ.</p>
             <div class="code-wrap" data-copy-label="Verify reproducibility">
-              <pre tabindex="0" role="region" aria-label="Verify reproducibility commands"><code>nix build .#elo .#elo.cargoArtifacts
+              <pre tabindex="0" role="region" aria-labelledby="step-4-heading"><code>nix build .#elo .#elo.cargoArtifacts
 nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
             </div>
           </article>
         </div>
 
         <div class="usage-box">
-          <h3>CLI synopsis</h3>
+          <h3 id="usage-heading">CLI synopsis</h3>
           <div class="code-wrap" data-copy-label="CLI synopsis">
-            <pre tabindex="0" role="region" aria-label="CLI synopsis"><code>elo [--datadir &lt;path&gt;] [--blockfilterindex] [--txindex] [--nursery-bytes &lt;bytes&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid &lt;hash|0&gt;] [--v1] [--script-threads &lt;count&gt;] [--asmap &lt;path&gt; | --no-asmap] [--peer &lt;host[:port]&gt; | --connect &lt;host[:port]&gt;] &lt;mainnet|testnet4|signet|regtest&gt;</code></pre>
+            <pre tabindex="0" role="region" aria-labelledby="usage-heading"><code>elo [--conf &lt;path&gt;] [--datadir &lt;path&gt;] [--blockfilterindex] [--txindex] [--nursery-bytes &lt;bytes&gt;] [--metrics [&lt;ip&gt;:]&lt;port&gt;] [--rpc [&lt;ip&gt;:]&lt;port&gt;] [--rpc-cookie &lt;path&gt;] [--assumevalid &lt;hash|0&gt;] [--v1] [--script-threads &lt;count&gt;] [--asmap &lt;path&gt; | --no-asmap] [--peer &lt;host[:port]&gt; | --connect &lt;host[:port]&gt;] &lt;mainnet|testnet4|signet|regtest&gt;</code></pre>
           </div>
           <p class="usage-note">
             IPv6 peers use brackets such as <code>[::1]:8333</code>. <code>regtest</code> has no DNS seeds so it requires <code>--peer</code> or <code>--connect</code>; <code>--rpc</code> requires <code>--datadir</code> or <code>--rpc-cookie</code>; <code>--blockfilterindex</code>, <code>--txindex</code>, and <code>--nursery-bytes</code> require <code>--datadir</code>. Run <code>elo --help</code> or <code>elo --version</code> for full usage and version details.

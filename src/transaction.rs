@@ -1225,6 +1225,7 @@ impl Transaction {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn inputs(&self) -> &[TxIn] {
         self.inputs_slice()
     }
