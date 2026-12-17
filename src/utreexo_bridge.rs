@@ -1,13 +1,8 @@
+#[cfg(test)]
 use crate::serialize::{Decode, Encode};
+#[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeError {
     LeafCountMismatch { targets: usize, leaves: usize },
@@ -41,13 +36,6 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BlockProof {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -56,13 +44,6 @@ pub(crate) struct BlockProof {
     leaf_data: Vec<crate::protocol::CompactLeafData>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 impl BlockProof {
     pub(crate) fn new(
         block_hash: bitcoin_hashes::sha256d::Hash,
@@ -174,6 +155,7 @@ impl BlockProof {
             + leaves_bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn full_encoded_size(&self) -> usize {
         self.selected_encoded_size(&crate::protocol::GetUtreexoProof::all(self.block_hash))
     }
@@ -250,24 +232,12 @@ impl BlockProof {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 pub(crate) trait ProofLookup {
     fn lookup_proof(&self, block_hash: &bitcoin_hashes::sha256d::Hash) -> Option<&BlockProof>;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProofStore {
     bridge_tip: Option<u32>,
@@ -276,13 +246,7 @@ pub(crate) struct ProofStore {
     by_height: std::collections::BTreeMap<u32, BlockProof>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 impl ProofStore {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -350,6 +314,7 @@ impl ProofStore {
     }
 }
 
+#[cfg(test)]
 impl ProofLookup for ProofStore {
     fn lookup_proof(&self, block_hash: &bitcoin_hashes::sha256d::Hash) -> Option<&BlockProof> {
         assert_eq!(self.by_hash.len(), self.by_height.len());
@@ -368,26 +333,14 @@ impl ProofLookup for ProofStore {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BridgeReply {
     Proof(crate::protocol::UtreexoProofMessage),
     NotFound(crate::protocol::NotFound),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 impl BridgeReply {
     pub(crate) fn msg_type(&self) -> crate::protocol::MessageType {
         match self {
@@ -408,13 +361,7 @@ impl BridgeReply {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 pub(crate) fn serve_getuproof(
     store: &impl ProofLookup,
     wire: crate::transport::WireVersion,
@@ -427,13 +374,7 @@ pub(crate) fn serve_getuproof(
     )
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 pub(crate) fn serve_getuproof_with_limit(
     store: &impl ProofLookup,
     max_payload_len: usize,
@@ -457,13 +398,7 @@ pub(crate) fn serve_getuproof_with_limit(
     BridgeReply::Proof(reply)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum ConnectionError {
     Io(std::io::Error),
@@ -472,6 +407,7 @@ pub(crate) enum ConnectionError {
     GetUtreexoProof(crate::protocol::GetUtreexoProofError),
 }
 
+#[cfg(test)]
 impl std::fmt::Display for ConnectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -483,15 +419,10 @@ impl std::fmt::Display for ConnectionError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for ConnectionError {}
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 pub(crate) fn handle_bridge_message(
     store: &impl ProofLookup,
     wire: crate::transport::WireVersion,
@@ -504,6 +435,7 @@ pub(crate) fn handle_bridge_message(
     )
 }
 
+#[cfg(test)]
 fn handle_bridge_message_with_limit(
     store: &impl ProofLookup,
     uproof_payload_len_max: usize,
@@ -537,13 +469,7 @@ fn handle_bridge_message_with_limit(
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 async fn read_bridge_message<S>(
     framing: &mut crate::transport::PeerFraming,
     stream: &mut S,
@@ -564,13 +490,7 @@ where
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 pub(crate) async fn serve_connection<S>(
     mut stream: S,
     mut framing: crate::transport::PeerFraming,
@@ -595,13 +515,6 @@ where
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AssemblyError {
     BlockHashMismatch,
@@ -664,13 +577,6 @@ impl std::fmt::Display for AssemblyError {
 
 impl std::error::Error for AssemblyError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 #[derive(Clone, Debug)]
 pub(crate) struct PartialProofAssembler {
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -679,13 +585,6 @@ pub(crate) struct PartialProofAssembler {
     leaf_data: Vec<Option<crate::protocol::CompactLeafData>>,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
 impl PartialProofAssembler {
     pub(crate) fn new(
         block_hash: bitcoin_hashes::sha256d::Hash,

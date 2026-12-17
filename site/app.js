@@ -2,6 +2,7 @@
   "use strict";
 
   const CODE_BLOCKS_MAX = 32;
+  const ARIA_LABEL_IDS_MAX = 4;
   const COPY_RESET_DELAY_MS = 1800;
 
   const COPY_STATE = Object.freeze({
@@ -16,6 +17,13 @@
     copying: "Copy",
     copied: "Copied",
     failed: "Failed",
+  });
+
+  const COPY_CONTEXT_PREFIX = Object.freeze({
+    idle: " ",
+    copying: " ",
+    copied: " ",
+    failed: " to copy ",
   });
 
   const COPY_TRANSITIONS = Object.freeze({
@@ -70,6 +78,32 @@
     const trimmed_label = explicit_label.trim();
     assert(trimmed_label.length > 0, "data-copy-label must be non-empty");
     return trimmed_label;
+  }
+
+  function region_label_text(pre_element) {
+    assert(pre_element !== null, "code-wrap missing pre element");
+    assert(pre_element.getAttribute("tabindex") === "0", "code pre must be keyboard focusable");
+    assert(pre_element.getAttribute("role") === "region", "code pre must have role=region");
+
+    const labelledby = pre_element.getAttribute("aria-labelledby");
+    assert(labelledby !== null, "code pre missing aria-labelledby");
+    const label_ids = labelledby.trim().split(/\s+/).filter((token) => token.length > 0);
+    assert(label_ids.length > 0, "code pre aria-labelledby must be non-empty");
+    assert(label_ids.length <= ARIA_LABEL_IDS_MAX, "code pre aria-labelledby exceeds bound");
+
+    const parts = [];
+    for (let id_index = 0; id_index < label_ids.length; id_index += 1) {
+      const label_id = label_ids[id_index];
+      const target = document.getElementById(label_id);
+      assert(target !== null, `missing aria-labelledby target: ${label_id}`);
+      const target_text = target.textContent.trim();
+      assert(target_text.length > 0, `empty aria-labelledby target: ${label_id}`);
+      parts.push(target_text);
+    }
+
+    const resolved = parts.join(" ");
+    assert(resolved.length > 0, "code pre region label must be non-empty");
+    return resolved;
   }
 
   function copy_with_textarea(text) {
@@ -129,10 +163,25 @@
 
   function transition_copy_state(controller, next_state) {
     assert(Object.hasOwn(COPY_LABEL, next_state), "unknown copy state");
+    assert(Object.hasOwn(COPY_CONTEXT_PREFIX, next_state), "unknown copy context state");
     assert(
       COPY_TRANSITIONS[controller.state].includes(next_state),
       `illegal copy state transition: ${controller.state} -> ${next_state}`,
     );
+    assert(
+      controller.label_span.parentNode === controller.button,
+      "copy label span must belong to copy button",
+    );
+    assert(
+      controller.context_span.parentNode === controller.button,
+      "copy context span must belong to copy button",
+    );
+    assert(
+      !controller.button.hasAttribute("aria-label"),
+      "copy button must derive name from DOM",
+    );
+    assert(typeof controller.copy_label === "string", "copy label must be a string");
+    assert(controller.copy_label.length > 0, "copy label must be non-empty");
 
     if (controller.reset_timer_id !== null) {
       window.clearTimeout(controller.reset_timer_id);
@@ -140,7 +189,8 @@
     }
 
     controller.state = next_state;
-    controller.button.textContent = COPY_LABEL[next_state];
+    controller.label_span.textContent = COPY_LABEL[next_state];
+    controller.context_span.textContent = `${COPY_CONTEXT_PREFIX[next_state]}${controller.copy_label}`;
     controller.button.setAttribute("aria-busy", String(next_state === COPY_STATE.COPYING));
 
     if (next_state === COPY_STATE.COPIED || next_state === COPY_STATE.FAILED) {
@@ -154,14 +204,17 @@
     }
   }
 
-  function attach_copy_button(wrap_element, copy_label, announce) {
+  function attach_copy_button(wrap_element, pre_element, copy_label, announce) {
     assert(wrap_element !== null, "code-wrap element missing");
+    assert(pre_element !== null, "code-wrap missing pre element");
+    assert(pre_element.parentNode === wrap_element, "code pre must be a direct child of code-wrap");
     assert(typeof copy_label === "string", "copy label must be a string");
     assert(copy_label.length > 0, "copy label must be non-empty");
     assert(typeof announce === "function", "status announcer must be a function");
     assert(wrap_element.querySelector(".copy-btn") === null, "code-wrap already has a copy button");
+    assert(wrap_element.querySelector(".code-toolbar") === null, "code-wrap already has a toolbar");
 
-    const code_element = wrap_element.querySelector("code");
+    const code_element = pre_element.querySelector("code");
     assert(code_element !== null, "code-wrap missing code element");
 
     const command_text = code_element.textContent.trim();
@@ -170,11 +223,22 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "copy-btn";
-    button.textContent = COPY_LABEL[COPY_STATE.IDLE];
-    button.setAttribute("aria-label", `Copy: ${copy_label}`);
+    const label_span = document.createElement("span");
+    label_span.textContent = COPY_LABEL[COPY_STATE.IDLE];
+
+    const context_span = document.createElement("span");
+    context_span.className = "sr-only";
+    context_span.textContent = `${COPY_CONTEXT_PREFIX[COPY_STATE.IDLE]}${copy_label}`;
+
+    button.append(label_span, context_span);
+    assert(label_span.parentNode === button, "copy label span must belong to copy button");
+    assert(context_span.parentNode === button, "copy context span must belong to copy button");
 
     const controller = {
       button,
+      label_span,
+      context_span,
+      copy_label,
       state: COPY_STATE.IDLE,
       reset_timer_id: null,
     };
@@ -196,8 +260,13 @@
       }
     });
 
-    wrap_element.classList.add("has-copy");
-    wrap_element.appendChild(button);
+    const toolbar = document.createElement("div");
+    toolbar.className = "code-toolbar";
+    toolbar.appendChild(button);
+
+    wrap_element.insertBefore(toolbar, pre_element);
+    assert(toolbar.parentNode === wrap_element, "toolbar must be attached to code-wrap");
+    assert(toolbar.nextElementSibling === pre_element, "toolbar must precede pre element");
   }
 
   const announce = create_status_announcer(document.getElementById("copy-status"));
@@ -206,11 +275,22 @@
   assert(code_blocks.length <= CODE_BLOCKS_MAX, "code-wrap block count exceeds bound");
 
   const seen_labels = new Set();
+  const seen_region_labels = new Set();
   for (let block_index = 0; block_index < code_blocks.length; block_index += 1) {
     const wrap_element = code_blocks[block_index];
     const copy_label = copy_label_text(wrap_element);
     assert(!seen_labels.has(copy_label), `duplicate data-copy-label: ${copy_label}`);
     seen_labels.add(copy_label);
-    attach_copy_button(wrap_element, copy_label, announce);
+
+    assert(wrap_element.querySelectorAll("pre").length === 1, "code-wrap must contain one pre element");
+    const pre_element = wrap_element.querySelector(":scope > pre");
+    assert(pre_element !== null, "code-wrap missing direct pre element");
+    assert(pre_element.parentNode === wrap_element, "code pre must be a direct child of code-wrap");
+
+    const region_label = region_label_text(pre_element);
+    assert(!seen_region_labels.has(region_label), `duplicate code region label: ${region_label}`);
+    seen_region_labels.add(region_label);
+
+    attach_copy_button(wrap_element, pre_element, copy_label, announce);
   }
 })();

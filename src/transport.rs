@@ -18,8 +18,10 @@ const _: () = assert!(usize::BITS >= u32::BITS);
 pub(crate) const V2_CONTENTS_LEN_MAX: usize =
     1 + crate::protocol::MESSAGE_TYPE_SIZE + PAYLOAD_LENGTH_MAX as usize;
 
+#[cfg(test)]
 pub(crate) const V2_UPROOF_CONTENTS_LEN_MAX: usize = crate::bip324::PACKET_CONTENTS_MAX;
 
+#[cfg(test)]
 pub(crate) const V2_UPROOF_PAYLOAD_LENGTH_MAX: usize = V2_UPROOF_CONTENTS_LEN_MAX - 1;
 
 pub(crate) const WIRE_MESSAGE_LEN_MAX: usize =
@@ -70,8 +72,11 @@ const V2_SHORT_IDS: [crate::protocol::MessageType; 30] = [
 const _: () = assert!((GARBAGE_LEN_MAX + 1).is_power_of_two());
 const _: () = assert!(V2_GARBAGE_BUFFER_MAX == 4111);
 const _: () = assert!(V2_CONTENTS_LEN_MAX == 4_000_013);
+#[cfg(test)]
 const _: () = assert!(V2_UPROOF_CONTENTS_LEN_MAX == (1 << 24) - 1);
+#[cfg(test)]
 const _: () = assert!(V2_UPROOF_PAYLOAD_LENGTH_MAX == (1 << 24) - 2);
+#[cfg(test)]
 const _: () = assert!(V2_UPROOF_PAYLOAD_LENGTH_MAX > PAYLOAD_LENGTH_MAX as usize);
 const _: () = assert!(WIRE_MESSAGE_LEN_MAX == 4_000_033);
 const _: () = assert!(V2_CONTENTS_LEN_MAX <= crate::bip324::PACKET_CONTENTS_MAX);
@@ -85,13 +90,7 @@ const _: () = assert!(READ_POLL_STEPS_MAX > 0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum V2PacketLimit {
     Standard,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     Utreexo,
 }
 
@@ -99,13 +98,16 @@ impl V2PacketLimit {
     const fn contents_len_max(self) -> usize {
         match self {
             V2PacketLimit::Standard => V2_CONTENTS_LEN_MAX,
+            #[cfg(test)]
             V2PacketLimit::Utreexo => V2_UPROOF_CONTENTS_LEN_MAX,
         }
     }
 
     const fn payload_limit(self, msg_type: crate::protocol::MessageType) -> usize {
+        let _ = msg_type;
         match self {
             V2PacketLimit::Standard => PAYLOAD_LENGTH_MAX as usize,
+            #[cfg(test)]
             V2PacketLimit::Utreexo => {
                 if msg_type.const_eq(crate::protocol::UPROOF) {
                     V2_UPROOF_PAYLOAD_LENGTH_MAX
@@ -117,26 +119,14 @@ impl V2PacketLimit {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireVersion {
     V1,
     V2,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge serving in follow-up slices of #123"
-    )
-)]
+#[cfg(test)]
 impl WireVersion {
     pub(crate) const fn max_payload_len(self, msg_type: crate::protocol::MessageType) -> usize {
         match self {
@@ -764,13 +754,7 @@ impl V2Transport {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn with_utreexo(cipher: crate::bip324::Bip324Cipher) -> Self {
         Self {
             cipher,
@@ -1044,13 +1028,7 @@ impl PeerFraming {
         Self::V2(transport)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to utreexo client in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn wire_version(&self) -> WireVersion {
         match self {
             Self::V1 { .. } => WireVersion::V1,
@@ -1065,13 +1043,7 @@ impl PeerFraming {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to bridge serving in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn max_payload_len(&self, msg_type: crate::protocol::MessageType) -> usize {
         match self {
             Self::V1 { .. } => PAYLOAD_LENGTH_MAX as usize,
@@ -1079,13 +1051,7 @@ impl PeerFraming {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "exposed for framing boundary inspection in transport"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn at_boundary(&self) -> bool {
         match self {
             Self::V1 { frame, .. } => frame.at_boundary(),
@@ -1104,13 +1070,7 @@ impl PeerFraming {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to utreexo client in follow-up slices of #123"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn try_encode(
         &mut self,
         msg_type: crate::protocol::MessageType,
