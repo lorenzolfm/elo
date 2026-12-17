@@ -220,6 +220,7 @@ pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
+    snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     index_enabled: [bool; crate::index::IndexName::COUNT],
     index_heights: [std::cell::Cell<usize>; crate::index::IndexName::COUNT],
@@ -387,10 +388,56 @@ impl Metrics {
                 0
             }),
         ];
+        Self::from_progress(progress, None, index_enabled, index_heights)
+    }
+
+    pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
+        Self::from_handle_with_indexes(
+            handle,
+            crate::index::IndexConfig::default(),
+            crate::index::IndexHeights::default(),
+        )
+    }
+
+    pub fn from_handle_with_indexes(
+        handle: &crate::chain::ChainHandle,
+        indexes: crate::index::IndexConfig,
+        heights: crate::index::IndexHeights,
+    ) -> Metrics {
+        let snapshot = handle.watch_receiver();
+        let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
+        let index_enabled = [indexes.blockfilterindex, indexes.txindex, indexes.txindex];
+        let index_heights = [
+            std::cell::Cell::new(if indexes.blockfilterindex {
+                heights.blockfilter.unwrap_or(0)
+            } else {
+                0
+            }),
+            std::cell::Cell::new(if indexes.txindex {
+                heights.transactions.map_or(0, |tx| tx.txpos)
+            } else {
+                0
+            }),
+            std::cell::Cell::new(if indexes.txindex {
+                heights.transactions.map_or(0, |tx| tx.txid)
+            } else {
+                0
+            }),
+        ];
+        Self::from_progress(progress, Some(snapshot), index_enabled, index_heights)
+    }
+
+    fn from_progress(
+        progress: crate::net_processing::Progress,
+        snapshot: Option<tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>>,
+        index_enabled: [bool; crate::index::IndexName::COUNT],
+        index_heights: [std::cell::Cell<usize>; crate::index::IndexName::COUNT],
+    ) -> Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
+            snapshot,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             index_enabled,
             index_heights,
@@ -510,6 +557,17 @@ impl Metrics {
         self.peer_transport.set(None);
         self.reconnects.set(self.reconnects.get().saturating_add(1));
         self.progress(progress);
+    }
+
+    pub fn peer_wait_handle(&self, handle: &crate::chain::ChainHandle) {
+        assert_ne!(self.peer.get(), PeerState::Wait);
+        let progress = crate::net_processing::Progress::from_snapshot(handle.snapshot(), None);
+        assert_eq!(progress.chain_id(), self.chain_id);
+        assert!(progress.tip().work() >= self.progress.get().tip().work());
+        self.peer.set(PeerState::Wait);
+        self.peer_transport.set(None);
+        self.reconnects.set(self.reconnects.get().saturating_add(1));
+        self.progress.set(progress);
     }
 
     pub(crate) fn set_peer_state(&self, state: PeerState) {
@@ -634,7 +692,16 @@ impl Metrics {
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
-        let progress = self.progress.get();
+        let stored_progress = self.progress.get();
+        let progress = match &self.snapshot {
+            Some(snapshot) => crate::net_processing::Progress::from_snapshot_with_peer(
+                *snapshot.borrow(),
+                stored_progress.low_work_download(),
+                stored_progress.blocks_in_flight(),
+                stored_progress.peer_stall(),
+            ),
+            None => stored_progress,
+        };
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
         let (presync_height, redownload_height) = match progress.low_work_download() {
@@ -2571,7 +2638,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 }),
             )
             .await;
-            runner.drain().await;
+            runner.drain().await.unwrap();
         });
 
         let reopened_metrics = super::Metrics::new_with_indexes(&chain, all_enabled);

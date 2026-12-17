@@ -1314,6 +1314,8 @@ pub enum HandshakeError {
     Salt(std::io::Error),
     Entropy(std::io::Error),
     Storage(crate::storage::StorageError),
+    ChainClosed,
+    ChainBusy,
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -1347,6 +1349,8 @@ impl std::fmt::Display for HandshakeError {
             HandshakeError::Salt(error) => write!(f, "salt: {RANDOM_SOURCE}: {error}"),
             HandshakeError::Entropy(error) => write!(f, "entropy: {RANDOM_SOURCE}: {error}"),
             HandshakeError::Storage(error) => write!(f, "storage: {error}"),
+            HandshakeError::ChainBusy => write!(f, "chain already has an active peer manager"),
+            HandshakeError::ChainClosed => write!(f, "chain owner thread is not running"),
         }
     }
 }
@@ -1373,6 +1377,7 @@ pub enum RunError {
     NetProcessing(crate::net_processing::PeerError),
     Addr(crate::addr_relay::AddrError),
     Storage(crate::storage::StorageError),
+    ChainClosed,
 }
 
 impl std::fmt::Display for RunError {
@@ -1388,6 +1393,7 @@ impl std::fmt::Display for RunError {
             RunError::NetProcessing(error) => write!(f, "peer: {error}"),
             RunError::Addr(error) => write!(f, "peer: {error}"),
             RunError::Storage(error) => write!(f, "storage: {error}"),
+            RunError::ChainClosed => write!(f, "chain owner thread is not running"),
         }
     }
 }
@@ -1421,6 +1427,138 @@ enum ReceiveError {
     Io(std::io::Error),
     Closed,
     Transport(crate::transport::Error),
+}
+
+#[derive(Debug)]
+enum Misbehavior<'a> {
+    Manual,
+    Discouraging {
+        addr: NetAddr,
+        discouraged: &'a mut crate::misbehavior::Discouraged,
+    },
+}
+
+impl Misbehavior<'_> {
+    fn handshake(&mut self, error: &HandshakeError) {
+        if let Misbehavior::Discouraging { addr, discouraged } = self {
+            discouraged.punish(*addr, crate::misbehavior::Violation::of_handshake(error));
+        }
+    }
+
+    fn run(&mut self, error: &RunError) {
+        if let Misbehavior::Discouraging { addr, discouraged } = self {
+            discouraged.punish(*addr, crate::misbehavior::Violation::of_run(error));
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PendingEvents {
+    Empty,
+    Blocks(std::collections::VecDeque<crate::utxo::ConnectedBlock>),
+    Stalls(crate::net_processing::PendingStalls),
+}
+
+#[derive(Debug)]
+pub struct HandleConnection<'a> {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    socket: Socket<'a>,
+    chain: &'a crate::chain::ChainHandle,
+    addr_relay: bool,
+    peer_addr_format: crate::addr_relay::AddrFormat,
+    address: NetSocketAddr,
+    misbehavior: Misbehavior<'a>,
+}
+
+type SyncedInFlight = (
+    crate::protocol::MessageType,
+    tokio::sync::oneshot::Receiver<
+        Result<crate::net_processing::OwnerSyncedReply, crate::net_processing::PeerError>,
+    >,
+);
+
+#[derive(Debug)]
+pub struct HandleSynced<'a> {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    socket: Socket<'a>,
+    chain: &'a crate::chain::ChainHandle,
+    ping: crate::net_processing::PingState,
+    addresses: Option<crate::addr_relay::AddrBucket>,
+    tip: crate::chain::Tip,
+    pending: PendingEvents,
+    in_flight: std::collections::VecDeque<SyncedInFlight>,
+    in_flight_heights: Vec<usize>,
+    chain_stall: Option<crate::net_processing::TrackedStall>,
+    stashed: Option<Result<crate::transport::Message, ReceiveError>>,
+    last_progress: crate::net_processing::Progress,
+    next_chain_wake: Option<std::time::Instant>,
+    need_chain_tick: bool,
+    misbehavior: Misbehavior<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Tip(crate::chain::Tip),
+    Block(crate::utxo::ConnectedBlock),
+    Stall(StallWarning),
+}
+
+#[derive(Debug)]
+struct Socket<'a> {
+    stream: tokio::net::TcpStream,
+    framing: crate::transport::PeerFraming,
+    metrics: &'a crate::metrics::Metrics,
+    traffic: PeerTraffic,
+}
+
+pub async fn handshake_with_handle<'a, E>(
+    destination: &Destination,
+    transport: Transport,
+    discouraged: Option<&'a mut crate::misbehavior::Discouraged>,
+    chain: &'a crate::chain::ChainHandle,
+    metrics: &'a crate::metrics::Metrics,
+    on_dial_failure: impl FnMut(DialAttempt<'_>) -> Result<(), E>,
+) -> Result<Result<(HandleConnection<'a>, crate::protocol::Version), HandshakeError>, E> {
+    let Ok(guard) = chain.peers.clone().try_lock_owned() else {
+        return Ok(Err(HandshakeError::ChainBusy));
+    };
+    let plan = match resolve_dial_plan(destination, ProxyConfig::default(), discouraged.as_deref())
+        .await
+    {
+        Ok(plan) => plan,
+        Err(error) => return Ok(Err(error)),
+    };
+    let addresses = match plan {
+        DialPlan::Addresses(addresses) => addresses,
+        DialPlan::Socks5Domain { .. } => unreachable!("default proxy config never selects socks5"),
+    };
+    let (address, stream) = match connect_first(&addresses, on_dial_failure).await? {
+        Ok(connected) => connected,
+        Err(error) => return Ok(Err(error)),
+    };
+    let addr_relay = match destination {
+        Destination::Anchor(_) => false,
+        Destination::Address(_) | Destination::Name { .. } | Destination::Seed { .. } => true,
+    };
+    let misbehavior = match discouraged {
+        Some(discouraged) => Misbehavior::Discouraging {
+            addr: address.net_addr(),
+            discouraged,
+        },
+        None => Misbehavior::Manual,
+    };
+    Ok(handshake_stream_handle(
+        guard,
+        address,
+        stream,
+        transport,
+        None,
+        addr_relay,
+        misbehavior,
+        chain,
+        metrics,
+    )
+    .await)
 }
 
 pub async fn lookup_seed(
@@ -1646,6 +1784,40 @@ fn dial_order<const COUNT_MAX: usize>(
     };
     assert!(before.len() < COUNT_MAX, "{} {COUNT_MAX}", before.len());
     Ok(Addresses { before, last })
+}
+
+async fn connect_first<E>(
+    addresses: &Addresses,
+    mut on_failure: impl FnMut(DialAttempt<'_>) -> Result<(), E>,
+) -> Result<Result<(PeerAddress, tokio::net::TcpStream), HandshakeError>, E> {
+    let Addresses { before, last } = addresses;
+    assert!(before.len() < ADDRESSES_COUNT_MAX, "{}", before.len());
+    let addresses_count = before.len() + 1;
+    let mut throttle = DialProgressThrottle::default();
+    let proxy = ProxyConfig::default();
+    for (index, &address) in before.iter().enumerate() {
+        match connect_with_proxy(address, proxy).await {
+            Ok(stream) => return Ok(Ok((address, stream))),
+            Err(error) => {
+                if throttle.should_emit(tokio::time::Instant::now()) {
+                    on_failure(DialAttempt {
+                        address: address.0,
+                        attempt: index + 1,
+                        addresses: addresses_count,
+                        error: &error,
+                    })?;
+                }
+            }
+        }
+    }
+    match connect_with_proxy(*last, proxy).await {
+        Ok(stream) => Ok(Ok((*last, stream))),
+        Err(error) => Ok(Err(HandshakeError::Connect {
+            address: RemoteAddr::Socket(last.0),
+            addresses_count,
+            error,
+        })),
+    }
 }
 
 async fn connect_target(
@@ -2007,6 +2179,1019 @@ pub(crate) async fn run_commit(
         .expect("storage commit task panicked")
 }
 
+fn receive_addresses(
+    socket: &Socket<'_>,
+    addresses: &mut Option<crate::addr_relay::AddrBucket>,
+    message: &crate::transport::Message,
+    on_addresses: &mut impl FnMut(&[ReceivedAddr]),
+) -> Result<bool, RunError> {
+    if let Some(format) = crate::addr_relay::AddrFormat::from_msg_type(message.msg_type()) {
+        match addresses {
+            Some(bucket) => {
+                let received = bucket
+                    .receive_payload(format, message.payload(), clock())
+                    .map_err(RunError::Addr)?;
+                const { assert!(usize::BITS <= u64::BITS) };
+                socket.metrics.addresses_counts(
+                    received.accepted().len() as u64,
+                    received.rate_limited() as u64,
+                );
+                if !received.accepted().is_empty() {
+                    on_addresses(received.accepted());
+                }
+            }
+            None => {
+                crate::addr_relay::check_ignored_addr_count(message.payload())
+                    .map_err(RunError::Addr)?;
+            }
+        }
+        return Ok(true);
+    }
+    if message.msg_type() == crate::protocol::GETADDR {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "addr relay and misbehavior are two choices of the dialer for one connection"
+)]
+async fn handshake_stream_handle<'a>(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    address: PeerAddress,
+    stream: tokio::net::TcpStream,
+    transport: Transport,
+    peer_services: Option<crate::protocol::ServiceFlags>,
+    addr_relay: bool,
+    mut misbehavior: Misbehavior<'a>,
+    chain: &'a crate::chain::ChainHandle,
+    metrics: &'a crate::metrics::Metrics,
+) -> Result<(HandleConnection<'a>, crate::protocol::Version), HandshakeError> {
+    let network = chain.network();
+    let work_min = crate::pow::chain_work_min(network);
+    let salt = salt().map_err(HandshakeError::Salt)?;
+    let (outbound, progress) = chain
+        .peer_begin_handshake(address.0, timestamp(), nonce(), work_min, salt)
+        .await
+        .map_err(|_| HandshakeError::ChainClosed)?
+        .map_err(HandshakeError::Storage)?;
+    metrics.progress(progress);
+    let try_v2 = crate::transport::should_try_v2(transport, peer_services);
+    let exchange = handshake_stream_exchange_handle(
+        address, stream, try_v2, network, metrics, chain, outbound,
+    );
+    let exchanged = match tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(HandshakeError::HandshakeTimeout),
+    };
+    match exchanged {
+        Ok((socket, theirs, peer_addr_format)) => Ok((
+            HandleConnection {
+                guard,
+                socket,
+                chain,
+                addr_relay,
+                peer_addr_format,
+                address: address.0,
+                misbehavior,
+            },
+            theirs,
+        )),
+        Err(error) => {
+            chain.peer_end().await;
+            misbehavior.handshake(&error);
+            Err(error)
+        }
+    }
+}
+
+async fn handshake_stream_exchange_handle<'a>(
+    address: PeerAddress,
+    stream: tokio::net::TcpStream,
+    try_v2: bool,
+    network: crate::chainparams::Network,
+    metrics: &'a crate::metrics::Metrics,
+    chain: &'a crate::chain::ChainHandle,
+    outbound: crate::net_processing::HandshakeOutbound,
+) -> Result<
+    (
+        Socket<'a>,
+        crate::protocol::Version,
+        crate::addr_relay::AddrFormat,
+    ),
+    HandshakeError,
+> {
+    let mut socket = if try_v2 {
+        match v2_handshake_stream(stream, network).await? {
+            V2Attempt::Ready(stream, v2) => Socket::v2(stream, v2, metrics),
+            V2Attempt::FallbackV1 => {
+                let v1_stream = connect_with_proxy(address, ProxyConfig::default())
+                    .await
+                    .map_err(|error| HandshakeError::Connect {
+                        address: RemoteAddr::Socket(address.0),
+                        addresses_count: 1,
+                        error,
+                    })?;
+                Socket::v1(v1_stream, network, metrics)
+            }
+        }
+    } else {
+        Socket::v1(stream, network, metrics)
+    };
+    socket
+        .send_handshake_outbound(&outbound)
+        .await
+        .map_err(HandshakeError::Io)?;
+    loop {
+        let message = socket.receive().await?;
+        let step = chain
+            .peer_handshake_receive(message)
+            .await
+            .map_err(|_| HandshakeError::ChainClosed)?
+            .map_err(HandshakeError::NetProcessing)?;
+        match step {
+            crate::net_processing::OwnerHandshakeReply::Wait => {}
+            crate::net_processing::OwnerHandshakeReply::Reply(outbound) => {
+                socket
+                    .send_handshake_outbound(&outbound)
+                    .await
+                    .map_err(HandshakeError::Io)?;
+            }
+            crate::net_processing::OwnerHandshakeReply::Done(done) => {
+                let (version, peer_addr_format, progress) = *done;
+                metrics.progress(progress);
+                return Ok((socket, version, peer_addr_format));
+            }
+        }
+    }
+}
+
+impl<'a> HandleConnection<'a> {
+    pub fn address(&self) -> NetSocketAddr {
+        self.address
+    }
+
+    pub fn addr_relay(&self) -> bool {
+        self.addr_relay
+    }
+
+    pub const fn peer_addr_format(&self) -> crate::addr_relay::AddrFormat {
+        self.peer_addr_format
+    }
+
+    pub fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
+        self.socket.session_id()
+    }
+
+    pub fn stats(&self) -> PeerStats {
+        PeerStats {
+            last_send: self.socket.traffic.last_send,
+            last_recv: self.socket.traffic.last_recv,
+            bytes_sent: self.socket.traffic.bytes_sent,
+            bytes_recv: self.socket.traffic.bytes_recv,
+            ping_time: None,
+            in_flight: Vec::new(),
+            stall: None,
+        }
+    }
+
+    pub async fn sync(self) -> Result<(HandleSynced<'a>, crate::chain::Tip), RunError> {
+        let Ok(sync) = self
+            .sync_with_progress(|_| Ok::<(), std::convert::Infallible>(()))
+            .await;
+        sync
+    }
+
+    pub async fn sync_with_progress<E>(
+        self,
+        on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+    ) -> Result<Result<(HandleSynced<'a>, crate::chain::Tip), RunError>, E> {
+        self.sync_with_handlers(on_progress, |_| Ok(()), |_| {}, |_| {})
+            .await
+    }
+
+    pub async fn sync_with_handlers<E>(
+        self,
+        on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+        on_stall: impl FnMut(StallWarning) -> Result<(), E>,
+        on_addresses: impl FnMut(&[ReceivedAddr]),
+        on_stats: impl FnMut(PeerStats),
+    ) -> Result<Result<(HandleSynced<'a>, crate::chain::Tip), RunError>, E> {
+        let HandleConnection {
+            guard,
+            socket,
+            chain,
+            addr_relay,
+            peer_addr_format: _,
+            address: _,
+            mut misbehavior,
+        } = self;
+        match sync_turns_handle(
+            socket,
+            chain,
+            addr_relay,
+            on_progress,
+            on_stall,
+            on_addresses,
+            on_stats,
+        )
+        .await?
+        {
+            Ok((socket, ping, addresses, tip, progress, stashed)) => Ok(Ok((
+                HandleSynced {
+                    guard,
+                    socket,
+                    chain,
+                    ping,
+                    addresses,
+                    tip,
+                    pending: PendingEvents::Empty,
+                    in_flight: std::collections::VecDeque::with_capacity(
+                        crate::net_processing::BLOCKS_WINDOW_MAX,
+                    ),
+                    in_flight_heights: Vec::new(),
+                    chain_stall: None,
+                    stashed,
+                    last_progress: progress,
+                    next_chain_wake: None,
+                    need_chain_tick: true,
+                    misbehavior,
+                },
+                tip,
+            ))),
+            Err(error) => {
+                chain.peer_end().await;
+                misbehavior.run(&error);
+                Ok(Err(error))
+            }
+        }
+    }
+}
+
+fn handle_active_stall(
+    ping: &crate::net_processing::PingState,
+    chain_stall: Option<crate::net_processing::TrackedStall>,
+    now: std::time::Instant,
+) -> Option<StallWarning> {
+    let ping_stall = ping
+        .stall_elapsed(now)
+        .map(|elapsed| StallWarning::new(StallKind::Ping, elapsed));
+    let chain_stall = chain_stall.map(|stall| {
+        let elapsed = stall.elapsed_at(now);
+        StallWarning::new(stall.kind(), elapsed)
+    });
+    [ping_stall, chain_stall]
+        .into_iter()
+        .flatten()
+        .max_by_key(|stall| stall.elapsed())
+}
+
+fn handle_progress_with_ping(
+    progress: crate::net_processing::Progress,
+    ping: &crate::net_processing::PingState,
+    now: std::time::Instant,
+) -> crate::net_processing::Progress {
+    let stall = handle_active_stall(ping, progress.peer_stall(), now)
+        .map(|stall| crate::net_processing::TrackedStall::new(stall, now));
+    progress.with_peer_state(progress.blocks_in_flight(), stall)
+}
+
+fn handle_syncing_stats(
+    socket: &Socket<'_>,
+    ping: &crate::net_processing::PingState,
+    now: std::time::Instant,
+) -> PeerStats {
+    PeerStats {
+        last_send: socket.traffic.last_send,
+        last_recv: socket.traffic.last_recv,
+        bytes_sent: socket.traffic.bytes_sent,
+        bytes_recv: socket.traffic.bytes_recv,
+        ping_time: ping.last_rtt(),
+        in_flight: Vec::new(),
+        stall: handle_active_stall(ping, None, now),
+    }
+}
+
+fn handle_synced_stats(
+    socket: &Socket<'_>,
+    ping: &crate::net_processing::PingState,
+    in_flight: &[usize],
+    chain_stall: Option<crate::net_processing::TrackedStall>,
+    now: std::time::Instant,
+) -> PeerStats {
+    PeerStats {
+        last_send: socket.traffic.last_send,
+        last_recv: socket.traffic.last_recv,
+        bytes_sent: socket.traffic.bytes_sent,
+        bytes_recv: socket.traffic.bytes_recv,
+        ping_time: ping.last_rtt(),
+        in_flight: in_flight.to_vec(),
+        stall: handle_active_stall(ping, chain_stall, now),
+    }
+}
+
+enum ReactorSelect<R> {
+    Reply(Result<R, tokio::sync::oneshot::error::RecvError>),
+    Message(Result<crate::transport::Message, ReceiveError>),
+    Wake,
+}
+
+async fn poll_reactor_or_reply<R>(
+    socket: &mut Socket<'_>,
+    allow_receive: bool,
+    reply: Option<&mut tokio::sync::oneshot::Receiver<R>>,
+    wake: std::time::Instant,
+) -> ReactorSelect<R> {
+    let mut sleep = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::from_std(
+        wake
+    )));
+    let mut reply = reply;
+    let mut receive = std::pin::pin!(async {
+        if allow_receive {
+            socket.receive().await
+        } else {
+            std::future::pending().await
+        }
+    });
+    std::future::poll_fn(|context| {
+        if let Some(rx) = reply.as_deref_mut()
+            && let std::task::Poll::Ready(result) = std::pin::Pin::new(rx).poll(context)
+        {
+            return std::task::Poll::Ready(ReactorSelect::Reply(result));
+        }
+        if sleep.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(ReactorSelect::Wake);
+        }
+        if allow_receive && let std::task::Poll::Ready(message) = receive.as_mut().poll(context) {
+            return std::task::Poll::Ready(ReactorSelect::Message(message));
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+async fn sync_turns_handle<'a, E>(
+    mut socket: Socket<'a>,
+    chain: &'a crate::chain::ChainHandle,
+    addr_relay: bool,
+    mut on_progress: impl FnMut(SyncProgress) -> Result<(), E>,
+    mut on_stall: impl FnMut(StallWarning) -> Result<(), E>,
+    mut on_addresses: impl FnMut(&[ReceivedAddr]),
+    mut on_stats: impl FnMut(PeerStats),
+) -> Result<
+    Result<
+        (
+            Socket<'a>,
+            crate::net_processing::PingState,
+            Option<crate::addr_relay::AddrBucket>,
+            crate::chain::Tip,
+            crate::net_processing::Progress,
+            Option<Result<crate::transport::Message, ReceiveError>>,
+        ),
+        RunError,
+    >,
+    E,
+> {
+    let mut addresses = addr_relay.then(|| crate::addr_relay::AddrBucket::getaddr_sent(clock()));
+    if addresses.is_some()
+        && let Err(error) =
+            run_send(&mut socket, &crate::net_processing::PeerOutbound::GetAddr).await
+    {
+        return Ok(Err(error));
+    }
+    let mut ping = crate::net_processing::PingState::new();
+    let mut throttle = SyncProgressThrottle::default();
+    let mut last_progress = crate::net_processing::Progress::from_snapshot(chain.snapshot(), None);
+    let mut in_flight: Option<(
+        crate::protocol::MessageType,
+        tokio::sync::oneshot::Receiver<
+            Result<crate::net_processing::OwnerSyncingEvent, crate::net_processing::PeerError>,
+        >,
+    )> = None;
+    let mut stashed: Option<Result<crate::transport::Message, ReceiveError>> = None;
+    let mut sync_wake = tokio::time::Instant::now().into_std();
+    let mut need_sync_tick = true;
+
+    loop {
+        let now = tokio::time::Instant::now().into_std();
+        if in_flight.is_none() {
+            if let Some(Err(error)) = stashed.take_if(|input| input.is_err()) {
+                return Ok(Err(RunError::from(error)));
+            }
+            if need_sync_tick || now >= sync_wake {
+                let ticked = match chain.peer_syncing_tick(now).await {
+                    Ok(Ok(ticked)) => ticked,
+                    Ok(Err(error)) => return Ok(Err(RunError::from(error))),
+                    Err(_) => return Ok(Err(RunError::ChainClosed)),
+                };
+                need_sync_tick = false;
+                let (get_headers, next_wake) = ticked;
+                sync_wake = next_wake;
+                if let Some(get_headers) = get_headers {
+                    let outbound = crate::net_processing::PeerOutbound::GetHeaders(get_headers);
+                    if let Err(error) = run_send(&mut socket, &outbound).await {
+                        return Ok(Err(error));
+                    }
+                }
+            }
+            if let Some(Ok(message)) = stashed.take() {
+                let msg_type = message.msg_type();
+                let Ok(rx) = chain.send_syncing_receive(message, clock()).await else {
+                    return Ok(Err(RunError::ChainClosed));
+                };
+                in_flight = Some((msg_type, rx));
+            }
+        }
+
+        let (next_ping, ping_outbound, ping_wake, ping_stall) =
+            match ping.tick(now, nonce()).map_err(RunError::from) {
+                Ok(ticked) => ticked,
+                Err(error) => return Ok(Err(error)),
+            };
+        ping = next_ping;
+        if let Some(ping_nonce) = ping_outbound {
+            let outbound = crate::net_processing::PeerOutbound::Ping(ping_nonce);
+            if let Err(error) = run_send(&mut socket, &outbound).await {
+                return Ok(Err(error));
+            }
+        }
+        socket
+            .metrics
+            .progress(handle_progress_with_ping(last_progress, &ping, now));
+        on_stats(handle_syncing_stats(&socket, &ping, now));
+        if let Some(stall) = ping_stall {
+            on_stall(stall)?;
+        }
+
+        let wake = if in_flight.is_none() {
+            ping_wake.min(sync_wake)
+        } else {
+            ping_wake
+        };
+        let allow_receive = stashed.is_none();
+        let selected = poll_reactor_or_reply(
+            &mut socket,
+            allow_receive,
+            in_flight.as_mut().map(|(_, rx)| rx),
+            wake,
+        )
+        .await;
+
+        match selected {
+            ReactorSelect::Reply(reply) => {
+                let Some((msg_type, _)) = in_flight.take() else {
+                    unreachable!("reply selected only when in_flight is occupied");
+                };
+                let event = match reply {
+                    Ok(Ok(event)) => event,
+                    Ok(Err(error)) => return Ok(Err(RunError::from(error))),
+                    Err(_) => return Ok(Err(RunError::ChainClosed)),
+                };
+                let reply_now = tokio::time::Instant::now().into_std();
+                need_sync_tick = true;
+                match event {
+                    crate::net_processing::OwnerSyncingEvent::NoReply(progress) => {
+                        last_progress = progress;
+                        let combined = handle_progress_with_ping(progress, &ping, reply_now);
+                        socket.metrics.progress(combined);
+                        on_stats(handle_syncing_stats(&socket, &ping, reply_now));
+                        if msg_type == crate::protocol::HEADERS {
+                            let sync_progress = SyncProgress::from_progress(combined);
+                            if throttle.should_emit(sync_progress, tokio::time::Instant::now()) {
+                                on_progress(sync_progress)?;
+                            }
+                        }
+                    }
+                    crate::net_processing::OwnerSyncingEvent::Synced(tip, progress) => {
+                        let combined = handle_progress_with_ping(progress, &ping, reply_now);
+                        socket.metrics.progress(combined);
+                        socket.metrics.synced();
+                        return Ok(Ok((socket, ping, addresses, tip, progress, stashed)));
+                    }
+                }
+            }
+            ReactorSelect::Message(Err(error)) => stashed = Some(Err(error)),
+            ReactorSelect::Message(Ok(message)) => {
+                let receive_now = tokio::time::Instant::now().into_std();
+                match receive_addresses(&socket, &mut addresses, &message, &mut on_addresses) {
+                    Ok(true) => {
+                        on_stats(handle_syncing_stats(&socket, &ping, receive_now));
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => return Ok(Err(error)),
+                }
+                if message.msg_type() == crate::protocol::PING {
+                    let nonce = match crate::net_processing::PingState::receive_ping(&message)
+                        .map_err(RunError::from)
+                    {
+                        Ok(nonce) => nonce,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                    let pong = crate::net_processing::PeerOutbound::Pong(nonce);
+                    if let Err(error) = run_send(&mut socket, &pong).await {
+                        return Ok(Err(error));
+                    }
+                    on_stats(handle_syncing_stats(&socket, &ping, receive_now));
+                    continue;
+                }
+                if message.msg_type() == crate::protocol::PONG {
+                    ping = match ping
+                        .receive_pong(&message, receive_now)
+                        .map_err(RunError::from)
+                    {
+                        Ok(next) => next,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                    socket.metrics.progress(handle_progress_with_ping(
+                        last_progress,
+                        &ping,
+                        receive_now,
+                    ));
+                    on_stats(handle_syncing_stats(&socket, &ping, receive_now));
+                    continue;
+                }
+                assert!(stashed.is_none());
+                stashed = Some(Ok(message));
+            }
+            ReactorSelect::Wake => {
+                need_sync_tick = true;
+            }
+        }
+    }
+}
+
+impl<'a> HandleSynced<'a> {
+    pub fn stats(&self) -> PeerStats {
+        handle_synced_stats(
+            &self.socket,
+            &self.ping,
+            &self.in_flight_heights,
+            self.chain_stall,
+            tokio::time::Instant::now().into_std(),
+        )
+    }
+
+    pub async fn next(self) -> Result<(HandleSynced<'a>, Event), RunError> {
+        self.next_with_handlers(|_| {}, |_| {}).await
+    }
+
+    pub async fn next_with_addresses(
+        self,
+        on_addresses: impl FnMut(&[ReceivedAddr]),
+    ) -> Result<(HandleSynced<'a>, Event), RunError> {
+        self.next_with_handlers(on_addresses, |_| {}).await
+    }
+
+    pub async fn next_with_handlers(
+        mut self,
+        mut on_addresses: impl FnMut(&[ReceivedAddr]),
+        mut on_stats: impl FnMut(PeerStats),
+    ) -> Result<(HandleSynced<'a>, Event), RunError> {
+        match &mut self.pending {
+            PendingEvents::Empty => {}
+            PendingEvents::Stalls(stalls) => {
+                let stall = stalls.pop_front().expect("non-empty pending stalls");
+                if stalls.is_empty() {
+                    self.pending = PendingEvents::Empty;
+                }
+                return Ok((self, Event::Stall(stall)));
+            }
+            PendingEvents::Blocks(blocks) => {
+                let block = blocks.pop_front().expect("non-empty pending blocks");
+                assert!(blocks.len() < crate::net_processing::BLOCKS_WINDOW_MAX - 1);
+                assert!(block.height().get() <= self.tip.height());
+                if blocks.is_empty() {
+                    self.pending = PendingEvents::Empty;
+                }
+                return Ok((self, Event::Block(block)));
+            }
+        }
+
+        let HandleSynced {
+            guard,
+            mut socket,
+            chain,
+            mut ping,
+            mut addresses,
+            tip: previous,
+            mut pending,
+            mut in_flight,
+            mut in_flight_heights,
+            mut chain_stall,
+            mut stashed,
+            mut last_progress,
+            mut next_chain_wake,
+            mut need_chain_tick,
+            mut misbehavior,
+        } = self;
+
+        let has_non_block = |in_flight: &std::collections::VecDeque<SyncedInFlight>| {
+            in_flight
+                .iter()
+                .any(|(msg_type, _)| *msg_type != crate::protocol::BLOCK)
+        };
+        let outcome: Result<Event, RunError> = loop {
+            assert!(matches!(pending, PendingEvents::Empty));
+            let now = tokio::time::Instant::now().into_std();
+            if in_flight.is_empty() {
+                if let Some(Err(error)) = stashed.take_if(|input| input.is_err()) {
+                    break Err(RunError::from(error));
+                }
+                let chain_due = next_chain_wake.is_some_and(|wake| now >= wake);
+                if need_chain_tick || chain_due {
+                    let ticked = match chain.peer_synced_tick(now).await {
+                        Ok(Ok(ticked)) => ticked,
+                        Ok(Err(error)) => break Err(RunError::from(error)),
+                        Err(_) => break Err(RunError::ChainClosed),
+                    };
+                    need_chain_tick = false;
+                    next_chain_wake = ticked.wake;
+                    in_flight_heights = ticked.in_flight;
+                    chain_stall = ticked
+                        .active_stall
+                        .map(|stall| crate::net_processing::TrackedStall::new(stall, now));
+                    last_progress = ticked.progress;
+                    let mut send_error = None;
+                    for outbound in ticked.outbounds {
+                        if let Err(error) = run_send(&mut socket, &outbound).await {
+                            send_error = Some(error);
+                            break;
+                        }
+                    }
+                    if let Some(error) = send_error {
+                        break Err(error);
+                    }
+                    socket
+                        .metrics
+                        .progress(handle_progress_with_ping(last_progress, &ping, now));
+                    on_stats(handle_synced_stats(
+                        &socket,
+                        &ping,
+                        &in_flight_heights,
+                        chain_stall,
+                        now,
+                    ));
+                    if let Some((first, rest)) = ticked.stalls.into_non_empty() {
+                        if !rest.is_empty() {
+                            pending = PendingEvents::Stalls(rest);
+                        }
+                        break Ok(Event::Stall(first));
+                    }
+                }
+            }
+
+            if !has_non_block(&in_flight)
+                && in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX
+                && let Some(Ok(message)) = stashed.take_if(|input| input.is_ok())
+            {
+                let msg_type = message.msg_type();
+                let Ok(rx) = chain.send_synced_receive(message, clock()).await else {
+                    break Err(RunError::ChainClosed);
+                };
+                in_flight.push_back((msg_type, rx));
+            }
+
+            let (next_ping, ping_outbound, ping_wake, ping_stall) =
+                match ping.tick(now, nonce()).map_err(RunError::from) {
+                    Ok(ticked) => ticked,
+                    Err(error) => break Err(error),
+                };
+            ping = next_ping;
+            if let Some(ping_nonce) = ping_outbound {
+                let outbound = crate::net_processing::PeerOutbound::Ping(ping_nonce);
+                if let Err(error) = run_send(&mut socket, &outbound).await {
+                    break Err(error);
+                }
+                on_stats(handle_synced_stats(
+                    &socket,
+                    &ping,
+                    &in_flight_heights,
+                    chain_stall,
+                    now,
+                ));
+            }
+            if let Some(stall) = ping_stall {
+                socket
+                    .metrics
+                    .progress(handle_progress_with_ping(last_progress, &ping, now));
+                on_stats(handle_synced_stats(
+                    &socket,
+                    &ping,
+                    &in_flight_heights,
+                    chain_stall,
+                    now,
+                ));
+                break Ok(Event::Stall(stall));
+            }
+
+            let wake = if in_flight.is_empty() {
+                match next_chain_wake {
+                    Some(chain_wake) => ping_wake.min(chain_wake),
+                    None => ping_wake,
+                }
+            } else {
+                ping_wake
+            };
+            let allow_receive =
+                stashed.is_none() && in_flight.len() < crate::net_processing::BLOCKS_WINDOW_MAX;
+            let selected = poll_reactor_or_reply(
+                &mut socket,
+                allow_receive,
+                in_flight.front_mut().map(|(_, rx)| rx),
+                wake,
+            )
+            .await;
+
+            match selected {
+                ReactorSelect::Reply(reply) => {
+                    let Some((msg_type, _)) = in_flight.pop_front() else {
+                        unreachable!("reply selected only when in_flight is non-empty");
+                    };
+                    let owner_reply = match reply {
+                        Ok(Ok(owner_reply)) => owner_reply,
+                        Ok(Err(error)) => break Err(RunError::from(error)),
+                        Err(_) => break Err(RunError::ChainClosed),
+                    };
+                    let reply_now = tokio::time::Instant::now().into_std();
+                    need_chain_tick = true;
+                    in_flight_heights = owner_reply.in_flight;
+                    chain_stall = owner_reply
+                        .active_stall
+                        .map(|stall| crate::net_processing::TrackedStall::new(stall, reply_now));
+                    match owner_reply.event {
+                        crate::net_processing::OwnerSyncedEvent::NoReply(progress) => {
+                            last_progress = progress;
+                            socket
+                                .metrics
+                                .progress(handle_progress_with_ping(progress, &ping, reply_now));
+                            on_stats(handle_synced_stats(
+                                &socket,
+                                &ping,
+                                &in_flight_heights,
+                                chain_stall,
+                                reply_now,
+                            ));
+                        }
+                        crate::net_processing::OwnerSyncedEvent::Tip(tip, progress) => {
+                            assert_eq!(msg_type, crate::protocol::HEADERS);
+                            last_progress = progress;
+                            socket
+                                .metrics
+                                .progress(handle_progress_with_ping(progress, &ping, reply_now));
+                            socket.metrics.synced();
+                            on_stats(handle_synced_stats(
+                                &socket,
+                                &ping,
+                                &in_flight_heights,
+                                chain_stall,
+                                reply_now,
+                            ));
+                            if tip != previous {
+                                assert!(tip.work() >= previous.work());
+                                break Ok(Event::Tip(tip));
+                            }
+                        }
+                        crate::net_processing::OwnerSyncedEvent::Blocks(blocks, progress) => {
+                            assert_eq!(msg_type, crate::protocol::BLOCK);
+                            last_progress = progress;
+                            socket
+                                .metrics
+                                .progress(handle_progress_with_ping(progress, &ping, reply_now));
+                            on_stats(handle_synced_stats(
+                                &socket,
+                                &ping,
+                                &in_flight_heights,
+                                chain_stall,
+                                reply_now,
+                            ));
+                            let (first, rest) = blocks.into_parts();
+                            assert!(first.height().get() <= previous.height());
+                            assert!(rest.len() < crate::net_processing::BLOCKS_WINDOW_MAX);
+                            if let Some(last) = rest.last() {
+                                assert!(last.height().get() <= previous.height());
+                            }
+                            if !rest.is_empty() {
+                                pending = PendingEvents::Blocks(rest.into());
+                            }
+                            break Ok(Event::Block(first));
+                        }
+                    }
+                }
+                ReactorSelect::Message(Err(error)) => stashed = Some(Err(error)),
+                ReactorSelect::Message(Ok(message)) => {
+                    let receive_now = tokio::time::Instant::now().into_std();
+                    match receive_addresses(&socket, &mut addresses, &message, &mut on_addresses) {
+                        Ok(true) => {
+                            on_stats(handle_synced_stats(
+                                &socket,
+                                &ping,
+                                &in_flight_heights,
+                                chain_stall,
+                                receive_now,
+                            ));
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => break Err(error),
+                    }
+                    if message.msg_type() == crate::protocol::PING {
+                        let nonce = match crate::net_processing::PingState::receive_ping(&message)
+                            .map_err(RunError::from)
+                        {
+                            Ok(nonce) => nonce,
+                            Err(error) => break Err(error),
+                        };
+                        let pong = crate::net_processing::PeerOutbound::Pong(nonce);
+                        if let Err(error) = run_send(&mut socket, &pong).await {
+                            break Err(error);
+                        }
+                        on_stats(handle_synced_stats(
+                            &socket,
+                            &ping,
+                            &in_flight_heights,
+                            chain_stall,
+                            receive_now,
+                        ));
+                        continue;
+                    }
+                    if message.msg_type() == crate::protocol::PONG {
+                        ping = match ping
+                            .receive_pong(&message, receive_now)
+                            .map_err(RunError::from)
+                        {
+                            Ok(next) => next,
+                            Err(error) => break Err(error),
+                        };
+                        socket.metrics.progress(handle_progress_with_ping(
+                            last_progress,
+                            &ping,
+                            receive_now,
+                        ));
+                        on_stats(handle_synced_stats(
+                            &socket,
+                            &ping,
+                            &in_flight_heights,
+                            chain_stall,
+                            receive_now,
+                        ));
+                        continue;
+                    }
+                    assert!(stashed.is_none());
+                    stashed = Some(Ok(message));
+                }
+                ReactorSelect::Wake => {}
+            }
+        };
+
+        match outcome {
+            Ok(event) => {
+                let tip = match event {
+                    Event::Tip(tip) => tip,
+                    Event::Block(_) | Event::Stall(_) => previous,
+                };
+                Ok((
+                    HandleSynced {
+                        guard,
+                        socket,
+                        chain,
+                        ping,
+                        addresses,
+                        tip,
+                        pending,
+                        in_flight,
+                        in_flight_heights,
+                        chain_stall,
+                        stashed,
+                        last_progress,
+                        next_chain_wake,
+                        need_chain_tick,
+                        misbehavior,
+                    },
+                    event,
+                ))
+            }
+            Err(error) => {
+                chain.peer_end().await;
+                misbehavior.run(&error);
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn run_send(
+    socket: &mut Socket<'_>,
+    outbound: &crate::net_processing::PeerOutbound,
+) -> Result<(), RunError> {
+    let send = socket.send_peer_outbound(outbound);
+    match tokio::time::timeout(SEND_TIMEOUT, send).await {
+        Ok(result) => result.map_err(RunError::Io),
+        Err(_elapsed) => Err(RunError::SendTimeout),
+    }
+}
+
+impl<'a> Socket<'a> {
+    fn v1(
+        stream: tokio::net::TcpStream,
+        network: crate::chainparams::Network,
+        metrics: &'a crate::metrics::Metrics,
+    ) -> Socket<'a> {
+        Socket {
+            stream,
+            framing: crate::transport::PeerFraming::v1(network),
+            metrics,
+            traffic: PeerTraffic::default(),
+        }
+    }
+
+    fn v2(
+        stream: tokio::net::TcpStream,
+        transport: Box<crate::transport::V2Transport>,
+        metrics: &'a crate::metrics::Metrics,
+    ) -> Socket<'a> {
+        Socket {
+            stream,
+            framing: crate::transport::PeerFraming::v2(transport),
+            metrics,
+            traffic: PeerTraffic::default(),
+        }
+    }
+
+    fn session_id(&self) -> Option<[u8; crate::bip324::SESSION_ID_LEN]> {
+        self.framing.session_id()
+    }
+
+    async fn send_handshake_outbound(
+        &mut self,
+        outbound: &crate::net_processing::HandshakeOutbound,
+    ) -> Result<(), std::io::Error> {
+        match outbound {
+            crate::net_processing::HandshakeOutbound::Version(payload) => {
+                self.send(crate::protocol::VERSION, payload).await
+            }
+            crate::net_processing::HandshakeOutbound::SendAddrV2AndVerack => {
+                self.send(crate::protocol::SENDADDRV2, &[]).await?;
+                self.send(crate::protocol::VERACK, &[]).await
+            }
+        }
+    }
+
+    async fn send_peer_outbound(
+        &mut self,
+        outbound: &crate::net_processing::PeerOutbound,
+    ) -> Result<(), std::io::Error> {
+        let (msg_type, payload) = match outbound {
+            crate::net_processing::PeerOutbound::Ping(nonce) => {
+                (crate::protocol::PING, nonce_payload(*nonce))
+            }
+            crate::net_processing::PeerOutbound::Pong(nonce) => {
+                (crate::protocol::PONG, nonce_payload(*nonce))
+            }
+            crate::net_processing::PeerOutbound::SendHeaders => {
+                (crate::protocol::SENDHEADERS, Vec::new())
+            }
+            crate::net_processing::PeerOutbound::GetAddr => (crate::protocol::GETADDR, Vec::new()),
+            crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
+                let mut payload = Vec::new();
+                get_headers.encode(&mut payload);
+                (crate::protocol::GETHEADERS, payload)
+            }
+            crate::net_processing::PeerOutbound::GetData(get_data) => {
+                let mut payload = Vec::new();
+                get_data.encode(&mut payload);
+                (crate::protocol::GETDATA, payload)
+            }
+        };
+        self.send(msg_type, &payload).await
+    }
+
+    async fn send(
+        &mut self,
+        msg_type: crate::protocol::MessageType,
+        payload: &[u8],
+    ) -> Result<(), std::io::Error> {
+        let frame = self.framing.encode(msg_type, payload);
+        self.stream.write_all(&frame).await?;
+        self.metrics.sent(msg_type, frame.len());
+        self.traffic.record_send(frame.len(), clock());
+        Ok(())
+    }
+
+    async fn receive(&mut self) -> Result<crate::transport::Message, ReceiveError> {
+        let message = self
+            .framing
+            .read_message(&mut self.stream)
+            .await
+            .map_err(map_read_error)?;
+        self.metrics
+            .received(message.msg_type(), message.wire_length());
+        self.traffic.record_recv(message.wire_length(), clock());
+        Ok(message)
+    }
+}
+
 fn map_read_error(error: crate::transport::ReadError) -> ReceiveError {
     match error {
         crate::transport::ReadError::Io(error) => ReceiveError::Io(error),
@@ -2365,6 +3550,12 @@ pub(crate) enum ConnToOwner {
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
         error: HandshakeError,
+    },
+    PongSent {
+        peer_id: crate::peer_manager::PeerId,
+        ping_bytes: usize,
+        pong_bytes: usize,
+        traffic: ConnTraffic,
     },
     Sent {
         peer_id: crate::peer_manager::PeerId,
@@ -2951,16 +4142,36 @@ async fn run_connection(
                 }
             }
             ConnLoopEvent::Incoming(Ok((message, permit))) => {
-                if to_owner
-                    .send(ConnToOwner::Message {
+                let event = if message.msg_type() == crate::protocol::PING
+                    && let Ok(nonce) = crate::net_processing::PingState::receive_ping(&message)
+                {
+                    let pong = crate::net_processing::PeerOutbound::Pong(nonce);
+                    match socket.send_peer_outbound(&pong).await {
+                        Ok((msg_type, pong_bytes)) => {
+                            assert_eq!(msg_type, crate::protocol::PONG);
+                            ConnToOwner::PongSent {
+                                peer_id,
+                                ping_bytes: message.wire_length(),
+                                pong_bytes,
+                                traffic: ConnTraffic::from(socket.traffic),
+                            }
+                        }
+                        Err(error) => {
+                            let _ = to_owner
+                                .send(ConnToOwner::Disconnected { peer_id, error })
+                                .await;
+                            return;
+                        }
+                    }
+                } else {
+                    ConnToOwner::Message {
                         peer_id,
                         message,
                         traffic: ConnTraffic::from(socket.traffic),
                         permit,
-                    })
-                    .await
-                    .is_err()
-                {
+                    }
+                };
+                if to_owner.send(event).await.is_err() {
                     return;
                 }
             }
@@ -3153,6 +4364,30 @@ mod tests {
         let message = read_message(stream);
         assert_eq!(message.msg_type(), msg_type);
         assert!(message.payload().is_empty());
+    }
+
+    fn accept_sync(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        let mut stream = accept_handshake(listener);
+        read_empty(&mut stream, crate::protocol::GETADDR);
+        stream
+    }
+
+    fn read_first_get_headers(stream: &mut std::net::TcpStream) {
+        assert_eq!(
+            read_frame(stream),
+            crate::fixtures::hex(crate::fixtures::GETHEADERS_FRAME)
+        );
+    }
+
+    fn assert_ping(message: &crate::transport::Message) {
+        assert_eq!(message.msg_type(), crate::protocol::PING);
+        assert_eq!(message.payload().len(), size_of::<u64>());
+    }
+
+    fn read_send_headers(stream: &mut std::net::TcpStream) {
+        let send_headers = read_message(stream);
+        assert_eq!(send_headers.msg_type(), crate::protocol::SENDHEADERS);
+        assert!(send_headers.payload().is_empty());
     }
 
     fn spawn_test_connection(
@@ -3407,29 +4642,24 @@ mod tests {
         });
 
         let ended = block_on(async {
-            let (cmd_tx, mut rx, handle) = spawn_test_connection(peer, super::Transport::V1Only);
+            let (_cmd_tx, mut rx, handle) = spawn_test_connection(peer, super::Transport::V1Only);
             assert!(matches!(
                 rx.recv().await.unwrap(),
                 super::ConnToOwner::Connected { .. }
             ));
-            let super::ConnToOwner::Message { message, .. } = rx.recv().await.unwrap() else {
-                panic!("expected trailing ping message after verack");
+            let super::ConnToOwner::PongSent {
+                ping_bytes,
+                pong_bytes,
+                ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("socket task must answer a ping without a node command");
             };
-            assert_eq!(message.msg_type(), crate::protocol::PING);
-            let nonce = u64::from_le_bytes(message.payload().try_into().unwrap());
-            cmd_tx
-                .send(super::OwnerToConn::Send(
-                    crate::net_processing::PeerOutbound::Pong(nonce),
-                ))
-                .await
-                .unwrap();
-            assert!(matches!(
-                rx.recv().await.unwrap(),
-                super::ConnToOwner::Sent {
-                    msg_type: crate::protocol::PONG,
-                    ..
-                }
-            ));
+            assert_eq!(
+                ping_bytes,
+                crate::fixtures::hex(crate::fixtures::PING_FRAME).len()
+            );
+            assert_eq!(pong_bytes, ping_bytes);
             let super::ConnToOwner::Disconnected { error: ended, .. } = rx.recv().await.unwrap()
             else {
                 panic!("expected disconnect after pong");
@@ -4595,6 +5825,225 @@ mod tests {
 
         let local_seed = block_on(super::lookup_seed("localhost", port, None));
         assert!(local_seed.is_err(), "{local_seed:?}");
+    }
+
+    #[test]
+    fn handle_synced_serializes_stashed_non_block_messages_with_peer_ticks() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let mine_cb = |height: usize, prev: crate::block::BlockHeader| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0x51);
+            let tx = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x6a],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: *tx.txid().as_byte_array(),
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: tx,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+        let b0 = mine_cb(1, genesis);
+        let b1 = mine_cb(2, b0.header);
+        let b2 = mine_cb(3, b1.header);
+        let blocks = [b0, b1, b2];
+        let frame = |msg_type, payload: &[u8]| crate::transport::encode(network, msg_type, payload);
+        let headers_payload =
+            |headers: &[crate::block::BlockHeader]| crate::fixtures::headers_payload_with(headers);
+        let block_payload = |block: &crate::block::Block| {
+            let mut out = Vec::new();
+            crate::serialize::Encode::encode(block, &mut out);
+            out
+        };
+        let inv_payload = |hash: bitcoin_hashes::sha256d::Hash| {
+            let mut out = vec![1];
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(hash.as_byte_array());
+            out
+        };
+
+        let hdr1_frame = frame(
+            crate::protocol::HEADERS,
+            &headers_payload(&[blocks[0].header]),
+        );
+        let mut burst = Vec::new();
+        burst.extend_from_slice(&frame(crate::protocol::BLOCK, &block_payload(&blocks[0])));
+        burst.extend_from_slice(&frame(
+            crate::protocol::INV,
+            &inv_payload(blocks[1].header.hash()),
+        ));
+        burst.extend_from_slice(&frame(
+            crate::protocol::HEADERS,
+            &headers_payload(&[blocks[1].header]),
+        ));
+        burst.extend_from_slice(&frame(
+            crate::protocol::HEADERS,
+            &headers_payload(&[blocks[2].header]),
+        ));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            read_first_get_headers(&mut stream);
+            assert_ping(&read_message(&mut stream));
+            stream.write_all(&hdr1_frame).unwrap();
+            read_send_headers(&mut stream);
+            let getdata = read_message(&mut stream);
+            assert_eq!(getdata.msg_type(), crate::protocol::GETDATA);
+            stream.write_all(&burst).unwrap();
+            let mut saw_getheaders = false;
+            for _ in 0..4 {
+                let msg = read_message(&mut stream);
+                if msg.msg_type() == crate::protocol::GETHEADERS {
+                    saw_getheaders = true;
+                    break;
+                }
+            }
+            assert!(saw_getheaders);
+            let _ = done_rx.recv();
+        });
+
+        let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::from_handle(&handle);
+        block_on(async {
+            let (connection, _theirs) = super::handshake_with_handle::<std::convert::Infallible>(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &handle,
+                &metrics,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let other = handle.clone();
+            assert!(matches!(
+                super::handshake_with_handle::<std::convert::Infallible>(
+                    &destination(peer),
+                    super::Transport::V1Only,
+                    None,
+                    &other,
+                    &metrics,
+                    |_| Ok(())
+                )
+                .await
+                .unwrap(),
+                Err(super::HandshakeError::ChainBusy)
+            ));
+            let (synced, tip1) = connection.sync().await.unwrap();
+            assert_eq!(tip1.height(), 1);
+            let (synced, ev1) = synced.next().await.unwrap();
+            assert!(matches!(ev1, super::Event::Block(b) if b.height().get() == 1));
+            let (synced, ev2) = synced.next().await.unwrap();
+            assert!(matches!(ev2, super::Event::Tip(t) if t.height() == 2));
+            let (_synced, ev3) = synced.next().await.unwrap();
+            assert!(matches!(ev3, super::Event::Tip(t) if t.height() == 3));
+            let _ = done_tx.send(());
+            owner.shutdown().await.unwrap();
+        });
+        peer_thread.join().unwrap();
+    }
+
+    #[test]
+    fn sync_turns_handle_emits_progress_only_for_headers() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let h1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0x11; 32],
+            time: genesis.time + 1,
+            ..genesis
+        });
+        let sendheaders_frame =
+            crate::transport::encode(network, crate::protocol::SENDHEADERS, &[]);
+        let hdr1_frame = crate::transport::encode(
+            network,
+            crate::protocol::HEADERS,
+            &crate::fixtures::headers_payload_with(&[h1]),
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let peer_thread = std::thread::spawn(move || {
+            let mut stream = accept_sync(&listener);
+            read_first_get_headers(&mut stream);
+            assert_ping(&read_message(&mut stream));
+            stream.write_all(&sendheaders_frame).unwrap();
+            stream.write_all(&hdr1_frame).unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+            network,
+            crate::chainparams::AssumeValid::disabled(),
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::from_handle(&handle);
+        block_on(async {
+            let (connection, _theirs) = super::handshake_with_handle::<std::convert::Infallible>(
+                &destination(peer),
+                super::Transport::V1Only,
+                None,
+                &handle,
+                &metrics,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let mut progress_events = Vec::new();
+            let (_synced, tip) = connection
+                .sync_with_progress(|progress| {
+                    progress_events.push(progress);
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tip.height(), 1);
+            assert!(progress_events.is_empty());
+            let _ = done_tx.send(());
+            owner.shutdown().await.unwrap();
+        });
+        peer_thread.join().unwrap();
     }
 
     #[test]

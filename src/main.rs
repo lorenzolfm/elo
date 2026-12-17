@@ -226,6 +226,125 @@ async fn run(options: Options) -> std::process::ExitCode {
     }) {
         return exit_stdout(error);
     }
+    let open_started = std::time::Instant::now();
+    let (chain_owner, chain) = match &options.storage {
+        Some(storage) => {
+            let network_dir = storage.datadir.join(options.network.dir_name());
+            let cancelled = std::sync::Arc::new(std::sync::OnceLock::new());
+            let stop_migration = cancelled.clone();
+            let mut opening = std::pin::pin!(
+                elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
+                    options.network,
+                    network_dir.clone(),
+                    clock(),
+                    options.assume_valid,
+                    storage.nursery_bytes,
+                    script_pool,
+                    move |event| {
+                        if let Some(&signal) = stop_migration.get() {
+                            return Err(Either::First(signal));
+                        }
+                        log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
+                    },
+                )
+            );
+            let opened = match signals.unless(opening.as_mut()).await {
+                Ok(opened) => opened,
+                Err(signal) => {
+                    cancelled.set(signal).expect("first signal while opening");
+                    match opening.await {
+                        Ok((owner, _)) => {
+                            return match owner.shutdown_without_flush().await {
+                                Ok(()) => stop(signal),
+                                Err(error) => exit(&format_args!("storage: {error}")),
+                            };
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            match opened {
+                Ok(opened) => opened,
+                Err(elo::chain::OpenChainProgressError::Open(error)) => {
+                    return exit(&format_args!("storage: {}: {error}", network_dir.display()));
+                }
+                Err(elo::chain::OpenChainProgressError::Progress(Either::Second(error))) => {
+                    return exit_stdout(error);
+                }
+                Err(elo::chain::OpenChainProgressError::Progress(Either::First(signal))) => {
+                    return stop(signal);
+                }
+            }
+        }
+        None => match elo::chain::ChainOwner::spawn_with_config(
+            options.network,
+            options.assume_valid,
+            script_pool,
+        ) {
+            Ok(opened) => opened,
+            Err(error) => return exit(&format_args!("chain: {error}")),
+        },
+    };
+    let outcome = run_opened(&options, asmap, chain, signals, started, open_started).await;
+    let shutdown = match &outcome {
+        Err(RunFailure::Fatal(_) | RunFailure::Stdout(_)) => chain_owner.shutdown().await,
+        Ok(_) | Err(RunFailure::Storage(_) | RunFailure::Shutdown(_)) => {
+            chain_owner.shutdown_without_flush().await
+        }
+    };
+    match (outcome, shutdown) {
+        (Ok(Stopped::Rpc), Ok(())) => {
+            last(&elo::logging::Last::StopRpc);
+            std::process::ExitCode::SUCCESS
+        }
+        (Ok(Stopped::Signal(signal)), Ok(())) => stop(signal),
+        (Ok(_), Err(error)) => exit(&format_args!("storage: {error}")),
+        (Err(RunFailure::Stdout(error)), Ok(())) => exit_stdout(error),
+        (Err(reason), Ok(())) => exit(&reason),
+        (Err(reason), Err(error)) => exit(&format_args!("{reason}, shutdown: {error}")),
+    }
+}
+
+enum Stopped {
+    Rpc,
+    Signal(Signal),
+}
+
+enum RunFailure {
+    Fatal(String),
+    Storage(String),
+    Stdout(std::io::Error),
+    Shutdown(elo::node::ShutdownError),
+}
+
+impl RunFailure {
+    fn index(error: elo::index::IndexError) -> Self {
+        if error.is_storage() {
+            Self::Storage(format!("index: {error}"))
+        } else {
+            Self::Fatal(format!("index: {error}"))
+        }
+    }
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fatal(reason) | Self::Storage(reason) => f.write_str(reason),
+            Self::Stdout(error) => write!(f, "stdout: {error}"),
+            Self::Shutdown(error) => error.fmt(f),
+        }
+    }
+}
+
+async fn run_opened(
+    options: &Options,
+    asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
+    chain: elo::chain::ChainHandle,
+    mut signals: Signals,
+    started: std::time::Instant,
+    open_started: std::time::Instant,
+) -> Result<Stopped, RunFailure> {
     let index_config = match &options.storage {
         Some(storage) => elo::index::IndexConfig {
             blockfilterindex: storage.blockfilterindex,
@@ -233,187 +352,129 @@ async fn run(options: Options) -> std::process::ExitCode {
         },
         None => elo::index::IndexConfig::default(),
     };
-    let open_started = std::time::Instant::now();
-    let (chain, mut index_runner, indexes) = match &options.storage {
-        Some(storage) => {
-            let network_dir = storage.datadir.join(options.network.dir_name());
-            let chain = match signals
-                .unless(
-                    elo::chain::Chain::open_async_with_nursery_bytes_and_progress(
-                        options.network,
-                        network_dir.clone(),
-                        clock(),
-                        options.assume_valid,
-                        storage.nursery_bytes,
-                        script_pool,
-                        |event| log(&elo::logging::Event::Migrate(event)),
-                    ),
-                )
+    let (mut index_runner, indexes) = if index_config.blockfilterindex || index_config.txindex {
+        let (runner, heights) =
+            elo::index::IndexRunner::open_handle_with_heights(chain.clone(), index_config)
                 .await
-            {
-                Ok(Ok(chain)) => chain,
-                Ok(Err(elo::chain::OpenProgressError::Open(error))) => {
-                    return exit(&format_args!("storage: {}: {error}", network_dir.display()));
-                }
-                Ok(Err(elo::chain::OpenProgressError::Progress(error))) => {
-                    return exit_stdout(error);
-                }
-                Err(signal) => return stop(signal),
-            };
-            if index_config.blockfilterindex || index_config.txindex {
-                match elo::index::IndexRunner::open_with_heights(chain.view(), index_config) {
-                    Ok((runner, heights)) => (chain, Some(runner), heights),
-                    Err(error) => return exit(&format_args!("index: {error}")),
-                }
-            } else {
-                (chain, None, elo::index::IndexHeights::default())
-            }
-        }
-        None => (
-            elo::chain::Chain::with_config(options.network, options.assume_valid, script_pool),
-            None,
-            elo::index::IndexHeights::default(),
-        ),
+                .map_err(RunFailure::index)?;
+        (Some(runner), heights)
+    } else {
+        (None, elo::index::IndexHeights::default())
     };
-    if let Err(error) = log(&elo::logging::Event::Ready {
-        headers: chain.tip().height(),
-        blocks: chain.connected_height(),
-        hash: chain.best_block_hash(),
+    let snapshot = chain.snapshot();
+    log(&elo::logging::Event::Ready {
+        headers: snapshot.tip().height(),
+        blocks: snapshot.block_count(),
+        hash: snapshot.best_block_hash(),
         elapsed: open_started.elapsed(),
         indexes,
-    }) {
-        return exit_stdout(error);
-    }
-    if let Some((map, source)) = &asmap
-        && let Err(error) = log(&elo::logging::Event::Asmap {
+    })
+    .map_err(RunFailure::Stdout)?;
+    if let Some((map, source)) = &asmap {
+        log(&elo::logging::Event::Asmap {
             source: *source,
             asmap: map,
         })
-    {
-        return exit_stdout(error);
+        .map_err(RunFailure::Stdout)?;
     }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
-    let secret_key = match elo::addrman::random_secret_key() {
-        Ok(key) => key,
-        Err(error) => return exit(&format_args!("addrman: {error}")),
-    };
-    let addr_rng = match elo::addrman::SystemAddrRng::from_urandom() {
-        Ok(rng) => rng,
-        Err(error) => return exit(&format_args!("addrman: {error}")),
-    };
-    let addrman_dir = addrman_dir(&options);
+    let secret_key = elo::addrman::random_secret_key()
+        .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+    let addr_rng = elo::addrman::SystemAddrRng::from_urandom()
+        .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+    let addrman_dir = addrman_dir(options);
     let addrman = match &addrman_dir {
-        Some(dir) => match elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
-        {
-            Ok((addrman, outcome)) => {
-                if outcome == elo::addrman::LoadOutcome::Corrupt
-                    && let Err(error) = log(&elo::logging::Event::PeerCache(
-                        elo::logging::PeerCacheWarning::AddrManReset,
-                    ))
-                {
-                    return exit_stdout(error);
-                }
-                addrman
+        Some(dir) => {
+            let (addrman, outcome) =
+                elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
+                    .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
+            if outcome == elo::addrman::LoadOutcome::Corrupt {
+                log(&elo::logging::Event::PeerCache(
+                    elo::logging::PeerCacheWarning::AddrManReset,
+                ))
+                .map_err(RunFailure::Stdout)?;
             }
-            Err(error) => return exit(&format_args!("addrman: {error}")),
-        },
+            addrman
+        }
         None => elo::addrman::AddrMan::new(secret_key, options.network, net_group),
     };
-    let anchors_dir = anchors_dir(&options);
+    let anchors_dir = anchors_dir(options);
     let (anchors, anchor_removal) = match &anchors_dir {
-        Some(dir) => match elo::anchors::prepare(dir, options.network) {
-            Ok(prepared) => prepared,
-            Err(error) => return exit(&format_args!("anchors: {error}")),
-        },
+        Some(dir) => elo::anchors::prepare(dir, options.network)
+            .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?,
         None => Default::default(),
     };
-    let peer_config = match options.peers.build_policy(anchors) {
-        Ok(config) => config.with_proxy(options.proxy),
-        Err(error) => return exit(&format_args!("peer manager: {error}")),
-    };
+    let peer_config = options
+        .peers
+        .build_policy(anchors)
+        .map_err(|error| RunFailure::Fatal(format!("peer manager: {error}")))?
+        .with_proxy(options.proxy);
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
-        return stop(signal);
+        return Ok(Stopped::Signal(signal));
     }
-    let metrics_listener = match options.metrics {
-        None => None,
-        Some(address) => match listen(address) {
-            Ok(bound) => Some(bound),
-            Err(error) => return exit(&format_args!("metrics: {address}: {error}")),
-        },
-    };
-    let anchors_outcome = match anchor_removal.commit_with_outcome() {
-        Ok(outcome) => outcome,
-        Err(error) => return exit(&format_args!("anchors: {error}")),
-    };
-    if anchors_outcome == elo::anchors::LoadOutcome::Corrupt
-        && let Err(error) = log(&elo::logging::Event::PeerCache(
+    let metrics_listener = options
+        .metrics
+        .map(|address| {
+            listen(address)
+                .map_err(|error| RunFailure::Fatal(format!("metrics: {address}: {error}")))
+        })
+        .transpose()?;
+    let anchors_outcome = anchor_removal
+        .commit_with_outcome()
+        .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?;
+    if anchors_outcome == elo::anchors::LoadOutcome::Corrupt {
+        log(&elo::logging::Event::PeerCache(
             elo::logging::PeerCacheWarning::AnchorsReset,
         ))
-    {
-        return exit_stdout(error);
+        .map_err(RunFailure::Stdout)?;
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     let rpc_stale_tip: std::rc::Rc<elo::node::RpcStaleTip> =
         std::rc::Rc::new(std::cell::Cell::new(false));
-    let rpc = match options.rpc {
+    let rpc = match &options.rpc {
         None => None,
         Some(rpc_options) => {
-            let (rpc_listener, address) = match listen_rpc(rpc_options.address) {
-                Ok(bound) => bound,
-                Err(error) => return exit(&format_args!("rpc: {}: {error}", rpc_options.address)),
-            };
+            let (rpc_listener, address) = listen_rpc(rpc_options.address).map_err(|error| {
+                RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.address))
+            })?;
             let peer_view = std::rc::Rc::clone(&rpc_peers);
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
-            let server = match elo::rpc::Server::start_with_proxy(
-                chain.view(),
+            let server = elo::rpc::Server::start_with_handle_and_proxy(
+                chain.clone(),
                 rpc_options.cookie.clone(),
                 started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
                 index_config,
-            ) {
-                Ok(server) => server,
-                Err(error) => {
-                    return exit(&format_args!(
-                        "rpc: {}: {error}",
-                        rpc_options.cookie.display()
-                    ));
-                }
-            };
-            Some((server, rpc_listener, address, rpc_options.cookie))
+            )
+            .map_err(|error| {
+                RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.cookie.display()))
+            })?;
+            Some((server, rpc_listener, address, &rpc_options.cookie))
         }
     };
     let listener = match metrics_listener {
         None => None,
         Some((listener, address)) => {
-            if let Err(error) = log(&elo::logging::Event::Metrics { address }) {
-                return exit_stdout(error);
-            }
+            log(&elo::logging::Event::Metrics { address }).map_err(RunFailure::Stdout)?;
             Some(listener)
         }
     };
     let rpc = match rpc {
         None => None,
         Some((server, rpc_listener, address, cookie)) => {
-            if let Err(error) = log(&elo::logging::Event::Rpc {
-                address,
-                cookie: &cookie,
-            }) {
-                return exit_stdout(error);
-            }
-            if let Some(event) = rpc_exposed_event(address)
-                && let Err(error) = log(&event)
-            {
-                return exit_stdout(error);
+            log(&elo::logging::Event::Rpc { address, cookie }).map_err(RunFailure::Stdout)?;
+            if let Some(event) = rpc_exposed_event(address) {
+                log(&event).map_err(RunFailure::Stdout)?;
             }
             Some((server, rpc_listener))
         }
     };
-    let metrics = elo::metrics::Metrics::new_with_indexes(&chain, index_config);
+    let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config, indexes);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
@@ -433,7 +494,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let index_chain = chain.view();
+    let index_chain = chain.clone();
     let index_serve = async {
         match &mut index_runner {
             Some(runner) => {
@@ -441,7 +502,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                 runner
                     .run(|progress| {
                         metrics.set_index_height(progress.name, progress.height);
-                        let tip_height = index_chain.tip().height();
+                        let tip_height = index_chain.snapshot().tip().height();
                         if throttle.should_emit(progress, tip_height, tokio::time::Instant::now()) {
                             log(&elo::logging::Event::Index {
                                 name: progress.name.name(),
@@ -456,7 +517,7 @@ async fn run(options: Options) -> std::process::ExitCode {
             None => std::future::pending().await,
         }
     };
-    let mut node = elo::node::Node::new_with_proxy(
+    let mut node = elo::node::Node::new_with_handle(
         chain,
         peer_manager,
         addr_rng,
@@ -467,7 +528,8 @@ async fn run(options: Options) -> std::process::ExitCode {
         &rpc_peers,
         &rpc_stale_tip,
         addrman_dir,
-    );
+    )
+    .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?;
     let done = beside(
         serve,
         either(
@@ -476,51 +538,38 @@ async fn run(options: Options) -> std::process::ExitCode {
         ),
     )
     .await;
-    if let Some(runner) = &mut index_runner {
-        runner.drain().await;
-    }
-    match done {
-        Either::First(Err(elo::index::RunError::Index(error))) => {
-            if error.is_storage() {
-                node.drain_background().await;
-            } else {
-                node.drain_and_flush().await;
-            }
-            exit(&format_args!("index: {error}"))
-        }
-        Either::First(Err(elo::index::RunError::Stdout(error))) => {
-            node.drain_and_flush().await;
-            exit_stdout(error)
-        }
+    let mut outcome = match done {
+        Either::First(Err(elo::index::RunError::Index(error))) => Err(RunFailure::index(error)),
+        Either::First(Err(elo::index::RunError::Stdout(error)))
+        | Either::Second(Either::First(Err(error))) => Err(RunFailure::Stdout(error)),
         Either::First(Ok(never)) => match never {},
-        Either::Second(Either::First(Ok(()))) => {
-            if let Err(error) = node.shutdown(anchors_dir.as_deref()).await {
-                return exit(&error);
+        Either::Second(Either::First(Ok(()))) => Ok(Stopped::Rpc),
+        Either::Second(Either::Second(Err(signal))) => Ok(Stopped::Signal(signal)),
+        Either::Second(Either::Second(Ok(error))) => Err(match error {
+            elo::node::RunStop::Storage(reason) => RunFailure::Storage(reason),
+            elo::node::RunStop::Fatal(reason) => RunFailure::Fatal(reason),
+            elo::node::RunStop::Stdout(error) => RunFailure::Stdout(error),
+        }),
+    };
+    if let Some(runner) = &mut index_runner
+        && let Err(error) = runner.drain().await
+    {
+        outcome = Err(match outcome {
+            Err(reason) if matches!(reason, RunFailure::Storage(_)) || error.is_storage() => {
+                RunFailure::Storage(format!("{reason}, index: {error}"))
             }
-            last(&elo::logging::Last::StopRpc);
-            std::process::ExitCode::SUCCESS
-        }
-        Either::Second(Either::First(Err(error))) => {
-            node.drain_and_flush().await;
-            exit_stdout(error)
-        }
-        Either::Second(Either::Second(Err(signal))) => {
-            if let Err(error) = node.shutdown(anchors_dir.as_deref()).await {
-                return exit(&error);
-            }
-            stop(signal)
-        }
-        Either::Second(Either::Second(Ok(elo::node::RunStop::Fatal(reason)))) => {
-            node.drain_and_flush().await;
-            exit(&reason)
-        }
-        Either::Second(Either::Second(Ok(elo::node::RunStop::Storage(reason)))) => {
+            Err(reason) => RunFailure::Fatal(format!("{reason}, index: {error}")),
+            Ok(_) => RunFailure::index(error),
+        });
+    }
+    match outcome {
+        Ok(reason) => match node.shutdown(anchors_dir.as_deref()).await {
+            Ok(()) => Ok(reason),
+            Err(error) => Err(RunFailure::Shutdown(error)),
+        },
+        Err(error) => {
             node.drain_background().await;
-            exit(&reason)
-        }
-        Either::Second(Either::Second(Ok(elo::node::RunStop::Stdout(error)))) => {
-            node.drain_and_flush().await;
-            exit_stdout(error)
+            Err(error)
         }
     }
 }
