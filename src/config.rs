@@ -13,23 +13,30 @@ pub enum AsmapConfig {
     Disabled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spanned<T> {
+    pub value: T,
+    pub line: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Section {
-    pub datadir: Option<String>,
-    pub blockfilterindex: Option<bool>,
-    pub txindex: Option<bool>,
-    pub nursery_bytes: Option<String>,
-    pub metrics: Option<String>,
-    pub rpc: Option<String>,
-    pub rpc_cookie: Option<String>,
-    pub assumevalid: Option<String>,
-    pub v1: Option<bool>,
-    pub script_threads: Option<String>,
-    pub asmap: Option<AsmapConfig>,
+    pub datadir: Option<Spanned<String>>,
+    pub blockfilterindex: Option<Spanned<bool>>,
+    pub txindex: Option<Spanned<bool>>,
+    pub nursery_bytes: Option<Spanned<String>>,
+    pub metrics: Option<Spanned<String>>,
+    pub rpc: Option<Spanned<String>>,
+    pub rpc_cookie: Option<Spanned<String>>,
+    pub assumevalid: Option<Spanned<String>>,
+    pub v1: Option<Spanned<bool>>,
+    pub script_threads: Option<Spanned<String>>,
+    pub asmap: Option<Spanned<AsmapConfig>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    pub path: std::path::PathBuf,
     pub global: Section,
     pub main: Section,
     pub testnet4: Section,
@@ -52,6 +59,17 @@ pub enum ConfigErrorKind {
         key: &'static str,
         expected: &'static str,
     },
+    EmptyPath(&'static str),
+    InvalidAddress {
+        key: &'static str,
+        value: String,
+    },
+    InvalidAssumeValid(String),
+    InvalidNurseryBytes(String),
+    InvalidScriptThreads(String),
+    RequiresDatadir(&'static str),
+    RpcRequiresDatadirOrCookie,
+    RpcCookieRequiresRpc,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +107,35 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigErrorKind::InvalidType { key, expected } => {
                 write!(f, "expected {expected} for '{key}'")
+            }
+            ConfigErrorKind::EmptyPath(key) => {
+                write!(f, "key '{key}' requires a non-empty path")
+            }
+            ConfigErrorKind::InvalidAddress { key, value } => write!(
+                f,
+                "invalid address '{value}' for '{key}' (expected <port> or <ip>:<port>)"
+            ),
+            ConfigErrorKind::InvalidAssumeValid(value) => write!(
+                f,
+                "invalid value '{value}' for 'assumevalid' (expected 64-hex block hash or 0)"
+            ),
+            ConfigErrorKind::InvalidNurseryBytes(value) => write!(
+                f,
+                "invalid value '{value}' for 'nursery-bytes' (expected positive integer)"
+            ),
+            ConfigErrorKind::InvalidScriptThreads(value) => write!(
+                f,
+                "invalid value '{value}' for 'script-threads' (expected 1..={})",
+                crate::script_pool::SCRIPT_THREADS_MAX
+            ),
+            ConfigErrorKind::RequiresDatadir(key) => {
+                write!(f, "'{key}' requires 'datadir'")
+            }
+            ConfigErrorKind::RpcRequiresDatadirOrCookie => {
+                write!(f, "'rpc' requires 'datadir' or 'rpc-cookie'")
+            }
+            ConfigErrorKind::RpcCookieRequiresRpc => {
+                write!(f, "'rpc-cookie' requires 'rpc'")
             }
         }
     }
@@ -181,7 +228,10 @@ enum TomlValue {
 impl Config {
     pub fn parse(text: &str, path: &std::path::Path) -> Result<Self, ConfigError> {
         check_size(text.len(), path)?;
-        let mut config = Config::default();
+        let mut config = Config {
+            path: path.to_path_buf(),
+            ..Config::default()
+        };
         let mut section = &mut config.global;
         let mut main = Some(&mut config.main);
         let mut testnet4 = Some(&mut config.testnet4);
@@ -241,10 +291,25 @@ impl Config {
             let value_text = trim_toml_ws(raw_value);
             let value = parse_toml_value(value_text)
                 .ok_or_else(|| error(path, line_number, ConfigErrorKind::Syntax))?;
-            apply_key(section, key, value).map_err(|kind| error(path, line_number, kind))?;
+            apply_key(section, key, value, line_number)
+                .map_err(|kind| error(path, line_number, kind))?;
         }
 
         Ok(config)
+    }
+
+    pub fn sections(&self) -> [&Section; 5] {
+        [
+            &self.global,
+            &self.main,
+            &self.testnet4,
+            &self.signet,
+            &self.regtest,
+        ]
+    }
+
+    pub fn error(&self, line: usize, kind: ConfigErrorKind) -> ConfigError {
+        error(&self.path, line, kind)
     }
 
     pub fn for_network(&self, network: crate::chainparams::Network) -> Section {
@@ -448,72 +513,90 @@ fn expect_string_or_integer(
     }
 }
 
-fn set_once<T>(slot: &mut Option<T>, key: &'static str, value: T) -> Result<(), ConfigErrorKind> {
+fn set_once<T>(
+    slot: &mut Option<Spanned<T>>,
+    key: &'static str,
+    value: T,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
     if slot.is_some() {
         return Err(ConfigErrorKind::DuplicateKey(key));
     }
-    *slot = Some(value);
+    *slot = Some(Spanned { value, line });
     Ok(())
 }
 
-fn apply_key(section: &mut Section, key: &str, value: TomlValue) -> Result<(), ConfigErrorKind> {
+fn apply_key(
+    section: &mut Section,
+    key: &str,
+    value: TomlValue,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
     match key {
         "datadir" => {
             let text = expect_string("datadir", value)?;
-            set_once(&mut section.datadir, "datadir", text)
+            set_once(&mut section.datadir, "datadir", text, line)
         }
         "blockfilterindex" => {
             let flag = expect_bool("blockfilterindex", value)?;
-            set_once(&mut section.blockfilterindex, "blockfilterindex", flag)
+            set_once(
+                &mut section.blockfilterindex,
+                "blockfilterindex",
+                flag,
+                line,
+            )
         }
         "txindex" => {
             let flag = expect_bool("txindex", value)?;
-            set_once(&mut section.txindex, "txindex", flag)
+            set_once(&mut section.txindex, "txindex", flag, line)
         }
         "nursery-bytes" => {
             let digits = expect_integer("nursery-bytes", value)?;
-            set_once(&mut section.nursery_bytes, "nursery-bytes", digits)
+            set_once(&mut section.nursery_bytes, "nursery-bytes", digits, line)
         }
         "metrics" => {
             let text = expect_string_or_integer("metrics", value)?;
-            set_once(&mut section.metrics, "metrics", text)
+            set_once(&mut section.metrics, "metrics", text, line)
         }
         "rpc" => {
             let text = expect_string_or_integer("rpc", value)?;
-            set_once(&mut section.rpc, "rpc", text)
+            set_once(&mut section.rpc, "rpc", text, line)
         }
         "rpc-cookie" => {
             let text = expect_string("rpc-cookie", value)?;
-            set_once(&mut section.rpc_cookie, "rpc-cookie", text)
+            set_once(&mut section.rpc_cookie, "rpc-cookie", text, line)
         }
         "assumevalid" => {
             let text = expect_string_or_integer("assumevalid", value)?;
-            set_once(&mut section.assumevalid, "assumevalid", text)
+            set_once(&mut section.assumevalid, "assumevalid", text, line)
         }
         "v1" => {
             let flag = expect_bool("v1", value)?;
-            set_once(&mut section.v1, "v1", flag)
+            set_once(&mut section.v1, "v1", flag, line)
         }
         "script-threads" => {
             let digits = expect_integer("script-threads", value)?;
-            set_once(&mut section.script_threads, "script-threads", digits)
+            set_once(&mut section.script_threads, "script-threads", digits, line)
         }
         "asmap" => {
             let text = expect_string("asmap", value)?;
-            match section.asmap {
+            match section.asmap.as_ref().map(|entry| &entry.value) {
                 Some(AsmapConfig::File(_)) => Err(ConfigErrorKind::DuplicateKey("asmap")),
                 Some(AsmapConfig::Disabled | AsmapConfig::Embedded) => {
                     Err(ConfigErrorKind::ConflictingKeys("asmap", "no-asmap"))
                 }
                 None => {
-                    section.asmap = Some(AsmapConfig::File(text));
+                    section.asmap = Some(Spanned {
+                        value: AsmapConfig::File(text),
+                        line,
+                    });
                     Ok(())
                 }
             }
         }
         "no-asmap" => {
             let flag = expect_bool("no-asmap", value)?;
-            match section.asmap {
+            match section.asmap.as_ref().map(|entry| &entry.value) {
                 Some(AsmapConfig::Disabled | AsmapConfig::Embedded) => {
                     Err(ConfigErrorKind::DuplicateKey("no-asmap"))
                 }
@@ -521,10 +604,13 @@ fn apply_key(section: &mut Section, key: &str, value: TomlValue) -> Result<(), C
                     Err(ConfigErrorKind::ConflictingKeys("asmap", "no-asmap"))
                 }
                 None => {
-                    section.asmap = Some(if flag {
-                        AsmapConfig::Disabled
-                    } else {
-                        AsmapConfig::Embedded
+                    section.asmap = Some(Spanned {
+                        value: if flag {
+                            AsmapConfig::Disabled
+                        } else {
+                            AsmapConfig::Embedded
+                        },
+                        line,
                     });
                     Ok(())
                 }
@@ -552,41 +638,116 @@ pub(crate) mod fuzz {
     fn assert_section_invariants(section: &super::Section) {
         let super::Section {
             datadir,
-            blockfilterindex: _,
-            txindex: _,
+            blockfilterindex,
+            txindex,
             nursery_bytes,
             metrics,
             rpc,
             rpc_cookie,
             assumevalid,
-            v1: _,
+            v1,
             script_threads,
             asmap,
         } = section;
         if let Some(datadir) = datadir {
-            assert_no_nul(datadir);
+            assert!(datadir.line >= 1);
+            assert_no_nul(&datadir.value);
+        }
+        if let Some(blockfilterindex) = blockfilterindex {
+            assert!(blockfilterindex.line >= 1);
+        }
+        if let Some(txindex) = txindex {
+            assert!(txindex.line >= 1);
         }
         if let Some(nursery_bytes) = nursery_bytes {
-            assert_canonical_uint(nursery_bytes);
+            assert!(nursery_bytes.line >= 1);
+            assert_canonical_uint(&nursery_bytes.value);
         }
         if let Some(metrics) = metrics {
-            assert_no_nul(metrics);
+            assert!(metrics.line >= 1);
+            assert_no_nul(&metrics.value);
         }
         if let Some(rpc) = rpc {
-            assert_no_nul(rpc);
+            assert!(rpc.line >= 1);
+            assert_no_nul(&rpc.value);
         }
         if let Some(rpc_cookie) = rpc_cookie {
-            assert_no_nul(rpc_cookie);
+            assert!(rpc_cookie.line >= 1);
+            assert_no_nul(&rpc_cookie.value);
         }
         if let Some(assumevalid) = assumevalid {
-            assert_no_nul(assumevalid);
+            assert!(assumevalid.line >= 1);
+            assert_no_nul(&assumevalid.value);
+        }
+        if let Some(v1) = v1 {
+            assert!(v1.line >= 1);
         }
         if let Some(script_threads) = script_threads {
-            assert_canonical_uint(script_threads);
+            assert!(script_threads.line >= 1);
+            assert_canonical_uint(&script_threads.value);
         }
-        if let Some(super::AsmapConfig::File(path)) = asmap {
-            assert_no_nul(path);
+        if let Some(asmap) = asmap {
+            assert!(asmap.line >= 1);
+            if let super::AsmapConfig::File(path) = &asmap.value {
+                assert_no_nul(path);
+            }
         }
+    }
+
+    fn assert_sections_equal_values(left: &super::Section, right: &super::Section) {
+        assert_eq!(
+            left.datadir.as_ref().map(|entry| &entry.value),
+            right.datadir.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.blockfilterindex.map(|entry| entry.value),
+            right.blockfilterindex.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.txindex.map(|entry| entry.value),
+            right.txindex.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.nursery_bytes.as_ref().map(|entry| &entry.value),
+            right.nursery_bytes.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.metrics.as_ref().map(|entry| &entry.value),
+            right.metrics.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.rpc.as_ref().map(|entry| &entry.value),
+            right.rpc.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.rpc_cookie.as_ref().map(|entry| &entry.value),
+            right.rpc_cookie.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.assumevalid.as_ref().map(|entry| &entry.value),
+            right.assumevalid.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.v1.map(|entry| entry.value),
+            right.v1.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.script_threads.as_ref().map(|entry| &entry.value),
+            right.script_threads.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.asmap.as_ref().map(|entry| &entry.value),
+            right.asmap.as_ref().map(|entry| &entry.value)
+        );
+    }
+
+    fn assert_configs_equal_values(left: &super::Config, right: &super::Config) {
+        assert_eq!(left.path, right.path);
+        assert_sections_equal_values(&left.global, &right.global);
+        assert_sections_equal_values(&left.main, &right.main);
+        assert_sections_equal_values(&left.testnet4, &right.testnet4);
+        assert_sections_equal_values(&left.signet, &right.signet);
+        assert_sections_equal_values(&left.regtest, &right.regtest);
     }
 
     fn push_escaped_string(out: &mut String, value: &str) {
@@ -649,18 +810,18 @@ pub(crate) mod fuzz {
         } = section;
         if let Some(datadir) = datadir {
             out.push_str("datadir = ");
-            push_escaped_string(out, datadir);
+            push_escaped_string(out, &datadir.value);
             out.push('\n');
         }
         if let Some(blockfilterindex) = *blockfilterindex {
-            out.push_str(if blockfilterindex {
+            out.push_str(if blockfilterindex.value {
                 "blockfilterindex = true\n"
             } else {
                 "blockfilterindex = false\n"
             });
         }
         if let Some(txindex) = *txindex {
-            out.push_str(if txindex {
+            out.push_str(if txindex.value {
                 "txindex = true\n"
             } else {
                 "txindex = false\n"
@@ -668,38 +829,42 @@ pub(crate) mod fuzz {
         }
         if let Some(nursery_bytes) = nursery_bytes {
             out.push_str("nursery-bytes = ");
-            out.push_str(nursery_bytes);
+            out.push_str(&nursery_bytes.value);
             out.push('\n');
         }
         if let Some(metrics) = metrics {
             out.push_str("metrics = ");
-            push_escaped_string(out, metrics);
+            push_escaped_string(out, &metrics.value);
             out.push('\n');
         }
         if let Some(rpc) = rpc {
             out.push_str("rpc = ");
-            push_escaped_string(out, rpc);
+            push_escaped_string(out, &rpc.value);
             out.push('\n');
         }
         if let Some(rpc_cookie) = rpc_cookie {
             out.push_str("rpc-cookie = ");
-            push_escaped_string(out, rpc_cookie);
+            push_escaped_string(out, &rpc_cookie.value);
             out.push('\n');
         }
         if let Some(assumevalid) = assumevalid {
             out.push_str("assumevalid = ");
-            push_escaped_string(out, assumevalid);
+            push_escaped_string(out, &assumevalid.value);
             out.push('\n');
         }
         if let Some(v1) = *v1 {
-            out.push_str(if v1 { "v1 = true\n" } else { "v1 = false\n" });
+            out.push_str(if v1.value {
+                "v1 = true\n"
+            } else {
+                "v1 = false\n"
+            });
         }
         if let Some(script_threads) = script_threads {
             out.push_str("script-threads = ");
-            out.push_str(script_threads);
+            out.push_str(&script_threads.value);
             out.push('\n');
         }
-        match asmap {
+        match asmap.as_ref().map(|entry| &entry.value) {
             Some(super::AsmapConfig::File(path)) => {
                 out.push_str("asmap = ");
                 push_escaped_string(out, path);
@@ -715,6 +880,7 @@ pub(crate) mod fuzz {
     fn serialize_canonical(config: &super::Config) -> String {
         use crate::chainparams::Network;
         let super::Config {
+            path: _,
             global,
             main,
             testnet4,
@@ -820,7 +986,9 @@ pub(crate) mod fuzz {
                 }
                 let canonical = serialize_canonical(&config);
                 if canonical.len() <= super::MAX_CONFIG_BYTES {
-                    assert_eq!(super::Config::parse(&canonical, path), Ok(config));
+                    let reparsed = super::Config::parse(&canonical, path)
+                        .expect("canonical config within size limit must parse");
+                    assert_configs_equal_values(&reparsed, &config);
                 } else {
                     assert_eq!(
                         super::Config::parse(&canonical, path),
@@ -879,7 +1047,9 @@ pub(crate) mod fuzz {
 
 #[cfg(test)]
 mod tests {
-    use super::{AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES};
+    use super::{
+        AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, Spanned,
+    };
     use crate::chainparams::Network;
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
@@ -936,42 +1106,170 @@ no-asmap = false
 script-threads = 2
 ";
         let config = parse(toml).unwrap();
+        assert_eq!(config.path, std::path::Path::new("elo.toml"));
 
         let main = config.for_network(Network::Mainnet);
-        assert_eq!(main.datadir.as_deref(), Some("/var/lib/elo"));
-        assert_eq!(main.blockfilterindex, Some(true));
-        assert_eq!(main.txindex, Some(true));
-        assert_eq!(main.nursery_bytes.as_deref(), Some("67108864"));
-        assert_eq!(main.metrics.as_deref(), Some("9091"));
-        assert_eq!(main.rpc.as_deref(), Some("8332"));
-        assert_eq!(main.rpc_cookie.as_deref(), Some("/run/elo/.cookie"));
-        assert_eq!(main.assumevalid.as_deref(), Some("0"));
-        assert_eq!(main.v1, Some(false));
-        assert_eq!(main.script_threads.as_deref(), Some("4"));
+        assert_eq!(
+            main.datadir,
+            Some(Spanned {
+                value: "/var/lib/elo".to_owned(),
+                line: 3,
+            })
+        );
+        assert_eq!(
+            main.blockfilterindex,
+            Some(Spanned {
+                value: true,
+                line: 4,
+            })
+        );
+        assert_eq!(
+            main.txindex,
+            Some(Spanned {
+                value: true,
+                line: 5,
+            })
+        );
+        assert_eq!(
+            main.nursery_bytes,
+            Some(Spanned {
+                value: "67108864".to_owned(),
+                line: 6,
+            })
+        );
+        assert_eq!(
+            main.metrics,
+            Some(Spanned {
+                value: "9091".to_owned(),
+                line: 16,
+            })
+        );
+        assert_eq!(
+            main.rpc,
+            Some(Spanned {
+                value: "8332".to_owned(),
+                line: 8,
+            })
+        );
+        assert_eq!(
+            main.rpc_cookie,
+            Some(Spanned {
+                value: "/run/elo/.cookie".to_owned(),
+                line: 9,
+            })
+        );
+        assert_eq!(
+            main.assumevalid,
+            Some(Spanned {
+                value: "0".to_owned(),
+                line: 10,
+            })
+        );
+        assert_eq!(
+            main.v1,
+            Some(Spanned {
+                value: false,
+                line: 17,
+            })
+        );
+        assert_eq!(
+            main.script_threads,
+            Some(Spanned {
+                value: "4".to_owned(),
+                line: 12,
+            })
+        );
         assert_eq!(
             main.asmap,
-            Some(AsmapConfig::File("/etc/elo/asmap.dat".to_owned()))
+            Some(Spanned {
+                value: AsmapConfig::File("/etc/elo/asmap.dat".to_owned()),
+                line: 13,
+            })
         );
 
         let t4 = config.for_network(Network::Testnet4);
-        assert_eq!(t4.datadir.as_deref(), Some("/var/lib/elo-t4"));
-        assert_eq!(t4.blockfilterindex, Some(false));
-        assert_eq!(t4.txindex, Some(false));
-        assert_eq!(t4.v1, Some(true));
-        assert_eq!(t4.asmap, Some(AsmapConfig::Disabled));
+        assert_eq!(
+            t4.datadir,
+            Some(Spanned {
+                value: "/var/lib/elo-t4".to_owned(),
+                line: 20,
+            })
+        );
+        assert_eq!(
+            t4.blockfilterindex,
+            Some(Spanned {
+                value: false,
+                line: 21,
+            })
+        );
+        assert_eq!(
+            t4.txindex,
+            Some(Spanned {
+                value: false,
+                line: 22,
+            })
+        );
+        assert_eq!(
+            t4.v1,
+            Some(Spanned {
+                value: true,
+                line: 11,
+            })
+        );
+        assert_eq!(
+            t4.asmap,
+            Some(Spanned {
+                value: AsmapConfig::Disabled,
+                line: 23,
+            })
+        );
 
         let signet = config.for_network(Network::Signet);
-        assert_eq!(signet.nursery_bytes.as_deref(), Some("33554432"));
-        assert_eq!(signet.rpc_cookie.as_deref(), Some("/run/elo/signet.cookie"));
         assert_eq!(
-            signet.assumevalid.as_deref(),
-            Some("0000000000000000000000000000000000000000000000000000000000000001")
+            signet.nursery_bytes,
+            Some(Spanned {
+                value: "33554432".to_owned(),
+                line: 26,
+            })
         );
-        assert_eq!(signet.rpc.as_deref(), Some("127.0.0.1:38332"));
+        assert_eq!(
+            signet.rpc_cookie,
+            Some(Spanned {
+                value: "/run/elo/signet.cookie".to_owned(),
+                line: 27,
+            })
+        );
+        assert_eq!(
+            signet.assumevalid,
+            Some(Spanned {
+                value: "0000000000000000000000000000000000000000000000000000000000000001"
+                    .to_owned(),
+                line: 28,
+            })
+        );
+        assert_eq!(
+            signet.rpc,
+            Some(Spanned {
+                value: "127.0.0.1:38332".to_owned(),
+                line: 29,
+            })
+        );
 
         let regtest = config.for_network(Network::Regtest);
-        assert_eq!(regtest.asmap, Some(AsmapConfig::Embedded));
-        assert_eq!(regtest.script_threads.as_deref(), Some("2"));
+        assert_eq!(
+            regtest.asmap,
+            Some(Spanned {
+                value: AsmapConfig::Embedded,
+                line: 32,
+            })
+        );
+        assert_eq!(
+            regtest.script_threads,
+            Some(Spanned {
+                value: "2".to_owned(),
+                line: 33,
+            })
+        );
     }
 
     #[test]
@@ -979,12 +1277,18 @@ script-threads = 2
         let toml = "datadir = \"/tmp/a=b#c\t\\t\\n\\r\\\\\\\"\" # comment\r\nrpc-cookie = '/tmp/raw\\path\t#1=2'\t# comment\r\n";
         let config = parse(toml).unwrap();
         assert_eq!(
-            config.global.datadir.as_deref(),
-            Some("/tmp/a=b#c\t\t\n\r\\\"")
+            config.global.datadir,
+            Some(Spanned {
+                value: "/tmp/a=b#c\t\t\n\r\\\"".to_owned(),
+                line: 1,
+            })
         );
         assert_eq!(
-            config.global.rpc_cookie.as_deref(),
-            Some("/tmp/raw\\path\t#1=2")
+            config.global.rpc_cookie,
+            Some(Spanned {
+                value: "/tmp/raw\\path\t#1=2".to_owned(),
+                line: 2,
+            })
         );
     }
 
@@ -1049,7 +1353,13 @@ script-threads = 2
     #[test]
     fn parses_standard_escapes_and_rejects_invalid_unicode() {
         let config = parse(r#"datadir = "\u03BB\U0001f600\b\f""#).unwrap();
-        assert_eq!(config.global.datadir.as_deref(), Some("λ😀\x08\x0c"));
+        assert_eq!(
+            config.global.datadir,
+            Some(Spanned {
+                value: "λ😀\x08\x0c".to_owned(),
+                line: 1,
+            })
+        );
         for escape in [r"\u123", r"\ud800", r"\U00110000", r"\u0000", r"\uZZZZ"] {
             let text = format!("datadir = \"{escape}\"");
             assert_eq!(parse(&text).unwrap_err().kind, ConfigErrorKind::Syntax);
@@ -1060,7 +1370,13 @@ script-threads = 2
     fn direct_parse_enforces_the_file_limit_in_bytes() {
         let text = format!("#{} ", "é".repeat(MAX_CONFIG_BYTES / 2 - 1));
         assert_eq!(text.len(), MAX_CONFIG_BYTES);
-        assert_eq!(parse(&text).unwrap(), Config::default());
+        assert_eq!(
+            parse(&text).unwrap(),
+            Config {
+                path: std::path::PathBuf::from("elo.toml"),
+                ..Config::default()
+            }
+        );
         assert_eq!(
             parse(&(text + " ")).unwrap_err().kind,
             ConfigErrorKind::TooLarge
@@ -1151,10 +1467,19 @@ script-threads = 2
 
         let valid = temp_path("valid.toml");
         std::fs::write(&valid, "v1 = true\n").unwrap();
-        assert_eq!(super::load_required(&valid).unwrap().global.v1, Some(true));
+        assert_eq!(
+            super::load_required(&valid).unwrap().global.v1,
+            Some(Spanned {
+                value: true,
+                line: 1,
+            })
+        );
         assert_eq!(
             super::load_optional(&valid).unwrap().unwrap().global.v1,
-            Some(true)
+            Some(Spanned {
+                value: true,
+                line: 1,
+            })
         );
         assert!(matches!(
             super::load_optional(&valid.join("elo.toml")),
@@ -1164,7 +1489,13 @@ script-threads = 2
 
         let exact_max = temp_path("exact-max.toml");
         std::fs::write(&exact_max, vec![b' '; MAX_CONFIG_BYTES]).unwrap();
-        assert_eq!(super::load_required(&exact_max).unwrap(), Config::default());
+        assert_eq!(
+            super::load_required(&exact_max).unwrap(),
+            Config {
+                path: exact_max.clone(),
+                ..Config::default()
+            }
+        );
         std::fs::remove_file(&exact_max).unwrap();
 
         let too_large = temp_path("too-large.toml");
@@ -1190,6 +1521,60 @@ script-threads = 2
             }))
         );
         std::fs::remove_file(&bad_utf8).unwrap();
+    }
+
+    #[test]
+    fn formats_semantic_and_cross_option_errors_with_path_line_and_key() {
+        let path = std::path::PathBuf::from("/etc/elo/elo.toml");
+        let render = |line, kind| {
+            ConfigError {
+                path: path.clone(),
+                line: Some(line),
+                kind,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            render(2, ConfigErrorKind::EmptyPath("datadir")),
+            "/etc/elo/elo.toml:2: key 'datadir' requires a non-empty path"
+        );
+        assert_eq!(
+            render(
+                3,
+                ConfigErrorKind::InvalidAddress {
+                    key: "rpc",
+                    value: "bad".to_owned(),
+                }
+            ),
+            "/etc/elo/elo.toml:3: invalid address 'bad' for 'rpc' (expected <port> or <ip>:<port>)"
+        );
+        assert_eq!(
+            render(4, ConfigErrorKind::InvalidAssumeValid("xyz".to_owned())),
+            "/etc/elo/elo.toml:4: invalid value 'xyz' for 'assumevalid' (expected 64-hex block hash or 0)"
+        );
+        assert_eq!(
+            render(5, ConfigErrorKind::InvalidNurseryBytes("0".to_owned())),
+            "/etc/elo/elo.toml:5: invalid value '0' for 'nursery-bytes' (expected positive integer)"
+        );
+        assert_eq!(
+            render(6, ConfigErrorKind::InvalidScriptThreads("999".to_owned())),
+            format!(
+                "/etc/elo/elo.toml:6: invalid value '999' for 'script-threads' (expected 1..={})",
+                crate::script_pool::SCRIPT_THREADS_MAX
+            )
+        );
+        assert_eq!(
+            render(7, ConfigErrorKind::RequiresDatadir("txindex")),
+            "/etc/elo/elo.toml:7: 'txindex' requires 'datadir'"
+        );
+        assert_eq!(
+            render(8, ConfigErrorKind::RpcRequiresDatadirOrCookie),
+            "/etc/elo/elo.toml:8: 'rpc' requires 'datadir' or 'rpc-cookie'"
+        );
+        assert_eq!(
+            render(9, ConfigErrorKind::RpcCookieRequiresRpc),
+            "/etc/elo/elo.toml:9: 'rpc-cookie' requires 'rpc'"
+        );
     }
 
     #[cfg(fuzzing)]
