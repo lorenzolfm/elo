@@ -1073,7 +1073,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         tried_slot_for_group(&self.secret_key, canonical, group)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adding an address needs socket, services, last_seen, source, time penalty, current time, and rng"
+    )]
     pub fn add(
         &mut self,
         addr: impl Into<crate::net::NetSocketAddr>,

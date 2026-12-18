@@ -1236,7 +1236,10 @@ impl Chain {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test opener threads network, storage, clock, work_min, assume_valid, nursery budget, script pool, and migration callback"
+    )]
     fn open_with_storage_work_min_nursery_and_progress<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -2070,7 +2073,10 @@ impl ChainInner {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "chain opener threads network, storage, clock, work_min, assume_valid, nursery budget, script pool, and migration callback"
+    )]
     pub(crate) fn open_with_storage_work_min_and_nursery<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
