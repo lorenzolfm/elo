@@ -1280,6 +1280,7 @@ pub(crate) fn post_linearize(
 }
 
 #[cfg(any(test, fuzzing))]
+#[cfg_attr(false, mutants::skip)]
 mod support {
     use super::{DepGraph, FeeFrac, TxSet};
 
@@ -1757,6 +1758,7 @@ mod support {
 }
 
 #[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub fn cluster_linearize(data: &[u8]) {
         super::support::cluster_linearize(data);
