@@ -35,19 +35,6 @@ fn extract_cli_synopsis(reference: &str) -> Result<String, String> {
     Err("missing CLI synopsis in docs/reference.md".to_owned())
 }
 
-fn run_help() -> String {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-        .arg("--help")
-        .output()
-        .expect("run elo --help");
-    assert!(
-        output.status.success(),
-        "elo --help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("UTF-8 --help output")
-}
-
 fn help_positionals(help: &str) -> &str {
     let usage = help.lines().next().expect("usage line in --help");
     let positionals = usage
@@ -425,32 +412,6 @@ fn extract_config_keys(config_rs: &str) -> Result<std::collections::BTreeSet<Str
     }
     if keys.is_empty() {
         return Err("no config keys extracted from src/config.rs".to_owned());
-    }
-    Ok(keys)
-}
-
-fn extract_help_config_keys(help: &str) -> Result<std::collections::BTreeSet<String>, String> {
-    let marker = "Supported keys match the runtime";
-    let start = help
-        .find(marker)
-        .ok_or_else(|| "elo --help missing supported config keys list".to_owned())?;
-    let rest = &help[start + marker.len()..];
-    let open = rest
-        .find('(')
-        .ok_or_else(|| "elo --help missing '(' in supported config keys list".to_owned())?;
-    let after_open = &rest[open + 1..];
-    let close = after_open
-        .find(')')
-        .ok_or_else(|| "elo --help missing ')' in supported config keys list".to_owned())?;
-    let mut keys = std::collections::BTreeSet::new();
-    for entry in after_open[..close].split(',') {
-        let key = entry.trim();
-        if !key.is_empty() {
-            keys.insert(key.to_owned());
-        }
-    }
-    if keys.is_empty() {
-        return Err("no config keys extracted from elo --help".to_owned());
     }
     Ok(keys)
 }

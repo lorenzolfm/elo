@@ -80,22 +80,6 @@ html {
   -webkit-text-size-adjust: 100%;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-
-  .btn,
-  .copy-btn,
-  .link-card {
-    transition: none;
-  }
-
-  .link-card:hover {
-    transform: none;
-  }
-}
-
 body {
   margin: 0;
   background: var(--bg);
@@ -696,19 +680,98 @@ h3 code,
   border-color: var(--todo-border);
 }
 
-.steps-grid {
+.install-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  margin-bottom: 1.5rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.install-tabs[hidden],
+.install-panel[hidden] {
+  display: none;
+}
+
+.install-tab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.15rem;
+  padding: 0.45rem 0.95rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .install-tab {
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  }
+}
+
+.install-tab:hover {
+  color: var(--ink);
+}
+
+.install-tab[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--accent);
+  border-color: currentColor;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.install-tabs[hidden] ~ .install-panel + .install-panel {
+  margin-top: 1.5rem;
+}
+
+.track-noscript-title {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.install-tabs:not([hidden]) ~ .install-panel .track-noscript-title {
+  display: none;
+}
+
+.steps-grid,
+.utility-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.25rem;
 }
 
-.step-card {
+.utility-grid {
+  margin-top: 1.25rem;
+}
+
+.step-card,
+.utility-card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 1.5rem;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+}
+
+.utility-card h3 {
+  margin: 0 0 0.6rem;
+  font-size: 1.05rem;
 }
 
 .step-head {
@@ -742,6 +805,11 @@ h3 code,
   margin: 0 0 1rem;
   font-size: 0.92rem;
   color: var(--ink-muted);
+}
+
+.step-card .step-desc code {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .code-stack {
@@ -979,7 +1047,8 @@ h3 code,
   .arch-grid,
   .principle-list,
   .status-strip,
-  .steps-grid {
+  .steps-grid,
+  .utility-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -1026,6 +1095,10 @@ h3 code,
 }
 
 @media (max-width: 480px) {
+  .install-tab {
+    padding-inline: 0.55rem;
+  }
+
   p code,
   h3 code,
   .link-desc code {
@@ -1036,5 +1109,21 @@ h3 code,
   .bets-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.15rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .btn,
+  .copy-btn,
+  .link-card {
+    transition: none;
+  }
+
+  .link-card:hover {
+    transform: none;
   }
 }
