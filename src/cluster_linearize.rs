@@ -2269,6 +2269,61 @@ mod tests {
         assert!(checked >= 10, "{checked}");
     }
 
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut bytes = vec![u8::try_from(value & 0x7f).unwrap()];
+        while value > 0x7f {
+            value = (value >> 7) - 1;
+            bytes.push(u8::try_from(value & 0x7f).unwrap() | 0x80);
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    #[test]
+    fn varint_round_trips() {
+        for value in [0, 1, 0x7f, 0x80, 0x3fff, 0x4080, 0x3f_ffff, u64::MAX] {
+            let bytes = varint(value);
+            let mut input = bytes.as_slice();
+            assert_eq!(support::read_varint(&mut input), Some(value));
+            assert!(input.is_empty());
+        }
+        assert_eq!(varint(128), [0x80, 0x00]);
+        assert_eq!(support::read_varint(&mut [0x80].as_slice()), None);
+        assert_eq!(support::read_varint(&mut [0xff; 10].as_slice()), None);
+    }
+
+    #[test]
+    fn fuzz_checks_hold_on_core_clusters() {
+        let mut runs = 0;
+        for (at, (hex, _)) in crate::fixtures::cluster_linearize::OPTIMAL
+            .iter()
+            .enumerate()
+            .step_by(5)
+        {
+            let graph: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            for flags in 0..8u8 {
+                for budget in [0, 600, 0x3f_ffff] {
+                    let mut data = vec![flags];
+                    data.extend(varint(budget));
+                    data.extend(u64::try_from(at).unwrap().to_le_bytes());
+                    data.extend(&graph);
+                    for pick in 0..80 {
+                        data.extend(varint(pick % 3));
+                    }
+                    support::cluster_linearize(&data);
+                    runs += 1;
+                }
+            }
+        }
+        assert_eq!(runs, 46 * 8 * 3);
+        support::cluster_linearize(&[]);
+        support::cluster_linearize(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0]);
+    }
+
+    #[cfg(fuzzing)]
     #[test]
     fn fuzz_seeds_hold_the_invariants() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/cluster_linearize");
@@ -2278,7 +2333,6 @@ mod tests {
             seeds += 1;
         }
         assert!(seeds >= 8, "{seeds}");
-        support::cluster_linearize(&[]);
     }
 
     #[test]
