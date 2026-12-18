@@ -329,8 +329,7 @@ fn encode_block_into(
 ) -> BlockPointer {
     assert_eq!(bytes.len(), BLOCK_SIZE);
     assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
-    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    assert_eq!(payload_len as usize, payload.len());
+    let payload_len = u32::try_from(payload.len()).expect("block payload length fits in u32");
     bytes[0..4].copy_from_slice(&BLOCK_MAGIC);
     bytes[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes[8..12].copy_from_slice(&kind.to_u32().to_le_bytes());
@@ -596,6 +595,7 @@ impl FreeSet {
 
     fn peek_contiguous_available(&self, max_blocks: usize) -> Option<(BlockAddress, usize)> {
         assert!(max_blocks >= 1);
+        assert!(max_blocks <= WRITE_BATCH_BLOCKS_MAX);
         let start = self.peek_available()?;
         let mut run_len = 1usize;
         while run_len < max_blocks {
@@ -1737,6 +1737,27 @@ impl ExternalGrid {
         &self.inner.free_set_pointers
     }
 
+    fn check_write_capacity(&self, count: usize) -> Result<(), GridWriteError> {
+        if self.needs_recovery {
+            return Err(GridWriteError::NeedsRecovery);
+        }
+        let chunks = u64::try_from(self.inner.free_set.chunk_count()).expect("chunk count fits");
+        let headroom = if self.inner.free_set_pointers.is_empty() {
+            chunks.checked_mul(2).expect("chunk headroom fits")
+        } else {
+            chunks
+        };
+        let available = self
+            .inner
+            .free_set
+            .available_count()
+            .saturating_sub(headroom);
+        if u64::try_from(count).expect("block count fits in u64") > available {
+            return Err(GridWriteError::NoSpace);
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_block(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
@@ -1744,19 +1765,8 @@ impl ExternalGrid {
         payload: &[u8],
     ) -> Result<BlockPointer, GridWriteError> {
         assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
-        if self.needs_recovery {
-            return Err(GridWriteError::NeedsRecovery);
-        }
+        self.check_write_capacity(1)?;
         let inner = &mut self.inner;
-        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
-        let reserved_headroom = if inner.free_set_pointers.is_empty() {
-            chunk_count.checked_mul(2).expect("chunk headroom fits")
-        } else {
-            chunk_count
-        };
-        if inner.free_set.available_count() <= reserved_headroom {
-            return Err(GridWriteError::NoSpace);
-        }
         let Some(address) = inner.free_set.peek_available() else {
             return Err(GridWriteError::NoSpace);
         };
@@ -1777,36 +1787,16 @@ impl ExternalGrid {
         storage: &mut dyn crate::storage::Storage,
         blocks: &[(UserBlockKind, &[u8])],
     ) -> Result<Vec<BlockPointer>, GridWriteError> {
-        if self.needs_recovery {
-            return Err(GridWriteError::NeedsRecovery);
-        }
-        if blocks.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.check_write_capacity(blocks.len())?;
         for &(_, payload) in blocks {
             assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
         }
         let inner = &mut self.inner;
-        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
-        let reserved_headroom = if inner.free_set_pointers.is_empty() {
-            chunk_count.checked_mul(2).expect("chunk headroom fits")
-        } else {
-            chunk_count
-        };
-        let requested_count = u64::try_from(blocks.len()).expect("block batch count fits in u64");
-        if inner
-            .free_set
-            .available_count()
-            .saturating_sub(reserved_headroom)
-            < requested_count
-        {
-            return Err(GridWriteError::NoSpace);
-        }
         let mut pointers = Vec::with_capacity(blocks.len());
-        let mut run_bufs: [Option<crate::storage::AlignedSectorBuf>; WRITE_BATCH_BLOCKS_MAX] =
+        let mut run_buffers: [Option<crate::storage::AlignedSectorBuf>; WRITE_BATCH_BLOCKS_MAX] =
             std::array::from_fn(|_| None);
-        let mut written = 0usize;
-        while written < blocks.len() {
+        while pointers.len() < blocks.len() {
+            let written = pointers.len();
             let max_run = (blocks.len() - written).min(WRITE_BATCH_BLOCKS_MAX);
             let Some((start_address, run_len)) = inner.free_set.peek_contiguous_available(max_run)
             else {
@@ -1814,12 +1804,11 @@ impl ExternalGrid {
             };
             assert!(run_len >= 1);
             assert!(run_len <= max_run);
-            let buf = run_bufs[run_len - 1].get_or_insert_with(|| {
+            let buf = run_buffers[run_len - 1].get_or_insert_with(|| {
                 crate::storage::AlignedSectorBuf::new(run_len * BLOCK_SECTORS)
             });
             let buf_bytes = buf.as_bytes_mut();
             assert_eq!(buf_bytes.len(), run_len * BLOCK_SIZE);
-            let mut run_pointers = Vec::with_capacity(run_len);
             for offset in 0..run_len {
                 let address = BlockAddress::new(start_address.get() + (offset as u64))
                     .expect("contiguous address within block_count_max");
@@ -1828,18 +1817,16 @@ impl ExternalGrid {
                 let (kind, payload) = blocks[written + offset];
                 let slot = &mut buf_bytes[offset * BLOCK_SIZE..(offset + 1) * BLOCK_SIZE];
                 let pointer = encode_block_into(slot, BlockKind::User(kind), address, payload);
-                run_pointers.push(pointer);
+                pointers.push(pointer);
             }
             storage.write_aligned_bytes(self.file, block_start_sector(start_address), buf)?;
-            for pointer in &run_pointers {
+            for pointer in &pointers[written..] {
                 inner.free_set.acquire_specific(pointer.address);
             }
             self.mutation_epoch = self
                 .mutation_epoch
                 .checked_add(1)
                 .expect("grid mutation epoch fits in u64");
-            pointers.extend_from_slice(&run_pointers);
-            written += run_len;
         }
         assert_eq!(pointers.len(), blocks.len());
         Ok(pointers)
@@ -2291,6 +2278,8 @@ pub(crate) mod sim {
 
     #[derive(Clone, Debug)]
     pub(crate) struct SimStorage {
+        #[cfg(test)]
+        block_writes: Option<Vec<(u64, usize)>>,
         state: std::sync::Arc<std::sync::Mutex<SimState>>,
     }
 
@@ -2301,6 +2290,8 @@ pub(crate) mod sim {
             #[cfg(not(test))]
             let state = SimState::new();
             SimStorage {
+                #[cfg(test)]
+                block_writes: None,
                 state: std::sync::Arc::new(std::sync::Mutex::new(state)),
             }
         }
@@ -2308,6 +2299,8 @@ pub(crate) mod sim {
         #[cfg(test)]
         pub(crate) fn with_trace() -> SimStorage {
             SimStorage {
+                #[cfg(test)]
+                block_writes: None,
                 state: std::sync::Arc::new(std::sync::Mutex::new(SimState::new(true))),
             }
         }
@@ -2332,6 +2325,8 @@ pub(crate) mod sim {
                 );
             }
             SimStorage {
+                #[cfg(test)]
+                block_writes: None,
                 state: std::sync::Arc::new(std::sync::Mutex::new(SimState {
                     files,
                     #[cfg(test)]
@@ -2381,6 +2376,8 @@ pub(crate) mod sim {
                 );
             }
             SimStorage {
+                #[cfg(test)]
+                block_writes: None,
                 state: std::sync::Arc::new(std::sync::Mutex::new(SimState {
                     files,
                     #[cfg(test)]
@@ -2400,6 +2397,18 @@ pub(crate) mod sim {
             state
                 .file(file)
                 .map_or(0, |sim_file| sim_file.pending.len())
+        }
+
+        #[cfg(test)]
+        pub(crate) fn trace_block_writes(&mut self) {
+            self.block_writes = Some(Vec::new());
+        }
+
+        #[cfg(test)]
+        pub(crate) fn block_writes(&self) -> &[(u64, usize)] {
+            self.block_writes
+                .as_deref()
+                .expect("block write tracing enabled")
         }
 
         #[cfg(test)]
@@ -2681,6 +2690,12 @@ pub(crate) mod sim {
             data: &[crate::storage::Sector],
         ) -> Result<(), crate::storage::StorageError> {
             assert!(!data.is_empty());
+            #[cfg(test)]
+            if let Some(writes) = &mut self.block_writes {
+                assert!(data.len().is_multiple_of(super::BLOCK_SECTORS));
+                assert!(data.len() <= crate::storage::IO_CHUNK_SECTORS_MAX);
+                writes.push((start_sector, data.len() / super::BLOCK_SECTORS));
+            }
             let mut state = self.lock_state();
             state.maybe_fail(file, crate::storage::Operation::Write)?;
             if state.phantom_next_write {
@@ -5012,105 +5027,59 @@ mod tests {
     }
 
     #[test]
+    fn batched_grid_writes_stop_at_capacity_and_reserve_checkpoint_space() {
+        let mut free_set = super::FreeSet::new(65);
+        for _ in 0..63 {
+            free_set.acquire().unwrap();
+        }
+        assert_eq!(
+            free_set.peek_contiguous_available(super::WRITE_BATCH_BLOCKS_MAX),
+            Some((super::BlockAddress::new(64).unwrap(), 2))
+        );
+
+        let mut storage = super::sim::SimStorage::new();
+        storage.trace_block_writes();
+        let mut grid = super::ExternalGrid::new_empty(crate::storage::FileId::TxidGrid, 6);
+        let batch = [(super::UserBlockKind::TableData, &[1u8][..]); 5];
+        assert_eq!(
+            grid.write_blocks(&mut storage, &batch),
+            Err(super::GridWriteError::NoSpace)
+        );
+        assert!(storage.block_writes().is_empty());
+        let pointers = grid.write_blocks(&mut storage, &batch[..4]).unwrap();
+        assert_eq!(pointers.len(), 4);
+        assert_eq!(grid.free_set().available_count(), 2);
+        let checkpoint = grid
+            .prepare_checkpoint(&mut storage, Some(pointers[0]))
+            .unwrap();
+        grid.finish_checkpoint(checkpoint);
+        assert_eq!(grid.free_set().available_count(), 1);
+        assert_eq!(
+            grid.write_blocks(&mut storage, &batch[..1]),
+            Err(super::GridWriteError::NoSpace)
+        );
+        grid.mark_needs_recovery();
+        assert_eq!(
+            grid.write_blocks(&mut storage, &[]),
+            Err(super::GridWriteError::NeedsRecovery)
+        );
+        assert_eq!(storage.block_writes().len(), 2);
+    }
+
+    #[test]
     fn external_grid_batched_writes_contiguous_fragmented_headroom_and_mid_batch_rollback() {
-        #[derive(Debug)]
-        struct CountingStorage {
-            inner: super::sim::SimStorage,
-            aligned_write_calls: Vec<(u64, usize)>,
-            fail_on_call: Option<usize>,
-        }
-
-        impl CountingStorage {
-            fn new() -> CountingStorage {
-                CountingStorage {
-                    inner: super::sim::SimStorage::new(),
-                    aligned_write_calls: Vec::new(),
-                    fail_on_call: None,
-                }
-            }
-        }
-
-        impl crate::storage::Storage for CountingStorage {
-            fn read_sectors(
-                &self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                out: &mut [crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.read_sectors(file, start_sector, out)
-            }
-
-            fn write_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.write_sectors(file, start_sector, data)
-            }
-
-            fn write_aligned_bytes(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &crate::storage::AlignedSectorBuf,
-            ) -> Result<(), crate::storage::StorageError> {
-                let call_index = self.aligned_write_calls.len();
-                let block_count = data.as_bytes().len() / super::BLOCK_SIZE;
-                assert_eq!(data.as_bytes().len() % super::BLOCK_SIZE, 0);
-                self.aligned_write_calls.push((start_sector, block_count));
-                if self.fail_on_call == Some(call_index) {
-                    return Err(crate::storage::StorageError::from_io(
-                        file,
-                        crate::storage::Operation::Write,
-                        &std::io::Error::from(std::io::ErrorKind::WriteZero),
-                    ));
-                }
-                self.inner.write_aligned_bytes(file, start_sector, data)
-            }
-
-            fn sync(
-                &mut self,
-                file: crate::storage::FileId,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.sync(file)
-            }
-
-            fn truncate_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                sector_count: u64,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.truncate_sectors(file, sector_count)
-            }
-
-            fn file_bytes(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Result<u64, crate::storage::StorageError> {
-                self.inner.file_bytes(file)
-            }
-
-            fn remove_segments_above(
-                &mut self,
-                kind: crate::storage::SegmentKind,
-                max_segment: u32,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.remove_segments_above(kind, max_segment)
-            }
-        }
-
         let file = crate::storage::FileId::UtxoGrid;
         let capacity = 80u64;
-        let mut storage = CountingStorage::new();
+        let mut storage = super::sim::SimStorage::new();
+        storage.trace_block_writes();
         let mut grid = super::ExternalGrid::new_empty(file, capacity);
 
         let empty_ptrs = grid.write_blocks(&mut storage, &[]).unwrap();
         assert!(empty_ptrs.is_empty());
-        assert!(storage.aligned_write_calls.is_empty());
+        assert!(storage.block_writes().is_empty());
 
         let payloads: Vec<Vec<u8>> = (0..10usize)
-            .map(|i| vec![(i as u8).wrapping_mul(17); i * 111])
+            .map(|i| vec![(i as u8).wrapping_mul(17); (9 - i) * 111])
             .collect();
         let kinds = [
             super::UserBlockKind::Filter,
@@ -5127,7 +5096,7 @@ mod tests {
         let ptrs = grid.write_blocks(&mut storage, &batch).unwrap();
         assert_eq!(ptrs.len(), 10);
         assert_eq!(
-            storage.aligned_write_calls,
+            storage.block_writes(),
             vec![
                 (
                     super::block_start_sector(super::BlockAddress::new(1).unwrap()),
@@ -5163,7 +5132,7 @@ mod tests {
             .unwrap();
         grid.finish_checkpoint(prep2);
 
-        storage.aligned_write_calls.clear();
+        storage.trace_block_writes();
         let frag_payloads: Vec<Vec<u8>> = (0..6usize)
             .map(|i| vec![0xA0 + (i as u8); 64 + i * 33])
             .collect();
@@ -5176,7 +5145,7 @@ mod tests {
         let frag_addrs: Vec<u64> = frag_ptrs.iter().map(|p| p.address.get()).collect();
         assert_eq!(frag_addrs, vec![2, 4, 5, 7, 8, 9]);
         assert_eq!(
-            storage.aligned_write_calls,
+            storage.block_writes(),
             vec![
                 (
                     super::block_start_sector(super::BlockAddress::new(2).unwrap()),
@@ -5205,31 +5174,31 @@ mod tests {
         grid.finish_checkpoint(prep3);
 
         let before_err_avail = grid.free_set().available_count();
-        storage.aligned_write_calls.clear();
-        storage.fail_on_call = Some(1);
+        storage.trace_block_writes();
+        storage.set_fail_at(1, std::io::ErrorKind::WriteZero);
         let err = grid.write_blocks(&mut storage, &batch).unwrap_err();
         assert!(matches!(err, super::GridWriteError::Io(_)));
-        assert_eq!(storage.aligned_write_calls.len(), 2);
+        assert_eq!(storage.block_writes().len(), 2);
         assert_eq!(grid.free_set().available_count(), before_err_avail - 4);
         grid.rollback();
         assert_eq!(grid.free_set().available_count(), before_err_avail);
 
-        storage.fail_on_call = None;
+        storage.clear_fail();
         let chunks = super::free_set_chunk_count(capacity) as u64;
         let usable = grid.free_set().available_count() - chunks;
         let over_payload = vec![0x55u8; 16];
         let over_batch: Vec<(super::UserBlockKind, &[u8])> = (0..(usable as usize + 1))
             .map(|_| (super::UserBlockKind::TableData, over_payload.as_slice()))
             .collect();
-        storage.aligned_write_calls.clear();
+        storage.trace_block_writes();
         assert_eq!(
             grid.write_blocks(&mut storage, &over_batch),
             Err(super::GridWriteError::NoSpace)
         );
-        assert!(storage.aligned_write_calls.is_empty());
+        assert!(storage.block_writes().is_empty());
         assert_eq!(grid.free_set().available_count(), before_err_avail);
 
-        let mut boundary_storage = CountingStorage::new();
+        let mut boundary_storage = super::sim::SimStorage::new();
         let mut boundary_grid = super::ExternalGrid::new_empty(file, 128);
         let fill_payload = vec![0x11u8; 8];
         let fill_batch: Vec<(super::UserBlockKind, &[u8])> = (0..62)
@@ -5238,7 +5207,7 @@ mod tests {
         boundary_grid
             .write_blocks(&mut boundary_storage, &fill_batch)
             .unwrap();
-        boundary_storage.aligned_write_calls.clear();
+        boundary_storage.trace_block_writes();
         let cross_batch: Vec<(super::UserBlockKind, &[u8])> = (0..4)
             .map(|_| (super::UserBlockKind::TableData, fill_payload.as_slice()))
             .collect();
@@ -5248,7 +5217,7 @@ mod tests {
         let cross_addrs: Vec<u64> = cross_ptrs.iter().map(|p| p.address.get()).collect();
         assert_eq!(cross_addrs, vec![63, 64, 65, 66]);
         assert_eq!(
-            boundary_storage.aligned_write_calls,
+            boundary_storage.block_writes(),
             vec![(
                 super::block_start_sector(super::BlockAddress::new(63).unwrap()),
                 4
