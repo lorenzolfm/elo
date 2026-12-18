@@ -2255,12 +2255,45 @@ pub(crate) struct FilterTip {
     pub(crate) filter_header: bitcoin_hashes::sha256d::Hash,
 }
 
+pub(crate) struct PendingFilter {
+    filter: crate::blockfilter::BasicFilter,
+    hash: bitcoin_hashes::sha256d::Hash,
+    header: bitcoin_hashes::sha256d::Hash,
+}
+
+impl PendingFilter {
+    pub(crate) fn new(
+        filter: crate::blockfilter::BasicFilter,
+        previous: bitcoin_hashes::sha256d::Hash,
+    ) -> (Self, bitcoin_hashes::sha256d::Hash) {
+        let hash = filter.filter_hash();
+        let header = crate::blockfilter::filter_header(hash, previous);
+        (
+            Self {
+                filter,
+                hash,
+                header,
+            },
+            header,
+        )
+    }
+
+    pub(crate) fn record(&self) -> FilterRecord<'_> {
+        FilterRecord {
+            block_hash: *self.filter.block_hash().as_byte_array(),
+            filter_hash: *self.hash.as_byte_array(),
+            filter_header: *self.header.as_byte_array(),
+            raw_filter: self.filter.as_bytes(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FilterRecord<'a> {
-    pub(crate) block_hash: [u8; 32],
-    pub(crate) filter_hash: [u8; 32],
-    pub(crate) filter_header: [u8; 32],
-    pub(crate) raw_filter: &'a [u8],
+    block_hash: [u8; 32],
+    filter_hash: [u8; 32],
+    filter_header: [u8; 32],
+    raw_filter: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10865,8 +10898,16 @@ pub(crate) mod test_support {
         Once(usize, std::io::ErrorKind),
     }
 
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct ReadCounts {
+        pub(crate) block_calls: usize,
+        pub(crate) undo_calls: usize,
+        pub(crate) sectors: usize,
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct SimDisk {
+        pub(crate) reads: ReadCounts,
         files: std::collections::BTreeMap<FileKey, SimFile>,
         ops: Vec<RecordedOp>,
         fail_at: Option<FailSchedule>,
@@ -10920,6 +10961,7 @@ pub(crate) mod test_support {
                 ops: Vec::new(),
                 fail_at: None,
                 op_count: 0,
+                reads: ReadCounts::default(),
             }
         }
 
@@ -10968,6 +11010,7 @@ pub(crate) mod test_support {
                 ops: Vec::new(),
                 fail_at: None,
                 op_count: 0,
+                reads: ReadCounts::default(),
             }
         }
 
@@ -11189,6 +11232,7 @@ pub(crate) mod test_support {
                     ops: Vec::new(),
                     fail_at: None,
                     op_count: 0,
+                    reads: ReadCounts::default(),
                 }
             };
 
@@ -11286,6 +11330,12 @@ pub(crate) mod test_support {
             out: &mut [super::Sector],
         ) -> Result<(), super::StorageError> {
             let mut disk = self.disk.lock().unwrap();
+            disk.reads.sectors += out.len();
+            match file {
+                super::FileId::BlockSegment(_) => disk.reads.block_calls += 1,
+                super::FileId::UndoSegment(_) => disk.reads.undo_calls += 1,
+                _ => {}
+            }
             disk.maybe_fail(file, super::Operation::Read)?;
             let owned;
             let bytes: &[u8] = match disk.file_opt(file) {

@@ -252,13 +252,59 @@ pub(crate) struct ConsumerTip {
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockInput {
+    Block,
+    BlockAndUndo,
+    TxSpans,
+}
+
 #[derive(Debug)]
-pub(crate) struct ConnectedBlock<'a> {
-    pub(crate) height: std::num::NonZeroUsize,
-    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
-    pub(crate) block: Option<&'a crate::block::Block>,
-    pub(crate) raw_undo: Option<&'a [u8]>,
-    pub(crate) tx_spans: Option<&'a [(u32, u32)]>,
+pub(crate) struct ConnectedBlock {
+    height: std::num::NonZeroUsize,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    data: BlockData,
+}
+
+#[derive(Debug)]
+enum BlockData {
+    SpansOnly(Vec<(u32, u32)>),
+    Decoded {
+        block: crate::block::Block,
+        raw_undo: Option<Vec<u8>>,
+        tx_spans: Option<Vec<(u32, u32)>>,
+    },
+}
+
+impl ConnectedBlock {
+    fn decoded(&self) -> &crate::block::Block {
+        let BlockData::Decoded { block, .. } = &self.data else {
+            unreachable!("consumer requires a decoded block");
+        };
+        block
+    }
+
+    fn undo(&self) -> &[u8] {
+        let BlockData::Decoded {
+            raw_undo: Some(undo),
+            ..
+        } = &self.data
+        else {
+            unreachable!("consumer requires undo");
+        };
+        undo
+    }
+
+    fn tx_spans(&self) -> &[(u32, u32)] {
+        match &self.data {
+            BlockData::SpansOnly(spans)
+            | BlockData::Decoded {
+                tx_spans: Some(spans),
+                ..
+            } => spans,
+            BlockData::Decoded { tx_spans: None, .. } => unreachable!("consumer requires spans"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,11 +324,7 @@ pub(crate) enum StepOutcome {
 pub(crate) trait IndexConsumer: Send {
     fn name(&self) -> IndexName;
 
-    fn needs_undo(&self) -> bool;
-
-    fn needs_decoded_block(&self) -> bool;
-
-    fn needs_tx_spans(&self) -> bool;
+    fn input(&self) -> BlockInput;
 
     fn committed_tip(&self) -> Option<ConsumerTip>;
 
@@ -296,7 +338,7 @@ pub(crate) trait IndexConsumer: Send {
 
     fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError>;
 
-    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError>;
+    fn on_connect(&mut self, block: &ConnectedBlock) -> Result<(), IndexError>;
 
     fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError>;
 
@@ -352,9 +394,7 @@ pub(crate) trait IndexBackend: Send {
 
     const NAME: IndexName;
     const INITIAL_STATE: Self::State;
-    const NEEDS_UNDO: bool;
-    const NEEDS_DECODED_BLOCK: bool;
-    const NEEDS_TX_SPANS: bool;
+    const INPUT: BlockInput;
 
     fn committed_from_store(
         store: &crate::storage::HeaderStore,
@@ -375,7 +415,7 @@ pub(crate) trait IndexBackend: Send {
     ) -> (Self::Payload, Self::State);
 
     fn build_block(
-        block: &ConnectedBlock<'_>,
+        block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError>;
 
@@ -459,16 +499,8 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
         B::NAME
     }
 
-    fn needs_undo(&self) -> bool {
-        B::NEEDS_UNDO
-    }
-
-    fn needs_decoded_block(&self) -> bool {
-        B::NEEDS_DECODED_BLOCK
-    }
-
-    fn needs_tx_spans(&self) -> bool {
-        B::NEEDS_TX_SPANS
+    fn input(&self) -> BlockInput {
+        B::INPUT
     }
 
     fn committed_tip(&self) -> Option<ConsumerTip> {
@@ -509,15 +541,12 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
         Ok(())
     }
 
-    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
+    fn on_connect(&mut self, block: &ConnectedBlock) -> Result<(), IndexError> {
         let prev = self
             .effective_tip()
             .expect("on_genesis runs before on_connect");
         let height = block.height.get();
         assert_eq!(height, prev.height + 1);
-        if let Some(decoded) = block.block {
-            assert_eq!(decoded.header.hash(), block.block_hash);
-        }
         let (payload, end_state) = B::build_block(block, self.effective_state())?;
         self.push_pending(height, block.block_hash, payload, end_state);
         Ok(())
@@ -544,6 +573,9 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
     }
 
     fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError> {
+        if self.committed != B::committed_from_store(store) {
+            return Err(IndexError::new(IndexErrorKind::AlreadyRunning));
+        }
         let action = std::mem::replace(&mut self.pending, PendingAction::None);
         match action {
             PendingAction::None => Ok(()),
@@ -579,41 +611,15 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
     }
 }
 
-pub(crate) struct PendingFilter {
-    filter_hash: [u8; 32],
-    filter_header: [u8; 32],
-    raw_filter: Vec<u8>,
-}
-
 pub(crate) struct BlockFilterBackend;
-
-impl BlockFilterBackend {
-    fn build_payload(
-        block_hash: bitcoin_hashes::sha256d::Hash,
-        filter: &crate::blockfilter::BasicFilter,
-        prev_filter_header: bitcoin_hashes::sha256d::Hash,
-    ) -> (PendingFilter, bitcoin_hashes::sha256d::Hash) {
-        assert_eq!(filter.block_hash(), block_hash);
-        let filter_hash = filter.filter_hash();
-        let filter_header = crate::blockfilter::filter_header(filter_hash, prev_filter_header);
-        let payload = PendingFilter {
-            filter_hash: *filter_hash.as_byte_array(),
-            filter_header: *filter_header.as_byte_array(),
-            raw_filter: filter.as_bytes().to_vec(),
-        };
-        (payload, filter_header)
-    }
-}
 
 impl IndexBackend for BlockFilterBackend {
     type State = bitcoin_hashes::sha256d::Hash;
-    type Payload = PendingFilter;
+    type Payload = crate::storage::PendingFilter;
 
     const NAME: IndexName = IndexName::BlockFilter;
     const INITIAL_STATE: Self::State = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
-    const NEEDS_UNDO: bool = true;
-    const NEEDS_DECODED_BLOCK: bool = true;
-    const NEEDS_TX_SPANS: bool = false;
+    const INPUT: BlockInput = BlockInput::BlockAndUndo;
 
     fn committed_from_store(
         store: &crate::storage::HeaderStore,
@@ -651,31 +657,23 @@ impl IndexBackend for BlockFilterBackend {
             genesis_hash,
             [network.genesis_output_script()],
         );
-        BlockFilterBackend::build_payload(genesis_hash, &filter, prev_state)
+        crate::storage::PendingFilter::new(filter, prev_state)
     }
 
     fn build_block(
-        block: &ConnectedBlock<'_>,
+        block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
-        let decoded = block
-            .block
-            .expect("blockfilter consumer requires decoded block");
-        let raw_undo = block
-            .raw_undo
-            .expect("blockfilter consumer requires raw undo");
-        let filter = crate::blockfilter::BasicFilter::from_block_and_undo(decoded, raw_undo)
-            .map_err(|error| {
-                IndexError::new(IndexErrorKind::CorruptUndo {
-                    height: block.height.get(),
-                    error,
-                })
-            })?;
-        Ok(BlockFilterBackend::build_payload(
-            block.block_hash,
-            &filter,
-            prev_state,
-        ))
+        let filter =
+            crate::blockfilter::BasicFilter::from_block_and_undo(block.decoded(), block.undo())
+                .map_err(|error| {
+                    IndexError::new(IndexErrorKind::CorruptUndo {
+                        height: block.height.get(),
+                        error,
+                    })
+                })?;
+        assert_eq!(filter.block_hash(), block.block_hash);
+        Ok(crate::storage::PendingFilter::new(filter, prev_state))
     }
 
     fn append(
@@ -684,12 +682,7 @@ impl IndexBackend for BlockFilterBackend {
     ) -> Result<(), crate::storage::StorageError> {
         let raw_records: Vec<crate::storage::FilterRecord<'_>> = append
             .iter()
-            .map(|record| crate::storage::FilterRecord {
-                block_hash: record.block_hash,
-                filter_hash: record.payload.filter_hash,
-                filter_header: record.payload.filter_header,
-                raw_filter: &record.payload.raw_filter,
-            })
+            .map(|record| record.payload.record())
             .collect();
         store.append_filters(&raw_records)
     }
@@ -710,9 +703,7 @@ impl IndexBackend for TxposBackend {
 
     const NAME: IndexName = IndexName::Txpos;
     const INITIAL_STATE: Self::State = 0;
-    const NEEDS_UNDO: bool = false;
-    const NEEDS_DECODED_BLOCK: bool = false;
-    const NEEDS_TX_SPANS: bool = true;
+    const INPUT: BlockInput = BlockInput::TxSpans;
 
     fn committed_from_store(
         store: &crate::storage::HeaderStore,
@@ -761,22 +752,12 @@ impl IndexBackend for TxposBackend {
     }
 
     fn build_block(
-        block: &ConnectedBlock<'_>,
+        block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
         let height = block.height.get();
         let block_height = u32::try_from(height).expect("block height fits in u32");
-        let spans = block
-            .tx_spans
-            .expect("txpos consumer requires transaction spans");
-        if let Some(decoded) = block.block {
-            let expected_txs = decoded
-                .transactions
-                .as_ref()
-                .expect("connected block has transactions")
-                .len();
-            assert_eq!(spans.len(), expected_txs);
-        }
+        let spans = block.tx_spans();
         let positions: Vec<crate::txindex::TxPos> = spans
             .iter()
             .map(|&(offset, len)| crate::txindex::TxPos {
@@ -823,9 +804,7 @@ impl IndexBackend for TxidBackend {
 
     const NAME: IndexName = IndexName::Txid;
     const INITIAL_STATE: Self::State = 0;
-    const NEEDS_UNDO: bool = false;
-    const NEEDS_DECODED_BLOCK: bool = true;
-    const NEEDS_TX_SPANS: bool = false;
+    const INPUT: BlockInput = BlockInput::Block;
 
     fn committed_from_store(
         store: &crate::storage::HeaderStore,
@@ -866,12 +845,11 @@ impl IndexBackend for TxidBackend {
     }
 
     fn build_block(
-        block: &ConnectedBlock<'_>,
+        block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
         let transactions = block
-            .block
-            .expect("txid consumer requires decoded block")
+            .decoded()
             .transactions
             .as_ref()
             .expect("connected block has transactions");
@@ -1032,43 +1010,25 @@ fn prepare_shared_batch_from(
         }
     }
 
-    let mut lowest: Option<(usize, Option<ConsumerTip>)> = None;
-    for consumer in consumers {
-        let tip = consumer.committed_tip();
-        let next_height = match tip {
-            None => 0,
-            Some(tip) => {
-                assert!(tip.height <= committed_height);
-                tip.height + 1
-            }
-        };
-        if next_height > committed_height {
-            continue;
-        }
-        match lowest {
-            None => lowest = Some((next_height, tip)),
-            Some((best_next, _)) if next_height < best_next => {
-                lowest = Some((next_height, tip));
-            }
-            Some(_) => {}
-        }
+    let lowest_tip = consumers
+        .iter()
+        .map(|consumer| consumer.committed_tip())
+        .min_by_key(|tip| tip.map(|tip| tip.height))
+        .expect("a batch has at least one consumer");
+    if lowest_tip.is_some_and(|tip| tip.height == committed_height) {
+        return Ok(None);
     }
 
-    let Some((_, lowest_tip)) = lowest else {
-        return Ok(None);
-    };
-
     let mut participants = Vec::with_capacity(consumers.len());
-    let mut next_higher_tip_height: Option<usize> = None;
+    let mut cap_height = committed_height;
     for (index, consumer) in consumers.iter().enumerate() {
         let tip = consumer.committed_tip();
         if tip == lowest_tip {
             participants.push(index);
-        } else if let Some(other_tip) = tip {
-            next_higher_tip_height = Some(match next_higher_tip_height {
-                None => other_tip.height,
-                Some(current) => current.min(other_tip.height),
-            });
+        } else {
+            let higher = tip.expect("an empty consumer is always in the lowest group");
+            assert!(lowest_tip.is_none_or(|lowest| lowest.height < higher.height));
+            cap_height = cap_height.min(higher.height);
         }
     }
     assert!(!participants.is_empty());
@@ -1085,9 +1045,7 @@ fn prepare_shared_batch_from(
         }
     };
 
-    let cap_height =
-        next_higher_tip_height.map_or(committed_height, |height| committed_height.min(height));
-    let end_height = cap_height.min(start_height.saturating_sub(1).saturating_add(remaining));
+    let end_height = cap_height.min((start_height - 1).saturating_add(remaining));
     let plan = if start_height > end_height {
         assert!(include_genesis);
         AdvancePlan::GenesisOnly
@@ -1131,6 +1089,87 @@ fn committed_hash_from_snapshot(
 
 fn store_snapshot_stale(store: &crate::storage::HeaderStore, reorg_epoch: u64) -> bool {
     store.is_commit_in_flight() || store.needs_recovery() || store.reorg_epoch() != reorg_epoch
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchInputs {
+    SpansOnly,
+    Decoded { undo: bool, spans: bool },
+}
+
+impl BatchInputs {
+    fn for_consumers(consumers: &[&mut dyn IndexConsumer]) -> Self {
+        assert!(!consumers.is_empty());
+        assert!(consumers.len() <= IndexName::COUNT);
+        let mut decoded = false;
+        let mut undo = false;
+        let mut spans = false;
+        for consumer in consumers {
+            match consumer.input() {
+                BlockInput::Block => decoded = true,
+                BlockInput::BlockAndUndo => {
+                    decoded = true;
+                    undo = true;
+                }
+                BlockInput::TxSpans => spans = true,
+            }
+        }
+        if decoded {
+            Self::Decoded { undo, spans }
+        } else {
+            assert!(spans);
+            Self::SpansOnly
+        }
+    }
+
+    fn decode(
+        self,
+        height: std::num::NonZeroUsize,
+        expected_hash: bitcoin_hashes::sha256d::Hash,
+        expected_count: u32,
+        raw_block: &[u8],
+        raw_undo: Option<Vec<u8>>,
+    ) -> Option<ConnectedBlock> {
+        let (header, count, data) = match self {
+            Self::SpansOnly => {
+                assert!(raw_undo.is_none());
+                let (header, spans) = crate::txindex::decode_header_and_tx_spans(raw_block)?;
+                (header, spans.len(), BlockData::SpansOnly(spans))
+            }
+            Self::Decoded { undo, spans } => {
+                assert_eq!(undo, raw_undo.is_some());
+                let (block, tx_spans) = if spans {
+                    let (block, spans) = crate::txindex::decode_block_with_tx_spans(raw_block)?;
+                    (block, Some(spans))
+                } else {
+                    let mut input = raw_block;
+                    let block = crate::block::Block::decode(&mut input).ok()?;
+                    if !input.is_empty() {
+                        return None;
+                    }
+                    (block, None)
+                };
+                let count = block.transactions.as_ref()?.len();
+                (
+                    block.header,
+                    count,
+                    BlockData::Decoded {
+                        block,
+                        raw_undo,
+                        tx_spans,
+                    },
+                )
+            }
+        };
+        if count != usize::try_from(expected_count).ok()? || header.hash() != expected_hash {
+            return None;
+        }
+        Some(ConnectedBlock {
+            height,
+            block_hash: expected_hash,
+            data,
+        })
+    }
 }
 
 fn rollback_consumers(consumers: &mut [&mut dyn IndexConsumer]) {
@@ -1304,11 +1343,7 @@ fn execute_shared_batch_inner(
                             }));
                         }
                     };
-                    let needs_undo = consumers.iter().any(|consumer| consumer.needs_undo());
-                    let needs_decoded_block = consumers
-                        .iter()
-                        .any(|consumer| consumer.needs_decoded_block());
-                    let needs_tx_spans = consumers.iter().any(|consumer| consumer.needs_tx_spans());
+                    let inputs = BatchInputs::for_consumers(consumers);
                     let last_hash = rest_hashes.last().copied().unwrap_or(first_hash);
                     for (offset, (expected_hash, meta)) in std::iter::once(first_hash)
                         .chain(rest_hashes)
@@ -1326,7 +1361,7 @@ fn execute_shared_batch_inner(
                                 rollback_consumers(consumers);
                                 return Ok(Vec::new());
                             }
-                            if needs_undo {
+                            if matches!(inputs, BatchInputs::Decoded { undo: true, .. }) {
                                 guard
                                     .read_block_and_undo_with_meta(meta)
                                     .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
@@ -1347,78 +1382,17 @@ fn execute_shared_batch_inner(
                                 }));
                             }
                         };
-                        let (decoded_block, tx_spans) = match (needs_decoded_block, needs_tx_spans)
-                        {
-                            (true, true) => {
-                                let Some((block, spans)) =
-                                    crate::txindex::decode_block_with_tx_spans(&raw_block)
-                                else {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                };
-                                if block.header.hash() != expected_hash {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                }
-                                (Some(block), Some(spans))
-                            }
-                            (true, false) => {
-                                let mut slice = raw_block.as_slice();
-                                let Ok(block) = crate::block::Block::decode(&mut slice) else {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                };
-                                if !slice.is_empty()
-                                    || block.header.hash() != expected_hash
-                                    || block.transactions.is_none()
-                                {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                }
-                                (Some(block), None)
-                            }
-                            (false, true) => {
-                                let Some((header, spans)) =
-                                    crate::txindex::decode_header_and_tx_spans(&raw_block)
-                                else {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                };
-                                if header.hash() != expected_hash {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                }
-                                (None, Some(spans))
-                            }
-                            (false, false) => {
-                                let mut slice = raw_block.as_slice();
-                                let Ok(header) = crate::block::BlockHeader::decode(&mut slice)
-                                else {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                };
-                                if header.hash() != expected_hash {
-                                    return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                        height,
-                                    }));
-                                }
-                                (None, None)
-                            }
-                        };
-                        let connected = ConnectedBlock {
-                            height: height_nz,
-                            block_hash: expected_hash,
-                            block: decoded_block.as_ref(),
-                            raw_undo: raw_undo.as_deref(),
-                            tx_spans: tx_spans.as_deref(),
-                        };
+                        let connected = inputs
+                            .decode(
+                                height_nz,
+                                expected_hash,
+                                meta.tx_count,
+                                &raw_block,
+                                raw_undo,
+                            )
+                            .ok_or_else(|| {
+                                IndexError::new(IndexErrorKind::CorruptBlock { height })
+                            })?;
                         for consumer in consumers.iter_mut() {
                             consumer.on_connect(&connected)?;
                         }
@@ -1505,32 +1479,10 @@ pub(crate) fn step_consumer(
     consumer: &mut dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<StepOutcome, IndexError> {
-    let refs: [&dyn IndexConsumer; 1] = [&*consumer];
-    let Some(planned) = prepare_shared_batch(chain, &refs, batch_max)? else {
+    let Some(batch) = prepare_consumer_batch(chain, consumer, batch_max)? else {
         return Ok(StepOutcome::Idle);
     };
-    assert_eq!(planned.participants, [0]);
-    let mut muts: [&mut dyn IndexConsumer; 1] = [consumer];
-    execute_shared_batch(&mut muts, planned.batch).map(step_outcome_from_commits)
-}
-
-#[cfg(test)]
-pub(crate) fn step_consumer_on_inner(
-    chain: &mut crate::chain::ChainInner,
-    consumer: &mut dyn IndexConsumer,
-    batch_max: usize,
-) -> Result<StepOutcome, IndexError> {
-    let refs: [&dyn IndexConsumer; 1] = [&*consumer];
-    let Some(planned) = prepare_shared_batch_on_inner(chain, &refs, batch_max)? else {
-        return Ok(StepOutcome::Idle);
-    };
-    assert_eq!(planned.participants, [0]);
-    let mut muts: [&mut dyn IndexConsumer; 1] = [consumer];
-    let outcome = execute_shared_batch(&mut muts, planned.batch).map(step_outcome_from_commits)?;
-    if !matches!(outcome, StepOutcome::Idle) {
-        chain.publish_snapshot();
-    }
-    Ok(outcome)
+    execute_consumer_batch(consumer, batch)
 }
 
 pub(crate) fn step_consumers_on_inner(
@@ -1542,31 +1494,35 @@ pub(crate) fn step_consumers_on_inner(
     let Some(planned) = prepare_shared_batch_on_inner(chain, &refs, batch_max)? else {
         return Ok(Vec::new());
     };
+    let outcome = execute_planned_batch(consumers, planned);
+    chain.publish_snapshot();
+    outcome
+}
+
+fn execute_planned_batch(
+    consumers: &mut [Box<dyn IndexConsumer>],
+    planned: PlannedBatch,
+) -> Result<Vec<IndexProgress>, IndexError> {
+    assert!(!planned.participants.is_empty());
+    assert!(planned.participants.len() <= consumers.len());
     let mut active: Vec<&mut dyn IndexConsumer> = Vec::with_capacity(planned.participants.len());
-    let mut next_target = 0usize;
     for (index, consumer) in consumers.iter_mut().enumerate() {
-        if next_target < planned.participants.len() && planned.participants[next_target] == index {
+        if planned.participants.contains(&index) {
             active.push(consumer.as_mut());
-            next_target += 1;
         }
     }
-    assert_eq!(next_target, planned.participants.len());
-    let commits = execute_shared_batch(&mut active, planned.batch)?;
-    if !commits.is_empty() {
-        chain.publish_snapshot();
-    }
-    Ok(commits)
+    assert_eq!(active.len(), planned.participants.len());
+    execute_shared_batch(&mut active, planned.batch)
 }
 
 struct BatchOutput {
-    participants: Vec<(usize, Box<dyn IndexConsumer>)>,
+    consumers: Vec<Box<dyn IndexConsumer>>,
     outcome: Result<Vec<IndexProgress>, IndexError>,
 }
 
 enum RunnerState {
     Idle(Vec<Box<dyn IndexConsumer>>),
     InFlight {
-        slots: Vec<Option<Box<dyn IndexConsumer>>>,
         handle: tokio::task::JoinHandle<BatchOutput>,
     },
 }
@@ -1713,39 +1669,14 @@ impl IndexRunner {
     async fn await_in_flight(
         state: &mut RunnerState,
     ) -> Option<Result<Vec<IndexProgress>, IndexError>> {
-        if matches!(state, RunnerState::Idle(_)) {
+        let RunnerState::InFlight { handle } = state else {
             return None;
-        }
-        let finished = std::future::poll_fn(|context| {
-            let RunnerState::InFlight { handle, .. } = state else {
-                unreachable!("in-flight index batch missing");
-            };
-            match std::pin::Pin::new(handle).poll(context) {
-                std::task::Poll::Ready(result) => {
-                    let output = match result {
-                        Ok(output) => output,
-                        Err(error) => panic!("index batch task failed: {error}"),
-                    };
-                    let old_state = std::mem::replace(state, RunnerState::Idle(Vec::new()));
-                    let RunnerState::InFlight { mut slots, .. } = old_state else {
-                        unreachable!("in-flight index batch missing");
-                    };
-                    for (index, consumer) in output.participants {
-                        assert!(slots[index].is_none());
-                        slots[index] = Some(consumer);
-                    }
-                    let consumers = slots
-                        .into_iter()
-                        .map(|slot| slot.expect("all consumers restored after batch"))
-                        .collect();
-                    *state = RunnerState::Idle(consumers);
-                    std::task::Poll::Ready(output.outcome)
-                }
-                std::task::Poll::Pending => std::task::Poll::Pending,
-            }
-        })
-        .await;
-        Some(finished)
+        };
+        let output = handle
+            .await
+            .unwrap_or_else(|error| panic!("index batch task failed: {error}"));
+        *state = RunnerState::Idle(output.consumers);
+        Some(output.outcome)
     }
 
     fn emit_commits(
@@ -1762,34 +1693,16 @@ impl IndexRunner {
         Ok(true)
     }
 
-    fn spawn_batch(state: &mut RunnerState, participant_indices: &[usize], batch: ConsumerBatch) {
-        let old_state = std::mem::replace(state, RunnerState::Idle(Vec::new()));
-        let RunnerState::Idle(consumers) = old_state else {
+    fn spawn_batch(state: &mut RunnerState, planned: PlannedBatch) {
+        let RunnerState::Idle(consumers) = state else {
             unreachable!("spawn_batch requires idle runner");
         };
-        let mut slots: Vec<Option<Box<dyn IndexConsumer>>> =
-            consumers.into_iter().map(Some).collect();
-        let mut participants = Vec::with_capacity(participant_indices.len());
-        for &index in participant_indices {
-            assert!(index < slots.len());
-            let consumer = slots[index].take().expect("participant indices are unique");
-            participants.push((index, consumer));
-        }
+        let mut consumers = std::mem::take(consumers);
         let handle = tokio::task::spawn_blocking(move || {
-            let outcome = {
-                let mut active: Vec<&mut dyn IndexConsumer> =
-                    Vec::with_capacity(participants.len());
-                for (_, consumer) in participants.iter_mut() {
-                    active.push(consumer.as_mut());
-                }
-                execute_shared_batch(&mut active, batch)
-            };
-            BatchOutput {
-                participants,
-                outcome,
-            }
+            let outcome = execute_planned_batch(&mut consumers, planned);
+            BatchOutput { consumers, outcome }
         });
-        *state = RunnerState::InFlight { slots, handle };
+        *state = RunnerState::InFlight { handle };
     }
 
     async fn finish_index_batch(
@@ -1869,7 +1782,7 @@ impl IndexRunner {
                         chain.wait_change(generation).await;
                         continue;
                     };
-                    Self::spawn_batch(state, &planned.participants, planned.batch);
+                    Self::spawn_batch(state, planned);
                     let Some(outcome) = Self::await_in_flight(state).await else {
                         unreachable!("just-spawned index batch missing");
                     };
@@ -2073,16 +1986,8 @@ mod tests {
             super::IndexName::BlockFilter
         }
 
-        fn needs_undo(&self) -> bool {
-            true
-        }
-
-        fn needs_decoded_block(&self) -> bool {
-            true
-        }
-
-        fn needs_tx_spans(&self) -> bool {
-            false
+        fn input(&self) -> super::BlockInput {
+            super::BlockInput::BlockAndUndo
         }
 
         fn committed_tip(&self) -> Option<super::ConsumerTip> {
@@ -2114,10 +2019,7 @@ mod tests {
             Ok(())
         }
 
-        fn on_connect(
-            &mut self,
-            block: &super::ConnectedBlock<'_>,
-        ) -> Result<(), super::IndexError> {
+        fn on_connect(&mut self, block: &super::ConnectedBlock) -> Result<(), super::IndexError> {
             if self.pending_hashes.is_empty() {
                 self.pending_hashes = self.committed.clone();
             }
@@ -2126,10 +2028,7 @@ mod tests {
             self.events.push(RecordedEvent::Connect {
                 height: block.height.get(),
                 block_hash: block.block_hash,
-                undo_non_empty: !block
-                    .raw_undo
-                    .expect("recording consumer requests undo")
-                    .is_empty(),
+                undo_non_empty: !block.undo().is_empty(),
             });
             Ok(())
         }
@@ -3274,25 +3173,120 @@ mod tests {
         assert_eq!(chain.filter_height(), Some(1));
     }
 
-    #[test]
-    fn step_consumer_on_inner_idles_while_header_commit_is_in_flight() {
-        let network = crate::chainparams::Network::Regtest;
-        let storage = crate::storage::test_support::SharedSimStorage::new(
-            crate::storage::test_support::SimDisk::new(),
-        );
-        let mut inner = crate::chain::ChainInner::open_with_storage_work_min_and_nursery::<
+    fn open_sim_inner(
+        storage: crate::storage::test_support::SharedSimStorage,
+    ) -> crate::chain::ChainInner {
+        crate::chain::ChainInner::open_with_storage_work_min_and_nursery::<
             std::convert::Infallible,
         >(
-            network,
+            crate::chainparams::Network::Regtest,
             Box::new(storage),
             crate::fixtures::CLOCK,
-            crate::pow::Work::from_be_bytes(network.chain_work_min()),
+            crate::pow::Work::from_be_bytes(crate::chainparams::Network::Regtest.chain_work_min()),
             crate::chainparams::AssumeValid::disabled(),
             std::num::NonZeroUsize::new(1 << 20).unwrap(),
             crate::script_pool::ScriptPool::single_thread(),
             &mut |_| Ok(()),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_inputs_reject_mismatched_hash_count_and_trailing_bytes() {
+        let network = crate::chainparams::Network::Regtest;
+        let raw = network.genesis_block_bytes();
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        let hash = network.genesis().hash();
+        let wrong_hash = crate::chainparams::Network::Mainnet.genesis().hash();
+        let height = std::num::NonZeroUsize::MIN;
+        for inputs in [
+            super::BatchInputs::SpansOnly,
+            super::BatchInputs::Decoded {
+                undo: false,
+                spans: false,
+            },
+            super::BatchInputs::Decoded {
+                undo: false,
+                spans: true,
+            },
+        ] {
+            assert!(inputs.decode(height, hash, 1, &raw, None).is_some());
+            assert!(inputs.decode(height, wrong_hash, 1, &raw, None).is_none());
+            assert!(inputs.decode(height, hash, 2, &raw, None).is_none());
+            assert!(inputs.decode(height, hash, 1, &trailing, None).is_none());
+        }
+    }
+
+    #[test]
+    fn shared_batch_publishes_committed_filter_when_txpos_write_fails() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut inner = open_sim_inner(storage.clone());
+        let (sender, receiver) = tokio::sync::watch::channel(inner.snapshot());
+        inner.attach_snapshot_sender(sender);
+        let (mut consumers, _) = inner
+            .with_store(|store| {
+                super::open_consumers_with_heights(
+                    store,
+                    super::IndexConfig {
+                        blockfilterindex: true,
+                        txindex: true,
+                    },
+                )
+            })
+            .unwrap();
+        let first_txpos_write = 8;
+        storage
+            .disk()
+            .set_fail_once_at(first_txpos_write, std::io::ErrorKind::StorageFull);
+        let error = super::step_consumers_on_inner(&mut inner, &mut consumers, 1).unwrap_err();
+        assert!(error.is_storage());
+        let snapshot = inner.snapshot();
+        assert_eq!(snapshot.indexes.blockfilter, Some(0));
+        assert_eq!(snapshot.indexes.txpos, None);
+        assert_eq!(snapshot.indexes.txid, None);
+        assert_eq!(*receiver.borrow(), snapshot);
+        assert_eq!(consumers[0].committed_tip().unwrap().height, 0);
+        assert_eq!(consumers[1].committed_tip(), None);
+        assert_eq!(consumers[2].committed_tip(), None);
+    }
+
+    #[test]
+    fn stale_filter_consumer_cannot_append_genesis_twice() {
+        let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 1, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+        let view = chain.view();
+        let mut current = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        let mut stale = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        assert_eq!(
+            super::step_consumer(&view, &mut current, 1),
+            Ok(super::StepOutcome::Advanced { height: 0 })
+        );
+        storage.disk().clear_trace();
+        assert_eq!(
+            super::step_consumer(&view, &mut stale, 1)
+                .unwrap_err()
+                .kind(),
+            super::IndexErrorKind::AlreadyRunning
+        );
+        assert!(storage.disk().ops().is_empty());
+        assert_eq!(chain.filter_height(), Some(0));
+        assert_eq!(
+            super::step_consumer(&view, &mut current, 1),
+            Ok(super::StepOutcome::Advanced { height: 1 })
+        );
+    }
+
+    #[test]
+    fn step_consumers_on_inner_idles_while_header_commit_is_in_flight() {
+        let network = crate::chainparams::Network::Regtest;
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut inner = open_sim_inner(storage);
         let cb1 = make_coinbase(
             1,
             1,
@@ -3333,7 +3327,9 @@ mod tests {
         let checked1 = crate::block::CheckedBlock::decode_raw(pos1, &raw1).unwrap();
         inner.connect_blocks(&checked1, &[]).unwrap();
 
-        let mut consumer = inner.with_store(super::BlockFilterConsumer::open).unwrap();
+        let mut consumers: Vec<Box<dyn super::IndexConsumer>> = vec![Box::new(
+            inner.with_store(super::BlockFilterConsumer::open).unwrap(),
+        )];
         assert!(!inner.is_commit_in_flight());
 
         let step2 = crate::chain::ChainAccess::prepare_extend(
@@ -3346,17 +3342,22 @@ mod tests {
             panic!("persistent chain extend must yield a pending commit");
         };
         assert!(inner.is_commit_in_flight());
-        assert_eq!(
-            super::step_consumer_on_inner(&mut inner, &mut consumer, 2).unwrap(),
-            super::StepOutcome::Idle
+        assert!(
+            super::step_consumers_on_inner(&mut inner, &mut consumers, 2)
+                .unwrap()
+                .is_empty()
         );
 
         let completed2 = commit2.run();
         inner.finish_header_commit(token2, completed2).unwrap();
         assert!(!inner.is_commit_in_flight());
         assert_eq!(
-            super::step_consumer_on_inner(&mut inner, &mut consumer, 2).unwrap(),
-            super::StepOutcome::Advanced { height: 1 }
+            super::step_consumers_on_inner(&mut inner, &mut consumers, 2).unwrap(),
+            [super::IndexProgress {
+                name: super::IndexName::BlockFilter,
+                height: 1,
+                rewound: false
+            }]
         );
     }
 
@@ -4158,16 +4159,8 @@ mod tests {
             self.name
         }
 
-        fn needs_undo(&self) -> bool {
-            false
-        }
-
-        fn needs_decoded_block(&self) -> bool {
-            false
-        }
-
-        fn needs_tx_spans(&self) -> bool {
-            false
+        fn input(&self) -> super::BlockInput {
+            super::BlockInput::Block
         }
 
         fn committed_tip(&self) -> Option<super::ConsumerTip> {
@@ -4201,10 +4194,7 @@ mod tests {
             Ok(())
         }
 
-        fn on_connect(
-            &mut self,
-            block: &super::ConnectedBlock<'_>,
-        ) -> Result<(), super::IndexError> {
+        fn on_connect(&mut self, block: &super::ConnectedBlock) -> Result<(), super::IndexError> {
             self.thread_ids
                 .lock()
                 .unwrap()
@@ -4686,10 +4676,7 @@ mod tests {
             let mut runner = super::IndexRunner {
                 mode: super::IndexRunnerMode::Sync {
                     chain: chain.view(),
-                    state: super::RunnerState::InFlight {
-                        slots: Vec::new(),
-                        handle,
-                    },
+                    state: super::RunnerState::InFlight { handle },
                 },
             };
             runner.drain().await.unwrap();
@@ -5015,132 +5002,20 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Default)]
-    struct SegmentReadCounters {
-        block_segment_reads: std::sync::atomic::AtomicUsize,
-        undo_segment_reads: std::sync::atomic::AtomicUsize,
-        total_reads: std::sync::atomic::AtomicUsize,
-    }
-
-    impl SegmentReadCounters {
-        fn reset(&self) {
-            self.block_segment_reads
-                .store(0, std::sync::atomic::Ordering::SeqCst);
-            self.undo_segment_reads
-                .store(0, std::sync::atomic::Ordering::SeqCst);
-            self.total_reads
-                .store(0, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        fn snapshot(&self) -> (usize, usize, usize) {
-            (
-                self.block_segment_reads
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                self.undo_segment_reads
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                self.total_reads.load(std::sync::atomic::Ordering::SeqCst),
-            )
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    struct SegmentCountingStorage {
-        inner: crate::storage::test_support::SharedSimStorage,
-        counters: std::sync::Arc<SegmentReadCounters>,
-    }
-
-    impl SegmentCountingStorage {
-        fn new(
-            disk: crate::storage::test_support::SimDisk,
-        ) -> (Self, std::sync::Arc<SegmentReadCounters>) {
-            let counters = std::sync::Arc::new(SegmentReadCounters::default());
-            let storage = Self {
-                inner: crate::storage::test_support::SharedSimStorage::new(disk),
-                counters: std::sync::Arc::clone(&counters),
-            };
-            (storage, counters)
-        }
-    }
-
-    impl crate::storage::Storage for SegmentCountingStorage {
-        fn read_sectors(
-            &self,
-            file: crate::storage::FileId,
-            start_sector: u64,
-            out: &mut [crate::storage::Sector],
-        ) -> Result<(), crate::storage::StorageError> {
-            self.counters
-                .total_reads
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match file {
-                crate::storage::FileId::BlockSegment(_) => {
-                    self.counters
-                        .block_segment_reads
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                crate::storage::FileId::UndoSegment(_) => {
-                    self.counters
-                        .undo_segment_reads
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                _ => {}
-            }
-            self.inner.read_sectors(file, start_sector, out)
-        }
-
-        fn write_sectors(
-            &mut self,
-            file: crate::storage::FileId,
-            start_sector: u64,
-            data: &[crate::storage::Sector],
-        ) -> Result<(), crate::storage::StorageError> {
-            self.inner.write_sectors(file, start_sector, data)
-        }
-
-        fn sync(
-            &mut self,
-            file: crate::storage::FileId,
-        ) -> Result<(), crate::storage::StorageError> {
-            self.inner.sync(file)
-        }
-
-        fn truncate_sectors(
-            &mut self,
-            file: crate::storage::FileId,
-            sector_count: u64,
-        ) -> Result<(), crate::storage::StorageError> {
-            self.inner.truncate_sectors(file, sector_count)
-        }
-
-        fn file_bytes(
-            &self,
-            file: crate::storage::FileId,
-        ) -> Result<u64, crate::storage::StorageError> {
-            self.inner.file_bytes(file)
-        }
-
-        fn remove_segments_above(
-            &mut self,
-            kind: crate::storage::SegmentKind,
-            max_segment: u32,
-        ) -> Result<(), crate::storage::StorageError> {
-            self.inner.remove_segments_above(kind, max_segment)
-        }
-    }
-
     fn mine_chain_blocks(
-        network: crate::chainparams::Network,
         mut prev: crate::block::BlockHeader,
         start_height: usize,
         count: usize,
         tag_base: u32,
     ) -> Vec<crate::block::Block> {
+        assert!(start_height > 0);
+        assert!(count <= 128);
         let mut blocks = Vec::with_capacity(count);
         for offset in 0..count {
             let height = start_height + offset;
             let cb = make_coinbase(
                 height,
-                tag_base + offset as u32,
+                tag_base + u32::try_from(offset).unwrap(),
                 vec![crate::transaction::TxOut {
                     value: 5_000_000_000,
                     script_pubkey: vec![0x51],
@@ -5150,7 +5025,6 @@ mod tests {
             prev = block.header;
             blocks.push(block);
         }
-        let _ = network;
         blocks
     }
 
@@ -5185,6 +5059,52 @@ mod tests {
     }
 
     #[test]
+    fn shared_batch_discards_all_pending_work_on_corrupt_second_block_and_retries() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 2, 1);
+            connect_blocks_on_chain(&mut chain, 1, &blocks);
+            let view = chain.view();
+            let second = view
+                .with_store(|store| store.block_meta(std::num::NonZeroUsize::new(2).unwrap()))
+                .unwrap()
+                .unwrap();
+            let segment = crate::storage::FileId::BlockSegment(second.blk_segment);
+            let offset = usize::try_from(second.blk_sector).unwrap() * crate::storage::SECTOR_SIZE;
+            let mut runner = super::IndexRunner::open(
+                view,
+                super::IndexConfig {
+                    blockfilterindex: true,
+                    txindex: true,
+                },
+            )
+            .unwrap();
+            storage.disk().corrupt_bit(segment, offset, 0);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                runner.run(|_| panic!("corrupt batch must not report progress")),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(super::RunError::Index(error))
+                if error.kind() == super::IndexErrorKind::CorruptBlock { height: 2 }));
+            assert_eq!(chain.filter_height(), None);
+            assert_eq!(chain.txpos_height(), None);
+            assert_eq!(chain.txid_height(), None);
+
+            storage.disk().corrupt_bit(segment, offset, 0);
+            runner.run_all_to_height(2).await;
+            assert_eq!(chain.filter_height(), Some(2));
+            assert_eq!(chain.txpos_height(), Some(2));
+            assert_eq!(chain.txid_height(), Some(2));
+        });
+    }
+
+    #[test]
     fn aligned_all_three_consumers_read_each_block_and_undo_once() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -5192,20 +5112,12 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let network = crate::chainparams::Network::Regtest;
-            let (storage, counters) =
-                SegmentCountingStorage::new(crate::storage::test_support::SimDisk::new());
-            let mut chain = crate::chain::Chain::open_with_storage(
-                network,
-                Box::new(storage),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+            let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
             let block_count = 70usize;
-            let blocks = mine_chain_blocks(network, network.genesis(), 1, block_count, 100);
+            let blocks = mine_chain_blocks(network.genesis(), 1, block_count, 100);
             connect_blocks_on_chain(&mut chain, 1, &blocks);
-            chain.flush().unwrap();
 
-            counters.reset();
+            storage.disk().reads = Default::default();
             let mut runner = super::IndexRunner::open(
                 chain.view(),
                 super::IndexConfig {
@@ -5216,9 +5128,9 @@ mod tests {
             .unwrap();
             runner.run_all_to_height(block_count).await;
 
-            let (block_reads, undo_reads, _) = counters.snapshot();
-            assert_eq!(block_reads, block_count);
-            assert_eq!(undo_reads, block_count);
+            let reads = storage.disk().reads;
+            assert_eq!(reads.block_calls, block_count);
+            assert_eq!(reads.undo_calls, block_count);
             assert_eq!(chain.filter_height(), Some(block_count));
             assert_eq!(chain.txpos_height(), Some(block_count));
             assert_eq!(chain.txid_height(), Some(block_count));
@@ -5250,20 +5162,12 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let network = crate::chainparams::Network::Regtest;
-            let (storage, counters) =
-                SegmentCountingStorage::new(crate::storage::test_support::SimDisk::new());
-            let mut chain = crate::chain::Chain::open_with_storage(
-                network,
-                Box::new(storage),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+            let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
             let block_count = 70usize;
-            let blocks = mine_chain_blocks(network, network.genesis(), 1, block_count, 200);
+            let blocks = mine_chain_blocks(network.genesis(), 1, block_count, 200);
             connect_blocks_on_chain(&mut chain, 1, &blocks);
-            chain.flush().unwrap();
 
-            counters.reset();
+            storage.disk().reads = Default::default();
             let mut runner = super::IndexRunner::open(
                 chain.view(),
                 super::IndexConfig {
@@ -5279,9 +5183,9 @@ mod tests {
             )
             .await;
 
-            let (block_reads, undo_reads, _) = counters.snapshot();
-            assert_eq!(block_reads, block_count);
-            assert_eq!(undo_reads, 0);
+            let reads = storage.disk().reads;
+            assert_eq!(reads.block_calls, block_count);
+            assert_eq!(reads.undo_calls, 0);
             assert_eq!(chain.filter_height(), None);
             assert_eq!(chain.txpos_height(), Some(block_count));
             assert_eq!(chain.txid_height(), Some(block_count));
@@ -5312,17 +5216,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let network = crate::chainparams::Network::Regtest;
-            let (storage, counters) =
-                SegmentCountingStorage::new(crate::storage::test_support::SimDisk::new());
-            let mut chain = crate::chain::Chain::open_with_storage(
-                network,
-                Box::new(storage),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-            let first_five = mine_chain_blocks(network, network.genesis(), 1, 5, 300);
+            let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            let first_five = mine_chain_blocks(network.genesis(), 1, 5, 300);
             connect_blocks_on_chain(&mut chain, 1, &first_five);
-            chain.flush().unwrap();
 
             let mut tx_only_runner = super::IndexRunner::open(
                 chain.view(),
@@ -5342,11 +5238,10 @@ mod tests {
             assert_eq!(chain.txpos_height(), Some(5));
             assert_eq!(chain.txid_height(), Some(5));
 
-            let next_five = mine_chain_blocks(network, first_five[4].header, 6, 5, 400);
+            let next_five = mine_chain_blocks(first_five[4].header, 6, 5, 400);
             connect_blocks_on_chain(&mut chain, 6, &next_five);
-            chain.flush().unwrap();
 
-            counters.reset();
+            storage.disk().reads = Default::default();
             let mut all_runner = super::IndexRunner::open(
                 chain.view(),
                 super::IndexConfig {
@@ -5381,24 +5276,23 @@ mod tests {
                     },
                 ]
             );
-            let (block_reads, undo_reads, _) = counters.snapshot();
-            assert_eq!(block_reads, 10);
-            assert_eq!(undo_reads, 10);
+            let reads = storage.disk().reads;
+            assert_eq!(reads.block_calls, 10);
+            assert_eq!(reads.undo_calls, 10);
 
-            let extra_two = mine_chain_blocks(network, next_five[4].header, 11, 2, 450);
+            let extra_two = mine_chain_blocks(next_five[4].header, 11, 2, 450);
             connect_blocks_on_chain(&mut chain, 11, &extra_two);
-            chain.flush().unwrap();
             {
                 let view = chain.view();
                 let mut txpos = view.with_store(super::TxposConsumer::open).unwrap();
-                counters.reset();
+                storage.disk().reads = Default::default();
                 assert_eq!(
                     super::step_consumer(&view, &mut txpos, super::BATCH_BLOCKS_MAX),
                     Ok(super::StepOutcome::Advanced { height: 12 })
                 );
-                let (txpos_block_reads, txpos_undo_reads, _) = counters.snapshot();
-                assert_eq!(txpos_block_reads, 2);
-                assert_eq!(txpos_undo_reads, 0);
+                let txpos_reads = storage.disk().reads;
+                assert_eq!(txpos_reads.block_calls, 2);
+                assert_eq!(txpos_reads.undo_calls, 0);
             }
             let mut all_runner = super::IndexRunner::open(
                 chain.view(),
@@ -5408,7 +5302,7 @@ mod tests {
                 },
             )
             .unwrap();
-            counters.reset();
+            storage.disk().reads = Default::default();
             let catchup_events = run_runner_until(
                 &mut all_runner,
                 &[super::IndexName::BlockFilter, super::IndexName::Txid],
@@ -5430,9 +5324,9 @@ mod tests {
                     },
                 ]
             );
-            let (catchup_block_reads, catchup_undo_reads, _) = counters.snapshot();
-            assert_eq!(catchup_block_reads, 2);
-            assert_eq!(catchup_undo_reads, 2);
+            let catchup_reads = storage.disk().reads;
+            assert_eq!(catchup_reads.block_calls, 2);
+            assert_eq!(catchup_reads.undo_calls, 2);
 
             let old_height_8_txid = *next_five[2]
                 .transactions
@@ -5441,7 +5335,7 @@ mod tests {
                 .first
                 .txid()
                 .as_byte_array();
-            let fork_blocks = mine_chain_blocks(network, next_five[1].header, 8, 7, 900);
+            let fork_blocks = mine_chain_blocks(next_five[1].header, 8, 7, 900);
             let fork_headers: Vec<_> = fork_blocks.iter().map(|block| block.header).collect();
             chain
                 .extend_on_locator(
@@ -5458,9 +5352,8 @@ mod tests {
             let (first_fork, rest_fork) = checked_fork.split_first().unwrap();
             let rest_fork_refs: Vec<_> = rest_fork.iter().collect();
             chain.connect_blocks(first_fork, &rest_fork_refs).unwrap();
-            chain.flush().unwrap();
 
-            counters.reset();
+            storage.disk().reads = Default::default();
             let reorg_events = run_runner_until(&mut all_runner, &super::IndexName::ALL, 14).await;
             assert_eq!(
                 reorg_events,
@@ -5497,9 +5390,9 @@ mod tests {
                     },
                 ]
             );
-            let (reorg_block_reads, reorg_undo_reads, _) = counters.snapshot();
-            assert_eq!(reorg_block_reads, 7);
-            assert_eq!(reorg_undo_reads, 7);
+            let reorg_reads = storage.disk().reads;
+            assert_eq!(reorg_reads.block_calls, 7);
+            assert_eq!(reorg_reads.undo_calls, 7);
 
             assert_eq!(chain.filter_height(), Some(14));
             assert_eq!(chain.txpos_height(), Some(14));
@@ -5534,19 +5427,11 @@ mod tests {
         runtime.block_on(async {
             let network = crate::chainparams::Network::Regtest;
             let block_count = 128usize;
-            let blocks = mine_chain_blocks(network, network.genesis(), 1, block_count, 500);
+            let blocks = mine_chain_blocks(network.genesis(), 1, block_count, 500);
 
-            let (all_storage, all_counters) =
-                SegmentCountingStorage::new(crate::storage::test_support::SimDisk::new());
-            let mut all_chain = crate::chain::Chain::open_with_storage(
-                network,
-                Box::new(all_storage),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+            let (mut all_chain, all_storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
             connect_blocks_on_chain(&mut all_chain, 1, &blocks);
-            all_chain.flush().unwrap();
-            all_counters.reset();
+            all_storage.disk().reads = Default::default();
             let all_start = std::time::Instant::now();
             let mut all_runner = super::IndexRunner::open(
                 all_chain.view(),
@@ -5558,21 +5443,13 @@ mod tests {
             .unwrap();
             all_runner.run_all_to_height(block_count).await;
             let all_elapsed = all_start.elapsed();
-            let (all_block_reads, all_undo_reads, all_total_reads) = all_counters.snapshot();
-            assert_eq!(all_block_reads, block_count);
-            assert_eq!(all_undo_reads, block_count);
+            let all_reads = all_storage.disk().reads;
+            assert_eq!(all_reads.block_calls, block_count);
+            assert_eq!(all_reads.undo_calls, block_count);
 
-            let (tx_storage, tx_counters) =
-                SegmentCountingStorage::new(crate::storage::test_support::SimDisk::new());
-            let mut tx_chain = crate::chain::Chain::open_with_storage(
-                network,
-                Box::new(tx_storage),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+            let (mut tx_chain, tx_storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
             connect_blocks_on_chain(&mut tx_chain, 1, &blocks);
-            tx_chain.flush().unwrap();
-            tx_counters.reset();
+            tx_storage.disk().reads = Default::default();
             let tx_start = std::time::Instant::now();
             let mut tx_runner = super::IndexRunner::open(
                 tx_chain.view(),
@@ -5589,12 +5466,12 @@ mod tests {
             )
             .await;
             let tx_elapsed = tx_start.elapsed();
-            let (tx_block_reads, tx_undo_reads, tx_total_reads) = tx_counters.snapshot();
-            assert_eq!(tx_block_reads, block_count);
-            assert_eq!(tx_undo_reads, 0);
+            let tx_reads = tx_storage.disk().reads;
+            assert_eq!(tx_reads.block_calls, block_count);
+            assert_eq!(tx_reads.undo_calls, 0);
 
             eprintln!(
-                "unified index catch-up ({block_count} blocks): all3={all_elapsed:?} (block_reads={all_block_reads}, undo_reads={all_undo_reads}, total_read_sectors={all_total_reads}); txindex_only={tx_elapsed:?} (block_reads={tx_block_reads}, undo_reads={tx_undo_reads}, total_read_sectors={tx_total_reads})"
+                "unified index catch-up ({block_count} blocks) all three {all_elapsed:?} {all_reads:?}, txindex only {tx_elapsed:?} {tx_reads:?}"
             );
         });
     }
