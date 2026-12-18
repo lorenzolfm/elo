@@ -479,6 +479,7 @@ impl BasicFilter {
         bitcoin_hashes::sha256d::Hash::hash(&self.encoded)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn filter_header(
         &self,
         prev_header: bitcoin_hashes::sha256d::Hash,

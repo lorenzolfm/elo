@@ -2255,12 +2255,45 @@ pub(crate) struct FilterTip {
     pub(crate) filter_header: bitcoin_hashes::sha256d::Hash,
 }
 
+pub(crate) struct PendingFilter {
+    filter: crate::blockfilter::BasicFilter,
+    hash: bitcoin_hashes::sha256d::Hash,
+    header: bitcoin_hashes::sha256d::Hash,
+}
+
+impl PendingFilter {
+    pub(crate) fn new(
+        filter: crate::blockfilter::BasicFilter,
+        previous: bitcoin_hashes::sha256d::Hash,
+    ) -> (Self, bitcoin_hashes::sha256d::Hash) {
+        let hash = filter.filter_hash();
+        let header = crate::blockfilter::filter_header(hash, previous);
+        (
+            Self {
+                filter,
+                hash,
+                header,
+            },
+            header,
+        )
+    }
+
+    pub(crate) fn record(&self) -> FilterRecord<'_> {
+        FilterRecord {
+            block_hash: *self.filter.block_hash().as_byte_array(),
+            filter_hash: *self.hash.as_byte_array(),
+            filter_header: *self.header.as_byte_array(),
+            raw_filter: self.filter.as_bytes(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FilterRecord<'a> {
-    pub(crate) block_hash: [u8; 32],
-    pub(crate) filter_hash: [u8; 32],
-    pub(crate) filter_header: [u8; 32],
-    pub(crate) raw_filter: &'a [u8],
+    block_hash: [u8; 32],
+    filter_hash: [u8; 32],
+    filter_header: [u8; 32],
+    raw_filter: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7935,17 +7968,21 @@ impl HeaderStore {
         Ok((meta, raw_block, raw_undo))
     }
 
-    pub(crate) fn read_block_and_undo_with_meta(
-        &self,
-        meta: &BlockMeta,
-    ) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
-        let raw_block = read_payload_verified(
+    pub(crate) fn read_block_with_meta(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
+        read_payload_verified(
             self.storage.as_ref(),
             FileId::BlockSegment(meta.blk_segment),
             meta.blk_sector,
             meta.blk_len,
             meta.blk_digest,
-        )?;
+        )
+    }
+
+    pub(crate) fn read_block_and_undo_with_meta(
+        &self,
+        meta: &BlockMeta,
+    ) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
+        let raw_block = self.read_block_with_meta(meta)?;
         let raw_undo = read_payload_verified(
             self.storage.as_ref(),
             FileId::UndoSegment(meta.undo_segment),
@@ -8263,15 +8300,18 @@ impl HeaderStore {
                 u32::try_from(record.raw_filter.len()).expect("raw filter length fits in u32");
             assert!(filter_len >= FILTER_RAW_SIZE_MIN);
             assert!((filter_len as usize) <= FILTER_RAW_SIZE_MAX);
-            assert_eq!(
+            debug_assert_eq!(
                 *bitcoin_hashes::sha256d::Hash::hash(record.raw_filter).as_byte_array(),
                 record.filter_hash
             );
-            let expected_header = crate::blockfilter::filter_header(
-                bitcoin_hashes::sha256d::Hash::from_byte_array(record.filter_hash),
-                bitcoin_hashes::sha256d::Hash::from_byte_array(prev_filter_header),
+            debug_assert_eq!(
+                *crate::blockfilter::filter_header(
+                    bitcoin_hashes::sha256d::Hash::from_byte_array(record.filter_hash),
+                    bitcoin_hashes::sha256d::Hash::from_byte_array(prev_filter_header),
+                )
+                .as_byte_array(),
+                record.filter_header
             );
-            assert_eq!(*expected_header.as_byte_array(), record.filter_header);
 
             let filter_sector_count = sectors_for_bytes(filter_len);
             let padded_len = (filter_sector_count as usize) * SECTOR_SIZE;
@@ -10858,8 +10898,16 @@ pub(crate) mod test_support {
         Once(usize, std::io::ErrorKind),
     }
 
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct ReadCounts {
+        pub(crate) block_calls: usize,
+        pub(crate) undo_calls: usize,
+        pub(crate) sectors: usize,
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct SimDisk {
+        pub(crate) reads: ReadCounts,
         files: std::collections::BTreeMap<FileKey, SimFile>,
         ops: Vec<RecordedOp>,
         fail_at: Option<FailSchedule>,
@@ -10913,6 +10961,7 @@ pub(crate) mod test_support {
                 ops: Vec::new(),
                 fail_at: None,
                 op_count: 0,
+                reads: ReadCounts::default(),
             }
         }
 
@@ -10961,6 +11010,7 @@ pub(crate) mod test_support {
                 ops: Vec::new(),
                 fail_at: None,
                 op_count: 0,
+                reads: ReadCounts::default(),
             }
         }
 
@@ -11182,6 +11232,7 @@ pub(crate) mod test_support {
                     ops: Vec::new(),
                     fail_at: None,
                     op_count: 0,
+                    reads: ReadCounts::default(),
                 }
             };
 
@@ -11279,6 +11330,12 @@ pub(crate) mod test_support {
             out: &mut [super::Sector],
         ) -> Result<(), super::StorageError> {
             let mut disk = self.disk.lock().unwrap();
+            disk.reads.sectors += out.len();
+            match file {
+                super::FileId::BlockSegment(_) => disk.reads.block_calls += 1,
+                super::FileId::UndoSegment(_) => disk.reads.undo_calls += 1,
+                _ => {}
+            }
             disk.maybe_fail(file, super::Operation::Read)?;
             let owned;
             let bytes: &[u8] = match disk.file_opt(file) {
