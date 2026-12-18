@@ -808,16 +808,15 @@ pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::scri
             crate::script::Redeem::P2shWitnessAndTaproot
         }
     };
-    crate::script::ScriptFlags {
+    crate::script::ScriptFlags::consensus(
         redeem,
-        eval: crate::script::EvalFlags {
+        crate::script::EvalFlags {
             dersig: height >= network.bip66_height(),
             nulldummy: height.get() >= network.segwit_height(),
             checklocktimeverify: height >= network.bip65_height(),
             checksequenceverify: height >= network.csv_height(),
         },
-        policy: crate::script::PolicyFlags::NONE,
-    }
+    )
 }
 
 #[cfg(test)]
@@ -918,16 +917,16 @@ mod tests {
 
     #[test]
     fn script_flags_turn_on_at_each_activation_height() {
-        let all = crate::script::ScriptFlags {
-            redeem: crate::script::Redeem::P2shWitnessAndTaproot,
-            eval: crate::script::EvalFlags {
-                dersig: true,
-                nulldummy: true,
-                checklocktimeverify: true,
-                checksequenceverify: true,
-            },
-            policy: crate::script::PolicyFlags::NONE,
+        let eval_all = crate::script::EvalFlags {
+            dersig: true,
+            nulldummy: true,
+            checklocktimeverify: true,
+            checksequenceverify: true,
         };
+        let all = crate::script::ScriptFlags::consensus(
+            crate::script::Redeem::P2shWitnessAndTaproot,
+            eval_all,
+        );
         let none = crate::script::EvalFlags {
             dersig: false,
             nulldummy: false,
@@ -956,8 +955,8 @@ mod tests {
             (419_327, cltv),
             (419_328, csv),
             (481_823, csv),
-            (481_824, all.eval),
-            (usize::MAX, all.eval),
+            (481_824, eval_all),
+            (usize::MAX, eval_all),
         ];
         for (height, eval) in cases {
             assert_eq!(
@@ -966,7 +965,10 @@ mod tests {
                     std::num::NonZeroUsize::new(height).unwrap(),
                     hash
                 )),
-                crate::script::ScriptFlags { eval, ..all },
+                crate::script::ScriptFlags::consensus(
+                    crate::script::Redeem::P2shWitnessAndTaproot,
+                    eval
+                ),
                 "{height}"
             );
         }
@@ -991,23 +993,52 @@ mod tests {
         let block_692261 = crate::fixtures::hash_from_display_hex(
             "0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad",
         );
-        for (height, hash, redeem) in [
-            (170_060, block_170060, crate::script::Redeem::Bare),
-            (692_261, block_692261, crate::script::Redeem::P2shAndWitness),
+        let eval_none = crate::script::EvalFlags {
+            dersig: false,
+            nulldummy: false,
+            checklocktimeverify: false,
+            checksequenceverify: false,
+        };
+        let eval_all = crate::script::EvalFlags {
+            dersig: true,
+            nulldummy: true,
+            checklocktimeverify: true,
+            checksequenceverify: true,
+        };
+        let all = crate::script::ScriptFlags::consensus(
+            crate::script::Redeem::P2shWitnessAndTaproot,
+            eval_all,
+        );
+        for (height, hash, redeem, eval) in [
+            (
+                170_060,
+                block_170060,
+                crate::script::Redeem::Bare,
+                eval_none,
+            ),
+            (
+                692_261,
+                block_692261,
+                crate::script::Redeem::P2shAndWitness,
+                eval_all,
+            ),
         ] {
             let height = std::num::NonZeroUsize::new(height).unwrap();
-            let flags = super::script_flags(position(super::Network::Mainnet, height, hash));
-            assert_eq!(flags.redeem, redeem, "{height}");
+            assert_eq!(
+                super::script_flags(position(super::Network::Mainnet, height, hash)),
+                crate::script::ScriptFlags::consensus(redeem, eval),
+                "{height}"
+            );
             let mut wrong = hash.to_byte_array();
             wrong[0] ^= 1;
             let wrong = bitcoin_hashes::sha256d::Hash::from_byte_array(wrong);
             let other_block = super::script_flags(position(super::Network::Mainnet, height, wrong));
             assert_eq!(
                 other_block,
-                crate::script::ScriptFlags {
-                    redeem: crate::script::Redeem::P2shWitnessAndTaproot,
-                    ..flags
-                },
+                crate::script::ScriptFlags::consensus(
+                    crate::script::Redeem::P2shWitnessAndTaproot,
+                    eval
+                ),
                 "{height}"
             );
             for network in [
@@ -1016,8 +1047,8 @@ mod tests {
                 super::Network::Regtest,
             ] {
                 assert_eq!(
-                    super::script_flags(position(network, height, hash)).redeem,
-                    crate::script::Redeem::P2shWitnessAndTaproot,
+                    super::script_flags(position(network, height, hash)),
+                    all,
                     "{network:?}"
                 );
             }

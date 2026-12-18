@@ -656,7 +656,7 @@ pub(crate) struct EvalFlags {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PolicyFlags {
+struct PolicyFlags {
     strictenc: bool,
     low_s: bool,
     #[cfg(test)]
@@ -675,7 +675,7 @@ pub(crate) struct PolicyFlags {
 }
 
 impl PolicyFlags {
-    pub(crate) const NONE: PolicyFlags = PolicyFlags {
+    const NONE: PolicyFlags = PolicyFlags {
         strictenc: false,
         low_s: false,
         #[cfg(test)]
@@ -722,12 +722,20 @@ impl PolicyFlags {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScriptFlags {
-    pub(crate) redeem: Redeem,
-    pub(crate) eval: EvalFlags,
-    pub(crate) policy: PolicyFlags,
+    redeem: Redeem,
+    eval: EvalFlags,
+    policy: PolicyFlags,
 }
 
 impl ScriptFlags {
+    pub(crate) const fn consensus(redeem: Redeem, eval: EvalFlags) -> ScriptFlags {
+        ScriptFlags {
+            redeem,
+            eval,
+            policy: PolicyFlags::NONE,
+        }
+    }
+
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the mempool accept slices of #372 call it")

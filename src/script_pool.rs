@@ -684,16 +684,15 @@ fn cancel_and_drain(shared: &SharedPool) {
 
 #[cfg(test)]
 mod tests {
-    const ALL_FLAGS: crate::script::ScriptFlags = crate::script::ScriptFlags {
-        redeem: crate::script::Redeem::P2shWitnessAndTaproot,
-        eval: crate::script::EvalFlags {
+    const ALL_FLAGS: crate::script::ScriptFlags = crate::script::ScriptFlags::consensus(
+        crate::script::Redeem::P2shWitnessAndTaproot,
+        crate::script::EvalFlags {
             dersig: true,
             nulldummy: true,
             checklocktimeverify: true,
             checksequenceverify: true,
         },
-        policy: crate::script::PolicyFlags::NONE,
-    };
+    );
 
     fn spendable_output(value: i64, script_pubkey: Vec<u8>) -> crate::transaction::SpendableOutput {
         crate::transaction::SpendableOutput::new(
