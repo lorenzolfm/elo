@@ -136,7 +136,7 @@ which overrides global settings. Omitted settings use built-in defaults.
 The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
-comments. Quote paths, hashes, and addresses that include a host. Use integers
+comments. Quote paths and addresses that include a host. Use integers
 for `nursery-bytes` and `script-threads`. A port alone can be an integer.
 
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
