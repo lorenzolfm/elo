@@ -521,6 +521,7 @@ pub(crate) trait ChainAccess {
         token: PendingCommitToken<T>,
         completed: CompletedStoreCommit,
     ) -> Result<T, ExtendError>;
+    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -884,6 +885,7 @@ impl ConnectBlocksError {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     fn into_connect_error(self) -> crate::utxo::ConnectError {
         match self {
             Self::Block { error, .. } => error,
@@ -1489,6 +1491,7 @@ impl Chain {
         self.inner.borrow().blocks_scripts_skipped()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1619,6 +1622,7 @@ impl ChainAccess for Chain {
         Chain::finish_header_commit(self, token, completed)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1737,6 +1741,7 @@ impl ChainAccess for ChainInner {
         ChainInner::finish_header_commit(self, token, completed)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -4300,6 +4305,7 @@ impl ChainInner {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,

@@ -82,9 +82,6 @@ impl std::fmt::Display for ChainShutdownError {
 
 impl std::error::Error for ChainShutdownError {}
 
-type SyncedTickResult =
-    Result<crate::net_processing::OwnerSyncedTick, crate::net_processing::PeerError>;
-
 type NodeWaitingReceiveResult = Result<
     (
         crate::net_processing::WaitingState,
@@ -288,59 +285,6 @@ enum ChainCommand {
         nonce: u64,
         reply: tokio::sync::oneshot::Sender<NodeSyncedTickResult>,
     },
-    PeerBeginHandshake {
-        peer: crate::net::RemoteAddr,
-        timestamp: i64,
-        nonce: u64,
-        work_min: crate::pow::Work,
-        salt: crate::headerssync::Salt,
-        reply: tokio::sync::oneshot::Sender<
-            Result<
-                (
-                    crate::net_processing::HandshakeOutbound,
-                    crate::net_processing::Progress,
-                ),
-                crate::storage::StorageError,
-            >,
-        >,
-    },
-    PeerHandshakeReceive {
-        message: crate::transport::Message,
-        reply: tokio::sync::oneshot::Sender<
-            Result<
-                crate::net_processing::OwnerHandshakeReply,
-                crate::net_processing::HandshakeError,
-            >,
-        >,
-    },
-    PeerSyncingTick {
-        now: std::time::Instant,
-        reply: tokio::sync::oneshot::Sender<
-            Result<
-                (Option<crate::protocol::GetHeaders>, std::time::Instant),
-                crate::net_processing::PeerError,
-            >,
-        >,
-    },
-    PeerSyncingReceive {
-        message: crate::transport::Message,
-        clock: u64,
-        reply: tokio::sync::oneshot::Sender<
-            Result<crate::net_processing::OwnerSyncingEvent, crate::net_processing::PeerError>,
-        >,
-    },
-    PeerSyncedTick {
-        now: std::time::Instant,
-        reply: tokio::sync::oneshot::Sender<SyncedTickResult>,
-    },
-    PeerSyncedReceive {
-        message: crate::transport::Message,
-        clock: u64,
-        reply: tokio::sync::oneshot::Sender<
-            Result<crate::net_processing::OwnerSyncedReply, crate::net_processing::PeerError>,
-        >,
-    },
-    PeerEnd,
     #[cfg(test)]
     ExtendHeaders {
         headers: crate::protocol::Headers,
@@ -825,111 +769,6 @@ impl ChainHandle {
         .await
     }
 
-    pub(crate) async fn peer_begin_handshake(
-        &self,
-        peer: impl Into<crate::net::RemoteAddr>,
-        timestamp: i64,
-        nonce: u64,
-        work_min: crate::pow::Work,
-        salt: crate::headerssync::Salt,
-    ) -> Result<
-        Result<
-            (
-                crate::net_processing::HandshakeOutbound,
-                crate::net_processing::Progress,
-            ),
-            crate::storage::StorageError,
-        >,
-        ChainCallError,
-    > {
-        let peer = peer.into();
-        self.call(|reply| ChainCommand::PeerBeginHandshake {
-            peer,
-            timestamp,
-            nonce,
-            work_min,
-            salt,
-            reply,
-        })
-        .await
-    }
-
-    pub(crate) async fn peer_handshake_receive(
-        &self,
-        message: crate::transport::Message,
-    ) -> Result<
-        Result<crate::net_processing::OwnerHandshakeReply, crate::net_processing::HandshakeError>,
-        ChainCallError,
-    > {
-        self.call(|reply| ChainCommand::PeerHandshakeReceive { message, reply })
-            .await
-    }
-
-    pub(crate) async fn peer_syncing_tick(
-        &self,
-        now: std::time::Instant,
-    ) -> Result<
-        Result<
-            (Option<crate::protocol::GetHeaders>, std::time::Instant),
-            crate::net_processing::PeerError,
-        >,
-        ChainCallError,
-    > {
-        self.call(|reply| ChainCommand::PeerSyncingTick { now, reply })
-            .await
-    }
-
-    pub(crate) async fn send_syncing_receive(
-        &self,
-        message: crate::transport::Message,
-        clock: u64,
-    ) -> Result<
-        tokio::sync::oneshot::Receiver<
-            Result<crate::net_processing::OwnerSyncingEvent, crate::net_processing::PeerError>,
-        >,
-        ChainCallError,
-    > {
-        self.start_call(|reply| ChainCommand::PeerSyncingReceive {
-            message,
-            clock,
-            reply,
-        })
-        .await
-    }
-
-    pub(crate) async fn peer_synced_tick(
-        &self,
-        now: std::time::Instant,
-    ) -> Result<
-        Result<crate::net_processing::OwnerSyncedTick, crate::net_processing::PeerError>,
-        ChainCallError,
-    > {
-        self.call(|reply| ChainCommand::PeerSyncedTick { now, reply })
-            .await
-    }
-
-    pub(crate) async fn send_synced_receive(
-        &self,
-        message: crate::transport::Message,
-        clock: u64,
-    ) -> Result<
-        tokio::sync::oneshot::Receiver<
-            Result<crate::net_processing::OwnerSyncedReply, crate::net_processing::PeerError>,
-        >,
-        ChainCallError,
-    > {
-        self.start_call(|reply| ChainCommand::PeerSyncedReceive {
-            message,
-            clock,
-            reply,
-        })
-        .await
-    }
-
-    pub(crate) async fn peer_end(&self) {
-        let _ = self.tx.send(ChainCommand::PeerEnd).await;
-    }
-
     #[cfg(test)]
     pub(crate) async fn extend_headers(
         &self,
@@ -998,7 +837,6 @@ fn owner_loop(
     mut inner: crate::chain::ChainInner,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
-    let mut peer: Option<crate::net_processing::OwnerPeer> = None;
     let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
 
     while let Some(cmd) = rx.blocking_recv() {
@@ -1247,93 +1085,6 @@ fn owner_loop(
                 let result = state.tick(&inner, None, now, nonce);
                 let _ = reply.send(result);
             }
-            ChainCommand::PeerBeginHandshake {
-                peer: addr,
-                timestamp,
-                nonce,
-                work_min,
-                salt,
-                reply,
-            } => {
-                peer = None;
-                let result = match crate::net_processing::OwnerPeer::begin_handshake(
-                    &mut inner, addr, timestamp, nonce, work_min, salt,
-                ) {
-                    Ok((new_peer, outbound, progress)) => {
-                        peer = Some(new_peer);
-                        Ok((outbound, progress))
-                    }
-                    Err(error) => Err(error),
-                };
-                inner.publish_snapshot();
-                let _ = reply.send(result);
-            }
-            ChainCommand::PeerHandshakeReceive { message, reply } => {
-                let result = match peer.take() {
-                    Some(active) => match active.handshake_receive(&mut inner, &message) {
-                        Ok((next_peer, event)) => {
-                            peer = Some(next_peer);
-                            Ok(event)
-                        }
-                        Err(error) => Err(error),
-                    },
-                    None => Err(crate::net_processing::HandshakeError::TooManyMessages),
-                };
-                let _ = reply.send(result);
-            }
-            ChainCommand::PeerSyncingTick { now, reply } => {
-                let result = match &mut peer {
-                    Some(active) => active.syncing_tick(&inner, now),
-                    None => Err(crate::net_processing::PeerError::HeadersTimeout),
-                };
-                let _ = reply.send(result);
-            }
-            ChainCommand::PeerSyncingReceive {
-                message,
-                clock,
-                reply,
-            } => {
-                let result = match peer.take() {
-                    Some(active) => match active.syncing_receive(&mut inner, &message, clock) {
-                        Ok((next_peer, event)) => {
-                            peer = Some(next_peer);
-                            Ok(event)
-                        }
-                        Err(error) => Err(error),
-                    },
-                    None => Err(crate::net_processing::PeerError::UnsolicitedHeaders),
-                };
-                inner.publish_snapshot();
-                let _ = reply.send(result);
-            }
-            ChainCommand::PeerSyncedTick { now, reply } => {
-                let result = match &mut peer {
-                    Some(active) => active.synced_tick(&inner, now),
-                    None => Err(crate::net_processing::PeerError::HeadersTimeout),
-                };
-                let _ = reply.send(result);
-            }
-            ChainCommand::PeerSyncedReceive {
-                message,
-                clock,
-                reply,
-            } => {
-                let result =
-                    match peer.take() {
-                        Some(active) => active.synced_receive(&mut inner, &message, clock).map(
-                            |(next, reply)| {
-                                peer = Some(next);
-                                reply
-                            },
-                        ),
-                        None => Err(crate::net_processing::PeerError::UnsolicitedHeaders),
-                    };
-                inner.publish_snapshot();
-                let _ = reply.send(result);
-            }
-            ChainCommand::PeerEnd => {
-                peer = None;
-            }
             #[cfg(test)]
             ChainCommand::ExtendHeaders {
                 headers,
@@ -1395,7 +1146,6 @@ fn owner_loop(
                 let _ = reply.send(result);
             }
             ChainCommand::Shutdown { flush, reply } => {
-                drop(peer);
                 let result = if flush {
                     let result = inner.flush();
                     inner.publish_snapshot();
@@ -2078,6 +1828,7 @@ mod tests {
 
         let blocks_for_peer = blocks.clone();
         let headers_for_peer = headers.clone();
+        let (peer_done_tx, peer_done_rx) = tokio::sync::oneshot::channel::<()>();
         let peer_thread = std::thread::spawn(move || {
             let network = crate::chainparams::Network::Regtest;
             let (mut stream, _) = listener.accept().unwrap();
@@ -2160,6 +1911,7 @@ mod tests {
                 "pong RTT too high: {max_pong_rtt:?}"
             );
             stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let _ = peer_done_tx.send(());
         });
 
         block_on(async {
@@ -2174,34 +1926,56 @@ mod tests {
             .await
             .unwrap();
             let metrics = crate::metrics::Metrics::from_handle(&handle);
-            let destination =
-                crate::net::Destination::Address(crate::net::PeerAddress::new(peer_addr).unwrap());
-            let (connection, _) = crate::net::handshake_with_handle(
-                &destination,
+            let rpc_peers = crate::node::RpcPeers::default();
+            let rpc_stale_tip = crate::node::RpcStaleTip::default();
+            let mode = crate::node::PeerMode::ConnectOnly {
+                peers: vec![crate::node::PeerTarget::Address(
+                    crate::net::PeerAddress::new(peer_addr).unwrap(),
+                )],
+            };
+            let policy = mode.build_policy(Vec::new()).unwrap();
+            let addrman = crate::addrman::AddrMan::new(
+                [7u8; 32],
+                crate::chainparams::Network::Regtest,
+                crate::netgroup::NetGroupManager::new(None),
+            );
+            let peer_manager = crate::peer_manager::PeerManager::new(policy, addrman);
+            let rng = crate::addrman::SystemAddrRng::from_urandom().unwrap();
+            let mut node = crate::node::Node::new_with_handle(
+                handle.clone(),
+                peer_manager,
+                rng,
+                &mode,
                 crate::net::Transport::V1Only,
-                None,
-                &handle,
+                crate::net::ProxyConfig::default(),
                 &metrics,
-                |_| Ok::<(), std::convert::Infallible>(()),
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
             )
-            .await
-            .unwrap()
             .unwrap();
-            let (mut synced, tip) = connection.sync().await.unwrap();
-            assert_eq!(tip.height(), 12);
-
-            let mut connected = 0usize;
-            while connected < 12 {
-                let (next_synced, event) = synced.next().await.unwrap();
-                synced = next_synced;
-                if matches!(event, crate::net::Event::Block(_)) {
-                    connected += 1;
+            let mut watch = handle.watch_receiver();
+            let wait_done = async {
+                while watch.borrow_and_update().block_count() < blocks.len() {
+                    watch.changed().await.unwrap();
                 }
+                peer_done_rx.await.unwrap();
+            };
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            {
+                let mut run = std::pin::pin!(node.run(&mut on_log));
+                let mut wait = std::pin::pin!(wait_done);
+                std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(stop) = run.as_mut().poll(cx) {
+                        panic!("node stopped before connecting all blocks: {stop:?}");
+                    }
+                    wait.as_mut().poll(cx)
+                })
+                .await;
             }
             assert_eq!(handle.snapshot().block_count(), 12);
             assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
-            let ended = synced.next().await;
-            assert!(matches!(ended, Err(crate::net::RunError::Closed)));
+            node.shutdown(None).await.unwrap();
             owner.shutdown().await.unwrap();
         });
 
@@ -2249,20 +2023,23 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         handle.tx = tx;
         block_on(async {
-            handle.peer_end().await;
-            let mut send = std::pin::pin!(handle.start_index_batch(1));
+            let first = handle.start_index_batch(1).await.unwrap();
+            let mut send = std::pin::pin!(handle.start_index_batch(2));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(send.as_mut().poll(&mut cx).is_pending());
-            assert!(matches!(
-                rx.recv().await,
-                Some(super::ChainCommand::PeerEnd)
-            ));
+            let Some(super::ChainCommand::StepIndexes { reply, batch_max }) = rx.recv().await
+            else {
+                panic!("expected initial queued index batch");
+            };
+            assert_eq!(batch_max, 1);
+            reply.send(Ok(Vec::new())).unwrap();
+            assert!(first.await.unwrap().unwrap().is_empty());
             let batch = send.await.unwrap();
             let Some(super::ChainCommand::StepIndexes { reply, batch_max }) = rx.recv().await
             else {
                 panic!("expected a batch once queue capacity is available");
             };
-            assert_eq!(batch_max, 1);
+            assert_eq!(batch_max, 2);
             reply.send(Ok(Vec::new())).unwrap();
             assert!(batch.await.unwrap().unwrap().is_empty());
             drop(rx);
@@ -2287,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn chain_handle_flush_and_peer_end() {
+    fn chain_handle_flush() {
         let network = crate::chainparams::Network::Regtest;
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             network,
@@ -2295,34 +2072,11 @@ mod tests {
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
-        let peer_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 18444));
-        let verack_frame = crate::transport::encode(network, crate::protocol::VERACK, &[]);
-        let verack_header =
-            crate::transport::decode_header(network, verack_frame.as_slice().try_into().unwrap())
-                .unwrap();
-        let verack_msg = crate::transport::check_payload(verack_header, Vec::new()).unwrap();
 
         block_on(async {
             let watch = handle.watch_receiver();
             handle.flush().await.unwrap().unwrap();
             assert!(!watch.has_changed().unwrap());
-            let _ = handle
-                .peer_begin_handshake(
-                    peer_addr,
-                    1_700_000_000,
-                    1,
-                    handle.snapshot().tip().work(),
-                    crate::headerssync::Salt::new([1, 2], 0),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            handle.peer_end().await;
-            let ended = handle.peer_handshake_receive(verack_msg).await.unwrap();
-            assert!(matches!(
-                ended,
-                Err(crate::net_processing::HandshakeError::TooManyMessages)
-            ));
             owner.shutdown().await.unwrap();
             assert!(matches!(
                 handle.flush().await,

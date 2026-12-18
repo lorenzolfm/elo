@@ -60,8 +60,7 @@ impl PeerEnd {
                 crate::net::HandshakeError::Salt(_)
                 | crate::net::HandshakeError::Entropy(_)
                 | crate::net::HandshakeError::Storage(_)
-                | crate::net::HandshakeError::ChainClosed
-                | crate::net::HandshakeError::ChainBusy,
+                | crate::net::HandshakeError::ChainClosed,
             )
             | PeerEnd::Run(crate::net::RunError::Storage(_) | crate::net::RunError::ChainClosed) => {
                 false
@@ -2302,6 +2301,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         Ok((next, crate::net_processing::SyncedReceived::Tip(tip))) => {
                             Ok((PeerSync::Synced(next), PeerMessageOutcome::Tip(tip)))
                         }
+                        #[cfg(any(test, fuzzing))]
                         Ok((_, crate::net_processing::SyncedReceived::Blocks(_))) => {
                             unreachable!("non-block message cannot return connected blocks");
                         }
@@ -2882,12 +2882,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     Ok((next, tick_outbound, wake)) => {
                         let (iter, tick_stalls) = tick_outbound.into_parts();
                         outbounds.extend(iter);
-                        if let Some((first, mut rest)) = tick_stalls.into_non_empty() {
-                            stalls.push(first);
-                            while let Some(next_stall) = rest.pop_front() {
-                                stalls.push(next_stall);
-                            }
-                        }
+                        stalls.extend(tick_stalls.iter());
                         Ok((PeerSync::Synced(next), wake))
                     }
                     Err(error) => Err(error),
