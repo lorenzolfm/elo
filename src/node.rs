@@ -9971,7 +9971,6 @@ mod tests {
         runtime().block_on(async {
             let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
                 crate::chainparams::Network::Regtest,
-                crate::chainparams::AssumeValid::disabled(),
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();
