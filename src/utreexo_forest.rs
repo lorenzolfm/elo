@@ -2529,8 +2529,7 @@ mod tests {
                 .unwrap();
             let checked_block =
                 crate::block::CheckedBlock::from_checked(position, checked).unwrap();
-            utxo.connect_block(&checked_block, crate::utxo::ScriptCheck::Verify, |_| mtp)
-                .unwrap();
+            utxo.connect_block(&checked_block, |_| mtp).unwrap();
             let raw_undo = utxo.encode_tip_undo();
 
             let txs = block.transactions.as_ref().unwrap();

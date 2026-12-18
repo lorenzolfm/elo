@@ -57,11 +57,6 @@ const BLOCKS_CONNECTED: Definition = Definition::counter(
     "The blocks that passed all checks and connected to the UTXO set.",
 );
 
-const BLOCKS_SCRIPTS_SKIPPED: Definition = Definition::counter(
-    "elo_blocks_scripts_skipped_total",
-    "The blocks that connected with script checks skipped under assumevalid.",
-);
-
 const BLOCKS_IN_FLIGHT: Definition = Definition::gauge(
     "elo_blocks_in_flight",
     "The requested blocks currently in flight from the peer.",
@@ -463,19 +458,11 @@ impl Metrics {
             std::cmp::Ordering::Equal => {
                 assert_eq!(progress.utxo(), before.utxo());
                 assert_eq!(progress.blocks_connected(), before.blocks_connected());
-                assert_eq!(
-                    progress.blocks_scripts_skipped(),
-                    before.blocks_scripts_skipped()
-                );
             }
             std::cmp::Ordering::Less => {
                 assert!(progress.tip().work() > before.tip().work());
                 assert_ne!(progress.tip().hash(), before.tip().hash());
                 assert_eq!(progress.blocks_connected(), before.blocks_connected());
-                assert_eq!(
-                    progress.blocks_scripts_skipped(),
-                    before.blocks_scripts_skipped()
-                );
             }
             std::cmp::Ordering::Greater => {
                 let delta = next_height - before_height;
@@ -486,10 +473,6 @@ impl Metrics {
                 assert_eq!(
                     before.blocks_connected().saturating_add(delta),
                     progress.blocks_connected()
-                );
-                assert!(progress.blocks_scripts_skipped() >= before.blocks_scripts_skipped());
-                assert!(
-                    progress.blocks_scripts_skipped() - before.blocks_scripts_skipped() <= delta
                 );
             }
         }
@@ -723,8 +706,6 @@ impl Metrics {
         text.family(BLOCK_HEIGHT).sample(utxo.height());
         text.family(BLOCKS_CONNECTED)
             .sample(progress.blocks_connected());
-        text.family(BLOCKS_SCRIPTS_SKIPPED)
-            .sample(progress.blocks_scripts_skipped());
         text.family(BLOCKS_IN_FLIGHT)
             .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
@@ -1081,9 +1062,6 @@ elo_block_height 0
 # HELP elo_blocks_connected_total The blocks that passed all checks and connected to the UTXO set.
 # TYPE elo_blocks_connected_total counter
 elo_blocks_connected_total 0
-# HELP elo_blocks_scripts_skipped_total The blocks that connected with script checks skipped under assumevalid.
-# TYPE elo_blocks_scripts_skipped_total counter
-elo_blocks_scripts_skipped_total 0
 # HELP elo_blocks_in_flight The requested blocks currently in flight from the peer.
 # TYPE elo_blocks_in_flight gauge
 elo_blocks_in_flight 0
@@ -1787,66 +1765,10 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         for line in [
             "elo_block_height 1\n",
             "elo_blocks_connected_total 1\n",
-            "elo_blocks_scripts_skipped_total 0\n",
             "elo_utxo_coins 2\n",
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
-    }
-
-    #[test]
-    fn metrics_tracks_blocks_with_skipped_scripts() {
-        let regtest = crate::chainparams::Network::Regtest;
-        let genesis = regtest.genesis();
-        let block_1 = regtest_block(1, genesis, 1, 1);
-        let block_2 = regtest_block(2, block_1.header, 1, 1);
-        let block_3 = regtest_block(3, block_2.header, 1, 1);
-        let mut headers = vec![block_1.header, block_2.header, block_3.header];
-        for _ in 4..=2_021 {
-            let prev = *headers.last().unwrap();
-            headers.push(crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: [0x23; 32],
-                time: prev.time + 1,
-                ..genesis
-            }));
-        }
-        let mut chain = crate::chain::Chain::with_assume_valid(
-            regtest,
-            crate::chainparams::AssumeValid::block(block_2.header.hash()),
-        );
-        let metrics = super::Metrics::new(&chain);
-        for chunk in headers.chunks(2_000) {
-            chain
-                .extend(
-                    crate::fixtures::headers_batch(chunk),
-                    crate::fixtures::CLOCK,
-                )
-                .unwrap();
-        }
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
-        assert!(
-            metrics
-                .text()
-                .contains("elo_blocks_scripts_skipped_total 0\n")
-        );
-        connect_range(&mut chain, 1, &[block_1, block_2]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
-        assert!(
-            metrics
-                .text()
-                .contains("elo_blocks_scripts_skipped_total 2\n")
-        );
-
-        connect_range(&mut chain, 3, &[block_3]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
-        let text = metrics.text();
-        assert!(text.contains("elo_blocks_connected_total 3\n"), "{text}");
-        assert!(
-            text.contains("elo_blocks_scripts_skipped_total 2\n"),
-            "{text}"
-        );
     }
 
     #[test]
@@ -2497,7 +2419,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             regtest,
             &dir,
             now,
-            regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

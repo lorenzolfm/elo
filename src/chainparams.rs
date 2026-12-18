@@ -70,21 +70,6 @@ const CHAIN_WORK_MIN_SIGNET: [u8; 32] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x46, 0x3e, 0xa0, 0xa4, 0xb8,
 ];
 
-const ASSUME_VALID_MAINNET: [u8; 32] = [
-    0xac, 0xa5, 0x1b, 0xd5, 0xfa, 0x4b, 0x09, 0x8e, 0x47, 0x7c, 0x17, 0x1d, 0xdc, 0xdc, 0xd8, 0x94,
-    0x91, 0x4d, 0xd7, 0xd6, 0xeb, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-
-const ASSUME_VALID_TESTNET4: [u8; 32] = [
-    0x8a, 0xcf, 0xf7, 0x0b, 0x17, 0x2c, 0xa8, 0xe9, 0x93, 0x90, 0xb2, 0x79, 0x95, 0xe6, 0xf9, 0xf9,
-    0xe6, 0x6a, 0x67, 0x85, 0x2e, 0x7e, 0xe2, 0x4e, 0x1e, 0x8b, 0x36, 0x02, 0x00, 0x00, 0x00, 0x00,
-];
-
-const ASSUME_VALID_SIGNET: [u8; 32] = [
-    0x29, 0xc3, 0xf5, 0x1f, 0xa0, 0x08, 0xb9, 0x93, 0xd4, 0xda, 0x9d, 0xf2, 0x6a, 0xf1, 0xe9, 0xf9,
-    0x4c, 0xc5, 0xac, 0x1a, 0x3f, 0xf9, 0x2e, 0x09, 0x61, 0xab, 0x4a, 0x41, 0x08, 0x00, 0x00, 0x00,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChainTxData {
     pub(crate) time: u64,
@@ -117,64 +102,6 @@ const CHAIN_TX_DATA_REGTEST: ChainTxData = ChainTxData {
 };
 
 const ZERO_HASH: [u8; 32] = [0; 32];
-
-const _: () = assert!(!matches!(ASSUME_VALID_MAINNET, ZERO_HASH));
-const _: () = assert!(!matches!(ASSUME_VALID_TESTNET4, ZERO_HASH));
-const _: () = assert!(!matches!(ASSUME_VALID_SIGNET, ZERO_HASH));
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AssumeValid(Option<bitcoin_hashes::sha256d::Hash>);
-
-impl AssumeValid {
-    pub fn parse(text: &str) -> Option<AssumeValid> {
-        if text == "0" {
-            return Some(AssumeValid(None));
-        }
-        if text.len() != 64 {
-            return None;
-        }
-        let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
-        assert_eq!(remainder.len(), 0);
-        assert_eq!(pairs.len(), 32);
-        let mut out = [0_u8; 32];
-        for (&[high_byte, low_byte], slot) in pairs.iter().zip(out.iter_mut().rev()) {
-            let high = hex_nibble(high_byte)?;
-            let low = hex_nibble(low_byte)?;
-            *slot = (high << 4) + low;
-        }
-        if out == ZERO_HASH {
-            return Some(AssumeValid(None));
-        }
-        assert_ne!(out, ZERO_HASH);
-        Some(AssumeValid(Some(
-            bitcoin_hashes::sha256d::Hash::from_byte_array(out),
-        )))
-    }
-
-    pub(crate) const fn hash(self) -> Option<bitcoin_hashes::sha256d::Hash> {
-        self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn block(hash: bitcoin_hashes::sha256d::Hash) -> AssumeValid {
-        assert_ne!(*hash.as_byte_array(), ZERO_HASH);
-        AssumeValid(Some(hash))
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn disabled() -> AssumeValid {
-        AssumeValid(None)
-    }
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
 
 const PORT_MAINNET: std::num::NonZeroU16 = std::num::NonZeroU16::new(8333).expect("not 0");
 const PORT_TESTNET4: std::num::NonZeroU16 = std::num::NonZeroU16::new(48333).expect("not 0");
@@ -574,21 +501,6 @@ impl Network {
             Network::Testnet4 => CHAIN_TX_DATA_TESTNET4,
             Network::Signet => CHAIN_TX_DATA_SIGNET,
             Network::Regtest => CHAIN_TX_DATA_REGTEST,
-        }
-    }
-
-    pub const fn default_assume_valid(self) -> AssumeValid {
-        match self {
-            Network::Mainnet => AssumeValid(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
-                ASSUME_VALID_MAINNET,
-            ))),
-            Network::Testnet4 => AssumeValid(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
-                ASSUME_VALID_TESTNET4,
-            ))),
-            Network::Signet => AssumeValid(Some(bitcoin_hashes::sha256d::Hash::from_byte_array(
-                ASSUME_VALID_SIGNET,
-            ))),
-            Network::Regtest => AssumeValid(None),
         }
     }
 
@@ -1236,76 +1148,6 @@ mod tests {
                 network.cookie_path(datadir),
                 std::path::PathBuf::from(cookie)
             );
-        }
-    }
-
-    #[test]
-    fn default_assume_valid_matches_core() {
-        for (network, expected) in [
-            (
-                super::Network::Mainnet,
-                Some("00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac"),
-            ),
-            (
-                super::Network::Testnet4,
-                Some("0000000002368b1e4ee27e2e85676ae6f9f9e69579b29093e9a82c170bf7cf8a"),
-            ),
-            (
-                super::Network::Signet,
-                Some("00000008414aab61092ef93f1aacc54cf9e9f16af29ddad493b908a01ff5c329"),
-            ),
-            (super::Network::Regtest, None),
-        ] {
-            let expected = expected.map(crate::fixtures::hash_from_display_hex);
-            assert_eq!(
-                network.default_assume_valid().hash(),
-                expected,
-                "{network:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn assume_valid_parse_accepts_zero_and_64_hex_and_rejects_invalid() {
-        assert_eq!(
-            super::AssumeValid::parse("0"),
-            Some(super::AssumeValid::disabled())
-        );
-        assert_eq!(
-            super::AssumeValid::parse(
-                "0000000000000000000000000000000000000000000000000000000000000000"
-            ),
-            Some(super::AssumeValid::disabled())
-        );
-
-        let mainnet_hex = "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac";
-        let mainnet_upper = mainnet_hex.to_ascii_uppercase();
-        let expected = super::Network::Mainnet.default_assume_valid();
-        assert_eq!(super::AssumeValid::parse(mainnet_hex), Some(expected));
-        assert_eq!(super::AssumeValid::parse(&mainnet_upper), Some(expected));
-
-        let mixed = "0123456789abcdefABCDEF00112233445566778899aabbccddeeff0000000001";
-        assert_eq!(
-            super::AssumeValid::parse(mixed).unwrap().hash(),
-            Some(crate::fixtures::hash_from_display_hex(mixed))
-        );
-
-        for invalid in [
-            "",
-            "1",
-            "00",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5a",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac0",
-            "g0000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac",
-            "0g000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5a/",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5a:",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5a@",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5aG",
-            "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5a`",
-            "0x000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac",
-        ] {
-            assert_eq!(super::AssumeValid::parse(invalid), None, "{invalid}");
         }
     }
 

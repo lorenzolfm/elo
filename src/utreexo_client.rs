@@ -3700,8 +3700,7 @@ mod tests {
                 .check()
                 .unwrap();
             let checked_block = crate::block::CheckedBlock::from_checked(pos, checked).unwrap();
-            utxo.connect_block(&checked_block, crate::utxo::ScriptCheck::Skip, |_| prev_mtp)
-                .unwrap();
+            utxo.connect_block(&checked_block, |_| prev_mtp).unwrap();
             let raw_undo = utxo.encode_tip_undo();
             let block_proof = live.add_block(&block, &raw_undo).unwrap();
 
