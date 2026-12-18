@@ -948,16 +948,16 @@ pub(crate) trait SectorReader: std::fmt::Debug + Send + Sync {
     }
 }
 
-pub(crate) trait SegmentReader: std::fmt::Debug + Send + Sync {
+pub(crate) trait SegmentReader: std::fmt::Debug + Send {
     fn read_sectors(
-        &self,
+        &mut self,
         file: FileId,
         start_sector: u64,
         out: &mut [Sector],
     ) -> Result<(), StorageError>;
 
     fn read_aligned_bytes(
-        &self,
+        &mut self,
         file: FileId,
         start_sector: u64,
         out: AlignedReadBuffer<'_>,
@@ -995,7 +995,7 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         None
     }
 
-    fn segment_reader(&self) -> Option<std::sync::Arc<dyn SegmentReader>> {
+    fn segment_reader(&self) -> Option<Box<dyn SegmentReader>> {
         None
     }
 
@@ -1096,6 +1096,25 @@ struct ActiveSegment {
     sync_state: SegmentSyncState,
 }
 
+fn flush_dirty_segment(
+    active: Option<&mut ActiveSegment>,
+    kind: SegmentKind,
+) -> Result<bool, StorageError> {
+    let Some(active) = active else {
+        return Ok(false);
+    };
+    if active.sync_state == SegmentSyncState::Clean {
+        return Ok(false);
+    }
+    let file = kind.file_id(active.segment);
+    active
+        .handle
+        .sync_all()
+        .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
+    active.sync_state = SegmentSyncState::Clean;
+    Ok(true)
+}
+
 #[derive(Debug)]
 struct CachedReadSegment {
     segment: u32,
@@ -1123,61 +1142,34 @@ impl SectorReader for PosixUtxoGridReader {
 #[derive(Debug)]
 struct PosixSegmentReader {
     dir: std::path::PathBuf,
-    cached_read_segments: std::sync::Mutex<[Option<CachedReadSegment>; 3]>,
+    block: Option<CachedReadSegment>,
+    undo: Option<CachedReadSegment>,
 }
 
 impl PosixSegmentReader {
     fn new(dir: std::path::PathBuf) -> PosixSegmentReader {
         PosixSegmentReader {
             dir,
-            cached_read_segments: std::sync::Mutex::new([None, None, None]),
-        }
-    }
-
-    fn lock_cache(&self) -> std::sync::MutexGuard<'_, [Option<CachedReadSegment>; 3]> {
-        self.cached_read_segments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn invalidate_segment(&self, kind: SegmentKind, segment: u32) {
-        let mut cache = self.lock_cache();
-        if matches!(&cache[kind.index()], Some(cached) if cached.segment == segment) {
-            cache[kind.index()] = None;
-        }
-    }
-
-    fn invalidate_segments_above(&self, kind: SegmentKind, max_segment: u32) {
-        let mut cache = self.lock_cache();
-        if matches!(&cache[kind.index()], Some(cached) if cached.segment > max_segment) {
-            cache[kind.index()] = None;
+            block: None,
+            undo: None,
         }
     }
 
     fn with_handle<R>(
-        &self,
+        &mut self,
         file: FileId,
         read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        let (kind, segment) = match file {
-            FileId::BlockSegment(segment) => (SegmentKind::Block, segment),
-            FileId::UndoSegment(segment) => (SegmentKind::Undo, segment),
+        let (kind, segment, slot) = match file {
+            FileId::BlockSegment(segment) => (SegmentKind::Block, segment, &mut self.block),
+            FileId::UndoSegment(segment) => (SegmentKind::Undo, segment, &mut self.undo),
             other => panic!("not a block or undo segment: {other:?}"),
         };
-        let mut cache = self.lock_cache();
-        let slot = &mut cache[kind.index()];
         let cached = match slot {
             Some(cached) if cached.segment == segment => cached,
             _ => {
                 let path = self.dir.join(kind.dir_name()).join(kind.file_name(segment));
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
+                let handle = open_existing_data_file(&path, file)?;
                 slot.insert(CachedReadSegment { segment, handle })
             }
         };
@@ -1187,7 +1179,7 @@ impl PosixSegmentReader {
 
 impl SegmentReader for PosixSegmentReader {
     fn read_sectors(
-        &self,
+        &mut self,
         file: FileId,
         start_sector: u64,
         out: &mut [Sector],
@@ -1199,7 +1191,7 @@ impl SegmentReader for PosixSegmentReader {
     }
 
     fn read_aligned_bytes(
-        &self,
+        &mut self,
         file: FileId,
         start_sector: u64,
         out: AlignedReadBuffer<'_>,
@@ -1294,16 +1286,7 @@ impl PosixIndexStorage {
             None => true,
         };
         if needs_open {
-            if let Some(active) = &mut self.active_filter
-                && active.sync_state == SegmentSyncState::Dirty
-            {
-                let prev_file = FileId::FilterSegment(active.segment);
-                active
-                    .handle
-                    .sync_all()
-                    .map_err(|error| StorageError::from_io(prev_file, Operation::Sync, &error))?;
-                active.sync_state = SegmentSyncState::Clean;
-            }
+            flush_dirty_segment(self.active_filter.as_mut(), SegmentKind::Filter)?;
             let dir_path = self.ensure_filter_segment_dir()?;
             let path = dir_path.join(SegmentKind::Filter.file_name(segment));
             let handle = open_segment_file(&path, &dir_path, FileId::FilterSegment(segment))?;
@@ -1333,7 +1316,7 @@ impl PosixIndexStorage {
                     .expect("filter segment just opened for write");
                 Ok((&active.handle, &self.io_scratch))
             }
-            file if file.is_lazy_file() => {
+            file => {
                 self.ensure_lazy_file_open(file)?;
                 let handle = self
                     .lazy_file(file)
@@ -1341,7 +1324,27 @@ impl PosixIndexStorage {
                     .expect("index lazy file just opened for write");
                 Ok((handle, &self.io_scratch))
             }
-            other => panic!("not an index file: {other:?}"),
+        }
+    }
+
+    fn cached_handle(&self, file: FileId) -> Option<&std::fs::File> {
+        match file {
+            FileId::FilterSegment(segment) => self
+                .active_filter
+                .as_ref()
+                .filter(|active| active.segment == segment)
+                .map(|active| &active.handle),
+            file => self.lazy_file(file).as_ref(),
+        }
+    }
+
+    fn path(&self, file: FileId) -> std::path::PathBuf {
+        match file {
+            FileId::FilterSegment(segment) => self
+                .dir
+                .join(SegmentKind::Filter.dir_name())
+                .join(SegmentKind::Filter.file_name(segment)),
+            file => self.dir.join(file.name()),
         }
     }
 
@@ -1351,44 +1354,11 @@ impl PosixIndexStorage {
         read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         assert!(file.is_index_file());
-        match file {
-            FileId::FilterSegment(segment) => {
-                if let Some(active) = &self.active_filter
-                    && active.segment == segment
-                {
-                    return read(&active.handle);
-                }
-                let path = self
-                    .dir
-                    .join(SegmentKind::Filter.dir_name())
-                    .join(SegmentKind::Filter.file_name(segment));
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
-                read(&handle)
-            }
-            file if file.is_lazy_file() => {
-                if let Some(handle) = self.lazy_file(file) {
-                    return read(handle);
-                }
-                let path = self.dir.join(file.name());
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
-                read(&handle)
-            }
-            other => panic!("not an index file: {other:?}"),
+        if let Some(handle) = self.cached_handle(file) {
+            return read(handle);
         }
+        let handle = open_existing_data_file(&self.path(file), file)?;
+        read(&handle)
     }
 }
 
@@ -1432,33 +1402,7 @@ impl Storage for PosixIndexStorage {
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
         let (handle, scratch) = self.write_handle(file)?;
-        match data {
-            [] => panic!("write_sectors requires at least one sector"),
-            [single] => {
-                let bytes = single.as_bytes();
-                assert_eq!(bytes.as_ptr().addr() % SECTOR_SIZE, 0);
-                handle
-                    .write_all_at(bytes, range.byte_offset_at(0))
-                    .map_err(|error| StorageError::from_io(file, Operation::Write, &error))
-            }
-            many => with_io_scratch(Some(scratch), many.len(), |chunk_buf| {
-                for (chunk_index, data_chunk) in many.chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
-                    let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
-                    let offset = range.byte_offset_at(sector_offset);
-                    let buf = chunk_buf.as_slice_mut(data_chunk.len());
-                    let (sectors, remainder) = buf.as_chunks_mut::<SECTOR_SIZE>();
-                    assert!(remainder.is_empty());
-                    assert_eq!(sectors.len(), data_chunk.len());
-                    for (dst, src) in sectors.iter_mut().zip(data_chunk) {
-                        dst.copy_from_slice(src.as_bytes());
-                    }
-                    handle
-                        .write_all_at(buf, offset)
-                        .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
-                }
-                Ok(())
-            }),
-        }
+        write_sectors_to_handle(handle, file, range, data, scratch)
     }
 
     fn write_aligned_bytes(
@@ -1470,16 +1414,7 @@ impl Storage for PosixIndexStorage {
         assert!(file.is_index_file());
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
         let (handle, _) = self.write_handle(file)?;
-        for (chunk_index, chunk) in data.sectors().chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
-            let data_chunk = chunk.as_flattened();
-            let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
-            let offset = range.byte_offset_at(sector_offset);
-            assert_eq!(data_chunk.as_ptr().addr() % SECTOR_SIZE, 0);
-            handle
-                .write_all_at(data_chunk, offset)
-                .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
-        }
-        Ok(())
+        write_aligned_bytes_to_handle(handle, file, range, data)
     }
 
     fn write_padded_bytes(
@@ -1493,22 +1428,7 @@ impl Storage for PosixIndexStorage {
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
         let (handle, scratch) = self.write_handle(file)?;
-        with_io_scratch(Some(scratch), total_sectors, |chunk_buf| {
-            for (chunk_index, data_chunk) in
-                data.chunks(IO_CHUNK_SECTORS_MAX * SECTOR_SIZE).enumerate()
-            {
-                let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
-                let chunk_sectors = data_chunk.len().div_ceil(SECTOR_SIZE);
-                let offset = range.byte_offset_at(sector_offset);
-                let buf = chunk_buf.as_slice_mut(chunk_sectors);
-                buf[..data_chunk.len()].copy_from_slice(data_chunk);
-                buf[data_chunk.len()..].fill(0);
-                handle
-                    .write_all_at(buf, offset)
-                    .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
-            }
-            Ok(())
-        })
+        write_padded_bytes_to_handle(handle, file, range, data, scratch)
     }
 
     #[cfg_attr(false, mutants::skip)]
@@ -1533,7 +1453,7 @@ impl Storage for PosixIndexStorage {
                     .sync_all()
                     .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
             }
-            file if file.is_lazy_file() => {
+            file => {
                 if self.lazy_file(file).is_none() {
                     let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
                         StorageError::from_io(file, Operation::Metadata, &error)
@@ -1546,7 +1466,6 @@ impl Storage for PosixIndexStorage {
                     .sync_all()
                     .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
             }
-            other => panic!("not an index file: {other:?}"),
         }
     }
 
@@ -1555,7 +1474,7 @@ impl Storage for PosixIndexStorage {
         let byte_len = sector_byte_offset(sector_count);
         let handle = match file {
             FileId::FilterSegment(segment) => self.ensure_filter_segment_open_for_write(segment)?,
-            file if file.is_lazy_file() => {
+            file => {
                 if sector_count == 0 && self.lazy_file(file).is_none() {
                     let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
                         StorageError::from_io(file, Operation::Metadata, &error)
@@ -1566,7 +1485,6 @@ impl Storage for PosixIndexStorage {
                 }
                 self.ensure_lazy_file_open(file)?
             }
-            other => panic!("not an index file: {other:?}"),
         };
         handle
             .set_len(byte_len)
@@ -1575,41 +1493,14 @@ impl Storage for PosixIndexStorage {
 
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
         assert!(file.is_index_file());
-        match file {
-            FileId::FilterSegment(segment) => {
-                if let Some(active) = &self.active_filter
-                    && active.segment == segment
-                {
-                    let metadata = active.handle.metadata().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    return Ok(metadata.len());
-                }
-                let path = self
-                    .dir
-                    .join(SegmentKind::Filter.dir_name())
-                    .join(SegmentKind::Filter.file_name(segment));
-                match std::fs::metadata(&path) {
-                    Ok(metadata) => Ok(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-                }
-            }
-            file if file.is_lazy_file() => {
-                if let Some(handle) = self.lazy_file(file) {
-                    let metadata = handle.metadata().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    return Ok(metadata.len());
-                }
-                let path = self.dir.join(file.name());
-                match std::fs::metadata(&path) {
-                    Ok(metadata) => Ok(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-                }
-            }
-            other => panic!("not an index file: {other:?}"),
+        let metadata = match self.cached_handle(file) {
+            Some(handle) => handle.metadata(),
+            None => std::fs::metadata(self.path(file)),
+        };
+        match metadata {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
         }
     }
 
@@ -1642,7 +1533,6 @@ pub(crate) struct PosixStorage {
     txid_meta: Option<std::fs::File>,
     txid_grid: Option<std::fs::File>,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
-    segment_reader: std::sync::Arc<PosixSegmentReader>,
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
     active_filter: Option<ActiveSegment>,
@@ -1733,7 +1623,6 @@ impl PosixStorage {
             txid_meta: None,
             txid_grid: None,
             utxo_grid: std::sync::Arc::new(PosixUtxoGridReader(utxo_grid)),
-            segment_reader: std::sync::Arc::new(PosixSegmentReader::new(dir.to_path_buf())),
             active_block: None,
             active_undo: None,
             active_filter: None,
@@ -1764,18 +1653,7 @@ impl PosixStorage {
     }
 
     fn flush_active_segment_if_dirty(&mut self, kind: SegmentKind) -> Result<bool, StorageError> {
-        if let Some(active) = self.active_segment_mut(kind)
-            && active.sync_state == SegmentSyncState::Dirty
-        {
-            let file = kind.file_id(active.segment);
-            active
-                .handle
-                .sync_all()
-                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
-            active.sync_state = SegmentSyncState::Clean;
-            return Ok(true);
-        }
-        Ok(false)
+        flush_dirty_segment(self.active_segment_mut(kind).as_mut(), kind)
     }
 
     fn lazy_file(&self, file: FileId) -> &Option<std::fs::File> {
@@ -1840,7 +1718,6 @@ impl PosixStorage {
         if matches!(&cache[kind.index()], Some(cached) if cached.segment == segment) {
             cache[kind.index()] = None;
         }
-        self.segment_reader.invalidate_segment(kind, segment);
     }
 
     fn invalidate_cached_read_segments_above(&self, kind: SegmentKind, max_segment: u32) {
@@ -1848,8 +1725,6 @@ impl PosixStorage {
         if matches!(&cache[kind.index()], Some(cached) if cached.segment > max_segment) {
             cache[kind.index()] = None;
         }
-        self.segment_reader
-            .invalidate_segments_above(kind, max_segment);
     }
 
     fn ensure_segment_open_for_write(
@@ -1935,14 +1810,7 @@ impl PosixStorage {
             return read(handle);
         }
         let path = self.dir.join(file.name());
-        let handle = match open_read_only_file(&path, file) {
-            Ok(handle) => handle,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                return Err(StorageError::from_io(file, Operation::Read, &eof));
-            }
-            Err(error) => return Err(error),
-        };
+        let handle = open_existing_data_file(&path, file)?;
         read(&handle)
     }
 
@@ -1980,14 +1848,7 @@ impl PosixStorage {
             Some(cached) if cached.segment == segment => cached,
             _ => {
                 let path = self.segment_path(kind, segment);
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
+                let handle = open_existing_data_file(&path, file)?;
                 slot.insert(CachedReadSegment { segment, handle })
             }
         };
@@ -2116,6 +1977,19 @@ fn open_data_file(path: &std::path::Path, file: FileId) -> Result<std::fs::File,
 }
 
 #[cfg_attr(false, mutants::skip)]
+fn open_existing_data_file(
+    path: &std::path::Path,
+    file: FileId,
+) -> Result<std::fs::File, StorageError> {
+    match open_read_only_file(path, file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+            Err(StorageError::from_io(file, Operation::Read, &eof))
+        }
+        result => result,
+    }
+}
+
 fn open_read_only_file(
     path: &std::path::Path,
     file: FileId,
@@ -2301,6 +2175,84 @@ fn read_aligned_bytes_from_handle(
     Ok(())
 }
 
+fn write_sectors_to_handle(
+    handle: &std::fs::File,
+    file: FileId,
+    range: SectorByteRange,
+    data: &[Sector],
+    scratch: &IoScratch,
+) -> Result<(), StorageError> {
+    match data {
+        [] => panic!("write_sectors requires at least one sector"),
+        [single] => {
+            let bytes = single.as_bytes();
+            assert_eq!(bytes.as_ptr().addr() % SECTOR_SIZE, 0);
+            handle
+                .write_all_at(bytes, range.byte_offset_at(0))
+                .map_err(|error| StorageError::from_io(file, Operation::Write, &error))
+        }
+        many => with_io_scratch(Some(scratch), many.len(), |chunk_buf| {
+            for (chunk_index, data_chunk) in many.chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
+                let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
+                let offset = range.byte_offset_at(sector_offset);
+                let buf = chunk_buf.as_slice_mut(data_chunk.len());
+                let (sectors, remainder) = buf.as_chunks_mut::<SECTOR_SIZE>();
+                assert!(remainder.is_empty());
+                assert_eq!(sectors.len(), data_chunk.len());
+                for (dst, src) in sectors.iter_mut().zip(data_chunk) {
+                    dst.copy_from_slice(src.as_bytes());
+                }
+                handle
+                    .write_all_at(buf, offset)
+                    .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
+            }
+            Ok(())
+        }),
+    }
+}
+
+fn write_aligned_bytes_to_handle(
+    handle: &std::fs::File,
+    file: FileId,
+    range: SectorByteRange,
+    data: &AlignedSectorBuf,
+) -> Result<(), StorageError> {
+    for (chunk_index, chunk) in data.sectors().chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
+        let data_chunk = chunk.as_flattened();
+        let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
+        let offset = range.byte_offset_at(sector_offset);
+        assert_eq!(data_chunk.as_ptr().addr() % SECTOR_SIZE, 0);
+        handle
+            .write_all_at(data_chunk, offset)
+            .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
+    }
+    Ok(())
+}
+
+fn write_padded_bytes_to_handle(
+    handle: &std::fs::File,
+    file: FileId,
+    range: SectorByteRange,
+    data: &[u8],
+    scratch: &IoScratch,
+) -> Result<(), StorageError> {
+    with_io_scratch(Some(scratch), range.sector_count, |chunk_buf| {
+        for (chunk_index, data_chunk) in data.chunks(IO_CHUNK_SECTORS_MAX * SECTOR_SIZE).enumerate()
+        {
+            let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
+            let chunk_sectors = data_chunk.len().div_ceil(SECTOR_SIZE);
+            let offset = range.byte_offset_at(sector_offset);
+            let buf = chunk_buf.as_slice_mut(chunk_sectors);
+            buf[..data_chunk.len()].copy_from_slice(data_chunk);
+            buf[data_chunk.len()..].fill(0);
+            handle
+                .write_all_at(buf, offset)
+                .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
+        }
+        Ok(())
+    })
+}
+
 fn read_sectors_from_handle(
     handle: &std::fs::File,
     file: FileId,
@@ -2390,8 +2342,8 @@ impl Storage for PosixStorage {
         }
     }
 
-    fn segment_reader(&self) -> Option<std::sync::Arc<dyn SegmentReader>> {
-        Some(std::sync::Arc::clone(&self.segment_reader) as std::sync::Arc<dyn SegmentReader>)
+    fn segment_reader(&self) -> Option<Box<dyn SegmentReader>> {
+        Some(Box::new(PosixSegmentReader::new(self.dir.clone())))
     }
 
     fn index_storage(&self) -> Option<Box<dyn Storage>> {
@@ -2407,33 +2359,7 @@ impl Storage for PosixStorage {
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
         let (handle, scratch) = self.write_handle(file)?;
-        match data {
-            [] => panic!("write_sectors requires at least one sector"),
-            [single] => {
-                let bytes = single.as_bytes();
-                assert_eq!(bytes.as_ptr().addr() % SECTOR_SIZE, 0);
-                handle
-                    .write_all_at(bytes, range.byte_offset_at(0))
-                    .map_err(|error| StorageError::from_io(file, Operation::Write, &error))
-            }
-            many => with_io_scratch(Some(scratch), many.len(), |chunk_buf| {
-                for (chunk_index, data_chunk) in many.chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
-                    let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
-                    let offset = range.byte_offset_at(sector_offset);
-                    let buf = chunk_buf.as_slice_mut(data_chunk.len());
-                    let (sectors, remainder) = buf.as_chunks_mut::<SECTOR_SIZE>();
-                    assert!(remainder.is_empty());
-                    assert_eq!(sectors.len(), data_chunk.len());
-                    for (dst, src) in sectors.iter_mut().zip(data_chunk) {
-                        dst.copy_from_slice(src.as_bytes());
-                    }
-                    handle
-                        .write_all_at(buf, offset)
-                        .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
-                }
-                Ok(())
-            }),
-        }
+        write_sectors_to_handle(handle, file, range, data, scratch)
     }
 
     fn write_aligned_bytes(
@@ -2444,16 +2370,7 @@ impl Storage for PosixStorage {
     ) -> Result<(), StorageError> {
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
         let (handle, _) = self.write_handle(file)?;
-        for (chunk_index, chunk) in data.sectors().chunks(IO_CHUNK_SECTORS_MAX).enumerate() {
-            let data_chunk = chunk.as_flattened();
-            let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
-            let offset = range.byte_offset_at(sector_offset);
-            assert_eq!(data_chunk.as_ptr().addr() % SECTOR_SIZE, 0);
-            handle
-                .write_all_at(data_chunk, offset)
-                .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
-        }
-        Ok(())
+        write_aligned_bytes_to_handle(handle, file, range, data)
     }
 
     fn write_padded_bytes(
@@ -2466,22 +2383,7 @@ impl Storage for PosixStorage {
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
         let (handle, scratch) = self.write_handle(file)?;
-        with_io_scratch(Some(scratch), total_sectors, |chunk_buf| {
-            for (chunk_index, data_chunk) in
-                data.chunks(IO_CHUNK_SECTORS_MAX * SECTOR_SIZE).enumerate()
-            {
-                let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
-                let chunk_sectors = data_chunk.len().div_ceil(SECTOR_SIZE);
-                let offset = range.byte_offset_at(sector_offset);
-                let buf = chunk_buf.as_slice_mut(chunk_sectors);
-                buf[..data_chunk.len()].copy_from_slice(data_chunk);
-                buf[data_chunk.len()..].fill(0);
-                handle
-                    .write_all_at(buf, offset)
-                    .map_err(|error| StorageError::from_io(file, Operation::Write, &error))?;
-            }
-            Ok(())
-        })
+        write_padded_bytes_to_handle(handle, file, range, data, scratch)
     }
 
     #[cfg_attr(false, mutants::skip)]
@@ -5715,12 +5617,8 @@ mod txid_buffer {
             &self.metas
         }
 
-        pub(super) fn sorted_keys(&self) -> Vec<crate::txindex::TxidKey> {
-            assert!(!self.keys.is_empty());
-            let mut out = Vec::with_capacity(self.keys.len());
-            out.extend(self.keys.iter().copied());
-            assert_eq!(out.len(), self.keys.len());
-            out
+        pub(super) fn sorted_keys(&self) -> impl ExactSizeIterator<Item = crate::txindex::TxidKey> {
+            self.keys.iter().copied()
         }
 
         pub(super) fn reserve_metas(&mut self, additional: usize) {
@@ -5842,9 +5740,6 @@ pub(crate) struct TxidFlushSnapshot {
     txid_meta_tail: Vec<TxIndexHeightMeta>,
     buffered_metas: Vec<TxIndexHeightMeta>,
     all_keys: Vec<crate::txindex::TxidKey>,
-    new_height_count: u64,
-    tx_count: u64,
-    tip_block_hash: [u8; 32],
     lsm: crate::txindex::TxidLsm,
     index_storage: Box<dyn Storage>,
 }
@@ -5857,12 +5752,6 @@ pub(crate) struct PreparedTxidFlush {
     new_meta_tail: Vec<TxIndexHeightMeta>,
     lsm: crate::txindex::TxidLsm,
     prepared: crate::txindex::PreparedTxidUpdate,
-}
-
-impl PreparedTxidFlush {
-    pub(crate) fn rollback(mut self) {
-        self.lsm.rollback_prepared();
-    }
 }
 
 pub(crate) enum TxidAppendPhase {
@@ -5903,7 +5792,6 @@ pub(crate) struct HeaderStore {
     segment_sectors_max: u32,
     needs_recovery: bool,
     commit_in_flight: bool,
-    index_commit_in_flight: bool,
     reorg_epoch: u64,
     cached_size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -6402,7 +6290,6 @@ fn finish_migration_to_v5(
         segment_sectors_max,
         needs_recovery: false,
         commit_in_flight: false,
-        index_commit_in_flight: false,
         reorg_epoch: 0,
         cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
@@ -7065,7 +6952,6 @@ impl HeaderStore {
                 segment_sectors_max,
                 needs_recovery: false,
                 commit_in_flight: false,
-                index_commit_in_flight: false,
                 reorg_epoch: 0,
                 cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             };
@@ -7265,7 +7151,6 @@ impl HeaderStore {
             segment_sectors_max,
             needs_recovery: false,
             commit_in_flight: false,
-            index_commit_in_flight: false,
             reorg_epoch: 0,
             cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
@@ -7296,7 +7181,7 @@ impl HeaderStore {
         self.storage.as_mut()
     }
 
-    pub(crate) fn segment_reader(&self) -> Option<std::sync::Arc<dyn SegmentReader>> {
+    pub(crate) fn segment_reader(&self) -> Option<Box<dyn SegmentReader>> {
         self.storage.segment_reader()
     }
 
@@ -7884,16 +7769,6 @@ impl HeaderStore {
         self.commit_in_flight = in_flight;
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_index_commit_in_flight(&self) -> bool {
-        self.index_commit_in_flight
-    }
-
-    pub(crate) fn abort_index_commit(&mut self) {
-        assert!(self.index_commit_in_flight);
-        self.index_commit_in_flight = false;
-    }
-
     pub(crate) fn reorg_epoch(&self) -> u64 {
         self.reorg_epoch
     }
@@ -8178,9 +8053,8 @@ impl HeaderStore {
             self.needs_recovery = true;
             return Err(error);
         }
-        if (self.blocks.height > 0 || !self.staged.metas.is_empty())
-            && let Err(error) = self.apply_blocks_truncation_files(BlockCursor::EMPTY)
-        {
+        let had_blocks = self.staged_blocks_height() != 0;
+        if had_blocks && let Err(error) = self.apply_blocks_truncation_files(BlockCursor::EMPTY) {
             self.needs_recovery = true;
             return Err(error);
         }
@@ -8197,7 +8071,6 @@ impl HeaderStore {
                 return Err(error);
             }
         }
-        let had_blocks = self.blocks.height > 0 || !self.staged.metas.is_empty();
         self.sequence = next_sequence;
         self.blocks = BlockCursor::EMPTY;
         self.block_meta_sector_digests.clear();
@@ -8947,7 +8820,6 @@ impl HeaderStore {
         records: &[FilterRecord<'_>],
     ) -> Result<FilterAppendSnapshot, StorageError> {
         self.ensure_healthy()?;
-        assert!(!self.index_commit_in_flight);
         assert!(!records.is_empty());
         let added = u64::try_from(records.len()).expect("filter batch count fits in u64");
         let new_filter_count = self
@@ -8968,7 +8840,6 @@ impl HeaderStore {
             .storage
             .index_storage()
             .expect("storage exposes index storage handle");
-        self.index_commit_in_flight = true;
         Ok(FilterAppendSnapshot {
             network: self.network,
             segment_sectors_max: self.segment_sectors_max,
@@ -9137,8 +9008,6 @@ impl HeaderStore {
         &mut self,
         prepared: PreparedFilterAppend,
     ) -> Result<(), StorageError> {
-        assert!(self.index_commit_in_flight);
-        self.index_commit_in_flight = false;
         self.ensure_healthy()?;
         assert_eq!(self.filters, prepared.expected_filters);
         assert!(prepared.new_filters.count() <= (self.staged_blocks_height() as u64) + 1);
@@ -9191,18 +9060,11 @@ impl HeaderStore {
         records: &[FilterRecord<'_>],
     ) -> Result<(), StorageError> {
         let snapshot = self.begin_append_filters(records)?;
-        let prepared = match Self::prepare_append_filters(snapshot, records) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.abort_index_commit();
-                return Err(error);
-            }
-        };
+        let prepared = Self::prepare_append_filters(snapshot, records)?;
         self.commit_prepared_filters(prepared)
     }
 
     pub(crate) fn truncate_filters_to(&mut self, target_count: usize) -> Result<(), StorageError> {
-        assert!(!self.index_commit_in_flight);
         assert!(target_count <= self.filter_count());
         if target_count == self.filter_count() {
             return Ok(());
@@ -9539,7 +9401,6 @@ impl HeaderStore {
         records: &[TxposBlockRecord<'_>],
     ) -> Result<TxposAppendSnapshot, StorageError> {
         self.ensure_healthy()?;
-        assert!(!self.index_commit_in_flight);
         assert!(!records.is_empty());
         let added_heights = u64::try_from(records.len()).expect("txpos batch fits in u64");
         let new_height_count = self
@@ -9561,7 +9422,6 @@ impl HeaderStore {
             .storage
             .index_storage()
             .expect("storage exposes index storage handle");
-        self.index_commit_in_flight = true;
         Ok(TxposAppendSnapshot {
             network: self.network,
             txpos: self.txpos,
@@ -9582,9 +9442,8 @@ impl HeaderStore {
         let mut flushed_chunk_count = snapshot.txpos.flushed_chunk_count();
         let mut data_sector_index = snapshot.txpos.data_full_sectors();
         let mut data_prev_digest = snapshot.txpos.data_last_digest();
+        let mut tail_packed_bytes = snapshot.txpos_data_tail.packed_bytes_len();
         let mut tail_packed_chunks = snapshot.txpos_data_tail.packed_chunks;
-        let mut tail_packed_bytes: usize =
-            tail_packed_chunks.iter().map(|chunk| 2 + chunk.len()).sum();
         let mut partial_txs = snapshot.txpos_data_tail.partial_txs;
 
         let mut new_data_sectors = Vec::new();
@@ -9754,8 +9613,6 @@ impl HeaderStore {
         &mut self,
         prepared: PreparedTxposAppend,
     ) -> Result<(), StorageError> {
-        assert!(self.index_commit_in_flight);
-        self.index_commit_in_flight = false;
         self.ensure_healthy()?;
         assert_eq!(self.txpos, prepared.expected_txpos);
         assert!(prepared.new_txpos.height_count() <= (self.staged_blocks_height() as u64) + 1);
@@ -9819,19 +9676,12 @@ impl HeaderStore {
         records: &[TxposBlockRecord<'_>],
     ) -> Result<(), StorageError> {
         let snapshot = self.begin_append_txpos(records)?;
-        let prepared = match Self::prepare_append_txpos(snapshot, records) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.abort_index_commit();
-                return Err(error);
-            }
-        };
+        let prepared = Self::prepare_append_txpos(snapshot, records)?;
         self.commit_prepared_txpos(prepared)
     }
 
     pub(crate) fn truncate_txpos_to(&mut self, target_count: usize) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        assert!(!self.index_commit_in_flight);
         assert!(target_count <= self.txpos_count());
         if target_count == self.txpos_count() {
             return Ok(());
@@ -10308,7 +10158,7 @@ impl HeaderStore {
         Ok(candidates)
     }
 
-    pub(crate) fn begin_flush_txid(&mut self) -> Result<Option<TxidFlushSnapshot>, StorageError> {
+    pub(crate) fn begin_flush_txid(&self) -> Result<Option<TxidFlushSnapshot>, StorageError> {
         self.ensure_healthy()?;
         self.txid_buffer.assert_invariants(self.txid.tx_count());
         assert_eq!(
@@ -10318,28 +10168,44 @@ impl HeaderStore {
         if self.txid_buffer.is_empty() {
             return Ok(None);
         }
-        assert!(!self.index_commit_in_flight);
+        self.txid_flush_snapshot(&[], self.txid_buffer.keys_len())
+            .map(Some)
+    }
+
+    fn txid_flush_snapshot(
+        &self,
+        records: &[TxidBlockRecord<'_>],
+        total_buffered_keys: usize,
+    ) -> Result<TxidFlushSnapshot, StorageError> {
         let _ = self.sequence.next()?;
-        let added_heights = u64::try_from(self.txid_buffer.metas_len())
-            .expect("buffered txid height count fits in u64");
-        let new_height_count = self
-            .txid
-            .height_count()
-            .checked_add(added_heights)
-            .expect("txid height count fits in u64");
-        assert!(new_height_count <= HEADER_COUNT_MAX);
-        let last_meta = self
-            .txid_buffer
-            .last_meta()
-            .expect("non-empty txid write buffer has last meta");
-        let tx_count = last_meta.end_tx_num;
-        let tip_block_hash = last_meta.block_hash;
+        let mut buffered_metas = Vec::with_capacity(self.txid_buffer.metas_len() + records.len());
+        buffered_metas.extend_from_slice(self.txid_buffer.metas());
+        let mut all_keys = Vec::with_capacity(total_buffered_keys);
+        all_keys.extend(self.txid_buffer.sorted_keys());
+        let mut tx_count = self.txid_tx_count();
+        for record in records {
+            assert!(!record.keys.is_empty());
+            for &key in record.keys {
+                assert_eq!(key.tx_num().get(), tx_count);
+                all_keys.push(key);
+                tx_count = tx_count.checked_add(1).expect("txid tx count fits in u64");
+                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+            }
+            buffered_metas.push(TxIndexHeightMeta {
+                block_hash: record.block_hash,
+                end_tx_num: tx_count,
+            });
+        }
+        let last_meta = buffered_metas
+            .last()
+            .copied()
+            .expect("non-empty txid flush has last meta");
+        assert_eq!(last_meta.end_tx_num, tx_count);
+        assert_eq!(all_keys.len(), total_buffered_keys);
         assert!(tx_count > self.txid.tx_count());
-        assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
         assert_eq!(
             tx_count - self.txid.tx_count(),
-            u64::try_from(self.txid_buffer.keys_len())
-                .expect("buffered txid key count fits in u64")
+            u64::try_from(all_keys.len()).expect("flushed txid key count fits in u64")
         );
         let lsm = match &self.txid_lsm {
             Some(existing) => existing.clone(),
@@ -10353,32 +10219,25 @@ impl HeaderStore {
             .storage
             .index_storage()
             .expect("storage exposes index storage handle");
-        self.index_commit_in_flight = true;
-        Ok(Some(TxidFlushSnapshot {
+        Ok(TxidFlushSnapshot {
             network: self.network,
             expected_txid: self.txid.clone(),
             expected_buffer_metas_len: self.txid_buffer.metas_len(),
             txid_meta_tail: self.txid_meta_tail.clone(),
-            buffered_metas: self.txid_buffer.metas().to_vec(),
-            all_keys: self.txid_buffer.sorted_keys(),
-            new_height_count,
-            tx_count,
-            tip_block_hash,
+            buffered_metas,
+            all_keys,
             lsm,
             index_storage,
-        }))
+        })
     }
 
     pub(crate) fn prepare_txid_flush(
         mut snapshot: TxidFlushSnapshot,
     ) -> Result<PreparedTxidFlush, StorageError> {
-        let prepared = match snapshot
+        let prepared = snapshot
             .lsm
             .prepare_append(snapshot.index_storage.as_mut(), snapshot.all_keys)
-        {
-            Ok(prepared) => prepared,
-            Err(error) => return Err(txid_error_to_storage(error)),
-        };
+            .map_err(txid_error_to_storage)?;
 
         let mut combined_meta =
             Vec::with_capacity(snapshot.txid_meta_tail.len() + snapshot.buffered_metas.len());
@@ -10404,28 +10263,39 @@ impl HeaderStore {
             new_meta_digests.push(digest);
             meta_prev_digest = digest;
         }
-        if !new_meta_sectors.is_empty()
-            && let Err(error) = snapshot
-                .index_storage
-                .write_sectors(FileId::TxidMeta, old_meta_full_sectors, &new_meta_sectors)
-                .and_then(|()| snapshot.index_storage.sync(FileId::TxidMeta))
-        {
-            snapshot.lsm.rollback_prepared();
-            return Err(error);
+        if !new_meta_sectors.is_empty() {
+            snapshot.index_storage.write_sectors(
+                FileId::TxidMeta,
+                old_meta_full_sectors,
+                &new_meta_sectors,
+            )?;
+            snapshot.index_storage.sync(FileId::TxidMeta)?;
         }
 
         let new_meta_tail =
             combined_meta[new_meta_full_count * TX_INDEX_HEIGHT_METAS_PER_SECTOR..].to_vec();
-        let height_count_nz = std::num::NonZeroU64::new(snapshot.new_height_count)
+        let added_heights = u64::try_from(snapshot.buffered_metas.len())
+            .expect("buffered txid height count fits in u64");
+        let new_height_count = snapshot
+            .expected_txid
+            .height_count()
+            .checked_add(added_heights)
+            .expect("txid height count fits in u64");
+        assert!(new_height_count <= HEADER_COUNT_MAX);
+        let tip = snapshot
+            .buffered_metas
+            .last()
+            .expect("non-empty txid flush");
+        let height_count_nz = std::num::NonZeroU64::new(new_height_count)
             .expect("flushed txid height count is nonzero");
         let tx_count_nz =
-            std::num::NonZeroU64::new(snapshot.tx_count).expect("flushed txid tx count is nonzero");
+            std::num::NonZeroU64::new(tip.end_tx_num).expect("flushed txid tx count is nonzero");
         let new_txid = TxidCursor::Populated(NonEmptyTxidCursor {
             height_count: height_count_nz,
             tx_count: tx_count_nz,
             meta_full_sectors: new_meta_full_sectors,
             meta_last_digest: meta_prev_digest,
-            tip_block_hash: snapshot.tip_block_hash,
+            tip_block_hash: tip.block_hash,
             grid: prepared.grid_checkpoint().clone(),
         });
 
@@ -10444,25 +10314,18 @@ impl HeaderStore {
         &mut self,
         mut prepared: PreparedTxidFlush,
     ) -> Result<(), StorageError> {
-        assert!(self.index_commit_in_flight);
-        self.index_commit_in_flight = false;
-        if let Err(error) = self.ensure_healthy() {
-            prepared.lsm.rollback_prepared();
-            return Err(error);
-        }
+        self.ensure_healthy()?;
         assert_eq!(self.txid, prepared.expected_txid);
         assert_eq!(
             self.txid_buffer.metas_len(),
             prepared.expected_buffer_metas_len
         );
-        assert!(prepared.new_txid.height_count() <= (self.staged_blocks_height() as u64) + 1);
-        let next_sequence = match self.sequence.next() {
-            Ok(sequence) => sequence,
-            Err(error) => {
-                prepared.lsm.rollback_prepared();
-                return Err(error);
-            }
-        };
+        let new_height_count = prepared.new_txid.height_count();
+        let current_height_count = self.txid_count() as u64;
+        let connected_count = self.staged_blocks_height() as u64 + 1;
+        assert!(new_height_count >= current_height_count);
+        assert!(new_height_count <= current_height_count.max(connected_count));
+        let next_sequence = self.sequence.next()?;
 
         let last_header_digest = self
             .sector_digests
@@ -10494,12 +10357,9 @@ impl HeaderStore {
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
             self.needs_recovery = true;
-            prepared.lsm.mark_needs_recovery();
-            self.txid_lsm = Some(prepared.lsm);
             return Err(error);
         }
 
-        let new_height_count = prepared.new_txid.height_count();
         prepared.lsm.finish_update(prepared.prepared);
         assert!(!prepared.lsm.needs_recovery());
         self.txid_lsm = Some(prepared.lsm);
@@ -10517,17 +10377,12 @@ impl HeaderStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn flush_txid(&mut self) -> Result<(), StorageError> {
         let Some(snapshot) = self.begin_flush_txid()? else {
             return Ok(());
         };
-        let prepared = match Self::prepare_txid_flush(snapshot) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.abort_index_commit();
-                return Err(error);
-            }
-        };
+        let prepared = Self::prepare_txid_flush(snapshot)?;
         self.commit_prepared_txid(prepared)
     }
 
@@ -10536,7 +10391,6 @@ impl HeaderStore {
         records: &[TxidBlockRecord<'_>],
     ) -> Result<TxidAppendPhase, StorageError> {
         self.ensure_healthy()?;
-        assert!(!self.index_commit_in_flight);
         self.txid_buffer.assert_invariants(self.txid.tx_count());
         assert_eq!(
             self.txid_lsm.is_some(),
@@ -10584,63 +10438,8 @@ impl HeaderStore {
             return Ok(TxidAppendPhase::Buffered);
         }
 
-        let _ = self.sequence.next()?;
-        let mut buffered_metas = Vec::with_capacity(self.txid_buffer.metas_len() + records.len());
-        buffered_metas.extend_from_slice(self.txid_buffer.metas());
-        let mut all_keys = Vec::with_capacity(total_buffered_keys);
-        if !self.txid_buffer.is_empty() {
-            all_keys.extend_from_slice(&self.txid_buffer.sorted_keys());
-        }
-        let mut tx_count = self.txid_tx_count();
-        for record in records {
-            assert!(!record.keys.is_empty());
-            for &key in record.keys {
-                assert_eq!(key.tx_num().get(), tx_count);
-                all_keys.push(key);
-                tx_count = tx_count.checked_add(1).expect("txid tx count fits in u64");
-                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
-            }
-            buffered_metas.push(TxIndexHeightMeta {
-                block_hash: record.block_hash,
-                end_tx_num: tx_count,
-            });
-        }
-        let last_meta = buffered_metas
-            .last()
-            .copied()
-            .expect("non-empty txid flush has last meta");
-        assert_eq!(last_meta.end_tx_num, tx_count);
-        assert!(tx_count > self.txid.tx_count());
-        assert_eq!(
-            tx_count - self.txid.tx_count(),
-            u64::try_from(all_keys.len()).expect("flushed txid key count fits in u64")
-        );
-        let lsm = match &self.txid_lsm {
-            Some(existing) => existing.clone(),
-            None => crate::txindex::TxidLsm::new_empty(
-                FileId::TxidGrid,
-                crate::txindex::TXID_GRID_BLOCKS_MAX,
-                crate::txindex::TxidLsmConfig::DEFAULT,
-            ),
-        };
-        let index_storage = self
-            .storage
-            .index_storage()
-            .expect("storage exposes index storage handle");
-        self.index_commit_in_flight = true;
-        Ok(TxidAppendPhase::NeedsFlush(Box::new(TxidFlushSnapshot {
-            network: self.network,
-            expected_txid: self.txid.clone(),
-            expected_buffer_metas_len: self.txid_buffer.metas_len(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
-            buffered_metas,
-            all_keys,
-            new_height_count,
-            tx_count,
-            tip_block_hash: last_meta.block_hash,
-            lsm,
-            index_storage,
-        })))
+        let snapshot = self.txid_flush_snapshot(records, total_buffered_keys)?;
+        Ok(TxidAppendPhase::NeedsFlush(Box::new(snapshot)))
     }
 
     #[cfg(test)]
@@ -10651,13 +10450,7 @@ impl HeaderStore {
         match self.begin_append_txid(records)? {
             TxidAppendPhase::Buffered => Ok(()),
             TxidAppendPhase::NeedsFlush(snapshot) => {
-                let prepared = match Self::prepare_txid_flush(*snapshot) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.abort_index_commit();
-                        return Err(error);
-                    }
-                };
+                let prepared = Self::prepare_txid_flush(*snapshot)?;
                 self.commit_prepared_txid(prepared)
             }
         }
@@ -10665,7 +10458,6 @@ impl HeaderStore {
 
     pub(crate) fn truncate_txid_to(&mut self, target_count: usize) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        assert!(!self.index_commit_in_flight);
         self.txid_buffer.assert_invariants(self.txid.tx_count());
         assert!(target_count <= self.txid_count());
         if target_count == self.txid_count() {
@@ -11165,7 +10957,7 @@ fn read_payload_sectors(
 }
 
 fn read_payload_verified_with_reader(
-    reader: &dyn SegmentReader,
+    reader: &mut dyn SegmentReader,
     file: FileId,
     start_sector: u32,
     byte_len: u32,
@@ -11178,7 +10970,7 @@ fn read_payload_verified_with_reader(
 }
 
 pub(crate) fn read_block_with_reader(
-    reader: &dyn SegmentReader,
+    reader: &mut dyn SegmentReader,
     meta: &BlockMeta,
 ) -> Result<Vec<u8>, ReadBlockError> {
     read_payload_verified_with_reader(
@@ -11191,7 +10983,7 @@ pub(crate) fn read_block_with_reader(
 }
 
 pub(crate) fn read_block_and_undo_with_reader(
-    reader: &dyn SegmentReader,
+    reader: &mut dyn SegmentReader,
     meta: &BlockMeta,
 ) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
     let raw_block = read_block_with_reader(reader, meta)?;
@@ -12311,7 +12103,7 @@ pub(crate) mod test_support {
 
     impl super::SegmentReader for SharedSimStorage {
         fn read_sectors(
-            &self,
+            &mut self,
             file: super::FileId,
             start_sector: u64,
             out: &mut [super::Sector],
@@ -12392,8 +12184,8 @@ pub(crate) mod test_support {
             }))
         }
 
-        fn segment_reader(&self) -> Option<std::sync::Arc<dyn super::SegmentReader>> {
-            Some(std::sync::Arc::new(self.clone()))
+        fn segment_reader(&self) -> Option<Box<dyn super::SegmentReader>> {
+            Some(Box::new(self.clone()))
         }
 
         fn index_storage(&self) -> Option<Box<dyn Storage>> {
@@ -18692,9 +18484,11 @@ mod tests {
             super::SECTOR_SIZE as u64
         );
 
+        let epoch = store.reorg_epoch();
         store
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
             .unwrap();
+        assert_eq!(store.reorg_epoch(), epoch.wrapping_add(1));
         assert_eq!(store.blocks_height(), 0);
         assert_eq!(
             super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap(),
@@ -18719,18 +18513,22 @@ mod tests {
             super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap()
                 > 0
         );
+        let epoch = store.reorg_epoch();
         store
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
             .unwrap();
+        assert_eq!(store.reorg_epoch(), epoch.wrapping_add(1));
         assert_eq!(
             super::Storage::file_bytes(store.storage(), super::FileId::BlockSegment(0)).unwrap(),
             0
         );
 
         shared.disk().clear_trace();
+        let epoch = store.reorg_epoch();
         store
             .reset_blocks_and_utxo(super::UtxoCheckpoint::EMPTY)
             .unwrap();
+        assert_eq!(store.reorg_epoch(), epoch);
         let ops = shared.disk().ops().to_vec();
         assert!(!ops.iter().any(|op| matches!(
             op,
@@ -18879,7 +18677,7 @@ mod tests {
     }
 
     impl super::Storage for CountingFileBytesStorage {
-        fn segment_reader(&self) -> Option<std::sync::Arc<dyn super::SegmentReader>> {
+        fn segment_reader(&self) -> Option<Box<dyn super::SegmentReader>> {
             self.inner.segment_reader()
         }
 
@@ -18972,6 +18770,12 @@ mod tests {
             |store: &super::HeaderStore, counting: &CountingFileBytesStorage| {
                 let _ = counting.take_file_bytes_calls();
                 let actual = store.size_on_disk();
+                assert_eq!(
+                    store
+                        .cached_size_on_disk()
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    actual
+                );
                 let calls = counting.take_file_bytes_calls();
                 if store.staged_blocks_height() == 0 {
                     assert_eq!(actual, 0);
@@ -19158,6 +18962,12 @@ mod tests {
             .unwrap();
         let _ = v3_counting.take_file_bytes_calls();
         let migrated_actual = migrated.size_on_disk();
+        assert_eq!(
+            migrated
+                .cached_size_on_disk()
+                .load(std::sync::atomic::Ordering::Acquire),
+            migrated_actual
+        );
         assert_eq!(v3_counting.take_file_bytes_calls(), 2);
         assert_eq!(
             migrated_actual,
@@ -22419,6 +22229,202 @@ mod tests {
     }
 
     #[test]
+    fn posix_index_handles_round_trip_only_index_files_across_batches() {
+        use super::{FileId, Storage};
+
+        for file in [
+            FileId::Directory,
+            FileId::Lock,
+            FileId::Superblock,
+            FileId::Headers,
+            FileId::Reorg,
+            FileId::BlockMeta,
+            FileId::UtxoGrid,
+            FileId::BlockSegment(0),
+            FileId::UndoSegment(0),
+        ] {
+            assert!(!file.is_index_file());
+        }
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-index-files-{}", std::process::id()));
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let mut writer = storage.index_storage().unwrap();
+        let files = [
+            FileId::FilterMeta,
+            FileId::TxposMeta,
+            FileId::TxposDir,
+            FileId::TxposData,
+            FileId::TxidMeta,
+            FileId::TxidGrid,
+            FileId::FilterSegment(0),
+            FileId::FilterSegment(1),
+        ];
+        let count = super::IO_CHUNK_SECTORS_MAX + 1;
+        for (index, file) in files.into_iter().enumerate() {
+            assert!(file.is_index_file());
+            assert_eq!(writer.file_bytes(file).unwrap(), 0);
+            let missing = writer
+                .read_sectors(file, 0, &mut [super::Sector::ZERO])
+                .unwrap_err();
+            assert_eq!(missing.kind(), std::io::ErrorKind::UnexpectedEof);
+            if file.is_lazy_file() {
+                writer.truncate_sectors(file, 0).unwrap();
+                writer.sync(file).unwrap();
+                assert!(!dir.join(file.name()).exists());
+            }
+            let mut sectors = vec![super::Sector::ZERO; count];
+            sectors[0].as_bytes_mut()[0] = u8::try_from(index + 1).unwrap();
+            sectors[count - 1].as_bytes_mut().fill(0x55);
+            writer.write_sectors(file, 0, &sectors).unwrap();
+            writer
+                .write_padded_bytes(file, count as u64, &[0x77])
+                .unwrap();
+            writer.sync(file).unwrap();
+            assert_eq!(
+                writer.file_bytes(file).unwrap(),
+                ((count + 1) * super::SECTOR_SIZE) as u64
+            );
+        }
+        drop(writer);
+
+        let mut reader = storage.index_storage().unwrap();
+        for (index, file) in files.into_iter().enumerate() {
+            assert_eq!(
+                reader.file_bytes(file).unwrap(),
+                storage.file_bytes(file).unwrap()
+            );
+            let mut out = vec![super::Sector::ZERO; count + 1];
+            reader.read_sectors(file, 0, &mut out).unwrap();
+            assert_eq!(out[0].as_bytes()[0], u8::try_from(index + 1).unwrap());
+            assert!(out[count - 1].as_bytes().iter().all(|&byte| byte == 0x55));
+            assert_eq!(out[count].as_bytes()[0], 0x77);
+            assert!(out[count].as_bytes()[1..].iter().all(|&byte| byte == 0));
+            reader.truncate_sectors(file, 1).unwrap();
+            assert_eq!(storage.file_bytes(file).unwrap(), super::SECTOR_SIZE as u64);
+        }
+        assert!(
+            reader
+                .io_scratch()
+                .unwrap()
+                .buffer
+                .lock()
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn posix_index_writes_preserve_offsets_across_chunk_boundaries() {
+        use super::{AlignedSectorBuf, FileId, IO_CHUNK_SECTORS_MAX, SECTOR_SIZE, Storage};
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-index-chunks-{}", std::process::id()));
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let mut writer = super::PosixIndexStorage::new(dir.clone());
+        let count = IO_CHUNK_SECTORS_MAX + 1;
+        let mut data = AlignedSectorBuf::new(count);
+        data.as_bytes_mut().fill(0x55);
+        data.as_bytes_mut()[IO_CHUNK_SECTORS_MAX * SECTOR_SIZE] = 0x77;
+        writer.truncate_sectors(FileId::TxidGrid, 1).unwrap();
+        assert_eq!(
+            writer.file_bytes(FileId::TxidGrid).unwrap(),
+            SECTOR_SIZE as u64
+        );
+        writer
+            .write_aligned_bytes(FileId::TxidGrid, 1, &data)
+            .unwrap();
+        let mut out = AlignedSectorBuf::new(count);
+        let reader = storage.index_storage().unwrap();
+        reader
+            .read_aligned_bytes(FileId::TxidGrid, 1, out.read_buffer(count))
+            .unwrap();
+        assert_eq!(data.as_bytes(), out.as_bytes());
+
+        let end = IO_CHUNK_SECTORS_MAX * SECTOR_SIZE + 1;
+        let file = FileId::FilterSegment(0);
+        writer
+            .write_padded_bytes(file, 1, &data.as_bytes()[..end])
+            .unwrap();
+        assert!(writer.cached_handle(FileId::TxidGrid).is_some());
+        assert!(writer.cached_handle(file).is_some());
+        assert!(writer.cached_handle(FileId::FilterSegment(1)).is_none());
+        reader
+            .read_aligned_bytes(file, 1, out.read_buffer(count))
+            .unwrap();
+        assert_eq!(&out.as_bytes()[..end], &data.as_bytes()[..end]);
+        assert!(out.as_bytes()[end..].iter().all(|&byte| byte == 0));
+        let invalid = super::PosixIndexStorage::new(dir.join(FileId::Headers.name()));
+        assert_eq!(
+            invalid.file_bytes(file).unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "remove_segments_above is not used by off-lock index preparation")]
+    fn posix_index_preparation_cannot_delete_filter_segments() {
+        use super::Storage;
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-index-remove-{}", std::process::id()));
+        let mut writer = super::PosixIndexStorage::new(dir);
+        writer
+            .remove_segments_above(super::SegmentKind::Filter, 0)
+            .unwrap();
+    }
+
+    #[test]
+    fn posix_index_batches_do_not_share_handles_to_removed_segments() {
+        use super::Storage;
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-index-reader-{}", std::process::id()));
+        let mut storage = super::PosixStorage::open(&dir).unwrap();
+        let mut old_reader = storage.segment_reader().unwrap();
+        let mut original = super::Sector::ZERO;
+        original.as_bytes_mut().fill(0x11);
+        let mut replacement = super::Sector::ZERO;
+        replacement.as_bytes_mut().fill(0x22);
+        let mut out = [super::Sector::ZERO];
+        for kind in [super::SegmentKind::Block, super::SegmentKind::Undo] {
+            storage
+                .write_sectors(kind.file_id(0), 0, &[replacement])
+                .unwrap();
+            let mut aligned = super::AlignedSectorBuf::new(1);
+            old_reader
+                .read_aligned_bytes(kind.file_id(0), 0, aligned.read_buffer(1))
+                .unwrap();
+            assert_eq!(aligned.as_bytes(), replacement.as_bytes());
+            let file = kind.file_id(1);
+            storage.write_sectors(file, 0, &[original]).unwrap();
+            old_reader.read_sectors(file, 0, &mut out).unwrap();
+            assert_eq!(out[0], original);
+            storage.remove_segments_above(kind, 0).unwrap();
+            let mut next_reader = storage.segment_reader().unwrap();
+            let missing = next_reader.read_sectors(file, 0, &mut out).unwrap_err();
+            assert_eq!(missing.kind(), std::io::ErrorKind::UnexpectedEof);
+            storage.write_sectors(file, 0, &[replacement]).unwrap();
+            next_reader.read_sectors(file, 0, &mut out).unwrap();
+            assert_eq!(out[0], replacement);
+            old_reader.read_sectors(file, 0, &mut out).unwrap();
+            assert_eq!(out[0], original);
+        }
+        let mut invalid_reader =
+            super::PosixSegmentReader::new(dir.join(super::FileId::Headers.name()));
+        let error = super::SegmentReader::read_sectors(
+            &mut invalid_reader,
+            super::FileId::BlockSegment(0),
+            0,
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn posix_storage_caches_non_active_read_handle_and_invalidates_on_truncate_and_remove() {
         let dir = std::env::temp_dir().join(format!("elo-posix-read-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -24773,6 +24779,7 @@ mod tests {
                 .is_err()
         );
         assert!(append_sb_store.needs_recovery());
+        assert!(append_sb_store.txid_lsm.is_none());
         assert_eq!(append_sb_store.txid_count(), 1);
         assert_eq!(append_sb_store.txid_tip(), expected_tip_before_fail);
 

@@ -445,8 +445,6 @@ pub(crate) trait IndexBackend: Send {
         prepared: Self::PreparedAppend,
     ) -> Result<(), crate::storage::StorageError>;
 
-    fn rollback_prepared(_prepared: Self::PreparedAppend) {}
-
     fn truncate_to(
         store: &mut crate::storage::HeaderStore,
         target_count: usize,
@@ -600,6 +598,7 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
         store: &crate::chain::SharedHeaderStore,
         reorg_epoch: u64,
     ) -> Result<bool, IndexError> {
+        let _writer = store.lock_index_writer();
         let action = std::mem::replace(&mut self.pending, PendingAction::None);
         match action {
             PendingAction::None => Ok(true),
@@ -636,20 +635,10 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
                     }
                 };
 
-                let prepared = match B::prepare_append(snapshot, &append) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        let mut guard = crate::chain::lock_header_store(store);
-                        guard.abort_index_commit();
-                        self.committed = B::committed_from_store(&guard);
-                        return Err(error.into());
-                    }
-                };
+                let prepared = B::prepare_append(snapshot, &append)?;
 
                 let mut guard = crate::chain::lock_header_store(store);
                 if store_snapshot_stale(&guard, reorg_epoch) {
-                    B::rollback_prepared(prepared);
-                    guard.abort_index_commit();
                     self.committed = B::committed_from_store(&guard);
                     return Ok(false);
                 }
@@ -1026,10 +1015,6 @@ impl IndexBackend for TxidBackend {
         prepared: Self::PreparedAppend,
     ) -> Result<(), crate::storage::StorageError> {
         store.commit_prepared_txid(prepared)
-    }
-
-    fn rollback_prepared(prepared: Self::PreparedAppend) {
-        prepared.rollback();
     }
 
     fn truncate_to(
@@ -1463,7 +1448,7 @@ fn execute_shared_batch_inner(
                     let Some(end_nz) = start_height.checked_add(rest_hashes.len()) else {
                         unreachable!("batch end height fits in usize");
                     };
-                    let (metas_result, segment_reader) = {
+                    let (metas_result, mut segment_reader) = {
                         let guard = crate::chain::lock_header_store(&store);
                         if store_snapshot_stale(&guard, reorg_epoch) {
                             drop(guard);
@@ -1500,15 +1485,12 @@ fn execute_shared_batch_inner(
                             unreachable!("connected block height fits in usize");
                         };
                         let height = height_nz.get();
-                        let read_result = if let Some(reader) = segment_reader.as_ref() {
+                        let read_result = if let Some(reader) = segment_reader.as_deref_mut() {
                             if matches!(inputs, BatchInputs::Decoded { undo: true, .. }) {
-                                crate::storage::read_block_and_undo_with_reader(
-                                    reader.as_ref(),
-                                    meta,
-                                )
-                                .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
+                                crate::storage::read_block_and_undo_with_reader(reader, meta)
+                                    .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
                             } else {
-                                crate::storage::read_block_with_reader(reader.as_ref(), meta)
+                                crate::storage::read_block_with_reader(reader, meta)
                                     .map(|raw_block| (raw_block, None))
                             }
                         } else {
@@ -5167,11 +5149,57 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Default)]
-    struct GateState {
-        armed: bool,
-        entered: bool,
-        released: bool,
+    #[test]
+    fn txid_flush_before_rewind_preserves_the_buffered_tip_across_restart() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let blocks = mine_chain_blocks(network.genesis(), 1, 4, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+        let view = chain.view();
+        let mut consumer = view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 64),
+            Ok(super::StepOutcome::Advanced { height: 4 })
+        );
+        let fork = mine_chain_blocks(blocks[0].header, 2, 5, 100);
+        let headers: Vec<_> = fork.iter().map(|block| block.header).collect();
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(chain.txid_height(), None);
+        assert_eq!(
+            view.with_store(crate::storage::HeaderStore::staged_blocks_height),
+            Some(1)
+        );
+        chain.flush().unwrap();
+
+        let (reopened, _) = open_sim_chain(storage.disk().reboot());
+        assert_eq!(reopened.txid_height(), None);
+        let view = reopened.view();
+        let mut consumer = view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(
+            super::IndexConsumer::committed_tip(&consumer)
+                .unwrap()
+                .height,
+            4
+        );
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 64),
+            Ok(super::StepOutcome::Rewound { height: 1 })
+        );
+        assert_eq!(reopened.txid_height(), Some(1));
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    enum GateState {
+        #[default]
+        Idle,
+        Armed,
+        Entered,
     }
 
     #[derive(Debug, Default)]
@@ -5181,36 +5209,41 @@ mod tests {
     }
 
     impl IoGate {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
         fn arm(&self) {
             let mut state = self.state.lock().unwrap();
-            state.armed = true;
-            state.entered = false;
-            state.released = false;
+            assert_eq!(*state, GateState::Idle);
+            *state = GateState::Armed;
         }
 
         fn maybe_pause(&self) {
             let mut state = self.state.lock().unwrap();
-            if !state.armed {
+            if *state != GateState::Armed {
                 return;
             }
-            state.armed = false;
-            state.entered = true;
+            *state = GateState::Entered;
             self.condvar.notify_all();
-            while !state.released {
-                state = self.condvar.wait(state).unwrap();
-            }
+            let (state, _) = self
+                .condvar
+                .wait_timeout_while(state, Self::TIMEOUT, |state| *state == GateState::Entered)
+                .unwrap();
+            assert_eq!(*state, GateState::Idle, "timed out waiting for I/O release");
         }
 
         fn wait_entered(&self) {
-            let mut state = self.state.lock().unwrap();
-            while !state.entered {
-                state = self.condvar.wait(state).unwrap();
-            }
+            let state = self.state.lock().unwrap();
+            let (state, _) = self
+                .condvar
+                .wait_timeout_while(state, Self::TIMEOUT, |state| *state == GateState::Armed)
+                .unwrap();
+            assert_eq!(*state, GateState::Entered, "timed out waiting for I/O");
         }
 
         fn release(&self) {
             let mut state = self.state.lock().unwrap();
-            state.released = true;
+            assert_eq!(*state, GateState::Entered);
+            *state = GateState::Idle;
             self.condvar.notify_all();
         }
     }
@@ -5223,7 +5256,7 @@ mod tests {
 
     impl crate::storage::SegmentReader for GatedSegmentReader {
         fn read_sectors(
-            &self,
+            &mut self,
             file: crate::storage::FileId,
             start_sector: u64,
             out: &mut [crate::storage::Sector],
@@ -5232,7 +5265,7 @@ mod tests {
                 self.read_gate.maybe_pause();
             }
             <crate::storage::test_support::SharedSimStorage as crate::storage::SegmentReader>::read_sectors(
-                &self.inner,
+                &mut self.inner,
                 file,
                 start_sector,
                 out,
@@ -5318,8 +5351,8 @@ mod tests {
             self.inner.sector_reader(file)
         }
 
-        fn segment_reader(&self) -> Option<std::sync::Arc<dyn crate::storage::SegmentReader>> {
-            Some(std::sync::Arc::new(GatedSegmentReader {
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            Some(Box::new(GatedSegmentReader {
                 inner: self.inner.clone(),
                 read_gate: std::sync::Arc::clone(&self.read_gate),
             }))
@@ -5385,40 +5418,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn off_lock_index_read_and_txid_flush_do_not_block_reactor_operations() {
-        let network = crate::chainparams::Network::Regtest;
-        let read_gate = std::sync::Arc::new(IoGate::default());
-        let txid_write_gate = std::sync::Arc::new(IoGate::default());
-        let shared = crate::storage::test_support::SharedSimStorage::new(
-            crate::storage::test_support::SimDisk::new(),
-        );
-        let gated = GatedStorage {
-            inner: shared,
-            read_gate: std::sync::Arc::clone(&read_gate),
-            txid_write_gate: std::sync::Arc::clone(&txid_write_gate),
+    fn open_gated_chain() -> (crate::chain::Chain, GatedStorage) {
+        let storage = GatedStorage {
+            inner: crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ),
+            read_gate: Default::default(),
+            txid_write_gate: Default::default(),
         };
-        let mut chain = crate::chain::Chain::open_with_storage(
-            network,
-            Box::new(gated),
+        let chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(storage.clone()),
             crate::fixtures::CLOCK,
         )
         .unwrap();
-        let mut prev = network.genesis();
-        let mut blocks = Vec::new();
-        for height in 1..=5 {
-            let cb = make_coinbase(
-                height,
-                height as u32,
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                }],
-            );
-            let block = mine_block(prev, cb, Vec::new());
-            prev = block.header;
-            blocks.push(block);
-        }
+        (chain, storage)
+    }
+
+    #[test]
+    fn off_lock_index_read_and_txid_flush_do_not_block_reactor_operations() {
+        let (mut chain, storage) = open_gated_chain();
+        let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 5, 1);
         connect_blocks_on_chain(&mut chain, 1, &blocks[..3]);
         let view = chain.view();
         view.with_store_mut(|store| {
@@ -5430,8 +5450,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        read_gate.arm();
-        txid_write_gate.arm();
+        storage.read_gate.arm();
+        storage.txid_write_gate.arm();
         let worker = std::thread::spawn(move || {
             let outcome = super::execute_consumer_batch(&mut consumer, batch);
             (consumer, outcome)
@@ -5449,21 +5469,18 @@ mod tests {
                 chain.connect_blocks(&checked, &[]).unwrap();
             };
 
-        read_gate.wait_entered();
+        storage.read_gate.wait_entered();
         let info_during_read = view.blockchain_info(crate::fixtures::CLOCK);
         assert!(info_during_read.size_on_disk > 0);
         let raw_block_1 = view.read_raw_block(blocks[0].header.hash()).unwrap();
         assert!(!raw_block_1.is_empty());
         stage_block(&mut chain, 4, &blocks[3]);
         let info_after_stage_4 = view.blockchain_info(crate::fixtures::CLOCK);
-        assert!(info_after_stage_4.size_on_disk >= info_during_read.size_on_disk);
-        read_gate.release();
+        assert!(info_after_stage_4.size_on_disk > info_during_read.size_on_disk);
+        storage.read_gate.release();
 
-        txid_write_gate.wait_entered();
-        assert!(
-            view.with_store(crate::storage::HeaderStore::is_index_commit_in_flight)
-                .unwrap()
-        );
+        storage.txid_write_gate.wait_entered();
+        assert!(view.shared_store().unwrap().is_index_commit_in_flight());
         let info_during_flush = view.blockchain_info(crate::fixtures::CLOCK);
         assert_eq!(
             info_during_flush.size_on_disk,
@@ -5472,52 +5489,43 @@ mod tests {
         let raw_block_4 = view.read_raw_block(blocks[3].header.hash()).unwrap();
         assert!(!raw_block_4.is_empty());
         stage_block(&mut chain, 5, &blocks[4]);
-        txid_write_gate.release();
+        let mut competing = view.with_store(super::TxidConsumer::open).unwrap();
+        let competing_batch = super::prepare_consumer_batch(&view, &competing, 64)
+            .unwrap()
+            .unwrap();
+        let competing_worker = std::thread::spawn(move || {
+            super::execute_consumer_batch(&mut competing, competing_batch)
+        });
+        storage.txid_write_gate.release();
 
         let (_consumer, outcome) = worker.join().unwrap();
         assert_eq!(outcome, Ok(super::StepOutcome::Advanced { height: 3 }));
-        assert!(
-            !view
-                .with_store(crate::storage::HeaderStore::is_index_commit_in_flight)
-                .unwrap()
+        assert_eq!(
+            competing_worker.join().unwrap().unwrap_err().kind(),
+            super::IndexErrorKind::AlreadyRunning
         );
+        assert!(!view.shared_store().unwrap().is_index_commit_in_flight());
         assert_eq!(chain.txid_height(), Some(3));
     }
 
     #[test]
     fn concurrent_reorg_during_off_lock_txid_prepare_aborts_and_allows_rewind() {
-        let network = crate::chainparams::Network::Regtest;
-        let read_gate = std::sync::Arc::new(IoGate::default());
-        let txid_write_gate = std::sync::Arc::new(IoGate::default());
-        let shared = crate::storage::test_support::SharedSimStorage::new(
-            crate::storage::test_support::SimDisk::new(),
-        );
-        let gated = GatedStorage {
-            inner: shared,
-            read_gate,
-            txid_write_gate: std::sync::Arc::clone(&txid_write_gate),
-        };
-        let mut chain = crate::chain::Chain::open_with_storage(
-            network,
-            Box::new(gated),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap();
-        let mut prev = network.genesis();
-        let mut blocks = Vec::new();
-        for height in 1..=4 {
-            let cb = make_coinbase(
-                height,
-                height as u32,
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                }],
-            );
-            let block = mine_block(prev, cb, Vec::new());
-            prev = block.header;
-            blocks.push(block);
-        }
+        let (chain, storage) = open_gated_chain();
+        reorg_during_index_batch(chain, &storage.txid_write_gate, true);
+    }
+
+    #[test]
+    fn concurrent_reorg_during_block_read_discards_truncated_payload() {
+        let (chain, storage) = open_gated_chain();
+        reorg_during_index_batch(chain, &storage.read_gate, false);
+    }
+
+    fn reorg_during_index_batch(
+        mut chain: crate::chain::Chain,
+        gate: &IoGate,
+        expect_writer: bool,
+    ) {
+        let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 4, 1);
         connect_blocks_on_chain(&mut chain, 1, &blocks);
         let view = chain.view();
         view.with_store_mut(|store| {
@@ -5534,33 +5542,20 @@ mod tests {
         let batch = super::prepare_consumer_batch(&view, &consumer, 64)
             .unwrap()
             .unwrap();
-        txid_write_gate.arm();
+        gate.arm();
         let worker = std::thread::spawn(move || {
             let outcome = super::execute_consumer_batch(&mut consumer, batch);
             (consumer, outcome)
         });
 
-        txid_write_gate.wait_entered();
-        assert!(
-            view.with_store(crate::storage::HeaderStore::is_index_commit_in_flight)
-                .unwrap()
+        gate.wait_entered();
+        assert_eq!(
+            view.shared_store().unwrap().is_index_commit_in_flight(),
+            expect_writer
         );
 
-        let mut fork_prev = blocks[0].header;
-        let mut fork_headers = Vec::new();
-        for height in 2..=6 {
-            let cb = make_coinbase(
-                height,
-                100 + height as u32,
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x52],
-                }],
-            );
-            let block = mine_block(fork_prev, cb, Vec::new());
-            fork_prev = block.header;
-            fork_headers.push(block.header);
-        }
+        let fork = mine_chain_blocks(blocks[0].header, 2, 5, 102);
+        let fork_headers: Vec<_> = fork.iter().map(|block| block.header).collect();
         let reorged = chain
             .extend_on_locator(
                 crate::fixtures::headers_batch(&fork_headers),
@@ -5572,15 +5567,11 @@ mod tests {
             reorged,
             Some(crate::chain::Extended::Reorged { fork_height: 1, .. })
         ));
-        txid_write_gate.release();
+        gate.release();
 
         let (mut consumer, outcome) = worker.join().unwrap();
         assert_eq!(outcome, Ok(super::StepOutcome::Idle));
-        assert!(
-            !view
-                .with_store(crate::storage::HeaderStore::is_index_commit_in_flight)
-                .unwrap()
-        );
+        assert!(!view.shared_store().unwrap().is_index_commit_in_flight());
         assert!(
             !view
                 .with_store(crate::storage::HeaderStore::needs_recovery)
@@ -5619,7 +5610,7 @@ mod tests {
 
     impl crate::storage::SegmentReader for DelayedSegmentReader {
         fn read_sectors(
-            &self,
+            &mut self,
             file: crate::storage::FileId,
             start_sector: u64,
             out: &mut [crate::storage::Sector],
@@ -5628,7 +5619,7 @@ mod tests {
                 std::thread::sleep(self.block_read_delay);
             }
             <crate::grid::sim::SimStorage as crate::storage::SegmentReader>::read_sectors(
-                &self.inner,
+                &mut self.inner,
                 file,
                 start_sector,
                 out,
@@ -5710,8 +5701,8 @@ mod tests {
     }
 
     impl crate::storage::Storage for DelayedSimStorage {
-        fn segment_reader(&self) -> Option<std::sync::Arc<dyn crate::storage::SegmentReader>> {
-            Some(std::sync::Arc::new(DelayedSegmentReader {
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            Some(Box::new(DelayedSegmentReader {
                 inner: self.inner.clone(),
                 block_read_delay: self.block_read_delay,
             }))
@@ -5800,21 +5791,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let block_read_delay = std::time::Duration::from_millis(3);
         let txid_grid_delay = std::time::Duration::from_millis(8);
-        let mut prev = network.genesis();
-        let mut blocks = Vec::new();
-        for height in 1..=8 {
-            let cb = make_coinbase(
-                height,
-                height as u32,
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                }],
-            );
-            let block = mine_block(prev, cb, Vec::new());
-            prev = block.header;
-            blocks.push(block);
-        }
+        let blocks = mine_chain_blocks(network.genesis(), 1, 8, 1);
 
         let setup_chain = |delay_read: std::time::Duration, delay_txid: std::time::Duration| {
             let storage = DelayedSimStorage {
@@ -5839,14 +5816,11 @@ mod tests {
 
         let (_baseline_chain, baseline_view) = setup_chain(block_read_delay, txid_grid_delay);
         let baseline_store = baseline_view.shared_store().unwrap();
-        let baseline_locked = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let baseline_locked_worker = std::sync::Arc::clone(&baseline_locked);
-        let baseline_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let baseline_done_worker = std::sync::Arc::clone(&baseline_done);
+        let (baseline_started, baseline_ready) = std::sync::mpsc::sync_channel(0);
         let baseline_blocks_len = blocks.len();
         let baseline_worker = std::thread::spawn(move || {
             let mut guard = crate::chain::lock_header_store(&baseline_store);
-            baseline_locked_worker.wait();
+            baseline_started.send(()).unwrap();
             let end_nz = std::num::NonZeroUsize::new(baseline_blocks_len).unwrap();
             let metas = guard
                 .block_metas_in_range(std::num::NonZeroUsize::new(1).unwrap(), end_nz)
@@ -5867,7 +5841,7 @@ mod tests {
             )]);
             block_hashes.push(genesis_hash);
             for meta in &metas {
-                let (raw_block, _raw_undo) = guard.read_block_and_undo_with_meta(meta).unwrap();
+                let raw_block = guard.read_block_with_meta(meta).unwrap();
                 let block = crate::block::Block::decode_exact(&raw_block).unwrap();
                 let block_hash = *block.header.hash().as_byte_array();
                 let txs = block.transactions.unwrap();
@@ -5891,23 +5865,15 @@ mod tests {
                 })
                 .collect();
             guard.append_txid(&records).unwrap();
-            drop(guard);
-            baseline_done_worker.store(true, std::sync::atomic::Ordering::Release);
         });
 
-        baseline_locked.wait();
-        let mut baseline_lock_waits = Vec::new();
-        let mut baseline_info_waits = Vec::new();
-        while !baseline_done.load(std::sync::atomic::Ordering::Acquire) {
-            let info_start = std::time::Instant::now();
-            let _ = baseline_view.blockchain_info(crate::fixtures::CLOCK);
-            baseline_info_waits.push(info_start.elapsed());
-
-            let lock_start = std::time::Instant::now();
-            let _ = baseline_view.with_store(crate::storage::HeaderStore::blocks_height);
-            baseline_lock_waits.push(lock_start.elapsed());
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        baseline_ready.recv_timeout(IoGate::TIMEOUT).unwrap();
+        let lock_start = std::time::Instant::now();
+        assert_eq!(
+            baseline_view.with_store(crate::storage::HeaderStore::blocks_height),
+            Some(blocks.len())
+        );
+        let baseline_wait = lock_start.elapsed();
         baseline_worker.join().unwrap();
 
         let (_postfix_chain, postfix_view) = setup_chain(block_read_delay, txid_grid_delay);
@@ -5915,44 +5881,45 @@ mod tests {
         let batch = super::prepare_consumer_batch(&postfix_view, &consumer, 64)
             .unwrap()
             .unwrap();
-        let postfix_started = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let postfix_started_worker = std::sync::Arc::clone(&postfix_started);
-        let postfix_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let postfix_done_worker = std::sync::Arc::clone(&postfix_done);
+        let (postfix_started, postfix_ready) = std::sync::mpsc::sync_channel(0);
         let postfix_worker = std::thread::spawn(move || {
-            postfix_started_worker.wait();
-            let outcome = super::execute_consumer_batch(&mut consumer, batch);
-            postfix_done_worker.store(true, std::sync::atomic::Ordering::Release);
-            outcome
+            postfix_started.send(()).unwrap();
+            super::execute_consumer_batch(&mut consumer, batch)
         });
 
-        postfix_started.wait();
+        postfix_ready.recv_timeout(IoGate::TIMEOUT).unwrap();
         let mut postfix_lock_waits = Vec::new();
         let mut postfix_info_waits = Vec::new();
-        while !postfix_done.load(std::sync::atomic::Ordering::Acquire) {
+        const SAMPLES_MAX: usize = 5000;
+        for _ in 0..SAMPLES_MAX {
             let info_start = std::time::Instant::now();
-            let _ = postfix_view.blockchain_info(crate::fixtures::CLOCK);
+            let info = postfix_view.blockchain_info(crate::fixtures::CLOCK);
             postfix_info_waits.push(info_start.elapsed());
+            assert!(info.size_on_disk > 0);
 
             let lock_start = std::time::Instant::now();
-            let _ = postfix_view.with_store(crate::storage::HeaderStore::blocks_height);
+            let height = postfix_view.with_store(crate::storage::HeaderStore::blocks_height);
             postfix_lock_waits.push(lock_start.elapsed());
+            assert_eq!(height, Some(blocks.len()));
+            if postfix_worker.is_finished() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        assert!(postfix_worker.is_finished(), "index worker timed out");
         assert_eq!(
             postfix_worker.join().unwrap(),
             Ok(super::StepOutcome::Advanced { height: 8 })
         );
 
-        let (base_lock_p95, base_lock_max) = p95_and_max(&mut baseline_lock_waits);
         let (post_lock_p95, post_lock_max) = p95_and_max(&mut postfix_lock_waits);
         let (post_info_p95, post_info_max) = p95_and_max(&mut postfix_info_waits);
         eprintln!(
-            "baseline lock p95={base_lock_p95:?} max={base_lock_max:?} | postfix lock p95={post_lock_p95:?} max={post_lock_max:?} | postfix blockchain_info p95={post_info_p95:?} max={post_info_max:?}"
+            "baseline lock wait={baseline_wait:?} | postfix lock p95={post_lock_p95:?} max={post_lock_max:?} | postfix blockchain_info p95={post_info_p95:?} max={post_info_max:?}"
         );
-        assert!(base_lock_max >= std::time::Duration::from_millis(20));
-        assert!(post_lock_p95 * 10 < base_lock_p95);
-        assert!(post_lock_max * 10 < base_lock_max);
+        assert!(baseline_wait >= std::time::Duration::from_millis(20));
+        assert!(post_lock_p95 * 10 < baseline_wait);
+        assert!(post_lock_max * 10 < baseline_wait);
         assert!(post_info_max < std::time::Duration::from_millis(5));
     }
 

@@ -2428,7 +2428,7 @@ pub(crate) mod sim {
 
     impl crate::storage::SegmentReader for SimStorage {
         fn read_sectors(
-            &self,
+            &mut self,
             file: crate::storage::FileId,
             start_sector: u64,
             out: &mut [crate::storage::Sector],
@@ -2505,8 +2505,8 @@ pub(crate) mod sim {
     }
 
     impl Storage for SimStorage {
-        fn segment_reader(&self) -> Option<std::sync::Arc<dyn crate::storage::SegmentReader>> {
-            Some(std::sync::Arc::new(self.clone()))
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            Some(Box::new(self.clone()))
         }
 
         fn index_storage(&self) -> Option<Box<dyn Storage>> {
