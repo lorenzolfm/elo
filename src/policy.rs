@@ -809,7 +809,7 @@ mod tests {
         ("scriptpubkey", "ok", 5, 348),
     ];
 
-    const CORE_TX_INVALID: [(&str, &str, usize, usize); 70] = [
+    const CORE_TX_INVALID: [(&str, &str, usize, usize); 84] = [
         ("ok", "bad-txns-nonstandard-inputs", 4, 158),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 167),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 168),
@@ -894,6 +894,7 @@ mod tests {
         ("scriptpubkey", "ok", 0, 63),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 60),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 60),
+        ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 191),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 201),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 1, 191),
         ("scriptpubkey", "bad-txns-nonstandard-inputs", 1, 191),
@@ -906,10 +907,23 @@ mod tests {
         ("scriptpubkey", "ok", 0, 257),
         ("scriptpubkey", "ok", 0, 63),
         ("ok", "ok", 0, 95),
+        ("scriptpubkey", "bad-txns-nonstandard-inputs", 0, 61),
         ("scriptpubkey", "ok", 4, 242),
         ("scriptpubkey", "ok", 1, 107),
         ("scriptpubkey", "ok", 8, 429),
         ("scriptpubkey", "ok", 2, 153),
+        ("ok", "bad-txns-nonstandard-inputs", 0, 135),
+        ("ok", "bad-txns-nonstandard-inputs", 0, 135),
+        ("ok", "bad-txns-nonstandard-inputs", 0, 134),
+        ("ok", "bad-txns-nonstandard-inputs", 0, 207),
+        ("ok", "bad-txns-nonstandard-inputs", 0, 135),
+        ("ok", "bad-txns-nonstandard-inputs", 0, 135),
+        ("scriptsig-not-pushonly", "ok", 4, 277),
+        ("scriptsig-not-pushonly", "ok", 4, 291),
+        ("scriptsig-not-pushonly", "ok", 4, 348),
+        ("scriptsig-not-pushonly", "ok", 4, 499),
+        ("ok", "ok", 12, 527),
+        ("ok", "bad-txns-nonstandard-inputs", 4, 380),
     ];
 
     fn decode(raw: &str) -> crate::transaction::Transaction {
