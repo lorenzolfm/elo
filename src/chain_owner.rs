@@ -183,14 +183,10 @@ enum ChainCommand {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
-    ReadRawBlock {
-        hash: bitcoin_hashes::sha256d::Hash,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, crate::chain::ReadStoredBlockError>>,
-    },
-    ReadBlock {
+    BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
-            Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+            Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
         >,
     },
     Flush {
@@ -601,22 +597,14 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn read_raw_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Result<Vec<u8>, crate::chain::ReadStoredBlockError>, ChainCallError> {
-        self.call(|reply| ChainCommand::ReadRawBlock { hash, reply })
-            .await
-    }
-
-    pub(crate) async fn read_block(
+    pub(crate) async fn block_read_plan(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<
-        Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+        Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
         ChainCallError,
     > {
-        self.call(|reply| ChainCommand::ReadBlock { hash, reply })
+        self.call(|reply| ChainCommand::BlockReadPlan { hash, reply })
             .await
     }
 
@@ -1024,11 +1012,8 @@ fn owner_loop(
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
             }
-            ChainCommand::ReadRawBlock { hash, reply } => {
-                let _ = reply.send(inner.read_raw_block(hash));
-            }
-            ChainCommand::ReadBlock { hash, reply } => {
-                let _ = reply.send(inner.read_block(hash));
+            ChainCommand::BlockReadPlan { hash, reply } => {
+                let _ = reply.send(inner.block_read_plan(hash));
             }
             ChainCommand::Flush { reply } => {
                 let result = inner.flush();
@@ -1067,58 +1052,35 @@ fn owner_loop(
                         crate::index::IndexErrorKind::NoStore,
                     ))
                 } else {
-                    let mut commits = Vec::new();
-                    let mut err = None;
-                    for consumer in index_consumers.iter_mut() {
-                        match crate::index::step_consumer_on_inner(
-                            &mut inner,
-                            consumer.as_mut(),
-                            batch_max,
-                        ) {
-                            Ok(crate::index::StepOutcome::Idle) => {}
-                            Ok(crate::index::StepOutcome::Advanced { height }) => {
-                                commits.push(crate::index::IndexProgress {
-                                    name: consumer.name(),
-                                    height,
-                                    rewound: false,
-                                });
-                            }
-                            Ok(crate::index::StepOutcome::Rewound { height }) => {
-                                commits.push(crate::index::IndexProgress {
-                                    name: consumer.name(),
-                                    height,
-                                    rewound: true,
-                                });
-                            }
-                            Err(error) => {
-                                err = Some(error);
-                                break;
+                    match crate::index::step_consumers_on_inner(
+                        &mut inner,
+                        &mut index_consumers,
+                        batch_max,
+                    ) {
+                        Ok(commits) => {
+                            let connected_count = inner.connected_height() + 1;
+                            match inner.with_store_mut(
+                                |store| -> Result<(), crate::storage::StorageError> {
+                                    if commits.is_empty() || store.filter_count() == connected_count
+                                    {
+                                        store.flush_filters()?;
+                                        assert!(store.filter_buffer_is_empty());
+                                    }
+                                    if commits.is_empty() || store.txpos_count() == connected_count
+                                    {
+                                        store.flush_txpos()?;
+                                        assert!(store.txpos_buffer_is_empty());
+                                    }
+                                    Ok(())
+                                },
+                            ) {
+                                Some(Err(error)) => Err(crate::index::IndexError::new(
+                                    crate::index::IndexErrorKind::Storage(error),
+                                )),
+                                _ => Ok(commits),
                             }
                         }
-                    }
-                    if err.is_none() {
-                        let connected_count = inner.connected_height() + 1;
-                        if let Some(Err(error)) = inner.with_store_mut(
-                            |store| -> Result<(), crate::storage::StorageError> {
-                                if commits.is_empty() || store.filter_count() == connected_count {
-                                    store.flush_filters()?;
-                                    assert!(store.filter_buffer_is_empty());
-                                }
-                                if commits.is_empty() || store.txpos_count() == connected_count {
-                                    store.flush_txpos()?;
-                                    assert!(store.txpos_buffer_is_empty());
-                                }
-                                Ok(())
-                            },
-                        ) {
-                            err = Some(crate::index::IndexError::new(
-                                crate::index::IndexErrorKind::Storage(error),
-                            ));
-                        }
-                    }
-                    match err {
-                        Some(error) => Err(error),
-                        None => Ok(commits),
+                        Err(error) => Err(error),
                     }
                 };
                 let _ = reply.send(result);
@@ -1478,6 +1440,9 @@ mod tests {
     use crate::serialize::Encode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    const RESPONSIVENESS_NURSERY_BYTES: std::num::NonZeroUsize =
+        std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -1635,6 +1600,13 @@ mod tests {
             .unwrap()
     }
 
+    fn assert_batched_flushes(flushes: u64, blocks: usize) {
+        assert!(
+            (1..blocks as u64).contains(&flushes),
+            "expected batched nursery flushes, got {flushes} flushes for {blocks} blocks"
+        );
+    }
+
     #[test]
     fn metrics_scrape_stays_responsive_during_disk_backed_connect_blocks() {
         let dir = temp_dir("metrics");
@@ -1648,7 +1620,7 @@ mod tests {
                 dir.clone(),
                 clock,
                 crate::chainparams::Network::Regtest.default_assume_valid(),
-                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                RESPONSIVENESS_NURSERY_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .await
@@ -1764,9 +1736,9 @@ mod tests {
                 "metrics scrape p99 latency {p99:?} exceeded 50ms"
             );
             assert_eq!(metric_value(&final_body, "elo_block_height"), 40);
-            assert!(
-                metric_value(&final_body, "elo_utxo_flushes_total") > 0,
-                "expected at least one nursery flush under 64 KiB budget"
+            assert_batched_flushes(
+                metric_value(&final_body, "elo_utxo_flushes_total"),
+                blocks.len(),
             );
 
             owner.shutdown().await.unwrap();
@@ -1793,7 +1765,7 @@ mod tests {
                 dir.clone(),
                 clock,
                 crate::chainparams::Network::Regtest.default_assume_valid(),
-                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                RESPONSIVENESS_NURSERY_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .await
@@ -1914,6 +1886,7 @@ mod tests {
                 p99 < std::time::Duration::from_millis(20),
                 "metadata RPC p99 latency {p99:?} exceeded 20ms"
             );
+            assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
 
             owner.shutdown().await.unwrap();
         });
@@ -2220,7 +2193,7 @@ mod tests {
                 dir.clone(),
                 clock,
                 crate::chainparams::Network::Regtest.default_assume_valid(),
-                std::num::NonZeroUsize::new(64 * 1024).unwrap(),
+                RESPONSIVENESS_NURSERY_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .await
@@ -2251,6 +2224,7 @@ mod tests {
                 }
             }
             assert_eq!(handle.snapshot().block_count(), 12);
+            assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
             let ended = synced.next().await;
             assert!(matches!(ended, Err(crate::net::RunError::Closed)));
             owner.shutdown().await.unwrap();

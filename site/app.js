@@ -3,6 +3,7 @@
 
   const CODE_BLOCKS_MAX = 32;
   const ARIA_LABEL_IDS_MAX = 4;
+  const INSTALL_TABS_MAX = 8;
   const COPY_RESET_DELAY_MS = 1800;
 
   const COPY_STATE = Object.freeze({
@@ -269,6 +270,92 @@
     assert(toolbar.nextElementSibling === pre_element, "toolbar must precede pre element");
   }
 
+  function init_install_tabs() {
+    const switcher = document.querySelector(".install-switcher");
+    assert(switcher !== null, "install-switcher element missing");
+
+    const tablist = switcher.querySelector('.install-tabs[role="tablist"]');
+    assert(tablist !== null, "install-tabs tablist missing");
+
+    const tabs = tablist.querySelectorAll(':scope > button[role="tab"]');
+    const panels = switcher.querySelectorAll(":scope > .install-panel");
+    assert(tabs.length > 0, "expected at least one install tab");
+    assert(tabs.length <= INSTALL_TABS_MAX, "install tab count exceeds bound");
+    assert(panels.length === tabs.length, "expected one panel per install tab");
+
+    const methods = [];
+    for (let index = 0; index < tabs.length; index += 1) {
+      const tab = tabs[index];
+      const panel = panels[index];
+      assert(tab.id.length > 0, "install tab missing id");
+      assert(panel.id.length > 0, "install panel missing id");
+      assert(document.getElementById(tab.id) === tab, `duplicate install tab id: ${tab.id}`);
+      assert(document.getElementById(panel.id) === panel, `duplicate install panel id: ${panel.id}`);
+      assert(
+        tab.getAttribute("aria-controls") === panel.id,
+        `wrong panel for install tab: ${tab.id}`,
+      );
+      methods.push({ tab, panel });
+    }
+
+    function activate_tab(next_index) {
+      assert(Number.isInteger(next_index), "tab index must be an integer");
+      assert(next_index >= 0, "negative tab index");
+      assert(next_index < methods.length, "tab index out of bounds");
+
+      for (let index = 0; index < methods.length; index += 1) {
+        const { tab, panel } = methods[index];
+        const selected = index === next_index;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        panel.hidden = !selected;
+      }
+    }
+
+    for (let index = 0; index < methods.length; index += 1) {
+      const { tab, panel } = methods[index];
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", tab.id);
+      panel.tabIndex = 0;
+
+      tab.addEventListener("click", () => {
+        activate_tab(index);
+        tab.focus();
+      });
+
+      tab.addEventListener("keydown", (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+          return;
+        }
+
+        let next_index;
+        switch (event.key) {
+          case "ArrowRight":
+            next_index = (index + 1) % methods.length;
+            break;
+          case "ArrowLeft":
+            next_index = (index + methods.length - 1) % methods.length;
+            break;
+          case "Home":
+            next_index = 0;
+            break;
+          case "End":
+            next_index = methods.length - 1;
+            break;
+          default:
+            return;
+        }
+
+        event.preventDefault();
+        activate_tab(next_index);
+        methods[next_index].tab.focus();
+      });
+    }
+
+    activate_tab(0);
+    tablist.hidden = false;
+  }
+
   const announce = create_status_announcer(document.getElementById("copy-status"));
   const code_blocks = document.querySelectorAll(".code-wrap");
   assert(code_blocks.length > 0, "expected at least one code-wrap block");
@@ -293,4 +380,6 @@
 
     attach_copy_button(wrap_element, pre_element, copy_label, announce);
   }
+
+  init_install_tabs();
 })();

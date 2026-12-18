@@ -340,38 +340,78 @@ pub(crate) fn decode_txpos_chunk(bytes: &[u8]) -> Result<Vec<TxPos>, TxposCodecE
     Ok(entries)
 }
 
-pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)>> {
+fn decode_tx_spans(
+    raw_block: &[u8],
+    mut on_transaction: impl FnMut(crate::transaction::Transaction, usize),
+) -> Option<(crate::block::BlockHeader, Vec<(u32, u32)>)> {
     if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
         return None;
     }
     let mut input = raw_block;
-    let _header = crate::block::BlockHeader::decode(&mut input).ok()?;
+    let header = crate::block::BlockHeader::decode(&mut input).ok()?;
     let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
-    if tx_count == 0 {
+    if !(1..=crate::block::BLOCK_TRANSACTIONS_COUNT_MAX).contains(&tx_count) {
         return None;
     }
-    let mut spans = Vec::with_capacity(tx_count.min(16));
+    if tx_count > input.len() / crate::transaction::Transaction::SIZE_MIN {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(tx_count);
     for _ in 0..tx_count {
         let start = raw_block.len() - input.len();
-        let _tx = crate::transaction::Transaction::decode(&mut input).ok()?;
+        let transaction = crate::transaction::read_item(&mut input).ok()?;
         let end = raw_block.len() - input.len();
-        let offset = u32::try_from(start).ok()?;
-        let len = u32::try_from(end.checked_sub(start)?).ok()?;
+        let offset = usize_to_u32(start);
+        let len = usize_to_u32(end - start);
         assert!(
             TxPos {
                 block_height: 0,
                 offset,
-                len,
+                len
             }
             .is_valid()
         );
         spans.push((offset, len));
+        on_transaction(transaction, tx_count);
     }
     if !input.is_empty() {
         return None;
     }
     assert_eq!(spans.len(), tx_count);
-    Some(spans)
+    Some((header, spans))
+}
+
+pub(crate) fn decode_header_and_tx_spans(
+    raw_block: &[u8],
+) -> Option<(crate::block::BlockHeader, Vec<(u32, u32)>)> {
+    decode_tx_spans(raw_block, |_, _| {})
+}
+
+pub(crate) fn decode_block_with_tx_spans(
+    raw_block: &[u8],
+) -> Option<(crate::block::Block, Vec<(u32, u32)>)> {
+    let mut transactions: Option<crate::block::Transactions> = None;
+    let (header, spans) = decode_tx_spans(raw_block, |transaction, count| {
+        if let Some(txs) = &mut transactions {
+            txs.rest.push(transaction);
+        } else {
+            transactions = Some(crate::block::Transactions {
+                first: transaction,
+                rest: Vec::with_capacity(count - 1),
+            });
+        }
+    })?;
+    let transactions = transactions.expect("spans include the first transaction");
+    assert_eq!(transactions.len(), spans.len());
+    let block = crate::block::Block {
+        header,
+        transactions: Some(transactions),
+    };
+    Some((block, spans))
+}
+
+pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)>> {
+    decode_header_and_tx_spans(raw_block).map(|(_, spans)| spans)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2022,6 +2062,54 @@ mod tests {
     }
 
     #[test]
+    fn decode_block_with_tx_spans_matches_block_decode_and_spans() {
+        let genesis = crate::chainparams::Network::Regtest.genesis_block_bytes();
+        let expected_block = crate::block::Block::decode_exact(&genesis).unwrap();
+        let expected_spans = tx_spans_from_raw_block(&genesis).unwrap();
+        let (decoded_block, spans) = decode_block_with_tx_spans(&genesis).unwrap();
+        assert_eq!(decoded_block, expected_block);
+        assert_eq!(spans, expected_spans);
+        let (header, header_spans) = decode_header_and_tx_spans(&genesis).unwrap();
+        assert_eq!(header, expected_block.header);
+        assert_eq!(header_spans, expected_spans);
+
+        let (offset, len) = expected_spans[0];
+        let tx_bytes = &genesis[u32_to_usize(offset)..u32_to_usize(offset + len)];
+        let mut two_tx_block = genesis[..80].to_vec();
+        two_tx_block.push(2);
+        two_tx_block.extend_from_slice(tx_bytes);
+        two_tx_block.extend_from_slice(tx_bytes);
+        let expected_two_block = crate::block::Block::decode_exact(&two_tx_block).unwrap();
+        let (decoded_two_block, two_spans) = decode_block_with_tx_spans(&two_tx_block).unwrap();
+        assert_eq!(decoded_two_block, expected_two_block);
+        assert_eq!(two_spans, vec![(81, len), (81 + len, len)]);
+
+        let mut empty_tx_block = genesis[..80].to_vec();
+        empty_tx_block.push(0);
+        assert_eq!(decode_block_with_tx_spans(&empty_tx_block), None);
+        assert_eq!(decode_header_and_tx_spans(&empty_tx_block), None);
+
+        let mut too_many = genesis[..crate::block::BLOCK_HEADER_SIZE].to_vec();
+        let count = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX + 1;
+        crate::serialize::write_compact_size(&mut too_many, count);
+        too_many.resize(
+            too_many.len() + count * crate::transaction::Transaction::SIZE_MIN,
+            0,
+        );
+        assert_eq!(decode_header_and_tx_spans(&too_many), None);
+        assert_eq!(decode_block_with_tx_spans(&too_many), None);
+
+        let mut trailing = genesis.clone();
+        trailing.push(0);
+        assert_eq!(decode_block_with_tx_spans(&trailing), None);
+        assert_eq!(decode_block_with_tx_spans(&genesis[..80]), None);
+
+        let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
+        assert_eq!(decode_block_with_tx_spans(&oversized), None);
+        assert_eq!(decode_header_and_tx_spans(&oversized), None);
+    }
+
+    #[test]
     fn txid_lsm_append_compact_lookup_prefix_collisions_across_blocks_and_rewind_without_leaks() {
         let mut storage = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
@@ -2317,6 +2405,10 @@ mod tests {
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
         }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
     }
 
     fn key(prefix_num: u64, tx_num: u64) -> TxidKey {
@@ -2369,6 +2461,12 @@ mod tests {
         too_many_tx_block.push(2);
         too_many_tx_block.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(tx_spans_from_raw_block(&too_many_tx_block), None);
+        assert_eq!(
+            decode_tx_spans(&too_many_tx_block, |_, _| {
+                panic!("impossible count must be rejected before decoding transactions")
+            }),
+            None
+        );
 
         let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
         assert_eq!(tx_spans_from_raw_block(&oversized), None);
