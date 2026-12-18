@@ -175,7 +175,6 @@ jobs:
 
   fuzz-image:
     name: fuzz image
-    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -251,7 +250,6 @@ jobs:
 
   mutants-image:
     name: mutants image
-    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -321,7 +319,6 @@ jobs:
 
   image:
     name: image
-    needs: platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
