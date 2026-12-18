@@ -260,12 +260,59 @@ impl std::error::Error for ProduceHintsError {}
 
 const CHANGE_WAKERS_MAX: usize = 16;
 
-pub(crate) type SharedHeaderStore = std::sync::Arc<std::sync::Mutex<crate::storage::HeaderStore>>;
+pub(crate) type SharedHeaderStore = std::sync::Arc<StoreLocks>;
+
+#[derive(Debug)]
+pub(crate) struct StoreLocks {
+    store: std::sync::Mutex<crate::storage::HeaderStore>,
+    index_writer: std::sync::Mutex<()>,
+    size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl StoreLocks {
+    fn new(store: crate::storage::HeaderStore) -> Self {
+        Self {
+            size_on_disk: store.cached_size_on_disk(),
+            store: std::sync::Mutex::new(store),
+            index_writer: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn lock_index_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.index_writer
+            .lock()
+            .expect("index writer lock poisoned")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_index_commit_in_flight(&self) -> bool {
+        matches!(
+            self.index_writer.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    fn size_on_disk(&self) -> u64 {
+        self.size_on_disk.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn flush_txid(&self) -> Result<(), crate::storage::StorageError> {
+        let _writer = self.lock_index_writer();
+        let snapshot = lock_header_store(self).begin_flush_txid()?;
+        if let Some(snapshot) = snapshot {
+            let prepared = crate::storage::HeaderStore::prepare_txid_flush(snapshot)?;
+            let mut guard = lock_header_store(self);
+            guard.commit_prepared_txid(prepared)?;
+            assert!(guard.txid_buffer_is_empty());
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn lock_header_store(
-    store: &std::sync::Mutex<crate::storage::HeaderStore>,
+    store: &StoreLocks,
 ) -> std::sync::MutexGuard<'_, crate::storage::HeaderStore> {
-    match store.lock() {
+    match store.store.lock() {
         Ok(guard) => guard,
         Err(poisoned) => panic!("header store lock poisoned: {poisoned}"),
     }
@@ -1120,8 +1167,8 @@ impl Chain {
 
     #[cfg(test)]
     pub(crate) fn replace_store_for_test(&mut self, store: crate::storage::HeaderStore) {
-        self.inner.borrow_mut().store =
-            StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let mut inner = self.inner.borrow_mut();
+        inner.store = StoreState::Persistent(std::sync::Arc::new(StoreLocks::new(store)));
     }
 
     pub fn filter_height(&self) -> Option<usize> {
@@ -2406,7 +2453,7 @@ impl ChainInner {
             chain.utxo.coins_count(),
             store.utxo_checkpoint().coins_count
         );
-        chain.store = StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        chain.store = StoreState::Persistent(std::sync::Arc::new(StoreLocks::new(store)));
         Ok(chain)
     }
 
@@ -2475,9 +2522,13 @@ impl ChainInner {
             unreachable!("a header of the chain has bits with no target");
         };
         let best_block_median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
-        let (size_on_disk, indexes) = self
-            .with_store(|store| (store.size_on_disk(), self.active_indexes(store)))
-            .unwrap_or_default();
+        let (size_on_disk, indexes) = match &self.store {
+            StoreState::Persistent(store) => {
+                let guard = lock_header_store(store);
+                (store.size_on_disk(), self.active_indexes(&guard))
+            }
+            StoreState::Memory | StoreState::CommitInFlight => Default::default(),
+        };
         ChainSnapshot {
             indexes,
             chain_id: self.id,
@@ -4135,9 +4186,7 @@ impl ChainInner {
         self.notify_change();
         self.maybe_compact()?;
         if let StoreState::Persistent(store) = &self.store {
-            let mut store = lock_header_store(store);
             store.flush_txid()?;
-            assert!(store.txid_buffer_is_empty());
         }
         Ok(())
     }
@@ -4696,7 +4745,7 @@ impl ChainInner {
             clock,
         );
         let size_on_disk = match &self.store {
-            StoreState::Persistent(store) => lock_header_store(store).size_on_disk(),
+            StoreState::Persistent(store) => store.size_on_disk(),
             StoreState::Memory | StoreState::CommitInFlight => 0,
         };
         BlockchainInfo {

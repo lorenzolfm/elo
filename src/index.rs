@@ -342,7 +342,11 @@ pub(crate) trait IndexConsumer: Send {
 
     fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError>;
 
-    fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError>;
+    fn commit(
+        &mut self,
+        store: &crate::chain::SharedHeaderStore,
+        reorg_epoch: u64,
+    ) -> Result<bool, IndexError>;
 
     fn rollback(&mut self);
 }
@@ -388,9 +392,16 @@ enum PendingAction<P, S> {
     Rewind { target_height: usize },
 }
 
+pub(crate) enum BeginAppendOutcome<S> {
+    Committed,
+    Prepare(S),
+}
+
 pub(crate) trait IndexBackend: Send {
     type State: Copy + Eq + std::fmt::Debug + Send;
     type Payload: Send;
+    type AppendSnapshot: Send;
+    type PreparedAppend: Send;
 
     const NAME: IndexName;
     const INITIAL_STATE: Self::State;
@@ -419,9 +430,19 @@ pub(crate) trait IndexBackend: Send {
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError>;
 
-    fn append(
+    fn begin_append(
         store: &mut crate::storage::HeaderStore,
         append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<BeginAppendOutcome<Self::AppendSnapshot>, crate::storage::StorageError>;
+
+    fn prepare_append(
+        snapshot: Self::AppendSnapshot,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<Self::PreparedAppend, crate::storage::StorageError>;
+
+    fn commit_prepared(
+        store: &mut crate::storage::HeaderStore,
+        prepared: Self::PreparedAppend,
     ) -> Result<(), crate::storage::StorageError>;
 
     fn truncate_to(
@@ -572,20 +593,59 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
         Ok(())
     }
 
-    fn commit(&mut self, store: &mut crate::storage::HeaderStore) -> Result<(), IndexError> {
-        if self.committed != B::committed_from_store(store) {
-            return Err(IndexError::new(IndexErrorKind::AlreadyRunning));
-        }
+    fn commit(
+        &mut self,
+        store: &crate::chain::SharedHeaderStore,
+        reorg_epoch: u64,
+    ) -> Result<bool, IndexError> {
+        let _writer = store.lock_index_writer();
         let action = std::mem::replace(&mut self.pending, PendingAction::None);
         match action {
-            PendingAction::None => Ok(()),
+            PendingAction::None => Ok(true),
             PendingAction::Append(append) => {
                 let tip = append.tip();
                 let end_state = append.end_state;
-                let result = B::append(store, &append);
-                self.committed = B::committed_from_store(store);
+                let snapshot = {
+                    let mut guard = crate::chain::lock_header_store(store);
+                    if store_snapshot_stale(&guard, reorg_epoch) {
+                        return Ok(false);
+                    }
+                    if self.committed != B::committed_from_store(&guard) {
+                        return Err(IndexError::new(IndexErrorKind::AlreadyRunning));
+                    }
+                    let begin = B::begin_append(&mut guard, &append);
+                    match begin {
+                        Ok(BeginAppendOutcome::Committed) => {
+                            self.committed = B::committed_from_store(&guard);
+                            assert_eq!(B::count(&guard), tip.height + 1);
+                            assert_eq!(
+                                self.committed,
+                                Some(CommittedState {
+                                    tip,
+                                    state: end_state,
+                                })
+                            );
+                            return Ok(true);
+                        }
+                        Ok(BeginAppendOutcome::Prepare(snapshot)) => snapshot,
+                        Err(error) => {
+                            self.committed = B::committed_from_store(&guard);
+                            return Err(error.into());
+                        }
+                    }
+                };
+
+                let prepared = B::prepare_append(snapshot, &append)?;
+
+                let mut guard = crate::chain::lock_header_store(store);
+                if store_snapshot_stale(&guard, reorg_epoch) {
+                    self.committed = B::committed_from_store(&guard);
+                    return Ok(false);
+                }
+                let result = B::commit_prepared(&mut guard, prepared);
+                self.committed = B::committed_from_store(&guard);
                 result?;
-                assert_eq!(B::count(store), tip.height + 1);
+                assert_eq!(B::count(&guard), tip.height + 1);
                 assert_eq!(
                     self.committed,
                     Some(CommittedState {
@@ -593,15 +653,22 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
                         state: end_state,
                     })
                 );
-                Ok(())
+                Ok(true)
             }
             PendingAction::Rewind { target_height } => {
-                let result = B::truncate_to(store, target_height + 1);
-                self.committed = B::committed_from_store(store);
+                let mut guard = crate::chain::lock_header_store(store);
+                if store_snapshot_stale(&guard, reorg_epoch) {
+                    return Ok(false);
+                }
+                if self.committed != B::committed_from_store(&guard) {
+                    return Err(IndexError::new(IndexErrorKind::AlreadyRunning));
+                }
+                let result = B::truncate_to(&mut guard, target_height + 1);
+                self.committed = B::committed_from_store(&guard);
                 result?;
                 let committed = self.committed.expect("rewound store retains genesis tip");
                 assert_eq!(committed.tip.height, target_height);
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -616,6 +683,8 @@ pub(crate) struct BlockFilterBackend;
 impl IndexBackend for BlockFilterBackend {
     type State = bitcoin_hashes::sha256d::Hash;
     type Payload = crate::storage::PendingFilter;
+    type AppendSnapshot = crate::storage::FilterAppendSnapshot;
+    type PreparedAppend = crate::storage::PreparedFilterAppend;
 
     const NAME: IndexName = IndexName::BlockFilter;
     const INITIAL_STATE: Self::State = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
@@ -676,15 +745,35 @@ impl IndexBackend for BlockFilterBackend {
         Ok(crate::storage::PendingFilter::new(filter, prev_state))
     }
 
-    fn append(
+    fn begin_append(
         store: &mut crate::storage::HeaderStore,
         append: &PendingAppend<Self::Payload, Self::State>,
-    ) -> Result<(), crate::storage::StorageError> {
+    ) -> Result<BeginAppendOutcome<Self::AppendSnapshot>, crate::storage::StorageError> {
         let raw_records: Vec<crate::storage::FilterRecord<'_>> = append
             .iter()
             .map(|record| record.payload.record())
             .collect();
-        store.append_filters(&raw_records)
+        store
+            .begin_append_filters(&raw_records)
+            .map(BeginAppendOutcome::Prepare)
+    }
+
+    fn prepare_append(
+        snapshot: Self::AppendSnapshot,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<Self::PreparedAppend, crate::storage::StorageError> {
+        let raw_records: Vec<crate::storage::FilterRecord<'_>> = append
+            .iter()
+            .map(|record| record.payload.record())
+            .collect();
+        crate::storage::HeaderStore::prepare_append_filters(snapshot, &raw_records)
+    }
+
+    fn commit_prepared(
+        store: &mut crate::storage::HeaderStore,
+        prepared: Self::PreparedAppend,
+    ) -> Result<(), crate::storage::StorageError> {
+        store.commit_prepared_filters(prepared)
     }
 
     fn truncate_to(
@@ -700,6 +789,8 @@ pub(crate) struct TxposBackend;
 impl IndexBackend for TxposBackend {
     type State = u64;
     type Payload = Vec<crate::txindex::TxPos>;
+    type AppendSnapshot = crate::storage::TxposAppendSnapshot;
+    type PreparedAppend = crate::storage::PreparedTxposAppend;
 
     const NAME: IndexName = IndexName::Txpos;
     const INITIAL_STATE: Self::State = 0;
@@ -774,10 +865,10 @@ impl IndexBackend for TxposBackend {
         Ok((positions, end_tx_count))
     }
 
-    fn append(
+    fn begin_append(
         store: &mut crate::storage::HeaderStore,
         append: &PendingAppend<Self::Payload, Self::State>,
-    ) -> Result<(), crate::storage::StorageError> {
+    ) -> Result<BeginAppendOutcome<Self::AppendSnapshot>, crate::storage::StorageError> {
         let raw_records: Vec<crate::storage::TxposBlockRecord<'_>> = append
             .iter()
             .map(|record| crate::storage::TxposBlockRecord {
@@ -785,7 +876,30 @@ impl IndexBackend for TxposBackend {
                 positions: &record.payload,
             })
             .collect();
-        store.append_txpos(&raw_records)
+        store
+            .begin_append_txpos(&raw_records)
+            .map(BeginAppendOutcome::Prepare)
+    }
+
+    fn prepare_append(
+        snapshot: Self::AppendSnapshot,
+        append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<Self::PreparedAppend, crate::storage::StorageError> {
+        let raw_records: Vec<crate::storage::TxposBlockRecord<'_>> = append
+            .iter()
+            .map(|record| crate::storage::TxposBlockRecord {
+                block_hash: record.block_hash,
+                positions: &record.payload,
+            })
+            .collect();
+        crate::storage::HeaderStore::prepare_append_txpos(snapshot, &raw_records)
+    }
+
+    fn commit_prepared(
+        store: &mut crate::storage::HeaderStore,
+        prepared: Self::PreparedAppend,
+    ) -> Result<(), crate::storage::StorageError> {
+        store.commit_prepared_txpos(prepared)
     }
 
     fn truncate_to(
@@ -801,6 +915,8 @@ pub(crate) struct TxidBackend;
 impl IndexBackend for TxidBackend {
     type State = u64;
     type Payload = Vec<crate::txindex::TxidKey>;
+    type AppendSnapshot = crate::storage::TxidFlushSnapshot;
+    type PreparedAppend = crate::storage::PreparedTxidFlush;
 
     const NAME: IndexName = IndexName::Txid;
     const INITIAL_STATE: Self::State = 0;
@@ -868,10 +984,10 @@ impl IndexBackend for TxidBackend {
         Ok((keys, next_tx_num))
     }
 
-    fn append(
+    fn begin_append(
         store: &mut crate::storage::HeaderStore,
         append: &PendingAppend<Self::Payload, Self::State>,
-    ) -> Result<(), crate::storage::StorageError> {
+    ) -> Result<BeginAppendOutcome<Self::AppendSnapshot>, crate::storage::StorageError> {
         let raw_records: Vec<crate::storage::TxidBlockRecord<'_>> = append
             .iter()
             .map(|record| crate::storage::TxidBlockRecord {
@@ -879,7 +995,26 @@ impl IndexBackend for TxidBackend {
                 keys: &record.payload,
             })
             .collect();
-        store.append_txid(&raw_records)
+        match store.begin_append_txid(&raw_records)? {
+            crate::storage::TxidAppendPhase::Buffered => Ok(BeginAppendOutcome::Committed),
+            crate::storage::TxidAppendPhase::NeedsFlush(snapshot) => {
+                Ok(BeginAppendOutcome::Prepare(*snapshot))
+            }
+        }
+    }
+
+    fn prepare_append(
+        snapshot: Self::AppendSnapshot,
+        _append: &PendingAppend<Self::Payload, Self::State>,
+    ) -> Result<Self::PreparedAppend, crate::storage::StorageError> {
+        crate::storage::HeaderStore::prepare_txid_flush(snapshot)
+    }
+
+    fn commit_prepared(
+        store: &mut crate::storage::HeaderStore,
+        prepared: Self::PreparedAppend,
+    ) -> Result<(), crate::storage::StorageError> {
+        store.commit_prepared_txid(prepared)
     }
 
     fn truncate_to(
@@ -1257,14 +1392,8 @@ fn execute_shared_batch_inner(
                 rewound += 1;
             }
             assert!(rewound >= 1);
-            {
-                let mut guard = crate::chain::lock_header_store(&store);
-                if store_snapshot_stale(&guard, reorg_epoch) {
-                    drop(guard);
-                    consumer.rollback();
-                    return Ok(Vec::new());
-                }
-                consumer.commit(&mut guard)?;
+            if !consumer.commit(&store, reorg_epoch)? {
+                return Ok(Vec::new());
             }
             let Some(new_tip) = consumer.committed_tip() else {
                 unreachable!("rewound consumer retains genesis tip");
@@ -1319,14 +1448,16 @@ fn execute_shared_batch_inner(
                     let Some(end_nz) = start_height.checked_add(rest_hashes.len()) else {
                         unreachable!("batch end height fits in usize");
                     };
-                    let metas_result = {
+                    let (metas_result, mut segment_reader) = {
                         let guard = crate::chain::lock_header_store(&store);
                         if store_snapshot_stale(&guard, reorg_epoch) {
                             drop(guard);
                             rollback_consumers(consumers);
                             return Ok(Vec::new());
                         }
-                        guard.block_metas_in_range(start_height, end_nz)
+                        let metas_result = guard.block_metas_in_range(start_height, end_nz);
+                        let segment_reader = guard.segment_reader();
+                        (metas_result, segment_reader)
                     };
                     let metas = match metas_result {
                         Ok(metas) => {
@@ -1354,7 +1485,15 @@ fn execute_shared_batch_inner(
                             unreachable!("connected block height fits in usize");
                         };
                         let height = height_nz.get();
-                        let read_result = {
+                        let read_result = if let Some(reader) = segment_reader.as_deref_mut() {
+                            if matches!(inputs, BatchInputs::Decoded { undo: true, .. }) {
+                                crate::storage::read_block_and_undo_with_reader(reader, meta)
+                                    .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
+                            } else {
+                                crate::storage::read_block_with_reader(reader, meta)
+                                    .map(|raw_block| (raw_block, None))
+                            }
+                        } else {
                             let guard = crate::chain::lock_header_store(&store);
                             if store_snapshot_stale(&guard, reorg_epoch) {
                                 drop(guard);
@@ -1377,22 +1516,32 @@ fn execute_shared_batch_inner(
                                 return Err(IndexError::new(IndexErrorKind::Storage(error)));
                             }
                             Err(crate::storage::ReadBlockError::Corrupt) => {
+                                let guard = crate::chain::lock_header_store(&store);
+                                if store_snapshot_stale(&guard, reorg_epoch) {
+                                    drop(guard);
+                                    rollback_consumers(consumers);
+                                    return Ok(Vec::new());
+                                }
                                 return Err(IndexError::new(IndexErrorKind::CorruptBlock {
                                     height,
                                 }));
                             }
                         };
-                        let connected = inputs
-                            .decode(
-                                height_nz,
-                                expected_hash,
-                                meta.tx_count,
-                                &raw_block,
-                                raw_undo,
-                            )
-                            .ok_or_else(|| {
-                                IndexError::new(IndexErrorKind::CorruptBlock { height })
-                            })?;
+                        let Some(connected) = inputs.decode(
+                            height_nz,
+                            expected_hash,
+                            meta.tx_count,
+                            &raw_block,
+                            raw_undo,
+                        ) else {
+                            let guard = crate::chain::lock_header_store(&store);
+                            if store_snapshot_stale(&guard, reorg_epoch) {
+                                drop(guard);
+                                rollback_consumers(consumers);
+                                return Ok(Vec::new());
+                            }
+                            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
+                        };
                         for consumer in consumers.iter_mut() {
                             consumer.on_connect(&connected)?;
                         }
@@ -1404,20 +1553,13 @@ fn execute_shared_batch_inner(
                 }
             };
 
-            {
-                let mut guard = crate::chain::lock_header_store(&store);
-                if store_snapshot_stale(&guard, reorg_epoch) {
-                    drop(guard);
-                    rollback_consumers(consumers);
-                    return Ok(Vec::new());
-                }
-                for consumer in consumers.iter_mut() {
-                    consumer.commit(&mut guard)?;
-                }
-            }
-
             let mut commits = Vec::with_capacity(consumers.len());
-            for consumer in consumers.iter() {
+            let mut stale = false;
+            for consumer in consumers.iter_mut() {
+                if !consumer.commit(&store, reorg_epoch)? {
+                    stale = true;
+                    break;
+                }
                 assert_eq!(consumer.committed_tip(), Some(expected_tip));
                 assert!(expected_tip.height <= committed_height);
                 commits.push(IndexProgress {
@@ -1425,6 +1567,9 @@ fn execute_shared_batch_inner(
                     height: expected_tip.height,
                     rewound: false,
                 });
+            }
+            if stale {
+                rollback_consumers(consumers);
             }
             Ok(commits)
         }
@@ -2052,14 +2197,15 @@ mod tests {
 
         fn commit(
             &mut self,
-            _store: &mut crate::storage::HeaderStore,
-        ) -> Result<(), super::IndexError> {
+            _store: &crate::chain::SharedHeaderStore,
+            _reorg_epoch: u64,
+        ) -> Result<bool, super::IndexError> {
             if !self.pending_hashes.is_empty() {
                 self.committed = std::mem::take(&mut self.pending_hashes);
             }
             self.events
                 .push(RecordedEvent::Commit(self.committed_tip()));
-            Ok(())
+            Ok(true)
         }
 
         fn rollback(&mut self) {
@@ -4222,8 +4368,9 @@ mod tests {
 
         fn commit(
             &mut self,
-            _store: &mut crate::storage::HeaderStore,
-        ) -> Result<(), super::IndexError> {
+            _store: &crate::chain::SharedHeaderStore,
+            _reorg_epoch: u64,
+        ) -> Result<bool, super::IndexError> {
             self.thread_ids
                 .lock()
                 .unwrap()
@@ -4233,7 +4380,7 @@ mod tests {
             }
             self.finished_commit
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
+            Ok(true)
         }
 
         fn rollback(&mut self) {
@@ -5000,6 +5147,780 @@ mod tests {
                 .block_height(),
             110
         );
+    }
+
+    #[test]
+    fn txid_flush_before_rewind_preserves_the_buffered_tip_across_restart() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let blocks = mine_chain_blocks(network.genesis(), 1, 4, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+        let view = chain.view();
+        let mut consumer = view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 64),
+            Ok(super::StepOutcome::Advanced { height: 4 })
+        );
+        let fork = mine_chain_blocks(blocks[0].header, 2, 5, 100);
+        let headers: Vec<_> = fork.iter().map(|block| block.header).collect();
+        chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert_eq!(chain.txid_height(), None);
+        assert_eq!(
+            view.with_store(crate::storage::HeaderStore::staged_blocks_height),
+            Some(1)
+        );
+        chain.flush().unwrap();
+
+        let (reopened, _) = open_sim_chain(storage.disk().reboot());
+        assert_eq!(reopened.txid_height(), None);
+        let view = reopened.view();
+        let mut consumer = view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(
+            super::IndexConsumer::committed_tip(&consumer)
+                .unwrap()
+                .height,
+            4
+        );
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 64),
+            Ok(super::StepOutcome::Rewound { height: 1 })
+        );
+        assert_eq!(reopened.txid_height(), Some(1));
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    enum GateState {
+        #[default]
+        Idle,
+        Armed,
+        Entered,
+    }
+
+    #[derive(Debug, Default)]
+    struct IoGate {
+        state: std::sync::Mutex<GateState>,
+        condvar: std::sync::Condvar,
+    }
+
+    impl IoGate {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        fn arm(&self) {
+            let mut state = self.state.lock().unwrap();
+            assert_eq!(*state, GateState::Idle);
+            *state = GateState::Armed;
+        }
+
+        fn maybe_pause(&self) {
+            let mut state = self.state.lock().unwrap();
+            if *state != GateState::Armed {
+                return;
+            }
+            *state = GateState::Entered;
+            self.condvar.notify_all();
+            let (state, _) = self
+                .condvar
+                .wait_timeout_while(state, Self::TIMEOUT, |state| *state == GateState::Entered)
+                .unwrap();
+            assert_eq!(*state, GateState::Idle, "timed out waiting for I/O release");
+        }
+
+        fn wait_entered(&self) {
+            let state = self.state.lock().unwrap();
+            let (state, _) = self
+                .condvar
+                .wait_timeout_while(state, Self::TIMEOUT, |state| *state == GateState::Armed)
+                .unwrap();
+            assert_eq!(*state, GateState::Entered, "timed out waiting for I/O");
+        }
+
+        fn release(&self) {
+            let mut state = self.state.lock().unwrap();
+            assert_eq!(*state, GateState::Entered);
+            *state = GateState::Idle;
+            self.condvar.notify_all();
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatedSegmentReader {
+        inner: crate::storage::test_support::SharedSimStorage,
+        read_gate: std::sync::Arc<IoGate>,
+    }
+
+    impl crate::storage::SegmentReader for GatedSegmentReader {
+        fn read_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::BlockSegment(_)) {
+                self.read_gate.maybe_pause();
+            }
+            <crate::storage::test_support::SharedSimStorage as crate::storage::SegmentReader>::read_sectors(
+                &mut self.inner,
+                file,
+                start_sector,
+                out,
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedIndexStorage {
+        inner: Box<dyn crate::storage::Storage>,
+        txid_write_gate: std::sync::Arc<IoGate>,
+    }
+
+    impl crate::storage::Storage for GatedIndexStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if file == crate::storage::FileId::TxidGrid {
+                self.txid_write_gate.maybe_pause();
+            }
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatedStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        read_gate: std::sync::Arc<IoGate>,
+        txid_write_gate: std::sync::Arc<IoGate>,
+    }
+
+    impl crate::storage::Storage for GatedStorage {
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            self.inner.sector_reader(file)
+        }
+
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            Some(Box::new(GatedSegmentReader {
+                inner: self.inner.clone(),
+                read_gate: std::sync::Arc::clone(&self.read_gate),
+            }))
+        }
+
+        fn index_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            Some(Box::new(GatedIndexStorage {
+                inner: self.inner.index_storage().unwrap(),
+                txid_write_gate: std::sync::Arc::clone(&self.txid_write_gate),
+            }))
+        }
+
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+    }
+
+    fn open_gated_chain() -> (crate::chain::Chain, GatedStorage) {
+        let storage = GatedStorage {
+            inner: crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ),
+            read_gate: Default::default(),
+            txid_write_gate: Default::default(),
+        };
+        let chain = crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(storage.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        (chain, storage)
+    }
+
+    #[test]
+    fn off_lock_index_read_and_txid_flush_do_not_block_reactor_operations() {
+        let (mut chain, storage) = open_gated_chain();
+        let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 5, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks[..3]);
+        let view = chain.view();
+        view.with_store_mut(|store| {
+            store.set_txid_buffer_keys_budget(2);
+        })
+        .unwrap();
+        let mut consumer = view.with_store(super::TxidConsumer::open).unwrap();
+        let batch = super::prepare_consumer_batch(&view, &consumer, 64)
+            .unwrap()
+            .unwrap();
+
+        storage.read_gate.arm();
+        storage.txid_write_gate.arm();
+        let worker = std::thread::spawn(move || {
+            let outcome = super::execute_consumer_batch(&mut consumer, batch);
+            (consumer, outcome)
+        });
+
+        let stage_block =
+            |chain: &mut crate::chain::Chain, height: usize, block: &crate::block::Block| {
+                chain
+                    .extend(
+                        crate::fixtures::headers_batch(&[block.header]),
+                        crate::fixtures::CLOCK,
+                    )
+                    .unwrap();
+                let checked = checked_block(chain, height, block);
+                chain.connect_blocks(&checked, &[]).unwrap();
+            };
+
+        storage.read_gate.wait_entered();
+        let info_during_read = view.blockchain_info(crate::fixtures::CLOCK);
+        assert!(info_during_read.size_on_disk > 0);
+        let raw_block_1 = view.read_raw_block(blocks[0].header.hash()).unwrap();
+        assert!(!raw_block_1.is_empty());
+        stage_block(&mut chain, 4, &blocks[3]);
+        let info_after_stage_4 = view.blockchain_info(crate::fixtures::CLOCK);
+        assert!(info_after_stage_4.size_on_disk > info_during_read.size_on_disk);
+        storage.read_gate.release();
+
+        storage.txid_write_gate.wait_entered();
+        assert!(view.shared_store().unwrap().is_index_commit_in_flight());
+        let info_during_flush = view.blockchain_info(crate::fixtures::CLOCK);
+        assert_eq!(
+            info_during_flush.size_on_disk,
+            info_after_stage_4.size_on_disk
+        );
+        let raw_block_4 = view.read_raw_block(blocks[3].header.hash()).unwrap();
+        assert!(!raw_block_4.is_empty());
+        stage_block(&mut chain, 5, &blocks[4]);
+        let mut competing = view.with_store(super::TxidConsumer::open).unwrap();
+        let competing_batch = super::prepare_consumer_batch(&view, &competing, 64)
+            .unwrap()
+            .unwrap();
+        let competing_worker = std::thread::spawn(move || {
+            super::execute_consumer_batch(&mut competing, competing_batch)
+        });
+        storage.txid_write_gate.release();
+
+        let (_consumer, outcome) = worker.join().unwrap();
+        assert_eq!(outcome, Ok(super::StepOutcome::Advanced { height: 3 }));
+        assert_eq!(
+            competing_worker.join().unwrap().unwrap_err().kind(),
+            super::IndexErrorKind::AlreadyRunning
+        );
+        assert!(!view.shared_store().unwrap().is_index_commit_in_flight());
+        assert_eq!(chain.txid_height(), Some(3));
+    }
+
+    #[test]
+    fn concurrent_reorg_during_off_lock_txid_prepare_aborts_and_allows_rewind() {
+        let (chain, storage) = open_gated_chain();
+        reorg_during_index_batch(chain, &storage.txid_write_gate, true);
+    }
+
+    #[test]
+    fn concurrent_reorg_during_block_read_discards_truncated_payload() {
+        let (chain, storage) = open_gated_chain();
+        reorg_during_index_batch(chain, &storage.read_gate, false);
+    }
+
+    fn reorg_during_index_batch(
+        mut chain: crate::chain::Chain,
+        gate: &IoGate,
+        expect_writer: bool,
+    ) {
+        let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 4, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+        let view = chain.view();
+        view.with_store_mut(|store| {
+            store.set_txid_buffer_keys_budget(2);
+        })
+        .unwrap();
+        let mut consumer = view.with_store(super::TxidConsumer::open).unwrap();
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 3),
+            Ok(super::StepOutcome::Advanced { height: 2 })
+        );
+        assert_eq!(chain.txid_height(), Some(2));
+
+        let batch = super::prepare_consumer_batch(&view, &consumer, 64)
+            .unwrap()
+            .unwrap();
+        gate.arm();
+        let worker = std::thread::spawn(move || {
+            let outcome = super::execute_consumer_batch(&mut consumer, batch);
+            (consumer, outcome)
+        });
+
+        gate.wait_entered();
+        assert_eq!(
+            view.shared_store().unwrap().is_index_commit_in_flight(),
+            expect_writer
+        );
+
+        let fork = mine_chain_blocks(blocks[0].header, 2, 5, 102);
+        let fork_headers: Vec<_> = fork.iter().map(|block| block.header).collect();
+        let reorged = chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert!(matches!(
+            reorged,
+            Some(crate::chain::Extended::Reorged { fork_height: 1, .. })
+        ));
+        gate.release();
+
+        let (mut consumer, outcome) = worker.join().unwrap();
+        assert_eq!(outcome, Ok(super::StepOutcome::Idle));
+        assert!(!view.shared_store().unwrap().is_index_commit_in_flight());
+        assert!(
+            !view
+                .with_store(crate::storage::HeaderStore::needs_recovery)
+                .unwrap()
+        );
+        assert_eq!(
+            view.with_store(crate::storage::HeaderStore::txid_count)
+                .unwrap(),
+            3
+        );
+        assert_eq!(chain.txid_height(), None);
+        assert_eq!(
+            super::IndexConsumer::committed_tip(&consumer)
+                .unwrap()
+                .height,
+            2
+        );
+
+        assert_eq!(
+            super::step_consumer(&view, &mut consumer, 64),
+            Ok(super::StepOutcome::Rewound { height: 1 })
+        );
+        assert_eq!(chain.txid_height(), Some(1));
+        assert!(
+            !view
+                .with_store(crate::storage::HeaderStore::needs_recovery)
+                .unwrap()
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct DelayedSegmentReader {
+        inner: crate::grid::sim::SimStorage,
+        block_read_delay: std::time::Duration,
+    }
+
+    impl crate::storage::SegmentReader for DelayedSegmentReader {
+        fn read_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::BlockSegment(_)) {
+                std::thread::sleep(self.block_read_delay);
+            }
+            <crate::grid::sim::SimStorage as crate::storage::SegmentReader>::read_sectors(
+                &mut self.inner,
+                file,
+                start_sector,
+                out,
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct DelayedIndexStorage {
+        inner: Box<dyn crate::storage::Storage>,
+        txid_grid_delay: std::time::Duration,
+    }
+
+    impl crate::storage::Storage for DelayedIndexStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if file == crate::storage::FileId::TxidGrid {
+                std::thread::sleep(self.txid_grid_delay);
+            }
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            if file == crate::storage::FileId::TxidGrid {
+                std::thread::sleep(self.txid_grid_delay);
+            }
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct DelayedSimStorage {
+        inner: crate::grid::sim::SimStorage,
+        block_read_delay: std::time::Duration,
+        txid_grid_delay: std::time::Duration,
+    }
+
+    impl crate::storage::Storage for DelayedSimStorage {
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            Some(Box::new(DelayedSegmentReader {
+                inner: self.inner.clone(),
+                block_read_delay: self.block_read_delay,
+            }))
+        }
+
+        fn index_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            Some(Box::new(DelayedIndexStorage {
+                inner: self.inner.index_storage().unwrap(),
+                txid_grid_delay: self.txid_grid_delay,
+            }))
+        }
+
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::BlockSegment(_)) {
+                std::thread::sleep(self.block_read_delay);
+            }
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if file == crate::storage::FileId::TxidGrid {
+                std::thread::sleep(self.txid_grid_delay);
+            }
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            if file == crate::storage::FileId::TxidGrid {
+                std::thread::sleep(self.txid_grid_delay);
+            }
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+    }
+
+    fn p95_and_max(
+        samples: &mut [std::time::Duration],
+    ) -> (std::time::Duration, std::time::Duration) {
+        assert!(!samples.is_empty());
+        samples.sort_unstable();
+        let p95_idx = ((samples.len() - 1) * 95) / 100;
+        (samples[p95_idx], *samples.last().unwrap())
+    }
+
+    #[test]
+    fn off_lock_index_io_benchmark_cuts_reactor_lock_wait_latency() {
+        let network = crate::chainparams::Network::Regtest;
+        let block_read_delay = std::time::Duration::from_millis(3);
+        let txid_grid_delay = std::time::Duration::from_millis(8);
+        let blocks = mine_chain_blocks(network.genesis(), 1, 8, 1);
+
+        let setup_chain = |delay_read: std::time::Duration, delay_txid: std::time::Duration| {
+            let storage = DelayedSimStorage {
+                inner: crate::grid::sim::SimStorage::new(),
+                block_read_delay: delay_read,
+                txid_grid_delay: delay_txid,
+            };
+            let mut chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(storage),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            connect_blocks_on_chain(&mut chain, 1, &blocks);
+            let view = chain.view();
+            view.with_store_mut(|store| {
+                store.set_txid_buffer_keys_budget(4);
+            })
+            .unwrap();
+            (chain, view)
+        };
+
+        let (_baseline_chain, baseline_view) = setup_chain(block_read_delay, txid_grid_delay);
+        let baseline_store = baseline_view.shared_store().unwrap();
+        let (baseline_started, baseline_ready) = std::sync::mpsc::sync_channel(0);
+        let baseline_blocks_len = blocks.len();
+        let baseline_worker = std::thread::spawn(move || {
+            let mut guard = crate::chain::lock_header_store(&baseline_store);
+            baseline_started.send(()).unwrap();
+            let end_nz = std::num::NonZeroUsize::new(baseline_blocks_len).unwrap();
+            let metas = guard
+                .block_metas_in_range(std::num::NonZeroUsize::new(1).unwrap(), end_nz)
+                .unwrap();
+            let mut tx_num = 1u64;
+            let mut key_vecs = Vec::new();
+            let mut block_hashes = Vec::new();
+            let genesis_hash = *network.genesis().hash().as_byte_array();
+            let genesis_txid = crate::block::Block::decode_exact(&network.genesis_block_bytes())
+                .unwrap()
+                .transactions
+                .unwrap()
+                .first
+                .txid();
+            key_vecs.push(vec![crate::txindex::TxidKey::from_txid(
+                genesis_txid,
+                crate::txindex::TxNum::new(0).unwrap(),
+            )]);
+            block_hashes.push(genesis_hash);
+            for meta in &metas {
+                let raw_block = guard.read_block_with_meta(meta).unwrap();
+                let block = crate::block::Block::decode_exact(&raw_block).unwrap();
+                let block_hash = *block.header.hash().as_byte_array();
+                let txs = block.transactions.unwrap();
+                let mut keys = Vec::new();
+                for tx in std::iter::once(&txs.first).chain(txs.rest.iter()) {
+                    keys.push(crate::txindex::TxidKey::from_txid(
+                        tx.txid(),
+                        crate::txindex::TxNum::new(tx_num).unwrap(),
+                    ));
+                    tx_num += 1;
+                }
+                key_vecs.push(keys);
+                block_hashes.push(block_hash);
+            }
+            let records: Vec<crate::storage::TxidBlockRecord<'_>> = block_hashes
+                .iter()
+                .zip(key_vecs.iter())
+                .map(|(hash, keys)| crate::storage::TxidBlockRecord {
+                    block_hash: *hash,
+                    keys,
+                })
+                .collect();
+            guard.append_txid(&records).unwrap();
+        });
+
+        baseline_ready.recv_timeout(IoGate::TIMEOUT).unwrap();
+        let lock_start = std::time::Instant::now();
+        assert_eq!(
+            baseline_view.with_store(crate::storage::HeaderStore::blocks_height),
+            Some(blocks.len())
+        );
+        let baseline_wait = lock_start.elapsed();
+        baseline_worker.join().unwrap();
+
+        let (_postfix_chain, postfix_view) = setup_chain(block_read_delay, txid_grid_delay);
+        let mut consumer = postfix_view.with_store(super::TxidConsumer::open).unwrap();
+        let batch = super::prepare_consumer_batch(&postfix_view, &consumer, 64)
+            .unwrap()
+            .unwrap();
+        let (postfix_started, postfix_ready) = std::sync::mpsc::sync_channel(0);
+        let postfix_worker = std::thread::spawn(move || {
+            postfix_started.send(()).unwrap();
+            super::execute_consumer_batch(&mut consumer, batch)
+        });
+
+        postfix_ready.recv_timeout(IoGate::TIMEOUT).unwrap();
+        let mut postfix_lock_waits = Vec::new();
+        let mut postfix_info_waits = Vec::new();
+        const SAMPLES_MAX: usize = 5000;
+        for _ in 0..SAMPLES_MAX {
+            let info_start = std::time::Instant::now();
+            let info = postfix_view.blockchain_info(crate::fixtures::CLOCK);
+            postfix_info_waits.push(info_start.elapsed());
+            assert!(info.size_on_disk > 0);
+
+            let lock_start = std::time::Instant::now();
+            let height = postfix_view.with_store(crate::storage::HeaderStore::blocks_height);
+            postfix_lock_waits.push(lock_start.elapsed());
+            assert_eq!(height, Some(blocks.len()));
+            if postfix_worker.is_finished() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(postfix_worker.is_finished(), "index worker timed out");
+        assert_eq!(
+            postfix_worker.join().unwrap(),
+            Ok(super::StepOutcome::Advanced { height: 8 })
+        );
+
+        let (post_lock_p95, post_lock_max) = p95_and_max(&mut postfix_lock_waits);
+        let (post_info_p95, post_info_max) = p95_and_max(&mut postfix_info_waits);
+        eprintln!(
+            "baseline lock wait={baseline_wait:?} | postfix lock p95={post_lock_p95:?} max={post_lock_max:?} | postfix blockchain_info p95={post_info_p95:?} max={post_info_max:?}"
+        );
+        assert!(baseline_wait >= std::time::Duration::from_millis(20));
+        assert!(post_lock_p95 * 10 < baseline_wait);
+        assert!(post_lock_max * 10 < baseline_wait);
+        assert!(post_info_max < std::time::Duration::from_millis(5));
     }
 
     fn mine_chain_blocks(
