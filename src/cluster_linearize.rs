@@ -2314,6 +2314,11 @@ mod tests {
         assert_eq!(runs, 46 * 8 * 3);
         support::cluster_linearize(&[]);
         support::cluster_linearize(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0]);
+        let mut repeat_merge = vec![0x34, 0, 0, 0, 0, 0, 0, 0];
+        repeat_merge.extend([0x7d; 44]);
+        repeat_merge.extend([8, 8, 4, 8, 8, 8, 8, 8, 8, 8, 0x0c]);
+        repeat_merge.extend([8; 10]);
+        support::cluster_linearize(&repeat_merge);
     }
 
     #[cfg(fuzzing)]
