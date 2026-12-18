@@ -1052,39 +1052,11 @@ fn owner_loop(
                         crate::index::IndexErrorKind::NoStore,
                     ))
                 } else {
-                    let mut commits = Vec::new();
-                    let mut err = None;
-                    for consumer in index_consumers.iter_mut() {
-                        match crate::index::step_consumer_on_inner(
-                            &mut inner,
-                            consumer.as_mut(),
-                            batch_max,
-                        ) {
-                            Ok(crate::index::StepOutcome::Idle) => {}
-                            Ok(crate::index::StepOutcome::Advanced { height }) => {
-                                commits.push(crate::index::IndexProgress {
-                                    name: consumer.name(),
-                                    height,
-                                    rewound: false,
-                                });
-                            }
-                            Ok(crate::index::StepOutcome::Rewound { height }) => {
-                                commits.push(crate::index::IndexProgress {
-                                    name: consumer.name(),
-                                    height,
-                                    rewound: true,
-                                });
-                            }
-                            Err(error) => {
-                                err = Some(error);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(error) => Err(error),
-                        None => Ok(commits),
-                    }
+                    crate::index::step_consumers_on_inner(
+                        &mut inner,
+                        &mut index_consumers,
+                        batch_max,
+                    )
                 };
                 let _ = reply.send(result);
             }

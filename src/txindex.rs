@@ -340,20 +340,26 @@ pub(crate) fn decode_txpos_chunk(bytes: &[u8]) -> Result<Vec<TxPos>, TxposCodecE
     Ok(entries)
 }
 
-pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)>> {
+pub(crate) fn decode_header_and_tx_spans(
+    raw_block: &[u8],
+) -> Option<(crate::block::BlockHeader, Vec<(u32, u32)>)> {
     if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
         return None;
     }
     let mut input = raw_block;
-    let _header = crate::block::BlockHeader::decode(&mut input).ok()?;
+    let header = crate::block::BlockHeader::decode(&mut input).ok()?;
     let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
     if tx_count == 0 {
         return None;
     }
-    let mut spans = Vec::with_capacity(tx_count.min(16));
+    let cap = tx_count.min(
+        input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
+    );
+    let mut spans = Vec::with_capacity(cap);
     for _ in 0..tx_count {
         let start = raw_block.len() - input.len();
-        let _tx = crate::transaction::Transaction::decode(&mut input).ok()?;
+        let _tx: crate::transaction::Transaction =
+            crate::transaction::read_item(&mut input).ok()?;
         let end = raw_block.len() - input.len();
         let offset = u32::try_from(start).ok()?;
         let len = u32::try_from(end.checked_sub(start)?).ok()?;
@@ -371,7 +377,68 @@ pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)
         return None;
     }
     assert_eq!(spans.len(), tx_count);
-    Some(spans)
+    Some((header, spans))
+}
+
+pub(crate) fn decode_block_with_tx_spans(
+    raw_block: &[u8],
+) -> Option<(crate::block::Block, Vec<(u32, u32)>)> {
+    if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
+        return None;
+    }
+    let mut input = raw_block;
+    let header = crate::block::BlockHeader::decode(&mut input).ok()?;
+    let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
+    let rest_count = tx_count.checked_sub(1)?;
+    let cap = tx_count.min(
+        input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
+    );
+    let mut spans = Vec::with_capacity(cap);
+    let first_start = raw_block.len() - input.len();
+    let first: crate::transaction::Transaction = crate::transaction::read_item(&mut input).ok()?;
+    let first_end = raw_block.len() - input.len();
+    let first_offset = u32::try_from(first_start).ok()?;
+    let first_len = u32::try_from(first_end.checked_sub(first_start)?).ok()?;
+    assert!(
+        TxPos {
+            block_height: 0,
+            offset: first_offset,
+            len: first_len,
+        }
+        .is_valid()
+    );
+    spans.push((first_offset, first_len));
+    let mut rest = Vec::with_capacity(cap.saturating_sub(1));
+    for _ in 0..rest_count {
+        let start = raw_block.len() - input.len();
+        let tx: crate::transaction::Transaction = crate::transaction::read_item(&mut input).ok()?;
+        let end = raw_block.len() - input.len();
+        let offset = u32::try_from(start).ok()?;
+        let len = u32::try_from(end.checked_sub(start)?).ok()?;
+        assert!(
+            TxPos {
+                block_height: 0,
+                offset,
+                len,
+            }
+            .is_valid()
+        );
+        spans.push((offset, len));
+        rest.push(tx);
+    }
+    if !input.is_empty() {
+        return None;
+    }
+    assert_eq!(spans.len(), tx_count);
+    let block = crate::block::Block {
+        header,
+        transactions: Some(crate::block::Transactions { first, rest }),
+    };
+    Some((block, spans))
+}
+
+pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)>> {
+    decode_header_and_tx_spans(raw_block).map(|(_, spans)| spans)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2019,6 +2086,44 @@ mod tests {
         bad.push(0);
         assert_eq!(tx_spans_from_raw_block(&bad), None);
         assert_eq!(tx_spans_from_raw_block(&genesis[..80]), None);
+    }
+
+    #[test]
+    fn decode_block_with_tx_spans_matches_block_decode_and_spans() {
+        let genesis = crate::chainparams::Network::Regtest.genesis_block_bytes();
+        let expected_block = crate::block::Block::decode_exact(&genesis).unwrap();
+        let expected_spans = tx_spans_from_raw_block(&genesis).unwrap();
+        let (decoded_block, spans) = decode_block_with_tx_spans(&genesis).unwrap();
+        assert_eq!(decoded_block, expected_block);
+        assert_eq!(spans, expected_spans);
+        let (header, header_spans) = decode_header_and_tx_spans(&genesis).unwrap();
+        assert_eq!(header, expected_block.header);
+        assert_eq!(header_spans, expected_spans);
+
+        let (offset, len) = expected_spans[0];
+        let tx_bytes = &genesis[u32_to_usize(offset)..u32_to_usize(offset + len)];
+        let mut two_tx_block = genesis[..80].to_vec();
+        two_tx_block.push(2);
+        two_tx_block.extend_from_slice(tx_bytes);
+        two_tx_block.extend_from_slice(tx_bytes);
+        let expected_two_block = crate::block::Block::decode_exact(&two_tx_block).unwrap();
+        let (decoded_two_block, two_spans) = decode_block_with_tx_spans(&two_tx_block).unwrap();
+        assert_eq!(decoded_two_block, expected_two_block);
+        assert_eq!(two_spans, vec![(81, len), (81 + len, len)]);
+
+        let mut empty_tx_block = genesis[..80].to_vec();
+        empty_tx_block.push(0);
+        assert_eq!(decode_block_with_tx_spans(&empty_tx_block), None);
+        assert_eq!(decode_header_and_tx_spans(&empty_tx_block), None);
+
+        let mut trailing = genesis.clone();
+        trailing.push(0);
+        assert_eq!(decode_block_with_tx_spans(&trailing), None);
+        assert_eq!(decode_block_with_tx_spans(&genesis[..80]), None);
+
+        let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
+        assert_eq!(decode_block_with_tx_spans(&oversized), None);
+        assert_eq!(decode_header_and_tx_spans(&oversized), None);
     }
 
     #[test]

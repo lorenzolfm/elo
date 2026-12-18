@@ -7935,17 +7935,21 @@ impl HeaderStore {
         Ok((meta, raw_block, raw_undo))
     }
 
-    pub(crate) fn read_block_and_undo_with_meta(
-        &self,
-        meta: &BlockMeta,
-    ) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
-        let raw_block = read_payload_verified(
+    pub(crate) fn read_block_with_meta(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
+        read_payload_verified(
             self.storage.as_ref(),
             FileId::BlockSegment(meta.blk_segment),
             meta.blk_sector,
             meta.blk_len,
             meta.blk_digest,
-        )?;
+        )
+    }
+
+    pub(crate) fn read_block_and_undo_with_meta(
+        &self,
+        meta: &BlockMeta,
+    ) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
+        let raw_block = self.read_block_with_meta(meta)?;
         let raw_undo = read_payload_verified(
             self.storage.as_ref(),
             FileId::UndoSegment(meta.undo_segment),
@@ -8263,15 +8267,18 @@ impl HeaderStore {
                 u32::try_from(record.raw_filter.len()).expect("raw filter length fits in u32");
             assert!(filter_len >= FILTER_RAW_SIZE_MIN);
             assert!((filter_len as usize) <= FILTER_RAW_SIZE_MAX);
-            assert_eq!(
+            debug_assert_eq!(
                 *bitcoin_hashes::sha256d::Hash::hash(record.raw_filter).as_byte_array(),
                 record.filter_hash
             );
-            let expected_header = crate::blockfilter::filter_header(
-                bitcoin_hashes::sha256d::Hash::from_byte_array(record.filter_hash),
-                bitcoin_hashes::sha256d::Hash::from_byte_array(prev_filter_header),
+            debug_assert_eq!(
+                *crate::blockfilter::filter_header(
+                    bitcoin_hashes::sha256d::Hash::from_byte_array(record.filter_hash),
+                    bitcoin_hashes::sha256d::Hash::from_byte_array(prev_filter_header),
+                )
+                .as_byte_array(),
+                record.filter_header
             );
-            assert_eq!(*expected_header.as_byte_array(), record.filter_header);
 
             let filter_sector_count = sectors_for_bytes(filter_len);
             let padded_len = (filter_sector_count as usize) * SECTOR_SIZE;
