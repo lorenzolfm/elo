@@ -1881,7 +1881,6 @@ impl ChainView {
         Some(f(&guard))
     }
 
-    #[cfg(test)]
     pub(crate) fn with_store_mut<R>(
         &self,
         f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
@@ -2520,6 +2519,16 @@ impl ChainInner {
         }
     }
 
+    pub(crate) fn with_store_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        match &self.store {
+            StoreState::Persistent(store) => Some(f(&mut lock_header_store(store))),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        }
+    }
+
     fn notify_change(&mut self) {
         self.change_generation = self.change_generation.wrapping_add(1);
         for waker in self.change_wakers.drain(..) {
@@ -2608,7 +2617,7 @@ impl ChainInner {
         if meta.block_hash != *expected_hash.as_byte_array() {
             return Ok(None);
         }
-        let bytes = match store.read_filter_payload(&meta) {
+        let bytes = match store.read_filter_payload_at(height, &meta) {
             Ok(bytes) => bytes,
             Err(crate::storage::ReadBlockError::Io(error)) => {
                 return Err(crate::index::IndexError::new(
@@ -4127,6 +4136,10 @@ impl ChainInner {
         self.maybe_compact()?;
         if let StoreState::Persistent(store) = &self.store {
             let mut store = lock_header_store(store);
+            store.flush_filters()?;
+            assert!(store.filter_buffer_is_empty());
+            store.flush_txpos()?;
+            assert!(store.txpos_buffer_is_empty());
             store.flush_txid()?;
             assert!(store.txid_buffer_is_empty());
         }

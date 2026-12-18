@@ -1622,12 +1622,49 @@ impl IndexRunner {
                         let Some((name, outcome)) = Self::await_in_flight(state).await else {
                             unreachable!("just-spawned index batch missing");
                         };
+                        if let Ok(StepOutcome::Advanced { height }) = outcome
+                            && let Some(result) = chain.with_store_mut(
+                                |store| -> Result<(), crate::storage::StorageError> {
+                                    if height == store.staged_blocks_height() {
+                                        match name {
+                                            IndexName::BlockFilter => {
+                                                store.flush_filters()?;
+                                                assert!(store.filter_buffer_is_empty());
+                                            }
+                                            IndexName::Txpos => {
+                                                store.flush_txpos()?;
+                                                assert!(store.txpos_buffer_is_empty());
+                                            }
+                                            IndexName::Txid => {}
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        {
+                            result.map_err(|error| {
+                                RunError::Index(IndexError::new(IndexErrorKind::Storage(error)))
+                            })?;
+                        }
                         if Self::emit_outcome(name, outcome, &mut on_commit)? {
                             any_work = true;
                             yield_now().await;
                         }
                     }
                     if !any_work {
+                        if let Some(result) = chain.with_store_mut(
+                            |store| -> Result<(), crate::storage::StorageError> {
+                                store.flush_filters()?;
+                                assert!(store.filter_buffer_is_empty());
+                                store.flush_txpos()?;
+                                assert!(store.txpos_buffer_is_empty());
+                                Ok(())
+                            },
+                        ) {
+                            result.map_err(|error| {
+                                RunError::Index(IndexError::new(IndexErrorKind::Storage(error)))
+                            })?;
+                        }
                         chain.wait_change(generation).await;
                     }
                 }
@@ -2193,9 +2230,10 @@ mod tests {
             Ok(super::StepOutcome::Advanced { height: 49 })
         );
         assert_eq!(chain.filter_height(), Some(49));
+        chain.flush().unwrap();
 
         let lagged_disk = shared.disk().reboot();
-        let (restarted_chain, restarted_shared) = open_sim_chain(lagged_disk);
+        let (mut restarted_chain, restarted_shared) = open_sim_chain(lagged_disk);
         assert_eq!(restarted_chain.connected_height(), 105);
         assert_eq!(restarted_chain.filter_height(), Some(49));
 
@@ -2213,6 +2251,7 @@ mod tests {
             super::step_consumer(&restarted_view, &mut restarted_consumer, 64),
             Ok(super::StepOutcome::Idle)
         );
+        restarted_chain.flush().unwrap();
         let ops = restarted_shared.disk().ops().to_vec();
         assert!(!ops.is_empty());
 
@@ -2476,6 +2515,7 @@ mod tests {
             Ok(super::StepOutcome::Advanced { height: 2 })
         );
         assert_eq!(chain.filter_height(), Some(2));
+        chain.flush().unwrap();
 
         shared
             .disk()
@@ -2700,6 +2740,7 @@ mod tests {
         let rest_refs: Vec<_> = rest.iter().collect();
         chain.connect_blocks(first, &rest_refs).unwrap();
         assert_eq!(chain.filter_height(), None);
+        chain.flush().unwrap();
 
         let stale_meta = view
             .with_store(|store| store.filter_meta(32).unwrap())
@@ -2741,6 +2782,7 @@ mod tests {
             Ok(super::StepOutcome::Advanced { height: 36 })
         );
         assert_eq!(chain.filter_height(), Some(36));
+        chain.flush().unwrap();
 
         let mut bad_meta_disk = shared.disk().reboot();
         let (bad_meta_chain, bad_meta_shared) = open_sim_chain(bad_meta_disk.clone());
@@ -2790,6 +2832,7 @@ mod tests {
             super::step_consumer(&view, &mut consumer, 64),
             Ok(super::StepOutcome::Advanced { height: 35 })
         );
+        chain.flush().unwrap();
 
         let mut fork_prev = blocks[9].header;
         let mut fork_blocks = Vec::new();
@@ -4502,6 +4545,7 @@ mod tests {
         let mut txpos = view.with_store(super::TxposConsumer::open).unwrap();
         let mut txid = view.with_store(super::TxidConsumer::open).unwrap();
         while super::step_consumer(&view, &mut txpos, 64).unwrap() != super::StepOutcome::Idle {}
+        chain.flush().unwrap();
 
         shared.disk().clear_trace();
         while super::step_consumer(&view, &mut txid, 64).unwrap() != super::StepOutcome::Idle {}
@@ -4740,6 +4784,231 @@ mod tests {
                 .unwrap()
                 .block_height(),
             110
+        );
+    }
+
+    #[test]
+    fn filter_and_txpos_write_buffer_read_through_reorg_shutdown_crash_and_runner_flush() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, shared) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+
+        let cb1 = make_coinbase(
+            1,
+            10,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let cb1_txid = cb1.txid();
+        let block1 = mine_block(network.genesis(), cb1, Vec::new());
+        let mut prev = block1.header;
+        let mut blocks = vec![block1];
+        for height in 2..=101 {
+            let cb = make_coinbase(
+                height,
+                10 + height as u32,
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x52],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+        let spend_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: cb1_txid,
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 4_999_990_000,
+                script_pubkey: vec![0x53],
+            }],
+            0,
+        )
+        .unwrap();
+        let cb102 = make_coinbase(
+            102,
+            200,
+            vec![crate::transaction::TxOut {
+                value: 5_000_010_000,
+                script_pubkey: vec![0x54],
+            }],
+        );
+        let block102 = mine_block(prev, cb102, vec![spend_tx.clone()]);
+        prev = block102.header;
+        blocks.push(block102);
+        for height in 103..=200 {
+            let subsidy = if height >= 150 {
+                2_500_000_000
+            } else {
+                5_000_000_000
+            };
+            let cb = make_coinbase(
+                height,
+                200 + height as u32,
+                vec![crate::transaction::TxOut {
+                    value: subsidy,
+                    script_pubkey: vec![0x55],
+                }],
+            );
+            let block = mine_block(prev, cb, Vec::new());
+            prev = block.header;
+            blocks.push(block);
+        }
+
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+        let view = chain.view();
+        let mut filter = view.with_store(super::BlockFilterConsumer::open).unwrap();
+        let mut txpos = view.with_store(super::TxposConsumer::open).unwrap();
+        let mut txid = view.with_store(super::TxidConsumer::open).unwrap();
+
+        shared.disk().clear_trace();
+        let mut filter_steps = 0usize;
+        while super::step_consumer(&view, &mut filter, 64).unwrap() != super::StepOutcome::Idle {
+            filter_steps += 1;
+        }
+        let mut txpos_steps = 0usize;
+        while super::step_consumer(&view, &mut txpos, 64).unwrap() != super::StepOutcome::Idle {
+            txpos_steps += 1;
+        }
+        while super::step_consumer(&view, &mut txid, 64).unwrap() != super::StepOutcome::Idle {}
+        assert!(filter_steps >= 4);
+        assert!(txpos_steps >= 4);
+
+        let sync_count_before_flush = shared
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| matches!(op, crate::storage::test_support::RecordedOp::Sync { .. }))
+            .count();
+        assert_eq!(sync_count_before_flush, 0);
+
+        assert_eq!(chain.filter_height(), Some(200));
+        assert_eq!(chain.txpos_height(), Some(200));
+        assert_eq!(chain.txid_height(), Some(200));
+
+        let filter_102 = chain.read_block_filter(102).unwrap().unwrap();
+        let expected_102 = blocks[101].header.hash();
+        assert_eq!(filter_102.block_hash, expected_102);
+        assert!(!filter_102.bytes().is_empty());
+
+        let stored_spend = chain
+            .read_transaction_by_txid(*spend_tx.txid().as_byte_array())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_spend.block_height(), 102);
+        assert_eq!(stored_spend.bytes(), encode_tx_bytes(&spend_tx).as_slice());
+
+        let (crashed_chain, crashed_shared) = open_sim_chain(shared.disk().reboot());
+        assert_eq!(crashed_chain.connected_height(), 200);
+        assert_eq!(crashed_chain.filter_height(), None);
+        assert_eq!(crashed_chain.txpos_height(), None);
+        assert_eq!(crashed_chain.txid_height(), None);
+        assert_eq!(crashed_chain.read_block_filter(102), Ok(None));
+        assert_eq!(
+            crashed_chain.read_transaction_by_txid(*spend_tx.txid().as_byte_array()),
+            Ok(None)
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut runner = super::IndexRunner::open(
+                crashed_chain.view(),
+                super::IndexConfig {
+                    blockfilterindex: true,
+                    txindex: true,
+                },
+            )
+            .unwrap();
+            crashed_shared.disk().clear_trace();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                runner.run(|_| Ok(())),
+            )
+            .await;
+        });
+
+        assert_eq!(crashed_chain.filter_height(), Some(200));
+        assert_eq!(crashed_chain.txpos_height(), Some(200));
+        assert_eq!(crashed_chain.txid_height(), Some(200));
+        let (filter_empty, txpos_empty) = crashed_chain
+            .view()
+            .with_store(|store| {
+                (
+                    store.filter_buffer_is_empty(),
+                    store.txpos_buffer_is_empty(),
+                )
+            })
+            .unwrap();
+        assert!(filter_empty);
+        assert!(txpos_empty);
+
+        let runner_syncs = crashed_shared
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| matches!(op, crate::storage::test_support::RecordedOp::Sync { .. }))
+            .count();
+        assert!(runner_syncs > 0);
+        assert!(runner_syncs <= 10);
+
+        let (reopened_after_runner, _) = open_sim_chain(crashed_shared.disk().reboot());
+        assert_eq!(reopened_after_runner.filter_height(), Some(200));
+        assert_eq!(reopened_after_runner.txpos_height(), Some(200));
+        assert_eq!(
+            reopened_after_runner
+                .read_block_filter(102)
+                .unwrap()
+                .unwrap()
+                .bytes(),
+            filter_102.bytes()
+        );
+
+        chain.flush().unwrap();
+        let (f_empty, tp_empty, ti_empty) = view
+            .with_store(|store| {
+                (
+                    store.filter_buffer_is_empty(),
+                    store.txpos_buffer_is_empty(),
+                    store.txid_buffer_is_empty(),
+                )
+            })
+            .unwrap();
+        assert!(f_empty);
+        assert!(tp_empty);
+        assert!(ti_empty);
+
+        let (reopened_after_flush, _) = open_sim_chain(shared.disk().reboot());
+        assert_eq!(reopened_after_flush.filter_height(), Some(200));
+        assert_eq!(reopened_after_flush.txpos_height(), Some(200));
+        assert_eq!(reopened_after_flush.txid_height(), Some(200));
+        assert_eq!(
+            reopened_after_flush
+                .read_block_filter(102)
+                .unwrap()
+                .unwrap()
+                .bytes(),
+            filter_102.bytes()
+        );
+        assert_eq!(
+            reopened_after_flush
+                .read_transaction_by_txid(*spend_tx.txid().as_byte_array())
+                .unwrap()
+                .unwrap()
+                .bytes(),
+            encode_tx_bytes(&spend_tx).as_slice()
         );
     }
 }

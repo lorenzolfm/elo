@@ -1096,6 +1096,26 @@ fn owner_loop(
                             }
                         }
                     }
+                    if err.is_none() {
+                        let connected_count = inner.connected_height() + 1;
+                        if let Some(Err(error)) = inner.with_store_mut(
+                            |store| -> Result<(), crate::storage::StorageError> {
+                                if commits.is_empty() || store.filter_count() == connected_count {
+                                    store.flush_filters()?;
+                                    assert!(store.filter_buffer_is_empty());
+                                }
+                                if commits.is_empty() || store.txpos_count() == connected_count {
+                                    store.flush_txpos()?;
+                                    assert!(store.txpos_buffer_is_empty());
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            err = Some(crate::index::IndexError::new(
+                                crate::index::IndexErrorKind::Storage(error),
+                            ));
+                        }
+                    }
                     match err {
                         Some(error) => Err(error),
                         None => Ok(commits),

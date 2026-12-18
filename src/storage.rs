@@ -4945,12 +4945,381 @@ impl SealedSegmentBytes {
     }
 }
 
+pub(crate) const FILTER_WRITE_BUFFER_BYTES_DEFAULT: usize = 16 * 1024 * 1024;
+pub(crate) const FILTER_WRITE_BUFFER_BLOCKS_DEFAULT: usize = 16_384;
+pub(crate) const TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT: usize = 262_144;
 pub(crate) const TXID_WRITE_BUFFER_KEYS_DEFAULT: usize = 262_144;
 
 const _: () = {
+    assert!(FILTER_WRITE_BUFFER_BYTES_DEFAULT >= 1);
+    assert!(FILTER_WRITE_BUFFER_BYTES_DEFAULT <= 64 * 1024 * 1024);
+    assert!(FILTER_WRITE_BUFFER_BLOCKS_DEFAULT >= 1);
+    assert!((FILTER_WRITE_BUFFER_BLOCKS_DEFAULT as u64) <= HEADER_COUNT_MAX);
+    assert!(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT >= 1);
+    assert!(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
     assert!(TXID_WRITE_BUFFER_KEYS_DEFAULT >= 1);
     assert!(TXID_WRITE_BUFFER_KEYS_DEFAULT <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
 };
+
+mod filter_buffer {
+    use super::{
+        FILTER_RAW_SIZE_MAX, FILTER_RAW_SIZE_MIN, FILTER_WRITE_BUFFER_BLOCKS_DEFAULT,
+        FILTER_WRITE_BUFFER_BYTES_DEFAULT, FilterMeta, HEADER_COUNT_MAX,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct FilterWriteBufferBudget {
+        bytes: std::num::NonZeroUsize,
+        blocks: std::num::NonZeroUsize,
+    }
+
+    impl FilterWriteBufferBudget {
+        pub(super) const DEFAULT: FilterWriteBufferBudget = FilterWriteBufferBudget {
+            bytes: std::num::NonZeroUsize::new(FILTER_WRITE_BUFFER_BYTES_DEFAULT)
+                .expect("default filter write buffer byte budget is nonzero"),
+            blocks: std::num::NonZeroUsize::new(FILTER_WRITE_BUFFER_BLOCKS_DEFAULT)
+                .expect("default filter write buffer block budget is nonzero"),
+        };
+
+        #[cfg(test)]
+        pub(super) fn new(bytes: usize, blocks: usize) -> FilterWriteBufferBudget {
+            assert!(bytes >= 1);
+            assert!(bytes <= 64 * 1024 * 1024);
+            assert!(blocks >= 1);
+            assert!((blocks as u64) <= HEADER_COUNT_MAX);
+            FilterWriteBufferBudget {
+                bytes: std::num::NonZeroUsize::new(bytes)
+                    .expect("validated filter write buffer byte budget is nonzero"),
+                blocks: std::num::NonZeroUsize::new(blocks)
+                    .expect("validated filter write buffer block budget is nonzero"),
+            }
+        }
+
+        pub(super) fn bytes(self) -> usize {
+            let value = self.bytes.get();
+            assert!(value <= 64 * 1024 * 1024);
+            value
+        }
+
+        pub(super) fn blocks(self) -> usize {
+            let value = self.blocks.get();
+            assert!((value as u64) <= HEADER_COUNT_MAX);
+            value
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct BufferedFilter {
+        pub(super) block_hash: [u8; 32],
+        pub(super) filter_hash: [u8; 32],
+        pub(super) filter_header: [u8; 32],
+        pub(super) raw_filter: Vec<u8>,
+    }
+
+    impl BufferedFilter {
+        pub(super) fn as_meta(&self) -> FilterMeta {
+            let filter_len = u32::try_from(self.raw_filter.len())
+                .expect("buffered raw filter length fits in u32");
+            assert!(filter_len >= FILTER_RAW_SIZE_MIN);
+            assert!((filter_len as usize) <= FILTER_RAW_SIZE_MAX);
+            FilterMeta {
+                filter_segment: 0,
+                filter_sector: 0,
+                filter_len,
+                block_hash: self.block_hash,
+                filter_hash: self.filter_hash,
+                filter_header: self.filter_header,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct FilterWriteBuffer {
+        entries: Vec<BufferedFilter>,
+        raw_bytes: usize,
+        budget: FilterWriteBufferBudget,
+    }
+
+    impl Default for FilterWriteBuffer {
+        fn default() -> FilterWriteBuffer {
+            FilterWriteBuffer {
+                entries: Vec::new(),
+                raw_bytes: 0,
+                budget: FilterWriteBufferBudget::DEFAULT,
+            }
+        }
+    }
+
+    impl FilterWriteBuffer {
+        #[cfg_attr(false, mutants::skip)]
+        pub(super) fn assert_invariants(&self) {
+            let _ = self.budget.bytes();
+            let _ = self.budget.blocks();
+            let computed_bytes = self
+                .entries
+                .iter()
+                .map(|entry| entry.raw_filter.len())
+                .fold(0usize, usize::saturating_add);
+            assert_eq!(self.raw_bytes, computed_bytes);
+            assert_eq!(self.entries.is_empty(), self.raw_bytes == 0);
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            assert_eq!(self.entries.is_empty(), self.raw_bytes == 0);
+            self.entries.is_empty()
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        pub(super) fn raw_bytes(&self) -> usize {
+            self.raw_bytes
+        }
+
+        pub(super) fn bytes_budget(&self) -> usize {
+            self.budget.bytes()
+        }
+
+        pub(super) fn blocks_budget(&self) -> usize {
+            self.budget.blocks()
+        }
+
+        pub(super) fn is_at_or_over_budget(&self) -> bool {
+            self.raw_bytes >= self.budget.bytes() || self.entries.len() >= self.budget.blocks()
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_budget(&mut self, budget: FilterWriteBufferBudget) {
+            self.budget = budget;
+        }
+
+        pub(super) fn last(&self) -> Option<&BufferedFilter> {
+            self.entries.last()
+        }
+
+        pub(super) fn entry(&self, index: usize) -> &BufferedFilter {
+            assert!(index < self.entries.len());
+            &self.entries[index]
+        }
+
+        pub(super) fn entries(&self) -> &[BufferedFilter] {
+            &self.entries
+        }
+
+        pub(super) fn reserve(&mut self, additional: usize) {
+            self.entries.reserve(additional);
+        }
+
+        pub(super) fn push(&mut self, entry: BufferedFilter) {
+            let len = entry.raw_filter.len();
+            assert!(len >= FILTER_RAW_SIZE_MIN as usize);
+            assert!(len <= FILTER_RAW_SIZE_MAX);
+            self.raw_bytes = self
+                .raw_bytes
+                .checked_add(len)
+                .expect("buffered filter byte count fits in usize");
+            self.entries.push(entry);
+        }
+
+        pub(super) fn truncate_to(&mut self, keep_len: usize) {
+            self.assert_invariants();
+            assert!(keep_len <= self.entries.len());
+            if keep_len == self.entries.len() {
+                return;
+            }
+            if keep_len == 0 {
+                self.clear();
+                return;
+            }
+            let dropped_bytes: usize = self.entries[keep_len..]
+                .iter()
+                .map(|entry| entry.raw_filter.len())
+                .sum();
+            self.entries.truncate(keep_len);
+            self.raw_bytes = self
+                .raw_bytes
+                .checked_sub(dropped_bytes)
+                .expect("buffered filter byte count stays non-negative");
+            self.assert_invariants();
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.entries = Vec::new();
+            self.raw_bytes = 0;
+            assert!(self.is_empty());
+        }
+    }
+}
+
+mod txpos_buffer {
+    use super::{TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT, TxIndexHeightMeta};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct TxposWriteBufferBudget(std::num::NonZeroUsize);
+
+    impl TxposWriteBufferBudget {
+        pub(super) const DEFAULT: TxposWriteBufferBudget = TxposWriteBufferBudget(
+            std::num::NonZeroUsize::new(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT)
+                .expect("default txpos write buffer budget is nonzero"),
+        );
+
+        #[cfg(test)]
+        pub(super) fn new(entries: usize) -> TxposWriteBufferBudget {
+            assert!(entries >= 1);
+            assert!(entries <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
+            let budget = std::num::NonZeroUsize::new(entries)
+                .expect("validated txpos write buffer budget is nonzero");
+            TxposWriteBufferBudget(budget)
+        }
+
+        pub(super) fn get(self) -> usize {
+            let value = self.0.get();
+            assert!(value <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
+            value
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(super) struct TxposWriteBuffer {
+        metas: Vec<TxIndexHeightMeta>,
+        positions: Vec<crate::txindex::TxPos>,
+        entries_budget: TxposWriteBufferBudget,
+    }
+
+    impl Default for TxposWriteBuffer {
+        fn default() -> TxposWriteBuffer {
+            TxposWriteBuffer {
+                metas: Vec::new(),
+                positions: Vec::new(),
+                entries_budget: TxposWriteBufferBudget::DEFAULT,
+            }
+        }
+    }
+
+    impl TxposWriteBuffer {
+        #[cfg_attr(false, mutants::skip)]
+        pub(super) fn assert_invariants(&self, persisted_tx_count: u64) {
+            assert_eq!(self.metas.is_empty(), self.positions.is_empty());
+            assert!(self.metas.len() <= self.positions.len());
+            let _ = self.entries_budget.get();
+            if let Some(last) = self.metas.last() {
+                assert!(last.end_tx_num > persisted_tx_count);
+                assert!(last.end_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
+                assert_eq!(
+                    last.end_tx_num - persisted_tx_count,
+                    u64::try_from(self.positions.len())
+                        .expect("buffered txpos entry count fits in u64")
+                );
+            }
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            assert_eq!(self.metas.is_empty(), self.positions.is_empty());
+            self.metas.is_empty()
+        }
+
+        pub(super) fn metas_len(&self) -> usize {
+            self.metas.len()
+        }
+
+        pub(super) fn positions_len(&self) -> usize {
+            self.positions.len()
+        }
+
+        pub(super) fn entries_budget(&self) -> usize {
+            self.entries_budget.get()
+        }
+
+        pub(super) fn is_at_or_over_budget(&self) -> bool {
+            self.positions.len() >= self.entries_budget.get()
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_entries_budget(&mut self, budget: TxposWriteBufferBudget) {
+            self.entries_budget = budget;
+        }
+
+        pub(super) fn last_meta(&self) -> Option<TxIndexHeightMeta> {
+            assert_eq!(self.metas.is_empty(), self.positions.is_empty());
+            self.metas.last().copied()
+        }
+
+        pub(super) fn meta(&self, index: usize) -> TxIndexHeightMeta {
+            assert!(index < self.metas.len());
+            self.metas[index]
+        }
+
+        pub(super) fn metas(&self) -> &[TxIndexHeightMeta] {
+            &self.metas
+        }
+
+        pub(super) fn position(&self, index: usize) -> crate::txindex::TxPos {
+            assert!(index < self.positions.len());
+            self.positions[index]
+        }
+
+        pub(super) fn positions(&self) -> &[crate::txindex::TxPos] {
+            &self.positions
+        }
+
+        pub(super) fn reserve_metas(&mut self, additional: usize) {
+            self.metas.reserve(additional);
+        }
+
+        pub(super) fn push_block(
+            &mut self,
+            block_hash: [u8; 32],
+            positions: &[crate::txindex::TxPos],
+            expected_height: u64,
+            start_tx_num: u64,
+        ) -> u64 {
+            assert!(!positions.is_empty());
+            self.positions.reserve(positions.len());
+            let mut tx_count = start_tx_num;
+            for &pos in positions {
+                assert!(pos.is_valid());
+                assert_eq!(u64::from(pos.block_height), expected_height);
+                self.positions.push(pos);
+                tx_count = tx_count.checked_add(1).expect("txpos tx count fits in u64");
+                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+            }
+            self.metas.push(TxIndexHeightMeta {
+                block_hash,
+                end_tx_num: tx_count,
+            });
+            tx_count
+        }
+
+        pub(super) fn truncate_to(&mut self, keep_metas: usize, persisted_tx_count: u64) {
+            self.assert_invariants(persisted_tx_count);
+            assert!(keep_metas <= self.metas.len());
+            if keep_metas == self.metas.len() {
+                return;
+            }
+            if keep_metas == 0 {
+                self.clear();
+                return;
+            }
+            let old_positions_len = self.positions.len();
+            self.metas.truncate(keep_metas);
+            let keep_end_tx_num = self.metas[keep_metas - 1].end_tx_num;
+            assert!(keep_end_tx_num > persisted_tx_count);
+            let keep_positions = usize::try_from(keep_end_tx_num - persisted_tx_count)
+                .expect("kept buffered txpos entry count fits in usize");
+            assert!(keep_positions < old_positions_len);
+            self.positions.truncate(keep_positions);
+            assert_eq!(self.positions.len(), keep_positions);
+            self.assert_invariants(persisted_tx_count);
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.metas = Vec::new();
+            self.positions = Vec::new();
+            assert!(self.is_empty());
+        }
+    }
+}
 
 mod txid_buffer {
     use super::{ReadBlockError, TXID_WRITE_BUFFER_KEYS_DEFAULT, TxIndexHeightMeta};
@@ -5134,7 +5503,9 @@ mod txid_buffer {
     }
 }
 
+use filter_buffer::{BufferedFilter, FilterWriteBuffer};
 use txid_buffer::TxidWriteBuffer;
+use txpos_buffer::TxposWriteBuffer;
 
 #[derive(Debug)]
 pub(crate) struct HeaderStore {
@@ -5152,6 +5523,7 @@ pub(crate) struct HeaderStore {
     filters: FilterCursor,
     filter_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     filter_meta_tail: Vec<FilterMeta>,
+    filter_buffer: FilterWriteBuffer,
     utxo: UtxoCheckpoint,
     txpos: TxposCursor,
     txpos_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
@@ -5160,6 +5532,7 @@ pub(crate) struct HeaderStore {
     txpos_dir_tail: Vec<TxposDirEntry>,
     txpos_data_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     txpos_data_tail: TxposDataTail,
+    txpos_buffer: TxposWriteBuffer,
     txid: TxidCursor,
     txid_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     txid_meta_tail: Vec<TxIndexHeightMeta>,
@@ -5585,6 +5958,7 @@ fn finish_migration_to_v5(
         filters: final_superblock.filters,
         filter_meta_sector_digests,
         filter_meta_tail: final_superblock.filter_meta_tail,
+        filter_buffer: FilterWriteBuffer::default(),
         utxo: final_superblock.utxo,
         txpos: final_superblock.txpos,
         txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
@@ -5593,6 +5967,7 @@ fn finish_migration_to_v5(
         txpos_dir_tail: final_superblock.txpos_dir_tail,
         txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
         txpos_data_tail: final_superblock.txpos_data_tail,
+        txpos_buffer: TxposWriteBuffer::default(),
         txid: final_superblock.txid,
         txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
         txid_meta_tail: final_superblock.txid_meta_tail,
@@ -6244,6 +6619,7 @@ impl HeaderStore {
                 filters: active.filters,
                 filter_meta_sector_digests: verified.filter_meta_sector_digests,
                 filter_meta_tail: active.filter_meta_tail,
+                filter_buffer: FilterWriteBuffer::default(),
                 utxo: active.utxo,
                 txpos: active.txpos,
                 txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
@@ -6252,6 +6628,7 @@ impl HeaderStore {
                 txpos_dir_tail: active.txpos_dir_tail,
                 txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
                 txpos_data_tail: active.txpos_data_tail,
+                txpos_buffer: TxposWriteBuffer::default(),
                 txid: active.txid,
                 txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
                 txid_meta_tail: active.txid_meta_tail,
@@ -6441,6 +6818,7 @@ impl HeaderStore {
             filters: initial.filters,
             filter_meta_sector_digests: verified.filter_meta_sector_digests,
             filter_meta_tail: initial.filter_meta_tail,
+            filter_buffer: FilterWriteBuffer::default(),
             utxo: initial.utxo,
             txpos: initial.txpos,
             txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
@@ -6449,6 +6827,7 @@ impl HeaderStore {
             txpos_dir_tail: initial.txpos_dir_tail,
             txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
             txpos_data_tail: initial.txpos_data_tail,
+            txpos_buffer: TxposWriteBuffer::default(),
             txid: initial.txid,
             txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
             txid_meta_tail: initial.txid_meta_tail,
@@ -8013,12 +8392,48 @@ impl HeaderStore {
         Ok(())
     }
 
-    pub(crate) fn filter_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn set_filter_buffer_budget(&mut self, bytes: usize, blocks: usize) {
+        self.filter_buffer
+            .set_budget(filter_buffer::FilterWriteBufferBudget::new(bytes, blocks));
+    }
+
+    pub(crate) fn filter_buffer_is_empty(&self) -> bool {
+        self.filter_buffer.is_empty()
+    }
+
+    fn persisted_filter_count(&self) -> usize {
         assert!(self.filters.count() <= HEADER_COUNT_MAX);
         usize::try_from(self.filters.count()).expect("filter count fits in usize")
     }
 
+    fn filter_tip_header(&self) -> [u8; 32] {
+        match self.filter_buffer.last() {
+            Some(last) => last.filter_header,
+            None => self.filters.tip_filter_header(),
+        }
+    }
+
+    pub(crate) fn filter_count(&self) -> usize {
+        let persisted = self.persisted_filter_count();
+        let total = persisted
+            .checked_add(self.filter_buffer.len())
+            .expect("filter total count fits in usize");
+        assert!((total as u64) <= HEADER_COUNT_MAX);
+        total
+    }
+
     pub(crate) fn filter_tip(&self) -> Option<FilterTip> {
+        self.filter_buffer.assert_invariants();
+        if let Some(last) = self.filter_buffer.last() {
+            let count = self.filter_count();
+            assert!(count >= 1);
+            return Some(FilterTip {
+                height: count - 1,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
+                filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(last.filter_header),
+            });
+        }
         match self.filters {
             FilterCursor::Empty => None,
             FilterCursor::Populated(cursor) => {
@@ -8039,6 +8454,10 @@ impl HeaderStore {
 
     pub(crate) fn filter_meta(&self, height: usize) -> Result<FilterMeta, ReadBlockError> {
         assert!(height < self.filter_count());
+        let persisted_count = self.persisted_filter_count();
+        if height >= persisted_count {
+            return Ok(self.filter_buffer.entry(height - persisted_count).as_meta());
+        }
         let full_count = self.filter_meta_sector_digests.len() * FILTER_METAS_PER_SECTOR;
         if height >= full_count {
             return Ok(self.filter_meta_tail[height - full_count]);
@@ -8049,7 +8468,20 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
-    pub(crate) fn read_filter_payload(&self, meta: &FilterMeta) -> Result<Vec<u8>, ReadBlockError> {
+    pub(crate) fn read_filter_payload_at(
+        &self,
+        height: usize,
+        meta: &FilterMeta,
+    ) -> Result<Vec<u8>, ReadBlockError> {
+        assert!(height < self.filter_count());
+        let persisted_count = self.persisted_filter_count();
+        if height >= persisted_count {
+            let entry = self.filter_buffer.entry(height - persisted_count);
+            assert_eq!(entry.block_hash, meta.block_hash);
+            assert_eq!(entry.filter_hash, meta.filter_hash);
+            assert_eq!(entry.filter_header, meta.filter_header);
+            return Ok(entry.raw_filter.clone());
+        }
         read_filter_payload_verified(
             self.storage.as_ref(),
             FileId::FilterSegment(meta.filter_segment),
@@ -8065,30 +8497,25 @@ impl HeaderStore {
         height: usize,
     ) -> Result<(FilterMeta, Vec<u8>), ReadBlockError> {
         let meta = self.filter_meta(height)?;
-        let raw_filter = self.read_filter_payload(&meta)?;
+        let raw_filter = self.read_filter_payload_at(height, &meta)?;
         Ok((meta, raw_filter))
     }
 
-    pub(crate) fn append_filters(
-        &mut self,
-        records: &[FilterRecord<'_>],
-    ) -> Result<(), StorageError> {
-        assert!(!records.is_empty());
-        let added = u64::try_from(records.len()).expect("filter batch count fits in u64");
+    pub(crate) fn flush_filters(&mut self) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        self.filter_buffer.assert_invariants();
+        if self.filter_buffer.is_empty() {
+            return Ok(());
+        }
+        let next_sequence = self.sequence.next()?;
+        let added = u64::try_from(self.filter_buffer.len())
+            .expect("buffered filter batch count fits in u64");
         let new_filter_count = self
             .filters
             .count()
             .checked_add(added)
             .expect("filter count fits in u64");
         assert!(new_filter_count <= HEADER_COUNT_MAX);
-        assert!(new_filter_count <= (self.staged_blocks_height() as u64) + 1);
-        if self.filters == FilterCursor::Empty {
-            assert_eq!(
-                records[0].block_hash,
-                *self.network.genesis().hash().as_byte_array()
-            );
-        }
-        let next_sequence = self.sequence.next()?;
 
         let mut filter_segment = self.filters.active_segment();
         let mut filter_sectors_used = self.filters.active_sectors();
@@ -8096,23 +8523,14 @@ impl HeaderStore {
         let mut tip_block_hash = self.filters.tip_block_hash();
 
         let mut touched_segments = Vec::new();
-        let mut appended_metas = Vec::with_capacity(records.len());
+        let mut appended_metas = Vec::with_capacity(self.filter_buffer.len());
         let mut pending_write: Option<(u32, u32, Vec<u8>)> = None;
 
-        for record in records {
-            let filter_len =
-                u32::try_from(record.raw_filter.len()).expect("raw filter length fits in u32");
+        for entry in self.filter_buffer.entries() {
+            let filter_len = u32::try_from(entry.raw_filter.len())
+                .expect("buffered raw filter length fits in u32");
             assert!(filter_len >= FILTER_RAW_SIZE_MIN);
             assert!((filter_len as usize) <= FILTER_RAW_SIZE_MAX);
-            assert_eq!(
-                *bitcoin_hashes::sha256d::Hash::hash(record.raw_filter).as_byte_array(),
-                record.filter_hash
-            );
-            let expected_header = crate::blockfilter::filter_header(
-                bitcoin_hashes::sha256d::Hash::from_byte_array(record.filter_hash),
-                bitcoin_hashes::sha256d::Hash::from_byte_array(prev_filter_header),
-            );
-            assert_eq!(*expected_header.as_byte_array(), record.filter_header);
 
             let filter_sector_count = sectors_for_bytes(filter_len);
             let padded_len = (filter_sector_count as usize) * SECTOR_SIZE;
@@ -8148,7 +8566,7 @@ impl HeaderStore {
                 .len()
                 .checked_add(padded_len)
                 .expect("padded filters fit in one segment");
-            pending_bytes.extend_from_slice(record.raw_filter);
+            pending_bytes.extend_from_slice(&entry.raw_filter);
             pending_bytes.resize(new_len, 0);
             if touched_segments.last() != Some(&filter_segment) {
                 touched_segments.push(filter_segment);
@@ -8159,12 +8577,12 @@ impl HeaderStore {
                 filter_segment,
                 filter_sector: filter_start,
                 filter_len,
-                block_hash: record.block_hash,
-                filter_hash: record.filter_hash,
-                filter_header: record.filter_header,
+                block_hash: entry.block_hash,
+                filter_hash: entry.filter_hash,
+                filter_header: entry.filter_header,
             });
-            prev_filter_header = record.filter_header;
-            tip_block_hash = record.block_hash;
+            prev_filter_header = entry.filter_header;
+            tip_block_hash = entry.block_hash;
         }
 
         if let Some((pending_segment, pending_start, pending_bytes)) = pending_write {
@@ -8215,10 +8633,10 @@ impl HeaderStore {
         let new_meta_tail = combined[new_full_count * FILTER_METAS_PER_SECTOR..].to_vec();
         let new_filters = FilterCursor::Populated(NonEmptyFilterCursor {
             count: std::num::NonZeroU64::new(new_filter_count)
-                .expect("appended filter count is nonzero"),
+                .expect("flushed filter count is nonzero"),
             active_segment: filter_segment,
             active_sectors: std::num::NonZeroU32::new(filter_sectors_used)
-                .expect("appended filter sectors are nonzero"),
+                .expect("flushed filter sectors are nonzero"),
             meta_full_sectors: new_meta_full_sectors,
             meta_last_digest: prev_digest,
             tip_filter_header: prev_filter_header,
@@ -8252,13 +8670,23 @@ impl HeaderStore {
             txid: self.txid.clone(),
             txid_meta_tail: self.txid_meta_tail.clone(),
         };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
 
         self.sequence = next_sequence;
         self.filters = new_filters;
         self.filter_meta_sector_digests
             .extend_from_slice(&new_meta_digests);
         self.filter_meta_tail = new_meta_tail;
+        self.filter_buffer.clear();
+        let expected_count =
+            usize::try_from(new_filter_count).expect("flushed filter count fits in usize");
+        assert!(self.filter_buffer.is_empty());
+        assert_eq!(self.persisted_filter_count(), expected_count);
+        assert_eq!(self.filter_count(), expected_count);
         assert_eq!(
             self.filter_meta_sector_digests.len() as u64,
             self.filters.meta_full_sectors()
@@ -8266,9 +8694,81 @@ impl HeaderStore {
         Ok(())
     }
 
+    pub(crate) fn append_filters(
+        &mut self,
+        records: &[FilterRecord<'_>],
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        self.filter_buffer.assert_invariants();
+        assert!(!records.is_empty());
+        let current_count = self.filter_count() as u64;
+        let added = u64::try_from(records.len()).expect("filter batch count fits in u64");
+        let new_filter_count = current_count
+            .checked_add(added)
+            .expect("filter count fits in u64");
+        assert!(new_filter_count <= HEADER_COUNT_MAX);
+        assert!(new_filter_count <= (self.staged_blocks_height() as u64) + 1);
+        if current_count == 0 {
+            assert_eq!(
+                records[0].block_hash,
+                *self.network.genesis().hash().as_byte_array()
+            );
+        }
+
+        let old_len = self.filter_buffer.len();
+        let mut prev_filter_header = self.filter_tip_header();
+        self.filter_buffer.reserve(records.len());
+
+        for record in records {
+            let filter_len =
+                u32::try_from(record.raw_filter.len()).expect("raw filter length fits in u32");
+            assert!(filter_len >= FILTER_RAW_SIZE_MIN);
+            assert!((filter_len as usize) <= FILTER_RAW_SIZE_MAX);
+            assert_eq!(
+                *bitcoin_hashes::sha256d::Hash::hash(record.raw_filter).as_byte_array(),
+                record.filter_hash
+            );
+            let expected_header = crate::blockfilter::filter_header(
+                bitcoin_hashes::sha256d::Hash::from_byte_array(record.filter_hash),
+                bitcoin_hashes::sha256d::Hash::from_byte_array(prev_filter_header),
+            );
+            assert_eq!(*expected_header.as_byte_array(), record.filter_header);
+            self.filter_buffer.push(BufferedFilter {
+                block_hash: record.block_hash,
+                filter_hash: record.filter_hash,
+                filter_header: record.filter_header,
+                raw_filter: record.raw_filter.to_vec(),
+            });
+            prev_filter_header = record.filter_header;
+        }
+        self.filter_buffer.assert_invariants();
+
+        if self.filter_buffer.is_at_or_over_budget()
+            && let Err(error) = self.flush_filters()
+        {
+            self.filter_buffer.truncate_to(old_len);
+            return Err(error);
+        }
+
+        assert!(self.filter_buffer.raw_bytes() < self.filter_buffer.bytes_budget());
+        assert!(self.filter_buffer.len() < self.filter_buffer.blocks_budget());
+        let expected_count = usize::try_from(new_filter_count).expect("filter count fits in usize");
+        assert_eq!(self.filter_count(), expected_count);
+        Ok(())
+    }
+
     pub(crate) fn truncate_filters_to(&mut self, target_count: usize) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        self.filter_buffer.assert_invariants();
         assert!(target_count <= self.filter_count());
         if target_count == self.filter_count() {
+            return Ok(());
+        }
+        let persisted_count = self.persisted_filter_count();
+        if target_count >= persisted_count {
+            let keep_buffered = target_count - persisted_count;
+            self.filter_buffer.truncate_to(keep_buffered);
+            assert_eq!(self.filter_count(), target_count);
             return Ok(());
         }
         let next_sequence = self.sequence.next()?;
@@ -8308,6 +8808,8 @@ impl HeaderStore {
         self.filter_meta_sector_digests
             .truncate(target_count / FILTER_METAS_PER_SECTOR);
         self.filter_meta_tail = new_meta_tail;
+        self.filter_buffer.clear();
+        assert!(self.filter_buffer.is_empty());
         assert_eq!(self.filter_count(), target_count);
 
         self.apply_filters_truncation_files(old_filters, new_filters)?;
@@ -8318,7 +8820,7 @@ impl HeaderStore {
         &self,
         target_count: usize,
     ) -> Result<(FilterCursor, Vec<FilterMeta>), StorageError> {
-        assert!(target_count < self.filter_count());
+        assert!(target_count < self.persisted_filter_count());
         let Some(target_count_nz) = std::num::NonZeroU64::new(target_count as u64) else {
             return Ok((FilterCursor::Empty, Vec::new()));
         };
@@ -8402,12 +8904,52 @@ impl HeaderStore {
         Ok(())
     }
 
-    pub(crate) fn txpos_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn set_txpos_buffer_entries_budget(&mut self, budget: usize) {
+        self.txpos_buffer
+            .set_entries_budget(txpos_buffer::TxposWriteBufferBudget::new(budget));
+    }
+
+    pub(crate) fn txpos_buffer_is_empty(&self) -> bool {
+        self.txpos_buffer.is_empty()
+    }
+
+    fn persisted_txpos_count(&self) -> usize {
         assert!(self.txpos.height_count() <= HEADER_COUNT_MAX);
         usize::try_from(self.txpos.height_count()).expect("txpos count fits in usize")
     }
 
+    fn txpos_tx_count(&self) -> u64 {
+        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
+        let count = match self.txpos_buffer.last_meta() {
+            Some(last) => last.end_tx_num,
+            None => self.txpos.tx_count(),
+        };
+        assert!(count >= self.txpos.tx_count());
+        assert!(count <= crate::txindex::TX_NUM_COUNT_MAX);
+        count
+    }
+
+    pub(crate) fn txpos_count(&self) -> usize {
+        let persisted = self.persisted_txpos_count();
+        let total = persisted
+            .checked_add(self.txpos_buffer.metas_len())
+            .expect("txpos total count fits in usize");
+        assert!((total as u64) <= HEADER_COUNT_MAX);
+        total
+    }
+
     pub(crate) fn txpos_tip(&self) -> Option<TxIndexTip> {
+        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
+        if let Some(last) = self.txpos_buffer.last_meta() {
+            let count = self.txpos_count();
+            assert!(count >= 1);
+            return Some(TxIndexTip {
+                height: count - 1,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(last.block_hash),
+                tx_count: last.end_tx_num,
+            });
+        }
         match self.txpos {
             TxposCursor::Empty => None,
             TxposCursor::Populated(cursor) => {
@@ -8426,6 +8968,10 @@ impl HeaderStore {
 
     pub(crate) fn txpos_meta(&self, height: usize) -> Result<TxIndexHeightMeta, ReadBlockError> {
         assert!(height < self.txpos_count());
+        let persisted_count = self.persisted_txpos_count();
+        if height >= persisted_count {
+            return Ok(self.txpos_buffer.meta(height - persisted_count));
+        }
         let full_count = self.txpos_meta_sector_digests.len() * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
         if height >= full_count {
             return Ok(self.txpos_meta_tail[height - full_count]);
@@ -8553,11 +9099,21 @@ impl HeaderStore {
     }
 
     pub(crate) fn read_tx_pos(&self, tx_num: u64) -> Result<crate::txindex::TxPos, ReadBlockError> {
-        assert!(tx_num < self.txpos.tx_count());
+        assert!(tx_num < self.txpos_tx_count());
+        let persisted_tx_count = self.txpos.tx_count();
+        if tx_num >= persisted_tx_count {
+            let offset = usize::try_from(tx_num - persisted_tx_count)
+                .expect("buffered txpos offset fits in usize");
+            let pos = self.txpos_buffer.position(offset);
+            if u64::from(pos.block_height) >= (self.txpos_count() as u64) {
+                return Err(ReadBlockError::Corrupt);
+            }
+            return Ok(pos);
+        }
         let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
         let chunk_index = tx_num / chunk_txs;
         let slot = (tx_num % chunk_txs) as usize;
-        let total_full_chunks = self.txpos.tx_count() / chunk_txs;
+        let total_full_chunks = persisted_tx_count / chunk_txs;
         let pos = if chunk_index == total_full_chunks {
             self.txpos_data_tail.partial_txs[slot]
         } else {
@@ -8598,28 +9154,29 @@ impl HeaderStore {
         Ok(pos)
     }
 
-    pub(crate) fn append_txpos(
-        &mut self,
-        records: &[TxposBlockRecord<'_>],
-    ) -> Result<(), StorageError> {
+    pub(crate) fn flush_txpos(&mut self) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        assert!(!records.is_empty());
-        let added_heights = u64::try_from(records.len()).expect("txpos batch fits in u64");
+        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
+        if self.txpos_buffer.is_empty() {
+            return Ok(());
+        }
+        let next_sequence = self.sequence.next()?;
+        let added_heights = u64::try_from(self.txpos_buffer.metas_len())
+            .expect("buffered txpos height count fits in u64");
         let new_height_count = self
             .txpos
             .height_count()
             .checked_add(added_heights)
             .expect("txpos height count fits in u64");
         assert!(new_height_count <= HEADER_COUNT_MAX);
-        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
-        if self.txpos == TxposCursor::Empty {
-            assert_eq!(
-                records[0].block_hash,
-                *self.network.genesis().hash().as_byte_array()
-            );
-            assert_eq!(records[0].positions.len(), 1);
-        }
-        let next_sequence = self.sequence.next()?;
+        let last_meta = self
+            .txpos_buffer
+            .last_meta()
+            .expect("non-empty txpos write buffer has last meta");
+        let expected_tx_count = last_meta.end_tx_num;
+        let tip_block_hash = last_meta.block_hash;
+        assert!(expected_tx_count > self.txpos.tx_count());
+        assert!(expected_tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
 
         let mut tx_count = self.txpos.tx_count();
         let mut flushed_chunk_count = self.txpos.flushed_chunk_count();
@@ -8632,57 +9189,43 @@ impl HeaderStore {
         let mut new_data_sectors = Vec::new();
         let mut new_data_digests = Vec::new();
         let mut appended_dir_entries = Vec::new();
-        let mut appended_metas = Vec::with_capacity(records.len());
-        let mut tip_block_hash = self.txpos.tip_block_hash();
 
-        let base_height = self.txpos.height_count();
-        for (record_index, record) in records.iter().enumerate() {
-            assert!(!record.positions.is_empty());
-            let expected_height = base_height
-                .checked_add(u64::try_from(record_index).expect("record index fits in u64"))
-                .expect("txpos block height fits in u64");
-            for &pos in record.positions {
-                assert!(pos.is_valid());
-                assert_eq!(u64::from(pos.block_height), expected_height);
-                partial_txs.push(pos);
-                tx_count = tx_count.checked_add(1).expect("txpos tx count fits in u64");
-                assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
-                if partial_txs.len() == crate::txindex::TXPOS_CHUNK_TXS {
-                    let encoded_chunk = crate::txindex::encode_txpos_chunk(&partial_txs);
-                    partial_txs.clear();
-                    let chunk_packed_size = 2 + encoded_chunk.len();
-                    if tail_packed_bytes + chunk_packed_size > TXPOS_DATA_PACK_MAX {
-                        assert!(!tail_packed_chunks.is_empty());
-                        let (sector, digest, dir_entries) = encode_txpos_data_sector(
-                            self.network,
-                            data_sector_index,
-                            data_prev_digest,
-                            flushed_chunk_count,
-                            &tail_packed_chunks,
-                        );
-                        flushed_chunk_count = flushed_chunk_count
-                            .checked_add(tail_packed_chunks.len() as u64)
-                            .expect("flushed chunk count fits in u64");
-                        data_sector_index = data_sector_index
-                            .checked_add(1)
-                            .expect("data sector index fits in u64");
-                        data_prev_digest = digest;
-                        new_data_sectors.push(sector);
-                        new_data_digests.push(digest);
-                        appended_dir_entries.extend_from_slice(&dir_entries);
-                        tail_packed_chunks.clear();
-                        tail_packed_bytes = 0;
-                    }
-                    tail_packed_chunks.push(encoded_chunk);
-                    tail_packed_bytes += chunk_packed_size;
+        for &pos in self.txpos_buffer.positions() {
+            assert!(pos.is_valid());
+            partial_txs.push(pos);
+            tx_count = tx_count.checked_add(1).expect("txpos tx count fits in u64");
+            assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
+            if partial_txs.len() == crate::txindex::TXPOS_CHUNK_TXS {
+                let encoded_chunk = crate::txindex::encode_txpos_chunk(&partial_txs);
+                partial_txs.clear();
+                let chunk_packed_size = 2 + encoded_chunk.len();
+                if tail_packed_bytes + chunk_packed_size > TXPOS_DATA_PACK_MAX {
+                    assert!(!tail_packed_chunks.is_empty());
+                    let (sector, digest, dir_entries) = encode_txpos_data_sector(
+                        self.network,
+                        data_sector_index,
+                        data_prev_digest,
+                        flushed_chunk_count,
+                        &tail_packed_chunks,
+                    );
+                    flushed_chunk_count = flushed_chunk_count
+                        .checked_add(tail_packed_chunks.len() as u64)
+                        .expect("flushed chunk count fits in u64");
+                    data_sector_index = data_sector_index
+                        .checked_add(1)
+                        .expect("data sector index fits in u64");
+                    data_prev_digest = digest;
+                    new_data_sectors.push(sector);
+                    new_data_digests.push(digest);
+                    appended_dir_entries.extend_from_slice(&dir_entries);
+                    tail_packed_chunks.clear();
+                    tail_packed_bytes = 0;
                 }
+                tail_packed_chunks.push(encoded_chunk);
+                tail_packed_bytes += chunk_packed_size;
             }
-            appended_metas.push(TxIndexHeightMeta {
-                block_hash: record.block_hash,
-                end_tx_num: tx_count,
-            });
-            tip_block_hash = record.block_hash;
         }
+        assert_eq!(tx_count, expected_tx_count);
 
         if !new_data_sectors.is_empty() {
             self.storage.write_sectors(
@@ -8724,9 +9267,9 @@ impl HeaderStore {
         let new_dir_tail = combined_dir[new_dir_full_count * TXPOS_DIR_PER_SECTOR..].to_vec();
 
         let mut combined_meta =
-            Vec::with_capacity(self.txpos_meta_tail.len() + appended_metas.len());
+            Vec::with_capacity(self.txpos_meta_tail.len() + self.txpos_buffer.metas_len());
         combined_meta.extend_from_slice(&self.txpos_meta_tail);
-        combined_meta.extend_from_slice(&appended_metas);
+        combined_meta.extend_from_slice(self.txpos_buffer.metas());
         let old_meta_full_sectors = self.txpos.meta_full_sectors();
         let new_meta_full_count = combined_meta.len() / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
         let new_meta_full_sectors = old_meta_full_sectors + new_meta_full_count as u64;
@@ -8764,9 +9307,9 @@ impl HeaderStore {
         };
         let new_txpos = TxposCursor::Populated(NonEmptyTxposCursor {
             height_count: std::num::NonZeroU64::new(new_height_count)
-                .expect("appended txpos height count is nonzero"),
+                .expect("flushed txpos height count is nonzero"),
             tx_count: std::num::NonZeroU64::new(tx_count)
-                .expect("appended txpos tx count is nonzero"),
+                .expect("flushed txpos tx count is nonzero"),
             flushed_chunk_count,
             data_full_sectors: data_sector_index,
             dir_full_sectors: new_dir_full_sectors,
@@ -8821,17 +9364,81 @@ impl HeaderStore {
         self.txpos_data_tail = new_data_tail;
         self.txpos_dir_tail = new_dir_tail;
         self.txpos_meta_tail = new_meta_tail;
-        assert_eq!(
-            self.txpos_count(),
-            usize::try_from(new_height_count).expect("txpos height count fits in usize")
-        );
+        self.txpos_buffer.clear();
+        let expected_count =
+            usize::try_from(new_height_count).expect("flushed txpos height count fits in usize");
+        assert!(self.txpos_buffer.is_empty());
+        assert_eq!(self.persisted_txpos_count(), expected_count);
+        assert_eq!(self.txpos_count(), expected_count);
+        Ok(())
+    }
+
+    pub(crate) fn append_txpos(
+        &mut self,
+        records: &[TxposBlockRecord<'_>],
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
+        assert!(!records.is_empty());
+        let current_height_count = self.txpos_count() as u64;
+        let added_heights = u64::try_from(records.len()).expect("txpos batch fits in u64");
+        let new_height_count = current_height_count
+            .checked_add(added_heights)
+            .expect("txpos height count fits in u64");
+        assert!(new_height_count <= HEADER_COUNT_MAX);
+        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
+        if current_height_count == 0 {
+            assert_eq!(
+                records[0].block_hash,
+                *self.network.genesis().hash().as_byte_array()
+            );
+            assert_eq!(records[0].positions.len(), 1);
+        }
+
+        let old_metas_len = self.txpos_buffer.metas_len();
+        let mut tx_count = self.txpos_tx_count();
+        self.txpos_buffer.reserve_metas(records.len());
+        for (record_index, record) in records.iter().enumerate() {
+            let expected_height = current_height_count
+                .checked_add(u64::try_from(record_index).expect("record index fits in u64"))
+                .expect("txpos block height fits in u64");
+            tx_count = self.txpos_buffer.push_block(
+                record.block_hash,
+                record.positions,
+                expected_height,
+                tx_count,
+            );
+        }
+        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
+
+        if self.txpos_buffer.is_at_or_over_budget()
+            && let Err(error) = self.flush_txpos()
+        {
+            self.txpos_buffer
+                .truncate_to(old_metas_len, self.txpos.tx_count());
+            return Err(error);
+        }
+
+        assert!(self.txpos_buffer.positions_len() < self.txpos_buffer.entries_budget());
+        let expected_count =
+            usize::try_from(new_height_count).expect("txpos height count fits in usize");
+        assert_eq!(self.txpos_count(), expected_count);
         Ok(())
     }
 
     pub(crate) fn truncate_txpos_to(&mut self, target_count: usize) -> Result<(), StorageError> {
         self.ensure_healthy()?;
+        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
         assert!(target_count <= self.txpos_count());
         if target_count == self.txpos_count() {
+            return Ok(());
+        }
+        let persisted_count = self.persisted_txpos_count();
+        if target_count >= persisted_count {
+            let keep_buffered = target_count - persisted_count;
+            self.txpos_buffer
+                .truncate_to(keep_buffered, self.txpos.tx_count());
+            assert_eq!(self.txpos_count(), target_count);
             return Ok(());
         }
         let next_sequence = self.sequence.next()?;
@@ -8886,6 +9493,8 @@ impl HeaderStore {
         self.txpos_meta_tail = new_meta_tail;
         self.txpos_dir_tail = new_dir_tail;
         self.txpos_data_tail = new_data_tail;
+        self.txpos_buffer.clear();
+        assert!(self.txpos_buffer.is_empty());
         assert_eq!(self.txpos_count(), target_count);
 
         let cleanup = (|| -> Result<(), StorageError> {
@@ -8925,7 +9534,7 @@ impl HeaderStore {
         ),
         StorageError,
     > {
-        assert!(target_count < self.txpos_count());
+        assert!(target_count < self.persisted_txpos_count());
         let Some(target_count_nz) = std::num::NonZeroU64::new(target_count as u64) else {
             return Ok((
                 TxposCursor::Empty,
@@ -14757,6 +15366,7 @@ mod tests {
             filter_header: *genesis_fhdr.as_byte_array(),
             raw_filter: &genesis_filter,
         };
+        store.set_filter_buffer_budget(1, 1);
         store.sequence = seq_max;
         shared.disk().clear_trace();
         let err = store.append_filters(&[genesis_frec]).unwrap_err();
@@ -16472,6 +17082,7 @@ mod tests {
                     .collect()
             };
 
+        store.set_filter_buffer_budget(1, 1);
         let seq_before_append = store.sequence.get();
         store.append_filters(&make_records(0..=10)).unwrap();
         assert_eq!(store.sequence.get(), seq_before_append + 1);
@@ -16923,6 +17534,7 @@ mod tests {
                 })
                 .collect();
             store.append_filters(&frecs).unwrap();
+            store.flush_filters().unwrap();
             assert!(dir.join("filter_meta").exists());
             assert!(dir.join("filters").join("fltr00000.dat").exists());
             assert!(dir.join("filters").join("fltr00001.dat").exists());
@@ -18330,6 +18942,7 @@ mod tests {
                 })
                 .collect();
             store.append_filters(&filter_records).unwrap();
+            store.flush_filters().unwrap();
             drop(store);
             let mut disk = shared.disk().reboot();
             super::test_support::downgrade_sim_disk_to_v3(&mut disk, network);
@@ -19353,6 +19966,7 @@ mod tests {
             .collect();
         shared.disk().clear_trace();
         store.append_filters(&batch1).unwrap();
+        store.flush_filters().unwrap();
         {
             let disk = shared.disk();
             let seg_writes: Vec<(super::FileId, u64, usize)> = disk
@@ -19381,6 +19995,7 @@ mod tests {
             .collect();
         shared.disk().clear_trace();
         store.append_filters(&batch2).unwrap();
+        store.flush_filters().unwrap();
         {
             let disk = shared.disk();
             let seg_writes: Vec<(super::FileId, u64, usize)> = disk
@@ -19988,6 +20603,7 @@ mod tests {
                 })
                 .collect();
             store.append_filters(&filter_records).unwrap();
+            store.flush_filters().unwrap();
             assert_eq!(store.sequence.get() % 2 == 1, extra_commit);
             drop(store);
             let mut disk = shared.disk().reboot();
@@ -20473,6 +21089,7 @@ mod tests {
                 positions: &partial_entries,
             }])
             .unwrap();
+        store.flush_txpos().unwrap();
         block_hashes.push(partial_hash);
         end_tx_nums.push(tx_num);
 
@@ -22196,6 +22813,7 @@ mod tests {
             })
             .collect();
         store.append_txpos(&txpos_records).unwrap();
+        store.flush_txpos().unwrap();
         let txid_records: Vec<_> = hashes
             .iter()
             .enumerate()
@@ -22455,6 +23073,7 @@ mod tests {
                     positions: &b2_two_chunks,
                 }])
                 .unwrap();
+            pack_store.flush_txpos().unwrap();
             assert_eq!(
                 super::Storage::file_bytes(pack_store.storage(), super::FileId::TxposData).unwrap(),
                 super::SECTOR_SIZE as u64
@@ -22476,6 +23095,7 @@ mod tests {
                     },
                 ])
                 .unwrap();
+            pack_flush_one_call.flush_txpos().unwrap();
             assert_eq!(
                 super::Storage::file_bytes(
                     pack_flush_one_call.storage(),
@@ -22545,6 +23165,7 @@ mod tests {
             })
             .collect();
         store.append_txpos(&batch_records).unwrap();
+        store.flush_txpos().unwrap();
         assert!(
             super::Storage::file_bytes(store.storage(), super::FileId::TxposDir).unwrap()
                 >= 2 * super::SECTOR_SIZE as u64
@@ -22567,6 +23188,7 @@ mod tests {
                 positions: &b205_positions,
             }])
             .unwrap();
+        store.flush_txpos().unwrap();
         assert!(
             super::Storage::file_bytes(store.storage(), super::FileId::TxposDir).unwrap()
                 >= 3 * super::SECTOR_SIZE as u64
@@ -22689,6 +23311,7 @@ mod tests {
             })
             .collect();
         exact_100_store.append_txpos(&txpos_100_recs).unwrap();
+        exact_100_store.flush_txpos().unwrap();
         exact_100_store
             .append_txid(&txid_records_205[..100])
             .unwrap();
@@ -23474,6 +24097,805 @@ mod tests {
                     .find_txid_candidates(key.prefix())
                     .unwrap()
                     .contains(&key.tx_num())
+            );
+        }
+    }
+
+    #[test]
+    fn filter_write_buffer_defers_disk_writes_and_handles_reorgs_budget_and_rollback() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(39);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 64)
+                .unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(13, 180);
+        let dummy_undo = synthetic_payload(14, 64);
+        let block_records: Vec<_> = (1..=39)
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: 1,
+                out_count: 1,
+            })
+            .collect();
+        store.append_blocks(&block_records).unwrap();
+
+        let mut hashes = Vec::with_capacity(40);
+        let mut raw_filters = Vec::with_capacity(40);
+        let mut filter_hashes = Vec::with_capacity(40);
+        let mut filter_headers = Vec::with_capacity(40);
+        let mut prev_fhdr = bitcoin_hashes::sha256d::Hash::from_byte_array([0u8; 32]);
+        for (height, header) in headers.iter().enumerate().take(40) {
+            hashes.push(header.hash().to_byte_array());
+            let raw = synthetic_payload((height as u8).wrapping_add(1), 64);
+            let fhash = bitcoin_hashes::sha256d::Hash::hash(&raw);
+            let fhdr = crate::blockfilter::filter_header(fhash, prev_fhdr);
+            prev_fhdr = fhdr;
+            raw_filters.push(raw);
+            filter_hashes.push(*fhash.as_byte_array());
+            filter_headers.push(*fhdr.as_byte_array());
+        }
+
+        store.set_filter_buffer_budget(64 * 10, 100);
+        shared.disk().clear_trace();
+
+        for height in 0..8 {
+            store
+                .append_filters(&[super::FilterRecord {
+                    block_hash: hashes[height],
+                    filter_hash: filter_hashes[height],
+                    filter_header: filter_headers[height],
+                    raw_filter: &raw_filters[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert!(!store.filter_buffer_is_empty());
+        assert_eq!(store.filter_count(), 8);
+        assert_eq!(
+            store.filter_tip(),
+            Some(super::FilterTip {
+                height: 7,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(hashes[7]),
+                filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(filter_headers[7]),
+            })
+        );
+        for height in 0..8 {
+            let meta = store.filter_meta(height).unwrap();
+            assert_eq!(meta.block_hash, hashes[height]);
+            assert_eq!(meta.filter_hash, filter_hashes[height]);
+            assert_eq!(meta.filter_header, filter_headers[height]);
+            let (read_meta, read_bytes) = store.read_filter(height).unwrap();
+            assert_eq!(read_meta, meta);
+            assert_eq!(read_bytes, raw_filters[height]);
+        }
+
+        store.truncate_filters_to(5).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.filter_count(), 5);
+        assert_eq!(
+            store.filter_tip(),
+            Some(super::FilterTip {
+                height: 4,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(hashes[4]),
+                filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(filter_headers[4]),
+            })
+        );
+        assert_eq!(store.read_filter(4).unwrap().1, raw_filters[4]);
+
+        store.truncate_filters_to(0).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert!(store.filter_buffer_is_empty());
+        assert_eq!(store.filter_count(), 0);
+        assert_eq!(store.filter_tip(), None);
+
+        for height in 0..9 {
+            store
+                .append_filters(&[super::FilterRecord {
+                    block_hash: hashes[height],
+                    filter_hash: filter_hashes[height],
+                    filter_header: filter_headers[height],
+                    raw_filter: &raw_filters[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.filter_count(), 9);
+
+        store
+            .append_filters(&[super::FilterRecord {
+                block_hash: hashes[9],
+                filter_hash: filter_hashes[9],
+                filter_header: filter_headers[9],
+                raw_filter: &raw_filters[9],
+            }])
+            .unwrap();
+        assert!(store.filter_buffer_is_empty());
+        assert_eq!(store.filter_count(), 10);
+        let sb_syncs = shared
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Sync {
+                        file: super::FileId::Superblock
+                    }
+                )
+            })
+            .count();
+        assert_eq!(sb_syncs, super::SUPERBLOCK_MIRRORS_COUNT);
+
+        let (reopened_10, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(reopened_10.filter_count(), 10);
+        for height in 0..10 {
+            let (meta, bytes) = reopened_10.read_filter(height).unwrap();
+            assert_eq!(meta.block_hash, hashes[height]);
+            assert_eq!(meta.filter_header, filter_headers[height]);
+            assert_eq!(bytes, raw_filters[height]);
+        }
+
+        shared.disk().clear_trace();
+        for height in 10..15 {
+            store
+                .append_filters(&[super::FilterRecord {
+                    block_hash: hashes[height],
+                    filter_hash: filter_hashes[height],
+                    filter_header: filter_headers[height],
+                    raw_filter: &raw_filters[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.filter_count(), 15);
+        assert_eq!(store.read_filter(14).unwrap().1, raw_filters[14]);
+
+        let (crashed_10, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(crashed_10.filter_count(), 10);
+
+        store.truncate_filters_to(12).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.filter_count(), 12);
+        assert_eq!(store.read_filter(11).unwrap().1, raw_filters[11]);
+
+        store.truncate_filters_to(10).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert!(store.filter_buffer_is_empty());
+        assert_eq!(store.filter_count(), 10);
+
+        for height in 10..14 {
+            store
+                .append_filters(&[super::FilterRecord {
+                    block_hash: hashes[height],
+                    filter_hash: filter_hashes[height],
+                    filter_header: filter_headers[height],
+                    raw_filter: &raw_filters[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.filter_count(), 14);
+
+        store.set_filter_buffer_budget(64 * 100, 5);
+        shared.disk().set_fail_at(0, std::io::ErrorKind::Other);
+        assert!(
+            store
+                .append_filters(&[super::FilterRecord {
+                    block_hash: hashes[14],
+                    filter_hash: filter_hashes[14],
+                    filter_header: filter_headers[14],
+                    raw_filter: &raw_filters[14],
+                }])
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert!(!store.needs_recovery());
+        assert_eq!(store.filter_count(), 14);
+        assert_eq!(store.read_filter(13).unwrap().1, raw_filters[13]);
+
+        store.truncate_filters_to(6).unwrap();
+        assert!(store.filter_buffer_is_empty());
+        assert_eq!(store.filter_count(), 6);
+        let (reopened_6, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(reopened_6.filter_count(), 6);
+        assert_eq!(reopened_6.read_filter(5).unwrap().1, raw_filters[5]);
+
+        let probe_shared = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut probe_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(probe_shared.clone()),
+            network,
+            64,
+        )
+        .unwrap();
+        probe_store.set_filter_buffer_budget(64 * 100, 2);
+        probe_store
+            .append_filters(&[super::FilterRecord {
+                block_hash: hashes[6],
+                filter_hash: filter_hashes[6],
+                filter_header: filter_headers[6],
+                raw_filter: &raw_filters[6],
+            }])
+            .unwrap();
+        probe_shared.disk().clear_trace();
+        probe_store
+            .append_filters(&[super::FilterRecord {
+                block_hash: hashes[7],
+                filter_hash: filter_hashes[7],
+                filter_header: filter_headers[7],
+                raw_filter: &raw_filters[7],
+            }])
+            .unwrap();
+        let sb_write_op = probe_shared
+            .disk()
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Write {
+                        file: super::FileId::Superblock,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+
+        store.set_filter_buffer_budget(64 * 100, 2);
+        store
+            .append_filters(&[super::FilterRecord {
+                block_hash: hashes[6],
+                filter_hash: filter_hashes[6],
+                filter_header: filter_headers[6],
+                raw_filter: &raw_filters[6],
+            }])
+            .unwrap();
+        shared.disk().clear_trace();
+        shared
+            .disk()
+            .set_fail_at(sb_write_op, std::io::ErrorKind::Other);
+        assert!(
+            store
+                .append_filters(&[super::FilterRecord {
+                    block_hash: hashes[7],
+                    filter_hash: filter_hashes[7],
+                    filter_header: filter_headers[7],
+                    raw_filter: &raw_filters[7],
+                }])
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert!(store.needs_recovery());
+        assert_eq!(store.filter_count(), 7);
+    }
+
+    #[test]
+    fn txpos_write_buffer_defers_disk_writes_and_handles_reorgs_budget_and_rollback() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(120);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(shared.clone()), network, 64)
+                .unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(15, 180);
+        let dummy_undo = synthetic_payload(16, 64);
+        let block_records: Vec<_> = (1..=120)
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: 2,
+                out_count: 1,
+            })
+            .collect();
+        store.append_blocks(&block_records).unwrap();
+
+        let mut hashes = Vec::with_capacity(121);
+        let mut pos_storage: Vec<Vec<crate::txindex::TxPos>> = Vec::with_capacity(121);
+        for (height, header) in headers.iter().enumerate().take(121) {
+            hashes.push(header.hash().to_byte_array());
+            let count = if height == 0 { 1 } else { 2 };
+            let mut positions = Vec::with_capacity(count);
+            let mut offset = 82u32;
+            for slot in 0..count {
+                let len = 100 + (slot as u32) * 10;
+                positions.push(crate::txindex::TxPos {
+                    block_height: height as u32,
+                    offset,
+                    len,
+                });
+                offset += len;
+            }
+            pos_storage.push(positions);
+        }
+
+        store.set_txpos_buffer_entries_budget(20);
+        shared.disk().clear_trace();
+
+        for height in 0..8 {
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hashes[height],
+                    positions: &pos_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert!(!store.txpos_buffer_is_empty());
+        assert_eq!(store.txpos_count(), 8);
+        assert_eq!(
+            store.txpos_tip(),
+            Some(super::TxIndexTip {
+                height: 7,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(hashes[7]),
+                tx_count: 15,
+            })
+        );
+        let mut expected_tx_num = 0u64;
+        for height in 0..8 {
+            let meta = store.txpos_meta(height).unwrap();
+            assert_eq!(meta.block_hash, hashes[height]);
+            for &pos in &pos_storage[height] {
+                assert_eq!(store.read_tx_pos(expected_tx_num).unwrap(), pos);
+                expected_tx_num += 1;
+            }
+            assert_eq!(meta.end_tx_num, expected_tx_num);
+        }
+
+        store.truncate_txpos_to(5).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txpos_count(), 5);
+        assert_eq!(
+            store.txpos_tip(),
+            Some(super::TxIndexTip {
+                height: 4,
+                block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(hashes[4]),
+                tx_count: 9,
+            })
+        );
+        assert_eq!(store.read_tx_pos(8).unwrap(), pos_storage[4][1]);
+
+        store.truncate_txpos_to(0).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert!(store.txpos_buffer_is_empty());
+        assert_eq!(store.txpos_count(), 0);
+        assert_eq!(store.txpos_tip(), None);
+
+        for height in 0..10 {
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hashes[height],
+                    positions: &pos_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txpos_count(), 10);
+
+        store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: hashes[10],
+                positions: &pos_storage[10],
+            }])
+            .unwrap();
+        assert!(store.txpos_buffer_is_empty());
+        assert_eq!(store.txpos_count(), 11);
+        let sb_syncs = shared
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Sync {
+                        file: super::FileId::Superblock
+                    }
+                )
+            })
+            .count();
+        assert_eq!(sb_syncs, super::SUPERBLOCK_MIRRORS_COUNT);
+
+        let (reopened_11, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(reopened_11.txpos_count(), 11);
+        let mut check_tx = 0u64;
+        for height in 0..11 {
+            assert_eq!(
+                reopened_11.txpos_meta(height).unwrap().block_hash,
+                hashes[height]
+            );
+            for &pos in &pos_storage[height] {
+                assert_eq!(reopened_11.read_tx_pos(check_tx).unwrap(), pos);
+                check_tx += 1;
+            }
+        }
+
+        shared.disk().clear_trace();
+        for height in 11..15 {
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hashes[height],
+                    positions: &pos_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txpos_count(), 15);
+        assert_eq!(store.read_tx_pos(28).unwrap(), pos_storage[14][1]);
+
+        let (crashed_11, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(crashed_11.txpos_count(), 11);
+
+        store.truncate_txpos_to(13).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txpos_count(), 13);
+        assert_eq!(store.read_tx_pos(24).unwrap(), pos_storage[12][1]);
+
+        store.truncate_txpos_to(11).unwrap();
+        assert!(shared.disk().ops().is_empty());
+        assert!(store.txpos_buffer_is_empty());
+        assert_eq!(store.txpos_count(), 11);
+
+        store.set_txpos_buffer_entries_budget(250);
+        for height in 11..105 {
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hashes[height],
+                    positions: &pos_storage[height],
+                }])
+                .unwrap();
+        }
+        assert!(shared.disk().ops().is_empty());
+        assert_eq!(store.txpos_count(), 105);
+
+        store.set_txpos_buffer_entries_budget(190);
+        shared.disk().set_fail_at(0, std::io::ErrorKind::Other);
+        assert!(
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hashes[105],
+                    positions: &pos_storage[105],
+                }])
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert!(!store.needs_recovery());
+        assert_eq!(store.txpos_count(), 105);
+        assert_eq!(store.read_tx_pos(208).unwrap(), pos_storage[104][1]);
+
+        store.truncate_txpos_to(8).unwrap();
+        assert!(store.txpos_buffer_is_empty());
+        assert_eq!(store.txpos_count(), 8);
+        let (reopened_8, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            network,
+            64,
+        )
+        .unwrap();
+        assert_eq!(reopened_8.txpos_count(), 8);
+        assert_eq!(reopened_8.read_tx_pos(14).unwrap(), pos_storage[7][1]);
+
+        let probe_shared = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (mut probe_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(probe_shared.clone()),
+            network,
+            64,
+        )
+        .unwrap();
+        probe_store.set_txpos_buffer_entries_budget(4);
+        probe_store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: hashes[8],
+                positions: &pos_storage[8],
+            }])
+            .unwrap();
+        probe_shared.disk().clear_trace();
+        probe_store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: hashes[9],
+                positions: &pos_storage[9],
+            }])
+            .unwrap();
+        let sb_write_op = probe_shared
+            .disk()
+            .ops()
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    super::test_support::RecordedOp::Write {
+                        file: super::FileId::Superblock,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+
+        store.set_txpos_buffer_entries_budget(4);
+        store
+            .append_txpos(&[super::TxposBlockRecord {
+                block_hash: hashes[8],
+                positions: &pos_storage[8],
+            }])
+            .unwrap();
+        shared.disk().clear_trace();
+        shared
+            .disk()
+            .set_fail_at(sb_write_op, std::io::ErrorKind::Other);
+        assert!(
+            store
+                .append_txpos(&[super::TxposBlockRecord {
+                    block_hash: hashes[9],
+                    positions: &pos_storage[9],
+                }])
+                .is_err()
+        );
+        shared.disk().clear_fail();
+        assert!(store.needs_recovery());
+        assert_eq!(store.txpos_count(), 9);
+    }
+
+    #[test]
+    fn filter_and_txpos_write_buffer_catchup_benchmark_reduces_sync_barriers() {
+        let network = crate::chainparams::Network::Regtest;
+        let total_blocks = 4_096usize;
+        let batch_size = 64usize;
+        let txs_per_block = 4usize;
+        let headers = regtest_chain_headers(total_blocks - 1);
+
+        let seed_shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut seed_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(seed_shared.clone()),
+            network,
+            64 * 1024,
+        )
+        .unwrap();
+        seed_store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(17, 180);
+        let dummy_undo = synthetic_payload(18, 64);
+        for chunk in (1..total_blocks).collect::<Vec<_>>().chunks(512) {
+            let records: Vec<_> = chunk
+                .iter()
+                .map(|_| super::BlockRecord {
+                    raw_block: &dummy_block,
+                    raw_undo: &dummy_undo,
+                    tx_count: txs_per_block as u32,
+                    out_count: 1,
+                })
+                .collect();
+            seed_store.append_blocks(&records).unwrap();
+        }
+
+        let mut hashes = Vec::with_capacity(total_blocks);
+        let mut raw_filters = Vec::with_capacity(total_blocks);
+        let mut filter_hashes = Vec::with_capacity(total_blocks);
+        let mut filter_headers = Vec::with_capacity(total_blocks);
+        let mut pos_storage = Vec::with_capacity(total_blocks);
+        let mut prev_fhdr = bitcoin_hashes::sha256d::Hash::from_byte_array([0u8; 32]);
+        for (height, header) in headers.iter().enumerate() {
+            hashes.push(header.hash().to_byte_array());
+            let raw = synthetic_payload((height as u8).wrapping_add(1), 96);
+            let fhash = bitcoin_hashes::sha256d::Hash::hash(&raw);
+            let fhdr = crate::blockfilter::filter_header(fhash, prev_fhdr);
+            prev_fhdr = fhdr;
+            raw_filters.push(raw);
+            filter_hashes.push(*fhash.as_byte_array());
+            filter_headers.push(*fhdr.as_byte_array());
+
+            let count = if height == 0 { 1 } else { txs_per_block };
+            let mut positions = Vec::with_capacity(count);
+            let mut offset = 82u32;
+            for slot in 0..count {
+                let len = 120 + (slot as u32) * 8;
+                positions.push(crate::txindex::TxPos {
+                    block_height: height as u32,
+                    offset,
+                    len,
+                });
+                offset += len;
+            }
+            pos_storage.push(positions);
+        }
+
+        let count_syncs = |ops: &[super::test_support::RecordedOp]| -> usize {
+            ops.iter()
+                .filter(|op| matches!(op, super::test_support::RecordedOp::Sync { .. }))
+                .count()
+        };
+
+        let baseline_shared =
+            super::test_support::SharedSimStorage::new(seed_shared.disk().reboot());
+        let (mut baseline_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(baseline_shared.clone()),
+            network,
+            64 * 1024,
+        )
+        .unwrap();
+        baseline_store.set_filter_buffer_budget(1, 1);
+        baseline_store.set_txpos_buffer_entries_budget(1);
+
+        baseline_shared.disk().clear_trace();
+        for start in (0..total_blocks).step_by(batch_size) {
+            let end = (start + batch_size).min(total_blocks);
+            let batch: Vec<_> = (start..end)
+                .map(|h| super::FilterRecord {
+                    block_hash: hashes[h],
+                    filter_hash: filter_hashes[h],
+                    filter_header: filter_headers[h],
+                    raw_filter: &raw_filters[h],
+                })
+                .collect();
+            baseline_store.append_filters(&batch).unwrap();
+        }
+        let baseline_filter_syncs = count_syncs(baseline_shared.disk().ops());
+
+        baseline_shared.disk().clear_trace();
+        for start in (0..total_blocks).step_by(batch_size) {
+            let end = (start + batch_size).min(total_blocks);
+            let batch: Vec<_> = (start..end)
+                .map(|h| super::TxposBlockRecord {
+                    block_hash: hashes[h],
+                    positions: &pos_storage[h],
+                })
+                .collect();
+            baseline_store.append_txpos(&batch).unwrap();
+        }
+        let baseline_txpos_syncs = count_syncs(baseline_shared.disk().ops());
+
+        let buffered_shared =
+            super::test_support::SharedSimStorage::new(seed_shared.disk().reboot());
+        let (mut buffered_store, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(buffered_shared.clone()),
+            network,
+            64 * 1024,
+        )
+        .unwrap();
+
+        buffered_shared.disk().clear_trace();
+        for start in (0..total_blocks).step_by(batch_size) {
+            let end = (start + batch_size).min(total_blocks);
+            let batch: Vec<_> = (start..end)
+                .map(|h| super::FilterRecord {
+                    block_hash: hashes[h],
+                    filter_hash: filter_hashes[h],
+                    filter_header: filter_headers[h],
+                    raw_filter: &raw_filters[h],
+                })
+                .collect();
+            buffered_store.append_filters(&batch).unwrap();
+        }
+        assert!(buffered_shared.disk().ops().is_empty());
+        buffered_store.flush_filters().unwrap();
+        let buffered_filter_syncs = count_syncs(buffered_shared.disk().ops());
+
+        buffered_shared.disk().clear_trace();
+        for start in (0..total_blocks).step_by(batch_size) {
+            let end = (start + batch_size).min(total_blocks);
+            let batch: Vec<_> = (start..end)
+                .map(|h| super::TxposBlockRecord {
+                    block_hash: hashes[h],
+                    positions: &pos_storage[h],
+                })
+                .collect();
+            buffered_store.append_txpos(&batch).unwrap();
+        }
+        assert!(buffered_shared.disk().ops().is_empty());
+        buffered_store.flush_txpos().unwrap();
+        let buffered_txpos_syncs = count_syncs(buffered_shared.disk().ops());
+
+        assert!(buffered_filter_syncs > 0);
+        assert!(buffered_txpos_syncs > 0);
+        assert!(buffered_filter_syncs * 10 <= baseline_filter_syncs);
+        assert!(buffered_txpos_syncs * 10 <= baseline_txpos_syncs);
+
+        let (reopened_baseline, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                baseline_shared.disk().reboot(),
+            )),
+            network,
+            64 * 1024,
+        )
+        .unwrap();
+        let (reopened_buffered, _) = super::HeaderStore::open_with_segment_limit(
+            Box::new(super::test_support::SharedSimStorage::new(
+                buffered_shared.disk().reboot(),
+            )),
+            network,
+            64 * 1024,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened_buffered.filter_tip(),
+            reopened_baseline.filter_tip()
+        );
+        assert_eq!(reopened_buffered.txpos_tip(), reopened_baseline.txpos_tip());
+        for height in [0, 63, 64, 1024, total_blocks - 1] {
+            assert_eq!(
+                reopened_buffered.filter_meta(height).unwrap().filter_header,
+                reopened_baseline.filter_meta(height).unwrap().filter_header
+            );
+            assert_eq!(
+                reopened_buffered.read_filter(height).unwrap().1,
+                reopened_baseline.read_filter(height).unwrap().1
+            );
+            assert_eq!(
+                reopened_buffered.txpos_meta(height).unwrap(),
+                reopened_baseline.txpos_meta(height).unwrap()
+            );
+        }
+        let total_txs = reopened_buffered.txpos_tip().unwrap().tx_count;
+        for tx_num in [0, 1, 63, 64, total_txs / 2, total_txs - 1] {
+            assert_eq!(
+                reopened_buffered.read_tx_pos(tx_num).unwrap(),
+                reopened_baseline.read_tx_pos(tx_num).unwrap()
             );
         }
     }
