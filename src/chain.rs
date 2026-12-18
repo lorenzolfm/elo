@@ -4742,9 +4742,8 @@ impl ChainInner {
     }
 
     fn block_read_source_at(&self, height: usize) -> Result<BlockReadSource, ReadStoredBlockError> {
-        let header = self.header_at(height);
         let Some(height) = std::num::NonZeroUsize::new(height) else {
-            assert_eq!(*header, self.network().genesis());
+            assert_eq!(*self.header_at(0), self.network().genesis());
             return Ok(BlockReadSource::Genesis(self.network()));
         };
         let store = match &self.store {
@@ -4766,10 +4765,7 @@ impl ChainInner {
                 }
             }
         };
-        Ok(BlockReadSource::Stored {
-            plan: Box::new(store.block_read_plan(height)),
-            expected_header: header.to_bytes(),
-        })
+        Ok(BlockReadSource::Stored(store.block_read_plan(height)))
     }
 
     pub(crate) fn block_read_plan(
@@ -4807,10 +4803,7 @@ impl ChainInner {
 #[derive(Debug)]
 enum BlockReadSource {
     Genesis(crate::chainparams::Network),
-    Stored {
-        plan: Box<crate::storage::StoredBlockReadPlan>,
-        expected_header: [u8; crate::block::BLOCK_HEADER_SIZE],
-    },
+    Stored(crate::storage::StoredBlockReadPlan),
 }
 
 #[derive(Debug)]
@@ -4834,22 +4827,11 @@ impl BlockReadPlan {
                 );
                 Ok(raw)
             }
-            BlockReadSource::Stored {
-                plan,
-                expected_header,
-            } => {
-                let raw = match plan.read() {
-                    Ok(raw) => raw,
-                    Err(
-                        crate::storage::ReadBlockError::Corrupt
-                        | crate::storage::ReadBlockError::Io(_),
-                    ) => return Err(ReadStoredBlockError::ReadFailed),
-                };
-                let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>()
-                else {
-                    return Err(ReadStoredBlockError::ReadFailed);
-                };
-                if *raw_header != *expected_header {
+            BlockReadSource::Stored(plan) => {
+                let raw = plan.read().map_err(|_| ReadStoredBlockError::ReadFailed)?;
+                if raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>()
+                    != Some(&self.info.header.to_bytes())
+                {
                     return Err(ReadStoredBlockError::ReadFailed);
                 }
                 Ok(raw)
@@ -9718,7 +9700,7 @@ mod tests {
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-            crate::storage::BlockSectorReader::new(std::sync::Arc::new(self.clone()))
+            std::sync::Arc::new(self.clone())
         }
     }
 
@@ -12449,7 +12431,7 @@ mod tests {
     }
 
     #[test]
-    fn block_read_plan_matches_read_raw_block_across_all_states_and_errors() {
+    fn block_read_plan_checks_chain_state_and_verifies_stored_bytes() {
         let regtest = crate::chainparams::Network::Regtest;
         let genesis = regtest.genesis();
         let block_1 = make_regtest_block(1, genesis, 1, vec![0x51], Vec::new());
@@ -12514,9 +12496,13 @@ mod tests {
 
         let view = chain.view();
         let plan_1 = view.block_read_plan(block_1.header.hash()).unwrap();
-        let (expected_info, expected_raw) = view.read_block(block_1.header.hash()).unwrap();
-        assert_eq!(plan_1.info(), expected_info);
-        assert_eq!(plan_1.read_raw(), Ok(expected_raw.clone()));
+        let mut expected_raw = Vec::new();
+        crate::serialize::Encode::encode(&block_1, &mut expected_raw);
+        assert_eq!(
+            plan_1.info(),
+            view.header_info(block_1.header.hash()).unwrap()
+        );
+        assert_eq!(plan_1.read_raw(), Ok(expected_raw));
         assert_eq!(
             view.block_read_plan(header_2.hash()).unwrap_err(),
             super::ReadStoredBlockError::NotStored
@@ -12568,20 +12554,13 @@ mod tests {
             Err(super::ReadStoredBlockError::ReadFailed)
         );
 
+        shared
+            .disk()
+            .durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
+        assert!(plan_before_corrupt.read_raw().is_ok());
         let mismatched_header_plan = super::BlockReadPlan {
-            info: expected_info,
-            source: super::BlockReadSource::Stored {
-                plan: {
-                    let mut disk = shared.disk();
-                    disk.durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
-                    drop(disk);
-                    match view.block_read_plan(block_1.header.hash()).unwrap().source {
-                        super::BlockReadSource::Stored { plan, .. } => plan,
-                        super::BlockReadSource::Genesis(_) => unreachable!(),
-                    }
-                },
-                expected_header: [0xaa; crate::block::BLOCK_HEADER_SIZE],
-            },
+            info: view.header_info(genesis.hash()).unwrap(),
+            source: plan_before_corrupt.source,
         };
         assert_eq!(
             mismatched_header_plan.read_raw(),

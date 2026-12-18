@@ -872,138 +872,8 @@ impl PeerInfo {
     }
 }
 
-struct BlockReadLimiterState {
-    in_flight: usize,
-    next_waiter_id: u64,
-    waiters: std::collections::VecDeque<(u64, std::task::Waker)>,
-}
-
-impl BlockReadLimiterState {
-    fn remove_waiter(&mut self, id: u64) -> bool {
-        if let Some(position) = self
-            .waiters
-            .iter()
-            .position(|(waiter_id, _)| *waiter_id == id)
-        {
-            self.waiters.remove(position);
-            return true;
-        }
-        false
-    }
-}
-
-struct BlockReadLimiter {
-    limit: usize,
-    state: std::cell::RefCell<BlockReadLimiterState>,
-}
-
-impl BlockReadLimiter {
-    fn new(limit: usize) -> BlockReadLimiter {
-        assert!(limit > 0);
-        BlockReadLimiter {
-            limit,
-            state: std::cell::RefCell::new(BlockReadLimiterState {
-                in_flight: 0,
-                next_waiter_id: 0,
-                waiters: std::collections::VecDeque::new(),
-            }),
-        }
-    }
-
-    fn acquire(&self) -> BlockReadAcquire<'_> {
-        BlockReadAcquire {
-            limiter: self,
-            waiter_id: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn in_flight(&self) -> usize {
-        self.state.borrow().in_flight
-    }
-}
-
-struct BlockReadAcquire<'a> {
-    limiter: &'a BlockReadLimiter,
-    waiter_id: Option<u64>,
-}
-
-impl<'a> Future for BlockReadAcquire<'a> {
-    type Output = BlockReadPermit<'a>;
-
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let mut state = self.limiter.state.borrow_mut();
-        if state.in_flight < self.limiter.limit {
-            if let Some(id) = self.waiter_id.take() {
-                state.remove_waiter(id);
-            }
-            state.in_flight += 1;
-            return std::task::Poll::Ready(BlockReadPermit {
-                limiter: self.limiter,
-            });
-        }
-        match self.waiter_id {
-            Some(id) => {
-                if let Some((_, existing)) = state
-                    .waiters
-                    .iter_mut()
-                    .find(|(waiter_id, _)| *waiter_id == id)
-                {
-                    existing.clone_from(context.waker());
-                } else {
-                    state.waiters.push_back((id, context.waker().clone()));
-                }
-            }
-            None => {
-                let id = state.next_waiter_id;
-                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
-                self.waiter_id = Some(id);
-                state.waiters.push_back((id, context.waker().clone()));
-            }
-        }
-        std::task::Poll::Pending
-    }
-}
-
-impl Drop for BlockReadAcquire<'_> {
-    fn drop(&mut self) {
-        let Some(id) = self.waiter_id.take() else {
-            return;
-        };
-        let next_waker = {
-            let mut state = self.limiter.state.borrow_mut();
-            let was_queued = state.remove_waiter(id);
-            if !was_queued && state.in_flight < self.limiter.limit {
-                state.waiters.pop_front().map(|(_, waker)| waker)
-            } else {
-                None
-            }
-        };
-        if let Some(waker) = next_waker {
-            waker.wake();
-        }
-    }
-}
-
-struct BlockReadPermit<'a> {
-    limiter: &'a BlockReadLimiter,
-}
-
-impl Drop for BlockReadPermit<'_> {
-    fn drop(&mut self) {
-        let next_waker = {
-            let mut state = self.limiter.state.borrow_mut();
-            assert!(state.in_flight > 0);
-            state.in_flight -= 1;
-            state.waiters.pop_front().map(|(_, waker)| waker)
-        };
-        if let Some(waker) = next_waker {
-            waker.wake();
-        }
-    }
+fn block_read_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(BLOCK_READ_CONCURRENCY_MAX))
 }
 
 enum RpcChain {
@@ -1137,7 +1007,7 @@ pub struct Server {
     proxy: crate::net::ProxyConfig,
     indexes: crate::index::IndexConfig,
     stop: std::cell::Cell<bool>,
-    block_reads: BlockReadLimiter,
+    block_reads: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for Server {
@@ -1187,7 +1057,7 @@ impl Server {
             proxy,
             indexes: crate::index::IndexConfig::default(),
             stop: std::cell::Cell::new(false),
-            block_reads: BlockReadLimiter::new(BLOCK_READ_CONCURRENCY_MAX),
+            block_reads: block_read_slots(),
         })
     }
 
@@ -1226,7 +1096,7 @@ impl Server {
             proxy,
             indexes: crate::index::IndexConfig::default(),
             stop: std::cell::Cell::new(false),
-            block_reads: BlockReadLimiter::new(BLOCK_READ_CONCURRENCY_MAX),
+            block_reads: block_read_slots(),
         })
     }
 
@@ -1550,19 +1420,35 @@ impl Server {
         };
         let hash = parse_display_hash(hash_str)?;
         let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Json)?;
+        self.with_block(hash, move |plan| execute_get_block(plan, verbosity))
+            .await
+    }
+
+    async fn with_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<crate::json::Value, RpcError>
+        + Send
+        + 'static,
+    ) -> Result<crate::json::Value, RpcError> {
+        let permit = self
+            .block_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the block read semaphore is never closed");
         let plan = self
             .chain
             .block_read_plan(hash)
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
-        let _permit = self.block_reads.acquire().await;
-        match tokio::task::spawn_blocking(move || execute_get_block(plan, hash, verbosity)).await {
-            Ok(result) => result,
-            Err(_) => Err(read_stored_block_error(
-                crate::chain::ReadStoredBlockError::ReadFailed,
-            )),
-        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            execute(plan)
+        })
+        .await
+        .map_err(|_| read_stored_block_error(crate::chain::ReadStoredBlockError::ReadFailed))?
     }
 
     async fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -1829,23 +1715,11 @@ impl Server {
             ));
         }
         if let Some(blockhash) = blockhash {
-            let plan = self
-                .chain
-                .block_read_plan(blockhash)
-                .await
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-                .map_err(read_stored_block_error)?;
-            let _permit = self.block_reads.acquire().await;
-            return match tokio::task::spawn_blocking(move || {
-                execute_get_raw_transaction(plan, txid, verbosity)
-            })
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(read_stored_block_error(
-                    crate::chain::ReadStoredBlockError::ReadFailed,
-                )),
-            };
+            return self
+                .with_block(blockhash, move |plan| {
+                    execute_get_raw_transaction(plan, txid, verbosity)
+                })
+                .await;
         }
 
         if !self.indexes.txindex {
@@ -2554,7 +2428,6 @@ fn execute_get_raw_transaction(
 
 fn execute_get_block(
     plan: crate::chain::BlockReadPlan,
-    hash: bitcoin_hashes::sha256d::Hash,
     verbosity: Verbosity,
 ) -> Result<crate::json::Value, RpcError> {
     let raw = plan.read_raw().map_err(read_stored_block_error)?;
@@ -2570,7 +2443,7 @@ fn execute_get_block(
             "Block data could not be decoded",
         ));
     };
-    if block.header.hash() != hash {
+    if block.header.hash() != info.hash {
         return Err(RpcError::new(
             RPC_INTERNAL_ERROR,
             "Block data hash mismatch",
@@ -3281,7 +3154,7 @@ pub(crate) mod fuzz {
                 proxy: crate::net::ProxyConfig::default(),
                 indexes: crate::index::IndexConfig::default(),
                 stop: std::cell::Cell::new(false),
-                block_reads: super::BlockReadLimiter::new(super::BLOCK_READ_CONCURRENCY_MAX),
+                block_reads: super::block_read_slots(),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -6326,52 +6199,32 @@ mod tests {
         );
     }
 
+    const READ_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     #[derive(Clone, Debug)]
     struct GatedReadStorage {
         inner: crate::storage::test_support::SharedSimStorage,
-        gate: std::sync::Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)>,
-        delay: std::time::Duration,
-    }
-
-    #[derive(Debug)]
-    struct GateState {
-        armed: bool,
-        entered: usize,
-        released: bool,
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     }
 
     impl GatedReadStorage {
-        fn new(
-            inner: crate::storage::test_support::SharedSimStorage,
-            armed: bool,
-            delay: std::time::Duration,
-        ) -> GatedReadStorage {
-            GatedReadStorage {
-                inner,
+        fn new() -> Self {
+            Self {
+                inner: crate::storage::test_support::SharedSimStorage::new(
+                    crate::storage::test_support::SimDisk::new(),
+                ),
+                entered: std::sync::Arc::new(tokio::sync::Notify::new()),
                 gate: std::sync::Arc::new((
-                    std::sync::Mutex::new(GateState {
-                        armed,
-                        entered: 0,
-                        released: false,
-                    }),
+                    std::sync::Mutex::new(false),
                     std::sync::Condvar::new(),
                 )),
-                delay,
-            }
-        }
-
-        fn wait_until_entered(&self, count: usize) {
-            let (lock, condvar) = &*self.gate;
-            let mut state = lock.lock().unwrap();
-            while state.entered < count {
-                state = condvar.wait(state).unwrap();
             }
         }
 
         fn release(&self) {
             let (lock, condvar) = &*self.gate;
-            let mut state = lock.lock().unwrap();
-            state.released = true;
+            *lock.lock().unwrap() = true;
             condvar.notify_all();
         }
     }
@@ -6384,18 +6237,14 @@ mod tests {
             out: &mut [crate::storage::Sector],
         ) -> Result<(), crate::storage::StorageError> {
             if matches!(file, crate::storage::FileId::BlockSegment(_)) {
-                if !self.delay.is_zero() {
-                    std::thread::sleep(self.delay);
-                }
                 let (lock, condvar) = &*self.gate;
-                let mut state = lock.lock().unwrap();
-                if state.armed {
-                    state.entered += 1;
-                    condvar.notify_all();
-                    while !state.released {
-                        state = condvar.wait(state).unwrap();
-                    }
-                }
+                self.entered.notify_one();
+                let (released, _) = condvar
+                    .wait_timeout_while(lock.lock().unwrap(), READ_GATE_TIMEOUT, |released| {
+                        !*released
+                    })
+                    .unwrap();
+                assert!(*released, "block read was never released");
             }
             self.inner.read_sectors(file, start_sector, out)
         }
@@ -6440,151 +6289,8 @@ mod tests {
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-            crate::storage::BlockSectorReader::new(std::sync::Arc::new(self.clone()))
+            std::sync::Arc::new(self.clone())
         }
-    }
-
-    struct FlagWake(std::sync::atomic::AtomicBool);
-
-    impl std::task::Wake for FlagWake {
-        fn wake(self: std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        fn wake_by_ref(self: &std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn block_read_limiter_bounds_concurrency_wakes_fifo_and_handles_drops() {
-        let limiter = super::BlockReadLimiter::new(2);
-        let flag_1 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let flag_2 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let flag_3 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let flag_4 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let waker_1 = std::task::Waker::from(std::sync::Arc::clone(&flag_1));
-        let waker_2 = std::task::Waker::from(std::sync::Arc::clone(&flag_2));
-        let waker_3 = std::task::Waker::from(std::sync::Arc::clone(&flag_3));
-        let waker_4 = std::task::Waker::from(std::sync::Arc::clone(&flag_4));
-        let mut cx_1 = std::task::Context::from_waker(&waker_1);
-        let mut cx_2 = std::task::Context::from_waker(&waker_2);
-        let mut cx_3 = std::task::Context::from_waker(&waker_3);
-        let mut cx_4 = std::task::Context::from_waker(&waker_4);
-
-        let mut a1 = Box::pin(limiter.acquire());
-        let mut a2 = Box::pin(limiter.acquire());
-        let std::task::Poll::Ready(p1) = a1.as_mut().poll(&mut cx_1) else {
-            panic!("first acquire should succeed");
-        };
-        let std::task::Poll::Ready(p2) = a2.as_mut().poll(&mut cx_1) else {
-            panic!("second acquire should succeed");
-        };
-        assert_eq!(limiter.in_flight(), 2);
-
-        let mut w1 = Box::pin(limiter.acquire());
-        let mut w2 = Box::pin(limiter.acquire());
-        let mut w3 = Box::pin(limiter.acquire());
-        assert!(w1.as_mut().poll(&mut cx_1).is_pending());
-        assert!(w1.as_mut().poll(&mut cx_2).is_pending());
-        assert!(w2.as_mut().poll(&mut cx_3).is_pending());
-        assert!(w3.as_mut().poll(&mut cx_4).is_pending());
-
-        drop(w2);
-        assert!(!flag_3.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        drop(p1);
-        assert_eq!(limiter.in_flight(), 1);
-        assert!(flag_2.0.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!flag_4.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        drop(w1);
-        assert!(flag_4.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        let std::task::Poll::Ready(p3) = w3.as_mut().poll(&mut cx_4) else {
-            panic!("w3 should acquire after handoff");
-        };
-        assert_eq!(limiter.in_flight(), 2);
-        drop(p2);
-        drop(p3);
-        assert_eq!(limiter.in_flight(), 0);
-
-        let single = super::BlockReadLimiter::new(1);
-        let sf_1 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let sf_2 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let swaker_1 = std::task::Waker::from(std::sync::Arc::clone(&sf_1));
-        let swaker_2 = std::task::Waker::from(std::sync::Arc::clone(&sf_2));
-        let mut scx_1 = std::task::Context::from_waker(&swaker_1);
-        let mut scx_2 = std::task::Context::from_waker(&swaker_2);
-
-        let mut sa1 = Box::pin(single.acquire());
-        let std::task::Poll::Ready(sp1) = sa1.as_mut().poll(&mut scx_1) else {
-            panic!("single first acquire should succeed");
-        };
-        let mut sw1 = Box::pin(single.acquire());
-        let mut sw2 = Box::pin(single.acquire());
-        assert!(sw1.as_mut().poll(&mut scx_1).is_pending());
-        assert!(sw2.as_mut().poll(&mut scx_2).is_pending());
-
-        drop(sp1);
-        assert!(sf_1.0.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!sf_2.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        let mut sa2 = Box::pin(single.acquire());
-        let std::task::Poll::Ready(sp2) = sa2.as_mut().poll(&mut scx_1) else {
-            panic!("single second acquire should take free slot");
-        };
-        assert_eq!(single.in_flight(), 1);
-
-        drop(sw1);
-        assert!(!sf_2.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        drop(sp2);
-        assert!(sf_2.0.load(std::sync::atomic::Ordering::SeqCst));
-        let std::task::Poll::Ready(sp3) = sw2.as_mut().poll(&mut scx_2) else {
-            panic!("sw2 should acquire after sp2 drops");
-        };
-        drop(sp3);
-        assert_eq!(single.in_flight(), 0);
-
-        let qf_1 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let qf_2 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let qf_3 = std::sync::Arc::new(FlagWake(std::sync::atomic::AtomicBool::new(false)));
-        let qwaker_1 = std::task::Waker::from(std::sync::Arc::clone(&qf_1));
-        let qwaker_2 = std::task::Waker::from(std::sync::Arc::clone(&qf_2));
-        let qwaker_3 = std::task::Waker::from(std::sync::Arc::clone(&qf_3));
-        let mut qcx_1 = std::task::Context::from_waker(&qwaker_1);
-        let mut qcx_2 = std::task::Context::from_waker(&qwaker_2);
-        let mut qcx_3 = std::task::Context::from_waker(&qwaker_3);
-
-        let mut qa1 = Box::pin(single.acquire());
-        let std::task::Poll::Ready(qp1) = qa1.as_mut().poll(&mut qcx_1) else {
-            panic!("single acquire should succeed");
-        };
-        let mut qw1 = Box::pin(single.acquire());
-        let mut qw2 = Box::pin(single.acquire());
-        let mut qw3 = Box::pin(single.acquire());
-        assert!(qw1.as_mut().poll(&mut qcx_1).is_pending());
-        assert!(qw2.as_mut().poll(&mut qcx_2).is_pending());
-        assert!(qw3.as_mut().poll(&mut qcx_3).is_pending());
-
-        drop(qp1);
-        assert!(qf_1.0.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!qf_3.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        drop(qw2);
-        assert!(!qf_3.0.load(std::sync::atomic::Ordering::SeqCst));
-
-        let std::task::Poll::Ready(qp2) = qw1.as_mut().poll(&mut qcx_1) else {
-            panic!("qw1 should acquire after qp1 drops");
-        };
-        drop(qp2);
-        assert!(qf_3.0.load(std::sync::atomic::Ordering::SeqCst));
-        let std::task::Poll::Ready(qp3) = qw3.as_mut().poll(&mut qcx_3) else {
-            panic!("qw3 should acquire after qp2 drops");
-        };
-        drop(qp3);
-        assert_eq!(single.in_flight(), 0);
     }
 
     fn connect_regtest_block_1(
@@ -6640,12 +6346,9 @@ mod tests {
     }
 
     #[test]
-    fn dropping_in_flight_getblock_exchange_releases_permit_and_stop_flushes_reply() {
+    fn dropping_getblock_exchange_keeps_worker_permit_and_stop_flushes_reply() {
         let regtest = crate::chainparams::Network::Regtest;
-        let sim = crate::storage::test_support::SharedSimStorage::new(
-            crate::storage::test_support::SimDisk::new(),
-        );
-        let gated = GatedReadStorage::new(sim, true, std::time::Duration::ZERO);
+        let gated = GatedReadStorage::new();
         let mut chain = crate::chain::Chain::open_with_storage(
             regtest,
             Box::new(gated.clone()),
@@ -6684,24 +6387,42 @@ mod tests {
             use tokio::io::AsyncWriteExt;
             client.write_all(request.as_bytes()).await.unwrap();
 
-            let gate_wait = gated.clone();
-            let entered = tokio::task::spawn_blocking(move || gate_wait.wait_until_entered(1));
-            let mut entered = std::pin::pin!(entered);
-            std::future::poll_fn(|context| {
-                let _ = serve.as_mut().poll(context);
-                if entered.as_mut().poll(context).is_ready() {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
+            let reserved = server
+                .block_reads
+                .try_acquire_many(u32::try_from(super::BLOCK_READ_CONCURRENCY_MAX - 1).unwrap())
+                .unwrap();
+            assert_eq!(server.block_reads.available_permits(), 1);
+            let mut entered = std::pin::pin!(gated.entered.notified());
+            let wait_for_read = std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                entered.as_mut().poll(context)
+            });
+            tokio::time::timeout(READ_GATE_TIMEOUT, wait_for_read).await.unwrap();
 
-            assert_eq!(server.block_reads.in_flight(), 1);
+            assert_eq!(server.block_reads.available_permits(), 0);
             drop(serve);
-            assert_eq!(server.block_reads.in_flight(), 0);
             drop(client);
+            assert_eq!(server.block_reads.available_permits(), 0);
+
+            let txid = block_1.transactions.as_ref().unwrap().first.txid();
+            let tx_body = format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"getrawtransaction","params":["{}",0,"{hash_1}"]}}"#,
+                crate::chain::hash_display(txid)
+            );
+            let mut transaction = Box::pin(server.answer(crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: tx_body.as_bytes(),
+            }));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(transaction.as_mut().poll(&mut context).is_pending());
             gated.release();
+            let response = tokio::time::timeout(READ_GATE_TIMEOUT, transaction).await.unwrap();
+            assert!(field(&ok_json(response), "result").as_str().is_some());
+            assert_eq!(server.block_reads.available_permits(), 1);
+            drop(reserved);
+            assert_eq!(server.block_reads.available_permits(), super::BLOCK_READ_CONCURRENCY_MAX);
 
             let listener_2 = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address_2 = listener_2.local_addr().unwrap();
@@ -6751,13 +6472,10 @@ mod tests {
     #[test]
     fn concurrent_getblock_batch_keeps_metrics_scrape_responsive_and_bounds_reactor_stall() {
         let regtest = crate::chainparams::Network::Regtest;
-        let sim = crate::storage::test_support::SharedSimStorage::new(
-            crate::storage::test_support::SimDisk::new(),
-        );
-        let delayed = GatedReadStorage::new(sim, false, std::time::Duration::from_millis(8));
+        let gated = GatedReadStorage::new();
         let mut chain = crate::chain::Chain::open_with_storage(
             regtest,
-            Box::new(delayed),
+            Box::new(gated.clone()),
             crate::fixtures::CLOCK,
         )
         .unwrap();
@@ -6805,69 +6523,32 @@ mod tests {
                 let mut rpc_stream = tokio::net::TcpStream::connect(rpc_addr).await.unwrap();
                 rpc_stream.write_all(batch_req.as_bytes()).await.unwrap();
 
-                let mut batch_reply = Vec::new();
-                let batch_read = rpc_stream.read_to_end(&mut batch_reply);
+                gated.entered.notified().await;
+                let mut stream = tokio::net::TcpStream::connect(metrics_addr).await.unwrap();
+                stream
+                    .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                assert_eq!(server.block_reads.available_permits(), super::BLOCK_READ_CONCURRENCY_MAX - 1);
+                gated.release();
 
-                let metrics_scrape = async {
-                    let mut max_scrape = std::time::Duration::ZERO;
-                    for _ in 0..5 {
-                        let start = std::time::Instant::now();
-                        let mut m_stream =
-                            tokio::net::TcpStream::connect(metrics_addr).await.unwrap();
-                        m_stream
-                            .write_all(
-                                b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                            )
-                            .await
-                            .unwrap();
-                        let mut response = String::new();
-                        m_stream.read_to_string(&mut response).await.unwrap();
-                        let elapsed = start.elapsed();
-                        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                        assert!(elapsed < std::time::Duration::from_millis(500), "{elapsed:?}");
-                        max_scrape = max_scrape.max(elapsed);
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                    max_scrape
-                };
-
-                let mut batch_read = std::pin::pin!(batch_read);
-                let mut metrics_scrape = std::pin::pin!(metrics_scrape);
-                let mut batch_done = None;
-                let mut scrape_done = None;
-                std::future::poll_fn(|context| {
-                    if batch_done.is_none()
-                        && let std::task::Poll::Ready(done) = batch_read.as_mut().poll(context)
-                    {
-                        batch_done = Some(done);
-                    }
-                    if scrape_done.is_none()
-                        && let std::task::Poll::Ready(done) = metrics_scrape.as_mut().poll(context)
-                    {
-                        scrape_done = Some(done);
-                    }
-                    if batch_done.is_some() && scrape_done.is_some() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                batch_done.unwrap().unwrap();
-                let max_scrape = scrape_done.unwrap();
-                assert!(max_scrape < crate::http::EXCHANGE_TIMEOUT);
-                String::from_utf8(batch_reply).unwrap()
+                let mut batch_reply = String::new();
+                rpc_stream.read_to_string(&mut batch_reply).await.unwrap();
+                batch_reply
             };
 
             let mut rpc_serve = std::pin::pin!(rpc_serve);
             let mut metrics_serve = std::pin::pin!(metrics_serve);
             let mut workload = std::pin::pin!(workload);
-            let batch_reply = std::future::poll_fn(|context| {
-                let _ = rpc_serve.as_mut().poll(context);
-                let _ = metrics_serve.as_mut().poll(context);
+            let run_batch = std::future::poll_fn(|context| {
+                assert!(rpc_serve.as_mut().poll(context).is_pending());
+                assert!(metrics_serve.as_mut().poll(context).is_pending());
                 workload.as_mut().poll(context)
-            })
-            .await;
+            });
+            let batch_reply = tokio::time::timeout(READ_GATE_TIMEOUT, run_batch).await.unwrap();
             let (_, json_body) = batch_reply.split_once("\r\n\r\n").unwrap();
             let parsed = crate::json::parse(json_body.as_bytes()).unwrap();
             let crate::json::Value::Array(ref items) = parsed else {
@@ -6910,17 +6591,10 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let serve = posix_server.serve(listener, |_| Ok::<(), ()>(()));
 
-            let max_tick_gap = std::cell::Cell::new(std::time::Duration::ZERO);
-            let ticker_done = std::cell::Cell::new(false);
-            let ticker = async {
-                let mut last = std::time::Instant::now();
-                while !ticker_done.get() {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    let now = std::time::Instant::now();
-                    max_tick_gap.set(max_tick_gap.get().max(now.saturating_duration_since(last)));
-                    last = now;
-                }
-            };
+            let mut last_tick = std::time::Instant::now();
+            let mut max_tick_gap = std::time::Duration::ZERO;
+            let interval = std::time::Duration::from_millis(1);
+            let mut tick = std::pin::pin!(tokio::time::sleep(interval));
             let client = async {
                 let req = format!(
                     "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {posix_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch_body}",
@@ -6930,33 +6604,40 @@ mod tests {
                 stream.write_all(req.as_bytes()).await.unwrap();
                 let mut reply = String::new();
                 stream.read_to_string(&mut reply).await.unwrap();
-                ticker_done.set(true);
                 reply
             };
 
             let mut serve = std::pin::pin!(serve);
-            let mut ticker = std::pin::pin!(ticker);
             let mut client = std::pin::pin!(client);
-            let reply = std::future::poll_fn(|context| {
-                let _ = serve.as_mut().poll(context);
-                let _ = ticker.as_mut().poll(context);
-                client.as_mut().poll(context)
-            })
-            .await;
+            let run_batch = std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                let reply = client.as_mut().poll(context);
+                if tick.as_mut().poll(context).is_ready() || reply.is_ready() {
+                    let now = std::time::Instant::now();
+                    max_tick_gap = max_tick_gap.max(now.duration_since(last_tick));
+                    last_tick = now;
+                    tick.as_mut().reset(tokio::time::Instant::now() + interval);
+                    context.waker().wake_by_ref();
+                }
+                reply
+            });
+            let reply = tokio::time::timeout(READ_GATE_TIMEOUT, run_batch).await.unwrap();
             let (_, json_body) = reply.split_once("\r\n\r\n").unwrap();
             let parsed = crate::json::parse(json_body.as_bytes()).unwrap();
             let crate::json::Value::Array(ref items) = parsed else {
                 panic!("expected batch array");
             };
             assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
-            let observed_gap = max_tick_gap.get();
+            for item in items {
+                assert_eq!(field(field(item, "result"), "hash").as_str(), Some(hash_1.as_str()));
+            }
             assert!(
-                observed_gap < std::time::Duration::from_millis(100),
-                "reactor stalled for {observed_gap:?}"
+                max_tick_gap < std::time::Duration::from_millis(100),
+                "reactor stalled for {max_tick_gap:?}"
             );
         });
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

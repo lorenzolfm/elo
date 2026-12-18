@@ -2566,7 +2566,7 @@ pub(crate) mod sim {
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-            crate::storage::BlockSectorReader::new(std::sync::Arc::new(self.clone()))
+            std::sync::Arc::new(self.clone())
         }
     }
 

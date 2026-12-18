@@ -889,60 +889,25 @@ pub(crate) enum ReadBlockError {
     Corrupt,
 }
 
-pub(crate) trait SectorRead: std::fmt::Debug + Send + Sync {
-    fn io_scratch(&self) -> Option<&IoScratch> {
-        None
-    }
+pub(crate) type BlockSectorReader = std::sync::Arc<dyn BlockRead>;
 
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError>;
-
-    fn read_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError>;
+pub(crate) trait BlockRead: std::fmt::Debug + Send + Sync {
+    fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError>;
+    fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError>;
 }
 
-impl<T: Storage + ?Sized> SectorRead for T {
-    fn io_scratch(&self) -> Option<&IoScratch> {
-        Storage::io_scratch(self)
+impl<T: Storage> BlockRead for T {
+    fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError> {
+        self.read_sectors(FileId::BlockMeta, index, std::slice::from_mut(sector))
     }
 
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        Storage::read_sectors(self, file, start_sector, out)
-    }
-
-    fn read_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        Storage::read_aligned_bytes(self, file, start_sector, out)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct BlockSectorReader(std::sync::Arc<dyn SectorRead>);
-
-impl BlockSectorReader {
-    pub(crate) fn new(reader: std::sync::Arc<dyn SectorRead>) -> BlockSectorReader {
-        BlockSectorReader(reader)
-    }
-
-    fn as_ref(&self) -> &dyn SectorRead {
-        self.0.as_ref()
+    fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
+        read_payload_sectors(
+            self,
+            FileId::BlockSegment(meta.blk_segment),
+            meta.blk_sector,
+            meta.blk_len,
+        )
     }
 }
 
@@ -1048,55 +1013,31 @@ struct PosixBlockSectorReader {
     block_meta: std::fs::File,
 }
 
-impl PosixBlockSectorReader {
-    fn with_read_handle<T>(
-        &self,
-        file: FileId,
-        f: impl FnOnce(&std::fs::File) -> Result<T, StorageError>,
-    ) -> Result<T, StorageError> {
-        match file {
-            FileId::BlockMeta => f(&self.block_meta),
-            FileId::BlockSegment(segment) => {
-                let path = self
-                    .dir
-                    .join(SegmentKind::Block.dir_name())
-                    .join(SegmentKind::Block.file_name(segment));
-                let handle = match open_read_only_file(&path, file) {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
-                        return Err(StorageError::from_io(file, Operation::Read, &eof));
-                    }
-                    Err(error) => return Err(error),
-                };
-                f(&handle)
+impl BlockRead for PosixBlockSectorReader {
+    fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError> {
+        read_sectors_from_handle(
+            &self.block_meta,
+            FileId::BlockMeta,
+            index,
+            std::slice::from_mut(sector),
+            None,
+        )
+    }
+
+    fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
+        let file = FileId::BlockSegment(meta.blk_segment);
+        let path = self
+            .dir
+            .join(SegmentKind::Block.file_name(meta.blk_segment));
+        let handle = match open_read_only_file(&path, file) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ReadBlockError::Corrupt);
             }
-            other => panic!("unsupported file for block sector reader: {other:?}"),
-        }
-    }
-}
-
-impl SectorRead for PosixBlockSectorReader {
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        assert!(!out.is_empty());
-        self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, None)
-        })
-    }
-
-    fn read_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        self.with_read_handle(file, |handle| {
-            read_aligned_bytes_from_handle(handle, file, start_sector, out)
+            Err(error) => return Err(ReadBlockError::Io(error)),
+        };
+        read_payload_chunks(None, meta.blk_sector, meta.blk_len, |start_sector, out| {
+            read_aligned_bytes_from_handle(&handle, file, start_sector, out)
         })
     }
 }
@@ -1224,11 +1165,10 @@ impl PosixStorage {
 
         let block_meta_reader =
             open_read_only_file(&dir.join(FileId::BlockMeta.name()), FileId::BlockMeta)?;
-        let block_sector_reader =
-            BlockSectorReader::new(std::sync::Arc::new(PosixBlockSectorReader {
-                dir: dir.to_path_buf(),
-                block_meta: block_meta_reader,
-            }));
+        let block_sector_reader = std::sync::Arc::new(PosixBlockSectorReader {
+            dir: blocks_dir,
+            block_meta: block_meta_reader,
+        });
 
         Ok(PosixStorage {
             dir: dir.to_path_buf(),
@@ -1869,7 +1809,7 @@ impl Storage for PosixStorage {
     ) -> Result<(), StorageError> {
         assert!(!out.is_empty());
         self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, Storage::io_scratch(self))
+            read_sectors_from_handle(handle, file, start_sector, out, self.io_scratch())
         })
     }
 
@@ -5338,60 +5278,70 @@ impl MetaSectorRow for FilterMeta {
     }
 }
 
-fn read_verified_sector_with_digests<T: MetaSectorRow>(
-    format_version: FormatVersion,
-    reader: &(impl SectorRead + ?Sized),
-    network: crate::chainparams::Network,
-    sector_index: u64,
+#[derive(Clone, Copy, Debug)]
+struct MetaSectorRead {
+    index: u64,
     prev_digest: [u8; DIGEST_SIZE],
     expected_digest: [u8; DIGEST_SIZE],
-) -> Result<Vec<T>, ReadBlockError> {
-    let mut buf = [Sector::ZERO; 1];
-    match reader.read_sectors(T::FILE, sector_index, &mut buf) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+}
+
+impl MetaSectorRead {
+    fn new(digests: &[[u8; DIGEST_SIZE]], index: usize) -> Self {
+        assert!(index < digests.len());
+        let prev_digest = if index == 0 {
+            [0; DIGEST_SIZE]
+        } else {
+            digests[index - 1]
+        };
+        Self {
+            index: u64::try_from(index).expect("sector index fits in u64"),
+            prev_digest,
+            expected_digest: digests[index],
+        }
+    }
+
+    fn read<T: MetaSectorRow>(
+        self,
+        format_version: FormatVersion,
+        network: crate::chainparams::Network,
+        read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<Vec<T>, ReadBlockError> {
+        let mut sector = Sector::ZERO;
+        match read(self.index, &mut sector) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(ReadBlockError::Corrupt);
+            }
+            Err(error) => return Err(ReadBlockError::Io(error)),
+        }
+        let mut rows = Vec::with_capacity(T::PER_SECTOR);
+        let Some(digest) = decode_chained_rows_versioned(
+            format_version,
+            network,
+            self.index,
+            self.prev_digest,
+            &sector,
+            &mut rows,
+        ) else {
+            return Err(ReadBlockError::Corrupt);
+        };
+        if digest != self.expected_digest {
             return Err(ReadBlockError::Corrupt);
         }
-        Err(error) => return Err(ReadBlockError::Io(error)),
+        Ok(rows)
     }
-    let mut rows = Vec::with_capacity(T::PER_SECTOR);
-    let Some(digest) = decode_chained_rows_versioned(
-        format_version,
-        network,
-        sector_index,
-        prev_digest,
-        &buf[0],
-        &mut rows,
-    ) else {
-        return Err(ReadBlockError::Corrupt);
-    };
-    if digest != expected_digest {
-        return Err(ReadBlockError::Corrupt);
-    }
-    Ok(rows)
 }
 
 fn read_verified_sector_versioned<T: MetaSectorRow>(
     format_version: FormatVersion,
-    reader: &(impl SectorRead + ?Sized),
+    storage: &dyn Storage,
     network: crate::chainparams::Network,
     digests: &[[u8; DIGEST_SIZE]],
     sector_index: usize,
 ) -> Result<Vec<T>, ReadBlockError> {
-    assert!(sector_index < digests.len());
-    let prev_digest = if sector_index == 0 {
-        [0; DIGEST_SIZE]
-    } else {
-        digests[sector_index - 1]
-    };
-    read_verified_sector_with_digests(
-        format_version,
-        reader,
-        network,
-        sector_index as u64,
-        prev_digest,
-        digests[sector_index],
-    )
+    MetaSectorRead::new(digests, sector_index).read(format_version, network, |index, sector| {
+        storage.read_sectors(T::FILE, index, std::slice::from_mut(sector))
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -5399,10 +5349,8 @@ enum StoredBlockMetaSource {
     Inline(BlockMeta),
     MetaSector {
         network: crate::chainparams::Network,
-        sector_index: u64,
+        sector: MetaSectorRead,
         slot: usize,
-        prev_digest: [u8; DIGEST_SIZE],
-        expected_digest: [u8; DIGEST_SIZE],
     },
 }
 
@@ -5418,29 +5366,18 @@ impl StoredBlockReadPlan {
             StoredBlockMetaSource::Inline(meta) => meta,
             StoredBlockMetaSource::MetaSector {
                 network,
-                sector_index,
+                sector,
                 slot,
-                prev_digest,
-                expected_digest,
             } => {
-                let metas = read_verified_sector_with_digests::<BlockMeta>(
-                    FormatVersion::V5,
-                    self.reader.as_ref(),
-                    network,
-                    sector_index,
-                    prev_digest,
-                    expected_digest,
-                )?;
+                let metas =
+                    sector.read::<BlockMeta>(FormatVersion::V5, network, |index, out| {
+                        self.reader.read_meta_sector(index, out)
+                    })?;
                 metas[slot]
             }
         };
-        read_payload_verified(
-            self.reader.as_ref(),
-            FileId::BlockSegment(meta.blk_segment),
-            meta.blk_sector,
-            meta.blk_len,
-            meta.blk_digest,
-        )
+        let payload = self.reader.read_block_payload(&meta)?;
+        verify_payload(payload, meta.blk_digest)
     }
 }
 
@@ -7953,33 +7890,20 @@ impl HeaderStore {
     }
 
     pub(crate) fn block_read_plan(&self, height: std::num::NonZeroUsize) -> StoredBlockReadPlan {
-        let committed = self.blocks_height();
-        let meta = if height.get() <= committed {
-            let index = height.get() - 1;
-            let full_count = (self.blocks.meta_full_sectors as usize) * BLOCK_METAS_PER_SECTOR;
-            if index >= full_count {
-                StoredBlockMetaSource::Inline(self.block_meta_tail[index - full_count])
-            } else {
-                let sector_index = (index / BLOCK_METAS_PER_SECTOR) as u64;
-                let slot = index % BLOCK_METAS_PER_SECTOR;
-                let prev_digest = if sector_index == 0 {
-                    [0; DIGEST_SIZE]
-                } else {
-                    self.block_meta_sector_digests[(sector_index - 1) as usize]
-                };
-                let expected_digest = self.block_meta_sector_digests[sector_index as usize];
-                StoredBlockMetaSource::MetaSector {
-                    network: self.network,
-                    sector_index,
-                    slot,
-                    prev_digest,
-                    expected_digest,
-                }
+        assert!(height.get() <= self.staged_blocks_height());
+        let index = height.get() - 1;
+        let digests = BlockMeta::digests(self);
+        let sector_index = index / BLOCK_METAS_PER_SECTOR;
+        let meta = if sector_index < digests.len() {
+            StoredBlockMetaSource::MetaSector {
+                network: self.network,
+                sector: MetaSectorRead::new(digests, sector_index),
+                slot: index % BLOCK_METAS_PER_SECTOR,
             }
+        } else if height.get() <= self.blocks_height() {
+            StoredBlockMetaSource::Inline(self.block_meta_tail[index % BLOCK_METAS_PER_SECTOR])
         } else {
-            let offset = height.get() - committed - 1;
-            assert!(offset < self.staged.metas.len());
-            StoredBlockMetaSource::Inline(self.staged.metas[offset])
+            StoredBlockMetaSource::Inline(self.staged.metas[index - self.blocks_height()])
         };
         StoredBlockReadPlan {
             reader: self.storage.block_sector_reader(),
@@ -10198,20 +10122,34 @@ fn segment_follows(
 }
 
 fn read_payload_sectors(
-    storage: &(impl SectorRead + ?Sized),
+    storage: &dyn Storage,
     file: FileId,
     start_sector: u32,
     byte_len: u32,
 ) -> Result<Vec<u8>, ReadBlockError> {
+    read_payload_chunks(
+        storage.io_scratch(),
+        start_sector,
+        byte_len,
+        |start, out| storage.read_aligned_bytes(file, start, out),
+    )
+}
+
+fn read_payload_chunks(
+    scratch: Option<&IoScratch>,
+    start_sector: u32,
+    byte_len: u32,
+    mut read: impl FnMut(u64, AlignedReadBuffer<'_>) -> Result<(), StorageError>,
+) -> Result<Vec<u8>, ReadBlockError> {
     assert!(byte_len >= 1);
     let total_sectors = sectors_for_bytes(byte_len) as usize;
-    with_io_scratch(storage.io_scratch(), total_sectors, |chunk_buf| {
+    with_io_scratch(scratch, total_sectors, |chunk_buf| {
         let mut payload = Vec::with_capacity(byte_len as usize);
         for sector_offset in (0..total_sectors).step_by(IO_CHUNK_SECTORS_MAX) {
             let chunk_sectors = (total_sectors - sector_offset).min(IO_CHUNK_SECTORS_MAX);
             let mut buf = chunk_buf.read_buffer(chunk_sectors);
             let chunk_start = u64::from(start_sector) + (sector_offset as u64);
-            match storage.read_aligned_bytes(file, chunk_start, buf.reborrow()) {
+            match read(chunk_start, buf.reborrow()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                     return Err(ReadBlockError::Corrupt);
@@ -10231,13 +10169,20 @@ fn read_payload_sectors(
 }
 
 fn read_payload_verified(
-    storage: &(impl SectorRead + ?Sized),
+    storage: &dyn Storage,
     file: FileId,
     start_sector: u32,
     byte_len: u32,
     expected_digest: [u8; DIGEST_SIZE],
 ) -> Result<Vec<u8>, ReadBlockError> {
     let payload = read_payload_sectors(storage, file, start_sector, byte_len)?;
+    verify_payload(payload, expected_digest)
+}
+
+fn verify_payload(
+    payload: Vec<u8>,
+    expected_digest: [u8; DIGEST_SIZE],
+) -> Result<Vec<u8>, ReadBlockError> {
     if sha256_bytes(&payload) != expected_digest {
         return Err(ReadBlockError::Corrupt);
     }
@@ -10245,7 +10190,7 @@ fn read_payload_verified(
 }
 
 fn read_filter_payload_verified(
-    storage: &(impl SectorRead + ?Sized),
+    storage: &dyn Storage,
     file: FileId,
     start_sector: u32,
     byte_len: u32,
@@ -11429,7 +11374,7 @@ pub(crate) mod test_support {
         }
 
         fn block_sector_reader(&self) -> super::BlockSectorReader {
-            super::BlockSectorReader::new(std::sync::Arc::new(self.clone()))
+            std::sync::Arc::new(self.clone())
         }
     }
 
@@ -19374,7 +19319,7 @@ mod tests {
         }
 
         fn block_sector_reader(&self) -> super::BlockSectorReader {
-            super::BlockSectorReader::new(std::sync::Arc::new(self.clone()))
+            std::sync::Arc::new(self.clone())
         }
     }
 
@@ -23054,6 +22999,65 @@ mod tests {
     }
 
     #[test]
+    fn block_read_plan_defers_metadata_io_and_rejects_reused_sectors() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut store, _, shared) =
+            open_sim(super::test_support::SimDisk::new(), network).unwrap();
+        let headers = regtest_chain_headers(super::BLOCK_METAS_PER_SECTOR + 1);
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let mut records = [super::BlockRecord {
+            raw_block: &[0x11; 128],
+            raw_undo: &[0x33; 64],
+            tx_count: 1,
+            out_count: 1,
+        }; super::BLOCK_METAS_PER_SECTOR + 1];
+        store.append_blocks(&records).unwrap();
+
+        let first = std::num::NonZeroUsize::MIN;
+        let last = std::num::NonZeroUsize::new(records.len()).unwrap();
+        shared
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::PermissionDenied);
+        let full = store.block_read_plan(first);
+        let tail = store.block_read_plan(last);
+        let super::ReadBlockError::Io(error) = full.read().unwrap_err() else {
+            panic!("expected metadata read error");
+        };
+        assert_eq!(error.file, super::FileId::BlockMeta);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        shared
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(full.read(), Err(super::ReadBlockError::Corrupt));
+        assert_eq!(full.read().unwrap(), records[0].raw_block);
+        assert_eq!(tail.read().unwrap(), records[0].raw_block);
+
+        store.truncate_blocks_to(0).unwrap();
+        records[0].raw_block = &[0x22; 128];
+        records[last.get() - 1].raw_block = &[0x44; 128];
+        store.append_blocks(&records).unwrap();
+        assert_eq!(full.read(), Err(super::ReadBlockError::Corrupt));
+        assert_eq!(tail.read(), Err(super::ReadBlockError::Corrupt));
+        assert_eq!(
+            store.block_read_plan(first).read().unwrap(),
+            records[0].raw_block
+        );
+        assert_eq!(
+            store.block_read_plan(last).read().unwrap(),
+            records[last.get() - 1].raw_block
+        );
+    }
+
+    #[test]
     fn posix_sector_reader_and_stored_block_read_plan_cover_all_sources_and_errors() {
         let network = crate::chainparams::Network::Regtest;
         let dir = std::env::temp_dir().join(format!(
@@ -23066,7 +23070,7 @@ mod tests {
         ));
         let storage = super::PosixStorage::open(&dir).unwrap();
         let (mut store, _) =
-            super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 64).unwrap();
+            super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 128).unwrap();
 
         let total_blocks = super::BLOCK_METAS_PER_SECTOR * 2 + 4;
         let headers = regtest_chain_headers(total_blocks);
@@ -23085,6 +23089,9 @@ mod tests {
         for (height, header) in headers.iter().enumerate().skip(1) {
             let mut raw = header.to_bytes().to_vec();
             raw.extend_from_slice(&u32::try_from(height).unwrap().to_le_bytes());
+            if height == total_blocks {
+                raw.resize(super::IO_CHUNK_SECTORS_MAX * super::SECTOR_SIZE + 17, 0xa5);
+            }
             expected_blocks.push(raw);
         }
         let undo = vec![0x42_u8; 90];
@@ -23123,23 +23130,22 @@ mod tests {
         }
 
         let reader = store.storage().block_sector_reader();
-        let mut missing_buf = [super::Sector::ZERO; 1];
-        let missing_err = reader
-            .as_ref()
-            .read_sectors(super::FileId::BlockSegment(99), 0, &mut missing_buf)
-            .unwrap_err();
-        assert_eq!(missing_err.kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut meta = store.block_meta(std::num::NonZeroUsize::MIN).unwrap();
+        meta.blk_segment = 99;
+        assert!(matches!(
+            reader.read_block_payload(&meta),
+            Err(super::ReadBlockError::Corrupt)
+        ));
 
         let loop_path = dir
             .join(super::SegmentKind::Block.dir_name())
             .join(super::SegmentKind::Block.file_name(98));
         std::os::unix::fs::symlink(loop_path.file_name().unwrap(), &loop_path).unwrap();
-        let loop_err = reader
-            .as_ref()
-            .read_sectors(super::FileId::BlockSegment(98), 0, &mut missing_buf)
-            .unwrap_err();
-        assert_ne!(loop_err.kind(), std::io::ErrorKind::UnexpectedEof);
-        assert_ne!(loop_err.kind(), std::io::ErrorKind::NotFound);
+        meta.blk_segment = 98;
+        assert!(matches!(
+            reader.read_block_payload(&meta),
+            Err(super::ReadBlockError::Io(_))
+        ));
 
         let sector_0_plan = store.block_read_plan(std::num::NonZeroUsize::new(1).unwrap());
         let sector_1_plan = store.block_read_plan(
@@ -23168,6 +23174,13 @@ mod tests {
             expected_blocks[super::BLOCK_METAS_PER_SECTOR]
         );
 
+        corrupt_meta[0].0[0] ^= 0xff;
+        store
+            .storage_mut()
+            .write_sectors(super::FileId::BlockMeta, 0, &corrupt_meta)
+            .unwrap();
+        assert_eq!(sector_0_plan.read().unwrap(), expected_blocks[0]);
+
         let mut corrupt_blk = [super::Sector::ZERO; 1];
         store
             .storage()
@@ -23178,14 +23191,16 @@ mod tests {
             .storage_mut()
             .write_sectors(super::FileId::BlockSegment(0), 0, &corrupt_blk)
             .unwrap();
-        let first_plan = store.block_read_plan(std::num::NonZeroUsize::new(1).unwrap());
         assert!(matches!(
-            first_plan.read(),
+            sector_0_plan.read(),
             Err(super::ReadBlockError::Corrupt)
         ));
-        assert!(tail_plan.read().is_ok());
+        assert_eq!(
+            tail_plan.read().unwrap(),
+            expected_blocks[super::BLOCK_METAS_PER_SECTOR * 2]
+        );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

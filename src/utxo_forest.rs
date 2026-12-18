@@ -11408,7 +11408,7 @@ mod tests {
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-            unimplemented!("ConcurrentCountingStorage does not support block_sector_reader")
+            std::sync::Arc::new(self.clone())
         }
     }
 
