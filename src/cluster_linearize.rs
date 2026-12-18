@@ -7,6 +7,8 @@ pub(crate) const SIZE_MAX: i32 = 4_000_000;
 const DEPENDENCIES_MAX: u64 = 64 * 64 / 4;
 
 const _: () = assert!(CLUSTER_COUNT_MAX == u64::BITS as usize);
+const _: () = assert!(FEE_MAX == 2_100_000_000_000_000);
+const _: () = assert!(SIZE_MAX == 4_000_000);
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(FEE_MAX.checked_mul(64).is_some());
@@ -503,6 +505,11 @@ impl Rng {
         usize::try_from(draw).unwrap_or(0)
     }
 
+    fn keep(&mut self, seen: &mut usize) -> bool {
+        *seen += 1;
+        self.below(*seen) == 0
+    }
+
     fn bit(&mut self) -> bool {
         self.next() & 1 == 1
     }
@@ -604,6 +611,7 @@ pub(crate) const STEP_COST_MAX: u64 = 13 * N + OPTIMIZE_STEP_COST_MAX;
 const _: () = assert!(N == 64);
 const _: () = assert!(DEPENDENCIES_MAX == 1024);
 const _: () = assert!(18 * N + MINIMIZE_STEP_COST_MAX <= STEP_COST_MAX);
+const _: () = assert!(MINIMIZE_STEP_COST_MAX == 2_391);
 const _: () = assert!(FIXED_COST_MAX == 266_437);
 const _: () = assert!(STEP_COST_MAX == 94_795);
 
@@ -804,7 +812,7 @@ impl<'a> SpanningForestState<'a> {
     fn pick_merge_candidate(&mut self, chunk_idx: usize, downward: bool) -> Option<usize> {
         let mut best_feerate = self.set_info[chunk_idx].feerate;
         let mut best_idx = None;
-        let mut best_tiebreak = 0;
+        let mut ties = 0;
         let (up, down) = self.reachable[chunk_idx];
         let mut todo = if downward { down } else { up };
         let mut steps = 0;
@@ -821,11 +829,12 @@ impl<'a> SpanningForestState<'a> {
             if order.is_gt() {
                 continue;
             }
-            let tiebreak = self.rng.next();
-            if order.is_lt() || tiebreak >= best_tiebreak {
+            if order.is_lt() {
+                ties = 0;
+            }
+            if self.rng.keep(&mut ties) {
                 best_feerate = reached.feerate;
                 best_idx = Some(reached_idx);
-                best_tiebreak = tiebreak;
             }
         }
         self.cost.pick_merge_candidate(steps);
@@ -878,19 +887,13 @@ impl<'a> SpanningForestState<'a> {
     fn pick_dependency_to_split(&mut self, chunk_idx: usize) -> Option<(usize, usize)> {
         let chunk_info = self.set_info[chunk_idx];
         let mut candidate = None;
-        let mut candidate_tiebreak = 0;
+        let mut seen = 0;
         for tx_idx in chunk_info.transactions {
             for child_idx in self.tx_data[tx_idx].active_children {
                 let dep_top = self.set_info[self.tx_data[tx_idx].dep_top_idx[child_idx]];
-                if !dep_top.feerate.higher(chunk_info.feerate) {
-                    continue;
+                if dep_top.feerate.higher(chunk_info.feerate) && self.rng.keep(&mut seen) {
+                    candidate = Some((tx_idx, child_idx));
                 }
-                let tiebreak = self.rng.next();
-                if tiebreak < candidate_tiebreak {
-                    continue;
-                }
-                candidate = Some((tx_idx, child_idx));
-                candidate_tiebreak = tiebreak;
             }
         }
         self.cost
@@ -1004,7 +1007,7 @@ impl<'a> SpanningForestState<'a> {
         let move_pivot_down = flags & MOVE_PIVOT_DOWN != 0;
         let second_stage = flags & SECOND_STAGE != 0;
         let mut candidate = None;
-        let mut candidate_tiebreak = 0;
+        let mut seen = 0;
         let mut have_any = false;
         for tx_idx in chunk_info.transactions {
             for child_idx in self.tx_data[tx_idx].active_children {
@@ -1013,12 +1016,9 @@ impl<'a> SpanningForestState<'a> {
                     continue;
                 }
                 have_any = true;
-                if move_pivot_down == dep_top.transactions.contains(pivot) {
-                    continue;
-                }
-                let tiebreak = self.rng.next() | 1;
-                if tiebreak > candidate_tiebreak {
-                    candidate_tiebreak = tiebreak;
+                if move_pivot_down != dep_top.transactions.contains(pivot)
+                    && self.rng.keep(&mut seen)
+                {
                     candidate = Some((tx_idx, child_idx));
                 }
             }
@@ -2191,6 +2191,27 @@ mod tests {
                 cost: 4
             }
         );
+    }
+
+    #[test]
+    fn linearize_cost_is_reproducible_for_a_seed() {
+        let cases = [
+            (0, 7377),
+            (3, 9459),
+            (40, 8897),
+            (100, 8226),
+            (150, 12917),
+            (226, 4018),
+        ];
+        for (at, cost) in cases {
+            let (hex, expected) = crate::fixtures::cluster_linearize::OPTIMAL[at];
+            let depgraph = decode(hex);
+            let result = super::linearize(&depgraph, u64::MAX, 42, support::index_order, &[]);
+            assert_eq!(result.linearization, expected);
+            assert_eq!(result.cost, cost, "{at}");
+            let again = super::linearize(&depgraph, u64::MAX, 42, support::index_order, &[]);
+            assert_eq!(again, result);
+        }
     }
 
     #[test]
