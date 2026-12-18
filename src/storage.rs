@@ -7591,6 +7591,34 @@ impl HeaderStore {
         Ok(())
     }
 
+    fn clean_superblock(&self, sequence: SuperblockSequence) -> Superblock {
+        let last_sector_digest = self
+            .sector_digests
+            .last()
+            .copied()
+            .unwrap_or([0; DIGEST_SIZE]);
+        Superblock {
+            state: SuperblockState::Clean { sequence },
+            header_count: self.header_count,
+            full_sectors: self.sector_digests.len() as u64,
+            last_sector_digest,
+            tip_hash: self.tip_hash,
+            tip_work: self.tip_work,
+            tail: self.header_tail.clone(),
+            blocks: self.blocks,
+            block_meta_tail: self.block_meta_tail.clone(),
+            filters: self.filters,
+            filter_meta_tail: self.filter_meta_tail.clone(),
+            utxo: self.utxo.clone(),
+            txpos: self.txpos,
+            txpos_meta_tail: self.txpos_meta_tail.clone(),
+            txpos_dir_tail: self.txpos_dir_tail.clone(),
+            txpos_data_tail: self.txpos_data_tail.clone(),
+            txid: self.txid.clone(),
+            txid_meta_tail: self.txid_meta_tail.clone(),
+        }
+    }
+
     pub(crate) fn needs_recovery(&self) -> bool {
         self.needs_recovery
     }
@@ -8327,32 +8355,11 @@ impl HeaderStore {
             new_blocks.meta_full_sectors
         );
         let next_sequence = self.sequence.next()?;
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
             blocks: new_blocks,
             block_meta_tail: new_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -8396,32 +8403,9 @@ impl HeaderStore {
             assert_eq!(utxo.coins_count, 0);
         }
         let next_sequence = self.sequence.next()?;
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -8443,32 +8427,11 @@ impl HeaderStore {
             assert!(grid.user_root.is_none());
         }
         let next_sequence = self.sequence.next()?;
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
             blocks: BlockCursor::EMPTY,
             block_meta_tail: Vec::new(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
             utxo: utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -8688,32 +8651,10 @@ impl HeaderStore {
             next_out_num,
         };
 
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
             blocks: new_blocks,
             block_meta_tail: new_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
-            utxo: self.utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
 
@@ -9032,32 +8973,10 @@ impl HeaderStore {
         }
         let next_sequence = self.sequence.next()?;
         let (new_blocks, new_meta_tail) = self.compute_truncated_blocks(target_height)?;
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
             blocks: new_blocks,
             block_meta_tail: new_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
-            utxo: self.utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -9522,32 +9441,10 @@ impl HeaderStore {
         assert!(new_filter_count <= current_filter_count.max(connected_count));
         let next_sequence = self.sequence.next()?;
 
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
             filters: prepared.new_filters,
             filter_meta_tail: prepared.new_meta_tail.clone(),
-            utxo: self.utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -9674,32 +9571,10 @@ impl HeaderStore {
         let next_sequence = self.sequence.next()?;
         let old_filters = self.filters;
         let (new_filters, new_meta_tail) = self.compute_truncated_filters(target_count)?;
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
             filters: new_filters,
             filter_meta_tail: new_meta_tail.clone(),
-            utxo: self.utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
 
@@ -10310,32 +10185,12 @@ impl HeaderStore {
         assert!(new_height_count <= current_height_count.max(connected_count));
         let next_sequence = self.sequence.next()?;
 
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
-            utxo: self.utxo.clone(),
             txpos: prepared.new_txpos,
             txpos_meta_tail: prepared.new_meta_tail.clone(),
             txpos_dir_tail: prepared.new_dir_tail.clone(),
             txpos_data_tail: prepared.new_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -10463,32 +10318,12 @@ impl HeaderStore {
         let (new_txpos, new_meta_tail, new_dir_tail, new_data_tail) =
             self.compute_truncated_txpos(target_count)?;
 
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
-            utxo: self.utxo.clone(),
             txpos: new_txpos,
             txpos_meta_tail: new_meta_tail.clone(),
             txpos_dir_tail: new_dir_tail.clone(),
             txpos_data_tail: new_data_tail.clone(),
-            txid: self.txid.clone(),
-            txid_meta_tail: self.txid_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -11101,32 +10936,10 @@ impl HeaderStore {
         assert!(new_height_count <= current_height_count.max(connected_count));
         let next_sequence = self.sequence.next()?;
 
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
-            utxo: self.utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
             txid: prepared.new_txid.clone(),
             txid_meta_tail: prepared.new_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
@@ -11340,32 +11153,10 @@ impl HeaderStore {
             (cursor, new_meta_tail, Some((lsm, prepared)))
         };
 
-        let last_header_digest = self
-            .sector_digests
-            .last()
-            .copied()
-            .unwrap_or([0; DIGEST_SIZE]);
         let superblock = Superblock {
-            state: SuperblockState::Clean {
-                sequence: next_sequence,
-            },
-            header_count: self.header_count,
-            full_sectors: self.sector_digests.len() as u64,
-            last_sector_digest: last_header_digest,
-            tip_hash: self.tip_hash,
-            tip_work: self.tip_work,
-            tail: self.header_tail.clone(),
-            blocks: self.blocks,
-            block_meta_tail: self.block_meta_tail.clone(),
-            filters: self.filters,
-            filter_meta_tail: self.filter_meta_tail.clone(),
-            utxo: self.utxo.clone(),
-            txpos: self.txpos,
-            txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
             txid: new_txid.clone(),
             txid_meta_tail: new_meta_tail.clone(),
+            ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
