@@ -562,6 +562,7 @@ pub(crate) struct ChainInner {
     assume_valid: AssumeValidState,
     work_min: crate::pow::Work,
     store: StoreState,
+    size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
     change_generation: u64,
     change_wakers: Vec<std::task::Waker>,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
@@ -1120,8 +1121,9 @@ impl Chain {
 
     #[cfg(test)]
     pub(crate) fn replace_store_for_test(&mut self, store: crate::storage::HeaderStore) {
-        self.inner.borrow_mut().store =
-            StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        let mut inner = self.inner.borrow_mut();
+        inner.size_on_disk = store.cached_size_on_disk();
+        inner.store = StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
     }
 
     pub fn filter_height(&self) -> Option<usize> {
@@ -2397,6 +2399,7 @@ impl ChainInner {
             chain.utxo.coins_count(),
             store.utxo_checkpoint().coins_count
         );
+        chain.size_on_disk = store.cached_size_on_disk();
         chain.store = StoreState::Persistent(std::sync::Arc::new(std::sync::Mutex::new(store)));
         Ok(chain)
     }
@@ -2433,6 +2436,7 @@ impl ChainInner {
             assume_valid,
             work_min,
             store: StoreState::Memory,
+            size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             change_generation: 0,
             change_wakers: Vec::new(),
             snapshot_tx: None,
@@ -4687,7 +4691,9 @@ impl ChainInner {
             clock,
         );
         let size_on_disk = match &self.store {
-            StoreState::Persistent(store) => lock_header_store(store).size_on_disk(),
+            StoreState::Persistent(_) => {
+                self.size_on_disk.load(std::sync::atomic::Ordering::Acquire)
+            }
             StoreState::Memory | StoreState::CommitInFlight => 0,
         };
         BlockchainInfo {
@@ -5503,6 +5509,7 @@ mod tests {
             assume_valid: super::AssumeValidState::from_config(network.default_assume_valid()),
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
+            size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             change_generation: 0,
             change_wakers: Vec::new(),
             snapshot_tx: None,
