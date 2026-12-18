@@ -548,6 +548,7 @@ fn is_taproot_witness_standard(items: &[&[u8]]) -> bool {
 }
 
 #[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     use crate::serialize::Decode;
 
@@ -1760,6 +1761,17 @@ mod tests {
                 .as_slice(),
             [16]
         );
+        let mut at_limit: Vec<u8> = Vec::new();
+        for _ in 0..20 {
+            at_limit.extend(push(&[7; 497]));
+        }
+        assert_eq!(at_limit.len(), crate::script::SCRIPT_SIZE_MAX);
+        assert_eq!(
+            super::redeem_script(&at_limit).unwrap().as_slice(),
+            [7; 497]
+        );
+        at_limit.push(crate::script::OP_0);
+        assert_eq!(super::redeem_script(&at_limit), None);
         assert_eq!(
             super::redeem_script(&[1, 7, crate::script::OP_0, 2, 8, 9])
                 .unwrap()
