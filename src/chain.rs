@@ -295,42 +295,6 @@ impl StoreLocks {
     fn size_on_disk(&self) -> u64 {
         self.size_on_disk.load(std::sync::atomic::Ordering::Acquire)
     }
-
-    pub(crate) fn flush_filters(&self) -> Result<(), crate::storage::StorageError> {
-        let _writer = self.lock_index_writer();
-        let snapshot = lock_header_store(self).begin_flush_filters()?;
-        if let Some(snapshot) = snapshot {
-            let prepared = crate::storage::HeaderStore::prepare_filter_flush(snapshot)?;
-            let mut guard = lock_header_store(self);
-            guard.commit_prepared_filters(prepared)?;
-            assert!(guard.filter_buffer_is_empty());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn flush_txpos(&self) -> Result<(), crate::storage::StorageError> {
-        let _writer = self.lock_index_writer();
-        let snapshot = lock_header_store(self).begin_flush_txpos()?;
-        if let Some(snapshot) = snapshot {
-            let prepared = crate::storage::HeaderStore::prepare_txpos_flush(snapshot)?;
-            let mut guard = lock_header_store(self);
-            guard.commit_prepared_txpos(prepared)?;
-            assert!(guard.txpos_buffer_is_empty());
-        }
-        Ok(())
-    }
-
-    fn flush_txid(&self) -> Result<(), crate::storage::StorageError> {
-        let _writer = self.lock_index_writer();
-        let snapshot = lock_header_store(self).begin_flush_txid()?;
-        if let Some(snapshot) = snapshot {
-            let prepared = crate::storage::HeaderStore::prepare_txid_flush(snapshot)?;
-            let mut guard = lock_header_store(self);
-            guard.commit_prepared_txid(prepared)?;
-            assert!(guard.txid_buffer_is_empty());
-        }
-        Ok(())
-    }
 }
 
 pub(crate) fn lock_header_store(
@@ -2703,7 +2667,7 @@ impl ChainInner {
         if meta.block_hash != *expected_hash.as_byte_array() {
             return Ok(None);
         }
-        let bytes = match store.read_filter_payload_at(height, &meta) {
+        let bytes = match store.read_filter_payload(&meta) {
             Ok(bytes) => bytes,
             Err(crate::storage::ReadBlockError::Io(error)) => {
                 return Err(crate::index::IndexError::new(
@@ -4221,9 +4185,7 @@ impl ChainInner {
         self.notify_change();
         self.maybe_compact()?;
         if let StoreState::Persistent(store) = &self.store {
-            store.flush_filters()?;
-            store.flush_txpos()?;
-            store.flush_txid()?;
+            crate::index::flush_indexes(store)?;
         }
         Ok(())
     }

@@ -1052,42 +1052,11 @@ fn owner_loop(
                         crate::index::IndexErrorKind::NoStore,
                     ))
                 } else {
-                    match crate::index::step_consumers_on_inner(
+                    crate::index::step_consumers_on_inner(
                         &mut inner,
                         &mut index_consumers,
                         batch_max,
-                    ) {
-                        Ok(commits) => {
-                            let connected_count = inner.connected_height() + 1;
-                            if let Some(store) = inner.shared_store() {
-                                let (flush_filters, flush_txpos) = if commits.is_empty() {
-                                    (true, true)
-                                } else {
-                                    let guard = crate::chain::lock_header_store(&store);
-                                    (
-                                        guard.filter_count() == connected_count,
-                                        guard.txpos_count() == connected_count,
-                                    )
-                                };
-                                let mut flush_result = Ok(());
-                                if flush_filters {
-                                    flush_result = store.flush_filters();
-                                }
-                                if flush_result.is_ok() && flush_txpos {
-                                    flush_result = store.flush_txpos();
-                                }
-                                match flush_result {
-                                    Ok(()) => Ok(commits),
-                                    Err(error) => Err(crate::index::IndexError::new(
-                                        crate::index::IndexErrorKind::Storage(error),
-                                    )),
-                                }
-                            } else {
-                                Ok(commits)
-                            }
-                        }
-                        Err(error) => Err(error),
-                    }
+                    )
                 };
                 let _ = reply.send(result);
             }
