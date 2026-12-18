@@ -11,6 +11,8 @@ mod blockfilter;
 pub mod chain;
 mod chain_owner;
 pub mod chainparams;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired to the mempool in #374"))]
+mod cluster_linearize;
 pub mod config;
 mod grid;
 mod headerssync;
@@ -65,6 +67,7 @@ pub mod fuzz {
     pub use crate::bip324::fuzz::bip324;
     pub use crate::block::fuzz::block;
     pub use crate::blockfilter::fuzz::blockfilter;
+    pub use crate::cluster_linearize::fuzz::cluster_linearize;
     pub use crate::config::fuzz::config_toml;
     pub use crate::grid::fuzz::grid;
     pub use crate::net::fuzz::frame;
