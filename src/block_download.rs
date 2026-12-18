@@ -375,6 +375,18 @@ impl BlockDownloader {
         earliest
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_hash(
+        &self,
+        peer: crate::p2p_bounds::PeerId,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> bool {
+        self.window
+            .as_ref()
+            .and_then(|window| window.peers.get(&peer))
+            .is_some_and(|entry| entry.positions.iter().any(|pos| pos.hash() == hash))
+    }
+
     pub(crate) fn match_block(
         &self,
         chain: &impl crate::chain::ChainAccess,

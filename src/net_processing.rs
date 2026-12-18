@@ -1154,6 +1154,7 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
+    #[cfg(test)]
     pub(crate) fn on_chain(chain: &crate::chain::Chain) -> Progress {
         Progress::from_chain(chain, None)
     }
@@ -1198,6 +1199,7 @@ impl Progress {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_chain(
         chain: &crate::chain::Chain,
         low_work_download: Option<LowWorkDownload>,
@@ -1205,6 +1207,7 @@ impl Progress {
         Progress::from_chain_with_peer(chain, low_work_download, 0, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_chain_with_peer(
         chain: &crate::chain::Chain,
         low_work_download: Option<LowWorkDownload>,
@@ -1514,6 +1517,7 @@ pub(crate) trait ChainStore {
     ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError>;
 }
 
+#[cfg(test)]
 impl ChainStore for crate::chain::Chain {
     type Chain = crate::chain::Chain;
     fn chain(&self) -> &crate::chain::Chain {
@@ -4419,7 +4423,11 @@ pub(crate) mod fuzz {
         let (network, work_min, work_min_model) = script_network_work_min(script.byte());
         let nonce = script.nonce();
         let timestamp = nonce.cast_signed();
-        let mut chain = crate::chain::Chain::new(network);
+        let mut chain = crate::chain::ChainInner::new_with_config(
+            network,
+            network.default_assume_valid(),
+            crate::script_pool::ScriptPool::single_thread(),
+        );
         let (handshake, outbound) = super::HandshakeMachine::begin(PEER_ADDRESS, timestamp, nonce);
         machines_start_check(&outbound, timestamp, nonce);
         match handshake_run(&mut script, handshake, nonce) {
@@ -4517,7 +4525,7 @@ pub(crate) mod fuzz {
     impl FuzzPeer {
         fn receive(
             self,
-            chain: &mut crate::chain::Chain,
+            chain: &mut crate::chain::ChainInner,
             message: &crate::transport::Message,
             clock: u64,
             now: std::time::Instant,
@@ -4563,7 +4571,7 @@ pub(crate) mod fuzz {
 
         fn progress(
             &self,
-            chain: &crate::chain::Chain,
+            chain: &crate::chain::ChainInner,
             now: std::time::Instant,
         ) -> super::Progress {
             match self {
@@ -4574,7 +4582,7 @@ pub(crate) mod fuzz {
                     let peer_stall = state.active_stall(Some(blocks), now).map(|warning| {
                         super::TrackedStall::new(warning, std::time::Instant::now())
                     });
-                    super::Progress::from_chain_with_peer(
+                    super::Progress::from_chain_access(
                         chain,
                         low_work_download,
                         blocks_in_flight,
@@ -4641,7 +4649,7 @@ pub(crate) mod fuzz {
 
     fn peer_run(
         script: &mut Script,
-        chain: &mut crate::chain::Chain,
+        chain: &mut crate::chain::ChainInner,
         peer: super::SyncingState,
         network: crate::chainparams::Network,
         work_min: u128,
@@ -4684,7 +4692,7 @@ pub(crate) mod fuzz {
     }
 
     fn peer_tick(
-        chain: &crate::chain::Chain,
+        chain: &crate::chain::ChainInner,
         peer: FuzzPeer,
         model: &mut PeerModel,
         now: std::time::Instant,
@@ -4812,7 +4820,7 @@ pub(crate) mod fuzz {
     }
 
     fn peer_receive(
-        chain: &mut crate::chain::Chain,
+        chain: &mut crate::chain::ChainInner,
         peer: FuzzPeer,
         model: &mut PeerModel,
         message: &crate::transport::Message,
@@ -4863,7 +4871,7 @@ pub(crate) mod fuzz {
         })
     }
 
-    fn branch_tip_check(chain: &crate::chain::Chain, peer: &FuzzPeer, model: &PeerModel) {
+    fn branch_tip_check(chain: &crate::chain::ChainInner, peer: &FuzzPeer, model: &PeerModel) {
         let connected = chain.connected_height();
         assert_eq!(connected, model.connected_height);
         let tip = match peer {

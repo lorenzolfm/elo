@@ -641,6 +641,7 @@ impl UtxoSet {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rebuild_spent_bitset(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -664,6 +665,7 @@ impl UtxoSet {
         Ok(bitset)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn nursery_bitset_and_out_ranges(
         &self,
     ) -> Option<(

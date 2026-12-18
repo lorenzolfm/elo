@@ -97,8 +97,14 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
         .build()
         .expect("tokio runtime");
     let body = runtime.block_on(async {
-        let chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
-        let metrics = elo::metrics::Metrics::new(&chain);
+        let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
+            elo::chainparams::Network::Regtest,
+            elo::chainparams::Network::Regtest.default_assume_valid(),
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .expect("spawn chain owner");
+        let metrics = elo::metrics::Metrics::from_handle(&chain);
         let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         let listener = elo::metrics::Metrics::listen(addr).expect("bind metrics listener");
         let bound = listener.local_addr().expect("local_addr");
@@ -134,9 +140,14 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
                 std::task::Poll::Pending => std::task::Poll::Pending,
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), scrape)
+        let body = tokio::time::timeout(std::time::Duration::from_secs(5), scrape)
             .await
-            .expect("metrics scrape timed out")
+            .expect("metrics scrape timed out");
+        owner
+            .shutdown_without_flush()
+            .await
+            .expect("shutdown chain owner");
+        body
     });
 
     assert!(
@@ -940,9 +951,15 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
         COOKIE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     runtime.block_on(async {
-        let chain = elo::chain::Chain::new(elo::chainparams::Network::Regtest);
-        let server = elo::rpc::Server::start(
-            chain.view(),
+        let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
+            elo::chainparams::Network::Regtest,
+            elo::chainparams::Network::Regtest.default_assume_valid(),
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .expect("spawn chain owner");
+        let server = elo::rpc::Server::start_with_handle(
+            chain.clone(),
             cookie_path.clone(),
             std::time::Instant::now(),
             Vec::new,
@@ -970,9 +987,14 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
                 std::task::Poll::Pending => std::task::Poll::Pending,
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), scrape)
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(5), scrape)
             .await
-            .expect("RPC help scrape timed out")
+            .expect("RPC help scrape timed out");
+        owner
+            .shutdown_without_flush()
+            .await
+            .expect("shutdown chain owner");
+        rows
     })
 }
 

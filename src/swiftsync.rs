@@ -833,6 +833,7 @@ impl SpentBitset {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn all_spent(len: u64) -> SpentBitset {
         assert!(len <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         SpentBitset {

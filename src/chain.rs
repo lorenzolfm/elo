@@ -32,13 +32,9 @@ impl ChainId {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub struct Chain {
-    inner: std::rc::Rc<std::cell::RefCell<ChainInner>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ChainView {
     inner: std::rc::Rc<std::cell::RefCell<ChainInner>>,
 }
 
@@ -257,8 +253,6 @@ impl std::fmt::Display for ProduceHintsError {
 }
 
 impl std::error::Error for ProduceHintsError {}
-
-const CHANGE_WAKERS_MAX: usize = 16;
 
 pub(crate) type SharedHeaderStore = std::sync::Arc<StoreLocks>;
 
@@ -597,8 +591,8 @@ pub(crate) struct ChainInner {
     assume_valid: AssumeValidState,
     work_min: crate::pow::Work,
     store: StoreState,
+    #[cfg(test)]
     change_generation: u64,
-    change_wakers: Vec<std::task::Waker>,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
 }
 
@@ -915,6 +909,7 @@ pub(crate) struct Ancestors<'a> {
     batch: &'a [crate::block::BlockHeader],
 }
 
+#[cfg(test)]
 impl Chain {
     fn wrap(inner: ChainInner) -> Chain {
         Chain {
@@ -1113,10 +1108,104 @@ impl Chain {
         inner.utxo.spent_bitset().map(f)
     }
 
-    pub fn view(&self) -> ChainView {
-        ChainView {
-            inner: std::rc::Rc::clone(&self.inner),
+    pub(crate) fn with_inner<R>(&self, f: impl FnOnce(&ChainInner) -> R) -> R {
+        f(&self.inner.borrow())
+    }
+
+    pub(crate) fn into_inner(self) -> ChainInner {
+        std::rc::Rc::try_unwrap(self.inner)
+            .expect("test Chain has unique ownership")
+            .into_inner()
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.inner.borrow().connected_height()
+    }
+
+    pub(crate) fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
+        self.inner.borrow().block_hash(height)
+    }
+
+    pub(crate) fn header(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<crate::block::BlockHeader> {
+        self.inner.borrow().header(hash)
+    }
+
+    pub(crate) fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
+        self.inner.borrow().header_info(hash)
+    }
+
+    pub(crate) fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
+        self.inner.borrow().blockchain_info(clock)
+    }
+
+    pub(crate) fn read_raw_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Vec<u8>, ReadStoredBlockError> {
+        self.inner.borrow().read_raw_block(hash)
+    }
+
+    pub(crate) fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        self.inner.borrow().read_block(hash)
+    }
+
+    pub(crate) fn block_read_plan(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<BlockReadPlan, ReadStoredBlockError> {
+        self.inner.borrow().block_read_plan(hash)
+    }
+
+    pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
+        let store = self.shared_store()?;
+        Some(lock_header_store(&store).staged_blocks_height())
+    }
+
+    pub(crate) fn committed_block_hash(
+        &self,
+        height: usize,
+    ) -> Option<bitcoin_hashes::sha256d::Hash> {
+        let inner = self.inner.borrow();
+        let StoreState::Persistent(store) = &inner.store else {
+            return None;
+        };
+        let staged_height = lock_header_store(store).staged_blocks_height();
+        (height <= staged_height).then(|| inner.header_at(height).hash())
+    }
+
+    pub(crate) fn shared_store(&self) -> Option<SharedHeaderStore> {
+        match &self.inner.borrow().store {
+            StoreState::Persistent(store) => Some(std::sync::Arc::clone(store)),
+            StoreState::Memory | StoreState::CommitInFlight => None,
         }
+    }
+
+    pub(crate) fn with_store<R>(
+        &self,
+        f: impl FnOnce(&crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        let store = self.shared_store()?;
+        let guard = lock_header_store(&store);
+        Some(f(&guard))
+    }
+
+    pub(crate) fn with_store_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        let store = self.shared_store()?;
+        let mut guard = lock_header_store(&store);
+        Some(f(&mut guard))
+    }
+
+    pub(crate) fn change_generation(&self) -> u64 {
+        self.inner.borrow().change_generation
     }
 
     #[cfg(test)]
@@ -1468,6 +1557,10 @@ impl Chain {
         self.inner.borrow().forest_metrics()
     }
 
+    pub(crate) fn is_commit_in_flight(&self) -> bool {
+        self.inner.borrow().is_commit_in_flight()
+    }
+
     #[cfg(test)]
     fn next_out_num(&self) -> u64 {
         self.inner.borrow().next_out_num()
@@ -1530,6 +1623,7 @@ impl Chain {
     }
 }
 
+#[cfg(test)]
 impl ChainAccess for Chain {
     fn id(&self) -> ChainId {
         Chain::id(self)
@@ -1763,176 +1857,6 @@ impl ChainAccess for ChainInner {
         ConnectBlocksError,
     > {
         ChainInner::connect_blocks_indexed(self, first, rest)
-    }
-}
-
-impl ChainView {
-    pub fn tip(&self) -> Tip {
-        self.inner.borrow().tip()
-    }
-
-    pub(crate) fn block_count(&self) -> usize {
-        self.inner.borrow().connected_height()
-    }
-
-    pub(crate) fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.inner.borrow().best_block_hash()
-    }
-
-    pub(crate) fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
-        self.inner.borrow().block_hash(height)
-    }
-
-    pub(crate) fn header(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Option<crate::block::BlockHeader> {
-        self.inner.borrow().header(hash)
-    }
-
-    pub(crate) fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
-        self.inner.borrow().header_info(hash)
-    }
-
-    pub(crate) fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
-        self.inner.borrow().blockchain_info(clock)
-    }
-
-    pub(crate) fn tip_bits(&self) -> u32 {
-        self.inner.borrow().tip_bits()
-    }
-
-    pub(crate) fn chain_tips(&self) -> ChainTips {
-        self.inner.borrow().chain_tips()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_raw_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Vec<u8>, ReadStoredBlockError> {
-        self.inner.borrow().read_raw_block(hash)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
-        self.inner.borrow().read_block(hash)
-    }
-
-    pub(crate) fn block_read_plan(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<BlockReadPlan, ReadStoredBlockError> {
-        self.inner.borrow().block_read_plan(hash)
-    }
-
-    pub(crate) fn index_status(&self) -> Result<(usize, ActiveIndexHeights), ReadIndexError> {
-        let inner = self.inner.borrow();
-        if inner.is_commit_in_flight() {
-            return Err(ReadIndexError::CommitInFlight);
-        }
-        let indexes = inner
-            .with_store(|store| inner.active_indexes(store))
-            .unwrap_or_default();
-        Ok((inner.connected_height(), indexes))
-    }
-
-    pub(crate) fn read_filter_by_hash(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<crate::index::StoredFilter, ReadIndexError> {
-        self.inner.borrow().read_filter_by_hash(hash)
-    }
-
-    pub(crate) fn read_indexed_transaction(
-        &self,
-        txid: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<IndexedTransaction, ReadIndexError> {
-        self.inner.borrow().read_indexed_transaction(txid)
-    }
-
-    pub(crate) fn network(&self) -> crate::chainparams::Network {
-        self.inner.borrow().network()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn committed_blocks_height(&self) -> Option<usize> {
-        let store = self.shared_store()?;
-        Some(lock_header_store(&store).staged_blocks_height())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn committed_block_hash(
-        &self,
-        height: usize,
-    ) -> Option<bitcoin_hashes::sha256d::Hash> {
-        let inner = self.inner.borrow();
-        let StoreState::Persistent(store) = &inner.store else {
-            return None;
-        };
-        let staged_height = lock_header_store(store).staged_blocks_height();
-        (height <= staged_height).then(|| inner.header_at(height).hash())
-    }
-
-    pub(crate) fn header_hash_at(&self, height: usize) -> bitcoin_hashes::sha256d::Hash {
-        self.inner.borrow().header_at(height).hash()
-    }
-
-    pub(crate) fn shared_store(&self) -> Option<SharedHeaderStore> {
-        match &self.inner.borrow().store {
-            StoreState::Persistent(store) => Some(std::sync::Arc::clone(store)),
-            StoreState::Memory | StoreState::CommitInFlight => None,
-        }
-    }
-
-    pub(crate) fn is_commit_in_flight(&self) -> bool {
-        matches!(self.inner.borrow().store, StoreState::CommitInFlight)
-    }
-
-    pub(crate) fn change_generation(&self) -> u64 {
-        self.inner.borrow().change_generation
-    }
-
-    pub(crate) async fn wait_change(&self, seen_generation: u64) {
-        std::future::poll_fn(|context| {
-            let mut inner = self.inner.borrow_mut();
-            if inner.change_generation != seen_generation {
-                return std::task::Poll::Ready(());
-            }
-            let waker = context.waker();
-            if !inner
-                .change_wakers
-                .iter()
-                .any(|existing| existing.will_wake(waker))
-            {
-                assert!(inner.change_wakers.len() < CHANGE_WAKERS_MAX);
-                inner.change_wakers.push(waker.clone());
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-    }
-
-    pub(crate) fn with_store<R>(
-        &self,
-        f: impl FnOnce(&crate::storage::HeaderStore) -> R,
-    ) -> Option<R> {
-        let store = self.shared_store()?;
-        let guard = lock_header_store(&store);
-        Some(f(&guard))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_store_mut<R>(
-        &self,
-        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
-    ) -> Option<R> {
-        let store = self.shared_store()?;
-        let mut guard = lock_header_store(&store);
-        Some(f(&mut guard))
     }
 }
 
@@ -2477,8 +2401,8 @@ impl ChainInner {
             assume_valid,
             work_min,
             store: StoreState::Memory,
+            #[cfg(test)]
             change_generation: 0,
-            change_wakers: Vec::new(),
             snapshot_tx: None,
         }
     }
@@ -2580,9 +2504,9 @@ impl ChainInner {
     }
 
     fn notify_change(&mut self) {
-        self.change_generation = self.change_generation.wrapping_add(1);
-        for waker in self.change_wakers.drain(..) {
-            waker.wake();
+        #[cfg(test)]
+        {
+            self.change_generation = self.change_generation.wrapping_add(1);
         }
         self.publish_snapshot();
     }
@@ -2726,7 +2650,7 @@ impl ChainInner {
         })
     }
 
-    fn lookup_transaction(
+    pub(crate) fn lookup_transaction(
         &self,
         target_txid: bitcoin_hashes::sha256d::Hash,
     ) -> Result<
@@ -4029,12 +3953,15 @@ impl ChainInner {
         self.utxo.forest_metrics()
     }
 
-    fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
+    pub(crate) fn utxo_stats(
+        &self,
+    ) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
         let guard = self.store.lock_if_persistent();
         let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
         self.utxo.stats(storage)
     }
 
+    #[cfg(test)]
     fn produce_hintsfile(
         &self,
         height: usize,
@@ -4650,16 +4577,9 @@ impl ChainInner {
         }
     }
 
+    #[cfg(test)]
     fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.header_at(self.connected_height()).hash()
-    }
-
-    fn tip_bits(&self) -> u32 {
-        let blocks = self.connected_height();
-        assert!(blocks <= self.below_tip.len());
-        let bits = self.header_at(blocks).bits;
-        assert!(crate::pow::target_bytes(bits, self.network()).is_some());
-        bits
     }
 
     pub(crate) fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
@@ -4719,6 +4639,7 @@ impl ChainInner {
         })
     }
 
+    #[cfg(test)]
     fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
         let blocks = self.connected_height();
         let headers = self.below_tip.len();
@@ -4760,32 +4681,6 @@ impl ChainInner {
             initial_block_download,
             verification_progress,
             size_on_disk,
-        }
-    }
-
-    fn chain_tips(&self) -> ChainTips {
-        let blocks = self.connected_height();
-        let headers = self.below_tip.len();
-        assert!(blocks <= headers);
-        let headers_only =
-            std::num::NonZeroUsize::new(headers - blocks).map(|branch_len| HeadersOnlyChainTip {
-                height: headers,
-                hash: self.tip.hash(),
-                branch_len,
-            });
-        let active = ActiveChainTip {
-            height: blocks,
-            hash: self.header_at(blocks).hash(),
-        };
-        if let Some(headers_only) = headers_only {
-            assert_eq!(
-                headers_only.height,
-                active.height + headers_only.branch_len.get()
-            );
-        }
-        ChainTips {
-            headers_only,
-            active,
         }
     }
 
@@ -5591,7 +5486,6 @@ mod tests {
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
             change_generation: 0,
-            change_wakers: Vec::new(),
             snapshot_tx: None,
         })
     }
@@ -6995,7 +6889,7 @@ mod tests {
             assert_eq!(chain.blocks_connected(), 0);
         }
         assert!(storage.disk().ops().is_empty());
-        assert_eq!(chain.view().committed_blocks_height(), Some(0));
+        assert_eq!(chain.committed_blocks_height(), Some(0));
         drop(chain);
         let reopened =
             super::Chain::open_with_storage(regtest, Box::new(storage), crate::fixtures::CLOCK)
@@ -7039,20 +6933,13 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded.tip(), tip_before_reorg);
         assert_eq!(reloaded.connected_height(), 0);
-        let reloaded_view = reloaded.view();
         assert_eq!(
-            reloaded_view.header(network.genesis().hash()),
+            reloaded.header(network.genesis().hash()),
             Some(network.genesis())
         );
-        assert_eq!(reloaded_view.header(headers[0].hash()), Some(headers[0]));
-        assert_eq!(reloaded_view.header(headers[64].hash()), Some(headers[64]));
-        assert_eq!(
-            reloaded_view
-                .header_info(headers[64].hash())
-                .unwrap()
-                .height,
-            65
-        );
+        assert_eq!(reloaded.header(headers[0].hash()), Some(headers[0]));
+        assert_eq!(reloaded.header(headers[64].hash()), Some(headers[64]));
+        assert_eq!(reloaded.header_info(headers[64].hash()).unwrap().height, 65);
 
         let branch = crate::fixtures::branch_on(&headers[23], 46);
         let reorged = chain
@@ -7071,18 +6958,14 @@ mod tests {
         );
         let tip_after_reorg = chain.tip();
         assert_eq!(tip_after_reorg.height(), 70);
-        let chain_view = chain.view();
         for disconnected in &headers[24..] {
-            assert_eq!(chain_view.header(disconnected.hash()), None);
-            assert_eq!(chain_view.header_info(disconnected.hash()), None);
+            assert_eq!(chain.header(disconnected.hash()), None);
+            assert_eq!(chain.header_info(disconnected.hash()), None);
         }
-        assert_eq!(chain_view.header(headers[23].hash()), Some(headers[23]));
-        assert_eq!(chain_view.header(branch[0].hash()), Some(branch[0]));
-        assert_eq!(chain_view.header(branch[45].hash()), Some(branch[45]));
-        assert_eq!(
-            chain_view.header_info(branch[45].hash()).unwrap().height,
-            70
-        );
+        assert_eq!(chain.header(headers[23].hash()), Some(headers[23]));
+        assert_eq!(chain.header(branch[0].hash()), Some(branch[0]));
+        assert_eq!(chain.header(branch[45].hash()), Some(branch[45]));
+        assert_eq!(chain.header_info(branch[45].hash()).unwrap().height, 70);
 
         let reloaded_after_reorg = super::Chain::open_with_storage(
             network,
@@ -7093,9 +6976,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reloaded_after_reorg.tip(), tip_after_reorg);
-        assert_eq!(reloaded_after_reorg.view().header(headers[24].hash()), None);
+        assert_eq!(reloaded_after_reorg.header(headers[24].hash()), None);
         assert_eq!(
-            reloaded_after_reorg.view().header(branch[45].hash()),
+            reloaded_after_reorg.header(branch[45].hash()),
             Some(branch[45])
         );
 
@@ -7106,20 +6989,17 @@ mod tests {
             .unwrap();
         assert_eq!(chain.tip().height(), 0);
         assert_eq!(
-            chain_view.header(network.genesis().hash()),
+            chain.header(network.genesis().hash()),
             Some(network.genesis())
         );
         assert_eq!(
-            chain_view
-                .header_info(network.genesis().hash())
-                .unwrap()
-                .height,
+            chain.header_info(network.genesis().hash()).unwrap().height,
             0
         );
-        assert_eq!(chain_view.header(headers[0].hash()), None);
-        assert_eq!(chain_view.header_info(headers[0].hash()), None);
-        assert_eq!(chain_view.header(branch[0].hash()), None);
-        assert_eq!(chain_view.header(branch[45].hash()), None);
+        assert_eq!(chain.header(headers[0].hash()), None);
+        assert_eq!(chain.header_info(headers[0].hash()), None);
+        assert_eq!(chain.header(branch[0].hash()), None);
+        assert_eq!(chain.header(branch[45].hash()), None);
 
         let reloaded_after_reset = super::Chain::open_with_storage(
             network,
@@ -7131,10 +7011,10 @@ mod tests {
         .unwrap();
         assert_eq!(reloaded_after_reset.tip().height(), 0);
         assert_eq!(
-            reloaded_after_reset.view().header(network.genesis().hash()),
+            reloaded_after_reset.header(network.genesis().hash()),
             Some(network.genesis())
         );
-        assert_eq!(reloaded_after_reset.view().header(branch[0].hash()), None);
+        assert_eq!(reloaded_after_reset.header(branch[0].hash()), None);
     }
 
     #[test]
@@ -8071,14 +7951,13 @@ mod tests {
         let block_1 = make_block(1, genesis);
         let block_2 = make_block(2, block_1.header);
         let mut chain = regtest_with(&[block_1.header, block_2.header]);
-        let view = chain.view();
 
-        assert_eq!(view.block_count(), 0);
-        assert_eq!(view.best_block_hash(), genesis.hash());
-        assert_eq!(view.block_hash(0), Some(genesis.hash()));
-        assert_eq!(view.block_hash(1), None);
+        assert_eq!(chain.block_count(), 0);
+        assert_eq!(chain.best_block_hash(), genesis.hash());
+        assert_eq!(chain.block_hash(0), Some(genesis.hash()));
+        assert_eq!(chain.block_hash(1), None);
 
-        let info_before = view.blockchain_info(u64::from(genesis.time));
+        let info_before = chain.blockchain_info(u64::from(genesis.time));
         assert_eq!(info_before.network, regtest);
         assert_eq!(info_before.blocks, 0);
         assert_eq!(info_before.headers, 2);
@@ -8103,12 +7982,12 @@ mod tests {
         .unwrap();
         chain.connect_blocks(&checked_1, &[]).unwrap();
 
-        assert_eq!(view.block_count(), 1);
-        assert_eq!(view.best_block_hash(), block_1.header.hash());
-        assert_eq!(view.block_hash(1), Some(block_1.header.hash()));
-        assert_eq!(view.block_hash(2), None);
+        assert_eq!(chain.block_count(), 1);
+        assert_eq!(chain.best_block_hash(), block_1.header.hash());
+        assert_eq!(chain.block_hash(1), Some(block_1.header.hash()));
+        assert_eq!(chain.block_hash(2), None);
 
-        let genesis_info = view.header_info(genesis.hash()).unwrap();
+        let genesis_info = chain.header_info(genesis.hash()).unwrap();
         assert_eq!(
             genesis_info.status,
             super::HeaderStatus::Connected {
@@ -8120,7 +7999,7 @@ mod tests {
         assert_eq!(genesis_info.height, 0);
         assert_eq!(genesis_info.prev_hash, None);
 
-        let header_1_info = view.header_info(block_1.header.hash()).unwrap();
+        let header_1_info = chain.header_info(block_1.header.hash()).unwrap();
         assert_eq!(
             header_1_info.status,
             super::HeaderStatus::Connected {
@@ -8132,31 +8011,31 @@ mod tests {
         assert_eq!(header_1_info.height, 1);
         assert_eq!(header_1_info.prev_hash, Some(genesis.hash()));
 
-        let header_2_info = view.header_info(block_2.header.hash()).unwrap();
+        let header_2_info = chain.header_info(block_2.header.hash()).unwrap();
         assert_eq!(header_2_info.status, super::HeaderStatus::Unconnected);
         assert_eq!(header_2_info.height, 2);
         assert_eq!(header_2_info.prev_hash, Some(block_1.header.hash()));
 
         let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0xab; 32]);
-        assert_eq!(view.header_info(unknown), None);
-        assert_eq!(view.header(genesis.hash()), Some(genesis));
-        assert_eq!(view.header(block_1.header.hash()), Some(block_1.header));
-        assert_eq!(view.header(block_2.header.hash()), Some(block_2.header));
-        assert_eq!(view.header(unknown), None);
+        assert_eq!(chain.header_info(unknown), None);
+        assert_eq!(chain.header(genesis.hash()), Some(genesis));
+        assert_eq!(chain.header(block_1.header.hash()), Some(block_1.header));
+        assert_eq!(chain.header(block_2.header.hash()), Some(block_2.header));
+        assert_eq!(chain.header(unknown), None);
         assert_eq!(
-            view.read_raw_block(genesis.hash()),
+            chain.read_raw_block(genesis.hash()),
             Ok(regtest.genesis_block_bytes())
         );
         assert_eq!(
-            view.read_raw_block(block_1.header.hash()),
+            chain.read_raw_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::NoDatadir)
         );
         assert_eq!(
-            view.read_raw_block(unknown),
+            chain.read_raw_block(unknown),
             Err(super::ReadStoredBlockError::NotFound)
         );
 
-        let info_after = view.blockchain_info(u64::from(block_1.header.time));
+        let info_after = chain.blockchain_info(u64::from(block_1.header.time));
         assert_eq!(info_after.blocks, 1);
         assert_eq!(info_after.headers, 2);
         assert_eq!(info_after.best_block_hash, block_1.header.hash());
@@ -8203,7 +8082,7 @@ mod tests {
             reorged,
             Some(super::Extended::Reorged { fork_height: 0, .. })
         ));
-        let info_reorg = view.blockchain_info(u64::from(genesis.time));
+        let info_reorg = chain.blockchain_info(u64::from(genesis.time));
         assert_eq!(info_reorg.blocks, 0);
         assert_eq!(info_reorg.headers, 3);
         assert_eq!(info_reorg.best_block_hash, genesis.hash());
@@ -8214,36 +8093,35 @@ mod tests {
             1.0 / (1.0 + 1_800.0 * 0.001)
         );
         assert_eq!(info_reorg.size_on_disk, 0);
-        assert_eq!(view.header(block_1.header.hash()), None);
-        assert_eq!(view.header_info(block_1.header.hash()), None);
+        assert_eq!(chain.header(block_1.header.hash()), None);
+        assert_eq!(chain.header_info(block_1.header.hash()), None);
         assert_eq!(
-            view.read_raw_block(block_1.header.hash()),
+            chain.read_raw_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::NotFound)
         );
-        assert_eq!(view.header(block_2.header.hash()), None);
-        assert_eq!(view.header_info(block_2.header.hash()), None);
-        assert_eq!(view.header(genesis.hash()), Some(genesis));
-        assert_eq!(view.header(alt_1.hash()), Some(alt_1));
-        assert_eq!(view.header(alt_2.hash()), Some(alt_2));
-        assert_eq!(view.header(alt_3.hash()), Some(alt_3));
-        assert_eq!(view.header_info(alt_1.hash()).unwrap().height, 1);
-        assert_eq!(view.header_info(alt_2.hash()).unwrap().height, 2);
-        assert_eq!(view.header_info(alt_3.hash()).unwrap().height, 3);
+        assert_eq!(chain.header(block_2.header.hash()), None);
+        assert_eq!(chain.header_info(block_2.header.hash()), None);
+        assert_eq!(chain.header(genesis.hash()), Some(genesis));
+        assert_eq!(chain.header(alt_1.hash()), Some(alt_1));
+        assert_eq!(chain.header(alt_2.hash()), Some(alt_2));
+        assert_eq!(chain.header(alt_3.hash()), Some(alt_3));
+        assert_eq!(chain.header_info(alt_1.hash()).unwrap().height, 1);
+        assert_eq!(chain.header_info(alt_2.hash()).unwrap().height, 2);
+        assert_eq!(chain.header_info(alt_3.hash()).unwrap().height, 3);
 
         let mut restart_chain = regtest_with(&[alt_1, alt_2, alt_3]);
-        let restart_view = restart_chain.view();
-        assert_eq!(restart_view.header(alt_3.hash()), Some(alt_3));
+        assert_eq!(restart_chain.header(alt_3.hash()), Some(alt_3));
         restart_chain
             .restart_if_below(crate::pow::chain_work_min(
                 crate::chainparams::Network::Mainnet,
             ))
             .unwrap();
-        assert_eq!(restart_view.header(genesis.hash()), Some(genesis));
-        assert_eq!(restart_view.header_info(genesis.hash()).unwrap().height, 0);
-        assert_eq!(restart_view.header(alt_1.hash()), None);
-        assert_eq!(restart_view.header_info(alt_1.hash()), None);
-        assert_eq!(restart_view.header(alt_2.hash()), None);
-        assert_eq!(restart_view.header(alt_3.hash()), None);
+        assert_eq!(restart_chain.header(genesis.hash()), Some(genesis));
+        assert_eq!(restart_chain.header_info(genesis.hash()).unwrap().height, 0);
+        assert_eq!(restart_chain.header(alt_1.hash()), None);
+        assert_eq!(restart_chain.header_info(alt_1.hash()), None);
+        assert_eq!(restart_chain.header(alt_2.hash()), None);
+        assert_eq!(restart_chain.header(alt_3.hash()), None);
     }
 
     #[test]
@@ -8252,9 +8130,8 @@ mod tests {
         let genesis = regtest.genesis();
         let genesis_time = u64::from(genesis.time);
         let regtest_chain = super::Chain::new(regtest);
-        let regtest_view = regtest_chain.view();
 
-        let at_limit = regtest_view.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX);
+        let at_limit = regtest_chain.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX);
         assert!(!at_limit.initial_block_download);
         assert_eq!(
             at_limit.verification_progress,
@@ -8269,13 +8146,12 @@ mod tests {
         );
         assert!(
             !at_work_min_chain
-                .view()
                 .blockchain_info(genesis_time)
                 .initial_block_download
         );
 
         let past_limit =
-            regtest_view.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX + 1);
+            regtest_chain.blockchain_info(genesis_time + super::IBD_TIP_AGE_SECONDS_MAX + 1);
         assert!(past_limit.initial_block_download);
         assert_eq!(
             past_limit.verification_progress,
@@ -8284,16 +8160,15 @@ mod tests {
 
         let mainnet = crate::chainparams::Network::Mainnet;
         let mainnet_chain = super::Chain::new(mainnet);
-        let mainnet_view = mainnet_chain.view();
         let mainnet_data = mainnet.chain_tx_data();
-        let mainnet_info = mainnet_view.blockchain_info(u64::from(mainnet.genesis().time));
+        let mainnet_info = mainnet_chain.blockchain_info(u64::from(mainnet.genesis().time));
         assert!(mainnet_info.initial_block_download);
         assert_eq!(
             mainnet_info.verification_progress,
             1.0 / (mainnet_data.tx_count as f64)
         );
 
-        let mainnet_current = mainnet_view.blockchain_info(mainnet_data.time + 1_000);
+        let mainnet_current = mainnet_chain.blockchain_info(mainnet_data.time + 1_000);
         assert!(mainnet_current.initial_block_download);
         assert_eq!(
             mainnet_current.verification_progress,
@@ -8341,11 +8216,7 @@ mod tests {
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
-        let persistent_view = persistent.view();
-        assert_eq!(
-            persistent_view.blockchain_info(genesis_time).size_on_disk,
-            0
-        );
+        assert_eq!(persistent.blockchain_info(genesis_time).size_on_disk, 0);
 
         let block_1 = make_regtest_block(1, genesis, 1, vec![0x51], Vec::new());
         persistent
@@ -8361,11 +8232,10 @@ mod tests {
         crate::serialize::Encode::encode(&block_1, &mut raw_1);
         let checked_1 = crate::block::CheckedBlock::decode_raw(pos_1, &raw_1).unwrap();
         persistent.connect_blocks(&checked_1, &[]).unwrap();
-        let info_stored = persistent_view.blockchain_info(u64::from(block_1.header.time));
+        let info_stored = persistent.blockchain_info(u64::from(block_1.header.time));
         assert!(!info_stored.initial_block_download);
         assert_eq!(info_stored.verification_progress, 1.0);
         assert!(info_stored.size_on_disk > 0);
-        drop(persistent_view);
         drop(persistent);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9162,38 +9032,37 @@ mod tests {
             panic!("expected pending commit for persistent chain");
         };
 
-        let view = chain.view();
-        let (genesis_info, genesis_raw) = view.read_block(genesis.hash()).unwrap();
+        let (genesis_info, genesis_raw) = chain.read_block(genesis.hash()).unwrap();
         assert_eq!(genesis_info.height, 0);
         assert_eq!(genesis_raw, regtest.genesis_block_bytes());
         assert_eq!(
-            view.read_raw_block(genesis.hash()),
+            chain.read_raw_block(genesis.hash()),
             Ok(regtest.genesis_block_bytes())
         );
         assert_eq!(
-            view.read_block(block_1.header.hash()),
+            chain.read_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::ReadFailed)
         );
         assert_eq!(
-            view.read_raw_block(block_1.header.hash()),
+            chain.read_raw_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::ReadFailed)
         );
         assert_eq!(
-            view.read_block(header_2.hash()),
+            chain.read_block(header_2.hash()),
             Err(super::ReadStoredBlockError::NotStored)
         );
         assert_eq!(
-            view.read_raw_block(header_2.hash()),
+            chain.read_raw_block(header_2.hash()),
             Err(super::ReadStoredBlockError::NotStored)
         );
 
         let completed = commit.run();
         chain.finish_header_commit(token, completed).unwrap();
-        let (info, raw) = view.read_block(block_1.header.hash()).unwrap();
+        let (info, raw) = chain.read_block(block_1.header.hash()).unwrap();
         assert_eq!(info.height, 1);
-        assert_eq!(view.read_raw_block(block_1.header.hash()), Ok(raw));
+        assert_eq!(chain.read_raw_block(block_1.header.hash()), Ok(raw));
         assert_eq!(
-            view.read_raw_block(header_2.hash()),
+            chain.read_raw_block(header_2.hash()),
             Err(super::ReadStoredBlockError::NotStored)
         );
     }
@@ -10228,9 +10097,8 @@ mod tests {
         assert_eq!(chain.connected_height(), 100);
         assert_eq!(chain.forest_metrics().nursery_bytes, 0);
         assert_eq!(chain.utxo_stats().unwrap(), stats_at_100);
-        let view = chain.view();
-        let tip_100_info = view
-            .header_info(view.block_hash(100).unwrap())
+        let tip_100_info = chain
+            .header_info(chain.block_hash(100).unwrap())
             .expect("committed tip header info");
         assert!(matches!(
             tip_100_info.status,
@@ -12508,19 +12376,20 @@ mod tests {
             .unwrap();
         let mem_checked_1 = checked_block_in(&mem_chain, 1, &block_1);
         mem_chain.connect_blocks(&mem_checked_1, &[]).unwrap();
-        let mem_view = mem_chain.view();
-        let mem_genesis = mem_view.block_read_plan(genesis.hash()).unwrap();
+        let mem_genesis = mem_chain.block_read_plan(genesis.hash()).unwrap();
         assert_eq!(mem_genesis.info().height, 0);
         assert_eq!(
             mem_genesis.read_raw().unwrap(),
             regtest.genesis_block_bytes()
         );
         assert_eq!(
-            mem_view.block_read_plan(block_1.header.hash()).unwrap_err(),
+            mem_chain
+                .block_read_plan(block_1.header.hash())
+                .unwrap_err(),
             super::ReadStoredBlockError::NoDatadir
         );
         assert_eq!(
-            mem_view.block_read_plan(unknown).unwrap_err(),
+            mem_chain.block_read_plan(unknown).unwrap_err(),
             super::ReadStoredBlockError::NotFound
         );
 
@@ -12542,21 +12411,20 @@ mod tests {
         let checked_1 = checked_block_in(&chain, 1, &block_1);
         chain.connect_blocks(&checked_1, &[]).unwrap();
 
-        let view = chain.view();
-        let plan_1 = view.block_read_plan(block_1.header.hash()).unwrap();
+        let plan_1 = chain.block_read_plan(block_1.header.hash()).unwrap();
         let mut expected_raw = Vec::new();
         crate::serialize::Encode::encode(&block_1, &mut expected_raw);
         assert_eq!(
             plan_1.info(),
-            view.header_info(block_1.header.hash()).unwrap()
+            chain.header_info(block_1.header.hash()).unwrap()
         );
         assert_eq!(plan_1.read_raw(), Ok(expected_raw));
         assert_eq!(
-            view.block_read_plan(header_2.hash()).unwrap_err(),
+            chain.block_read_plan(header_2.hash()).unwrap_err(),
             super::ReadStoredBlockError::NotStored
         );
         assert_eq!(
-            view.block_read_plan(unknown).unwrap_err(),
+            chain.block_read_plan(unknown).unwrap_err(),
             super::ReadStoredBlockError::NotFound
         );
 
@@ -12570,25 +12438,26 @@ mod tests {
             panic!("expected pending commit for persistent chain");
         };
         assert_eq!(
-            view.block_read_plan(genesis.hash())
+            chain
+                .block_read_plan(genesis.hash())
                 .unwrap()
                 .read_raw()
                 .unwrap(),
             regtest.genesis_block_bytes()
         );
         assert_eq!(
-            view.block_read_plan(block_1.header.hash()).unwrap_err(),
+            chain.block_read_plan(block_1.header.hash()).unwrap_err(),
             super::ReadStoredBlockError::ReadFailed
         );
         assert_eq!(
-            view.block_read_plan(header_2.hash()).unwrap_err(),
+            chain.block_read_plan(header_2.hash()).unwrap_err(),
             super::ReadStoredBlockError::NotStored
         );
         let completed = commit.run();
         chain.finish_header_commit(token, completed).unwrap();
         chain.flush().unwrap();
 
-        let plan_before_corrupt = view.block_read_plan(block_1.header.hash()).unwrap();
+        let plan_before_corrupt = chain.block_read_plan(block_1.header.hash()).unwrap();
         {
             let mut disk = shared.disk();
             disk.durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
@@ -12598,7 +12467,7 @@ mod tests {
             Err(super::ReadStoredBlockError::ReadFailed)
         );
         assert_eq!(
-            view.read_raw_block(block_1.header.hash()),
+            chain.read_raw_block(block_1.header.hash()),
             Err(super::ReadStoredBlockError::ReadFailed)
         );
 
@@ -12607,7 +12476,7 @@ mod tests {
             .durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
         assert!(plan_before_corrupt.read_raw().is_ok());
         let mismatched_header_plan = super::BlockReadPlan {
-            info: view.header_info(genesis.hash()).unwrap(),
+            info: chain.header_info(genesis.hash()).unwrap(),
             source: plan_before_corrupt.source,
         };
         assert_eq!(
@@ -12625,7 +12494,7 @@ mod tests {
         let mut chain = super::Chain::new(network);
         assert_eq!(chain.inner.borrow().work_at(0), genesis_work);
         assert_eq!(
-            chain.view().header_info(genesis.hash()).unwrap().chain_work,
+            chain.header_info(genesis.hash()).unwrap().chain_work,
             genesis_work
         );
 
@@ -12668,7 +12537,7 @@ mod tests {
                 assert_eq!(inner.work_at(height), expected);
                 inner.header_at(height).hash()
             };
-            assert_eq!(chain.view().header_info(hash).unwrap().chain_work, expected);
+            assert_eq!(chain.header_info(hash).unwrap().chain_work, expected);
         }
 
         let fork_height = 2;
@@ -12693,7 +12562,7 @@ mod tests {
                 assert_eq!(inner.work_at(height), expected);
                 inner.header_at(height).hash()
             };
-            assert_eq!(chain.view().header_info(hash).unwrap().chain_work, expected);
+            assert_eq!(chain.header_info(hash).unwrap().chain_work, expected);
         }
 
         let genesis_fork = crate::fixtures::branch_on(&genesis, full_fork.len() + 2);
@@ -12715,7 +12584,7 @@ mod tests {
                 assert_eq!(inner.work_at(height), expected);
                 inner.header_at(height).hash()
             };
-            assert_eq!(chain.view().header_info(hash).unwrap().chain_work, expected);
+            assert_eq!(chain.header_info(hash).unwrap().chain_work, expected);
         }
 
         let above_tip_work = chain.tip().work().saturating_add(genesis_work);
@@ -12723,7 +12592,7 @@ mod tests {
         assert!(chain.inner.borrow().below_tip_work.is_empty());
         assert_eq!(chain.inner.borrow().work_at(0), genesis_work);
         assert_eq!(
-            chain.view().header_info(genesis.hash()).unwrap().chain_work,
+            chain.header_info(genesis.hash()).unwrap().chain_work,
             genesis_work
         );
 
@@ -12742,7 +12611,7 @@ mod tests {
                 assert_eq!(inner.work_at(height), expected);
                 inner.header_at(height).hash()
             };
-            assert_eq!(chain.view().header_info(hash).unwrap().chain_work, expected);
+            assert_eq!(chain.header_info(hash).unwrap().chain_work, expected);
         }
 
         let shared = crate::storage::test_support::SharedSimStorage::new(
@@ -12776,10 +12645,7 @@ mod tests {
                 assert_eq!(inner.work_at(height), expected);
                 inner.header_at(height).hash()
             };
-            assert_eq!(
-                reopened.view().header_info(hash).unwrap().chain_work,
-                expected
-            );
+            assert_eq!(reopened.header_info(hash).unwrap().chain_work, expected);
         }
 
         let above_persisted_work = persisted.tip().work().saturating_add(genesis_work);
@@ -12787,11 +12653,7 @@ mod tests {
         assert!(persisted.inner.borrow().below_tip_work.is_empty());
         assert_eq!(persisted.inner.borrow().work_at(0), genesis_work);
         assert_eq!(
-            persisted
-                .view()
-                .header_info(genesis.hash())
-                .unwrap()
-                .chain_work,
+            persisted.header_info(genesis.hash()).unwrap().chain_work,
             genesis_work
         );
     }

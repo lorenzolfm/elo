@@ -216,17 +216,11 @@ const RPC_FAILURES: Definition = Definition::counter(
 );
 
 #[derive(Debug)]
-enum MetricsSource {
-    Local(std::cell::Cell<crate::chain::ActiveIndexHeights>),
-    Handle(tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>),
-}
-
-#[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
-    source: MetricsSource,
+    snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     indexes: crate::index::IndexConfig,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
@@ -366,31 +360,6 @@ impl PeerState {
 }
 
 impl Metrics {
-    pub fn new(chain: &crate::chain::Chain) -> Metrics {
-        Self::new_with_indexes(chain, crate::index::IndexConfig::default())
-    }
-
-    pub fn new_with_indexes(
-        chain: &crate::chain::Chain,
-        indexes: crate::index::IndexConfig,
-    ) -> Metrics {
-        let progress = crate::net_processing::Progress::on_chain(chain);
-        let heights = if indexes.blockfilterindex || indexes.txindex {
-            chain
-                .view()
-                .index_status()
-                .map(|(_, heights)| heights)
-                .unwrap_or_default()
-        } else {
-            crate::chain::ActiveIndexHeights::default()
-        };
-        Self::from_progress(
-            progress,
-            MetricsSource::Local(std::cell::Cell::new(heights)),
-            indexes,
-        )
-    }
-
     pub fn from_handle(handle: &crate::chain::ChainHandle) -> Metrics {
         Self::from_handle_with_indexes(handle, crate::index::IndexConfig::default())
     }
@@ -401,19 +370,11 @@ impl Metrics {
     ) -> Metrics {
         let snapshot = handle.watch_receiver();
         let progress = crate::net_processing::Progress::from_snapshot(*snapshot.borrow(), None);
-        Self::from_progress(progress, MetricsSource::Handle(snapshot), indexes)
-    }
-
-    fn from_progress(
-        progress: crate::net_processing::Progress,
-        source: MetricsSource,
-        indexes: crate::index::IndexConfig,
-    ) -> Metrics {
         Metrics {
             chain_id: progress.chain_id(),
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
-            source,
+            snapshot,
             indexes,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
@@ -501,28 +462,6 @@ impl Metrics {
         self.utreexo_blocks_waiting_proof.set(count);
     }
 
-    pub fn set_index_height(&self, name: crate::index::IndexName, height: usize) {
-        let MetricsSource::Local(heights) = &self.source else {
-            return;
-        };
-        let mut active = heights.get();
-        match name {
-            crate::index::IndexName::BlockFilter => {
-                assert!(self.indexes.blockfilterindex);
-                active.blockfilter = Some(height);
-            }
-            crate::index::IndexName::Txpos => {
-                assert!(self.indexes.txindex);
-                active.txpos = Some(height);
-            }
-            crate::index::IndexName::Txid => {
-                assert!(self.indexes.txindex);
-                active.txid = Some(height);
-            }
-        }
-        heights.set(active);
-    }
-
     pub fn peer_dial(&self) {
         assert_eq!(self.peer.get(), PeerState::Wait);
         self.peer.set(PeerState::Dial);
@@ -536,18 +475,6 @@ impl Metrics {
     pub fn peer_synced(&self) {
         assert_eq!(self.peer.get(), PeerState::Sync);
         self.peer.set(PeerState::Synced);
-    }
-
-    pub fn peer_wait(&self, chain: &crate::chain::Chain) {
-        assert_ne!(self.peer.get(), PeerState::Wait);
-        let progress = crate::net_processing::Progress::on_chain(chain);
-        assert_eq!(progress.chain_id(), self.chain_id);
-        assert!(progress.tip().work() >= self.progress.get().tip().work());
-        assert!(progress.utxo().height() <= self.progress.get().utxo().height());
-        self.peer.set(PeerState::Wait);
-        self.peer_transport.set(None);
-        self.reconnects.set(self.reconnects.get().saturating_add(1));
-        self.progress(progress);
     }
 
     pub fn peer_wait_handle(&self, handle: &crate::chain::ChainHandle) {
@@ -684,19 +611,14 @@ impl Metrics {
         text.family(TIP_HEIGHT).sample(tip.height());
         text.family(TIP_WORK).sample(tip.work().decimal());
         let stored_progress = self.progress.get();
-        let (progress, heights) = match &self.source {
-            MetricsSource::Handle(receiver) => {
-                let snapshot = *receiver.borrow();
-                let progress = crate::net_processing::Progress::from_snapshot_with_peer(
-                    snapshot,
-                    stored_progress.low_work_download(),
-                    stored_progress.blocks_in_flight(),
-                    stored_progress.peer_stall(),
-                );
-                (progress, snapshot.indexes)
-            }
-            MetricsSource::Local(heights) => (stored_progress, heights.get()),
-        };
+        let snapshot = *self.snapshot.borrow();
+        let progress = crate::net_processing::Progress::from_snapshot_with_peer(
+            snapshot,
+            stored_progress.low_work_download(),
+            stored_progress.blocks_in_flight(),
+            stored_progress.peer_stall(),
+        );
+        let heights = snapshot.indexes;
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
         let (presync_height, redownload_height) = match progress.low_work_download() {
@@ -1239,8 +1161,159 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         "other",
     ];
 
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    struct TestChain {
+        owner: Option<crate::chain_owner::ChainOwner>,
+        handle: crate::chain::ChainHandle,
+    }
+
+    impl TestChain {
+        fn from_chain(chain: crate::chain::Chain) -> Self {
+            let (owner, handle) = crate::chain_owner::ChainOwner::spawn_from_chain(chain);
+            Self {
+                owner: Some(owner),
+                handle,
+            }
+        }
+
+        fn at(height: usize) -> Self {
+            Self::from_chain(chain_at(height))
+        }
+
+        fn set_height(&self, height: usize) {
+            test_runtime().block_on(async {
+                let high_work = crate::pow::chain_work_min(crate::chainparams::Network::Mainnet);
+                self.handle
+                    .restart_if_below(high_work)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if height > 0 {
+                    let headers = crate::fixtures::headers_on_genesis(height);
+                    let extended = self
+                        .handle
+                        .extend_headers(
+                            crate::fixtures::headers_batch(&headers),
+                            crate::fixtures::CLOCK,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(extended, Ok(()));
+                }
+            });
+        }
+
+        fn extend(&self, headers: &[crate::block::BlockHeader]) {
+            test_runtime().block_on(async {
+                self.handle
+                    .extend_headers(
+                        crate::fixtures::headers_batch(headers),
+                        crate::fixtures::CLOCK,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+        }
+
+        fn extend_on_locator(
+            &self,
+            headers: &[crate::block::BlockHeader],
+            work_min: crate::pow::Work,
+        ) -> Result<Option<crate::chain::Extended>, crate::chain::ExtendError> {
+            test_runtime().block_on(async {
+                self.handle
+                    .extend_on_locator(
+                        crate::fixtures::headers_batch(headers),
+                        crate::fixtures::CLOCK,
+                        work_min,
+                    )
+                    .await
+                    .unwrap()
+            })
+        }
+
+        fn connect_range(&self, start_height: usize, blocks: &[crate::block::Block]) {
+            test_runtime().block_on(async {
+                let mut checked = Vec::with_capacity(blocks.len());
+                for (offset, block) in blocks.iter().enumerate() {
+                    let position = self
+                        .handle
+                        .block_position(std::num::NonZeroUsize::new(start_height + offset).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut raw = Vec::new();
+                    crate::serialize::Encode::encode(block, &mut raw);
+                    checked.push(crate::block::CheckedBlock::decode_raw(position, &raw).unwrap());
+                }
+                let mut iter = checked.into_iter();
+                let first = iter.next().unwrap();
+                let rest: Vec<_> = iter.collect();
+                self.handle
+                    .connect_blocks(first, rest)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+        }
+
+        fn flush(&self) {
+            test_runtime().block_on(async {
+                self.handle.flush().await.unwrap().unwrap();
+            });
+        }
+
+        fn progress(&self) -> crate::net_processing::Progress {
+            crate::net_processing::Progress::from_snapshot(self.handle.snapshot(), None)
+        }
+
+        fn progress_with(
+            &self,
+            low_work: Option<crate::net_processing::LowWorkDownload>,
+        ) -> crate::net_processing::Progress {
+            crate::net_processing::Progress::from_snapshot(self.handle.snapshot(), low_work)
+        }
+
+        fn progress_with_peer(
+            &self,
+            low_work: Option<crate::net_processing::LowWorkDownload>,
+            blocks_in_flight: usize,
+            stall: Option<crate::net_processing::TrackedStall>,
+        ) -> crate::net_processing::Progress {
+            crate::net_processing::Progress::from_snapshot_with_peer(
+                self.handle.snapshot(),
+                low_work,
+                blocks_in_flight,
+                stall,
+            )
+        }
+
+        fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics {
+            self.handle.snapshot().forest()
+        }
+    }
+
+    impl Drop for TestChain {
+        fn drop(&mut self) {
+            if let Some(owner) = self.owner.take() {
+                let res = owner.shutdown_without_flush_blocking();
+                if !std::thread::panicking() {
+                    res.unwrap();
+                }
+            }
+        }
+    }
+
     fn metrics() -> super::Metrics {
-        super::Metrics::new(&chain_at(0))
+        let tc = TestChain::at(0);
+        super::Metrics::from_handle(&tc.handle)
     }
 
     fn chain_at(height: usize) -> crate::chain::Chain {
@@ -1262,12 +1335,12 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         }
     }
 
-    fn move_to(metrics: &super::Metrics, chain: &crate::chain::Chain, state: super::PeerState) {
+    fn move_to(metrics: &super::Metrics, chain: &TestChain, state: super::PeerState) {
         match state {
             super::PeerState::Dial => metrics.peer_dial(),
             super::PeerState::Sync => metrics.peer_sync(),
             super::PeerState::Synced => metrics.peer_synced(),
-            super::PeerState::Wait => metrics.peer_wait(chain),
+            super::PeerState::Wait => metrics.peer_wait_handle(&chain.handle),
         }
     }
 
@@ -1280,9 +1353,9 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         Some(crate::net_processing::LowWorkDownload::Redownload(height))
     }
 
-    fn metrics_in(state: super::PeerState) -> (super::Metrics, crate::chain::Chain) {
-        let chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
+    fn metrics_in(state: super::PeerState) -> (super::Metrics, TestChain) {
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         let path: &[super::PeerState] = match state {
             super::PeerState::Dial => &[],
             super::PeerState::Sync => &[super::PeerState::Sync],
@@ -1343,39 +1416,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 rest: Vec::new(),
             }),
         }
-    }
-
-    fn checked_block(
-        chain: &crate::chain::Chain,
-        height: usize,
-        block: &crate::block::Block,
-    ) -> crate::block::CheckedBlock {
-        let position = chain
-            .block_position(std::num::NonZeroUsize::new(height).unwrap())
-            .unwrap();
-        crate::block::CheckedBlock::from_checked(
-            position,
-            crate::block::PositionedBlock::new(block.clone(), position.position())
-                .unwrap()
-                .check()
-                .unwrap(),
-        )
-        .unwrap()
-    }
-
-    fn connect_range(
-        chain: &mut crate::chain::Chain,
-        start_height: usize,
-        blocks: &[crate::block::Block],
-    ) {
-        let checked: Vec<_> = blocks
-            .iter()
-            .enumerate()
-            .map(|(offset, block)| checked_block(chain, start_height + offset, block))
-            .collect();
-        let (first, rest) = checked.split_first().unwrap();
-        let rest_refs: Vec<_> = rest.iter().collect();
-        chain.connect_blocks(first, &rest_refs).unwrap();
     }
 
     fn failures(accept: u8, io: u8, timeout: u8, evicted: u8) -> String {
@@ -1440,10 +1480,10 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     #[test]
     fn text_has_the_last_tip_the_state_and_each_wait_as_a_reconnect() {
-        let mut chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
-        set_chain_height(&mut chain, 3);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        chain.set_height(3);
+        metrics.progress(chain.progress());
         metrics.synced();
         for (state, expected, reconnects) in [
             (super::PeerState::Wait, states(0, 0, 0, 1), 1),
@@ -1468,8 +1508,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     #[test]
     fn text_has_the_height_of_the_chain_and_of_each_download_of_the_last_progress_apart_from_the_tip()
      {
-        let mut chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         for (
             chain_height,
             low_work_download,
@@ -1485,11 +1525,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             (5, redownload(2_050), 0, 2_050, (0, 1)),
             (7, None, 0, 0, (0, 0)),
         ] {
-            set_chain_height(&mut chain, chain_height);
-            metrics.progress(crate::net_processing::Progress::from_chain(
-                &chain,
-                low_work_download,
-            ));
+            chain.set_height(chain_height);
+            metrics.progress(chain.progress_with(low_work_download));
             let text = metrics.text();
             for line in [
                 String::from("elo_header_tip_height 0\n"),
@@ -1510,8 +1547,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     #[test]
     fn text_has_the_connected_block_height_the_connected_blocks_count_and_the_utxo_coins() {
-        let mut chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         let genesis = crate::chainparams::Network::Regtest.genesis();
         let branch_a = [
             regtest_block(1, genesis, 1, 2),
@@ -1524,13 +1561,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             ),
         ];
         let headers_a: Vec<_> = branch_a.iter().map(|block| block.header).collect();
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&headers_a),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.extend(&headers_a);
+        metrics.progress(chain.progress());
 
         let mut branch_b = Vec::new();
         let mut prev = branch_a[1].header;
@@ -1554,17 +1586,16 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 }
             };
 
-        connect_range(&mut chain, 1, &branch_a[..1]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.connect_range(1, &branch_a[..1]);
+        metrics.progress(chain.progress());
         assert_block_metrics(&metrics, 1, 1, 2);
 
-        connect_range(&mut chain, 2, &branch_a[1..3]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.connect_range(2, &branch_a[1..3]);
+        metrics.progress(chain.progress());
         assert_block_metrics(&metrics, 3, 3, 5);
 
         let reorged = chain.extend_on_locator(
-            crate::fixtures::headers_batch(&headers_b),
-            crate::fixtures::CLOCK,
+            &headers_b,
             crate::pow::chain_work_min(crate::chainparams::Network::Regtest),
         );
         assert_eq!(
@@ -1574,15 +1605,15 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 fork_height: 2,
             }))
         );
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        metrics.progress(chain.progress());
         assert_block_metrics(&metrics, 2, 3, 4);
 
-        connect_range(&mut chain, 3, &branch_b[..1]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.connect_range(3, &branch_b[..1]);
+        metrics.progress(chain.progress());
         assert_block_metrics(&metrics, 3, 4, 6);
 
-        connect_range(&mut chain, 4, &branch_b[1..]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.connect_range(4, &branch_b[1..]);
+        metrics.progress(chain.progress());
         assert_block_metrics(
             &metrics,
             3 + crate::net_processing::BLOCKS_WINDOW_MAX,
@@ -1594,14 +1625,11 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     #[test]
     fn peer_wait_sets_the_height_of_each_download_to_0_and_the_chain_height_to_the_chain() {
         for low_work_download in [presync(2_000), redownload(2_000)] {
-            let (metrics, mut chain) = metrics_in(super::PeerState::Sync);
-            set_chain_height(&mut chain, 7);
-            metrics.progress(crate::net_processing::Progress::from_chain(
-                &chain,
-                low_work_download,
-            ));
-            set_chain_height(&mut chain, 9);
-            metrics.peer_wait(&chain);
+            let (metrics, chain) = metrics_in(super::PeerState::Sync);
+            chain.set_height(7);
+            metrics.progress(chain.progress_with(low_work_download));
+            chain.set_height(9);
+            metrics.peer_wait_handle(&chain.handle);
             let text = metrics.text();
             for line in [
                 "elo_header_chain_height 9\n",
@@ -1750,39 +1778,34 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     #[test]
     #[should_panic(expected = "progress.tip().work() >= self.progress.get().tip().work()")]
     fn peer_wait_with_a_chain_of_less_work_than_the_last_progress_is_a_bug() {
-        let (metrics, mut chain) = metrics_in(super::PeerState::Sync);
-        set_chain_height(&mut chain, 2);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
-        set_chain_height(&mut chain, 1);
-        metrics.peer_wait(&chain);
+        let (metrics, chain) = metrics_in(super::PeerState::Sync);
+        chain.set_height(2);
+        metrics.progress(chain.progress());
+        chain.set_height(1);
+        metrics.peer_wait_handle(&chain.handle);
     }
 
     #[test]
     #[should_panic(expected = "tip.work() >= self.tip.get().work()")]
     fn synced_tip_with_less_work_than_the_last_is_a_bug() {
-        let mut chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
-        set_chain_height(&mut chain, 1);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        chain.set_height(1);
+        metrics.progress(chain.progress());
         metrics.synced();
-        set_chain_height(&mut chain, 0);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.set_height(0);
+        metrics.progress(chain.progress());
         metrics.synced();
     }
 
     #[test]
     fn metrics_new_on_a_chain_with_connected_blocks_reflects_its_blocks_and_coins() {
-        let mut chain = chain_at(0);
+        let chain = TestChain::at(0);
         let genesis = crate::chainparams::Network::Regtest.genesis();
         let block_1 = regtest_block(1, genesis, 1, 2);
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        connect_range(&mut chain, 1, &[block_1]);
-        let metrics = super::Metrics::new(&chain);
+        chain.extend(&[block_1.header]);
+        chain.connect_range(1, &[block_1]);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         let text = metrics.text();
         for line in [
             "elo_block_height 1\n",
@@ -1812,35 +1835,30 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 ..genesis
             }));
         }
-        let mut chain = crate::chain::Chain::with_assume_valid(
+        let chain = TestChain::from_chain(crate::chain::Chain::with_assume_valid(
             regtest,
             crate::chainparams::AssumeValid::block(block_2.header.hash()),
-        );
-        let metrics = super::Metrics::new(&chain);
+        ));
+        let metrics = super::Metrics::from_handle(&chain.handle);
         for chunk in headers.chunks(2_000) {
-            chain
-                .extend(
-                    crate::fixtures::headers_batch(chunk),
-                    crate::fixtures::CLOCK,
-                )
-                .unwrap();
+            chain.extend(chunk);
         }
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        metrics.progress(chain.progress());
         assert!(
             metrics
                 .text()
                 .contains("elo_blocks_scripts_skipped_total 0\n")
         );
-        connect_range(&mut chain, 1, &[block_1, block_2]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.connect_range(1, &[block_1, block_2]);
+        metrics.progress(chain.progress());
         assert!(
             metrics
                 .text()
                 .contains("elo_blocks_scripts_skipped_total 2\n")
         );
 
-        connect_range(&mut chain, 3, &[block_3]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.connect_range(3, &[block_3]);
+        metrics.progress(chain.progress());
         let text = metrics.text();
         assert!(text.contains("elo_blocks_connected_total 3\n"), "{text}");
         assert!(
@@ -1851,49 +1869,27 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     #[test]
     fn peer_wait_and_progress_with_a_different_chain_is_a_bug() {
-        let mut chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         let genesis = crate::chainparams::Network::Regtest.genesis();
         let block_1 = regtest_block(1, genesis, 1, 1);
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
-        connect_range(&mut chain, 1, &[block_1]);
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.extend(&[block_1.header]);
+        metrics.progress(chain.progress());
+        chain.connect_range(1, &[block_1]);
+        metrics.progress(chain.progress());
 
-        let mainnet_chain = crate::chain::Chain::new(crate::chainparams::Network::Mainnet);
+        let mainnet_chain = TestChain::from_chain(crate::chain::Chain::new(
+            crate::chainparams::Network::Mainnet,
+        ));
         let wait_other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            metrics.peer_wait(&mainnet_chain);
+            metrics.peer_wait_handle(&mainnet_chain.handle);
         }));
         assert!(wait_other.is_err());
 
         let progress_other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            metrics.progress(crate::net_processing::Progress::on_chain(&mainnet_chain));
+            metrics.progress(mainnet_chain.progress());
         }));
         assert!(progress_other.is_err());
-    }
-
-    #[test]
-    fn peer_wait_with_unobserved_connected_blocks_is_a_bug() {
-        let (metrics, mut chain) = metrics_in(super::PeerState::Synced);
-        let genesis = crate::chainparams::Network::Regtest.genesis();
-        let block_1 = regtest_block(1, genesis, 1, 1);
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
-        connect_range(&mut chain, 1, &[block_1]);
-        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            metrics.peer_wait(&chain);
-        }));
-        assert!(waited.is_err());
     }
 
     #[test]
@@ -1901,7 +1897,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let genesis = crate::chainparams::Network::Regtest.genesis();
         let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
 
-        let mut over_window_chain = chain_at(0);
+        let over_window_chain = TestChain::at(0);
         let mut over_window_blocks = Vec::new();
         let mut prev = genesis;
         for height in 1..=crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 1 {
@@ -1913,166 +1909,94 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             .iter()
             .map(|block| block.header)
             .collect();
-        over_window_chain
-            .extend(
-                crate::fixtures::headers_batch(&over_window_headers),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        let over_window_metrics = super::Metrics::new(&over_window_chain);
-        connect_range(&mut over_window_chain, 1, &over_window_blocks);
+        over_window_chain.extend(&over_window_headers);
+        let over_window_metrics = super::Metrics::from_handle(&over_window_chain.handle);
+        over_window_chain.connect_range(1, &over_window_blocks);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                over_window_metrics.progress(crate::net_processing::Progress::on_chain(
-                    &over_window_chain,
-                ));
+                over_window_metrics.progress(over_window_chain.progress());
             }))
             .is_err()
         );
 
-        let mut tip_drift_chain = chain_at(0);
-        let tip_drift_metrics = super::Metrics::new(&tip_drift_chain);
+        let tip_drift_chain = TestChain::at(0);
+        let tip_drift_metrics = super::Metrics::from_handle(&tip_drift_chain.handle);
         let block_1 = regtest_block(1, genesis, 1, 1);
-        tip_drift_chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        connect_range(&mut tip_drift_chain, 1, std::slice::from_ref(&block_1));
+        tip_drift_chain.extend(&[block_1.header]);
+        tip_drift_chain.connect_range(1, std::slice::from_ref(&block_1));
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tip_drift_metrics
-                    .progress(crate::net_processing::Progress::on_chain(&tip_drift_chain));
+                tip_drift_metrics.progress(tip_drift_chain.progress());
             }))
             .is_err()
         );
 
-        let mut download_drift_chain = chain_at(0);
-        download_drift_chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        let download_drift_metrics = super::Metrics::new(&download_drift_chain);
-        connect_range(&mut download_drift_chain, 1, std::slice::from_ref(&block_1));
+        let download_drift_chain = TestChain::at(0);
+        download_drift_chain.extend(&[block_1.header]);
+        let download_drift_metrics = super::Metrics::from_handle(&download_drift_chain.handle);
+        download_drift_chain.connect_range(1, std::slice::from_ref(&block_1));
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                download_drift_metrics.progress(crate::net_processing::Progress::from_chain(
-                    &download_drift_chain,
-                    presync(2_000),
-                ));
+                download_drift_metrics.progress(download_drift_chain.progress_with(presync(2_000)));
             }))
             .is_err()
         );
 
-        let mut missed_reorg_same_height_chain = chain_at(0);
-        missed_reorg_same_height_chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        let missed_reorg_same_height_metrics = super::Metrics::new(&missed_reorg_same_height_chain);
-        connect_range(
-            &mut missed_reorg_same_height_chain,
-            1,
-            std::slice::from_ref(&block_1),
-        );
-        missed_reorg_same_height_metrics.progress(crate::net_processing::Progress::on_chain(
-            &missed_reorg_same_height_chain,
-        ));
+        let missed_reorg_same_height_chain = TestChain::at(0);
+        missed_reorg_same_height_chain.extend(&[block_1.header]);
+        let missed_reorg_same_height_metrics =
+            super::Metrics::from_handle(&missed_reorg_same_height_chain.handle);
+        missed_reorg_same_height_chain.connect_range(1, std::slice::from_ref(&block_1));
+        missed_reorg_same_height_metrics.progress(missed_reorg_same_height_chain.progress());
         let alt_1 = regtest_block(1, genesis, 2, 1);
         let alt_2 = regtest_block(2, alt_1.header, 2, 1);
         missed_reorg_same_height_chain
-            .extend_on_locator(
-                crate::fixtures::headers_batch(&[alt_1.header, alt_2.header]),
-                crate::fixtures::CLOCK,
-                work_min,
-            )
+            .extend_on_locator(&[alt_1.header, alt_2.header], work_min)
             .unwrap();
-        connect_range(
-            &mut missed_reorg_same_height_chain,
-            1,
-            std::slice::from_ref(&alt_1),
-        );
+        missed_reorg_same_height_chain.connect_range(1, std::slice::from_ref(&alt_1));
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                missed_reorg_same_height_metrics.progress(
-                    crate::net_processing::Progress::on_chain(&missed_reorg_same_height_chain),
-                );
+                missed_reorg_same_height_metrics
+                    .progress(missed_reorg_same_height_chain.progress());
             }))
             .is_err()
         );
 
-        let mut missed_reorg_higher_chain = chain_at(0);
+        let missed_reorg_higher_chain = TestChain::at(0);
+        missed_reorg_higher_chain.extend(&[block_1.header]);
+        let missed_reorg_higher_metrics =
+            super::Metrics::from_handle(&missed_reorg_higher_chain.handle);
+        missed_reorg_higher_chain.connect_range(1, std::slice::from_ref(&block_1));
+        missed_reorg_higher_metrics.progress(missed_reorg_higher_chain.progress());
         missed_reorg_higher_chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header]),
-                crate::fixtures::CLOCK,
-            )
+            .extend_on_locator(&[alt_1.header, alt_2.header], work_min)
             .unwrap();
-        let missed_reorg_higher_metrics = super::Metrics::new(&missed_reorg_higher_chain);
-        connect_range(
-            &mut missed_reorg_higher_chain,
-            1,
-            std::slice::from_ref(&block_1),
-        );
-        missed_reorg_higher_metrics.progress(crate::net_processing::Progress::on_chain(
-            &missed_reorg_higher_chain,
-        ));
-        missed_reorg_higher_chain
-            .extend_on_locator(
-                crate::fixtures::headers_batch(&[alt_1.header, alt_2.header]),
-                crate::fixtures::CLOCK,
-                work_min,
-            )
-            .unwrap();
-        connect_range(&mut missed_reorg_higher_chain, 1, &[alt_1, alt_2]);
+        missed_reorg_higher_chain.connect_range(1, &[alt_1, alt_2]);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                missed_reorg_higher_metrics.progress(crate::net_processing::Progress::on_chain(
-                    &missed_reorg_higher_chain,
-                ));
+                missed_reorg_higher_metrics.progress(missed_reorg_higher_chain.progress());
             }))
             .is_err()
         );
 
-        let mut missed_reorg_lower_chain = chain_at(0);
+        let missed_reorg_lower_chain = TestChain::at(0);
         let block_2 = regtest_block(2, block_1.header, 1, 1);
         let block_3 = regtest_block(3, block_2.header, 1, 1);
-        missed_reorg_lower_chain
-            .extend(
-                crate::fixtures::headers_batch(&[block_1.header, block_2.header, block_3.header]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        let missed_reorg_lower_metrics = super::Metrics::new(&missed_reorg_lower_chain);
-        connect_range(
-            &mut missed_reorg_lower_chain,
-            1,
-            &[block_1.clone(), block_2, block_3],
-        );
-        missed_reorg_lower_metrics.progress(crate::net_processing::Progress::on_chain(
-            &missed_reorg_lower_chain,
-        ));
+        missed_reorg_lower_chain.extend(&[block_1.header, block_2.header, block_3.header]);
+        let missed_reorg_lower_metrics =
+            super::Metrics::from_handle(&missed_reorg_lower_chain.handle);
+        missed_reorg_lower_chain.connect_range(1, &[block_1.clone(), block_2, block_3]);
+        missed_reorg_lower_metrics.progress(missed_reorg_lower_chain.progress());
         let fork_2 = regtest_block(2, block_1.header, 3, 1);
         let fork_3 = regtest_block(3, fork_2.header, 3, 1);
         let fork_4 = regtest_block(4, fork_3.header, 3, 1);
         missed_reorg_lower_chain
-            .extend_on_locator(
-                crate::fixtures::headers_batch(&[fork_2.header, fork_3.header, fork_4.header]),
-                crate::fixtures::CLOCK,
-                work_min,
-            )
+            .extend_on_locator(&[fork_2.header, fork_3.header, fork_4.header], work_min)
             .unwrap();
-        connect_range(&mut missed_reorg_lower_chain, 2, &[fork_2]);
+        missed_reorg_lower_chain.connect_range(2, &[fork_2]);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                missed_reorg_lower_metrics.progress(crate::net_processing::Progress::on_chain(
-                    &missed_reorg_lower_chain,
-                ));
+                missed_reorg_lower_metrics.progress(missed_reorg_lower_chain.progress());
             }))
             .is_err()
         );
@@ -2210,14 +2134,16 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let shared = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
         );
-        let mut chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
-            network,
-            Box::new(shared),
-            crate::fixtures::CLOCK,
-            std::num::NonZeroUsize::new(256).unwrap(),
-        )
-        .unwrap();
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::from_chain(
+            crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+                std::num::NonZeroUsize::new(256).unwrap(),
+            )
+            .unwrap(),
+        );
+        let metrics = super::Metrics::from_handle(&chain.handle);
         let mut prev = network.genesis();
         let mut blocks = Vec::new();
         for height in 1..=20usize {
@@ -2226,24 +2152,13 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             blocks.push(block);
         }
         let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&headers),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.extend(&headers);
+        metrics.progress(chain.progress());
         let mut saw_nonzero_nursery = false;
         for (index, block) in blocks.iter().enumerate() {
             let height = index + 1;
-            let mut raw = Vec::new();
-            crate::serialize::Encode::encode(block, &mut raw);
-            let position = chain
-                .block_position(std::num::NonZeroUsize::new(height).unwrap())
-                .unwrap();
-            let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
-            chain.connect_blocks(&checked, &[]).unwrap();
-            metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+            chain.connect_range(height, std::slice::from_ref(block));
+            metrics.progress(chain.progress());
             let current = chain.forest_metrics();
             if current.nursery_bytes > 0 {
                 let mid_text = metrics.text();
@@ -2258,8 +2173,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             }
         }
         assert!(saw_nonzero_nursery);
-        chain.flush().unwrap();
-        metrics.progress(crate::net_processing::Progress::on_chain(&chain));
+        chain.flush();
+        metrics.progress(chain.progress());
 
         let forest = chain.forest_metrics();
         assert_eq!(forest.nursery_bytes, 0);
@@ -2299,8 +2214,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     #[test]
     fn blocks_in_flight_and_peer_stall_seconds_update_and_reset_on_peer_wait() {
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         metrics.peer_sync();
         metrics.peer_synced();
         let recorded_at = std::time::Instant::now();
@@ -2311,12 +2226,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             ),
             recorded_at,
         );
-        metrics.progress(crate::net_processing::Progress::from_chain_with_peer(
-            &chain,
-            None,
-            7,
-            Some(stall),
-        ));
+        metrics.progress(chain.progress_with_peer(None, 7, Some(stall)));
         let text = metrics.text_at(recorded_at);
         assert!(text.contains("elo_blocks_in_flight 7\n"), "{text}");
         assert!(text.contains("elo_peer_stall_seconds 135\n"), "{text}");
@@ -2326,7 +2236,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         assert!(later.contains("elo_peer_stall_seconds 175\n"), "{later}");
         assert!(later.len() <= super::BODY_LENGTH_MAX);
 
-        metrics.peer_wait(&chain);
+        metrics.peer_wait_handle(&chain.handle);
         let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
         assert!(reset.contains("elo_blocks_in_flight 0\n"), "{reset}");
         assert!(reset.contains("elo_peer_stall_seconds 0\n"), "{reset}");
@@ -2356,8 +2266,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     #[test]
     fn peer_transport_updates_and_resets_to_none_on_peer_wait() {
-        let chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         assert!(metrics.text().contains(
             "elo_peer_transport{version=\"none\"} 1\n\
                  elo_peer_transport{version=\"v1\"} 0\n\
@@ -2381,7 +2291,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "{text}"
         );
         assert!(text.contains("elo_peer_v2_fallbacks_total 1\n"), "{text}");
-        metrics.peer_wait(&chain);
+        metrics.peer_wait_handle(&chain.handle);
         let reset = metrics.text();
         assert!(
             reset.contains(
@@ -2464,8 +2374,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     #[test]
     fn index_metrics_default_to_disabled_and_zero() {
-        let chain = chain_at(0);
-        let metrics = super::Metrics::new(&chain);
+        let chain = TestChain::at(0);
+        let metrics = super::Metrics::from_handle(&chain.handle);
         let text = metrics.text();
         assert!(text.len() <= super::BODY_LENGTH_MAX);
         for expected in [
@@ -2556,11 +2466,13 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             prev = header;
         }
 
+        let chain = TestChain::from_chain(chain);
+
         let only_filter = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: false,
         };
-        let metrics = super::Metrics::new_with_indexes(&chain, only_filter);
+        let metrics = super::Metrics::from_handle_with_indexes(&chain.handle, only_filter);
         let initial = metrics.text();
         for expected in [
             "elo_index_enabled{name=\"blockfilter\"} 1\n",
@@ -2577,7 +2489,15 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             );
         }
 
-        metrics.set_index_height(crate::index::IndexName::BlockFilter, 2);
+        let runtime = test_runtime();
+        runtime.block_on(async {
+            let mut runner =
+                crate::index::IndexRunner::open_handle(chain.handle.clone(), only_filter)
+                    .await
+                    .unwrap();
+            runner.run_all_to_height(2).await;
+        });
+
         let caught_up = metrics.text();
         assert!(
             caught_up.contains("elo_index_height{name=\"blockfilter\"} 2\n"),
@@ -2588,27 +2508,19 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "{caught_up}"
         );
 
-        metrics.set_index_height(crate::index::IndexName::BlockFilter, 5);
-        let ahead = metrics.text();
-        assert!(
-            ahead.contains("elo_index_lag_blocks{name=\"blockfilter\"} 0\n"),
-            "{ahead}"
-        );
-
         let all_enabled = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: true,
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
         runtime.block_on(async {
-            let mut runner = crate::index::IndexRunner::open(chain.view(), all_enabled).unwrap();
+            let mut runner =
+                crate::index::IndexRunner::open_handle(chain.handle.clone(), all_enabled)
+                    .await
+                    .unwrap();
             runner.run_all_to_height(2).await;
         });
 
-        let reopened_metrics = super::Metrics::new_with_indexes(&chain, all_enabled);
+        let reopened_metrics = super::Metrics::from_handle_with_indexes(&chain.handle, all_enabled);
         let synced = reopened_metrics.text();
         for expected in [
             "elo_index_enabled{name=\"blockfilter\"} 1\n",
@@ -2632,7 +2544,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             txindex: true,
         };
         for (config, filter_height, tx_height) in [(only_filter, 2, 0), (only_tx, 0, 2)] {
-            let text = super::Metrics::new_with_indexes(&chain, config).text();
+            let text = super::Metrics::from_handle_with_indexes(&chain.handle, config).text();
             for (name, height) in [
                 ("blockfilter", filter_height),
                 ("txpos", tx_height),
@@ -2643,6 +2555,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             }
         }
 
+        drop(chain);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

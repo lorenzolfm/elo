@@ -2171,14 +2171,6 @@ async fn v2_handshake_stream(
     }
 }
 
-pub(crate) async fn run_commit(
-    commit: crate::chain::StoreCommit,
-) -> crate::chain::CompletedStoreCommit {
-    tokio::task::spawn_blocking(move || commit.run())
-        .await
-        .expect("storage commit task panicked")
-}
-
 fn receive_addresses(
     socket: &Socket<'_>,
     addresses: &mut Option<crate::addr_relay::AddrBucket>,
