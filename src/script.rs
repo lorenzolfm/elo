@@ -2248,14 +2248,12 @@ fn is_minimal_push(opcode: u8, data: &[u8]) -> bool {
     const { assert!(ELEMENT_SIZE_MAX <= u16::MAX as usize) };
     assert!(opcode <= OP_PUSHDATA4);
     assert!(data.len() <= ELEMENT_SIZE_MAX);
-    match *data {
-        [] => opcode == OP_0,
-        [1..=16] | [0x81] => false,
-        _ => match u8::try_from(data.len()) {
-            Ok(size) if size < OP_PUSHDATA1 => opcode == size,
-            Ok(_) => opcode == OP_PUSHDATA1,
-            Err(_) => opcode == OP_PUSHDATA2,
-        },
+    match (opcode, data) {
+        (_, [1..=16] | [0x81]) => false,
+        (OP_PUSHDATA1, _) => data.len() >= usize::from(OP_PUSHDATA1),
+        (OP_PUSHDATA2, _) => data.len() > usize::from(u8::MAX),
+        (OP_PUSHDATA4, _) => false,
+        _ => true,
     }
 }
 
@@ -4207,6 +4205,35 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_minimal_push_uses_the_shortest_opcode_for_its_size() {
+        let cases: [(u8, &[u8], bool); 15] = [
+            (super::OP_0, &[], true),
+            (super::OP_PUSHDATA1, &[], false),
+            (1, &[0x00], true),
+            (1, &[0x05], false),
+            (1, &[0x10], false),
+            (1, &[0x11], true),
+            (1, &[0x81], false),
+            (1, &[0x80], true),
+            (75, &[0x01; 75], true),
+            (super::OP_PUSHDATA1, &[0x01; 75], false),
+            (super::OP_PUSHDATA1, &[0x01; 76], true),
+            (super::OP_PUSHDATA2, &[0x01; 255], false),
+            (super::OP_PUSHDATA2, &[0x01; 256], true),
+            (super::OP_PUSHDATA4, &[0x01; 256], false),
+            (super::OP_PUSHDATA4, &[0x01; super::ELEMENT_SIZE_MAX], false),
+        ];
+        for (opcode, data, minimal) in cases {
+            assert_eq!(
+                super::is_minimal_push(opcode, data),
+                minimal,
+                "{opcode} {}",
+                data.len()
+            );
+        }
     }
 
     #[test]
