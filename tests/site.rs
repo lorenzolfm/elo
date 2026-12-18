@@ -604,6 +604,96 @@ fn site_quickstart_and_reference_links_valid() {
 }
 
 #[test]
+fn site_install_tabs_match_visible_fallback_panels() {
+    let html = manifest_file("site/index.html");
+    let switcher = extract_tag_inner(
+        &html,
+        r#"<div class="install-switcher">"#,
+        r#"<div class="utility-grid">"#,
+    )
+    .unwrap();
+    let tablist = extract_tag_inner(switcher, r#"<div class="install-tabs""#, "</div>").unwrap();
+    let (attributes, buttons) = tablist.split_once('>').unwrap();
+    assert_eq!(extract_html_attr(attributes, "role"), Some("tablist"));
+    assert!(attributes.split_whitespace().any(|attr| attr == "hidden"));
+    let mut tabs = buttons.split("<button ").skip(1);
+    let mut panels = switcher.split(r#"<div class="install-panel""#).skip(1);
+    for method in ["Cargo", "Nix", "Docker (GHCR)"] {
+        let (tab, label) = tabs.next().expect(method).split_once('>').unwrap();
+        let (panel, body) = panels.next().expect(method).split_once('>').unwrap();
+        let panel_id = extract_html_attr(panel, "id").expect(method);
+        assert_eq!(extract_html_attr(tab, "role"), Some("tab"));
+        assert_eq!(extract_html_attr(tab, "aria-controls"), Some(panel_id));
+        assert!(!panel.split_whitespace().any(|attr| attr == "hidden"));
+        assert_eq!(label.split_once("</button>").unwrap().0, method);
+        assert_eq!(
+            extract_tag_inner(body, r#"<h3 class="track-noscript-title">"#, "</h3>").unwrap(),
+            method
+        );
+    }
+    assert!(tabs.next().is_none());
+    assert!(panels.next().is_none());
+}
+
+#[test]
+fn site_config_keys_match_help() {
+    let html = manifest_file("site/index.html");
+    let list = extract_tag_inner(&html, r#"id="config-keys">"#, "</p>").unwrap();
+    let mut keys = extract_help_config_keys(&run_help()).unwrap();
+    for entry in list.split(',') {
+        let key = extract_tag_inner(entry, "<code>", "</code>").unwrap();
+        assert!(keys.remove(key), "unknown or repeated config key {key}");
+    }
+    assert!(keys.is_empty(), "missing config keys {keys:?}");
+}
+
+#[test]
+fn site_config_example_matches_run_commands() {
+    use elo::chainparams::Network;
+
+    let html = manifest_file("site/index.html");
+    let example = extract_tag_inner(
+        &html,
+        r#"aria-labelledby="step-3-heading"><code>"#,
+        "</code>",
+    )
+    .unwrap();
+    let config = elo::config::Config::parse(example, std::path::Path::new("elo.toml")).unwrap();
+    let signet = config.for_network(Network::Signet);
+    let regtest = config.for_network(Network::Regtest);
+    assert!(signet.datadir.is_some());
+    assert!(regtest.datadir.is_some());
+    let metrics = signet.metrics.unwrap().value;
+    let rpc = regtest.rpc.unwrap().value;
+    assert!(metrics.ip().is_loopback());
+    assert!(rpc.ip().is_loopback());
+    assert_ne!(rpc.port(), 18443, "Bitcoin Core regtest RPC port");
+    assert_ne!(rpc.port(), Network::Regtest.default_port().get());
+    let peers = regtest
+        .peers
+        .unwrap()
+        .value
+        .into_mode(Network::Regtest)
+        .unwrap();
+    let peer = format!("127.0.0.1:{}", Network::Regtest.default_port());
+    assert_eq!(
+        peers,
+        elo::node::PeerMode::ConnectOnly {
+            peers: vec![elo::config::peer_target(&peer, Network::Regtest).unwrap()],
+        }
+    );
+    for binary in ["./target/release/elo", "./result/bin/elo"] {
+        let command = format!(r#"{binary} --datadir "$HOME/elo-data""#);
+        assert!(html.contains(&format!(
+            "<code>{command} --metrics {metrics} signet</code>"
+        )));
+        assert!(html.contains(&format!(
+            "<code>{command} --rpc {rpc} --connect {peer} regtest</code>"
+        )));
+    }
+}
+
+#[test]
 fn site_code_blocks_and_links_have_valid_accessibility() {
     let html = manifest_file("site/index.html");
     check_code_blocks_and_links_accessibility(&html).unwrap();
@@ -753,7 +843,7 @@ fn site_drift_checks_detect_stale_claims() {
     assert!(check_transport_and_status_parity(&stale_planned, &main_rs).is_err());
 
     for colliding_arg in ["--datadir ./data", "--datadir=./data", "--datadir data"] {
-        let colliding_datadir = html.replacen("--datadir /tmp/elo-data", colliding_arg, 1);
+        let colliding_datadir = html.replacen(r#"--datadir "$HOME/elo-data""#, colliding_arg, 1);
         assert_ne!(colliding_datadir, html);
         assert!(
             check_quickstart_and_reference_links(&colliding_datadir, &main_rs, &chainparams_rs)

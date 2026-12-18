@@ -87,7 +87,6 @@ html {
 
   .btn,
   .copy-btn,
-  .install-tab,
   .link-card {
     transition: none;
   }
@@ -727,10 +726,15 @@ h3 code,
   color: var(--ink-muted);
   font-family: var(--font-sans);
   font-size: 0.88rem;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .install-tab {
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  }
 }
 
 .install-tab:hover {
@@ -740,12 +744,11 @@ h3 code,
 .install-tab[aria-selected="true"] {
   background: var(--surface);
   color: var(--accent);
-  font-weight: 600;
-  border-color: var(--border);
+  border-color: currentColor;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
-.install-panel + .install-panel {
+.install-tabs[hidden] ~ .install-panel + .install-panel {
   margin-top: 1.5rem;
 }
 
@@ -756,20 +759,18 @@ h3 code,
   color: var(--ink);
 }
 
-.install-switcher[data-tabs-ready="true"] .track-noscript-title {
+.install-tabs:not([hidden]) ~ .install-panel .track-noscript-title {
   display: none;
 }
 
-.steps-grid {
+.steps-grid,
+.utility-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.25rem;
 }
 
 .utility-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.25rem;
   margin-top: 1.25rem;
 }
 
@@ -820,6 +821,11 @@ h3 code,
   margin: 0 0 1rem;
   font-size: 0.92rem;
   color: var(--ink-muted);
+}
+
+.step-card .step-desc code {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .code-stack {
@@ -1105,6 +1111,10 @@ h3 code,
 }
 
 @media (max-width: 480px) {
+  .install-tab {
+    padding-inline: 0.55rem;
+  }
+
   p code,
   h3 code,
   .link-desc code {

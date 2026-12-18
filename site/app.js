@@ -277,88 +277,84 @@
     const tablist = switcher.querySelector('.install-tabs[role="tablist"]');
     assert(tablist !== null, "install-tabs tablist missing");
 
-    const tabs = Array.from(tablist.querySelectorAll(':scope > button[role="tab"]'));
+    const tabs = tablist.querySelectorAll(':scope > button[role="tab"]');
+    const panels = switcher.querySelectorAll(":scope > .install-panel");
     assert(tabs.length > 0, "expected at least one install tab");
     assert(tabs.length <= INSTALL_TABS_MAX, "install tab count exceeds bound");
+    assert(panels.length === tabs.length, "expected one panel per install tab");
 
-    const panels = [];
-    const seen_panel_ids = new Set();
-    let initial_index = -1;
-
-    for (let tab_index = 0; tab_index < tabs.length; tab_index += 1) {
-      const tab = tabs[tab_index];
-      const tab_id = tab.id.trim();
-      assert(tab_id.length > 0, "install tab missing id");
-
-      const panel_id = tab.getAttribute("aria-controls");
-      assert(panel_id !== null && panel_id.trim().length > 0, `install tab missing aria-controls: ${tab_id}`);
-      assert(!seen_panel_ids.has(panel_id), `duplicate install tab aria-controls: ${panel_id}`);
-      seen_panel_ids.add(panel_id);
-
-      const panel = document.getElementById(panel_id);
-      assert(panel !== null, `missing install tabpanel: ${panel_id}`);
-      assert(panel.getAttribute("role") === "tabpanel", `install panel missing role=tabpanel: ${panel_id}`);
+    const methods = [];
+    for (let index = 0; index < tabs.length; index += 1) {
+      const tab = tabs[index];
+      const panel = panels[index];
+      assert(tab.id.length > 0, "install tab missing id");
+      assert(panel.id.length > 0, "install panel missing id");
+      assert(document.getElementById(tab.id) === tab, `duplicate install tab id: ${tab.id}`);
+      assert(document.getElementById(panel.id) === panel, `duplicate install panel id: ${panel.id}`);
       assert(
-        panel.getAttribute("aria-labelledby") === tab_id,
-        `install panel aria-labelledby mismatch: ${panel_id}`,
+        tab.getAttribute("aria-controls") === panel.id,
+        `wrong panel for install tab: ${tab.id}`,
       );
-      panels.push(panel);
-
-      if (tab.getAttribute("aria-selected") === "true") {
-        assert(initial_index === -1, "multiple install tabs marked aria-selected=true");
-        initial_index = tab_index;
-      }
+      methods.push({ tab, panel });
     }
 
-    assert(initial_index >= 0, "expected one initially selected install tab");
-
-    function activate_tab(next_index, move_focus) {
+    function activate_tab(next_index) {
       assert(Number.isInteger(next_index), "tab index must be an integer");
-      assert(next_index >= 0 && next_index < tabs.length, "tab index out of bounds");
-      assert(typeof move_focus === "boolean", "move_focus must be a boolean");
+      assert(next_index >= 0, "negative tab index");
+      assert(next_index < methods.length, "tab index out of bounds");
 
-      for (let tab_index = 0; tab_index < tabs.length; tab_index += 1) {
-        const is_active = tab_index === next_index;
-        tabs[tab_index].setAttribute("aria-selected", String(is_active));
-        tabs[tab_index].tabIndex = is_active ? 0 : -1;
-        panels[tab_index].hidden = !is_active;
-      }
-
-      if (move_focus) {
-        tabs[next_index].focus();
+      for (let index = 0; index < methods.length; index += 1) {
+        const { tab, panel } = methods[index];
+        const selected = index === next_index;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        panel.hidden = !selected;
       }
     }
 
-    for (let tab_index = 0; tab_index < tabs.length; tab_index += 1) {
-      tabs[tab_index].addEventListener("click", () => {
-        activate_tab(tab_index, false);
+    for (let index = 0; index < methods.length; index += 1) {
+      const { tab, panel } = methods[index];
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", tab.id);
+      panel.tabIndex = 0;
+
+      tab.addEventListener("click", () => {
+        activate_tab(index);
+        tab.focus();
       });
 
-      tabs[tab_index].addEventListener("keydown", (event) => {
-        let target_index = -1;
-        if (event.key === "ArrowRight") {
-          target_index = (tab_index + 1) % tabs.length;
-        } else if (event.key === "ArrowLeft") {
-          target_index = (tab_index - 1 + tabs.length) % tabs.length;
-        } else if (event.key === "Home") {
-          target_index = 0;
-        } else if (event.key === "End") {
-          target_index = tabs.length - 1;
+      tab.addEventListener("keydown", (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+          return;
         }
 
-        if (target_index >= 0) {
-          event.preventDefault();
-          activate_tab(target_index, true);
+        let next_index;
+        switch (event.key) {
+          case "ArrowRight":
+            next_index = (index + 1) % methods.length;
+            break;
+          case "ArrowLeft":
+            next_index = (index + methods.length - 1) % methods.length;
+            break;
+          case "Home":
+            next_index = 0;
+            break;
+          case "End":
+            next_index = methods.length - 1;
+            break;
+          default:
+            return;
         }
+
+        event.preventDefault();
+        activate_tab(next_index);
+        methods[next_index].tab.focus();
       });
     }
 
+    activate_tab(0);
     tablist.hidden = false;
-    switcher.dataset.tabsReady = "true";
-    activate_tab(initial_index, false);
   }
-
-  init_install_tabs();
 
   const announce = create_status_announcer(document.getElementById("copy-status"));
   const code_blocks = document.querySelectorAll(".code-wrap");
@@ -384,4 +380,6 @@
 
     attach_copy_button(wrap_element, pre_element, copy_label, announce);
   }
+
+  init_install_tabs();
 })();
