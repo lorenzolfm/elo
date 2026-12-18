@@ -1643,6 +1643,45 @@ mod support {
         }
     }
 
+    fn assert_tie_order(depgraph: &super::DepGraph, linearization: &[usize]) {
+        let chunks = super::chunk_linearization_info(depgraph, linearization);
+        let mut done = TxSet::EMPTY;
+        let mut rest = linearization;
+        for chunk in &chunks {
+            let (members, after) = rest.split_at(chunk.transactions.count());
+            rest = after;
+            for (at, &first) in members.iter().enumerate() {
+                for &second in &members[at + 1..] {
+                    if depgraph.ancestors(second) - done == TxSet::singleton(second) {
+                        let order = depgraph
+                            .fee_rate(first)
+                            .chunk_cmp(depgraph.fee_rate(second));
+                        assert!(order.is_gt() || (order.is_eq() && first < second));
+                    }
+                }
+                done.insert(first);
+            }
+        }
+        done = TxSet::EMPTY;
+        for (at, first) in chunks.iter().enumerate() {
+            for second in &chunks[at + 1..] {
+                let ancestors = second
+                    .transactions
+                    .into_iter()
+                    .fold(TxSet::EMPTY, |set, index| set | depgraph.ancestors(index));
+                if (ancestors - done).is_subset_of(second.transactions) {
+                    let order = first.feerate.chunk_cmp(second.feerate);
+                    assert!(
+                        order.is_gt()
+                            || (order.is_eq()
+                                && first.transactions.last() < second.transactions.last())
+                    );
+                }
+            }
+            done |= first.transactions;
+        }
+    }
+
     fn assert_compare(
         chunks0: &[super::FeeFrac],
         chunks1: &[super::FeeFrac],
@@ -1696,6 +1735,7 @@ mod support {
         );
         assert!(optimal.optimal);
         assert!(depgraph.is_topological(&optimal.linearization));
+        assert_tie_order(&depgraph, &optimal.linearization);
         if result.optimal {
             assert_eq!(result.linearization, optimal.linearization);
         }
