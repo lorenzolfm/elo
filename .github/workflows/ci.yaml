@@ -402,64 +402,51 @@ jobs:
       cancel-in-progress: false
     permissions: {}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check deploy freshness and validate digest
+        id: freshness
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! ${DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "invalid deploy digest: ${DIGEST:-}" >&2
+            exit 1
+          fi
+          if [[ ! ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid GITHUB_SHA: ${GITHUB_SHA:-}" >&2
+            exit 1
+          fi
+          head="$(git -C "$RUNNER_TEMP" ls-remote --exit-code https://github.com/lorenzolfm/elo.git refs/heads/main)"
+          head_sha="${head%%[[:space:]]*}"
+          if [[ ! $head_sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid remote main SHA: $head_sha" >&2
+            exit 1
+          fi
+          if test "$head_sha" != "$GITHUB_SHA"; then
+            echo "main moved on to $head_sha, skipping deploy of $GITHUB_SHA"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout homelab
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
           ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
+          path: homelab
 
-      - env:
-          DIGEST: ${{ needs.image.outputs.digest }}
+      - name: Deploy through a homelab pull request
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        working-directory: homelab
+        env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
-        run: |
-          set -euo pipefail
-          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
-          head="$(git -C "$RUNNER_TEMP" ls-remote --exit-code https://github.com/lorenzolfm/elo.git refs/heads/main)"
-          head_sha="${head%%[[:space:]]*}"
-          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
-          if test "$head_sha" != "$GITHUB_SHA"; then
-            echo "main moved on to $head_sha, skipping deploy of $GITHUB_SHA"
-            exit 0
-          fi
-          manifests=(apps/elo/signet.yaml apps/elo/testnet4.yaml)
-          pattern='^( +image: ghcr\.io/lorenzolfm/elo:main@)sha256:[0-9a-f]{64}$'
-          updated_pattern="^ +image: ghcr\\.io/lorenzolfm/elo:main@${DIGEST}\$"
-          for manifest in "${manifests[@]}"; do
-            test "$(grep --count --extended-regexp "$pattern" "$manifest")" -eq 1
-            sed --in-place --regexp-extended "s|$pattern|\\1$DIGEST|" "$manifest"
-            test "$(grep --count --extended-regexp "$updated_pattern" "$manifest")" -eq 1
-          done
-          if git diff --quiet -- "${manifests[@]}"; then
-            echo "signet and testnet4 already run $DIGEST"
-            exit 0
-          fi
-          title="chore(elo): deploy elo ${GITHUB_SHA:0:7} to signet and testnet4"
-          body="Pin \`ghcr.io/lorenzolfm/elo:main\` to \`$DIGEST\`, built from lorenzolfm/elo@$GITHUB_SHA."
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          git switch --create elo-deploy
-          git commit --message "$title" -- "${manifests[@]}"
-          commit_sha="$(git rev-parse HEAD)"
-          [[ $commit_sha =~ ^[0-9a-f]{40}$ ]]
-          git push --force origin elo-deploy
-          open="$(gh pr list --repo lorenzolfm/homelab --base main --head elo-deploy --state open --json number,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .number')"
-          if test -z "$open"; then
-            url="$(gh pr create --repo lorenzolfm/homelab --base main --head elo-deploy --title "$title" --body "$body")"
-            echo "$url"
-            pr="${url##*/}"
-          else
-            pr="$open"
-            [[ $pr =~ ^[0-9]+$ ]]
-            gh pr edit "$pr" --repo lorenzolfm/homelab --title "$title" --body "$body"
-          fi
-          [[ $pr =~ ^[0-9]+$ ]]
-          if ! gh pr merge "$pr" --repo lorenzolfm/homelab --auto --squash --match-head-commit "$commit_sha"; then
-            merge_state="$(gh pr view "$pr" --repo lorenzolfm/homelab --json mergeStateStatus --jq '.mergeStateStatus')"
-            if test "$merge_state" = CLEAN; then
-              gh pr merge "$pr" --repo lorenzolfm/homelab --squash --match-head-commit "$commit_sha"
-            else
-              echo "auto-merge failed for PR #$pr (mergeStateStatus=$merge_state)" >&2
-              exit 1
-            fi
-          fi
+          SHA: ${{ github.sha }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: >-
+          python3 .github/scripts/image_deploy.py
+          --app elo --source lorenzolfm/elo --sha "$SHA"
+          --pin "apps/elo/signet.yaml=ghcr.io/lorenzolfm/elo@${DIGEST}"
+          --pin "apps/elo/testnet4.yaml=ghcr.io/lorenzolfm/elo@${DIGEST}"
