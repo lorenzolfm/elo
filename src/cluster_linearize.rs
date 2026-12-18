@@ -2052,7 +2052,7 @@ mod tests {
             &[super::FeeFrac],
             &[super::FeeFrac],
             Option<std::cmp::Ordering>,
-        ); 10] = [
+        ); 14] = [
             (&[], &[], Some(equal)),
             (&[fee(10, 1)], &[fee(10, 1)], Some(equal)),
             (&[fee(2, 2)], &[fee(1, 1), fee(1, 1)], Some(equal)),
@@ -2061,6 +2061,10 @@ mod tests {
             (&[fee(10, 1)], &[fee(10, 1), fee(5, 1)], Some(less)),
             (&[fee(10, 1)], &[fee(10, 1), fee(-5, 1)], Some(greater)),
             (&[fee(10, 1)], &[fee(10, 1), fee(0, 1)], Some(equal)),
+            (&[fee(10, 1), fee(5, 1)], &[fee(10, 1)], Some(greater)),
+            (&[fee(10, 1), fee(-5, 1)], &[fee(10, 1)], Some(less)),
+            (&[fee(3, 1), fee(0, 1)], &[fee(5, 1)], Some(less)),
+            (&[fee(5, 1)], &[fee(3, 1), fee(0, 1)], Some(greater)),
             (&[fee(10, 1), fee(0, 3)], &[fee(6, 2), fee(6, 2)], None),
             (&[fee(6, 2), fee(6, 2)], &[fee(10, 1), fee(0, 3)], None),
         ];
