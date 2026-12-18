@@ -76,6 +76,11 @@ impl TxSet {
     pub(crate) fn is_subset_of(self, other: TxSet) -> bool {
         self.0 & !other.0 == 0
     }
+
+    fn shifted(self, offset: usize) -> TxSet {
+        let shift = u32::try_from(offset).unwrap_or(u32::MAX);
+        TxSet(self.0.checked_shl(shift).unwrap_or(0))
+    }
 }
 
 impl std::ops::BitOr for TxSet {
@@ -226,9 +231,11 @@ struct Entry {
     descendants: TxSet,
 }
 
+pub(crate) const ENTRY_BYTES: usize = std::mem::size_of::<Entry>();
+
 #[derive(Clone, Debug)]
 pub(crate) struct DepGraph {
-    entries: [Entry; CLUSTER_COUNT_MAX],
+    entries: Vec<Entry>,
     used: TxSet,
 }
 
@@ -247,7 +254,7 @@ impl Eq for DepGraph {}
 impl DepGraph {
     pub(crate) fn new() -> DepGraph {
         DepGraph {
-            entries: [Entry::default(); CLUSTER_COUNT_MAX],
+            entries: Vec::new(),
             used: TxSet::EMPTY,
         }
     }
@@ -291,11 +298,15 @@ impl DepGraph {
         let Some(index) = (TxSet::fill(CLUSTER_COUNT_MAX) - self.used).first() else {
             return Err(Error::Full);
         };
-        self.entries[index] = Entry {
+        let entry = Entry {
             feerate,
             ancestors: TxSet::singleton(index),
             descendants: TxSet::singleton(index),
         };
+        match self.entries.get_mut(index) {
+            Some(hole) => *hole = entry,
+            None => self.entries.push(entry),
+        }
         self.used.insert(index);
         assert!(self.tx_count() <= CLUSTER_COUNT_MAX);
         Ok(index)
@@ -329,6 +340,68 @@ impl DepGraph {
         for descendant in child_descendants {
             self.entries[descendant].ancestors |= parent_ancestors;
         }
+        Ok(())
+    }
+
+    pub(crate) fn set_fee(&mut self, index: usize, fee: i64) -> Result<(), Error> {
+        if !(-FEE_MAX..=FEE_MAX).contains(&fee) {
+            return Err(Error::FeeOutOfRange);
+        }
+        if !self.used.contains(index) {
+            return Err(Error::UnknownPosition);
+        }
+        self.entries[index].feerate.fee = fee;
+        Ok(())
+    }
+
+    pub(crate) fn connected_component(&self, todo: TxSet) -> TxSet {
+        let mut component = TxSet::EMPTY;
+        let mut to_add = todo.first().map_or(TxSet::EMPTY, TxSet::singleton);
+        while !to_add.is_empty() {
+            let old = component;
+            for index in to_add {
+                component |= self.ancestors(index) | self.descendants(index);
+            }
+            component = component & todo;
+            to_add = component - old;
+        }
+        component
+    }
+
+    pub(crate) fn select(&self, order: &[usize]) -> DepGraph {
+        let renumber = |set: TxSet| {
+            let mut renumbered = TxSet::EMPTY;
+            for (position, &index) in order.iter().enumerate() {
+                if set.contains(index) {
+                    renumbered.insert(position);
+                }
+            }
+            renumbered
+        };
+        DepGraph {
+            entries: order
+                .iter()
+                .map(|&index| Entry {
+                    feerate: self.fee_rate(index),
+                    ancestors: renumber(self.ancestors(index)),
+                    descendants: renumber(self.descendants(index)),
+                })
+                .collect(),
+            used: renumber(self.used),
+        }
+    }
+
+    pub(crate) fn append(&mut self, other: &DepGraph) -> Result<(), Error> {
+        let offset = self.entries.len();
+        if offset + other.entries.len() > CLUSTER_COUNT_MAX {
+            return Err(Error::Full);
+        }
+        self.entries.extend(other.entries.iter().map(|entry| Entry {
+            feerate: entry.feerate,
+            ancestors: entry.ancestors.shifted(offset),
+            descendants: entry.descendants.shifted(offset),
+        }));
+        self.used |= other.used.shifted(offset);
         Ok(())
     }
 
@@ -478,10 +551,15 @@ pub(crate) fn compare_chunks(
     Some(better_somewhere[0].cmp(&better_somewhere[1]))
 }
 
-struct Rng(u64);
+#[derive(Clone, Debug)]
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -1497,29 +1575,12 @@ mod support {
         linearization
     }
 
-    pub(super) fn connected_component(depgraph: &DepGraph, todo: TxSet) -> TxSet {
-        let Some(first) = todo.first() else {
-            return TxSet::EMPTY;
-        };
-        let mut component = TxSet::EMPTY;
-        let mut to_add = TxSet::singleton(first);
-        while !to_add.is_empty() {
-            let old = component;
-            for index in to_add {
-                component |= depgraph.ancestors(index) | depgraph.descendants(index);
-            }
-            component = component & todo;
-            to_add = component - old;
-        }
-        component
-    }
-
     pub(super) fn make_connected(depgraph: &mut DepGraph) {
         let mut todo = depgraph.positions();
-        let mut component = connected_component(depgraph, todo);
+        let mut component = depgraph.connected_component(todo);
         todo -= component;
         while !todo.is_empty() {
-            let next = connected_component(depgraph, todo);
+            let next = depgraph.connected_component(todo);
             if let (Some(parent), Some(child)) = (component.last(), next.first()) {
                 assert_eq!(
                     depgraph.add_dependencies(TxSet::singleton(parent), child),
@@ -1774,7 +1835,7 @@ mod support {
         );
         for chunk in super::chunk_linearization_info(&depgraph, &post) {
             assert_eq!(
-                connected_component(&depgraph, chunk.transactions),
+                depgraph.connected_component(chunk.transactions),
                 chunk.transactions
             );
         }

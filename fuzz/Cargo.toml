@@ -172,4 +172,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "txgraph"
+path = "fuzz_targets/txgraph.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
