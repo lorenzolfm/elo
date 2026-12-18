@@ -2332,11 +2332,17 @@ mod tests {
         let old = super::chunk_linearization(&depgraph, &[2, 0, 1]);
         let new = super::chunk_linearization(&depgraph, &result.linearization);
         assert!(super::compare_chunks(&new, &old).is_some_and(std::cmp::Ordering::is_ge));
-        let invalid = super::linearize(&depgraph, 0, 5, support::index_order, &[1, 0, 9, 1]);
+        let invalid = super::linearize(&depgraph, 0, 5, support::index_order, &[1, 0, 9, 100, 1]);
         assert!(depgraph.is_topological(&invalid.linearization));
         assert_eq!(
-            super::linearize(&depgraph, u64::MAX, 5, support::index_order, &[1, 0, 9, 1])
-                .linearization,
+            super::linearize(
+                &depgraph,
+                u64::MAX,
+                5,
+                support::index_order,
+                &[1, 0, 9, 100, 1]
+            )
+            .linearization,
             [0, 1, 2]
         );
     }
