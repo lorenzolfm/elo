@@ -3,11 +3,11 @@ use bitcoin_hashes::HashEngine;
 
 pub(crate) const SCRIPT_SIZE_MAX: usize = 10_000;
 
-const ELEMENT_SIZE_MAX: usize = 520;
+pub(crate) const ELEMENT_SIZE_MAX: usize = 520;
 
 const OPS_COUNT_MAX: usize = 201;
 
-const STACK_COUNT_MAX: usize = 1000;
+pub(crate) const STACK_COUNT_MAX: usize = 1000;
 
 const STACK_GROWTH_MAX: usize = 3;
 
@@ -73,11 +73,11 @@ const P2WPKH_SCRIPT_CODE_SIZE: usize = 25;
 
 const WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED: usize = 156;
 
-const ANNEX_TAG: u8 = 0x50;
+pub(crate) const ANNEX_TAG: u8 = 0x50;
 
-const TAPROOT_LEAF_MASK: u8 = 0xfe;
+pub(crate) const TAPROOT_LEAF_MASK: u8 = 0xfe;
 
-const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
+pub(crate) const TAPROOT_LEAF_TAPSCRIPT: u8 = 0xc0;
 
 const TAPROOT_CONTROL_BASE_SIZE: usize = 33;
 
@@ -165,7 +165,7 @@ pub(crate) const OP_PUSHDATA2: u8 = 0x4d;
 
 pub(crate) const OP_PUSHDATA4: u8 = 0x4e;
 
-const OP_1NEGATE: u8 = 0x4f;
+pub(crate) const OP_1NEGATE: u8 = 0x4f;
 
 pub(crate) const OP_1_OFFSET: u8 = 0x50;
 
@@ -215,7 +215,7 @@ const OP_DEPTH: u8 = 0x74;
 
 const OP_DROP: u8 = 0x75;
 
-const OP_DUP: u8 = 0x76;
+pub(crate) const OP_DUP: u8 = 0x76;
 
 const OP_NIP: u8 = 0x77;
 
@@ -249,9 +249,9 @@ const OP_OR: u8 = 0x85;
 
 const OP_XOR: u8 = 0x86;
 
-const OP_EQUAL: u8 = 0x87;
+pub(crate) const OP_EQUAL: u8 = 0x87;
 
-const OP_EQUALVERIFY: u8 = 0x88;
+pub(crate) const OP_EQUALVERIFY: u8 = 0x88;
 
 const OP_1ADD: u8 = 0x8b;
 
@@ -313,7 +313,7 @@ const OP_SHA1: u8 = 0xa7;
 
 const OP_SHA256: u8 = 0xa8;
 
-const OP_HASH160: u8 = 0xa9;
+pub(crate) const OP_HASH160: u8 = 0xa9;
 
 const OP_HASH256: u8 = 0xaa;
 

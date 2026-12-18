@@ -27,6 +27,7 @@ pub mod netgroup;
 pub mod node;
 mod p2p_bounds;
 pub mod peer_manager;
+mod policy;
 mod pow;
 #[cfg(test)]
 mod probes;
@@ -68,6 +69,7 @@ pub mod fuzz {
     pub use crate::grid::fuzz::grid;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
+    pub use crate::policy::fuzz::policy;
     pub use crate::protocol::fuzz::{headers, version};
     pub use crate::rpc::fuzz::rpc;
     pub use crate::serialize::fuzz::compact_size;
