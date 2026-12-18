@@ -2317,6 +2317,10 @@ mod tests {
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
         }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
     }
 
     fn key(prefix_num: u64, tx_num: u64) -> TxidKey {

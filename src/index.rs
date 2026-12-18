@@ -5037,6 +5037,10 @@ mod tests {
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
         }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5114,6 +5118,10 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
         }
     }
 
@@ -5428,6 +5436,10 @@ mod tests {
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
         }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5507,6 +5519,10 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
         }
     }
 

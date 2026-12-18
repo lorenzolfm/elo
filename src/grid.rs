@@ -2498,6 +2498,10 @@ pub(crate) mod sim {
             assert_eq!(kind, crate::storage::SegmentKind::Filter);
             self.0.remove_segments_above(kind, max_segment)
         }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
     }
 
     impl Storage for SimStorage {
@@ -2648,6 +2652,10 @@ pub(crate) mod sim {
                 )
             });
             Ok(())
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
         }
     }
 
