@@ -1059,25 +1059,31 @@ fn owner_loop(
                     ) {
                         Ok(commits) => {
                             let connected_count = inner.connected_height() + 1;
-                            match inner.with_store_mut(
-                                |store| -> Result<(), crate::storage::StorageError> {
-                                    if commits.is_empty() || store.filter_count() == connected_count
-                                    {
-                                        store.flush_filters()?;
-                                        assert!(store.filter_buffer_is_empty());
-                                    }
-                                    if commits.is_empty() || store.txpos_count() == connected_count
-                                    {
-                                        store.flush_txpos()?;
-                                        assert!(store.txpos_buffer_is_empty());
-                                    }
-                                    Ok(())
-                                },
-                            ) {
-                                Some(Err(error)) => Err(crate::index::IndexError::new(
-                                    crate::index::IndexErrorKind::Storage(error),
-                                )),
-                                _ => Ok(commits),
+                            if let Some(store) = inner.shared_store() {
+                                let (flush_filters, flush_txpos) = if commits.is_empty() {
+                                    (true, true)
+                                } else {
+                                    let guard = crate::chain::lock_header_store(&store);
+                                    (
+                                        guard.filter_count() == connected_count,
+                                        guard.txpos_count() == connected_count,
+                                    )
+                                };
+                                let mut flush_result = Ok(());
+                                if flush_filters {
+                                    flush_result = store.flush_filters();
+                                }
+                                if flush_result.is_ok() && flush_txpos {
+                                    flush_result = store.flush_txpos();
+                                }
+                                match flush_result {
+                                    Ok(()) => Ok(commits),
+                                    Err(error) => Err(crate::index::IndexError::new(
+                                        crate::index::IndexErrorKind::Storage(error),
+                                    )),
+                                }
+                            } else {
+                                Ok(commits)
                             }
                         }
                         Err(error) => Err(error),

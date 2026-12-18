@@ -2426,7 +2426,93 @@ pub(crate) mod sim {
         }
     }
 
+    impl crate::storage::SegmentReader for SimStorage {
+        fn read_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(matches!(
+                file,
+                crate::storage::FileId::BlockSegment(_) | crate::storage::FileId::UndoSegment(_)
+            ));
+            <SimStorage as Storage>::read_sectors(self, file, start_sector, out)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SimIndexStorage(SimStorage);
+
+    impl Storage for SimIndexStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_index_file());
+            self.0.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_index_file());
+            self.0.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_index_file());
+            self.0.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_index_file());
+            self.0.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            assert!(file.is_index_file());
+            self.0.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert_eq!(kind, crate::storage::SegmentKind::Filter);
+            self.0.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
+    }
+
     impl Storage for SimStorage {
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            Some(Box::new(self.clone()))
+        }
+
+        fn index_storage(&self) -> Option<Box<dyn Storage>> {
+            Some(Box::new(SimIndexStorage(self.clone())))
+        }
+
         fn read_sectors(
             &self,
             file: crate::storage::FileId,
@@ -2559,6 +2645,9 @@ pub(crate) mod sim {
                     ) | (
                         crate::storage::SegmentKind::Undo,
                         crate::storage::FileId::UndoSegment(segment)
+                    ) | (
+                        crate::storage::SegmentKind::Filter,
+                        crate::storage::FileId::FilterSegment(segment)
                     ) if segment > max_segment
                 )
             });
