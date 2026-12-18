@@ -1138,6 +1138,7 @@ impl<'a> SpanningForestState<'a> {
                 }
             }
         }
+        assert!(linearization.len() == self.transaction_idxs.count());
         linearization
     }
 }
