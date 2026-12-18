@@ -2461,6 +2461,12 @@ mod tests {
         too_many_tx_block.push(2);
         too_many_tx_block.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(tx_spans_from_raw_block(&too_many_tx_block), None);
+        assert_eq!(
+            decode_tx_spans(&too_many_tx_block, |_, _| {
+                panic!("impossible count must be rejected before decoding transactions")
+            }),
+            None
+        );
 
         let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
         assert_eq!(tx_spans_from_raw_block(&oversized), None);
