@@ -99,7 +99,6 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
     let body = runtime.block_on(async {
         let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
             elo::chainparams::Network::Regtest,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
         )
@@ -953,7 +952,6 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
     runtime.block_on(async {
         let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
             elo::chainparams::Network::Regtest,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
         )
@@ -1239,12 +1237,12 @@ fn drift_checks_detect_removed_interfaces() {
     assert_ne!(missing_event, reference);
     assert!(check_log_parity(&missing_event, &logging_rs).is_err());
 
-    let missing_field = reference.replacen("also `scripts=skipped`", "", 1);
+    let missing_field = reference.replacen(", also `session_id`", "", 1);
     assert_ne!(missing_field, reference);
     assert!(check_log_parity(&missing_field, &logging_rs).is_err());
 
     let missing_metric = reference.replacen(
-        "| `elo_blocks_scripts_skipped_total` | counter | The blocks that connected with script checks skipped under `--assumevalid` |\n",
+        "| `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |\n",
         "",
         1,
     );

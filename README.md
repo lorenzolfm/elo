@@ -93,15 +93,15 @@ Consensus software earns trust through verification, not promises:
   `gh attestation verify`.
 - **Continuous fuzzing & mutation testing:** Every PR replays committed corpora across the
   libFuzzer target suite (framing, BIP324, scripts, blocks, UTXO forest, storage, grid, RPC,
-  TOML config, and the simulator), backed by dedicated `elo-fuzz` and `elo-mutants` images
-  for continuous fuzzing and `cargo-mutants` runs.
+  TOML config, cluster linearization, and the simulator), backed by dedicated `elo-fuzz` and
+  `elo-mutants` images for continuous fuzzing and `cargo-mutants` runs.
 
 ## Architecture at a glance
 
 | Layer | Responsibility |
 | --- | --- |
 | **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
-| **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation (`--assumevalid`, `--script-threads`), atomic reorgs |
+| **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), atomic reorgs |
 | **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
 | **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, cookie-authenticated JSON-RPC (`POST /`) |
 

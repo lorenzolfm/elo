@@ -49,9 +49,6 @@ Options:
       Missing parent directories are created with owner-only access.
       Default: <datadir>/.cookie on mainnet; <datadir>/<network>/.cookie on
       testnet4, signet, and regtest.
-  --assumevalid <hash|0>
-      Skip script checks up to the given block hash, or 0 to verify all scripts.
-      Default: network-specific checkpoint.
   --v1
       Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
       Mutually exclusive with --no-v1.
@@ -96,7 +93,7 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, metrics, rpc,
-rpc-cookie, assumevalid, v1, script-threads, asmap, no-asmap, peer, connect).
+rpc-cookie, v1, script-threads, asmap, no-asmap, peer, connect).
 Use a single-line or multi-line string array for peer or connect, up to 8
 targets per section. An empty peer array clears inherited targets. A connect
 array must have at least one target. CLI flags override the active network
@@ -190,7 +187,6 @@ struct Options {
     config: Option<ConfigFile>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
-    assume_valid: elo::chainparams::AssumeValid,
     script_threads: elo::script_pool::ScriptThreads,
     asmap: AsmapOption,
     proxy: elo::net::ProxyConfig,
@@ -237,7 +233,6 @@ async fn run(options: Options) -> std::process::ExitCode {
                     options.network,
                     network_dir.clone(),
                     clock(),
-                    options.assume_valid,
                     storage.nursery_bytes,
                     script_pool,
                     move |event| {
@@ -276,11 +271,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
             }
         }
-        None => match elo::chain::ChainOwner::spawn_with_config(
-            options.network,
-            options.assume_valid,
-            script_pool,
-        ) {
+        None => match elo::chain::ChainOwner::spawn_with_config(options.network, script_pool) {
             Ok(opened) => opened,
             Err(error) => return exit(&format_args!("chain: {error}")),
         },
@@ -782,7 +773,6 @@ enum ParseError {
         value: String,
     },
     InvalidOnlyNet(String),
-    InvalidAssumeValid(String),
     InvalidNurseryBytes(String),
     InvalidScriptThreads(String),
     MissingNetwork,
@@ -834,10 +824,6 @@ impl std::fmt::Display for ParseError {
             ParseError::InvalidOnlyNet(value) => write!(
                 f,
                 "invalid network '{value}' for '--onlynet' (expected ipv4, ipv6, or onion)"
-            ),
-            ParseError::InvalidAssumeValid(value) => write!(
-                f,
-                "invalid value '{value}' for '--assumevalid' (expected 64-hex block hash or 0)"
             ),
             ParseError::InvalidNurseryBytes(value) => write!(
                 f,
@@ -1038,15 +1024,6 @@ fn parse_script_threads(
     elo::script_pool::ScriptThreads::new(count).ok_or_else(invalid)
 }
 
-fn parse_assume_valid(
-    value: &std::ffi::OsStr,
-) -> Result<elo::chainparams::AssumeValid, ParseError> {
-    value
-        .to_str()
-        .and_then(elo::chainparams::AssumeValid::parse)
-        .ok_or_else(|| ParseError::InvalidAssumeValid(value.to_string_lossy().into_owned()))
-}
-
 enum ConfOption {
     File(std::path::PathBuf),
     Disabled,
@@ -1134,7 +1111,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
-    let mut assume_valid = None;
     let mut force_v1 = None;
     let mut script_threads = None;
     let mut asmap = None;
@@ -1260,13 +1236,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--rpc-cookie", inline, args, &mut index)?;
                         rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
-                    }
-                    b"--assumevalid" => {
-                        if assume_valid.is_some() {
-                            return Err(ParseError::DuplicateFlag("--assumevalid"));
-                        }
-                        let value = take_value("--assumevalid", inline, args, &mut index)?;
-                        assume_valid = Some(parse_assume_valid(value)?);
                     }
                     b"--v1" | b"--no-v1" => {
                         force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
@@ -1482,7 +1451,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .rpc_cookie
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
-        assume_valid = assume_valid.or(section.assumevalid.map(|entry| entry.value));
         force_v1 = force_v1.or(section.v1.map(|entry| entry.value));
         script_threads = script_threads.or(section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
@@ -1497,7 +1465,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
-    let assume_valid = assume_valid.unwrap_or_else(|| network.default_assume_valid());
     let storage = match datadir {
         Some((datadir, source)) => Some((
             StorageOptions {
@@ -1619,7 +1586,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         config,
         metrics,
         rpc,
-        assume_valid,
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
         asmap,
@@ -1653,11 +1619,6 @@ mod tests {
         assert_eq!(options.storage, None, "{args:?}");
         assert_eq!(options.metrics, None, "{args:?}");
         assert_eq!(options.rpc, None, "{args:?}");
-        assert_eq!(
-            options.assume_valid,
-            options.network.default_assume_valid(),
-            "{args:?}"
-        );
         assert_eq!(options.asmap, super::AsmapOption::Embedded, "{args:?}");
         Ok((options.network, options.peers))
     }
@@ -2406,37 +2367,7 @@ mod tests {
     }
 
     #[test]
-    fn assumevalid_v1_script_threads_blockfilterindex_nursery_and_asmap_flags_work() {
-        let hash_hex = "00000000000000000000ccebd6d74d9194d8dcdc1d177c478e094bfad51ba5ac";
-        let flag = format!("--assumevalid={hash_hex}");
-        let disabled = elo::chainparams::AssumeValid::parse("0").unwrap();
-        let expected_hash = elo::chainparams::AssumeValid::parse(hash_hex).unwrap();
-
-        assert_eq!(
-            parse_options(&["--assumevalid=0", "mainnet"])
-                .unwrap()
-                .assume_valid,
-            disabled
-        );
-        assert_eq!(
-            parse_options(&[&flag, "regtest", "--peer", "127.0.0.1"])
-                .unwrap()
-                .assume_valid,
-            expected_hash
-        );
-        assert_eq!(
-            parse_options(&["--assumevalid"]),
-            Err(super::ParseError::MissingValue("--assumevalid"))
-        );
-        assert_eq!(
-            parse_options(&["--assumevalid=xyz", "mainnet"]),
-            Err(super::ParseError::InvalidAssumeValid(String::from("xyz")))
-        );
-        assert_eq!(
-            parse_options(&["--assumevalid=0", "--assumevalid=0", "mainnet"]),
-            Err(super::ParseError::DuplicateFlag("--assumevalid"))
-        );
-
+    fn v1_script_threads_blockfilterindex_nursery_and_asmap_flags_work() {
         let all_flags = parse_options(&[
             "--datadir",
             "/tmp/elo",
@@ -2449,7 +2380,6 @@ mod tests {
             "18443",
             "--rpc-cookie",
             "/tmp/cookie",
-            "--assumevalid=0",
             "--v1",
             "--script-threads",
             "4",
@@ -2695,10 +2625,6 @@ mod tests {
                 "--metrics",
             ),
             (
-                &["--assumevalid", "--v1", "regtest", "--connect", "127.0.0.1"][..],
-                "--assumevalid",
-            ),
-            (
                 &[
                     "--datadir",
                     "/tmp/elo",
@@ -2863,7 +2789,6 @@ mod tests {
             "--rpc-cookie",
             "<datadir>/.cookie on mainnet",
             "<datadir>/<network>/.cookie",
-            "--assumevalid",
             "--v1",
             "--script-threads",
             "--asmap",
@@ -2897,7 +2822,6 @@ mod tests {
                 value: String::from("bad"),
             },
             super::ParseError::InvalidOnlyNet(String::from("i2p")),
-            super::ParseError::InvalidAssumeValid(String::from("xyz")),
             super::ParseError::InvalidNurseryBytes(String::from("0")),
             super::ParseError::InvalidScriptThreads(String::from("0")),
             super::ParseError::MissingNetwork,
@@ -3000,7 +2924,6 @@ mod tests {
                 elo::chainparams::Network::Regtest,
                 network_dir.clone(),
                 super::clock(),
-                elo::chainparams::Network::Regtest.default_assume_valid(),
                 elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                     .unwrap(),
@@ -3016,7 +2939,6 @@ mod tests {
                 elo::chainparams::Network::Regtest,
                 network_dir.clone(),
                 super::clock(),
-                elo::chainparams::Network::Regtest.default_assume_valid(),
                 elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                     .unwrap(),
@@ -3285,11 +3207,9 @@ mod tests {
     fn conf_loads_all_runtime_options_and_network_sections() {
         let dir = temp_dir("all-opts");
         let conf_path = dir.join("elo.toml");
-        let hash = "0000000000000000000000000000000000000000000000000000000000000001";
         std::fs::write(
             &conf_path,
-            format!(
-                "\
+            "\
 datadir = \"/var/lib/elo\"
 blockfilterindex = true
 txindex = true
@@ -3297,7 +3217,6 @@ nursery-bytes = 1_048_576
 metrics = 9090
 rpc = \"127.0.0.1:8332\"
 rpc-cookie = \"/run/elo/.cookie\"
-assumevalid = \"{hash}\"
 v1 = true
 script-threads = 4
 asmap = \"/etc/elo/asmap.dat\"
@@ -3308,13 +3227,11 @@ blockfilterindex = false
 txindex = false
 v1 = false
 no-asmap = true
-assumevalid = 0
 script-threads = 2
 
 [regtest]
 no-asmap = false
-"
-            ),
+",
         )
         .unwrap();
 
@@ -3343,10 +3260,6 @@ no-asmap = false
             })
         );
         assert_eq!(
-            main_opts.assume_valid,
-            elo::chainparams::AssumeValid::parse(hash).unwrap()
-        );
-        assert_eq!(
             main_opts.script_threads,
             elo::script_pool::ScriptThreads::new(4).unwrap()
         );
@@ -3363,10 +3276,6 @@ no-asmap = false
         );
         assert!(!t4_opts.storage.as_ref().unwrap().blockfilterindex);
         assert!(!t4_opts.storage.as_ref().unwrap().txindex);
-        assert_eq!(
-            t4_opts.assume_valid,
-            elo::chainparams::AssumeValid::parse("0").unwrap()
-        );
         assert_eq!(
             t4_opts.script_threads,
             elo::script_pool::ScriptThreads::new(2).unwrap()
@@ -3400,7 +3309,6 @@ nursery-bytes = 2048
 metrics = 9090
 rpc = 8332
 rpc-cookie = \"/from/conf/.cookie\"
-assumevalid = \"0000000000000000000000000000000000000000000000000000000000000001\"
 v1 = false
 script-threads = 2
 asmap = \"/from/conf/asmap.dat\"
@@ -3427,7 +3335,6 @@ no-asmap = true
             "8442",
             "--rpc-cookie",
             "/from/cli/.cookie",
-            "--assumevalid=0",
             "--v1",
             "--script-threads",
             "3",
@@ -3454,10 +3361,6 @@ no-asmap = true
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8442)),
                 cookie: std::path::PathBuf::from("/from/cli/.cookie"),
             })
-        );
-        assert_eq!(
-            main_opts.assume_valid,
-            elo::chainparams::AssumeValid::parse("0").unwrap()
         );
         assert_eq!(main_opts.transport, elo::net::Transport::V1Only);
         assert_eq!(
@@ -3732,15 +3635,6 @@ no-asmap = true
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
             config_err(1, elo::config::ConfigErrorKind::EmptyPath("rpc-cookie"))
-        );
-
-        std::fs::write(&conf_path, "assumevalid = \"bad\"\n").unwrap();
-        assert_eq!(
-            parse_result(&["--conf", conf_str, "mainnet"]),
-            config_err(
-                1,
-                elo::config::ConfigErrorKind::InvalidAssumeValid("bad".to_owned())
-            )
         );
 
         std::fs::write(&conf_path, "asmap = \"\"\n").unwrap();

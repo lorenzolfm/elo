@@ -2,6 +2,8 @@ use crate::serialize::{Decode, Encode};
 
 pub(crate) mod blockfilters;
 
+pub(crate) mod cluster_linearize;
+
 pub(crate) mod script;
 
 pub(crate) mod script_assets;

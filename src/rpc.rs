@@ -2999,7 +2999,6 @@ pub(crate) mod fuzz {
             let network = crate::chainparams::Network::Regtest;
             let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
                 network,
-                network.default_assume_valid(),
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .expect("rpc fuzz chain owner");
@@ -5522,7 +5521,6 @@ mod tests {
             regtest,
             &dir,
             now,
-            regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -6787,7 +6785,6 @@ mod tests {
         let genesis_hex = crate::chain::hash_display(genesis.hash()).to_string();
         let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
             regtest,
-            crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -6922,7 +6919,6 @@ mod tests {
             regtest,
             &dir,
             now,
-            regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

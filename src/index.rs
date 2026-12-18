@@ -3319,7 +3319,6 @@ mod tests {
             Box::new(storage),
             crate::fixtures::CLOCK,
             crate::pow::Work::from_be_bytes(crate::chainparams::Network::Regtest.chain_work_min()),
-            crate::chainparams::AssumeValid::disabled(),
             std::num::NonZeroUsize::new(1 << 20).unwrap(),
             crate::script_pool::ScriptPool::single_thread(),
             &mut |_| Ok(()),
@@ -4315,7 +4314,6 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
             network,
-            network.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

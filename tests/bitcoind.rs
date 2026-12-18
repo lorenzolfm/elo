@@ -1503,7 +1503,6 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             elo::chainparams::Network::Regtest,
             regtest_dir,
             now,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
@@ -1787,7 +1786,6 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
             elo::chainparams::Network::Regtest,
             datadir.0.join("regtest"),
             now,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
@@ -1901,7 +1899,7 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
 }
 
 #[test]
-fn assumevalid_skips_bad_signature_below_and_rejects_above() {
+fn rejects_a_bad_signature_that_the_peer_did_not_verify() {
     let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
     let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
     let mut pay_to_key = vec![u8::try_from(public_key.len()).unwrap()];
@@ -1925,23 +1923,19 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
     let mut prev_hash = genesis_hash;
     let mut prev_time = genesis_time;
     let mut cb_1_txid = [0_u8; 32];
-    let mut cb_2_txid = [0_u8; 32];
 
     for height in 1..=total_blocks {
         let (cb_value, cb_script) = match height {
-            1 | 2 => (5_000_000_000_u64, pay_to_key.as_slice()),
+            1 => (5_000_000_000_u64, pay_to_key.as_slice()),
             _ => (0_u64, &[0x51][..]),
         };
         let coinbase = encode_coinbase_tx(height, cb_value, cb_script);
         let coinbase_txid = bitcoin_hashes::sha256d::Hash::hash(&coinbase).to_byte_array();
         if height == 1 {
             cb_1_txid = coinbase_txid;
-        } else if height == 2 {
-            cb_2_txid = coinbase_txid;
         }
         let extra_tx = match height {
             102 => Some(encode_spend_tx(cb_1_txid, &bad_script_sig, 4_900_000_000)),
-            104 => Some(encode_spend_tx(cb_2_txid, &bad_script_sig, 4_900_000_000)),
             _ => None,
         };
         let merkle_root = match &extra_tx {
@@ -1977,7 +1971,6 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
         prev_time = time;
     }
 
-    let hash_103 = &hashes_display[102];
     let hash_104 = &hashes_display[103];
     let hash_tip = &hashes_display[total_blocks - 1];
 
@@ -1995,63 +1988,8 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
     assert_eq!(bitcoind.cli(&["getbestblockhash"]).trim(), hash_tip);
 
     let peer = bitcoind.peer.to_string();
-    let assume_flag = format!("--assumevalid={hash_103}");
     {
-        let mut elo = Elo::start_with(&[
-            &assume_flag,
-            "--metrics",
-            "127.0.0.1:0",
-            "--peer",
-            &peer,
-            "regtest",
-        ]);
-        let listen = elo.event("metrics", SYNC_TIMEOUT);
-        let address: std::net::SocketAddr = listen
-            .strip_prefix("level=info event=metrics address=")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let _ = elo.tip_at(
-            bitcoind.peer,
-            u32::try_from(total_blocks).unwrap(),
-            hash_tip,
-        );
-        let line = elo.event("block", SYNC_TIMEOUT);
-        assert_eq!(
-            line,
-            format!(
-                "level=info event=block peer={} height=1 hash={} transactions=1 scripts=skipped",
-                bitcoind.peer, hashes_display[0],
-            )
-        );
-        let end = elo.event("end", SYNC_TIMEOUT);
-        assert!(
-            end.contains("unconnectable block: a transaction input script fails with EvalFalse"),
-            "{end}"
-        );
-        let metrics = scrape(address);
-        assert!(metrics.contains("elo_block_height 103\n"), "{metrics}");
-        assert!(
-            metrics.contains("elo_blocks_connected_total 103\n"),
-            "{metrics}"
-        );
-        assert!(
-            metrics.contains("elo_blocks_scripts_skipped_total 103\n"),
-            "{metrics}"
-        );
-        elo.process.signal("TERM");
-        assert_eq!(elo.process.exit_code(), Some(0));
-    }
-
-    {
-        let mut elo = Elo::start_with(&[
-            "--assumevalid=0",
-            "--metrics",
-            "127.0.0.1:0",
-            "--peer",
-            &peer,
-            "regtest",
-        ]);
+        let mut elo = Elo::start_with(&["--metrics", "127.0.0.1:0", "--peer", &peer, "regtest"]);
         let listen = elo.event("metrics", SYNC_TIMEOUT);
         let address: std::net::SocketAddr = listen
             .strip_prefix("level=info event=metrics address=")
@@ -2080,10 +2018,6 @@ fn assumevalid_skips_bad_signature_below_and_rejects_above() {
         assert!(metrics.contains("elo_block_height 101\n"), "{metrics}");
         assert!(
             metrics.contains("elo_blocks_connected_total 101\n"),
-            "{metrics}"
-        );
-        assert!(
-            metrics.contains("elo_blocks_scripts_skipped_total 0\n"),
             "{metrics}"
         );
         elo.process.signal("TERM");
@@ -2344,7 +2278,6 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
             elo::chainparams::Network::Regtest,
             datadir.0.join("regtest"),
             now,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
@@ -2654,7 +2587,6 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
             elo::chainparams::Network::Regtest,
             datadir.0.join("regtest"),
             now,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
@@ -5343,7 +5275,6 @@ fn assert_stdout_failure_preserves_format(version: u32) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
-            network.default_assume_valid(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
@@ -5992,7 +5923,6 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
             elo::chainparams::Network::Regtest,
             regtest_dir,
             clock,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),

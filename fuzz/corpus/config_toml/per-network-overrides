@@ -15,7 +15,6 @@ no-asmap = true
 [signet]
 nursery-bytes = 33_554_432
 rpc-cookie = "/run/elo/signet.cookie"
-assumevalid = "0000000000000000000000000000000000000000000000000000000000000001"
 rpc = "127.0.0.1:38332"
 
 [regtest]

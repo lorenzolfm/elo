@@ -128,54 +128,6 @@ impl<E> From<crate::storage::OpenError> for OpenProgressError<E> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AssumeValidState {
-    Disabled,
-    Pending(bitcoin_hashes::sha256d::Hash),
-    Matched {
-        hash: bitcoin_hashes::sha256d::Hash,
-        height: std::num::NonZeroUsize,
-    },
-}
-
-impl AssumeValidState {
-    fn from_config(assume_valid: crate::chainparams::AssumeValid) -> AssumeValidState {
-        match assume_valid.hash() {
-            Some(hash) => AssumeValidState::Pending(hash),
-            None => AssumeValidState::Disabled,
-        }
-    }
-
-    fn reset(self) -> AssumeValidState {
-        match self {
-            AssumeValidState::Disabled => AssumeValidState::Disabled,
-            AssumeValidState::Pending(hash) | AssumeValidState::Matched { hash, .. } => {
-                AssumeValidState::Pending(hash)
-            }
-        }
-    }
-
-    fn observe_header(
-        &mut self,
-        height: std::num::NonZeroUsize,
-        header_hash: bitcoin_hashes::sha256d::Hash,
-    ) {
-        if let AssumeValidState::Pending(hash) = *self
-            && header_hash == hash
-        {
-            *self = AssumeValidState::Matched { hash, height };
-        }
-    }
-
-    fn truncate(&mut self, fork_height: usize) {
-        if let AssumeValidState::Matched { hash, height } = *self
-            && height.get() > fork_height
-        {
-            *self = AssumeValidState::Pending(hash);
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveChainTip {
     pub(crate) height: usize,
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
@@ -369,7 +321,6 @@ pub struct ChainSnapshot {
     utxo: crate::utxo::UtxoSummary,
     forest: crate::utxo::UtxoForestMetrics,
     blocks_connected: u64,
-    blocks_scripts_skipped: u64,
     best_block_hash: bitcoin_hashes::sha256d::Hash,
     best_block_bits: u32,
     best_block_target: [u8; 32],
@@ -408,10 +359,6 @@ impl ChainSnapshot {
 
     pub fn blocks_connected(self) -> u64 {
         self.blocks_connected
-    }
-
-    pub fn blocks_scripts_skipped(self) -> u64 {
-        self.blocks_scripts_skipped
     }
 
     pub fn block_count(self) -> usize {
@@ -489,7 +436,6 @@ pub(crate) trait ChainAccess {
     fn utxo_summary(&self) -> crate::utxo::UtxoSummary;
     fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics;
     fn blocks_connected(&self) -> u64;
-    fn blocks_scripts_skipped(&self) -> u64;
     fn contains_header(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool;
     fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash>;
     fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition>;
@@ -587,8 +533,6 @@ pub(crate) struct ChainInner {
     connected_tx_counts: Vec<std::num::NonZeroU32>,
     connected_tx_total: u64,
     blocks_connected: u64,
-    blocks_scripts_skipped: u64,
-    assume_valid: AssumeValidState,
     work_min: crate::pow::Work,
     store: StoreState,
     #[cfg(test)]
@@ -918,22 +862,16 @@ impl Chain {
     }
 
     pub fn new(network: crate::chainparams::Network) -> Chain {
-        Chain::with_config(
-            network,
-            network.default_assume_valid(),
-            crate::script_pool::ScriptPool::single_thread(),
-        )
+        Chain::with_config(network, crate::script_pool::ScriptPool::single_thread())
     }
 
     pub fn with_config(
         network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Chain {
         Chain::wrap(ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
-            AssumeValidState::from_config(assume_valid),
             crate::pow::chain_work_min(network),
             DEFAULT_NURSERY_BYTES_BUDGET,
             script_pool,
@@ -941,27 +879,13 @@ impl Chain {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_assume_valid(
+    pub(crate) fn with_work_min(
         network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
-    ) -> Chain {
-        Chain::with_config(
-            network,
-            assume_valid,
-            crate::script_pool::ScriptPool::single_thread(),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_assume_valid_work_min(
-        network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
         work_min: crate::pow::Work,
     ) -> Chain {
         Chain::wrap(ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
-            AssumeValidState::from_config(assume_valid),
             work_min,
             DEFAULT_NURSERY_BYTES_BUDGET,
             crate::script_pool::ScriptPool::single_thread(),
@@ -972,14 +896,12 @@ impl Chain {
         network: crate::chainparams::Network,
         dir: &std::path::Path,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
         Chain::open_with_nursery_bytes(
             network,
             dir,
             clock,
-            assume_valid,
             DEFAULT_NURSERY_BYTES_BUDGET,
             script_pool,
         )
@@ -989,7 +911,6 @@ impl Chain {
         network: crate::chainparams::Network,
         dir: &std::path::Path,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
@@ -999,7 +920,6 @@ impl Chain {
             Box::new(storage),
             clock,
             crate::pow::chain_work_min(network),
-            assume_valid,
             nursery_bytes_budget,
             script_pool,
         )
@@ -1009,14 +929,12 @@ impl Chain {
         network: crate::chainparams::Network,
         dir: std::path::PathBuf,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
         Chain::open_async_with_nursery_bytes(
             network,
             dir,
             clock,
-            assume_valid,
             DEFAULT_NURSERY_BYTES_BUDGET,
             script_pool,
         )
@@ -1027,7 +945,6 @@ impl Chain {
         network: crate::chainparams::Network,
         dir: std::path::PathBuf,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
@@ -1035,7 +952,6 @@ impl Chain {
             network,
             dir,
             clock,
-            assume_valid,
             nursery_bytes_budget,
             script_pool,
             |_| Ok::<(), std::convert::Infallible>(()),
@@ -1052,7 +968,6 @@ impl Chain {
         network: crate::chainparams::Network,
         dir: std::path::PathBuf,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
         mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
@@ -1064,7 +979,6 @@ impl Chain {
                 Box::new(storage),
                 clock,
                 crate::pow::chain_work_min(network),
-                assume_valid,
                 nursery_bytes_budget,
                 script_pool,
                 &mut on_migration,
@@ -1220,7 +1134,6 @@ impl Chain {
             storage,
             clock,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             nursery_bytes_budget,
             crate::script_pool::ScriptPool::single_thread(),
         )
@@ -1237,7 +1150,6 @@ impl Chain {
             storage,
             clock,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
     }
@@ -1285,7 +1197,6 @@ impl Chain {
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
         work_min: crate::pow::Work,
-        assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
         Chain::open_with_storage_work_min_and_nursery(
@@ -1293,7 +1204,6 @@ impl Chain {
             storage,
             clock,
             work_min,
-            assume_valid,
             DEFAULT_NURSERY_BYTES_BUDGET,
             script_pool,
         )
@@ -1304,7 +1214,6 @@ impl Chain {
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
         work_min: crate::pow::Work,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<Chain, crate::storage::OpenError> {
@@ -1313,7 +1222,6 @@ impl Chain {
             storage,
             clock,
             work_min,
-            assume_valid,
             nursery_bytes_budget,
             script_pool,
             &mut |_| Ok::<(), std::convert::Infallible>(()),
@@ -1331,7 +1239,6 @@ impl Chain {
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
         work_min: crate::pow::Work,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
         on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
@@ -1341,7 +1248,6 @@ impl Chain {
             storage,
             clock,
             work_min,
-            assume_valid,
             nursery_bytes_budget,
             script_pool,
             on_migration,
@@ -1578,10 +1484,6 @@ impl Chain {
         self.inner.borrow().blocks_connected()
     }
 
-    pub(crate) fn blocks_scripts_skipped(&self) -> u64 {
-        self.inner.borrow().blocks_scripts_skipped()
-    }
-
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1655,10 +1557,6 @@ impl ChainAccess for Chain {
 
     fn blocks_connected(&self) -> u64 {
         Chain::blocks_connected(self)
-    }
-
-    fn blocks_scripts_skipped(&self) -> u64 {
-        Chain::blocks_scripts_skipped(self)
     }
 
     fn contains_header(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
@@ -1773,10 +1671,6 @@ impl ChainAccess for ChainInner {
 
     fn blocks_connected(&self) -> u64 {
         ChainInner::blocks_connected(self)
-    }
-
-    fn blocks_scripts_skipped(&self) -> u64 {
-        ChainInner::blocks_scripts_skipped(self)
     }
 
     fn contains_header(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
@@ -1981,13 +1875,11 @@ fn flush_and_compact_migration_forest(
 impl ChainInner {
     pub(crate) fn new_with_config(
         network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> ChainInner {
         ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
-            AssumeValidState::from_config(assume_valid),
             crate::pow::chain_work_min(network),
             DEFAULT_NURSERY_BYTES_BUDGET,
             script_pool,
@@ -2000,7 +1892,6 @@ impl ChainInner {
         storage: Box<dyn crate::storage::Storage>,
         clock: u64,
         work_min: crate::pow::Work,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
         on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
@@ -2014,7 +1905,6 @@ impl ChainInner {
         let mut chain = ChainInner::from_id_with_nursery_bytes(
             ChainId::next(),
             network,
-            AssumeValidState::from_config(assume_valid),
             work_min,
             nursery_bytes_budget,
             script_pool,
@@ -2268,14 +2158,12 @@ impl ChainInner {
                             stored_work_cached(&mut work_cache, chain.header_at(height));
                         let block_chain_work = chain.connected_work.saturating_add(block_work);
                         assert!(block_chain_work <= chain.work);
-                        let script_check = chain.script_check(height_nz, block_chain_work);
                         let bip30_check = chain.bip30_check(height_nz);
                         let below_tip = &chain.below_tip;
                         let tip = &chain.tip;
                         let outcome = match chain.utxo.connect_block_with_storage(
                             Some(legacy.storage()),
                             &checked,
-                            script_check,
                             bip30_check,
                             |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
                             &mut chain.script_pool,
@@ -2310,12 +2198,6 @@ impl ChainInner {
                         assert_eq!(tx_count.get(), meta.tx_count);
                         chain.push_connected_tx_count(tx_count);
                         chain.blocks_connected += 1;
-                        match outcome.connected.script_check() {
-                            crate::utxo::ScriptCheck::Verify => {}
-                            crate::utxo::ScriptCheck::Skip => {
-                                chain.blocks_scripts_skipped += 1;
-                            }
-                        }
                         if chain.utxo.needs_flush() {
                             flush_and_compact_migration_forest(
                                 &mut chain.utxo,
@@ -2358,7 +2240,6 @@ impl ChainInner {
                 }
             }
         };
-        assert!(chain.blocks_scripts_skipped <= chain.blocks_connected);
         assert_eq!(chain.utxo.height(), store.blocks_height());
         assert_eq!(chain.utxo.next_out_num(), store.next_out_num());
         assert_eq!(
@@ -2372,12 +2253,10 @@ impl ChainInner {
     fn from_id_with_nursery_bytes(
         id: ChainId,
         network: crate::chainparams::Network,
-        assume_valid: AssumeValidState,
         work_min: crate::pow::Work,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> ChainInner {
-        assert!(!matches!(assume_valid, AssumeValidState::Matched { .. }));
         let genesis = network.genesis();
         let Some((genesis_hash, work)) = crate::pow::proven(&genesis, network) else {
             panic!("the genesis of {network:?} has no proof of work");
@@ -2397,8 +2276,6 @@ impl ChainInner {
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             connected_tx_total: 1,
             blocks_connected: 0,
-            blocks_scripts_skipped: 0,
-            assume_valid,
             work_min,
             store: StoreState::Memory,
             #[cfg(test)]
@@ -2427,7 +2304,6 @@ impl ChainInner {
     pub(crate) fn snapshot(&self) -> ChainSnapshot {
         let blocks = self.connected_height();
         assert!(self.blocks_connected >= u64::try_from(blocks).expect("usize fits in u64"));
-        assert!(self.blocks_scripts_skipped <= self.blocks_connected);
         let header = *self.header_at(blocks);
         let network = self.network();
         let Some(best_block_target) = crate::pow::target_bytes(header.bits, network) else {
@@ -2450,7 +2326,6 @@ impl ChainInner {
             utxo: self.utxo_summary(),
             forest: self.forest_metrics(),
             blocks_connected: self.blocks_connected,
-            blocks_scripts_skipped: self.blocks_scripts_skipped,
             best_block_hash: header.hash(),
             best_block_bits: header.bits,
             best_block_target,
@@ -2794,9 +2669,7 @@ impl ChainInner {
         if self.work < work_min {
             assert_eq!(self.utxo.height(), 0);
             assert_eq!(self.blocks_connected, 0);
-            assert_eq!(self.blocks_scripts_skipped, 0);
             let network = self.network();
-            let assume_valid = self.assume_valid.reset();
             let genesis = network.genesis();
             let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network) else {
                 panic!("the genesis of {network:?} has no proof of work");
@@ -2829,8 +2702,6 @@ impl ChainInner {
             self.connected_work = genesis_work;
             self.truncate_connected_tx_counts(1);
             self.blocks_connected = 0;
-            self.blocks_scripts_skipped = 0;
-            self.assume_valid = assume_valid;
             self.notify_change();
         }
         Ok(None)
@@ -2852,10 +2723,8 @@ impl ChainInner {
             Ok(()) => {
                 assert_eq!(self.utxo.height(), 0);
                 assert_eq!(self.blocks_connected, 0);
-                assert_eq!(self.blocks_scripts_skipped, 0);
                 assert_eq!(blocks_height, 0);
                 let network = self.network();
-                let assume_valid = self.assume_valid.reset();
                 let genesis = network.genesis();
                 let Some((genesis_hash, genesis_work)) = crate::pow::proven(&genesis, network)
                 else {
@@ -2865,8 +2734,6 @@ impl ChainInner {
                 self.connected_work = genesis_work;
                 self.truncate_connected_tx_counts(1);
                 self.blocks_connected = 0;
-                self.blocks_scripts_skipped = 0;
-                self.assume_valid = assume_valid;
                 self.store = StoreState::Persistent(completed.store);
                 self.notify_change();
                 assert!(self.below_tip.is_empty());
@@ -3579,7 +3446,6 @@ impl ChainInner {
                     self.header_at(self.utxo.height()).hash()
                 );
                 self.truncate_headers_to(validated.fork_height);
-                self.assume_valid.truncate(validated.fork_height);
                 assert_eq!(self.work, validated.work_at_fork);
                 self.extend_store(
                     &validated.headers,
@@ -3873,7 +3739,6 @@ impl ChainInner {
                 .expect("pushed header makes height nonzero");
             let tip_hash = headers.get(index + 1).map_or(last_hash, |next| next.prev);
             assert_eq!(self.header_heights.insert(tip_hash, tip_height.get()), None);
-            self.assume_valid.observe_header(tip_height, tip_hash);
             stored_work = stored_work.saturating_add(stored_work_cached(work_cache, &self.tip));
             assert!(self.tip.time > genesis_time);
             assert!(u64::from(self.tip.time) <= time_max);
@@ -3886,10 +3751,6 @@ impl ChainInner {
         self.work = work;
         assert_eq!(self.below_tip_work.len(), self.below_tip.len());
         assert_eq!(self.header_heights.len(), index_len_before + headers_count);
-        if let AssumeValidState::Matched { hash, height } = self.assume_valid {
-            assert!(height.get() <= self.below_tip.len());
-            assert_eq!(self.header_at(height.get()).hash(), hash);
-        }
         let ancestors = self.ancestors_of_tip();
         assert_eq!(self.tip.prev, ancestors.tip.hash());
         assert!(crate::pow::proven(&self.tip, network).is_some());
@@ -4040,50 +3901,6 @@ impl ChainInner {
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
         );
         self.blocks_connected
-    }
-
-    pub(crate) fn blocks_scripts_skipped(&self) -> u64 {
-        assert!(self.blocks_scripts_skipped <= self.blocks_connected);
-        self.blocks_scripts_skipped
-    }
-
-    fn script_check(
-        &self,
-        height: std::num::NonZeroUsize,
-        block_chain_work: crate::pow::Work,
-    ) -> crate::utxo::ScriptCheck {
-        assert!(height.get() <= self.below_tip.len());
-        assert!(block_chain_work <= self.work);
-        if height.get() == self.below_tip.len() {
-            assert_eq!(block_chain_work, self.work);
-        }
-        let AssumeValidState::Matched {
-            hash: assume_valid_hash,
-            height: assume_valid_height,
-        } = self.assume_valid
-        else {
-            return crate::utxo::ScriptCheck::Verify;
-        };
-        assert!(assume_valid_height.get() <= self.below_tip.len());
-        assert_eq!(
-            self.header_at(assume_valid_height.get()).hash(),
-            assume_valid_hash
-        );
-        if height > assume_valid_height {
-            return crate::utxo::ScriptCheck::Verify;
-        }
-        if self.work < self.work_min {
-            return crate::utxo::ScriptCheck::Verify;
-        }
-        let work_above = self.work.minus(block_chain_work);
-        let tip_block_work = self.stored_work(&self.tip);
-        if !crate::pow::exceeds_two_weeks_work(crate::pow::EquivalentTime {
-            work_above,
-            tip_block_work,
-        }) {
-            return crate::utxo::ScriptCheck::Verify;
-        }
-        crate::utxo::ScriptCheck::Skip
     }
 
     fn bip30_check(&self, height: std::num::NonZeroUsize) -> crate::utxo::Bip30Check {
@@ -4332,20 +4149,11 @@ impl ChainInner {
         }
         const { assert!(usize::BITS <= u64::BITS) };
         let count = (1 + rest_connected.len()) as u64;
-        let skipped = std::iter::once(&first_connected)
-            .chain(&rest_connected)
-            .fold(0_u64, |total, connected| match connected.script_check() {
-                crate::utxo::ScriptCheck::Verify => total,
-                crate::utxo::ScriptCheck::Skip => total.saturating_add(1),
-            });
         let mut flushed = false;
         if self.utxo.needs_flush() {
             if let Err(error) = self.checkpoint_utxo() {
                 if self.needs_recovery() {
                     self.blocks_connected = self.blocks_connected.saturating_add(count);
-                    self.blocks_scripts_skipped =
-                        self.blocks_scripts_skipped.saturating_add(skipped);
-                    assert!(self.blocks_scripts_skipped <= self.blocks_connected);
                     assert!(self.blocks_connected >= self.utxo.height() as u64);
                 } else {
                     if let StoreState::Persistent(store) = &self.store {
@@ -4359,8 +4167,6 @@ impl ChainInner {
             flushed = true;
         }
         self.blocks_connected = self.blocks_connected.saturating_add(count);
-        self.blocks_scripts_skipped = self.blocks_scripts_skipped.saturating_add(skipped);
-        assert!(self.blocks_scripts_skipped <= self.blocks_connected);
         assert!(
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
         );
@@ -4391,7 +4197,6 @@ impl ChainInner {
         let block_work = self.stored_work(self.header_at(height.get()));
         let block_chain_work = self.connected_work.saturating_add(block_work);
         assert!(block_chain_work <= self.work);
-        let script_check = self.script_check(height, block_chain_work);
         let bip30_check = self.bip30_check(height);
         let below_tip = &self.below_tip;
         let tip = &self.tip;
@@ -4400,7 +4205,6 @@ impl ChainInner {
         let outcome = self.utxo.connect_block_with_storage(
             storage,
             block,
-            script_check,
             bip30_check,
             |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
             &mut self.script_pool,
@@ -5481,8 +5285,6 @@ mod tests {
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
             connected_tx_total: 1,
             blocks_connected: 0,
-            blocks_scripts_skipped: 0,
-            assume_valid: super::AssumeValidState::from_config(network.default_assume_valid()),
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
             change_generation: 0,
@@ -7369,7 +7171,6 @@ mod tests {
             )),
             crate::fixtures::CLOCK,
             chain.tip().work(),
-            network.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -7399,7 +7200,6 @@ mod tests {
                 Box::new(mainnet_shared.clone()),
                 u64::from(mainnet_block_1.header.time),
                 crate::pow::Work::ZERO,
-                mainnet.default_assume_valid(),
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();
@@ -7423,7 +7223,6 @@ mod tests {
             )),
             u64::from(mainnet_block_1.header.time),
             crate::pow::Work::ZERO,
-            mainnet.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -8139,11 +7938,7 @@ mod tests {
         );
         assert_eq!(at_limit.size_on_disk, 0);
 
-        let at_work_min_chain = super::Chain::with_assume_valid_work_min(
-            regtest,
-            regtest.default_assume_valid(),
-            at_limit.chain_work,
-        );
+        let at_work_min_chain = super::Chain::with_work_min(regtest, at_limit.chain_work);
         assert!(
             !at_work_min_chain
                 .blockchain_info(genesis_time)
@@ -8212,7 +8007,6 @@ mod tests {
             regtest,
             &dir,
             crate::fixtures::CLOCK,
-            regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -8290,22 +8084,6 @@ mod tests {
         }
     }
 
-    fn bad_signature_fixture() -> (Vec<u8>, Vec<u8>) {
-        let secret = secp256k1::SecretKey::from_secret_bytes([3; 32]).unwrap();
-        let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
-        let mut pay_to_key = vec![u8::try_from(public_key.len()).unwrap()];
-        pay_to_key.extend_from_slice(&public_key);
-        pay_to_key.push(0xac);
-        let mut signature =
-            secp256k1::ecdsa::sign(secp256k1::Message::from_digest([5; 32]), &secret)
-                .serialize_der()
-                .to_vec();
-        signature.push(0x01);
-        let mut bad_script_sig = vec![u8::try_from(signature.len()).unwrap()];
-        bad_script_sig.extend_from_slice(&signature);
-        (pay_to_key, bad_script_sig)
-    }
-
     fn checked_block_in(
         chain: &super::Chain,
         height: usize,
@@ -8331,542 +8109,13 @@ mod tests {
     }
 
     #[test]
-    fn assumevalid_skips_scripts_when_all_conditions_hold_and_enforces_each_condition_alone() {
-        let regtest = crate::chainparams::Network::Regtest;
-        let genesis = regtest.genesis();
-        let (pay_to_key, bad_script_sig) = bad_signature_fixture();
-
-        let block_1 = make_regtest_block(1, genesis, 1, pay_to_key.clone(), Vec::new());
-        let cb_1_txid = block_1.transactions.as_ref().unwrap().first.txid();
-        let mut blocks = vec![block_1];
-        for height in 2..=101 {
-            let prev = blocks.last().unwrap().header;
-            blocks.push(make_regtest_block(height, prev, 1, vec![0x51], Vec::new()));
-        }
-        let bad_spend = crate::transaction::Transaction::new(
-            2,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: cb_1_txid,
-                    vout: 0,
-                },
-                script_sig: bad_script_sig,
-                sequence: u32::MAX,
-                witness: crate::transaction::Witness::default(),
-            }],
-            vec![crate::transaction::TxOut {
-                value: 4_900_000_000,
-                script_pubkey: vec![0x51],
-            }],
-            0,
-        )
-        .unwrap();
-        let block_102 = make_regtest_block(
-            102,
-            blocks.last().unwrap().header,
-            1,
-            vec![0x51],
-            vec![bad_spend],
-        );
-        blocks.push(block_102);
-        let block_103 = make_regtest_block(
-            103,
-            blocks.last().unwrap().header,
-            1,
-            vec![0x51],
-            Vec::new(),
-        );
-        let assume_103 = crate::chainparams::AssumeValid::block(block_103.header.hash());
-        let assume_101 = crate::chainparams::AssumeValid::block(blocks[100].header.hash());
-        blocks.push(block_103);
-        let block_104 = make_regtest_block(
-            104,
-            blocks.last().unwrap().header,
-            1,
-            vec![0x51],
-            Vec::new(),
-        );
-        blocks.push(block_104);
-
-        let mut headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
-        for _ in 105..=2_120 {
-            let prev = *headers.last().unwrap();
-            headers.push(crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: [0x21; 32],
-                time: prev.time + 1,
-                ..genesis
-            }));
-        }
-        assert_eq!(headers.len(), 2_120);
-
-        let total_work = {
-            let mut probe = super::Chain::new(regtest);
-            extend_all(&mut probe, &headers);
-            probe.tip().work()
-        };
-
-        let mut all_met = super::Chain::with_assume_valid_work_min(regtest, assume_103, total_work);
-        extend_all(&mut all_met, &headers);
-        for (index, block) in blocks.iter().enumerate() {
-            let height = index + 1;
-            let checked = checked_block_in(&all_met, height, block);
-            let (connected, rest) = all_met.connect_blocks(&checked, &[]).unwrap();
-            assert!(rest.is_empty());
-            assert_eq!(
-                connected.script_check() == crate::utxo::ScriptCheck::Skip,
-                height <= 103,
-                "{height}"
-            );
-        }
-        assert_eq!(all_met.blocks_connected(), 104);
-        assert_eq!(all_met.blocks_scripts_skipped(), 103);
-
-        let mut above_assume =
-            super::Chain::with_assume_valid_work_min(regtest, assume_101, total_work);
-        extend_all(&mut above_assume, &headers);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked = checked_block_in(&above_assume, index + 1, block);
-            let (connected, _) = above_assume.connect_blocks(&checked, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
-        }
-        let checked_102 = checked_block_in(&above_assume, 102, &blocks[101]);
-        assert_eq!(
-            above_assume.connect_blocks(&checked_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(above_assume.blocks_scripts_skipped(), 101);
-
-        let unknown_assume = crate::chainparams::AssumeValid::block(
-            bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]),
-        );
-        let mut not_in_headers =
-            super::Chain::with_assume_valid_work_min(regtest, unknown_assume, total_work);
-        extend_all(&mut not_in_headers, &headers);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked = checked_block_in(&not_in_headers, index + 1, block);
-            let (connected, _) = not_in_headers.connect_blocks(&checked, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
-        }
-        let checked_102 = checked_block_in(&not_in_headers, 102, &blocks[101]);
-        assert_eq!(
-            not_in_headers.connect_blocks(&checked_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(not_in_headers.blocks_scripts_skipped(), 0);
-
-        let mut disabled = super::Chain::with_assume_valid_work_min(
-            regtest,
-            crate::chainparams::AssumeValid::disabled(),
-            total_work,
-        );
-        extend_all(&mut disabled, &headers);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked = checked_block_in(&disabled, index + 1, block);
-            let (connected, _) = disabled.connect_blocks(&checked, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
-        }
-        let checked_102 = checked_block_in(&disabled, 102, &blocks[101]);
-        assert_eq!(
-            disabled.connect_blocks(&checked_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(disabled.blocks_scripts_skipped(), 0);
-
-        let one = crate::pow::Work::from_be_bytes({
-            let mut bytes = [0; 32];
-            bytes[31] = 1;
-            bytes
-        });
-        let mut low_work = super::Chain::with_assume_valid_work_min(
-            regtest,
-            assume_103,
-            total_work.saturating_add(one),
-        );
-        extend_all(&mut low_work, &headers);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked = checked_block_in(&low_work, index + 1, block);
-            let (connected, _) = low_work.connect_blocks(&checked, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
-        }
-        let checked_102 = checked_block_in(&low_work, 102, &blocks[101]);
-        assert_eq!(
-            low_work.connect_blocks(&checked_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(low_work.blocks_scripts_skipped(), 0);
-
-        let mut near_tip = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut near_tip, &headers[..2_118]);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked = checked_block_in(&near_tip, index + 1, block);
-            let (connected, _) = near_tip.connect_blocks(&checked, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
-        }
-        let checked_102 = checked_block_in(&near_tip, 102, &blocks[101]);
-        assert_eq!(
-            near_tip.connect_blocks(&checked_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        near_tip
-            .extend(
-                crate::fixtures::headers_batch(&headers[2_118..2_119]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        let checked_102 = checked_block_in(&near_tip, 102, &blocks[101]);
-        let (connected_102, _) = near_tip.connect_blocks(&checked_102, &[]).unwrap();
-        assert_eq!(connected_102.script_check(), crate::utxo::ScriptCheck::Skip);
-        assert_eq!(near_tip.blocks_scripts_skipped(), 102);
-
-        let genesis_assume = crate::chainparams::AssumeValid::block(genesis.hash());
-        let mut at_genesis =
-            super::Chain::with_assume_valid_work_min(regtest, genesis_assume, total_work);
-        extend_all(&mut at_genesis, &headers);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked = checked_block_in(&at_genesis, index + 1, block);
-            let (connected, _) = at_genesis.connect_blocks(&checked, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
-        }
-        let checked_102 = checked_block_in(&at_genesis, 102, &blocks[101]);
-        assert_eq!(
-            at_genesis.connect_blocks(&checked_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(at_genesis.blocks_scripts_skipped(), 0);
-    }
-
-    #[test]
-    fn assumevalid_updates_across_reorgs_storage_replay_and_restart() {
-        let regtest = crate::chainparams::Network::Regtest;
-        let genesis = regtest.genesis();
-        let (pay_to_key, bad_script_sig) = bad_signature_fixture();
-
-        let block_1 = make_regtest_block(1, genesis, 1, pay_to_key, Vec::new());
-        let cb_1_txid = block_1.transactions.as_ref().unwrap().first.txid();
-        let mut blocks = vec![block_1];
-        for height in 2..=101 {
-            let prev = blocks.last().unwrap().header;
-            blocks.push(make_regtest_block(height, prev, 1, vec![0x51], Vec::new()));
-        }
-        let make_bad_spend = || {
-            crate::transaction::Transaction::new(
-                2,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: cb_1_txid,
-                        vout: 0,
-                    },
-                    script_sig: bad_script_sig.clone(),
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 4_900_000_000,
-                    script_pubkey: vec![0x51],
-                }],
-                0,
-            )
-            .unwrap()
-        };
-        let block_102 = make_regtest_block(
-            102,
-            blocks.last().unwrap().header,
-            1,
-            vec![0x51],
-            vec![make_bad_spend()],
-        );
-        blocks.push(block_102);
-        let block_103 = make_regtest_block(
-            103,
-            blocks.last().unwrap().header,
-            1,
-            vec![0x51],
-            Vec::new(),
-        );
-        let assume_103 = crate::chainparams::AssumeValid::block(block_103.header.hash());
-        blocks.push(block_103);
-
-        let mut headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
-        for _ in 104..=2_120 {
-            let prev = *headers.last().unwrap();
-            headers.push(crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: [0x31; 32],
-                time: prev.time + 1,
-                ..genesis
-            }));
-        }
-        let shared = crate::storage::test_support::SharedSimStorage::new(
-            crate::storage::test_support::SimDisk::new(),
-        );
-        let mut stored = super::Chain::open_with_storage_work_min(
-            regtest,
-            Box::new(shared.clone()),
-            crate::fixtures::CLOCK,
-            crate::pow::Work::ZERO,
-            assume_103,
-            crate::script_pool::ScriptPool::single_thread(),
-        )
-        .unwrap();
-        extend_all(&mut stored, &headers);
-        let checked: Vec<_> = blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| checked_block_in(&stored, index + 1, block))
-            .collect();
-        for checked_block in &checked[..101] {
-            stored.connect_blocks(checked_block, &[]).unwrap();
-        }
-        let (c102, c103_list) = stored
-            .connect_blocks(&checked[101], &[&checked[102]])
-            .unwrap();
-        assert_eq!(c102.script_check(), crate::utxo::ScriptCheck::Skip);
-        assert_eq!(c103_list.len(), 1);
-        assert_eq!(c103_list[0].script_check(), crate::utxo::ScriptCheck::Skip);
-        assert_eq!(stored.blocks_connected(), 103);
-        assert_eq!(stored.blocks_scripts_skipped(), 103);
-        stored.flush().unwrap();
-        drop(stored);
-
-        let reopened = super::Chain::open_with_storage_work_min(
-            regtest,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                shared.disk().reboot(),
-            )),
-            crate::fixtures::CLOCK,
-            crate::pow::Work::ZERO,
-            assume_103,
-            crate::script_pool::ScriptPool::single_thread(),
-        )
-        .unwrap();
-        assert_eq!(reopened.connected_height(), 103);
-        assert_eq!(reopened.blocks_connected(), 103);
-        assert_eq!(reopened.blocks_scripts_skipped(), 0);
-
-        let reopened_disabled = super::Chain::open_with_storage_work_min(
-            regtest,
-            Box::new(crate::storage::test_support::SharedSimStorage::new(
-                shared.disk().reboot(),
-            )),
-            crate::fixtures::CLOCK,
-            crate::pow::Work::ZERO,
-            crate::chainparams::AssumeValid::disabled(),
-            crate::script_pool::ScriptPool::single_thread(),
-        )
-        .unwrap();
-        assert_eq!(reopened_disabled.connected_height(), 103);
-        assert_eq!(reopened_disabled.blocks_connected(), 103);
-        assert_eq!(reopened_disabled.blocks_scripts_skipped(), 0);
-
-        let mut reorg_at_assume = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut reorg_at_assume, &headers[..104]);
-        let mut alt_from_103 = Vec::new();
-        let mut prev = headers[102];
-        for _ in 104..=2_125 {
-            prev = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: [0x41; 32],
-                time: prev.time + 2,
-                ..genesis
-            });
-            alt_from_103.push(prev);
-        }
-        let branch = match reorg_at_assume
-            .extend_on_locator(
-                crate::fixtures::headers_batch(&alt_from_103[..2_000]),
-                crate::fixtures::CLOCK,
-                crate::pow::Work::ZERO,
-            )
-            .unwrap()
-            .unwrap()
-        {
-            super::Extended::Reorged { fork_height, .. } => {
-                assert_eq!(fork_height, 103);
-                None
-            }
-            super::Extended::Branch(branch) => Some(branch),
-            other => panic!("unexpected extend result: {other:?}"),
-        };
-        if let Some(branch) = branch {
-            let res = reorg_at_assume
-                .extend_branch(
-                    branch,
-                    crate::fixtures::headers_batch(&alt_from_103[2_000..]),
-                    crate::fixtures::CLOCK,
-                    crate::pow::Work::ZERO,
-                )
-                .unwrap();
-            assert!(matches!(
-                res,
-                super::Extended::Reorged {
-                    fork_height: 103,
-                    ..
-                }
-            ));
-        } else {
-            reorg_at_assume
-                .extend(
-                    crate::fixtures::headers_batch(&alt_from_103[2_000..]),
-                    crate::fixtures::CLOCK,
-                )
-                .unwrap();
-        }
-        for (index, block) in blocks.iter().enumerate() {
-            let checked_block = checked_block_in(&reorg_at_assume, index + 1, block);
-            let (connected, _) = reorg_at_assume.connect_blocks(&checked_block, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
-        }
-        assert_eq!(reorg_at_assume.blocks_scripts_skipped(), 103);
-
-        let mut reorg_below_assume = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut reorg_below_assume, &headers[..104]);
-        let alt_102 = make_regtest_block(102, headers[100], 2, vec![0x51], vec![make_bad_spend()]);
-        let mut alt_from_101 = vec![alt_102.header];
-        let mut prev = alt_102.header;
-        for _ in 103..=2_125 {
-            prev = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: [0x51; 32],
-                time: prev.time + 2,
-                ..genesis
-            });
-            alt_from_101.push(prev);
-        }
-        let extended = reorg_below_assume
-            .extend_on_locator(
-                crate::fixtures::headers_batch(&alt_from_101[..2_000]),
-                crate::fixtures::CLOCK,
-                crate::pow::Work::ZERO,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            extended,
-            super::Extended::Reorged {
-                fork_height: 101,
-                ..
-            }
-        ));
-        reorg_below_assume
-            .extend(
-                crate::fixtures::headers_batch(&alt_from_101[2_000..]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked_block = checked_block_in(&reorg_below_assume, index + 1, block);
-            let (connected, _) = reorg_below_assume
-                .connect_blocks(&checked_block, &[])
-                .unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
-        }
-        let checked_alt_102 = checked_block_in(&reorg_below_assume, 102, &alt_102);
-        assert_eq!(
-            reorg_below_assume.connect_blocks(&checked_alt_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(reorg_below_assume.blocks_scripts_skipped(), 0);
-
-        let mut reorg_into_assume = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut reorg_into_assume, &headers[..101]);
-        extend_all(&mut reorg_into_assume, &alt_from_101[..3]);
-        let extended_into = reorg_into_assume
-            .extend_on_locator(
-                crate::fixtures::headers_batch(&headers[101..2_101]),
-                crate::fixtures::CLOCK,
-                crate::pow::Work::ZERO,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            extended_into,
-            super::Extended::Reorged {
-                fork_height: 101,
-                ..
-            }
-        ));
-        reorg_into_assume
-            .extend(
-                crate::fixtures::headers_batch(&headers[2_101..]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
-        for (index, block) in blocks.iter().enumerate() {
-            let checked_block = checked_block_in(&reorg_into_assume, index + 1, block);
-            let (connected, _) = reorg_into_assume
-                .connect_blocks(&checked_block, &[])
-                .unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
-        }
-        assert_eq!(reorg_into_assume.blocks_scripts_skipped(), 103);
-
-        let mut restarted = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut restarted, &headers[..104]);
-        let high_work = crate::pow::Work::from_be_bytes({
-            let mut bytes = [0; 32];
-            bytes[30] = 1;
-            bytes
-        });
-        restarted.restart_if_below(high_work).unwrap();
-        assert_eq!(restarted.tip().height(), 0);
-        extend_all(&mut restarted, &headers[..101]);
-        extend_all(&mut restarted, &alt_from_101);
-        for (index, block) in blocks[..101].iter().enumerate() {
-            let checked_block = checked_block_in(&restarted, index + 1, block);
-            let (connected, _) = restarted.connect_blocks(&checked_block, &[]).unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Verify);
-        }
-        let checked_alt_102 = checked_block_in(&restarted, 102, &alt_102);
-        assert_eq!(
-            restarted.connect_blocks(&checked_alt_102, &[]),
-            Err(crate::utxo::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        assert_eq!(restarted.blocks_scripts_skipped(), 0);
-
-        let mut restarted_rematch = super::Chain::with_assume_valid(regtest, assume_103);
-        extend_all(&mut restarted_rematch, &headers[..10]);
-        restarted_rematch.restart_if_below(high_work).unwrap();
-        assert_eq!(restarted_rematch.tip().height(), 0);
-        extend_all(&mut restarted_rematch, &headers);
-        for (index, block) in blocks.iter().enumerate() {
-            let checked_block = checked_block_in(&restarted_rematch, index + 1, block);
-            let (connected, _) = restarted_rematch
-                .connect_blocks(&checked_block, &[])
-                .unwrap();
-            assert_eq!(connected.script_check(), crate::utxo::ScriptCheck::Skip);
-        }
-        assert_eq!(restarted_rematch.blocks_scripts_skipped(), 103);
-    }
-
-    #[test]
     fn with_script_pool_preserves_threads_across_connect_restart_and_open() {
         let network = crate::chainparams::Network::Regtest;
         let genesis = network.genesis();
         let pool =
             crate::script_pool::ScriptPool::new(crate::script_pool::ScriptThreads::new(4).unwrap())
                 .unwrap();
-        let mut chain = super::Chain::with_config(network, network.default_assume_valid(), pool);
+        let mut chain = super::Chain::with_config(network, pool);
         assert_eq!(chain.inner.borrow().script_pool.threads_count(), 4);
 
         let header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
@@ -8898,7 +8147,6 @@ mod tests {
             Box::new(shared),
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
-            network.default_assume_valid(),
             pool_open,
         )
         .unwrap();
@@ -9779,7 +9027,6 @@ mod tests {
             Box::new(headers_only_shared.clone()),
             crate::fixtures::CLOCK,
             work_above,
-            network.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -9833,7 +9080,6 @@ mod tests {
             Box::new(reset_shared.clone()),
             crate::fixtures::CLOCK,
             work_above,
-            network.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -11249,7 +10495,6 @@ mod tests {
             Box::new(migrate_shared.clone()),
             crate::fixtures::CLOCK,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
             &mut |event| {
@@ -11386,7 +10631,6 @@ mod tests {
             )),
             crate::fixtures::CLOCK,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
             &mut |event| {
@@ -11422,7 +10666,6 @@ mod tests {
                 Box::new(recovered_shared.clone()),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| {
@@ -11453,7 +10696,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| {
@@ -11475,7 +10717,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -11494,7 +10735,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -11513,7 +10753,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -11538,7 +10777,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -11560,7 +10798,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 high_work_min,
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -11577,7 +10814,6 @@ mod tests {
             Box::new(reset_shared.clone()),
             crate::fixtures::CLOCK,
             high_work_min,
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
             &mut |event| {
@@ -11613,7 +10849,6 @@ mod tests {
             )),
             crate::fixtures::CLOCK,
             high_work_min,
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
         )
@@ -11705,13 +10940,11 @@ mod tests {
             Box::new(op_ret_migrated_shared.clone()),
             crate::fixtures::CLOCK,
             op_ret_work,
-            crate::chainparams::AssumeValid::block(op_ret_b1.header.hash()),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         assert_eq!(op_ret_migrated.connected_height(), 1);
-        assert_eq!(op_ret_migrated.blocks_scripts_skipped(), 1);
         assert_eq!(op_ret_migrated.utxo_stats().unwrap().txouts(), 0);
         drop(op_ret_migrated);
         let op_ret_reopened = super::Chain::open_with_storage(
@@ -11732,12 +10965,10 @@ mod tests {
         let genesis = network.genesis();
         let mut inner = super::ChainInner::new_with_config(
             network,
-            crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         );
         let snap0 = inner.snapshot();
         assert_eq!(snap0.block_count(), 0);
-        assert_eq!(snap0.blocks_scripts_skipped(), 0);
         assert_eq!(snap0.best_block_hash(), genesis.hash());
 
         let mine_cb = |height: usize, prev: crate::block::BlockHeader| {
@@ -12004,7 +11235,6 @@ mod tests {
             Box::new(seed_shared.clone()),
             crate::fixtures::CLOCK,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
         )
@@ -12041,7 +11271,6 @@ mod tests {
             Box::new(migrate_shared.clone()),
             crate::fixtures::CLOCK,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
             &mut |event| {
@@ -12106,7 +11335,6 @@ mod tests {
             )),
             crate::fixtures::CLOCK,
             crate::pow::chain_work_min(network),
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
             &mut |event| {
@@ -12136,7 +11364,6 @@ mod tests {
                 Box::new(recovered_shared.clone()),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| {
@@ -12171,7 +11398,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| {
@@ -12192,7 +11418,6 @@ mod tests {
                 Box::new(start_err_shared.clone()),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -12219,7 +11444,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -12245,7 +11469,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| match event {
@@ -12272,7 +11495,6 @@ mod tests {
                 Box::new(corrupt_grid_shared.clone()),
                 crate::fixtures::CLOCK,
                 crate::pow::chain_work_min(network),
-                network.default_assume_valid(),
                 small_budget,
                 crate::script_pool::ScriptPool::single_thread(),
                 &mut |event| {
@@ -12302,7 +11524,6 @@ mod tests {
             Box::new(reset_shared.clone()),
             crate::fixtures::CLOCK,
             high_work_min,
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
             &mut |event| {
@@ -12338,7 +11559,6 @@ mod tests {
             )),
             crate::fixtures::CLOCK,
             high_work_min,
-            network.default_assume_valid(),
             small_budget,
             crate::script_pool::ScriptPool::single_thread(),
         )
@@ -12697,18 +11917,13 @@ mod tests {
     }
 
     #[test]
-    fn extend_store_reuses_hashes_across_tip_reorg_reload_and_assume_valid() {
+    fn extend_store_reuses_hashes_across_tip_reorg_and_reload() {
         let regtest = crate::chainparams::Network::Regtest;
         let genesis = regtest.genesis();
         let genesis_hash = genesis.hash();
         let headers = crate::fixtures::headers_on_genesis(6);
-        let interior_tip_hash = headers[2].hash();
 
-        let mut chain = super::Chain::with_assume_valid_work_min(
-            regtest,
-            crate::chainparams::AssumeValid::block(interior_tip_hash),
-            crate::pow::Work::ZERO,
-        );
+        let mut chain = super::Chain::with_work_min(regtest, crate::pow::Work::ZERO);
         chain
             .extend(
                 crate::fixtures::headers_batch(&headers[..1]),
@@ -12719,10 +11934,6 @@ mod tests {
         assert_eq!(
             chain.inner.borrow().header_height(headers[0].hash()),
             Some(1)
-        );
-        assert_eq!(
-            chain.inner.borrow().assume_valid,
-            super::AssumeValidState::Pending(interior_tip_hash)
         );
 
         chain
@@ -12737,20 +11948,12 @@ mod tests {
                 Some(index + 1)
             );
         }
-        assert_eq!(
-            chain.inner.borrow().assume_valid,
-            super::AssumeValidState::Matched {
-                hash: interior_tip_hash,
-                height: std::num::NonZeroUsize::new(3).unwrap(),
-            }
-        );
 
         let main_headers = crate::fixtures::headers_on_genesis(2_005);
         let branch = crate::fixtures::branch_on(&main_headers[1], 2_006);
         let mut alt_chain = Vec::with_capacity(2 + branch.len());
         alt_chain.extend_from_slice(&main_headers[..2]);
         alt_chain.extend_from_slice(&branch);
-        let branch_interior_hash = branch[2_001].hash();
         let shared = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),
         );
@@ -12759,15 +11962,10 @@ mod tests {
             Box::new(shared.clone()),
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
-            crate::chainparams::AssumeValid::block(branch_interior_hash),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
         extend_all(&mut stored, &main_headers);
-        assert_eq!(
-            stored.inner.borrow().assume_valid,
-            super::AssumeValidState::Pending(branch_interior_hash)
-        );
 
         let first_branch_step = stored
             .extend_on_locator(
@@ -12822,13 +12020,6 @@ mod tests {
                 Some(check_index + 3)
             );
         }
-        assert_eq!(
-            stored.inner.borrow().assume_valid,
-            super::AssumeValidState::Matched {
-                hash: branch_interior_hash,
-                height: std::num::NonZeroUsize::new(2_004).unwrap(),
-            }
-        );
         stored.flush().unwrap();
         drop(stored);
 
@@ -12839,7 +12030,6 @@ mod tests {
             )),
             crate::fixtures::CLOCK,
             crate::pow::Work::ZERO,
-            crate::chainparams::AssumeValid::block(branch_interior_hash),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -12862,13 +12052,6 @@ mod tests {
                 Some(check_index + 3)
             );
         }
-        assert_eq!(
-            reopened.inner.borrow().assume_valid,
-            super::AssumeValidState::Matched {
-                hash: branch_interior_hash,
-                height: std::num::NonZeroUsize::new(2_004).unwrap(),
-            }
-        );
         assert_eq!(
             reopened
                 .inner

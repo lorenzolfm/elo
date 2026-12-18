@@ -5565,7 +5565,6 @@ mod tests {
             Box::new(gated),
             clock,
             crate::pow::Work::ZERO,
-            crate::chainparams::Network::Regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -5595,7 +5594,6 @@ mod tests {
             Box::new(rebooted),
             clock,
             crate::pow::Work::ZERO,
-            crate::chainparams::Network::Regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -5930,7 +5928,6 @@ mod tests {
 
         let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
             network,
-            crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -6008,7 +6005,6 @@ mod tests {
 
         let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
             network,
-            crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

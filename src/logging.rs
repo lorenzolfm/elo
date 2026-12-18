@@ -321,10 +321,6 @@ impl Event<'_> {
                 line.field("height", block.height());
                 line.field("hash", block.hash_display());
                 line.field("transactions", block.transactions_count());
-                match block.script_check() {
-                    crate::utxo::ScriptCheck::Verify => {}
-                    crate::utxo::ScriptCheck::Skip => line.field("scripts", "skipped"),
-                }
             }
             Event::Stall { peer, stall } => {
                 assert!(stall.elapsed() >= stall.kind().warn_after());
@@ -705,49 +701,6 @@ mod tests {
             "level=info event=block peer=127.0.0.1:18444 height=1 hash={} transactions=1",
             block.hash_display()
         );
-        let mut skipped_headers = vec![block_header];
-        for _ in 2..=2_018 {
-            let prev = *skipped_headers.last().unwrap();
-            skipped_headers.push(crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: [0x22; 32],
-                time: prev.time + 1,
-                ..genesis
-            }));
-        }
-        let mut skipped_chain = crate::chain::Chain::with_assume_valid(
-            crate::chainparams::Network::Regtest,
-            crate::chainparams::AssumeValid::block(block_header.hash()),
-        );
-        for chunk in skipped_headers.chunks(2_000) {
-            skipped_chain
-                .extend(
-                    crate::fixtures::headers_batch(chunk),
-                    crate::fixtures::CLOCK,
-                )
-                .unwrap();
-        }
-        let mut skipped_input = block_bytes.as_slice();
-        let skipped_decoded_header: crate::block::BlockHeader =
-            crate::serialize::Decode::decode(&mut skipped_input).unwrap();
-        let skipped_position = skipped_chain
-            .block_position(std::num::NonZeroUsize::MIN)
-            .unwrap();
-        let skipped_checked =
-            crate::block::MatchedHeader::new(skipped_position, skipped_decoded_header)
-                .unwrap()
-                .decode_body(&mut skipped_input)
-                .unwrap()
-                .check()
-                .unwrap();
-        let (skipped_block, rest) = skipped_chain.connect_blocks(&skipped_checked, &[]).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(skipped_block.script_check(), crate::utxo::ScriptCheck::Skip);
-        let skipped_expected = format!(
-            "level=info event=block peer=127.0.0.1:18444 height=1 hash={} transactions=1 scripts=skipped",
-            skipped_block.hash_display()
-        );
         let embedded_asmap = crate::asmap::Asmap::embedded().unwrap();
         let file_asmap = crate::asmap::Asmap::from_bytes(crate::fixtures::hex(concat!(
             "fb03ec0fb03fc0fe00fb03ec0fb03fc0fe00fb03ec0fb0fffffeff",
@@ -904,13 +857,6 @@ mod tests {
                     block: &block,
                 },
                 block_expected.as_str(),
-            ),
-            (
-                super::Event::Block {
-                    peer: PEER.into(),
-                    block: &skipped_block,
-                },
-                skipped_expected.as_str(),
             ),
             (
                 super::Event::Metrics { address: PEER },

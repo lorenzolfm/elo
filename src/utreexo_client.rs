@@ -2734,7 +2734,6 @@ mod tests {
         let network = crate::chainparams::Network::Mainnet;
         let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
             crate::chainparams::Network::Regtest,
-            crate::chainparams::Network::Regtest.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -3708,8 +3707,7 @@ mod tests {
                 .check()
                 .unwrap();
             let checked_block = crate::block::CheckedBlock::from_checked(pos, checked).unwrap();
-            utxo.connect_block(&checked_block, crate::utxo::ScriptCheck::Skip, |_| prev_mtp)
-                .unwrap();
+            utxo.connect_block(&checked_block, |_| prev_mtp).unwrap();
             let raw_undo = utxo.encode_tip_undo();
             let block_proof = live.add_block(&block, &raw_undo).unwrap();
 
