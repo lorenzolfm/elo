@@ -295,18 +295,6 @@ impl StoreLocks {
     fn size_on_disk(&self) -> u64 {
         self.size_on_disk.load(std::sync::atomic::Ordering::Acquire)
     }
-
-    fn flush_txid(&self) -> Result<(), crate::storage::StorageError> {
-        let _writer = self.lock_index_writer();
-        let snapshot = lock_header_store(self).begin_flush_txid()?;
-        if let Some(snapshot) = snapshot {
-            let prepared = crate::storage::HeaderStore::prepare_txid_flush(snapshot)?;
-            let mut guard = lock_header_store(self);
-            guard.commit_prepared_txid(prepared)?;
-            assert!(guard.txid_buffer_is_empty());
-        }
-        Ok(())
-    }
 }
 
 pub(crate) fn lock_header_store(
@@ -2580,6 +2568,17 @@ impl ChainInner {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_store_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::storage::HeaderStore) -> R,
+    ) -> Option<R> {
+        match &self.store {
+            StoreState::Persistent(store) => Some(f(&mut lock_header_store(store))),
+            StoreState::Memory | StoreState::CommitInFlight => None,
+        }
+    }
+
     fn notify_change(&mut self) {
         self.change_generation = self.change_generation.wrapping_add(1);
         for waker in self.change_wakers.drain(..) {
@@ -4186,7 +4185,7 @@ impl ChainInner {
         self.notify_change();
         self.maybe_compact()?;
         if let StoreState::Persistent(store) = &self.store {
-            store.flush_txid()?;
+            crate::index::flush_indexes(store)?;
         }
         Ok(())
     }
