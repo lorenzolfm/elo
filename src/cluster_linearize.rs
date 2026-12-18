@@ -436,51 +436,40 @@ pub(crate) fn compare_chunks(
     chunks0: &[FeeFrac],
     chunks1: &[FeeFrac],
 ) -> Option<std::cmp::Ordering> {
-    let chunks = [chunks0, chunks1];
     let mut next_index = [0usize; 2];
     let mut accum = [FeeFrac::EMPTY; 2];
     let mut better_somewhere = [false; 2];
-    let next_point = |side: usize, next_index: &[usize; 2], accum: &[FeeFrac; 2]| {
-        chunks[side]
-            .get(next_index[side])
-            .copied()
-            .unwrap_or_default()
-            + accum[side]
-    };
+    let flat = FeeFrac::new(0, 1);
     loop {
-        let done0 = next_index[0] >= chunks[0].len();
-        let done1 = next_index[1] >= chunks[1].len();
-        if done0 && done1 {
-            break;
-        }
-        let side = if done0 || done1 {
-            usize::from(done0)
-        } else {
-            usize::from(
-                next_point(0, &next_index, &accum).size > next_point(1, &next_index, &accum).size,
-            )
+        let next = [
+            chunks0.get(next_index[0]).map(|&chunk| chunk + accum[0]),
+            chunks1.get(next_index[1]).map(|&chunk| chunk + accum[1]),
+        ];
+        let (side, order) = match next {
+            [None, None] => break,
+            [Some(point0), None] => (0, (point0 - accum[1]).feerate_cmp(flat)),
+            [None, Some(point1)] => (1, (point1 - accum[0]).feerate_cmp(flat)),
+            [Some(point0), Some(point1)] => match point0.size.cmp(&point1.size) {
+                std::cmp::Ordering::Less => (0, (point0 - accum[1]).feerate_cmp(point1 - accum[1])),
+                std::cmp::Ordering::Greater => {
+                    (1, (point1 - accum[0]).feerate_cmp(point0 - accum[0]))
+                }
+                std::cmp::Ordering::Equal => {
+                    accum[1] = point1;
+                    next_index[1] += 1;
+                    (0, point0.fee.cmp(&point1.fee))
+                }
+            },
         };
         let other = 1 - side;
-        let point_p = next_point(side, &next_index, &accum);
-        let point_a = accum[other];
-        let slope_ap = point_p - point_a;
-        let order = if done0 || done1 {
-            slope_ap.feerate_cmp(FeeFrac::new(0, 1))
-        } else {
-            let point_b = next_point(other, &next_index, &accum);
-            let order = slope_ap.feerate_cmp(point_b - point_a);
-            if point_b.size == point_p.size {
-                accum[other] = point_b;
-                next_index[other] += 1;
-            }
-            order
-        };
         match order {
             std::cmp::Ordering::Greater => better_somewhere[side] = true,
             std::cmp::Ordering::Less => better_somewhere[other] = true,
             std::cmp::Ordering::Equal => {}
         }
-        accum[side] = point_p;
+        if let Some(point) = next[side] {
+            accum[side] = point;
+        }
         next_index[side] += 1;
         if better_somewhere[0] && better_somewhere[1] {
             return None;
