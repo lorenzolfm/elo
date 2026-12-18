@@ -2,6 +2,9 @@ use bitcoin_hashes::HashEngine;
 
 pub(crate) const BLOCK_SECTORS: usize = 16;
 
+pub(crate) const WRITE_BATCH_BLOCKS_MAX: usize =
+    crate::storage::IO_CHUNK_SECTORS_MAX / BLOCK_SECTORS;
+
 pub(crate) const BLOCK_SIZE: usize = BLOCK_SECTORS * crate::storage::SECTOR_SIZE;
 
 pub(crate) const BLOCK_HEADER_SIZE: usize = 64;
@@ -58,6 +61,9 @@ pub(crate) const GRID_BLOCKS_MAX: u64 = (FREE_SET_POINTERS_MAX as u64) * FREE_SE
 const SCRUB_BLOCKS_PER_STEP_MAX: usize = 1024;
 
 const _: () = assert!(BLOCK_SIZE == 65_536);
+const _: () = assert!(crate::storage::IO_CHUNK_SECTORS_MAX.is_multiple_of(BLOCK_SECTORS));
+const _: () = assert!(WRITE_BATCH_BLOCKS_MAX == 4);
+const _: () = assert!(WRITE_BATCH_BLOCKS_MAX >= 1);
 const _: () = assert!(BLOCK_SIZE.is_power_of_two());
 const _: () = assert!(BLOCK_HEADER_SIZE < BLOCK_SIZE);
 const _: () = assert!(BLOCK_HEADER_SIZE + BLOCK_PAYLOAD_MAX == BLOCK_SIZE);
@@ -315,6 +321,29 @@ fn compute_block_checksum(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::from_engine(engine).to_byte_array()
 }
 
+fn encode_block_into(
+    bytes: &mut [u8],
+    kind: BlockKind,
+    address: BlockAddress,
+    payload: &[u8],
+) -> BlockPointer {
+    assert_eq!(bytes.len(), BLOCK_SIZE);
+    assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
+    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    assert_eq!(payload_len as usize, payload.len());
+    bytes[0..4].copy_from_slice(&BLOCK_MAGIC);
+    bytes[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    bytes[8..12].copy_from_slice(&kind.to_u32().to_le_bytes());
+    bytes[12..16].copy_from_slice(&payload_len.to_le_bytes());
+    bytes[16..24].copy_from_slice(&address.get().to_le_bytes());
+    bytes[24..32].fill(0);
+    bytes[BLOCK_HEADER_SIZE..BLOCK_HEADER_SIZE + payload.len()].copy_from_slice(payload);
+    bytes[BLOCK_HEADER_SIZE + payload.len()..].fill(0);
+    let checksum = compute_block_checksum(bytes);
+    bytes[32..64].copy_from_slice(&checksum);
+    BlockPointer { address, checksum }
+}
+
 pub(crate) fn encode_block(
     kind: BlockKind,
     address: BlockAddress,
@@ -322,19 +351,7 @@ pub(crate) fn encode_block(
 ) -> (crate::storage::AlignedSectorBuf, BlockPointer) {
     assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
     let mut buf = crate::storage::AlignedSectorBuf::new(BLOCK_SECTORS);
-    let payload_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    assert_eq!(payload_len as usize, payload.len());
-    let bytes = buf.as_bytes_mut();
-    assert_eq!(bytes.len(), BLOCK_SIZE);
-    bytes[0..4].copy_from_slice(&BLOCK_MAGIC);
-    bytes[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    bytes[8..12].copy_from_slice(&kind.to_u32().to_le_bytes());
-    bytes[12..16].copy_from_slice(&payload_len.to_le_bytes());
-    bytes[16..24].copy_from_slice(&address.get().to_le_bytes());
-    bytes[BLOCK_HEADER_SIZE..BLOCK_HEADER_SIZE + payload.len()].copy_from_slice(payload);
-    let checksum = compute_block_checksum(bytes);
-    bytes[32..64].copy_from_slice(&checksum);
-    let pointer = BlockPointer { address, checksum };
+    let pointer = encode_block_into(buf.as_bytes_mut(), kind, address, payload);
     (buf, pointer)
 }
 
@@ -575,6 +592,25 @@ impl FreeSet {
             }
         }
         None
+    }
+
+    fn peek_contiguous_available(&self, max_blocks: usize) -> Option<(BlockAddress, usize)> {
+        assert!(max_blocks >= 1);
+        let start = self.peek_available()?;
+        let mut run_len = 1usize;
+        while run_len < max_blocks {
+            let next_raw = start.get() + (run_len as u64);
+            if next_raw > self.block_count_max {
+                break;
+            }
+            let next_address = BlockAddress::new(next_raw).expect("index within block_count_max");
+            let (word_index, mask) = bit_position(next_address, self.block_count_max);
+            if (self.reserved[word_index] & mask) != 0 {
+                break;
+            }
+            run_len += 1;
+        }
+        Some((start, run_len))
     }
 
     fn acquire_specific(&mut self, address: BlockAddress) {
@@ -1469,6 +1505,17 @@ pub(crate) trait GridWriter {
         kind: UserBlockKind,
         payload: &[u8],
     ) -> Result<BlockPointer, GridWriteError>;
+
+    fn write_blocks(
+        &mut self,
+        blocks: &[(UserBlockKind, &[u8])],
+    ) -> Result<Vec<BlockPointer>, GridWriteError> {
+        let mut pointers = Vec::with_capacity(blocks.len());
+        for &(kind, payload) in blocks {
+            pointers.push(self.write_block(kind, payload)?);
+        }
+        Ok(pointers)
+    }
 }
 
 #[cfg(any(test, fuzzing))]
@@ -1725,6 +1772,79 @@ impl ExternalGrid {
         Ok(pointer)
     }
 
+    pub(crate) fn write_blocks(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        blocks: &[(UserBlockKind, &[u8])],
+    ) -> Result<Vec<BlockPointer>, GridWriteError> {
+        if self.needs_recovery {
+            return Err(GridWriteError::NeedsRecovery);
+        }
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(_, payload) in blocks {
+            assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
+        }
+        let inner = &mut self.inner;
+        let chunk_count = u64::try_from(inner.free_set.chunk_count()).expect("chunk count fits");
+        let reserved_headroom = if inner.free_set_pointers.is_empty() {
+            chunk_count.checked_mul(2).expect("chunk headroom fits")
+        } else {
+            chunk_count
+        };
+        let requested_count = u64::try_from(blocks.len()).expect("block batch count fits in u64");
+        if inner
+            .free_set
+            .available_count()
+            .saturating_sub(reserved_headroom)
+            < requested_count
+        {
+            return Err(GridWriteError::NoSpace);
+        }
+        let mut pointers = Vec::with_capacity(blocks.len());
+        let mut run_bufs: [Option<crate::storage::AlignedSectorBuf>; WRITE_BATCH_BLOCKS_MAX] =
+            std::array::from_fn(|_| None);
+        let mut written = 0usize;
+        while written < blocks.len() {
+            let max_run = (blocks.len() - written).min(WRITE_BATCH_BLOCKS_MAX);
+            let Some((start_address, run_len)) = inner.free_set.peek_contiguous_available(max_run)
+            else {
+                return Err(GridWriteError::NoSpace);
+            };
+            assert!(run_len >= 1);
+            assert!(run_len <= max_run);
+            let buf = run_bufs[run_len - 1].get_or_insert_with(|| {
+                crate::storage::AlignedSectorBuf::new(run_len * BLOCK_SECTORS)
+            });
+            let buf_bytes = buf.as_bytes_mut();
+            assert_eq!(buf_bytes.len(), run_len * BLOCK_SIZE);
+            let mut run_pointers = Vec::with_capacity(run_len);
+            for offset in 0..run_len {
+                let address = BlockAddress::new(start_address.get() + (offset as u64))
+                    .expect("contiguous address within block_count_max");
+                assert!(!inner.free_set.is_committed(address));
+                assert!(!inner.free_set.is_acquired_uncommitted(address));
+                let (kind, payload) = blocks[written + offset];
+                let slot = &mut buf_bytes[offset * BLOCK_SIZE..(offset + 1) * BLOCK_SIZE];
+                let pointer = encode_block_into(slot, BlockKind::User(kind), address, payload);
+                run_pointers.push(pointer);
+            }
+            storage.write_aligned_bytes(self.file, block_start_sector(start_address), buf)?;
+            for pointer in &run_pointers {
+                inner.free_set.acquire_specific(pointer.address);
+            }
+            self.mutation_epoch = self
+                .mutation_epoch
+                .checked_add(1)
+                .expect("grid mutation epoch fits in u64");
+            pointers.extend_from_slice(&run_pointers);
+            written += run_len;
+        }
+        assert_eq!(pointers.len(), blocks.len());
+        Ok(pointers)
+    }
+
     pub(crate) fn read_block(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -1896,6 +2016,13 @@ impl GridWriter for ExternalGridMut<'_> {
         payload: &[u8],
     ) -> Result<BlockPointer, GridWriteError> {
         self.grid.write_block(self.storage, kind, payload)
+    }
+
+    fn write_blocks(
+        &mut self,
+        blocks: &[(UserBlockKind, &[u8])],
+    ) -> Result<Vec<BlockPointer>, GridWriteError> {
+        self.grid.write_blocks(self.storage, blocks)
     }
 }
 
@@ -4881,6 +5008,251 @@ mod tests {
         assert_eq!(
             super::ExternalGrid::open(&full_storage, file, &under_headroom).unwrap_err(),
             super::GridError::Corrupt(super::GridCorruptReason::FreeSet)
+        );
+    }
+
+    #[test]
+    fn external_grid_batched_writes_contiguous_fragmented_headroom_and_mid_batch_rollback() {
+        #[derive(Debug)]
+        struct CountingStorage {
+            inner: super::sim::SimStorage,
+            aligned_write_calls: Vec<(u64, usize)>,
+            fail_on_call: Option<usize>,
+        }
+
+        impl CountingStorage {
+            fn new() -> CountingStorage {
+                CountingStorage {
+                    inner: super::sim::SimStorage::new(),
+                    aligned_write_calls: Vec::new(),
+                    fail_on_call: None,
+                }
+            }
+        }
+
+        impl crate::storage::Storage for CountingStorage {
+            fn read_sectors(
+                &self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                out: &mut [crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.read_sectors(file, start_sector, out)
+            }
+
+            fn write_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                data: &[crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.write_sectors(file, start_sector, data)
+            }
+
+            fn write_aligned_bytes(
+                &mut self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                data: &crate::storage::AlignedSectorBuf,
+            ) -> Result<(), crate::storage::StorageError> {
+                let call_index = self.aligned_write_calls.len();
+                let block_count = data.as_bytes().len() / super::BLOCK_SIZE;
+                assert_eq!(data.as_bytes().len() % super::BLOCK_SIZE, 0);
+                self.aligned_write_calls.push((start_sector, block_count));
+                if self.fail_on_call == Some(call_index) {
+                    return Err(crate::storage::StorageError::from_io(
+                        file,
+                        crate::storage::Operation::Write,
+                        &std::io::Error::from(std::io::ErrorKind::WriteZero),
+                    ));
+                }
+                self.inner.write_aligned_bytes(file, start_sector, data)
+            }
+
+            fn sync(
+                &mut self,
+                file: crate::storage::FileId,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.sync(file)
+            }
+
+            fn truncate_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                sector_count: u64,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.truncate_sectors(file, sector_count)
+            }
+
+            fn file_bytes(
+                &self,
+                file: crate::storage::FileId,
+            ) -> Result<u64, crate::storage::StorageError> {
+                self.inner.file_bytes(file)
+            }
+
+            fn remove_segments_above(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                max_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_above(kind, max_segment)
+            }
+        }
+
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 80u64;
+        let mut storage = CountingStorage::new();
+        let mut grid = super::ExternalGrid::new_empty(file, capacity);
+
+        let empty_ptrs = grid.write_blocks(&mut storage, &[]).unwrap();
+        assert!(empty_ptrs.is_empty());
+        assert!(storage.aligned_write_calls.is_empty());
+
+        let payloads: Vec<Vec<u8>> = (0..10usize)
+            .map(|i| vec![(i as u8).wrapping_mul(17); i * 111])
+            .collect();
+        let kinds = [
+            super::UserBlockKind::Filter,
+            super::UserBlockKind::TableData,
+            super::UserBlockKind::TableIndex,
+            super::UserBlockKind::Manifest,
+            super::UserBlockKind::Forest,
+        ];
+        let batch: Vec<(super::UserBlockKind, &[u8])> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (kinds[i % kinds.len()], p.as_slice()))
+            .collect();
+        let ptrs = grid.write_blocks(&mut storage, &batch).unwrap();
+        assert_eq!(ptrs.len(), 10);
+        assert_eq!(
+            storage.aligned_write_calls,
+            vec![
+                (
+                    super::block_start_sector(super::BlockAddress::new(1).unwrap()),
+                    4
+                ),
+                (
+                    super::block_start_sector(super::BlockAddress::new(5).unwrap()),
+                    4
+                ),
+                (
+                    super::block_start_sector(super::BlockAddress::new(9).unwrap()),
+                    2
+                ),
+            ]
+        );
+        for (i, &ptr) in ptrs.iter().enumerate() {
+            assert_eq!(ptr.address.get(), (i + 1) as u64);
+            let read_back = grid
+                .read_block(&storage, ptr, kinds[i % kinds.len()])
+                .unwrap();
+            assert_eq!(read_back, payloads[i]);
+        }
+
+        let prep = grid
+            .prepare_checkpoint(&mut storage, Some(ptrs[0]))
+            .unwrap();
+        grid.finish_checkpoint(prep);
+        for raw in [2u64, 4, 5, 7, 8, 9] {
+            grid.release_block(super::BlockAddress::new(raw).unwrap());
+        }
+        let prep2 = grid
+            .prepare_checkpoint(&mut storage, Some(ptrs[0]))
+            .unwrap();
+        grid.finish_checkpoint(prep2);
+
+        storage.aligned_write_calls.clear();
+        let frag_payloads: Vec<Vec<u8>> = (0..6usize)
+            .map(|i| vec![0xA0 + (i as u8); 64 + i * 33])
+            .collect();
+        let frag_batch: Vec<(super::UserBlockKind, &[u8])> = frag_payloads
+            .iter()
+            .map(|p| (super::UserBlockKind::TableData, p.as_slice()))
+            .collect();
+        let frag_ptrs = grid.write_blocks(&mut storage, &frag_batch).unwrap();
+        assert_eq!(frag_ptrs.len(), 6);
+        let frag_addrs: Vec<u64> = frag_ptrs.iter().map(|p| p.address.get()).collect();
+        assert_eq!(frag_addrs, vec![2, 4, 5, 7, 8, 9]);
+        assert_eq!(
+            storage.aligned_write_calls,
+            vec![
+                (
+                    super::block_start_sector(super::BlockAddress::new(2).unwrap()),
+                    1
+                ),
+                (
+                    super::block_start_sector(super::BlockAddress::new(4).unwrap()),
+                    2
+                ),
+                (
+                    super::block_start_sector(super::BlockAddress::new(7).unwrap()),
+                    3
+                ),
+            ]
+        );
+        for (i, &ptr) in frag_ptrs.iter().enumerate() {
+            let read_back = grid
+                .read_block(&storage, ptr, super::UserBlockKind::TableData)
+                .unwrap();
+            assert_eq!(read_back, frag_payloads[i]);
+        }
+
+        let prep3 = grid
+            .prepare_checkpoint(&mut storage, Some(ptrs[0]))
+            .unwrap();
+        grid.finish_checkpoint(prep3);
+
+        let before_err_avail = grid.free_set().available_count();
+        storage.aligned_write_calls.clear();
+        storage.fail_on_call = Some(1);
+        let err = grid.write_blocks(&mut storage, &batch).unwrap_err();
+        assert!(matches!(err, super::GridWriteError::Io(_)));
+        assert_eq!(storage.aligned_write_calls.len(), 2);
+        assert_eq!(grid.free_set().available_count(), before_err_avail - 4);
+        grid.rollback();
+        assert_eq!(grid.free_set().available_count(), before_err_avail);
+
+        storage.fail_on_call = None;
+        let chunks = super::free_set_chunk_count(capacity) as u64;
+        let usable = grid.free_set().available_count() - chunks;
+        let over_payload = vec![0x55u8; 16];
+        let over_batch: Vec<(super::UserBlockKind, &[u8])> = (0..(usable as usize + 1))
+            .map(|_| (super::UserBlockKind::TableData, over_payload.as_slice()))
+            .collect();
+        storage.aligned_write_calls.clear();
+        assert_eq!(
+            grid.write_blocks(&mut storage, &over_batch),
+            Err(super::GridWriteError::NoSpace)
+        );
+        assert!(storage.aligned_write_calls.is_empty());
+        assert_eq!(grid.free_set().available_count(), before_err_avail);
+
+        let mut boundary_storage = CountingStorage::new();
+        let mut boundary_grid = super::ExternalGrid::new_empty(file, 128);
+        let fill_payload = vec![0x11u8; 8];
+        let fill_batch: Vec<(super::UserBlockKind, &[u8])> = (0..62)
+            .map(|_| (super::UserBlockKind::TableData, fill_payload.as_slice()))
+            .collect();
+        boundary_grid
+            .write_blocks(&mut boundary_storage, &fill_batch)
+            .unwrap();
+        boundary_storage.aligned_write_calls.clear();
+        let cross_batch: Vec<(super::UserBlockKind, &[u8])> = (0..4)
+            .map(|_| (super::UserBlockKind::TableData, fill_payload.as_slice()))
+            .collect();
+        let cross_ptrs = boundary_grid
+            .write_blocks(&mut boundary_storage, &cross_batch)
+            .unwrap();
+        let cross_addrs: Vec<u64> = cross_ptrs.iter().map(|p| p.address.get()).collect();
+        assert_eq!(cross_addrs, vec![63, 64, 65, 66]);
+        assert_eq!(
+            boundary_storage.aligned_write_calls,
+            vec![(
+                super::block_start_sector(super::BlockAddress::new(63).unwrap()),
+                4
+            )]
         );
     }
 }
