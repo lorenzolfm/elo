@@ -291,7 +291,7 @@
               <h3>Working in the daemon</h3>
             </div>
             <p>
-              Multi-peer outbound BIP324 v2/v1 sync, full witness and Taproot block validation, crash-safe UTXO Coin Forest storage, BIP158 compact block filters, ASMap bucketing, JSON-RPC, Prometheus metrics, and signed rootless OCI images.
+              Multi-peer outbound BIP324 v2/v1 sync, full witness and Taproot block validation, crash-safe UTXO Coin Forest storage, BIP158 compact block filters, ASMap bucketing, <code>elo.toml</code> configuration, JSON-RPC, Prometheus metrics, and signed rootless OCI images.
             </p>
           </article>
 
@@ -312,45 +312,191 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Quickstart</p>
-          <h2 id="start-heading">Build, verify, and run in minutes</h2>
+          <h2 id="start-heading">Build and run with Cargo, Nix, or Docker</h2>
           <p class="section-intro">
-            Nix builds the binary and runs every CI gate on <code>x86_64-linux</code>, <code>aarch64-linux</code>, and <code>aarch64-darwin</code>. Full CLI flags, TOML config, RPC, and metrics schemas live on GitHub.
+            Build the Rust 2024 crate with Cargo or Nix, or run the published rootless GHCR container image. Full CLI flags, TOML config, RPC, and metrics schemas live on GitHub.
           </p>
         </div>
 
-        <div class="steps-grid">
-          <article class="step-card">
-            <div class="step-head">
-              <span class="step-num">1</span>
-              <h3 id="step-1-heading">Build, check, and sync signet</h3>
-            </div>
-            <p class="step-desc">Clone the repository, verify every CI gate, and start syncing <code>signet</code> with persistent storage and Prometheus metrics.</p>
-            <div class="code-wrap" data-copy-label="Build, check, and run elo on signet">
-              <pre tabindex="0" role="region" aria-labelledby="step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
+        <div class="install-switcher">
+          <div class="install-tabs" role="tablist" aria-label="Build and run method" hidden>
+            <button type="button" class="install-tab" role="tab" id="tab-cargo" aria-controls="panel-cargo">Cargo</button>
+            <button type="button" class="install-tab" role="tab" id="tab-nix" aria-controls="panel-nix">Nix</button>
+            <button type="button" class="install-tab" role="tab" id="tab-docker" aria-controls="panel-docker">Docker (GHCR)</button>
+          </div>
+
+          <div class="install-panel" id="panel-cargo">
+            <h3 class="track-noscript-title">Cargo</h3>
+            <div class="steps-grid">
+              <article class="step-card">
+                <div class="step-head">
+                  <span class="step-num">1</span>
+                  <h3 id="step-1-heading">Build with Cargo</h3>
+                </div>
+                <p class="step-desc">Install a C compiler and use rustup to install Rust. Cargo uses the toolchain pinned in <code>rust-toolchain.toml</code>.</p>
+                <div class="code-wrap" data-copy-label="Build with Cargo">
+                  <pre tabindex="0" role="region" aria-labelledby="step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
 cd elo
-nix build
-nix flake check
-./result/bin/elo --datadir /tmp/elo-data --metrics 127.0.0.1:9332 signet</code></pre>
+cargo build --release</code></pre>
+                </div>
+              </article>
+
+              <article class="step-card">
+                <div class="step-head">
+                  <span class="step-num">2</span>
+                  <h3 id="step-2-heading">Run the daemon</h3>
+                </div>
+                <p class="step-desc">Sync Signet with Prometheus metrics, or connect to a local regtest peer on port <code>18444</code>. On regtest, elo serves JSON-RPC on port <code>18445</code>.</p>
+                <div class="code-stack">
+                  <div class="code-group">
+                    <p class="code-label" id="step-2-signet-label">Signet</p>
+                    <div class="code-wrap" data-copy-label="Run the Cargo binary (signet)">
+                      <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-signet-label"><code>./target/release/elo --datadir "$HOME/elo-data" --metrics 127.0.0.1:9332 signet</code></pre>
+                    </div>
+                  </div>
+                  <div class="code-group">
+                    <p class="code-label" id="step-2-regtest-label">Regtest</p>
+                    <div class="code-wrap" data-copy-label="Run the Cargo binary (regtest)">
+                      <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-regtest-label"><code>./target/release/elo --datadir "$HOME/elo-data" --rpc 127.0.0.1:18445 --connect 127.0.0.1:18444 regtest</code></pre>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <div class="install-panel" id="panel-nix">
+            <h3 class="track-noscript-title">Nix</h3>
+            <div class="steps-grid">
+              <article class="step-card">
+                <div class="step-head">
+                  <span class="step-num">1</span>
+                  <h3 id="nix-step-1-heading">Build with Nix</h3>
+                </div>
+                <p class="step-desc">Clone the repository and build <code>./result/bin/elo</code> reproducibly on <code>x86_64-linux</code>, <code>aarch64-linux</code>, or <code>aarch64-darwin</code>.</p>
+                <div class="code-wrap" data-copy-label="Build with Nix">
+                  <pre tabindex="0" role="region" aria-labelledby="nix-step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
+cd elo
+nix build</code></pre>
+                </div>
+              </article>
+
+              <article class="step-card">
+                <div class="step-head">
+                  <span class="step-num">2</span>
+                  <h3 id="nix-step-2-heading">Run the daemon</h3>
+                </div>
+                <p class="step-desc">Sync Signet with Prometheus metrics, or connect to a local regtest peer on port <code>18444</code>. On regtest, elo serves JSON-RPC on port <code>18445</code>.</p>
+                <div class="code-stack">
+                  <div class="code-group">
+                    <p class="code-label" id="nix-step-2-signet-label">Signet</p>
+                    <div class="code-wrap" data-copy-label="Run the Nix binary (signet)">
+                      <pre tabindex="0" role="region" aria-labelledby="tab-nix nix-step-2-heading nix-step-2-signet-label"><code>./result/bin/elo --datadir "$HOME/elo-data" --metrics 127.0.0.1:9332 signet</code></pre>
+                    </div>
+                  </div>
+                  <div class="code-group">
+                    <p class="code-label" id="nix-step-2-regtest-label">Regtest</p>
+                    <div class="code-wrap" data-copy-label="Run the Nix binary (regtest)">
+                      <pre tabindex="0" role="region" aria-labelledby="tab-nix nix-step-2-heading nix-step-2-regtest-label"><code>./result/bin/elo --datadir "$HOME/elo-data" --rpc 127.0.0.1:18445 --connect 127.0.0.1:18444 regtest</code></pre>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <div class="install-panel" id="panel-docker">
+            <h3 class="track-noscript-title">Docker (GHCR)</h3>
+            <div class="steps-grid">
+              <article class="step-card">
+                <div class="step-head">
+                  <span class="step-num">1</span>
+                  <h3 id="docker-step-1-heading">Pull &amp; verify the image</h3>
+                </div>
+                <p class="step-desc">Pull the rootless OCI image (UID <code>65534</code>). To verify and run the same build even if the tag moves, replace <code>:main</code> in the commands below with <code>@sha256:&lt;digest&gt;</code> from the pull output.</p>
+                <div class="code-stack">
+                  <div class="code-group">
+                    <p class="code-label" id="docker-step-1-pull-label">Pull image</p>
+                    <div class="code-wrap" data-copy-label="Pull the GHCR image">
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-pull-label"><code>docker pull ghcr.io/lorenzolfm/elo:main</code></pre>
+                    </div>
+                  </div>
+                  <div class="code-group">
+                    <p class="code-label" id="docker-step-1-verify-label">Verify attestation (optional)</p>
+                    <div class="code-wrap" data-copy-label="Verify GHCR image attestation">
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-verify-label"><code>gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo</code></pre>
+                    </div>
+                  </div>
+                </div>
+              </article>
+
+              <article class="step-card">
+                <div class="step-head">
+                  <span class="step-num">2</span>
+                  <h3 id="docker-step-2-heading">Run the hardened container</h3>
+                </div>
+                <p class="step-desc">The regtest command uses host networking to reach a local peer on port <code>18444</code>. To build locally on Linux, run <code>nix build .#elo-image &amp;&amp; docker load --input result</code> in the repository and use <code>elo:local</code> as the image.</p>
+                <div class="code-stack">
+                  <div class="code-group">
+                    <p class="code-label" id="docker-step-2-signet-label">Signet</p>
+                    <div class="code-wrap" data-copy-label="Run the rootless OCI image (signet)">
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-signet-label"><code>docker run --rm --read-only --cap-drop ALL ghcr.io/lorenzolfm/elo:main signet</code></pre>
+                    </div>
+                  </div>
+                  <div class="code-group">
+                    <p class="code-label" id="docker-step-2-regtest-label">Regtest</p>
+                    <div class="code-wrap" data-copy-label="Run the rootless OCI image (regtest)">
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-regtest-label"><code>docker run --rm --read-only --cap-drop ALL --network host ghcr.io/lorenzolfm/elo:main --connect 127.0.0.1 regtest</code></pre>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </div>
+        </div>
+
+        <div class="utility-grid">
+          <article class="utility-card">
+            <h3 id="step-3-heading">Configure with elo.toml</h3>
+            <p class="step-desc">
+              Pass <code>--conf &lt;path&gt;</code> or save <code>elo.toml</code> in the directory given to <code>--datadir</code> for automatic loading. The example uses a data directory relative to where you start elo.
+            </p>
+            <p class="step-desc">
+              CLI flags override the active network section (<code>[main]</code>, <code>[testnet4]</code>, <code>[signet]</code>, or <code>[regtest]</code>), which overrides global settings.
+            </p>
+            <p class="code-label">Supported keys</p>
+            <p class="step-desc" id="config-keys">
+              <code>datadir</code>, <code>blockfilterindex</code>, <code>txindex</code>, <code>nursery-bytes</code>, <code>metrics</code>, <code>rpc</code>, <code>rpc-cookie</code>, <code>assumevalid</code>, <code>v1</code>, <code>script-threads</code>, <code>asmap</code>, <code>no-asmap</code>, <code>peer</code>, <code>connect</code>
+            </p>
+            <div class="code-wrap" data-copy-label="Configure with elo.toml">
+              <pre tabindex="0" role="region" aria-labelledby="step-3-heading"><code>datadir = "elo-data"
+
+[signet]
+metrics = "127.0.0.1:9332"
+
+[regtest]
+connect = ["127.0.0.1:18444"]
+rpc = "127.0.0.1:18445"</code></pre>
             </div>
           </article>
 
-          <article class="step-card">
-            <div class="step-head">
-              <span class="step-num">2</span>
-              <h3 id="step-2-heading">Run the container or verify builds</h3>
-            </div>
-            <p class="step-desc">Pull the signed rootless OCI image (UID <code>65534</code>) or rebuild locally to verify byte-for-byte Nix reproducibility.</p>
+          <article class="utility-card">
+            <h3 id="step-4-heading">Verify CI gates &amp; reproducibility</h3>
+            <p class="step-desc">
+              From the repository root, run the CI checks for your platform. These include formatting, Clippy, tests, and comment checks. On x86_64 Linux, Nix also replays the fuzz corpus and tests the site container.
+            </p>
             <div class="code-stack">
               <div class="code-group">
-                <p class="code-label" id="step-2-container-label">Container</p>
-                <div class="code-wrap" data-copy-label="Run the rootless OCI image">
-                  <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-container-label"><code>docker run --rm --read-only --cap-drop ALL ghcr.io/lorenzolfm/elo:main signet</code></pre>
+                <p class="code-label" id="ci-label">CI checks</p>
+                <div class="code-wrap" data-copy-label="Run Nix flake checks">
+                  <pre tabindex="0" role="region" aria-labelledby="step-4-heading ci-label"><code>nix flake check</code></pre>
                 </div>
               </div>
               <div class="code-group">
-                <p class="code-label" id="step-2-repro-label">Reproducibility</p>
+                <p class="step-desc">Build elo and its dependencies, then rebuild both. Nix reports an error if the outputs differ.</p>
+                <p class="code-label" id="repro-label">Reproducibility</p>
                 <div class="code-wrap" data-copy-label="Verify Nix build reproducibility">
-                  <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-repro-label"><code>nix build .#elo .#elo.cargoArtifacts
+                  <pre tabindex="0" role="region" aria-labelledby="step-4-heading repro-label"><code>nix build .#elo .#elo.cargoArtifacts
 nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
                 </div>
               </div>
@@ -360,7 +506,7 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
 
         <div class="reference-bar">
           <p>
-            Need every CLI flag, TOML setting, logfmt event, Prometheus metric, or JSON-RPC method? Run <code>./result/bin/elo --help</code> or browse the full reference on GitHub.
+            Need every CLI flag, TOML setting, logfmt event, Prometheus metric, or JSON-RPC method? Pass <code>--help</code> to the binary or container, or browse the full reference on GitHub.
           </p>
           <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md" target="_blank" rel="noopener noreferrer">Open docs/reference.md</a>
         </div>
