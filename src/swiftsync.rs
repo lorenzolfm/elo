@@ -1,19 +1,27 @@
+#[cfg(any(test, fuzzing))]
 use crate::serialize::{CompactSizeReadError, Decode, Encode, read_compact_u64, write_compact_u64};
+#[cfg(test)]
 use bitcoin_hashes::HashEngine;
 
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 
+#[cfg(any(test, fuzzing))]
 const ELIAS_FANO_COUNT_MAX: usize = 131_072;
 
+#[cfg(any(test, fuzzing))]
 const ELIAS_FANO_LOW_WIDTH_MAX: u32 = 63;
 
+#[cfg(any(test, fuzzing))]
 const HINTSFILE_MAGIC: [u8; 4] = *b"UTXO";
 
+#[cfg(any(test, fuzzing))]
 const HINTSFILE_VERSION: u8 = 0;
 
+#[cfg(any(test, fuzzing))]
 const HINTSFILE_HEADER_SIZE: usize = 9;
 
+#[cfg(any(test, fuzzing))]
 const HINTSFILE_HEIGHT_MAX: u32 = 2_000_000;
 
 const SPENT_BITSET_PAGE_WORDS: usize = 512;
@@ -24,80 +32,118 @@ const SPENT_BITSET_PAGE_BITS_U32: u32 = SPENT_BITSET_PAGE_BITS as u32;
 
 const SPENT_BITSET_PAGE_BITS_U64: u64 = SPENT_BITSET_PAGE_BITS as u64;
 
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(HINTSFILE_HEADER_SIZE == HINTSFILE_MAGIC.len() + 1 + size_of::<u32>());
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_COUNT_MAX > crate::transaction::TX_OUTPUTS_COUNT_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_COUNT_MAX <= (usize::MAX / 3) / 64);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_LOW_WIDTH_MAX < u64::BITS);
 const _: () = assert!(SPENT_BITSET_PAGE_WORDS * size_of::<u64>() == 4096);
 const _: () = assert!(SPENT_BITSET_PAGE_BITS == 32_768);
 const _: () = assert!(SPENT_BITSET_PAGE_BITS_U32 as usize == SPENT_BITSET_PAGE_BITS);
 
+#[cfg(any(test, fuzzing))]
 const SNAPSHOT_MAGIC: [u8; 5] = *b"utxo\xff";
 
+#[cfg(any(test, fuzzing))]
 const SNAPSHOT_VERSION: u16 = 2;
 
+#[cfg(any(test, fuzzing))]
 const SNAPSHOT_HEADER_SIZE: usize = 51;
 
+#[cfg(any(test, fuzzing))]
 const SNAPSHOT_COINS_COUNT_MAX: u64 = u32::MAX as u64;
 
+#[cfg(any(test, fuzzing))]
 const VARINT_BYTES_MAX: usize = 10;
 
+#[cfg(any(test, fuzzing))]
 const AMOUNT_EXPONENT_MAX: u64 = 9;
 
+#[cfg(any(test, fuzzing))]
 const MONEY_MAX_SATOSHIS: u64 = crate::transaction::MONEY_MAX as u64;
 
+#[cfg(any(test, fuzzing))]
 const COIN_HEIGHT_MAX: u32 = u32::MAX >> 1;
 
+#[cfg(any(test, fuzzing))]
 const SPECIAL_SCRIPTS_COUNT: u64 = 6;
 
+#[cfg(any(test, fuzzing))]
 const SCRIPT_TYPE_P2PKH: u64 = 0;
 
+#[cfg(any(test, fuzzing))]
 const SCRIPT_TYPE_P2SH: u64 = 1;
 
+#[cfg(any(test, fuzzing))]
 const SCRIPT_TYPE_P2PK_COMPRESSED_EVEN: u64 = 2;
 
+#[cfg(any(test, fuzzing))]
 const SCRIPT_TYPE_P2PK_COMPRESSED_ODD: u64 = 3;
 
+#[cfg(any(test, fuzzing))]
 const SCRIPT_TYPE_P2PK_UNCOMPRESSED_EVEN: u64 = 4;
 
+#[cfg(any(test, fuzzing))]
 const SCRIPT_TYPE_P2PK_UNCOMPRESSED_ODD: u64 = 5;
 
+#[cfg(any(test, fuzzing))]
 const P2PKH_SCRIPT_SIZE: usize = 25;
 
+#[cfg(any(test, fuzzing))]
 const P2SH_SCRIPT_SIZE: usize = 23;
 
+#[cfg(any(test, fuzzing))]
 const P2PK_COMPRESSED_SCRIPT_SIZE: usize = 35;
 
+#[cfg(any(test, fuzzing))]
 const P2PK_UNCOMPRESSED_SCRIPT_SIZE: usize = 67;
 
+#[cfg(any(test, fuzzing))]
 const HASH160_SIZE: usize = 20;
 
+#[cfg(any(test, fuzzing))]
 const PUBKEY_X_SIZE: usize = 32;
 
+#[cfg(any(test, fuzzing))]
 const PUBKEY_COMPRESSED_SIZE: usize = 33;
 
+#[cfg(any(test, fuzzing))]
 const PUBKEY_UNCOMPRESSED_SIZE: usize = 65;
 
+#[cfg(any(test, fuzzing))]
 const OP_DUP: u8 = 0x76;
 
+#[cfg(any(test, fuzzing))]
 const OP_HASH160: u8 = 0xa9;
 
+#[cfg(any(test, fuzzing))]
 const OP_EQUAL: u8 = 0x87;
 
+#[cfg(any(test, fuzzing))]
 const OP_EQUALVERIFY: u8 = 0x88;
 
+#[cfg(any(test, fuzzing))]
 const OP_PUSH_20: u8 = 20;
 
+#[cfg(any(test, fuzzing))]
 const OP_PUSH_33: u8 = 33;
 
+#[cfg(any(test, fuzzing))]
 const OP_PUSH_65: u8 = 65;
 
+#[cfg(any(test, fuzzing))]
 const PUBKEY_PREFIX_EVEN: u8 = 0x02;
 
+#[cfg(any(test, fuzzing))]
 const PUBKEY_PREFIX_ODD: u8 = 0x03;
 
+#[cfg(any(test, fuzzing))]
 const PUBKEY_PREFIX_UNCOMPRESSED: u8 = 0x04;
 
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     SNAPSHOT_HEADER_SIZE
         == SNAPSHOT_MAGIC.len()
@@ -106,16 +152,26 @@ const _: () = assert!(
             + 32
             + size_of::<u64>()
 );
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(MONEY_MAX_SATOSHIS == 2_100_000_000_000_000);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(COIN_HEIGHT_MAX == 0x7fff_ffff);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(P2PKH_SCRIPT_SIZE == 3 + HASH160_SIZE + 2);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(P2SH_SCRIPT_SIZE == 2 + HASH160_SIZE + 1);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(P2PK_COMPRESSED_SCRIPT_SIZE == 1 + PUBKEY_COMPRESSED_SIZE + 1);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE == 1 + PUBKEY_UNCOMPRESSED_SIZE + 1);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(PUBKEY_COMPRESSED_SIZE == 1 + PUBKEY_X_SIZE);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(PUBKEY_UNCOMPRESSED_SIZE == 1 + 2 * PUBKEY_X_SIZE);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(P2PK_UNCOMPRESSED_SCRIPT_SIZE <= crate::script::SCRIPT_SIZE_MAX);
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EliasFanoError {
     UnexpectedEnd,
@@ -127,6 +183,7 @@ pub enum EliasFanoError {
     MaxValueMismatch,
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for EliasFanoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -160,8 +217,10 @@ impl std::fmt::Display for EliasFanoError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for EliasFanoError {}
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HintsfileError {
     UnexpectedEnd,
@@ -172,6 +231,7 @@ pub enum HintsfileError {
     BlockRecord { height: u32, error: EliasFanoError },
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for HintsfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -194,12 +254,10 @@ impl std::fmt::Display for HintsfileError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for HintsfileError {}
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotError {
     UnexpectedEnd,
@@ -226,6 +284,7 @@ pub(crate) enum SnapshotError {
     TrailingData,
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -293,8 +352,10 @@ impl std::fmt::Display for SnapshotError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for SnapshotError {}
 
+#[cfg(any(test, fuzzing))]
 impl From<CompactSizeReadError> for EliasFanoError {
     fn from(error: CompactSizeReadError) -> Self {
         match error {
@@ -304,6 +365,7 @@ impl From<CompactSizeReadError> for EliasFanoError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl From<CompactSizeReadError> for SnapshotError {
     fn from(error: CompactSizeReadError) -> Self {
         match error {
@@ -313,6 +375,7 @@ impl From<CompactSizeReadError> for SnapshotError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn low_bits_width(count: usize, max_value: u64) -> u32 {
     assert!(count > 0);
     assert!(count <= ELIAS_FANO_COUNT_MAX);
@@ -328,6 +391,7 @@ fn low_bits_width(count: usize, max_value: u64) -> u32 {
     width
 }
 
+#[cfg(any(test, fuzzing))]
 fn write_low_bits(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
     assert!(width <= ELIAS_FANO_LOW_WIDTH_MAX);
     if width == 0 {
@@ -358,6 +422,7 @@ fn write_low_bits(buf: &mut [u8], bit_offset: usize, width: u32, value: u64) {
     assert_eq!(remaining_value, 0);
 }
 
+#[cfg(any(test, fuzzing))]
 fn read_low_bits(buf: &[u8], bit_offset: usize, width: u32) -> u64 {
     assert!(width <= ELIAS_FANO_LOW_WIDTH_MAX);
     if width == 0 {
@@ -384,6 +449,7 @@ fn read_low_bits(buf: &[u8], bit_offset: usize, width: u32) -> u64 {
     result
 }
 
+#[cfg(any(test, fuzzing))]
 fn trailing_padding_is_zero(bytes: &[u8], used_bits: usize) -> bool {
     assert_eq!(bytes.len(), used_bits.div_ceil(8));
     let remainder = used_bits % 8;
@@ -396,6 +462,7 @@ fn trailing_padding_is_zero(bytes: &[u8], used_bits: usize) -> bool {
     (last >> remainder) == 0
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug)]
 struct EliasFanoLayout {
     low_width: u32,
@@ -403,6 +470,7 @@ struct EliasFanoLayout {
     high_bit_count: usize,
 }
 
+#[cfg(any(test, fuzzing))]
 fn elias_fano_bit_layouts(count: usize, max_value: u64) -> EliasFanoLayout {
     assert!(count > 0);
     assert!(count <= ELIAS_FANO_COUNT_MAX);
@@ -422,6 +490,7 @@ fn elias_fano_bit_layouts(count: usize, max_value: u64) -> EliasFanoLayout {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NonEmptyEliasFano {
     count: std::num::NonZeroUsize,
@@ -431,11 +500,14 @@ struct NonEmptyEliasFano {
     high_bits: Vec<u8>,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EliasFano(Option<NonEmptyEliasFano>);
 
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(size_of::<EliasFano>() == size_of::<NonEmptyEliasFano>());
 
+#[cfg(any(test, fuzzing))]
 impl EliasFano {
     pub fn empty() -> EliasFano {
         EliasFano(None)
@@ -587,6 +659,7 @@ impl EliasFano {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 fn validate_elias_fano_values(
     count: usize,
     max_value: u64,
@@ -631,6 +704,7 @@ fn validate_elias_fano_values(
     Ok(())
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 struct NonEmptyEliasFanoIter<'a> {
     sequence: &'a NonEmptyEliasFano,
@@ -639,9 +713,11 @@ struct NonEmptyEliasFanoIter<'a> {
     current_byte: u8,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 pub struct EliasFanoIter<'a>(Option<NonEmptyEliasFanoIter<'a>>);
 
+#[cfg(any(test, fuzzing))]
 impl Iterator for EliasFanoIter<'_> {
     type Item = u64;
 
@@ -687,6 +763,7 @@ impl Iterator for EliasFanoIter<'_> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl ExactSizeIterator for EliasFanoIter<'_> {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -833,6 +910,7 @@ impl SpentBitset {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn all_spent(len: u64) -> SpentBitset {
         assert!(len <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         SpentBitset {
@@ -847,6 +925,7 @@ impl SpentBitset {
         self.len
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -856,6 +935,7 @@ impl SpentBitset {
         self.unspent_count
     }
 
+    #[cfg(test)]
     pub fn spent_count(&self) -> u64 {
         assert!(self.unspent_count <= self.len);
         self.len - self.unspent_count
@@ -987,6 +1067,7 @@ impl SpentBitset {
         removed_unspent
     }
 
+    #[cfg(any(test, fuzzing))]
     pub fn unspent_offsets_in_block(&self, block: BlockOutRange, out: &mut Vec<u64>) {
         let first_out_num = block.first_out_num();
         let end = block.end_out_num();
@@ -1041,6 +1122,7 @@ impl SpentBitset {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError> {
     let height_max = usize::try_from(HINTSFILE_HEIGHT_MAX).expect("u32 fits in usize");
     if height > height_max {
@@ -1051,12 +1133,15 @@ pub(crate) fn check_hintsfile_height(height: usize) -> Result<(), HintsfileError
     Ok(())
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hintsfile {
     blocks: Vec<EliasFano>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl Hintsfile {
+    #[cfg(test)]
     pub fn new(blocks: Vec<EliasFano>) -> Result<Hintsfile, HintsfileError> {
         check_hintsfile_height(blocks.len())?;
         Ok(Hintsfile { blocks })
@@ -1142,6 +1227,7 @@ impl Hintsfile {
     }
 }
 
+#[cfg(test)]
 fn limbs_from_le_bytes(bytes: [u8; 32]) -> [u64; 4] {
     [
         u64::from_le_bytes([
@@ -1159,6 +1245,7 @@ fn limbs_from_le_bytes(bytes: [u8; 32]) -> [u64; 4] {
     ]
 }
 
+#[cfg(test)]
 fn limbs_to_le_bytes(limbs: [u64; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (index, limb) in limbs.into_iter().enumerate() {
@@ -1168,6 +1255,7 @@ fn limbs_to_le_bytes(limbs: [u64; 4]) -> [u8; 32] {
     out
 }
 
+#[cfg(test)]
 fn add_limbs(lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
     let mut out = [0u64; 4];
     let mut carry = false;
@@ -1179,6 +1267,7 @@ fn add_limbs(lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
     out
 }
 
+#[cfg(test)]
 fn sub_limbs(lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
     let mut out = [0u64; 4];
     let mut borrow = false;
@@ -1190,20 +1279,14 @@ fn sub_limbs(lhs: [u64; 4], rhs: [u64; 4]) -> [u64; 4] {
     out
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SwiftSyncAccumulator {
     salt: [u8; 32],
     limbs: [u64; 4],
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(test)]
 impl SwiftSyncAccumulator {
     pub(crate) fn new(salt: [u8; 32]) -> SwiftSyncAccumulator {
         SwiftSyncAccumulator {
@@ -1276,6 +1359,7 @@ impl SwiftSyncAccumulator {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 const ALL_NETWORKS: [crate::chainparams::Network; 4] = [
     crate::chainparams::Network::Mainnet,
     crate::chainparams::Network::Testnet4,
@@ -1283,6 +1367,7 @@ const ALL_NETWORKS: [crate::chainparams::Network; 4] = [
     crate::chainparams::Network::Regtest,
 ];
 
+#[cfg(any(test, fuzzing))]
 const _: () = match ALL_NETWORKS[0] {
     crate::chainparams::Network::Mainnet
     | crate::chainparams::Network::Testnet4
@@ -1290,6 +1375,7 @@ const _: () = match ALL_NETWORKS[0] {
     | crate::chainparams::Network::Regtest => {}
 };
 
+#[cfg(any(test, fuzzing))]
 fn network_from_magic(
     magic: [u8; crate::chainparams::MAGIC_SIZE],
 ) -> Option<crate::chainparams::Network> {
@@ -1298,8 +1384,10 @@ fn network_from_magic(
         .find(|&network| network.magic() == magic)
 }
 
+#[cfg(any(test, fuzzing))]
 const VARINT_U32_BYTES_MAX: usize = 5;
 
+#[cfg(any(test, fuzzing))]
 fn encode_varint_array(mut value: u64) -> ([u8; VARINT_BYTES_MAX], usize) {
     let mut reversed = [0u8; VARINT_BYTES_MAX];
     let mut length = 0usize;
@@ -1323,6 +1411,7 @@ fn encode_varint_array(mut value: u64) -> ([u8; VARINT_BYTES_MAX], usize) {
     (bytes, length)
 }
 
+#[cfg(any(test, fuzzing))]
 fn vout_varint_order(lhs: u32, rhs: u32) -> std::cmp::Ordering {
     let (lhs_bytes, lhs_len) = encode_varint_array(u64::from(lhs));
     let (rhs_bytes, rhs_len) = encode_varint_array(u64::from(rhs));
@@ -1331,10 +1420,7 @@ fn vout_varint_order(lhs: u32, rhs: u32) -> std::cmp::Ordering {
     lhs_bytes[..lhs_len].cmp(&rhs_bytes[..rhs_len])
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn encode_varint(out: &mut Vec<u8>, value: u64) {
     let start = out.len();
     let (bytes, length) = encode_varint_array(value);
@@ -1342,10 +1428,7 @@ pub(crate) fn encode_varint(out: &mut Vec<u8>, value: u64) {
     assert_eq!(out.len() - start, length);
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn decode_varint(input: &mut &[u8]) -> Result<u64, SnapshotError> {
     let start_len = input.len();
     let mut value = 0u64;
@@ -1367,10 +1450,7 @@ pub(crate) fn decode_varint(input: &mut &[u8]) -> Result<u64, SnapshotError> {
     Err(SnapshotError::VarIntOverflow)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn compress_amount(amount: u64) -> Result<u64, SnapshotError> {
     if amount > MONEY_MAX_SATOSHIS {
         return Err(SnapshotError::AmountOutOfRange(amount));
@@ -1401,10 +1481,7 @@ pub(crate) fn compress_amount(amount: u64) -> Result<u64, SnapshotError> {
     Ok(compressed)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn decompress_amount(compressed: u64) -> Result<u64, SnapshotError> {
     if compressed == 0 {
         return Ok(0);
@@ -1431,10 +1508,7 @@ pub(crate) fn decompress_amount(compressed: u64) -> Result<u64, SnapshotError> {
     Ok(value)
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn compress_script(script: &[u8], out: &mut Vec<u8>) -> Result<(), SnapshotError> {
     if script.len() > crate::script::SCRIPT_SIZE_MAX {
         return Err(SnapshotError::ScriptTooLarge(
@@ -1502,10 +1576,7 @@ pub(crate) fn compress_script(script: &[u8], out: &mut Vec<u8>) -> Result<(), Sn
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn decompress_script(input: &mut &[u8]) -> Result<Vec<u8>, SnapshotError> {
     let script_code = decode_varint(input)?;
     match script_code {
@@ -1590,10 +1661,7 @@ pub(crate) fn decompress_script(input: &mut &[u8]) -> Result<Vec<u8>, SnapshotEr
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotHeader {
     network: crate::chainparams::Network,
@@ -1601,11 +1669,9 @@ pub(crate) struct SnapshotHeader {
     coins_count: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 impl SnapshotHeader {
+    #[cfg(test)]
     pub(crate) fn new(
         network: crate::chainparams::Network,
         base_blockhash: bitcoin_hashes::sha256d::Hash,
@@ -1621,10 +1687,12 @@ impl SnapshotHeader {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn network(&self) -> crate::chainparams::Network {
         self.network
     }
 
+    #[cfg(test)]
     pub(crate) fn base_blockhash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.base_blockhash
     }
@@ -1673,10 +1741,7 @@ impl SnapshotHeader {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotCoin {
     txid: bitcoin_hashes::sha256d::Hash,
@@ -1687,10 +1752,7 @@ pub(crate) struct SnapshotCoin {
     script_pubkey: crate::transaction::SpendableScript,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 impl SnapshotCoin {
     pub(crate) fn new(
         txid: bitcoin_hashes::sha256d::Hash,
@@ -1739,6 +1801,7 @@ impl SnapshotCoin {
         self.height
     }
 
+    #[cfg(test)]
     pub(crate) fn is_coinbase(&self) -> bool {
         self.is_coinbase
     }
@@ -1752,10 +1815,7 @@ impl SnapshotCoin {
     }
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn encode_snapshot(
     header: SnapshotHeader,
     coins: &[SnapshotCoin],
@@ -1803,6 +1863,7 @@ pub(crate) fn encode_snapshot(
     Ok(())
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 enum SnapshotReaderState {
     BetweenGroups {
@@ -1822,10 +1883,7 @@ enum SnapshotReaderState {
     },
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotReader<'a> {
     header: SnapshotHeader,
@@ -1833,10 +1891,7 @@ pub(crate) struct SnapshotReader<'a> {
     state: SnapshotReaderState,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to IBD and storage in later #122 slices")
-)]
+#[cfg(any(test, fuzzing))]
 impl<'a> SnapshotReader<'a> {
     pub(crate) fn open(mut bytes: &'a [u8]) -> Result<SnapshotReader<'a>, SnapshotError> {
         let header = SnapshotHeader::decode(&mut bytes)?;
@@ -1997,6 +2052,7 @@ impl<'a> SnapshotReader<'a> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl Iterator for SnapshotReader<'_> {
     type Item = Result<SnapshotCoin, SnapshotError>;
 

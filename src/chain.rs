@@ -231,6 +231,7 @@ pub(crate) struct ActiveIndexHeights {
     pub(crate) txid: Option<usize>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
     HeightMismatch { requested: usize, connected: usize },
@@ -239,6 +240,7 @@ pub enum ProduceHintsError {
     CorruptBlockMeta,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for ProduceHintsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -256,6 +258,7 @@ impl std::fmt::Display for ProduceHintsError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for ProduceHintsError {}
 
 const CHANGE_WAKERS_MAX: usize = 16;
@@ -1088,6 +1091,7 @@ impl Chain {
         self.inner.borrow().utxo_stats()
     }
 
+    #[cfg(test)]
     pub fn produce_hintsfile(
         &self,
         height: usize,
@@ -1095,6 +1099,7 @@ impl Chain {
         self.inner.borrow().produce_hintsfile(height)
     }
 
+    #[cfg(test)]
     pub fn write_hintsfile(
         &self,
         height: usize,
@@ -1105,6 +1110,7 @@ impl Chain {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn with_spent_bitset<R>(
         &self,
         f: impl FnOnce(&crate::swiftsync::SpentBitset) -> R,
@@ -4035,6 +4041,7 @@ impl ChainInner {
         self.utxo.stats(storage)
     }
 
+    #[cfg(test)]
     fn produce_hintsfile(
         &self,
         height: usize,
