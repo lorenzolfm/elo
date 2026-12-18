@@ -1771,6 +1771,7 @@ impl ChainView {
         self.inner.borrow().chain_tips()
     }
 
+    #[cfg(test)]
     pub(crate) fn read_raw_block(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
@@ -1778,11 +1779,19 @@ impl ChainView {
         self.inner.borrow().read_raw_block(hash)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_block(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
         self.inner.borrow().read_block(hash)
+    }
+
+    pub(crate) fn block_read_plan(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<BlockReadPlan, ReadStoredBlockError> {
+        self.inner.borrow().block_read_plan(hash)
     }
 
     pub(crate) fn index_status(&self) -> Result<(usize, ActiveIndexHeights), ReadIndexError> {
@@ -4732,16 +4741,10 @@ impl ChainInner {
         }
     }
 
-    fn read_raw_block_at(&self, height: usize) -> Result<Vec<u8>, ReadStoredBlockError> {
-        let header = self.header_at(height);
+    fn block_read_source_at(&self, height: usize) -> Result<BlockReadSource, ReadStoredBlockError> {
         let Some(height) = std::num::NonZeroUsize::new(height) else {
-            assert_eq!(*header, self.network().genesis());
-            let raw = self.network().genesis_block_bytes();
-            assert_eq!(
-                raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>(),
-                Some(&header.to_bytes())
-            );
-            return Ok(raw);
+            assert_eq!(*self.header_at(0), self.network().genesis());
+            return Ok(BlockReadSource::Genesis(self.network()));
         };
         let store = match &self.store {
             StoreState::Memory => return Err(ReadStoredBlockError::NoDatadir),
@@ -4762,42 +4765,78 @@ impl ChainInner {
                 }
             }
         };
-        let raw = match store.read_block(height) {
-            Ok(raw) => raw,
-            Err(
-                crate::storage::ReadBlockError::Corrupt | crate::storage::ReadBlockError::Io(_),
-            ) => return Err(ReadStoredBlockError::ReadFailed),
-        };
-        let Some(raw_header) = raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>() else {
-            return Err(ReadStoredBlockError::ReadFailed);
-        };
-        if *raw_header != header.to_bytes() {
-            return Err(ReadStoredBlockError::ReadFailed);
-        }
-        Ok(raw)
+        Ok(BlockReadSource::Stored(store.block_read_plan(height)))
     }
 
-    pub(crate) fn read_raw_block(
+    pub(crate) fn block_read_plan(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Vec<u8>, ReadStoredBlockError> {
-        let height = self
-            .header_height(hash)
-            .ok_or(ReadStoredBlockError::NotFound)?;
-        self.read_raw_block_at(height)
-    }
-
-    pub(crate) fn read_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+    ) -> Result<BlockReadPlan, ReadStoredBlockError> {
         let info = self
             .header_info(hash)
             .ok_or(ReadStoredBlockError::NotFound)?;
         assert_eq!(info.hash, hash);
-        let raw = self.read_raw_block_at(info.height)?;
+        let source = self.block_read_source_at(info.height)?;
         assert!(matches!(info.status, HeaderStatus::Connected { .. }));
-        Ok((info, raw))
+        Ok(BlockReadPlan { info, source })
+    }
+
+    #[cfg(test)]
+    fn read_raw_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Vec<u8>, ReadStoredBlockError> {
+        self.block_read_plan(hash)?.read_raw()
+    }
+
+    #[cfg(test)]
+    fn read_block(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<(HeaderInfo, Vec<u8>), ReadStoredBlockError> {
+        let plan = self.block_read_plan(hash)?;
+        let raw = plan.read_raw()?;
+        Ok((plan.info(), raw))
+    }
+}
+
+#[derive(Debug)]
+enum BlockReadSource {
+    Genesis(crate::chainparams::Network),
+    Stored(crate::storage::StoredBlockReadPlan),
+}
+
+#[derive(Debug)]
+pub(crate) struct BlockReadPlan {
+    info: HeaderInfo,
+    source: BlockReadSource,
+}
+
+impl BlockReadPlan {
+    pub(crate) fn info(&self) -> HeaderInfo {
+        self.info
+    }
+
+    pub(crate) fn read_raw(&self) -> Result<Vec<u8>, ReadStoredBlockError> {
+        match &self.source {
+            BlockReadSource::Genesis(network) => {
+                let raw = network.genesis_block_bytes();
+                assert_eq!(
+                    raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>(),
+                    Some(&self.info.header.to_bytes())
+                );
+                Ok(raw)
+            }
+            BlockReadSource::Stored(plan) => {
+                let raw = plan.read().map_err(|_| ReadStoredBlockError::ReadFailed)?;
+                if raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>()
+                    != Some(&self.info.header.to_bytes())
+                {
+                    return Err(ReadStoredBlockError::ReadFailed);
+                }
+                Ok(raw)
+            }
+        }
     }
 }
 
@@ -9659,6 +9698,10 @@ mod tests {
         ) -> Result<(), crate::storage::StorageError> {
             crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
         }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
     }
 
     #[test]
@@ -12385,6 +12428,144 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reset_reopen.connected_height(), 0);
+    }
+
+    #[test]
+    fn block_read_plan_checks_chain_state_and_verifies_stored_bytes() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let block_1 = make_regtest_block(1, genesis, 1, vec![0x51], Vec::new());
+        let header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: block_1.header.hash(),
+            merkle_root: [0x22; 32],
+            time: block_1.header.time + 1,
+            ..genesis
+        });
+        let header_3 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: header_2.hash(),
+            merkle_root: [0x33; 32],
+            time: header_2.time + 1,
+            ..genesis
+        });
+        let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]);
+
+        let mut mem_chain = super::Chain::new(regtest);
+        mem_chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let mem_checked_1 = checked_block_in(&mem_chain, 1, &block_1);
+        mem_chain.connect_blocks(&mem_checked_1, &[]).unwrap();
+        let mem_view = mem_chain.view();
+        let mem_genesis = mem_view.block_read_plan(genesis.hash()).unwrap();
+        assert_eq!(mem_genesis.info().height, 0);
+        assert_eq!(
+            mem_genesis.read_raw().unwrap(),
+            regtest.genesis_block_bytes()
+        );
+        assert_eq!(
+            mem_view.block_read_plan(block_1.header.hash()).unwrap_err(),
+            super::ReadStoredBlockError::NoDatadir
+        );
+        assert_eq!(
+            mem_view.block_read_plan(unknown).unwrap_err(),
+            super::ReadStoredBlockError::NotFound
+        );
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = super::Chain::open_with_storage(
+            regtest,
+            Box::new(shared.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header, header_2]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let checked_1 = checked_block_in(&chain, 1, &block_1);
+        chain.connect_blocks(&checked_1, &[]).unwrap();
+
+        let view = chain.view();
+        let plan_1 = view.block_read_plan(block_1.header.hash()).unwrap();
+        let mut expected_raw = Vec::new();
+        crate::serialize::Encode::encode(&block_1, &mut expected_raw);
+        assert_eq!(
+            plan_1.info(),
+            view.header_info(block_1.header.hash()).unwrap()
+        );
+        assert_eq!(plan_1.read_raw(), Ok(expected_raw));
+        assert_eq!(
+            view.block_read_plan(header_2.hash()).unwrap_err(),
+            super::ReadStoredBlockError::NotStored
+        );
+        assert_eq!(
+            view.block_read_plan(unknown).unwrap_err(),
+            super::ReadStoredBlockError::NotFound
+        );
+
+        let step = chain
+            .prepare_extend(
+                crate::fixtures::headers_batch(&[header_3]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let super::ChainStep::Pending(token, commit) = step else {
+            panic!("expected pending commit for persistent chain");
+        };
+        assert_eq!(
+            view.block_read_plan(genesis.hash())
+                .unwrap()
+                .read_raw()
+                .unwrap(),
+            regtest.genesis_block_bytes()
+        );
+        assert_eq!(
+            view.block_read_plan(block_1.header.hash()).unwrap_err(),
+            super::ReadStoredBlockError::ReadFailed
+        );
+        assert_eq!(
+            view.block_read_plan(header_2.hash()).unwrap_err(),
+            super::ReadStoredBlockError::NotStored
+        );
+        let completed = commit.run();
+        chain.finish_header_commit(token, completed).unwrap();
+        chain.flush().unwrap();
+
+        let plan_before_corrupt = view.block_read_plan(block_1.header.hash()).unwrap();
+        {
+            let mut disk = shared.disk();
+            disk.durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
+        }
+        assert_eq!(
+            plan_before_corrupt.read_raw(),
+            Err(super::ReadStoredBlockError::ReadFailed)
+        );
+        assert_eq!(
+            view.read_raw_block(block_1.header.hash()),
+            Err(super::ReadStoredBlockError::ReadFailed)
+        );
+
+        shared
+            .disk()
+            .durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
+        assert!(plan_before_corrupt.read_raw().is_ok());
+        let mismatched_header_plan = super::BlockReadPlan {
+            info: view.header_info(genesis.hash()).unwrap(),
+            source: plan_before_corrupt.source,
+        };
+        assert_eq!(
+            mismatched_header_plan.read_raw(),
+            Err(super::ReadStoredBlockError::ReadFailed)
+        );
     }
 
     #[test]

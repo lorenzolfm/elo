@@ -183,14 +183,10 @@ enum ChainCommand {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
-    ReadRawBlock {
-        hash: bitcoin_hashes::sha256d::Hash,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, crate::chain::ReadStoredBlockError>>,
-    },
-    ReadBlock {
+    BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
-            Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+            Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
         >,
     },
     Flush {
@@ -601,22 +597,14 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn read_raw_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Result<Vec<u8>, crate::chain::ReadStoredBlockError>, ChainCallError> {
-        self.call(|reply| ChainCommand::ReadRawBlock { hash, reply })
-            .await
-    }
-
-    pub(crate) async fn read_block(
+    pub(crate) async fn block_read_plan(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<
-        Result<(crate::chain::HeaderInfo, Vec<u8>), crate::chain::ReadStoredBlockError>,
+        Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
         ChainCallError,
     > {
-        self.call(|reply| ChainCommand::ReadBlock { hash, reply })
+        self.call(|reply| ChainCommand::BlockReadPlan { hash, reply })
             .await
     }
 
@@ -1024,11 +1012,8 @@ fn owner_loop(
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
             }
-            ChainCommand::ReadRawBlock { hash, reply } => {
-                let _ = reply.send(inner.read_raw_block(hash));
-            }
-            ChainCommand::ReadBlock { hash, reply } => {
-                let _ = reply.send(inner.read_block(hash));
+            ChainCommand::BlockReadPlan { hash, reply } => {
+                let _ = reply.send(inner.block_read_plan(hash));
             }
             ChainCommand::Flush { reply } => {
                 let result = inner.flush();

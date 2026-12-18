@@ -216,12 +216,10 @@ pub(crate) async fn serve_until<E>(
     failed: impl Fn(Failure) -> Result<(), E>,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), E> {
-    assert!(!config.exchange_timeout.is_zero());
-    let answer = &answer;
     serve_until_async(
         listener,
         config,
-        async move |request| answer(request),
+        async |request| answer(request),
         failed,
         should_stop,
     )
@@ -294,7 +292,7 @@ pub(crate) async fn serve_until_async<E>(
                         exchanges[slot_index] = Some(ActiveExchange {
                             sequence,
                             future: Box::pin(async move {
-                                exchange_async(&mut stream, config, answer, should_stop).await
+                                exchange(&mut stream, config, answer, should_stop).await
                             }),
                         });
                         if let Err(error) = poll_exchange(
@@ -340,26 +338,10 @@ pub(crate) async fn serve_until_async<E>(
     .await
 }
 
-#[cfg(test)]
 async fn exchange(
     stream: &mut tokio::net::TcpStream,
     config: Config,
-    answer: impl Fn(Request<'_>) -> Response,
-    should_stop: impl Fn() -> bool,
-) -> Result<(), ExchangeError> {
-    exchange_async(
-        stream,
-        config,
-        async move |request| answer(request),
-        should_stop,
-    )
-    .await
-}
-
-async fn exchange_async(
-    stream: &mut tokio::net::TcpStream,
-    config: Config,
-    answer: impl AsyncFn(Request<'_>) -> Response,
+    answer: &impl AsyncFn(Request<'_>) -> Response,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), ExchangeError> {
     assert!(!config.exchange_timeout.is_zero());
@@ -376,7 +358,7 @@ async fn exchange_async(
             exchange_once_async(
                 stream,
                 config,
-                &answer,
+                answer,
                 &should_stop,
                 is_last_request,
                 &mut pending,
@@ -812,7 +794,13 @@ mod tests {
         client.write_all(sent).await.unwrap();
         client.shutdown().await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let result = super::exchange(&mut server, config, handler, || false).await;
+        let result = super::exchange(
+            &mut server,
+            config,
+            &async |request| handler(request),
+            || false,
+        )
+        .await;
         result.unwrap();
         drop(server);
         let mut received = Vec::new();
@@ -1544,7 +1532,8 @@ mod tests {
 
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
-            let server_task = super::exchange(&mut server, config, echo, || false);
+            let echo_async = async |request: super::Request<'_>| echo(request);
+            let server_task = super::exchange(&mut server, config, &echo_async, || false);
             let client_task = async {
                 client
                     .write_all(
@@ -1906,6 +1895,85 @@ mod tests {
                 super::Failure::Evicted,
             ]
         );
+    }
+
+    #[test]
+    fn serve_until_async_awaits_handler_and_flushes_stop_reply() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = std::cell::Cell::new(false);
+            let config = super::Config {
+                body_length_max: 64,
+                exchange_timeout: super::EXCHANGE_TIMEOUT,
+            };
+            let serve = super::serve_until_async(
+                listener,
+                config,
+                async |request| {
+                    tokio::task::yield_now().await;
+                    if request.target == "/stop" {
+                        stop.set(true);
+                    }
+                    super::Response::Ok {
+                        content_type: "text/plain",
+                        body: format!("async {}", request.target),
+                    }
+                },
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                || stop.get(),
+            );
+            let client = async {
+                let mut normal = tokio::net::TcpStream::connect(address).await.unwrap();
+                normal
+                    .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut normal_reply = String::new();
+                normal.read_to_string(&mut normal_reply).await.unwrap();
+
+                let mut stopper = tokio::net::TcpStream::connect(address).await.unwrap();
+                stopper
+                    .write_all(
+                        b"GET /stop HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut stop_reply = String::new();
+                stopper.read_to_string(&mut stop_reply).await.unwrap();
+                (normal_reply, stop_reply)
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut client = std::pin::pin!(client);
+            let mut serve_result = None;
+            let mut replies = None;
+            std::future::poll_fn(|context| {
+                if serve_result.is_none()
+                    && let std::task::Poll::Ready(done) = serve.as_mut().poll(context)
+                {
+                    serve_result = Some(done);
+                }
+                if replies.is_none()
+                    && let std::task::Poll::Ready(done) = client.as_mut().poll(context)
+                {
+                    replies = Some(done);
+                }
+                if serve_result.is_some() && replies.is_some() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(serve_result, Some(Ok(())));
+            let (normal_reply, stop_reply) = replies.unwrap();
+            assert!(
+                normal_reply.ends_with("\r\n\r\nasync /ok"),
+                "{normal_reply}"
+            );
+            assert!(stop_reply.contains("Connection: close\r\n"), "{stop_reply}");
+            assert!(stop_reply.ends_with("\r\n\r\nasync /stop"), "{stop_reply}");
+        });
     }
 
     #[test]
