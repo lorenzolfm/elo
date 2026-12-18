@@ -2148,6 +2148,11 @@ mod tests {
                 .linearization,
             [3, 2, 0, 1]
         );
+        let late_parent = graph(&[((0, 1), &[]), ((2, 1), &[0, 2]), ((2, 2), &[])]);
+        assert_eq!(
+            super::linearize(&late_parent, u64::MAX, 1, support::index_order, &[]).linearization,
+            [2, 0, 1]
+        );
     }
 
     #[test]
@@ -2216,6 +2221,7 @@ mod tests {
             let fixed = run(0);
             assert!(!fixed.optimal);
             assert!(fixed.cost <= super::FIXED_COST_MAX);
+            assert_eq!(run(fixed.cost), fixed);
             let mut budget = fixed.cost;
             while budget < full.cost {
                 let result = run(budget);
