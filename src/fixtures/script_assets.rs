@@ -5,15 +5,11 @@ const EVAL_ALL: crate::script::EvalFlags = crate::script::EvalFlags {
     checksequenceverify: true,
 };
 
-const FLAGS_ALL: crate::script::ScriptFlags = crate::script::ScriptFlags {
-    redeem: crate::script::Redeem::P2shWitnessAndTaproot,
-    eval: EVAL_ALL,
-};
+const FLAGS_ALL: crate::script::ScriptFlags =
+    crate::script::ScriptFlags::consensus(crate::script::Redeem::P2shWitnessAndTaproot, EVAL_ALL);
 
-const FLAGS_PRE_TAPROOT: crate::script::ScriptFlags = crate::script::ScriptFlags {
-    redeem: crate::script::Redeem::P2shAndWitness,
-    eval: EVAL_ALL,
-};
+const FLAGS_PRE_TAPROOT: crate::script::ScriptFlags =
+    crate::script::ScriptFlags::consensus(crate::script::Redeem::P2shAndWitness, EVAL_ALL);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Spends<T> {

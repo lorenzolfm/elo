@@ -245,6 +245,14 @@
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
               __darwinAllowLocalNetworking = true;
+              preCheck = ''
+                threads="$(nproc)"
+                if (( ''${NIX_BUILD_CORES:-0} > 0 && NIX_BUILD_CORES < threads )); then
+                  threads="$NIX_BUILD_CORES"
+                fi
+                export NEXTEST_TEST_THREADS="$threads"
+                echo "elo-test: NIX_BUILD_CORES=''${NIX_BUILD_CORES:-} nproc=$(nproc) test threads=$NEXTEST_TEST_THREADS"
+              '';
             });
 
           elo-fmt = craneLib.cargoFmt {inherit src;};

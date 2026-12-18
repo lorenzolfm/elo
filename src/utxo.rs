@@ -90,13 +90,6 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-#[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScriptCheck {
-    Verify,
-    Skip,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bip30Check {
     Enforce,
@@ -107,7 +100,6 @@ pub(crate) enum Bip30Check {
 pub struct ConnectedBlock {
     position: crate::chain::BlockPosition,
     transactions_count: std::num::NonZeroUsize,
-    script_check: ScriptCheck,
 }
 
 impl ConnectedBlock {
@@ -127,10 +119,6 @@ impl ConnectedBlock {
 
     pub(crate) fn transactions_count(&self) -> std::num::NonZeroUsize {
         self.transactions_count
-    }
-
-    pub(crate) fn script_check(&self) -> ScriptCheck {
-        self.script_check
     }
 }
 
@@ -950,18 +938,16 @@ impl UtxoSet {
     pub(crate) fn connect_block(
         &mut self,
         block: &crate::block::CheckedBlock,
-        script_check: ScriptCheck,
         ancestor_median_time_past: impl Fn(usize) -> u32,
     ) -> Result<ConnectedBlock, ConnectError> {
         let mut pool = crate::script_pool::ScriptPool::single_thread();
-        self.connect_block_with_pool(block, script_check, ancestor_median_time_past, &mut pool)
+        self.connect_block_with_pool(block, ancestor_median_time_past, &mut pool)
     }
 
     #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_block_with_pool(
         &mut self,
         block: &crate::block::CheckedBlock,
-        script_check: ScriptCheck,
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlock, ConnectError> {
@@ -974,7 +960,6 @@ impl UtxoSet {
         let outcome = self.connect_block_with_storage(
             None,
             block,
-            script_check,
             bip30_check,
             ancestor_median_time_past,
             script_pool,
@@ -986,7 +971,6 @@ impl UtxoSet {
         &mut self,
         storage: Option<&dyn crate::storage::Storage>,
         block: &crate::block::CheckedBlock,
-        script_check: ScriptCheck,
         bip30_check: Bip30Check,
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
@@ -1092,10 +1076,7 @@ impl UtxoSet {
         }
 
         let enforce_bip68 = height >= self.network.csv_height();
-        let script_flags = match script_check {
-            ScriptCheck::Verify => Some(crate::chainparams::script_flags(position)),
-            ScriptCheck::Skip => None,
-        };
+        let script_flags = crate::chainparams::script_flags(position);
         let mut sigops_cost = coinbase
             .legacy_sigop_count()
             .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR);
@@ -1124,8 +1105,7 @@ impl UtxoSet {
         )?;
 
         let mut fees = crate::transaction::Amount::ZERO;
-        let mut script_batch =
-            script_flags.map(|flags| script_pool.begin(block.rest_shared(), flags));
+        let mut script_batch = script_pool.begin(block.rest_shared(), script_flags);
         for (tx_index, transaction) in rest.iter().enumerate() {
             let resolved = transaction
                 .resolve_inputs(|previous_output| overlay.get(previous_output))
@@ -1176,9 +1156,7 @@ impl UtxoSet {
                 return Err(ConnectError::SigOpsTooMany);
             }
 
-            if let Some(script_batch) = &mut script_batch {
-                script_batch.enqueue(tx_index, resolved, |coin| coin.output());
-            }
+            script_batch.enqueue(tx_index, resolved, |coin| coin.output());
 
             for input in transaction.inputs() {
                 overlay.spend(input.previous_output());
@@ -1203,9 +1181,7 @@ impl UtxoSet {
         if coinbase.value_out() > block_reward {
             return Err(ConnectError::CoinbaseAmount);
         }
-        if let Some(script_batch) = script_batch {
-            script_batch.finish().map_err(ConnectError::Script)?;
-        }
+        script_batch.finish().map_err(ConnectError::Script)?;
 
         let block_hash = position.hash();
         let coins_count_before = self.coins_count;
@@ -1335,7 +1311,6 @@ impl UtxoSet {
             connected: ConnectedBlock {
                 position,
                 transactions_count: block.transactions_count(),
-                script_check,
             },
             raw_undo,
             batch_rollback: BatchBlockRollback {
@@ -2643,9 +2618,7 @@ pub(crate) mod fuzz {
             let expected =
                 predict_connect(position, &median_times_past, &model_coins, &planned_block);
             let before = utxo.clone();
-            let actual = utxo.connect_block(&checked_block, super::ScriptCheck::Verify, |h| {
-                median_times_past[h]
-            });
+            let actual = utxo.connect_block(&checked_block, |h| median_times_past[h]);
             match (actual, expected) {
                 (Err(actual_error), Err((expected_error, block_fees))) => {
                     assert_eq!(actual_error, expected_error);
@@ -3935,7 +3908,7 @@ mod tests {
         );
         let before = utxo.clone();
         assert_eq!(
-            utxo.connect_block(&over, super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo.connect_block(&over, |_| prev_mtp),
             Err(super::ConnectError::CoinbaseAmount)
         );
         assert_eq!(utxo, before);
@@ -3956,9 +3929,7 @@ mod tests {
             ),
             Vec::new(),
         );
-        let connected = utxo
-            .connect_block(&exact, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        let connected = utxo.connect_block(&exact, |_| prev_mtp).unwrap();
         assert_eq!(connected.height(), nonzero(1));
         assert_eq!(utxo.height(), 1);
 
@@ -3978,8 +3949,7 @@ mod tests {
             ),
             Vec::new(),
         );
-        utxo.connect_block(&burned, super::ScriptCheck::Verify, |_| prev_mtp + 1)
-            .unwrap();
+        utxo.connect_block(&burned, |_| prev_mtp + 1).unwrap();
         assert_eq!(utxo.height(), 2);
 
         let out_a = crate::transaction::OutPoint {
@@ -4048,7 +4018,7 @@ mod tests {
         );
         let snap = halving_utxo.clone();
         assert_eq!(
-            halving_utxo.connect_block(&over_halving, super::ScriptCheck::Verify, |_| prev_mtp),
+            halving_utxo.connect_block(&over_halving, |_| prev_mtp),
             Err(super::ConnectError::CoinbaseAmount)
         );
         assert_eq!(halving_utxo, snap);
@@ -4070,7 +4040,7 @@ mod tests {
             vec![tx_a, tx_b],
         );
         halving_utxo
-            .connect_block(&exact_halving, super::ScriptCheck::Verify, |_| prev_mtp)
+            .connect_block(&exact_halving, |_| prev_mtp)
             .unwrap();
         assert_eq!(halving_utxo.height(), 150);
     }
@@ -4105,8 +4075,7 @@ mod tests {
         let block = build_checked_block(regtest, 1, genesis.hash(), prev_mtp, coinbase, Vec::new());
         let block_hash = block.header().hash();
         let before = utxo.clone();
-        utxo.connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo.connect_block(&block, |_| prev_mtp).unwrap();
         assert_eq!(utxo.coins_count(), 1);
         assert!(
             utxo.nursery_coin(key(crate::transaction::OutPoint {
@@ -4181,7 +4150,7 @@ mod tests {
         );
         let before = utxo.clone();
         assert_eq!(
-            utxo.connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo.connect_block(&block, |_| prev_mtp),
             Err(super::ConnectError::MissingInputs)
         );
         assert_eq!(utxo, before);
@@ -4249,7 +4218,7 @@ mod tests {
         );
         let snap = utxo.clone();
         assert_eq!(
-            utxo.connect_block(&wrong_order, super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo.connect_block(&wrong_order, |_| prev_mtp),
             Err(super::ConnectError::MissingInputs)
         );
         assert_eq!(utxo, snap);
@@ -4286,7 +4255,7 @@ mod tests {
             vec![parent.clone(), double_spend],
         );
         assert_eq!(
-            utxo.connect_block(&double_block, super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo.connect_block(&double_block, |_| prev_mtp),
             Err(super::ConnectError::MissingInputs)
         );
         assert_eq!(utxo, snap);
@@ -4308,8 +4277,7 @@ mod tests {
             vec![parent.clone(), child.clone()],
         );
         let valid_hash = valid.header().hash();
-        utxo.connect_block(&valid, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo.connect_block(&valid, |_| prev_mtp).unwrap();
         assert!(utxo.nursery_coin(key(seed_out)).is_none());
         assert!(
             utxo.nursery_coin(key(crate::transaction::OutPoint {
@@ -4402,7 +4370,7 @@ mod tests {
             vec![spend_coinbase.clone()],
         );
         assert_eq!(
-            at_100.connect_block(&depth_99, super::ScriptCheck::Verify, |_| prev_mtp),
+            at_100.connect_block(&depth_99, |_| prev_mtp),
             Err(super::ConnectError::PrematureCoinbaseSpend)
         );
 
@@ -4423,9 +4391,7 @@ mod tests {
             ),
             vec![spend_coinbase],
         );
-        at_101
-            .connect_block(&depth_100, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        at_101.connect_block(&depth_100, |_| prev_mtp).unwrap();
 
         let same_block_cb = coinbase_tx(
             regtest,
@@ -4464,7 +4430,7 @@ mod tests {
             vec![spend_same_cb],
         );
         assert_eq!(
-            at_2.connect_block(&depth_0, super::ScriptCheck::Verify, |_| prev_mtp),
+            at_2.connect_block(&depth_0, |_| prev_mtp),
             Err(super::ConnectError::PrematureCoinbaseSpend)
         );
 
@@ -4532,7 +4498,7 @@ mod tests {
             vec![two_inputs_over],
         );
         assert_eq!(
-            at_2.connect_block(&over_block, super::ScriptCheck::Verify, |_| prev_mtp),
+            at_2.connect_block(&over_block, |_| prev_mtp),
             Err(super::ConnectError::InputsBelowOutputs)
         );
         let exact_block = build_checked_block(
@@ -4551,8 +4517,7 @@ mod tests {
             ),
             vec![two_inputs_exact],
         );
-        at_2.connect_block(&exact_block, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        at_2.connect_block(&exact_block, |_| prev_mtp).unwrap();
 
         let missing_before_premature = crate::transaction::Transaction::new(
             2,
@@ -4595,7 +4560,7 @@ mod tests {
             vec![missing_before_premature],
         );
         assert_eq!(
-            at_2.connect_block(&prec_1, super::ScriptCheck::Verify, |_| prev_mtp),
+            at_2.connect_block(&prec_1, |_| prev_mtp),
             Err(super::ConnectError::MissingInputs)
         );
 
@@ -4631,7 +4596,7 @@ mod tests {
             vec![premature_before_value],
         );
         assert_eq!(
-            at_2.connect_block(&prec_2, super::ScriptCheck::Verify, |_| prev_mtp),
+            at_2.connect_block(&prec_2, |_| prev_mtp),
             Err(super::ConnectError::PrematureCoinbaseSpend)
         );
 
@@ -4667,7 +4632,7 @@ mod tests {
             vec![value_before_sequence],
         );
         assert_eq!(
-            at_2.connect_block(&prec_3, super::ScriptCheck::Verify, |_| prev_mtp),
+            at_2.connect_block(&prec_3, |_| prev_mtp),
             Err(super::ConnectError::InputsBelowOutputs)
         );
     }
@@ -4696,8 +4661,7 @@ mod tests {
             dup_cb.clone(),
             Vec::new(),
         );
-        utxo.connect_block(&first, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo.connect_block(&first, |_| prev_mtp).unwrap();
         let second = build_checked_block(
             mainnet,
             2,
@@ -4708,7 +4672,7 @@ mod tests {
         );
         let before = utxo.clone();
         assert_eq!(
-            utxo.connect_block(&second, super::ScriptCheck::Verify, |_| prev_mtp + 1),
+            utxo.connect_block(&second, |_| prev_mtp + 1),
             Err(super::ConnectError::DuplicateTxId)
         );
         assert_eq!(utxo, before);
@@ -4731,9 +4695,7 @@ mod tests {
             unspendable_cb.clone(),
             Vec::new(),
         );
-        utxo_unspendable
-            .connect_block(&b1, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo_unspendable.connect_block(&b1, |_| prev_mtp).unwrap();
         let b2 = build_checked_block(
             mainnet,
             2,
@@ -4743,7 +4705,7 @@ mod tests {
             Vec::new(),
         );
         utxo_unspendable
-            .connect_block(&b2, super::ScriptCheck::Verify, |_| prev_mtp + 1)
+            .connect_block(&b2, |_| prev_mtp + 1)
             .unwrap();
 
         let seed_out = crate::transaction::OutPoint {
@@ -4797,7 +4759,7 @@ mod tests {
             vec![dup_tx],
         );
         assert_eq!(
-            utxo_dup_rest.connect_block(&dup_rest_block, super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo_dup_rest.connect_block(&dup_rest_block, |_| prev_mtp),
             Err(super::ConnectError::DuplicateTxId)
         );
 
@@ -4831,7 +4793,7 @@ mod tests {
         );
         let before_91842 = utxo_91842.clone();
         utxo_91842
-            .connect_block(&checked_91842, super::ScriptCheck::Verify, |_| mtp_91841)
+            .connect_block(&checked_91842, |_| mtp_91841)
             .unwrap();
         assert_eq!(
             utxo_91842
@@ -4868,9 +4830,7 @@ mod tests {
             vec![(cb_91842_outpoint, old_coin_91812)],
         );
         assert_eq!(
-            utxo_wrong.connect_block(&wrong_height_91842, super::ScriptCheck::Verify, |_| {
-                mtp_91841
-            }),
+            utxo_wrong.connect_block(&wrong_height_91842, |_| { mtp_91841 }),
             Err(super::ConnectError::DuplicateTxId)
         );
 
@@ -4914,7 +4874,7 @@ mod tests {
         );
         let before_91880 = utxo_91880.clone();
         utxo_91880
-            .connect_block(&checked_91880, super::ScriptCheck::Verify, |_| mtp_91879)
+            .connect_block(&checked_91880, |_| mtp_91879)
             .unwrap();
         assert_eq!(
             utxo_91880
@@ -4948,8 +4908,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            utxo_91880_dup_rest
-                .connect_block(&checked_91880, super::ScriptCheck::Verify, |_| mtp_91879),
+            utxo_91880_dup_rest.connect_block(&checked_91880, |_| mtp_91879),
             Err(super::ConnectError::DuplicateTxId)
         );
     }
@@ -5012,8 +4971,7 @@ mod tests {
                 ),
                 vec![make_spend(version, sequence)],
             );
-            utxo.connect_block(&block, super::ScriptCheck::Verify, mtp_fn)
-                .map(|_| ())
+            utxo.connect_block(&block, mtp_fn).map(|_| ())
         };
 
         let fixed_mtp = |_: usize| 1_000_000_u32;
@@ -5177,8 +5135,7 @@ mod tests {
                 vec![parent.clone(), child],
             );
             assert_eq!(
-                copy.connect_block(&block, super::ScriptCheck::Verify, |_| 1_000_000)
-                    .map(|_| ()),
+                copy.connect_block(&block, |_| 1_000_000).map(|_| ()),
                 expected
             );
         }
@@ -5317,7 +5274,7 @@ mod tests {
 
         let mut utxo = make_utxo();
         assert_eq!(
-            utxo.connect_block(&make_block(3), super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo.connect_block(&make_block(3), |_| prev_mtp),
             Err(super::ConnectError::Script(
                 crate::script::ScriptError::EvalFalse
             ))
@@ -5326,7 +5283,7 @@ mod tests {
         let mut utxo = make_utxo();
         let before = utxo.clone();
         assert_eq!(
-            utxo.connect_block(&make_block(4), super::ScriptCheck::Verify, |_| prev_mtp),
+            utxo.connect_block(&make_block(4), |_| prev_mtp),
             Err(super::ConnectError::SigOpsTooMany)
         );
         assert_eq!(utxo, before);
@@ -5404,9 +5361,7 @@ mod tests {
             coinbase(),
             vec![spend(out_true, Vec::new())],
         );
-        utxo.clone()
-            .connect_block(&valid, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo.clone().connect_block(&valid, |_| prev_mtp).unwrap();
 
         let bad = build_checked_block(
             regtest,
@@ -5418,7 +5373,7 @@ mod tests {
         );
         let mut after_bad = utxo.clone();
         assert_eq!(
-            after_bad.connect_block(&bad, super::ScriptCheck::Verify, |_| prev_mtp),
+            after_bad.connect_block(&bad, |_| prev_mtp),
             Err(super::ConnectError::Script(
                 crate::script::ScriptError::EvalFalse
             ))
@@ -5473,18 +5428,10 @@ mod tests {
         };
 
         utxo_below(bip65_height - 1)
-            .connect_block(
-                &block_at(bip65_height - 1),
-                super::ScriptCheck::Verify,
-                |_| prev_mtp,
-            )
+            .connect_block(&block_at(bip65_height - 1), |_| prev_mtp)
             .unwrap();
         assert_eq!(
-            utxo_below(bip65_height).connect_block(
-                &block_at(bip65_height),
-                super::ScriptCheck::Verify,
-                |_| prev_mtp
-            ),
+            utxo_below(bip65_height).connect_block(&block_at(bip65_height), |_| prev_mtp),
             Err(super::ConnectError::Script(
                 crate::script::ScriptError::UnsatisfiedLockTime
             ))
@@ -5509,8 +5456,7 @@ mod tests {
         );
         let b1 = build_checked_block(regtest, 1, genesis.hash(), genesis.time, cb1, Vec::new());
         let h1 = b1.header().hash();
-        utxo.connect_block(&b1, super::ScriptCheck::Verify, |_| genesis.time)
-            .unwrap();
+        utxo.connect_block(&b1, |_| genesis.time).unwrap();
         let snap_1 = utxo.clone();
 
         let cb2 = coinbase_tx(
@@ -5524,8 +5470,7 @@ mod tests {
         );
         let b2 = build_checked_block(regtest, 2, h1, genesis.time + 1, cb2, Vec::new());
         let h2 = b2.header().hash();
-        utxo.connect_block(&b2, super::ScriptCheck::Verify, |_| genesis.time + 1)
-            .unwrap();
+        utxo.connect_block(&b2, |_| genesis.time + 1).unwrap();
 
         assert_eq!(utxo.height(), 2);
         assert_eq!(utxo.best_block(), h2);
@@ -5617,9 +5562,7 @@ mod tests {
         );
 
         let mut first = utxo_at(regtest, 1, genesis.hash(), seed_coins.clone());
-        first
-            .connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        first.connect_block(&block, |_| prev_mtp).unwrap();
         let super::CoinBackend::NurseryOnly { undo, .. } = &first.backend else {
             panic!("expected NurseryOnly");
         };
@@ -5628,9 +5571,7 @@ mod tests {
         assert!(undo.spent.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for _ in 0..8 {
             let mut other = utxo_at(regtest, 1, genesis.hash(), seed_coins.clone());
-            other
-                .connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp)
-                .unwrap();
+            other.connect_block(&block, |_| prev_mtp).unwrap();
             assert_eq!(other, first);
         }
     }
@@ -5718,8 +5659,7 @@ mod tests {
         let cb1_txid = cb1.txid();
         let b1 = build_checked_block(regtest, 1, genesis.hash(), genesis.time, cb1, Vec::new());
         let h1 = b1.header().hash();
-        utxo.connect_block(&b1, super::ScriptCheck::Verify, |_| genesis.time)
-            .unwrap();
+        utxo.connect_block(&b1, |_| genesis.time).unwrap();
         assert_eq!(utxo.next_out_num(), 3);
         let cb1_v0 = key(crate::transaction::OutPoint {
             txid: cb1_txid,
@@ -5766,8 +5706,7 @@ mod tests {
         let cb2_txid = cb2.txid();
         let b2 = build_checked_block(regtest, 2, h1, genesis.time + 1, cb2, Vec::new());
         let h2 = b2.header().hash();
-        utxo.connect_block(&b2, super::ScriptCheck::Verify, |_| genesis.time + 1)
-            .unwrap();
+        utxo.connect_block(&b2, |_| genesis.time + 1).unwrap();
         assert_eq!(utxo.next_out_num(), 5);
         let cb2_v0 = key(crate::transaction::OutPoint {
             txid: cb2_txid,
@@ -5800,8 +5739,7 @@ mod tests {
             );
             let block = build_checked_block(regtest, height, prev_hash, prev_mtp, cb, Vec::new());
             prev_hash = block.header().hash();
-            utxo.connect_block(&block, super::ScriptCheck::Verify, |_| prev_mtp)
-                .unwrap();
+            utxo.connect_block(&block, |_| prev_mtp).unwrap();
             prev_mtp += 1;
         }
         assert_eq!(utxo.next_out_num(), 104);
@@ -5890,8 +5828,7 @@ mod tests {
         let cb102_txid = cb102.txid();
         let b102 = build_checked_block(regtest, 102, prev_hash, prev_mtp, cb102, vec![tx1, tx2]);
         let h102 = b102.header().hash();
-        utxo.connect_block(&b102, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo.connect_block(&b102, |_| prev_mtp).unwrap();
 
         assert_eq!(utxo.next_out_num(), 111);
         assert_eq!(
@@ -6025,8 +5962,7 @@ mod tests {
         let b102_alt =
             build_checked_block(regtest, 102, prev_hash, prev_mtp, cb102_alt, vec![reorg_tx]);
         let h102_alt = b102_alt.header().hash();
-        utxo.connect_block(&b102_alt, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
+        utxo.connect_block(&b102_alt, |_| prev_mtp).unwrap();
 
         assert_eq!(utxo.next_out_num(), 106);
         assert_eq!(
@@ -6129,8 +6065,7 @@ mod tests {
         utxo.next_out_num = 100_000;
         let before = utxo.clone();
 
-        utxo.connect_block(&checked_91842, super::ScriptCheck::Verify, |_| mtp_91841)
-            .unwrap();
+        utxo.connect_block(&checked_91842, |_| mtp_91841).unwrap();
         assert_eq!(utxo.next_out_num(), 100_001);
         assert_eq!(
             utxo.coin_out_num(cb_key),
@@ -6233,8 +6168,7 @@ mod tests {
         });
         let b1 = build_checked_block(regtest, 1, genesis.hash(), genesis.time, cb1, Vec::new());
         let h1 = b1.header().hash();
-        utxo.connect_block(&b1, super::ScriptCheck::Verify, |_| genesis.time)
-            .unwrap();
+        utxo.connect_block(&b1, |_| genesis.time).unwrap();
         assert_eq!(
             utxo.coin_out_num(cb1_key),
             Some(crate::utxo_forest::OutNum::new(crate::utxo_forest::OUT_NUM_MAX).unwrap())
@@ -6253,7 +6187,7 @@ mod tests {
         );
         let b2 = build_checked_block(regtest, 2, h1, genesis.time + 1, cb2, Vec::new());
         assert_eq!(
-            utxo.connect_block(&b2, super::ScriptCheck::Verify, |_| genesis.time + 1),
+            utxo.connect_block(&b2, |_| genesis.time + 1),
             Err(super::ConnectError::OutNumOverflow)
         );
         assert_eq!(utxo, before_overflow);
@@ -6290,8 +6224,7 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            utxo_unspendable
-                .connect_block(&b_unspendable, super::ScriptCheck::Verify, |_| genesis.time),
+            utxo_unspendable.connect_block(&b_unspendable, |_| genesis.time),
             Err(super::ConnectError::OutNumOverflow)
         );
         assert_eq!(utxo_unspendable, before_unspendable);
@@ -6353,306 +6286,10 @@ mod tests {
             vec![regular_tx],
         );
         assert_eq!(
-            utxo_regular.connect_block(&b_regular, super::ScriptCheck::Verify, |_| genesis.time),
+            utxo_regular.connect_block(&b_regular, |_| genesis.time),
             Err(super::ConnectError::OutNumOverflow)
         );
         assert_eq!(utxo_regular, before_regular);
-    }
-
-    #[test]
-    fn connect_block_skip_scripts_skips_only_script_checks() {
-        let regtest = crate::chainparams::Network::Regtest;
-        let genesis = regtest.genesis();
-        let prev_mtp = genesis.time;
-        let secret = secp256k1::SecretKey::from_secret_bytes([2; 32]).unwrap();
-        let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
-        let mut pay_to_key = vec![u8::try_from(public_key.len()).unwrap()];
-        pay_to_key.extend_from_slice(&public_key);
-        pay_to_key.push(0xac);
-        let mut signature =
-            secp256k1::ecdsa::sign(secp256k1::Message::from_digest([9; 32]), &secret)
-                .serialize_der()
-                .to_vec();
-        signature.push(0x01);
-        let mut bad_script_sig = vec![u8::try_from(signature.len()).unwrap()];
-        bad_script_sig.extend_from_slice(&signature);
-
-        let out_key = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa1; 32]),
-            vout: 0,
-        };
-        let out_immature = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa2; 32]),
-            vout: 0,
-        };
-        let out_missing = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa3; 32]),
-            vout: 0,
-        };
-        let base_utxo = utxo_at(
-            regtest,
-            1,
-            genesis.hash(),
-            vec![
-                (out_key, coin(1_000, pay_to_key, 1, false)),
-                (out_immature, coin(1_000, vec![0x51], 1, true)),
-            ],
-        );
-
-        let coinbase_at = |value| {
-            coinbase_tx(
-                regtest,
-                2,
-                1,
-                vec![crate::transaction::TxOut {
-                    value,
-                    script_pubkey: vec![0x51],
-                }],
-            )
-        };
-        let spend = |previous_output, script_sig, sequence, value| {
-            crate::transaction::Transaction::new(
-                2,
-                vec![crate::transaction::TxIn {
-                    previous_output,
-                    script_sig,
-                    sequence,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value,
-                    script_pubkey: vec![0x51],
-                }],
-                0,
-            )
-            .unwrap()
-        };
-
-        let ok_block = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_000),
-            Vec::new(),
-        );
-        let verified = base_utxo
-            .clone()
-            .connect_block(&ok_block, super::ScriptCheck::Verify, |_| prev_mtp)
-            .unwrap();
-        assert_eq!(verified.script_check(), super::ScriptCheck::Verify);
-
-        let bad_sig_block = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_000),
-            vec![spend(out_key, bad_script_sig.clone(), u32::MAX, 1_000)],
-        );
-        assert_eq!(
-            base_utxo
-                .clone()
-                .connect_block(&bad_sig_block, super::ScriptCheck::Verify, |_| prev_mtp),
-            Err(super::ConnectError::Script(
-                crate::script::ScriptError::EvalFalse
-            ))
-        );
-        let skipped = base_utxo
-            .clone()
-            .connect_block(&bad_sig_block, super::ScriptCheck::Skip, |_| prev_mtp)
-            .unwrap();
-        assert_eq!(skipped.script_check(), super::ScriptCheck::Skip);
-
-        let missing_inputs = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_000),
-            vec![spend(out_missing, bad_script_sig.clone(), u32::MAX, 1_000)],
-        );
-        assert_eq!(
-            base_utxo
-                .clone()
-                .connect_block(&missing_inputs, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::MissingInputs)
-        );
-
-        let premature = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_000),
-            vec![spend(out_immature, Vec::new(), u32::MAX, 1_000)],
-        );
-        assert_eq!(
-            base_utxo
-                .clone()
-                .connect_block(&premature, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::PrematureCoinbaseSpend)
-        );
-
-        let below_outputs = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_000),
-            vec![spend(out_key, bad_script_sig.clone(), u32::MAX, 1_001)],
-        );
-        assert_eq!(
-            base_utxo
-                .clone()
-                .connect_block(&below_outputs, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::InputsBelowOutputs)
-        );
-
-        let non_final_seq = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_000),
-            vec![spend(out_key, bad_script_sig.clone(), 2, 1_000)],
-        );
-        assert_eq!(
-            base_utxo
-                .clone()
-                .connect_block(&non_final_seq, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::NonFinalSequence)
-        );
-
-        let over_subsidy = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            coinbase_at(5_000_000_001),
-            vec![spend(out_key, bad_script_sig, u32::MAX, 1_000)],
-        );
-        assert_eq!(
-            base_utxo
-                .clone()
-                .connect_block(&over_subsidy, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::CoinbaseAmount)
-        );
-
-        let mainnet = crate::chainparams::Network::Mainnet;
-        let mainnet_genesis = mainnet.genesis();
-        let dup_coinbase = coinbase_tx(
-            mainnet,
-            2,
-            1,
-            vec![crate::transaction::TxOut {
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51],
-            }],
-        );
-        let dup_utxo = utxo_at(
-            mainnet,
-            1,
-            mainnet_genesis.hash(),
-            vec![(
-                crate::transaction::OutPoint {
-                    txid: dup_coinbase.txid(),
-                    vout: 0,
-                },
-                coin(1_000, vec![0x51], 1, true),
-            )],
-        );
-        let dup_block = build_checked_block(
-            mainnet,
-            2,
-            mainnet_genesis.hash(),
-            prev_mtp,
-            dup_coinbase,
-            Vec::new(),
-        );
-        assert_eq!(
-            dup_utxo
-                .clone()
-                .connect_block(&dup_block, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::DuplicateTxId)
-        );
-
-        let out_p2sh = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa4; 32]),
-            vout: 0,
-        };
-        let out_p2wpkh = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa5; 32]),
-            vout: 0,
-        };
-        let out_p2wsh = crate::transaction::OutPoint {
-            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xa6; 32]),
-            vout: 0,
-        };
-        let sigops_utxo = utxo_at(
-            regtest,
-            1,
-            genesis.hash(),
-            vec![
-                (out_p2sh, coin(100, p2sh_script(), 1, false)),
-                (out_p2wpkh, coin(100, p2wpkh_script(), 1, false)),
-                (out_p2wsh, coin(100, p2wsh_script(), 1, false)),
-            ],
-        );
-        let mut tx_legacy_script = vec![0xae; 999];
-        tx_legacy_script.extend(std::iter::repeat_n(0xac, 17));
-        let sigops_tx = crate::transaction::Transaction::new(
-            1,
-            vec![
-                crate::transaction::TxIn {
-                    previous_output: out_p2sh,
-                    script_sig: vec![0x02, 0x51, 0xae],
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                },
-                crate::transaction::TxIn {
-                    previous_output: out_p2wpkh,
-                    script_sig: Vec::new(),
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                },
-                crate::transaction::TxIn {
-                    previous_output: out_p2wsh,
-                    script_sig: Vec::new(),
-                    sequence: u32::MAX,
-                    witness: witness_from(&[&[0xac; 4]]),
-                },
-            ],
-            vec![crate::transaction::TxOut {
-                value: 300,
-                script_pubkey: tx_legacy_script,
-            }],
-            0,
-        )
-        .unwrap();
-        let sigops_coinbase = coinbase_tx(
-            regtest,
-            2,
-            1,
-            vec![crate::transaction::TxOut {
-                value: 0,
-                script_pubkey: vec![0xac],
-            }],
-        );
-        let sigops_block = build_checked_block(
-            regtest,
-            2,
-            genesis.hash(),
-            prev_mtp,
-            sigops_coinbase,
-            vec![sigops_tx],
-        );
-        assert_eq!(
-            sigops_utxo
-                .clone()
-                .connect_block(&sigops_block, super::ScriptCheck::Skip, |_| prev_mtp),
-            Err(super::ConnectError::SigOpsTooMany)
-        );
     }
 
     #[test]
@@ -6889,7 +6526,7 @@ mod tests {
 
         let mut single_valid = base_utxo.clone();
         let expected_connected = single_valid
-            .connect_block(&valid_block, super::ScriptCheck::Verify, |_| prev_mtp)
+            .connect_block(&valid_block, |_| prev_mtp)
             .unwrap();
         let expected_undo = single_valid.encode_tip_undo();
 
@@ -6901,12 +6538,7 @@ mod tests {
 
             let mut utxo_bad = base_utxo.clone();
             assert_eq!(
-                utxo_bad.connect_block_with_pool(
-                    &two_bad_txs_block,
-                    super::ScriptCheck::Verify,
-                    |_| prev_mtp,
-                    &mut pool,
-                ),
+                utxo_bad.connect_block_with_pool(&two_bad_txs_block, |_| prev_mtp, &mut pool,),
                 Err(super::ConnectError::Script(
                     crate::script::ScriptError::EvalFalse
                 )),
@@ -6915,12 +6547,7 @@ mod tests {
             assert_eq!(utxo_bad, base_utxo);
 
             assert_eq!(
-                utxo_bad.connect_block_with_pool(
-                    &two_bad_reversed_block,
-                    super::ScriptCheck::Verify,
-                    |_| prev_mtp,
-                    &mut pool,
-                ),
+                utxo_bad.connect_block_with_pool(&two_bad_reversed_block, |_| prev_mtp, &mut pool,),
                 Err(super::ConnectError::Script(
                     crate::script::ScriptError::OpReturn
                 )),
@@ -6929,12 +6556,7 @@ mod tests {
             assert_eq!(utxo_bad, base_utxo);
 
             assert_eq!(
-                utxo_bad.connect_block_with_pool(
-                    &two_bad_same_tx_block,
-                    super::ScriptCheck::Verify,
-                    |_| prev_mtp,
-                    &mut pool,
-                ),
+                utxo_bad.connect_block_with_pool(&two_bad_same_tx_block, |_| prev_mtp, &mut pool,),
                 Err(super::ConnectError::Script(
                     crate::script::ScriptError::EvalFalse
                 )),
@@ -6943,12 +6565,8 @@ mod tests {
             assert_eq!(utxo_bad, base_utxo);
 
             assert_eq!(
-                utxo_bad.connect_block_with_pool(
-                    &bad_script_then_missing,
-                    super::ScriptCheck::Verify,
-                    |_| prev_mtp,
-                    &mut pool,
-                ),
+                utxo_bad
+                    .connect_block_with_pool(&bad_script_then_missing, |_| prev_mtp, &mut pool,),
                 Err(super::ConnectError::MissingInputs),
                 "threads={threads}"
             );
@@ -6957,7 +6575,6 @@ mod tests {
             assert_eq!(
                 utxo_bad.connect_block_with_pool(
                     &bad_script_and_coinbase_over,
-                    super::ScriptCheck::Verify,
                     |_| prev_mtp,
                     &mut pool,
                 ),
@@ -6967,12 +6584,7 @@ mod tests {
             assert_eq!(utxo_bad, base_utxo);
 
             let connected = utxo_bad
-                .connect_block_with_pool(
-                    &valid_block,
-                    super::ScriptCheck::Verify,
-                    |_| prev_mtp,
-                    &mut pool,
-                )
+                .connect_block_with_pool(&valid_block, |_| prev_mtp, &mut pool)
                 .unwrap();
             assert_eq!(connected, expected_connected);
             assert_eq!(utxo_bad, single_valid);
@@ -7011,8 +6623,7 @@ mod tests {
         assert_eq!(stats_genesis.bogosize(), 0);
         assert_eq!(stats_genesis.total_amount(), 0);
 
-        utxo.connect_block(&b1, super::ScriptCheck::Verify, |_| genesis.time)
-            .unwrap();
+        utxo.connect_block(&b1, |_| genesis.time).unwrap();
         let undo_1 = utxo.encode_tip_undo();
         let decoded_1 = super::decode_block_disconnect(&b1, &undo_1).unwrap();
         assert_eq!(decoded_1.block_hash, b1.position().hash());
@@ -7131,7 +6742,7 @@ mod tests {
         );
         let stats_before_102 = utxo_spend.stats(None).unwrap();
         utxo_spend
-            .connect_block(&b102, super::ScriptCheck::Verify, |_| genesis.time + 100)
+            .connect_block(&b102, |_| genesis.time + 100)
             .unwrap();
         let undo_102 = utxo_spend.encode_tip_undo();
         let decoded_102 = super::decode_block_disconnect(&b102, &undo_102).unwrap();
@@ -7150,7 +6761,7 @@ mod tests {
             vec![(seed_op, coin(3_000_000_000, vec![0x51], 1, false))],
         );
         utxo_regular_spend
-            .connect_block(&b102, super::ScriptCheck::Verify, |_| genesis.time + 100)
+            .connect_block(&b102, |_| genesis.time + 100)
             .unwrap();
         let undo_reg = utxo_regular_spend.encode_tip_undo();
         let decoded_reg = super::decode_block_disconnect(&b102, &undo_reg).unwrap();
@@ -7285,7 +6896,6 @@ mod tests {
             .connect_block_with_storage(
                 Some(&forest_storage),
                 &b102,
-                super::ScriptCheck::Verify,
                 super::Bip30Check::SkipPostBip34,
                 |_| genesis.time + 100,
                 &mut script_pool,
@@ -7424,10 +7034,8 @@ mod tests {
                 Vec::new(),
             );
             prev_hash = block.header().hash();
-            utxo.connect_block(&block, super::ScriptCheck::Verify, |h| {
-                genesis.time + (h as u32)
-            })
-            .unwrap();
+            utxo.connect_block(&block, |h| genesis.time + (h as u32))
+                .unwrap();
         }
 
         let bitset_101 = utxo.spent_bitset().unwrap().clone();
@@ -7501,10 +7109,8 @@ mod tests {
             cb102,
             vec![tx_a, tx_b],
         );
-        utxo.connect_block(&b102, super::ScriptCheck::Verify, |h| {
-            genesis.time + (h as u32)
-        })
-        .unwrap();
+        utxo.connect_block(&b102, |h| genesis.time + (h as u32))
+            .unwrap();
         let after_first_connect = utxo.spent_bitset().unwrap().clone();
         assert_eq!(after_first_connect.len(), 107);
         assert!(after_first_connect.is_spent(0));
@@ -7521,10 +7127,8 @@ mod tests {
         });
         assert_eq!(utxo.spent_bitset().unwrap(), &bitset_101);
 
-        utxo.connect_block(&b102, super::ScriptCheck::Verify, |h| {
-            genesis.time + (h as u32)
-        })
-        .unwrap();
+        utxo.connect_block(&b102, |h| genesis.time + (h as u32))
+            .unwrap();
         assert_eq!(utxo.spent_bitset().unwrap(), &after_first_connect);
     }
 
@@ -7748,7 +7352,6 @@ mod tests {
                 .connect_block_with_storage(
                     Some(&storage_with_reg),
                     &b2_regtest,
-                    super::ScriptCheck::Skip,
                     super::Bip30Check::SkipPostBip34,
                     |_| prev_mtp,
                     &mut script_pool,
@@ -7781,7 +7384,6 @@ mod tests {
                 .connect_block_with_storage(
                     Some(&storage_with_reg),
                     &b2_dup_reg_in_nursery,
-                    super::ScriptCheck::Skip,
                     super::Bip30Check::SkipPostBip34,
                     |_| prev_mtp,
                     &mut script_pool,
@@ -7853,7 +7455,6 @@ mod tests {
                 .connect_block_with_storage(
                     Some(&storage_at_bip34),
                     &b_at_bip34,
-                    super::ScriptCheck::Skip,
                     super::Bip30Check::Enforce,
                     |_| mainnet.genesis().time,
                     &mut script_pool,
@@ -7893,7 +7494,6 @@ mod tests {
             .connect_block_with_storage(
                 Some(&storage),
                 &b_after_bip34,
-                super::ScriptCheck::Skip,
                 super::Bip30Check::SkipPostBip34,
                 |_| mainnet.genesis().time,
                 &mut script_pool,
@@ -7906,7 +7506,6 @@ mod tests {
             .connect_block_with_storage(
                 Some(&storage),
                 &b2_regtest,
-                super::ScriptCheck::Skip,
                 super::Bip30Check::SkipPostBip34,
                 |_| prev_mtp,
                 &mut script_pool,
@@ -7976,7 +7575,6 @@ mod tests {
                 .connect_block_with_storage(
                     Some(&mainnet_storage),
                     &b2_mainnet,
-                    super::ScriptCheck::Skip,
                     super::Bip30Check::Enforce,
                     |_| mainnet_genesis.time,
                     &mut script_pool,
@@ -8049,7 +7647,6 @@ mod tests {
                     .connect_block_with_storage(
                         None,
                         &block,
-                        super::ScriptCheck::Skip,
                         super::Bip30Check::Enforce,
                         |_| genesis.time,
                         &mut script_pool,
@@ -8059,7 +7656,6 @@ mod tests {
                     .connect_block_with_storage(
                         Some(&storage),
                         &block,
-                        super::ScriptCheck::Skip,
                         super::Bip30Check::Enforce,
                         |_| genesis.time,
                         &mut script_pool,

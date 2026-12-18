@@ -189,7 +189,6 @@ pub struct Section {
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
     pub rpc_cookie: Option<Spanned<String>>,
-    pub assumevalid: Option<Spanned<crate::chainparams::AssumeValid>>,
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
@@ -236,7 +235,6 @@ pub enum ConfigErrorKind {
     },
     TooManyPeers(&'static str),
     MissingRegtestPeer,
-    InvalidAssumeValid(String),
     InvalidNurseryBytes(String),
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
@@ -307,11 +305,6 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::MissingRegtestPeer => write!(
                 f,
                 "regtest has no DNS seeds and requires at least one target in 'peer' or 'connect'"
-            ),
-            ConfigErrorKind::InvalidAssumeValid(value) => write!(
-                f,
-                "invalid value '{}' for 'assumevalid' (expected 64-hex block hash or 0)",
-                value.escape_debug()
             ),
             ConfigErrorKind::InvalidNurseryBytes(value) => write!(
                 f,
@@ -560,7 +553,6 @@ impl Config {
                 .rpc_cookie
                 .clone()
                 .or_else(|| self.global.rpc_cookie.clone()),
-            assumevalid: specific.assumevalid.or(self.global.assumevalid),
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
@@ -893,12 +885,6 @@ fn apply_key(
             let text = expect_path("rpc-cookie", value)?;
             set_once(&mut section.rpc_cookie, "rpc-cookie", text, line)
         }
-        "assumevalid" => {
-            let text = expect_string_or_integer("assumevalid", value)?;
-            let assume_valid = crate::chainparams::AssumeValid::parse(&text)
-                .ok_or(ConfigErrorKind::InvalidAssumeValid(text))?;
-            set_once(&mut section.assumevalid, "assumevalid", assume_valid, line)
-        }
         "v1" => {
             let flag = expect_bool("v1", value)?;
             set_once(&mut section.v1, "v1", flag, line)
@@ -970,7 +956,6 @@ pub(crate) mod fuzz {
             metrics,
             rpc,
             rpc_cookie,
-            assumevalid,
             v1,
             script_threads,
             asmap,
@@ -999,9 +984,6 @@ pub(crate) mod fuzz {
         if let Some(rpc_cookie) = rpc_cookie {
             assert!(rpc_cookie.line.get() <= line_count);
             assert_path(&rpc_cookie.value);
-        }
-        if let Some(assumevalid) = assumevalid {
-            assert!(assumevalid.line.get() <= line_count);
         }
         if let Some(v1) = v1 {
             assert!(v1.line.get() <= line_count);
@@ -1059,10 +1041,6 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.rpc_cookie.as_ref().map(|entry| &entry.value),
             right.rpc_cookie.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.assumevalid.as_ref().map(|entry| &entry.value),
-            right.assumevalid.as_ref().map(|entry| &entry.value)
         );
         assert_eq!(
             left.v1.map(|entry| entry.value),
@@ -1168,7 +1146,6 @@ pub(crate) mod fuzz {
             metrics,
             rpc,
             rpc_cookie,
-            assumevalid,
             v1,
             script_threads,
             asmap,
@@ -1211,16 +1188,6 @@ pub(crate) mod fuzz {
         if let Some(rpc_cookie) = rpc_cookie {
             out.push_str("rpc-cookie = ");
             push_escaped_string(out, &rpc_cookie.value);
-            out.push('\n');
-        }
-        if let Some(assumevalid) = assumevalid {
-            out.push_str("assumevalid = ");
-            match assumevalid.value.hash() {
-                Some(hash) => {
-                    push_escaped_string(out, &crate::chain::hash_display(hash).to_string())
-                }
-                None => out.push('0'),
-            }
             out.push('\n');
         }
         if let Some(v1) = *v1 {
@@ -1323,10 +1290,6 @@ pub(crate) mod fuzz {
                             .rpc_cookie
                             .clone()
                             .or_else(|| config.global.rpc_cookie.clone())
-                    );
-                    assert_eq!(
-                        resolved.assumevalid,
-                        specific.assumevalid.or(config.global.assumevalid)
                     );
                     assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
                     assert_eq!(
@@ -1449,7 +1412,6 @@ nursery-bytes = 67_108_864
 metrics = \"127.0.0.1:9090\"
 rpc = 8332
 rpc-cookie = '/run/elo/.cookie'
-assumevalid = 0
 v1 = true
 script-threads = 4
 asmap = \"/etc/elo/asmap.dat\"
@@ -1467,7 +1429,6 @@ no-asmap = true
 [signet]
 nursery-bytes = 33_554_432
 rpc-cookie = \"/run/elo/signet.cookie\"
-assumevalid = \"0000000000000000000000000000000000000000000000000000000000000001\"
 rpc = \"127.0.0.1:38332\"
 
 [regtest]
@@ -1495,7 +1456,7 @@ script-threads = 2
             main.metrics,
             Some(Spanned::new(
                 std::net::SocketAddr::from(([127, 0, 0, 1], 9091)),
-                16
+                15
             ))
         );
         assert_eq!(
@@ -1509,76 +1470,59 @@ script-threads = 2
             main.rpc_cookie,
             Some(Spanned::new("/run/elo/.cookie".to_owned(), 9))
         );
-        assert_eq!(
-            main.assumevalid,
-            Some(Spanned::new(
-                crate::chainparams::AssumeValid::disabled(),
-                10
-            ))
-        );
-        assert_eq!(main.v1, Some(Spanned::new(false, 17)));
+        assert_eq!(main.v1, Some(Spanned::new(false, 16)));
         assert_eq!(
             main.script_threads,
             Some(Spanned::new(
                 crate::script_pool::ScriptThreads::new(4).unwrap(),
-                12
+                11
             ))
         );
         assert_eq!(
             main.asmap,
             Some(Spanned::new(
                 AsmapConfig::File("/etc/elo/asmap.dat".to_owned()),
-                13
+                12
             ))
         );
 
         let t4 = config.for_network(Network::Testnet4);
         assert_eq!(
             t4.datadir,
-            Some(Spanned::new("/var/lib/elo-t4".to_owned(), 20))
+            Some(Spanned::new("/var/lib/elo-t4".to_owned(), 19))
         );
-        assert_eq!(t4.blockfilterindex, Some(Spanned::new(false, 21)));
-        assert_eq!(t4.txindex, Some(Spanned::new(false, 22)));
-        assert_eq!(t4.v1, Some(Spanned::new(true, 11)));
-        assert_eq!(t4.asmap, Some(Spanned::new(AsmapConfig::Disabled, 23)));
+        assert_eq!(t4.blockfilterindex, Some(Spanned::new(false, 20)));
+        assert_eq!(t4.txindex, Some(Spanned::new(false, 21)));
+        assert_eq!(t4.v1, Some(Spanned::new(true, 10)));
+        assert_eq!(t4.asmap, Some(Spanned::new(AsmapConfig::Disabled, 22)));
 
         let signet = config.for_network(Network::Signet);
         assert_eq!(
             signet.nursery_bytes,
             Some(Spanned::new(
                 std::num::NonZeroUsize::new(33_554_432).unwrap(),
-                26
+                25
             ))
         );
         assert_eq!(
             signet.rpc_cookie,
-            Some(Spanned::new("/run/elo/signet.cookie".to_owned(), 27))
-        );
-        assert_eq!(
-            signet.assumevalid,
-            Some(Spanned::new(
-                crate::chainparams::AssumeValid::parse(
-                    "0000000000000000000000000000000000000000000000000000000000000001"
-                )
-                .unwrap(),
-                28
-            ))
+            Some(Spanned::new("/run/elo/signet.cookie".to_owned(), 26))
         );
         assert_eq!(
             signet.rpc,
             Some(Spanned::new(
                 std::net::SocketAddr::from(([127, 0, 0, 1], 38332)),
-                29
+                27
             ))
         );
 
         let regtest = config.for_network(Network::Regtest);
-        assert_eq!(regtest.asmap, Some(Spanned::new(AsmapConfig::Embedded, 32)));
+        assert_eq!(regtest.asmap, Some(Spanned::new(AsmapConfig::Embedded, 30)));
         assert_eq!(
             regtest.script_threads,
             Some(Spanned::new(
                 crate::script_pool::ScriptThreads::new(2).unwrap(),
-                33
+                31
             ))
         );
     }
@@ -1691,7 +1635,7 @@ script-threads = 2
             "# comment\rv1 = true\n",
             "v1 = true # bad\x00\n",
             "[main\x1b]\n",
-            "assumevalid = 9223372036854775808\n",
+            "rpc = 9223372036854775808\n",
             "[main\n",
             "[main] extra\n",
             "datadir = \"unclosed\n",
@@ -1746,13 +1690,6 @@ script-threads = 2
             parse("metrics = false\n").unwrap_err().kind,
             ConfigErrorKind::InvalidType {
                 key: "metrics",
-                expected: "string or integer",
-            }
-        );
-        assert_eq!(
-            parse("assumevalid = true\n").unwrap_err().kind,
-            ConfigErrorKind::InvalidType {
-                key: "assumevalid",
                 expected: "string or integer",
             }
         );
@@ -2106,10 +2043,6 @@ connect = [ # comment after open
                 }
             ),
             "/etc/elo/elo.toml:3: invalid address 'bad' for 'rpc' (expected <port> or <ip>:<port>)"
-        );
-        assert_eq!(
-            render(4, ConfigErrorKind::InvalidAssumeValid("xyz".to_owned())),
-            "/etc/elo/elo.toml:4: invalid value 'xyz' for 'assumevalid' (expected 64-hex block hash or 0)"
         );
         assert_eq!(
             render(5, ConfigErrorKind::InvalidNurseryBytes("0".to_owned())),

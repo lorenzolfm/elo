@@ -7,9 +7,16 @@ slow-timeout = { period = "35s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'kind(test) and test(/sigkill/)'
-slow-timeout = { period = "75s", terminate-after = 1 }
 test-group = "crash-recovery"
 priority = -10
+
+[[profile.default.overrides]]
+filter = 'kind(test) and binary(bitcoind)'
+slow-timeout = { period = "120s", terminate-after = 1 }
+
+[[profile.default.overrides]]
+filter = 'kind(lib) and test(/^sim::tests::heilman_eclipse_/)'
+slow-timeout = { period = "120s", terminate-after = 1 }
 
 [[profile.default.overrides]]
 filter = 'kind(lib) and test(/posix/)'

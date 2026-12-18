@@ -1777,7 +1777,7 @@ fn witness_v0_sigops(script: &[u8], witness: &CheckedWitness) -> usize {
     sigops
 }
 
-fn last_push_data(mut script: &[u8]) -> Option<&[u8]> {
+pub(crate) fn last_push_data(mut script: &[u8]) -> Option<&[u8]> {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
     let mut last: &[u8] = &[];
     while !script.is_empty() {
@@ -1790,6 +1790,10 @@ fn last_push_data(mut script: &[u8]) -> Option<&[u8]> {
         last = data;
     }
     Some(last)
+}
+
+pub(crate) fn accurate_sigop_count(script: &[u8]) -> usize {
+    script_sigop_count(script, SigOpMode::Accurate)
 }
 
 fn script_sigop_count(mut script: &[u8], mode: SigOpMode) -> usize {
