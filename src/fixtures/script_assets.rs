@@ -8,11 +8,13 @@ const EVAL_ALL: crate::script::EvalFlags = crate::script::EvalFlags {
 const FLAGS_ALL: crate::script::ScriptFlags = crate::script::ScriptFlags {
     redeem: crate::script::Redeem::P2shWitnessAndTaproot,
     eval: EVAL_ALL,
+    policy: crate::script::PolicyFlags::NONE,
 };
 
 const FLAGS_PRE_TAPROOT: crate::script::ScriptFlags = crate::script::ScriptFlags {
     redeem: crate::script::Redeem::P2shAndWitness,
     eval: EVAL_ALL,
+    policy: crate::script::PolicyFlags::NONE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -816,6 +816,7 @@ pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::scri
             checklocktimeverify: height >= network.bip65_height(),
             checksequenceverify: height >= network.csv_height(),
         },
+        policy: crate::script::PolicyFlags::NONE,
     }
 }
 
@@ -925,6 +926,7 @@ mod tests {
                 checklocktimeverify: true,
                 checksequenceverify: true,
             },
+            policy: crate::script::PolicyFlags::NONE,
         };
         let none = crate::script::EvalFlags {
             dersig: false,
