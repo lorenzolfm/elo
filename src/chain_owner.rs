@@ -342,11 +342,9 @@ pub struct ChainOwner {
 impl ChainOwner {
     pub fn spawn_with_config(
         network: crate::chainparams::Network,
-        assume_valid: crate::chainparams::AssumeValid,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
-        let mut inner =
-            crate::chain::ChainInner::new_with_config(network, assume_valid, script_pool);
+        let mut inner = crate::chain::ChainInner::new_with_config(network, script_pool);
         let initial = inner.snapshot();
         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
         inner.attach_snapshot_sender(snapshot_tx);
@@ -376,7 +374,6 @@ impl ChainOwner {
         network: crate::chainparams::Network,
         dir: std::path::PathBuf,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainError> {
@@ -384,7 +381,6 @@ impl ChainOwner {
             network,
             dir,
             clock,
-            assume_valid,
             nursery_bytes_budget,
             script_pool,
             |_| Ok::<(), std::convert::Infallible>(()),
@@ -401,7 +397,6 @@ impl ChainOwner {
         network: crate::chainparams::Network,
         dir: std::path::PathBuf,
         clock: u64,
-        assume_valid: crate::chainparams::AssumeValid,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
         mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
@@ -419,7 +414,6 @@ impl ChainOwner {
                             Box::new(storage),
                             clock,
                             crate::pow::chain_work_min(network),
-                            assume_valid,
                             nursery_bytes_budget,
                             script_pool,
                             &mut on_migration,
@@ -1344,7 +1338,6 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 dir.clone(),
                 clock,
-                crate::chainparams::Network::Regtest.default_assume_valid(),
                 RESPONSIVENESS_NURSERY_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
@@ -1489,7 +1482,6 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 dir.clone(),
                 clock,
-                crate::chainparams::Network::Regtest.default_assume_valid(),
                 RESPONSIVENESS_NURSERY_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
@@ -1640,7 +1632,6 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 dir.clone(),
                 clock,
-                crate::chainparams::Network::Regtest.default_assume_valid(),
                 std::num::NonZeroUsize::new(64 * 1024).unwrap(),
                 crate::script_pool::ScriptPool::single_thread(),
             )
@@ -1919,7 +1910,6 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 dir.clone(),
                 clock,
-                crate::chainparams::Network::Regtest.default_assume_valid(),
                 RESPONSIVENESS_NURSERY_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
@@ -1987,7 +1977,6 @@ mod tests {
     fn snapshot_metrics_cover_the_whole_download_window() {
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             crate::chainparams::Network::Regtest,
-            crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2016,7 +2005,6 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, mut handle) = super::ChainOwner::spawn_with_config(
             network,
-            network.default_assume_valid(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2068,7 +2056,6 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             network,
-            crate::chainparams::AssumeValid::disabled(),
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2107,7 +2094,6 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 dir.clone(),
                 clock,
-                crate::chainparams::Network::Regtest.default_assume_valid(),
                 std::num::NonZeroUsize::new(64 * 1024).unwrap(),
                 crate::script_pool::ScriptPool::single_thread(),
             )

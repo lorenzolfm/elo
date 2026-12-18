@@ -684,15 +684,15 @@ fn cancel_and_drain(shared: &SharedPool) {
 
 #[cfg(test)]
 mod tests {
-    const ALL_FLAGS: crate::script::ScriptFlags = crate::script::ScriptFlags {
-        redeem: crate::script::Redeem::P2shWitnessAndTaproot,
-        eval: crate::script::EvalFlags {
+    const ALL_FLAGS: crate::script::ScriptFlags = crate::script::ScriptFlags::consensus(
+        crate::script::Redeem::P2shWitnessAndTaproot,
+        crate::script::EvalFlags {
             dersig: true,
             nulldummy: true,
             checklocktimeverify: true,
             checksequenceverify: true,
         },
-    };
+    );
 
     fn spendable_output(value: i64, script_pubkey: Vec<u8>) -> crate::transaction::SpendableOutput {
         crate::transaction::SpendableOutput::new(
@@ -974,6 +974,59 @@ mod tests {
             Some((0, crate::script::ScriptError::EvalFalse))
         );
         assert_eq!(stop_at.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pool_runs_one_transaction_with_standard_flags_and_reports_its_policy_error() {
+        let inputs_count: u32 = 40;
+        let nonstandard_index: u32 = 25;
+        let minimal_push = vec![0x55];
+        let nonminimal_push = vec![crate::script::OP_PUSHDATA1, 0x01, 0x05];
+        let script_pubkey = vec![0x75, crate::script::OP_1];
+        let build = |nonstandard: Option<u32>| {
+            let inputs = (0..inputs_count)
+                .map(|vout| {
+                    let script_sig = if Some(vout) == nonstandard {
+                        nonminimal_push.clone()
+                    } else {
+                        minimal_push.clone()
+                    };
+                    (3, vout, script_sig)
+                })
+                .collect();
+            let transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> =
+                std::sync::Arc::from(vec![checked_tx(inputs, 0)]);
+            transactions
+        };
+        let outputs: Vec<crate::transaction::SpendableOutput> = (0..inputs_count)
+            .map(|_| spendable_output(100, script_pubkey.clone()))
+            .collect();
+        let run =
+            |pool: &mut super::ScriptPool,
+             transactions: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
+             flags: crate::script::ScriptFlags| {
+                let mut batch = pool.begin(std::sync::Arc::clone(transactions), flags);
+                let mut iter = outputs.iter();
+                let resolved = transactions[0].resolve_inputs(|_| iter.next()).unwrap();
+                batch.enqueue(0, resolved, |output| output);
+                batch.finish()
+            };
+        let standard = build(None);
+        let nonstandard = build(Some(nonstandard_index));
+        for threads in [1usize, 4] {
+            let mut pool =
+                super::ScriptPool::new(super::ScriptThreads::new(threads).unwrap()).unwrap();
+            assert_eq!(pool.threads_count(), threads);
+            let standard_flags = crate::script::ScriptFlags::STANDARD;
+            assert_eq!(run(&mut pool, &standard, standard_flags), Ok(()));
+            assert_eq!(run(&mut pool, &nonstandard, ALL_FLAGS), Ok(()));
+            assert_eq!(
+                run(&mut pool, &nonstandard, standard_flags),
+                Err(crate::script::ScriptError::MinimalData),
+                "{threads}"
+            );
+            assert_eq!(run(&mut pool, &standard, ALL_FLAGS), Ok(()));
+        }
     }
 
     #[test]

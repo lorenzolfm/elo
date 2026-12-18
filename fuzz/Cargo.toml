@@ -158,4 +158,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cluster_linearize"
+path = "fuzz_targets/cluster_linearize.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

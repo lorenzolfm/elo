@@ -1098,7 +1098,6 @@ pub(crate) struct Progress {
     utxo: crate::utxo::UtxoSummary,
     forest: crate::utxo::UtxoForestMetrics,
     blocks_connected: u64,
-    blocks_scripts_skipped: u64,
     blocks_in_flight: usize,
     peer_stall: Option<TrackedStall>,
 }
@@ -1126,10 +1125,8 @@ impl Progress {
         let utxo = snapshot.utxo();
         let forest = snapshot.forest();
         let blocks_connected = snapshot.blocks_connected();
-        let blocks_scripts_skipped = snapshot.blocks_scripts_skipped();
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
-        assert!(blocks_scripts_skipped <= blocks_connected);
         assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
         assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
         if utxo.height() == 0 {
@@ -1142,7 +1139,6 @@ impl Progress {
             utxo,
             forest,
             blocks_connected,
-            blocks_scripts_skipped,
             blocks_in_flight,
             peer_stall,
         }
@@ -1175,10 +1171,8 @@ impl Progress {
         let utxo = chain.utxo_summary();
         let forest = chain.forest_metrics();
         let blocks_connected = chain.blocks_connected();
-        let blocks_scripts_skipped = chain.blocks_scripts_skipped();
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
-        assert!(blocks_scripts_skipped <= blocks_connected);
         assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
         assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
         if utxo.height() == 0 {
@@ -1191,7 +1185,6 @@ impl Progress {
             utxo,
             forest,
             blocks_connected,
-            blocks_scripts_skipped,
             blocks_in_flight,
             peer_stall,
         }
@@ -1219,10 +1212,6 @@ impl Progress {
 
     pub(crate) fn blocks_connected(self) -> u64 {
         self.blocks_connected
-    }
-
-    pub(crate) fn blocks_scripts_skipped(self) -> u64 {
-        self.blocks_scripts_skipped
     }
 
     pub(crate) fn blocks_in_flight(self) -> usize {
@@ -7517,7 +7506,6 @@ mod tests {
                 )),
                 crate::fixtures::CLOCK,
                 work_min,
-                crate::chainparams::Network::Regtest.default_assume_valid(),
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();

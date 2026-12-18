@@ -385,7 +385,7 @@ const O_DIRECT: i32 = 0o40000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const O_DIRECT: i32 = 0o200000;
 
-const IO_CHUNK_SECTORS_MAX: usize = 64;
+pub(crate) const IO_CHUNK_SECTORS_MAX: usize = 64;
 const IO_CHUNK_SECTORS_MAX_U64: u64 = IO_CHUNK_SECTORS_MAX as u64;
 const READ_EINTR_RETRIES_MAX: usize = 1024;
 const _: () = {

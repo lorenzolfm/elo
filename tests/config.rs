@@ -111,7 +111,7 @@ fn config_cross_option_error_reports_path_line_and_omits_usage() {
 fn config_error_escapes_control_characters_in_values() {
     let dir = temp_dir("escape");
     let path = dir.join("elo.toml");
-    for key in ["rpc", "metrics", "assumevalid"] {
+    for key in ["rpc", "metrics"] {
         let text = format!(
             r#"[signet]
 {key} = "bad\nline\r\u001b[0m"

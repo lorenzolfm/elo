@@ -19,7 +19,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "60996631bf6bf5bc0a0682c4db743ce7ca2b01ffffffff0140420f0000000000",
             "1976a914660d4ef3a743e3e696ad990364e555c271ad504b88ac00000000",
         ),
-        "DERSIG",
+        "DERSIG,LOW_S,STRICTENC",
     ),
     (
         &[(
@@ -41,7 +41,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "60996631bf6bf5bc0a0682c4db743ce7ca2bab01ffffffff0140420f00000000",
             "001976a914660d4ef3a743e3e696ad990364e555c271ad504b88ac00000000",
         ),
-        "DERSIG",
+        "DERSIG,LOW_S,STRICTENC",
     ),
     (
         &[(
@@ -63,7 +63,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "eb60996631bf6bf5bc0a0682c4db743ce7ca2b01ffffffff0140420f00000000",
             "001976a914660d4ef3a743e3e696ad990364e555c271ad504b88ac00000000",
         ),
-        "DERSIG,NULLDUMMY",
+        "DERSIG,LOW_S,STRICTENC,NULLDUMMY",
     ),
     (
         &[(
@@ -85,7 +85,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "60996631bf6bf5bc0a0682c4db743ce7ca2b01ffffffff0140420f0000000000",
             "1976a914660d4ef3a743e3e696ad990364e555c271ad504b88ac00000000",
         ),
-        "DERSIG,NULLDUMMY",
+        "DERSIG,LOW_S,STRICTENC,NULLDUMMY",
     ),
     (
         &[(
@@ -107,7 +107,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "60996631bf6bf5bc0a0682c4db743ce7ca2b01ffffffff0140420f0000000000",
             "1976a914660d4ef3a743e3e696ad990364e555c271ad504b88ac00000000",
         ),
-        "DERSIG,NULLDUMMY",
+        "DERSIG,LOW_S,STRICTENC,NULLDUMMY",
     ),
     (
         &[(
@@ -122,7 +122,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "50a82f2cc9dd9bea10a6c5cd0c093006020101020101017cacffffffff010000",
             "000000000000016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE",
     ),
     (
         &[(
@@ -141,7 +141,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0000001976a9149a7b0f3b80c6baaeedce0a0842553800f832ba1f88ac000000",
             "00",
         ),
-        "",
+        "LOW_S,STRICTENC",
     ),
     (
         &[(
@@ -180,7 +180,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "dd99bdae8eff7a1f75a2c35f1f944109e3fe5e22ffffffff0100000000000000",
             "00015100000000",
         ),
-        "",
+        "CLEANSTACK,CONST_SCRIPTCODE",
     ),
     (
         &[
@@ -212,7 +212,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "94c4fa4c1c439affffffff01f0da5200000000001976a914857ccd42dded6df3",
             "2949d4646dfa10a92458cfaa88ac00000000",
         ),
-        "DERSIG",
+        "DERSIG,LOW_S,STRICTENC",
     ),
     (
         &[
@@ -238,7 +238,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "c25adb51b61339d2b05315791e21bbe80ea470a49db0135720983c905aace0ff",
             "ffffff010000000000000000015100000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[
@@ -297,7 +297,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "644c07691942e0c056752008a173c89f60ab2a88ac2ebfacffffffff01000000",
             "0000000000015100000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[(
@@ -314,7 +314,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "8e72093466766fdc265ead8db64517b0c542275b70fffbacffffffff01004007",
             "5af0750700015100000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[(
@@ -331,7 +331,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "6e84e37536cb9525703cfd8f43afdb414988987a92f6acffffffff020040075a",
             "f075070001510000000000000000015100000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[
@@ -397,7 +397,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "a802200ac8d1f40fb026674fe5a5edd3dea715c27baa9baca51ed45ea750ac9d",
             "c0a55e81ffffffff010100000000000000015100000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[
@@ -440,7 +440,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "d500c81188ace0fd1c00000000001976a91443c52850606c872403c0601e69fa",
             "34b26f62db4a88ac00000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[(
@@ -488,7 +488,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "226a8ebde53058e453aeffffffff0180380100000000001976a914c9b99cddf8",
             "47d10685a4fabaa0baf505f7c3dfab88ac00000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[(
@@ -514,7 +514,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "000000232103611f9a45c18f28f06f19076ad571c344c82ce8fcfe34464cf808",
             "5217a2d294a6ac00000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -531,7 +531,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "232102c2410f8891ae918cab4ffc4bb4a3b0881be67c7a1e7faa8b5acf9ab893",
             "2ec30cac00000000",
         ),
-        "",
+        "STRICTENC,NULLFAIL",
     ),
     (
         &[(
@@ -588,7 +588,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "232103905380c7013e36e6e19d305311c1b81fce6581f5ee1c86ef0627c68c93",
             "62fc9fac00000000",
         ),
-        "",
+        "STRICTENC",
     ),
     (
         &[(
@@ -609,7 +609,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "002321033bcaa0a602f0d44cc9d5637c6e515b0471db514c020883830b7cefd7",
             "3af04194ac00000000",
         ),
-        "",
+        "NULLFAIL",
     ),
     (
         &[(
@@ -630,7 +630,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "00002321037c615d761e71d38903609bf4f46847266edc2fb37532047d747ba4",
             "7eaae5ffe1ac00000000",
         ),
-        "",
+        "NULLFAIL",
     ),
     (
         &[(
@@ -649,7 +649,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "92d89b1b0548513a134e345c5442e86e8617a501ffffffff0100000000000000",
             "00016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -668,7 +668,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "800debcf08ec20a094a0aaf085f63ecb37a17201ffffffff0100000000000000",
             "00016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -687,7 +687,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "edf628ae1045b7cb34421bc60b89f4cecae701ffffffff010000000000000000",
             "016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -709,7 +709,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "6522e59635d19cc4448547477396ce0ef17a58e7d74c3ef464292301ffffffff",
             "010000000000000000016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -728,7 +728,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "b975c90500b50c56e8a0cc52b0403f0425dd0100ffffffff0100000000000000",
             "00016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -747,7 +747,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "336e3a7f03503dacecabb247fc23f15c83510151ffffffff0100000000000000",
             "00016a00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE",
     ),
     (
         &[(
@@ -767,7 +767,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "21038479a0fa998cd35259a2ef0a7a5c68662c1474f88ccb6d08a7677bbec7f2",
             "2041ffffffff010000000000000000016a00000000",
         ),
-        "",
+        "SIGPUSHONLY,CONST_SCRIPTCODE,LOW_S,CLEANSTACK",
     ),
     (
         &[(
@@ -788,7 +788,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "2c1474f88ccb6d08a7677bbec7f22041ffffffff010000000000000000016a00",
             "000000",
         ),
-        "",
+        "SIGPUSHONLY,CONST_SCRIPTCODE,LOW_S,CLEANSTACK",
     ),
     (
         &[(
@@ -810,7 +810,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "264139141a2b0121038479a0fa998cd35259a2ef0a7a5c68662c1474f88ccb6d",
             "08a7677bbec7f22041ffffffff010000000000000000016a00000000",
         ),
-        "",
+        "SIGPUSHONLY,CONST_SCRIPTCODE,CLEANSTACK",
     ),
     (
         &[(
@@ -837,7 +837,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "8479a0fa998cd35259a2ef0a7a5c68662c1474f88ccb6d08a7677bbec7f22041",
             "ffffffff010000000000000000016a00000000",
         ),
-        "",
+        "SIGPUSHONLY,CONST_SCRIPTCODE,LOW_S,CLEANSTACK",
     ),
     (
         &[
@@ -873,7 +873,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "9ab35c7153aeffffffff01a08601000000000017a914d8dacdadb7462ae15cd9",
             "06f1878706d0da8660e68700000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[
@@ -910,7 +910,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "49bf1d820ed58d2112721b134e2a1a5303ffffffff01a0860100000000001976",
             "a9149bc0bbdd3024da4d0c38ed1aecf5c68dd1d3fa1288ac00000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -923,7 +923,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000000000000100000000000000000000000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -949,7 +949,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "000000000000000000000000000001000000000000000000ff64cd1d",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -1001,7 +1001,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000feffffff0100000000000000000000000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -1040,7 +1040,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000000000000100000000000000000000000000",
         ),
-        "",
+        "CLEANSTACK,MINIMALDATA",
     ),
     (
         &[(
@@ -1053,7 +1053,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "0000000000000000000251b1000000000100000000000000000001000000",
         ),
-        "",
+        "SIGPUSHONLY,CLEANSTACK",
     ),
     (
         &[(
@@ -1084,7 +1084,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0000001976a914f1b3ed2eda9a2ebe5a9374f692877cdf87c0f95b88ac000000",
             "00",
         ),
-        "DERSIG",
+        "DERSIG,LOW_S,STRICTENC",
     ),
     (
         &[(
@@ -1097,7 +1097,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0200000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000000000000100000000000000000000000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -1136,7 +1136,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0200000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000ffffbf7f0100000000000000000000000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -1396,7 +1396,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0200000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000000000000100000000000000000000000000",
         ),
-        "",
+        "MINIMALDATA,CLEANSTACK",
     ),
     (
         &[(
@@ -1461,7 +1461,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0200000001000100000000000000000000000000000000000000000000000000",
             "0000000000000000000251b2010000000100000000000000000000000000",
         ),
-        "",
+        "SIGPUSHONLY,CLEANSTACK",
     ),
     (
         &[(
@@ -1994,7 +1994,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "28b833282e055e03b8efef812103596d3451025c19dbbdeb932d6bf8bfb4ad49",
             "9b95b6f88db8899efac102e5fc710000000000",
         ),
-        "",
+        "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM",
     ),
     (
         &[(
@@ -2179,7 +2179,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000ffffffff01e803000000000000015100000000",
         ),
-        "",
+        "DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM",
     ),
     (
         &[
@@ -2222,7 +2222,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000ffffffff01e803000000000000015100000000",
         ),
-        "",
+        "MINIMALDATA,CLEANSTACK",
     ),
     (
         &[(
@@ -2238,7 +2238,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000ffffffff01e803000000000000015100000000",
         ),
-        "",
+        "CLEANSTACK",
     ),
     (
         &[(
@@ -2251,7 +2251,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000ffffffff01e803000000000000015100000000",
         ),
-        "",
+        "MINIMALDATA,CLEANSTACK",
     ),
     (
         &[(
@@ -2264,7 +2264,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "0100000001000100000000000000000000000000000000000000000000000000",
             "00000000000000000000ffffffff01e803000000000000015100000000",
         ),
-        "",
+        "MINIMALDATA,CLEANSTACK",
     ),
     (
         &[
@@ -2528,7 +2528,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "f95feb48f845d5bfc9882eb6aeefa1bc3790e39f59eaa46ff7f15ae626c53e01",
             "ffffffff0101000000000000000000000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -2550,7 +2550,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "c7f96454490edd6d891556dcc9022100baf95feb48f845d5bfc9882eb6aeefa1",
             "bc3790e39f59eaa46ff7f15ae626c53e0100000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[(
@@ -2575,7 +2575,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "149eba4115d4f128bcf45d77fb3ecdd34f594091340c0395960175ffffffff01",
             "01000000000000000000000000",
         ),
-        "",
+        "CONST_SCRIPTCODE,LOW_S",
     ),
     (
         &[(
@@ -2603,7 +2603,7 @@ pub(crate) static TX_VALID: [(&[crate::fixtures::Prevout], &str, &str); 119] = [
             "e1db90cf43022100e89f17f86abc5b149eba4115d4f128bcf45d77fb3ecdd34f",
             "594091340c039596017500000000",
         ),
-        "",
+        "LOW_S",
     ),
     (
         &[(
