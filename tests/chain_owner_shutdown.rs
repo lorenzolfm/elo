@@ -328,7 +328,6 @@ fn reopen_and_verify_datadir(datadir: &std::path::Path) -> usize {
             elo::chainparams::Network::Regtest,
             network_dir,
             now,
-            elo::chainparams::Network::Regtest.default_assume_valid(),
             std::num::NonZeroUsize::new(64 * 1024).unwrap(),
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),

@@ -5957,14 +5957,9 @@ mod tests {
                 crate::script_pool::ScriptThreads::new(1).unwrap(),
             )
             .unwrap();
-            let mut chain = crate::chain::Chain::open(
-                network,
-                dir.path(),
-                crate::fixtures::CLOCK,
-                crate::chainparams::AssumeValid::disabled(),
-                script_pool,
-            )
-            .unwrap();
+            let mut chain =
+                crate::chain::Chain::open(network, dir.path(), crate::fixtures::CLOCK, script_pool)
+                    .unwrap();
             let genesis = network.genesis();
             let blocks = mine_regtest_chain(genesis, 1, 1, 7);
             chain
@@ -9201,7 +9196,6 @@ mod tests {
                 network,
                 dir.path(),
                 crate::net::clock(),
-                crate::chainparams::AssumeValid::parse("0").unwrap(),
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();
