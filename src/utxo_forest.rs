@@ -5719,15 +5719,8 @@ impl Clone for ExternalCoinForest {
 }
 
 enum PreparedInputStorage {
-    SingleBlock {
-        root: crate::grid::BlockPointer,
-        entry_count: std::num::NonZeroU32,
-        min_key: crate::transaction::NonNullOutPoint,
-        max_key: crate::transaction::NonNullOutPoint,
-    },
-    Indexed {
-        index: TableIndex,
-    },
+    SingleBlock { root: crate::grid::BlockPointer },
+    Indexed { index: TableIndex },
 }
 
 struct PreparedInputTable {
@@ -5751,12 +5744,7 @@ fn prepare_input_table<G: GridReader>(
                 release_blocks.push(pointer.address);
             }
             Ok(PreparedInputTable {
-                storage: PreparedInputStorage::SingleBlock {
-                    root,
-                    entry_count: meta.entry_count,
-                    min_key: meta.min_key,
-                    max_key: meta.max_key,
-                },
+                storage: PreparedInputStorage::SingleBlock { root },
                 entry_count: u32_to_usize(meta.entry_count.get()),
                 min_key: meta.min_key,
                 max_key: meta.max_key,
@@ -5845,12 +5833,7 @@ impl<'a> StreamingTableReader<'a> {
             return Ok(());
         }
         match &self.table.storage {
-            PreparedInputStorage::SingleBlock {
-                root,
-                entry_count,
-                min_key,
-                max_key,
-            } => {
+            PreparedInputStorage::SingleBlock { root } => {
                 if self.single_loaded {
                     return Ok(());
                 }
@@ -5862,12 +5845,12 @@ impl<'a> StreamingTableReader<'a> {
                         ForestCorruptReason::TableDataBoundsMismatch,
                     ));
                 };
-                if entries.len() != u32_to_usize(entry_count.get()) {
+                if entries.len() != self.table.entry_count {
                     return Err(ForestError::Corrupt(
                         ForestCorruptReason::TableDataCountMismatch,
                     ));
                 }
-                if first.outpoint() != *min_key || last.outpoint() != *max_key {
+                if first.outpoint() != self.table.min_key || last.outpoint() != self.table.max_key {
                     return Err(ForestError::Corrupt(
                         ForestCorruptReason::TableDataBoundsMismatch,
                     ));
@@ -5966,9 +5949,7 @@ impl<'a> StreamingTableReader<'a> {
 
 fn init_table_data_block_buf(buf: &mut Vec<u8>) {
     buf.clear();
-    if buf.capacity() < crate::grid::BLOCK_PAYLOAD_MAX {
-        buf.reserve(crate::grid::BLOCK_PAYLOAD_MAX - buf.capacity());
-    }
+    buf.reserve(crate::grid::BLOCK_PAYLOAD_MAX);
     TABLE_DATA_MAGIC.encode(buf);
     GRID_FORMAT_VERSION.encode(buf);
     0u32.encode(buf);
@@ -7247,6 +7228,71 @@ pub(crate) mod fuzz {
         }
     }
 
+    fn external_compaction(
+        forest: &super::CoinForest<crate::grid::sim::SimStorage>,
+        file: crate::storage::FileId,
+        capacity: u64,
+        cfg: super::ForestConfig,
+        fail_at: Option<usize>,
+    ) -> Result<Option<(super::LevelManifest, super::CompactionReport)>, super::ForestError> {
+        if forest.needs_compaction().is_none() {
+            return Ok(None);
+        }
+        let mut storage = forest.grid().storage().reboot();
+        let checkpoint = crate::grid::GridCheckpoint {
+            block_count_max: capacity,
+            allocated_count: forest.grid().free_set().allocated_count(),
+            user_root: forest.grid().user_root(),
+            free_set_pointers: forest.grid().free_set_pointers().to_vec(),
+        };
+        let mut external = super::ExternalCoinForest::open(&storage, file, &checkpoint, cfg)?;
+        assert_eq!(*external.manifest, *forest.manifest());
+        if let Some(op_index) = fail_at {
+            storage.set_fail_at(op_index, std::io::ErrorKind::Other);
+            let failed = external.prepare_compact_step(&mut storage).is_err();
+            storage.clear_fail();
+            if failed {
+                assert_eq!(
+                    external.grid.free_set().allocated_count(),
+                    checkpoint.allocated_count
+                );
+                assert_eq!(external.grid.free_set().pending_release_count(), 0);
+                assert_eq!(*external.manifest, *forest.manifest());
+            } else {
+                external = super::ExternalCoinForest::open(&storage, file, &checkpoint, cfg)?;
+            }
+        }
+        let Some(prepared) = external.prepare_compact_step(&mut storage)? else {
+            return Ok(None);
+        };
+        let report = external.finish_compact_step(prepared);
+        Ok(Some(((*external.manifest).clone(), report)))
+    }
+
+    fn check_external_compaction(
+        forest: &super::CoinForest<crate::grid::sim::SimStorage>,
+        outcome: &Result<super::CompactionReport, super::ForestError>,
+        external: Result<
+            Option<(super::LevelManifest, super::CompactionReport)>,
+            super::ForestError,
+        >,
+    ) {
+        let no_space = super::ForestError::GridWrite(crate::grid::GridWriteError::NoSpace);
+        match (outcome, external) {
+            (Ok(report), Ok(Some((manifest, external_report)))) => {
+                assert_eq!(external_report, *report);
+                assert_eq!(manifest, *forest.manifest());
+            }
+            (Ok(report), Ok(None)) => assert!(!report.compacted),
+            (Err(error), Ok(Some((manifest, _)))) if *error == no_space => {
+                assert_eq!(manifest.table_count(), 0);
+            }
+            (Err(error), Ok(_)) => assert_ne!(*error, no_space),
+            (Ok(_), Err(error)) => panic!("external compaction failed alone: {error}"),
+            (Err(_), Err(error)) => assert_eq!(error, no_space),
+        }
+    }
+
     pub fn utxo_forest(data: &[u8]) {
         check_decoders(data);
 
@@ -7429,15 +7475,17 @@ pub(crate) mod fuzz {
                 }
                 5 => {
                     let inject_io = next_byte(&mut cursor).is_multiple_of(9);
-                    if inject_io {
-                        let fail_at = usize::from(next_byte(&mut cursor) % 8);
+                    let fail_at = inject_io.then(|| usize::from(next_byte(&mut cursor) % 8));
+                    let external = external_compaction(&forest, file, capacity, cfg, fail_at);
+                    if let Some(op_index) = fail_at {
                         forest
                             .grid()
                             .storage()
-                            .set_fail_at(fail_at, std::io::ErrorKind::Other);
+                            .set_fail_at(op_index, std::io::ErrorKind::Other);
                     }
                     let outcome = forest.compact_step();
                     forest.grid().storage().clear_fail();
+                    check_external_compaction(&forest, &outcome, external);
                     match outcome {
                         Ok(_) => {}
                         Err(super::ForestError::GridWrite(
@@ -11740,6 +11788,43 @@ mod tests {
             super::plan_source_split(&split_entries, &dest_metas, 500, 3),
             (3, 3, 411)
         );
+        let source_key_sets: [&[usize]; 4] = [&[0, 2, 4], &[1], &[0, 1, 3], &[1, 3, 5, 6]];
+        for key_set in source_key_sets {
+            let source_entries: Vec<_> = key_set
+                .iter()
+                .map(|&index| super::TableEntry::new(ops[index], super::TableValue::Tombstone))
+                .collect();
+            let mut split_grid = crate::grid::Grid::open(
+                crate::grid::sim::SimStorage::new(),
+                crate::storage::FileId::UtxoGrid,
+                64,
+            )
+            .unwrap();
+            let source_table = super::Table::build(source_entries.clone()).unwrap();
+            let source_meta =
+                super::write_table_meta_to_grid(&mut split_grid, 0, &source_table).unwrap();
+            let prepared = super::prepare_input_table(&split_grid, &source_meta).unwrap();
+            for dest_tables_max in 1..=4usize {
+                for bytes_max in 1..=500u64 {
+                    assert_eq!(
+                        super::plan_source_split_streaming(
+                            &split_grid,
+                            &prepared,
+                            &dest_metas,
+                            bytes_max,
+                            dest_tables_max,
+                        )
+                        .unwrap(),
+                        super::plan_source_split(
+                            &source_entries,
+                            &dest_metas,
+                            bytes_max,
+                            dest_tables_max,
+                        )
+                    );
+                }
+            }
+        }
 
         let cfg_exact = super::ForestConfig {
             nursery_bytes_budget: 256,
@@ -13748,6 +13833,147 @@ mod tests {
         fail_storage.clear_fail();
         let ok_report = fail_forest.finish_compact_step(completed.unwrap());
         assert!(ok_report.compacted);
+    }
+
+    #[test]
+    fn split_compaction_keeps_tombstones_that_hide_coins_in_deeper_levels() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let mut ops: Vec<_> = (0..16u64)
+            .map(|tag| make_outpoint(700_000 + tag, 0))
+            .collect();
+        ops.sort();
+        let coin_at = |index: usize| {
+            let coin = make_coin(1_000, vec![0x51; 20], 1, false, index as u64);
+            super::TableEntry::new(ops[index], super::TableValue::Coin(coin))
+        };
+        let tombstone_at =
+            |index: usize| super::TableEntry::new(ops[index], super::TableValue::Tombstone);
+
+        for (deep_index, expected_left_entries) in [(0usize, 6u32), (6, 6), (13, 4)] {
+            let mut storage = crate::grid::sim::SimStorage::new();
+            let tables = [
+                (1usize, [0, 6, 10, 14].map(tombstone_at).to_vec()),
+                (2, [2, 4].map(coin_at).to_vec()),
+                (2, [7, 8].map(coin_at).to_vec()),
+                (2, [11, 12].map(coin_at).to_vec()),
+                (3, vec![coin_at(deep_index)]),
+            ];
+            let left_bytes: usize = [&tables[1].1, &tables[2].1]
+                .into_iter()
+                .flatten()
+                .map(super::encoded_table_entry_size)
+                .sum::<usize>()
+                + 2 * super::TABLE_ENTRY_ENCODED_SIZE_MIN;
+            let cfg = super::ForestConfig {
+                nursery_bytes_budget: 4_096,
+                flush_bytes_max: 4_096,
+                compaction_bytes_max: left_bytes as u64,
+                target_table_bytes: 4_096,
+                l0_tables_max: 1,
+                l1_bytes_max: 100,
+                level_size_multiplier: 1_000,
+            };
+            let mut forest = super::ExternalCoinForest::new_empty(file, 256, cfg).unwrap();
+            let mut manifest = super::LevelManifest::empty();
+            for (level, entries) in tables {
+                let table = super::Table::build(entries).unwrap();
+                let id = manifest.next_table_id;
+                manifest.next_table_id += 1;
+                let meta = super::write_table_meta_to_grid(
+                    &mut forest.grid.as_writer(&mut storage),
+                    id,
+                    &table,
+                )
+                .unwrap();
+                std::sync::Arc::make_mut(&mut manifest.levels[level]).push(meta);
+            }
+            forest.manifest = std::sync::Arc::new(manifest);
+            let prepared_grid = forest.grid.prepare_checkpoint(&mut storage, None).unwrap();
+            forest.grid.finish_checkpoint(prepared_grid);
+
+            let prep = forest.prepare_compact_step(&mut storage).unwrap().unwrap();
+            let report = forest.finish_compact_step(prep);
+            assert_eq!((report.source_level, report.dest_level), (1, 2));
+            assert_eq!(report.input_tables, 3);
+            assert_eq!(report.output_tables, 1);
+            assert_eq!(forest.manifest.levels[1].len(), 1);
+            assert_eq!(forest.manifest.levels[1][0].entry_count.get(), 2);
+            assert_eq!(forest.manifest.levels[2].len(), 2);
+            assert_eq!(
+                forest.manifest.levels[2][0].entry_count.get(),
+                expected_left_entries
+            );
+            for hidden in [0usize, 6, 10, 14] {
+                assert_eq!(forest.get(&storage, ops[hidden]).unwrap(), None);
+            }
+            for live in [2usize, 4, 7, 8, 11, 12] {
+                assert!(forest.get(&storage, ops[live]).unwrap().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_compaction_rolls_back_when_a_late_block_is_corrupt() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 8 * 1024 * 1024,
+            flush_bytes_max: 8 * 1024 * 1024,
+            compaction_bytes_max: 32 * 1024 * 1024,
+            target_table_bytes: 128 * 1024,
+            l0_tables_max: 1,
+            l1_bytes_max: 16 * 1024 * 1024,
+            level_size_multiplier: 10,
+        };
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut forest = super::ExternalCoinForest::new_empty(file, 1024, cfg).unwrap();
+        for batch in 0..2u64 {
+            let created = (0..2_500u64)
+                .map(|i| {
+                    (
+                        make_outpoint(600_000 + batch * 10_000 + i, 0),
+                        make_coin(1_000, vec![0x51; 220], 1, false, i),
+                    )
+                })
+                .collect();
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let prep = forest
+                .prepare_flush_all(&mut storage, true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+        }
+        let super::TableMetaStorage::Indexed { index, .. } = &forest.manifest.levels[0][0].storage
+        else {
+            panic!("expected an indexed table");
+        };
+        assert!(index.chunks.len() > 2 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+        let last_block = index.chunks.last().unwrap().pointer.address;
+        let allocated_before = forest.grid.free_set().allocated_count();
+        let manifest_before = (*forest.manifest).clone();
+
+        storage.corrupt_block_bit(file, last_block, crate::grid::BLOCK_HEADER_SIZE, 0);
+        storage.trace_block_writes();
+        assert_eq!(
+            forest.prepare_compact_step(&mut storage).unwrap_err(),
+            super::ForestError::Grid(crate::grid::GridError::Corrupt(
+                crate::grid::GridCorruptReason::BlockChecksumMismatch
+            ))
+        );
+        assert!(!storage.block_writes().is_empty());
+        assert_eq!(forest.grid.free_set().allocated_count(), allocated_before);
+        assert_eq!(forest.grid.free_set().pending_release_count(), 0);
+        assert_eq!(*forest.manifest, manifest_before);
+
+        storage.corrupt_block_bit(file, last_block, crate::grid::BLOCK_HEADER_SIZE, 0);
+        let prep = forest.prepare_compact_step(&mut storage).unwrap().unwrap();
+        assert!(forest.finish_compact_step(prep).compacted);
+        let mut coins = 0usize;
+        forest.for_each_coin(&storage, |_, _| coins += 1).unwrap();
+        assert_eq!(coins, 5_000);
     }
 
     #[test]
