@@ -633,11 +633,9 @@ impl Default for TxData {
 struct Nonminimal {
     chunk_idx: usize,
     pivot: usize,
-    flags: u8,
+    move_pivot_down: bool,
+    second_stage: bool,
 }
-
-const MOVE_PIVOT_DOWN: u8 = 1;
-const SECOND_STAGE: u8 = 2;
 
 struct SpanningForestState<'a> {
     rng: Rng,
@@ -970,11 +968,12 @@ impl<'a> SpanningForestState<'a> {
         self.nonminimal_chunks.clear();
         for chunk_idx in self.chunk_idxs {
             let pivot = self.pick_random_tx(self.set_info[chunk_idx].transactions);
-            let flags = u8::from(self.rng.bit());
+            let move_pivot_down = self.rng.bit();
             self.push_nonminimal(Nonminimal {
                 chunk_idx,
                 pivot,
-                flags,
+                move_pivot_down,
+                second_stage: false,
             });
             let last = self.nonminimal_chunks.len() - 1;
             let j = self.rng.below(self.nonminimal_chunks.len());
@@ -984,17 +983,10 @@ impl<'a> SpanningForestState<'a> {
     }
 
     fn minimize_step(&mut self) -> bool {
-        let Some(Nonminimal {
-            chunk_idx,
-            pivot,
-            mut flags,
-        }) = self.nonminimal_chunks.pop_front()
-        else {
+        let Some(entry) = self.nonminimal_chunks.pop_front() else {
             return false;
         };
-        let chunk_info = self.set_info[chunk_idx];
-        let move_pivot_down = flags & MOVE_PIVOT_DOWN != 0;
-        let second_stage = flags & SECOND_STAGE != 0;
+        let chunk_info = self.set_info[entry.chunk_idx];
         let mut candidate = None;
         let mut seen = 0;
         let mut have_any = false;
@@ -1005,7 +997,7 @@ impl<'a> SpanningForestState<'a> {
                     continue;
                 }
                 have_any = true;
-                if move_pivot_down != dep_top.transactions.contains(pivot)
+                if entry.move_pivot_down != dep_top.transactions.contains(entry.pivot)
                     && self.rng.keep(&mut seen)
                 {
                     candidate = Some((tx_idx, child_idx));
@@ -1017,12 +1009,11 @@ impl<'a> SpanningForestState<'a> {
             return true;
         }
         let Some((parent_idx, child_idx)) = candidate else {
-            flags ^= MOVE_PIVOT_DOWN | SECOND_STAGE;
-            if !second_stage {
+            if !entry.second_stage {
                 self.push_nonminimal(Nonminimal {
-                    chunk_idx,
-                    pivot,
-                    flags,
+                    move_pivot_down: !entry.move_pivot_down,
+                    second_stage: true,
+                    ..entry
                 });
             }
             return true;
@@ -1033,44 +1024,38 @@ impl<'a> SpanningForestState<'a> {
             if let Some(merged_idx) = self.merge_chunks(child_chunk_idx, parent_chunk_idx) {
                 self.push_nonminimal(Nonminimal {
                     chunk_idx: merged_idx,
-                    pivot,
-                    flags,
+                    ..entry
                 });
             }
             self.cost.minimize_step_end(false);
         } else {
-            if move_pivot_down {
-                let parent_pivot =
-                    self.pick_random_tx(self.set_info[parent_chunk_idx].transactions);
-                let parent_flags = u8::from(self.rng.bit());
-                self.push_nonminimal(Nonminimal {
-                    chunk_idx: parent_chunk_idx,
-                    pivot: parent_pivot,
-                    flags: parent_flags,
-                });
-                self.push_nonminimal(Nonminimal {
-                    chunk_idx: child_chunk_idx,
-                    pivot,
-                    flags,
-                });
+            let (kept_idx, other_idx) = if entry.move_pivot_down {
+                (child_chunk_idx, parent_chunk_idx)
             } else {
-                let child_pivot = self.pick_random_tx(self.set_info[child_chunk_idx].transactions);
-                self.push_nonminimal(Nonminimal {
-                    chunk_idx: parent_chunk_idx,
-                    pivot,
-                    flags,
-                });
-                let child_flags = u8::from(self.rng.bit());
-                self.push_nonminimal(Nonminimal {
-                    chunk_idx: child_chunk_idx,
-                    pivot: child_pivot,
-                    flags: child_flags,
-                });
-            }
-            if self.rng.bit() {
-                let last = self.nonminimal_chunks.len() - 1;
-                self.nonminimal_chunks.swap(last - 1, last);
-            }
+                (parent_chunk_idx, child_chunk_idx)
+            };
+            let other = Nonminimal {
+                chunk_idx: other_idx,
+                pivot: self.pick_random_tx(self.set_info[other_idx].transactions),
+                move_pivot_down: self.rng.bit(),
+                second_stage: false,
+            };
+            let kept = Nonminimal {
+                chunk_idx: kept_idx,
+                ..entry
+            };
+            let (parent, child) = if entry.move_pivot_down {
+                (other, kept)
+            } else {
+                (kept, other)
+            };
+            let (first, second) = if self.rng.bit() {
+                (child, parent)
+            } else {
+                (parent, child)
+            };
+            self.push_nonminimal(first);
+            self.push_nonminimal(second);
             self.cost.minimize_step_end(true);
         }
         true
@@ -1279,18 +1264,17 @@ pub(crate) fn post_linearize(
             }
         }
         let mut cur_group = entries[SENTINEL].prev_group;
-        let mut done = 0;
-        while cur_group != SENTINEL && done < len {
-            let mut cur_tx = cur_group;
-            while cur_tx != NO_PREV_TX && done < len {
-                let slot = if rev { done } else { len - 1 - done };
-                linearization[slot] = cur_tx - 1;
-                done += 1;
-                cur_tx = entries[cur_tx].prev_tx;
+        let mut cur_tx = cur_group;
+        for done in 0..len {
+            let slot = if rev { done } else { len - 1 - done };
+            linearization[slot] = cur_tx.saturating_sub(1);
+            cur_tx = entries[cur_tx].prev_tx;
+            if cur_tx == NO_PREV_TX {
+                cur_group = entries[cur_group].prev_group;
+                cur_tx = cur_group;
             }
-            cur_group = entries[cur_group].prev_group;
         }
-        assert!(done == len);
+        assert!(cur_group == SENTINEL);
     }
     Ok(())
 }
@@ -2143,6 +2127,13 @@ mod tests {
             &[],
         );
         assert_eq!(none.linearization, [3, 0, 1, 2]);
+        let parent_first = graph(&[((2, 2), &[]), ((1, 1), &[0])]);
+        let result = super::linearize(&parent_first, u64::MAX, 1, support::index_order, &[]);
+        assert_eq!(result.linearization, [0, 1]);
+        assert_eq!(
+            super::chunk_linearization(&parent_first, &result.linearization),
+            [fee(2, 2), fee(1, 1)]
+        );
         let chunks = graph(&[((1, 1), &[]), ((3, 1), &[0]), ((2, 1), &[]), ((2, 1), &[])]);
         assert_eq!(
             super::linearize(&chunks, u64::MAX, 1, support::index_order, &[]).linearization,
@@ -2224,6 +2215,9 @@ mod tests {
             let mut budget = fixed.cost;
             while budget < full.cost {
                 let result = run(budget);
+                if !result.optimal {
+                    assert_eq!(run(result.cost), result);
+                }
                 assert!(!result.optimal || result == full);
                 assert!(result.cost >= budget);
                 assert!(result.cost <= super::cost_max(budget));
@@ -2367,9 +2361,21 @@ mod tests {
         }
         let result = super::linearize(&chain, u64::MAX, 11, support::index_order, &[]);
         assert!(result.optimal);
+        let in_order: Vec<usize> = (0..super::CLUSTER_COUNT_MAX).collect();
+        assert_eq!(result.linearization, in_order);
+        let mut post = result.linearization.clone();
+        assert_eq!(super::post_linearize(&chain, &mut post), Ok(()));
+        assert_eq!(post, in_order);
+        let mut flat = super::DepGraph::new();
+        for index in 0..super::CLUSTER_COUNT_MAX {
+            let fee = i64::try_from(index).unwrap();
+            flat.add_transaction(super::FeeFrac::new(fee, 1)).unwrap();
+        }
+        let mut ascending = in_order.clone();
+        assert_eq!(super::post_linearize(&flat, &mut ascending), Ok(()));
         assert_eq!(
-            result.linearization,
-            (0..super::CLUSTER_COUNT_MAX).collect::<Vec<_>>()
+            ascending,
+            in_order.iter().rev().copied().collect::<Vec<_>>()
         );
     }
 
