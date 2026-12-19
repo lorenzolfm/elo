@@ -1978,24 +1978,23 @@ impl PosixStorage {
                 _ => None,
             }
         };
-        let handle = match cached {
-            Some(handle) => handle,
-            None => {
-                let path = self.segment_path(kind, segment);
-                let opened = std::sync::Arc::new(open_existing_data_file(&path, file)?);
-                let mut cache = self.lock_cached_read_segments();
-                let slot = &mut cache[kind.index()];
-                match slot {
-                    Some(existing) if existing.segment == segment => {
-                        std::sync::Arc::clone(&existing.handle)
-                    }
-                    _ => {
-                        let inserted = slot.insert(CachedReadSegment {
-                            segment,
-                            handle: opened,
-                        });
-                        std::sync::Arc::clone(&inserted.handle)
-                    }
+        let handle = if let Some(handle) = cached {
+            handle
+        } else {
+            let path = self.segment_path(kind, segment);
+            let opened = std::sync::Arc::new(open_existing_data_file(&path, file)?);
+            let mut cache = self.lock_cached_read_segments();
+            let slot = &mut cache[kind.index()];
+            match slot {
+                Some(existing) if existing.segment == segment => {
+                    std::sync::Arc::clone(&existing.handle)
+                }
+                _ => {
+                    let inserted = slot.insert(CachedReadSegment {
+                        segment,
+                        handle: opened,
+                    });
+                    std::sync::Arc::clone(&inserted.handle)
                 }
             }
         };
@@ -5367,26 +5366,32 @@ fn write_superblock_copy_versioned(
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
     let start = copy_start_sector_versioned(format_version, copy_index);
-    match format_version.as_legacy() {
-        Some(legacy_version) => {
-            let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
-                LegacyFormatVersion::V3 => {
-                    encode_legacy_v3_superblock(network, copy_index, superblock)
-                }
-                LegacyFormatVersion::V4 => {
-                    encode_legacy_v4_superblock(network, copy_index, superblock)
-                }
-            };
-            storage.write_sectors(
-                FileId::Superblock,
-                start + 1,
-                &[tail, meta_tail, filter_meta_tail],
-            )?;
-            storage.write_sectors(FileId::Superblock, start, &[meta])?;
-        }
-        None => {
-            let [
-                meta,
+    if let Some(legacy_version) = format_version.as_legacy() {
+        let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
+            LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, copy_index, superblock),
+            LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, copy_index, superblock),
+        };
+        storage.write_sectors(
+            FileId::Superblock,
+            start + 1,
+            &[tail, meta_tail, filter_meta_tail],
+        )?;
+        storage.write_sectors(FileId::Superblock, start, &[meta])?;
+    } else {
+        let [
+            meta,
+            tail,
+            meta_tail,
+            filter_meta_tail,
+            txpos_meta_tail,
+            txpos_dir_tail,
+            txpos_data_tail,
+            txid_meta_tail,
+        ] = encode_superblock(network, copy_index, superblock);
+        storage.write_sectors(
+            FileId::Superblock,
+            start + 1,
+            &[
                 tail,
                 meta_tail,
                 filter_meta_tail,
@@ -5394,22 +5399,9 @@ fn write_superblock_copy_versioned(
                 txpos_dir_tail,
                 txpos_data_tail,
                 txid_meta_tail,
-            ] = encode_superblock(network, copy_index, superblock);
-            storage.write_sectors(
-                FileId::Superblock,
-                start + 1,
-                &[
-                    tail,
-                    meta_tail,
-                    filter_meta_tail,
-                    txpos_meta_tail,
-                    txpos_dir_tail,
-                    txpos_data_tail,
-                    txid_meta_tail,
-                ],
-            )?;
-            storage.write_sectors(FileId::Superblock, start, &[meta])?;
-        }
+            ],
+        )?;
+        storage.write_sectors(FileId::Superblock, start, &[meta])?;
     }
     storage.sync(FileId::Superblock)
 }
@@ -8012,12 +8004,11 @@ impl HeaderStore {
 
         let header_at = |height: usize| -> crate::block::BlockHeader {
             if height <= fork_height {
-                match kept_below_tip.get(height) {
-                    Some(header) => *header,
-                    None => {
-                        assert_eq!(height, kept_below_tip.len());
-                        *kept_tip
-                    }
+                if let Some(header) = kept_below_tip.get(height) {
+                    *header
+                } else {
+                    assert_eq!(height, kept_below_tip.len());
+                    *kept_tip
                 }
             } else {
                 appended[height - fork_height - 1]

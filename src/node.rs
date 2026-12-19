@@ -1,6 +1,6 @@
 pub const RECONNECT_WAIT_MIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+pub const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_mins(1);
 
 const MANAGER_TICK_ACTIVE: std::time::Duration = std::time::Duration::from_secs(1);
 

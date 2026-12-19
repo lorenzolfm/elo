@@ -1956,28 +1956,27 @@ impl ChainInner {
             crate::utxo_forest::ExternalCoinForest,
             crate::storage::OpenError,
         > {
-            match &utxo_checkpoint.grid {
-                Some(grid_checkpoint) => crate::utxo_forest::ExternalCoinForest::open(
+            if let Some(grid_checkpoint) = &utxo_checkpoint.grid {
+                crate::utxo_forest::ExternalCoinForest::open(
                     storage,
                     crate::storage::FileId::UtxoGrid,
                     grid_checkpoint,
                     forest_config,
                 )
-                .map_err(forest_open_error),
-                None => {
-                    assert_eq!(utxo_checkpoint.coins_count, 0);
-                    if stored_blocks != 0 {
-                        return Err(crate::storage::OpenError::Corrupt(
-                            crate::storage::CorruptReason::UtxoGrid,
-                        ));
-                    }
-                    crate::utxo_forest::ExternalCoinForest::new_empty(
-                        crate::storage::FileId::UtxoGrid,
-                        UTXO_GRID_BLOCKS_MAX,
-                        forest_config,
-                    )
-                    .map_err(forest_open_error)
+                .map_err(forest_open_error)
+            } else {
+                assert_eq!(utxo_checkpoint.coins_count, 0);
+                if stored_blocks != 0 {
+                    return Err(crate::storage::OpenError::Corrupt(
+                        crate::storage::CorruptReason::UtxoGrid,
+                    ));
                 }
+                crate::utxo_forest::ExternalCoinForest::new_empty(
+                    crate::storage::FileId::UtxoGrid,
+                    UTXO_GRID_BLOCKS_MAX,
+                    forest_config,
+                )
+                .map_err(forest_open_error)
             }
         };
 
@@ -3051,19 +3050,17 @@ impl ChainInner {
                     }
                     std::cmp::Ordering::Less => {
                         if fork_height == 0 {
-                            let prepared_reset =
-                                match (self.store.lock_if_persistent(), self.utxo.forest_mut()) {
-                                    (Some(mut store), Some(forest)) => {
-                                        forest.prepare_reset_empty(store.storage_mut()).map_err(
-                                            |error| ExtendError::Storage(error.to_storage_error()),
-                                        )?
-                                    }
-                                    _ => {
-                                        assert!(matches!(self.store, StoreState::Persistent(_)));
-                                        assert!(self.utxo.forest().is_some());
-                                        None
-                                    }
-                                };
+                            let prepared_reset = if let (Some(mut store), Some(forest)) =
+                                (self.store.lock_if_persistent(), self.utxo.forest_mut())
+                            {
+                                forest.prepare_reset_empty(store.storage_mut()).map_err(
+                                    |error| ExtendError::Storage(error.to_storage_error()),
+                                )?
+                            } else {
+                                assert!(matches!(self.store, StoreState::Persistent(_)));
+                                assert!(self.utxo.forest().is_some());
+                                None
+                            };
                             let new_utxo = crate::storage::UtxoCheckpoint {
                                 coins_count: 0,
                                 grid: prepared_reset
@@ -3126,23 +3123,23 @@ impl ChainInner {
                                     &step.decoded.overwritten,
                                 );
                             }
-                            let prepared_flush =
-                                match (self.store.lock_if_persistent(), self.utxo.forest_mut()) {
-                                    (Some(mut store), Some(forest)) => forest
-                                        .prepare_flush_with_nursery(
-                                            store.storage_mut(),
-                                            &temp_nursery,
-                                            true,
-                                        )
-                                        .map_err(|error| {
-                                            ExtendError::Storage(error.to_storage_error())
-                                        })?,
-                                    _ => {
-                                        assert!(matches!(self.store, StoreState::Persistent(_)));
-                                        assert!(self.utxo.forest().is_some());
-                                        None
-                                    }
-                                };
+                            let prepared_flush = if let (Some(mut store), Some(forest)) =
+                                (self.store.lock_if_persistent(), self.utxo.forest_mut())
+                            {
+                                forest
+                                    .prepare_flush_with_nursery(
+                                        store.storage_mut(),
+                                        &temp_nursery,
+                                        true,
+                                    )
+                                    .map_err(|error| {
+                                        ExtendError::Storage(error.to_storage_error())
+                                    })?
+                            } else {
+                                assert!(matches!(self.store, StoreState::Persistent(_)));
+                                assert!(self.utxo.forest().is_some());
+                                None
+                            };
                             let new_utxo = crate::storage::UtxoCheckpoint {
                                 coins_count: new_coins_count,
                                 grid: prepared_flush
@@ -3496,12 +3493,11 @@ impl ChainInner {
 
     fn work_at(&self, height: usize) -> crate::pow::Work {
         assert_eq!(self.below_tip_work.len(), self.below_tip.len());
-        let work = match self.below_tip_work.get(height) {
-            Some(&work) => work,
-            None => {
-                assert_eq!(height, self.below_tip.len());
-                self.work
-            }
+        let work = if let Some(&work) = self.below_tip_work.get(height) {
+            work
+        } else {
+            assert_eq!(height, self.below_tip.len());
+            self.work
         };
         assert!(work > crate::pow::Work::ZERO);
         assert!(work <= self.work);
@@ -3942,14 +3938,13 @@ impl ChainInner {
         }
         assert!(store.staged_blocks_height() > store.blocks_height());
         let prepared_blocks = store.prepare_staged_blocks_for_commit()?;
-        let prepared_forest = match self.utxo.forest_mut() {
-            Some(forest) => forest
+        let prepared_forest = if let Some(forest) = self.utxo.forest_mut() {
+            forest
                 .prepare_flush_all(store.storage_mut(), true)
-                .map_err(crate::utxo_forest::ForestError::to_storage_error)?,
-            None => {
-                assert!(self.utxo.forest().is_some());
-                None
-            }
+                .map_err(crate::utxo_forest::ForestError::to_storage_error)?
+        } else {
+            assert!(self.utxo.forest().is_some());
+            None
         };
         let utxo_checkpoint = crate::storage::UtxoCheckpoint {
             coins_count: self.utxo.coins_count(),
@@ -4611,12 +4606,11 @@ fn header_at<'a>(
     tip: &'a crate::block::BlockHeader,
     height: usize,
 ) -> &'a crate::block::BlockHeader {
-    match below_tip.get(height) {
-        Some(header) => header,
-        None => {
-            assert_eq!(height, below_tip.len());
-            tip
-        }
+    if let Some(header) = below_tip.get(height) {
+        header
+    } else {
+        assert_eq!(height, below_tip.len());
+        tip
     }
 }
 

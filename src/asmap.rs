@@ -260,7 +260,7 @@ fn decode_jump(bitpos: &mut usize, data: &[u8]) -> Option<u32> {
 
 fn match_length(pattern: u32) -> u8 {
     assert!((2..=511).contains(&pattern));
-    let [len, _, _, _] = (31 - pattern.leading_zeros()).to_le_bytes();
+    let [len, _, _, _] = pattern.ilog2().to_le_bytes();
     assert!((1..=MATCH_BITS_COMPLETE).contains(&len));
     len
 }

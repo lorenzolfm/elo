@@ -19,7 +19,7 @@ const BLOCK_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_s
 
 const _: () = assert!(!BLOCK_PROGRESS_INTERVAL.is_zero());
 
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
 
