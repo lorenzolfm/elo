@@ -28,8 +28,6 @@ pub const EXTRA_PEER_CHECK_INTERVAL_SECS: u64 = 45;
 
 pub const STALE_TIP_AGE_SECS: u64 = 3 * crate::pow::TARGET_SPACING_SECONDS;
 
-const SELECT_ATTEMPTS_MAX: usize = 16;
-
 const _: () = assert!(OUTBOUND_FULL_MAX == 8);
 const _: () = assert!(BLOCK_RELAY_ONLY_MAX == 2);
 const _: () = assert!(OUTBOUND_AUTOMATIC_MAX == 10);
@@ -46,7 +44,6 @@ const _: () = assert!(EXTRA_PEER_CHECK_INTERVAL_SECS == 45);
 const _: () = assert!(STALE_TIP_AGE_SECS == 1800);
 const _: () = assert!(EXTRA_PEER_CHECK_INTERVAL_SECS < STALE_CHECK_INTERVAL_SECS);
 const _: () = assert!(STALE_CHECK_INTERVAL_SECS <= STALE_TIP_AGE_SECS);
-const _: () = assert!(SELECT_ATTEMPTS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PeerRole {
@@ -718,15 +715,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         {
             return Some(selected.addr);
         }
-        for _ in 0..SELECT_ATTEMPTS_MAX {
-            let selected = self
-                .addrman
-                .select_reachable(self.proxy, true, now_secs, rng)?;
-            if self.is_feeler_candidate_eligible(selected.addr) {
-                return Some(selected.addr);
-            }
-        }
-        None
+        let selected =
+            self.addrman
+                .select_reachable_filtered(self.proxy, true, now_secs, rng, |addr| {
+                    self.is_feeler_candidate_eligible(addr)
+                })?;
+        Some(selected.addr)
     }
 
     pub fn peer(&self, peer: PeerId) -> Option<ConnectedPeer> {
@@ -1748,15 +1742,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         now_secs: u64,
         rng: &mut impl crate::addrman::AddrRng,
     ) -> Option<crate::net::NetSocketAddr> {
-        for _ in 0..SELECT_ATTEMPTS_MAX {
-            let selected = self
-                .addrman
-                .select_reachable(self.proxy, false, now_secs, rng)?;
-            if self.is_automatic_candidate_eligible(selected.addr) {
-                return Some(canonical_socket(selected.addr));
-            }
-        }
-        None
+        let selected =
+            self.addrman
+                .select_reachable_filtered(self.proxy, false, now_secs, rng, |addr| {
+                    self.is_automatic_candidate_eligible(addr)
+                })?;
+        Some(canonical_socket(selected.addr))
     }
 
     fn start_automatic_dial(
@@ -5276,5 +5267,77 @@ mod tests {
             &mut actions,
         );
         assert!(!connect_only.is_stale_tip());
+    }
+
+    #[test]
+    fn onlynet_inline_filtering_skips_empty_and_ineligible_candidates() {
+        let now = 50_000_000_u64;
+        let mut rng = TestRng::new(909);
+        let mut am = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::disabled(),
+        );
+        let src = std::net::IpAddr::V4(std::net::Ipv4Addr::new(70, 1, 1, 1));
+        for host in 1_u8..=32 {
+            am.add(v4(44, host, 1, 1, 8333), 1, now, src, 0, now, &mut rng);
+        }
+        assert!(am.len() >= 16);
+
+        let proxy_ipv6 = crate::net::ProxyConfig {
+            proxy: None,
+            onion: None,
+            onlynet: crate::net::AllowedNetworks {
+                ipv4: false,
+                ipv6: true,
+                onion: false,
+            },
+        };
+        let cfg = super::PeerManagerConfig::new(
+            super::PeerPolicy::default_automatic(),
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap()
+        .with_proxy(proxy_ipv6);
+        let mut mgr = super::PeerManager::new(cfg, am);
+        assert_eq!(mgr.reachable_addr_count(), 0);
+
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: now },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.select_feeler_addr(now, &mut rng), None);
+
+        let v6_addr =
+            crate::net::NetSocketAddr::from(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::new(0x2001, 0x4860, 0, 0, 0, 0, 0, 1),
+                8333,
+                0,
+                0,
+            )));
+        assert!(mgr.add_addr(
+            super::NewAddr {
+                addr: v6_addr,
+                services: 1,
+                last_seen_secs: now,
+                source: src.into(),
+                time_penalty_secs: 0,
+            },
+            now,
+            &mut rng,
+        ));
+        assert_eq!(mgr.reachable_addr_count(), 1);
+        mgr.discouraged.discourage(v6_addr.addr());
+
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Tick { now_secs: now + 1 },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+        assert_eq!(mgr.select_feeler_addr(now + 1, &mut rng), None);
     }
 }
