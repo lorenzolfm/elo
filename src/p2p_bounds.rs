@@ -127,40 +127,19 @@ impl PeerId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BoundViolation {
+pub(crate) enum MemoryBoundViolation {
     ReceiveBuffer { used: usize, requested: usize },
-    AddressesPerMessage { count: usize },
-    InventoryPerMessage { count: usize },
-    HeadersPerMessage { count: usize },
     GlobalMemory { used: usize, requested: usize },
 }
 
-impl std::fmt::Display for BoundViolation {
+impl std::fmt::Display for MemoryBoundViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BoundViolation::ReceiveBuffer { used, requested } => write!(
+            MemoryBoundViolation::ReceiveBuffer { used, requested } => write!(
                 f,
                 "receive buffer {used} + {requested} bytes exceeds {RECEIVE_BUFFER_BYTES_MAX}"
             ),
-            BoundViolation::AddressesPerMessage { count } => {
-                write!(
-                    f,
-                    "{count} addresses in one message exceeds {ADDR_COUNT_MAX}"
-                )
-            }
-            BoundViolation::InventoryPerMessage { count } => {
-                write!(
-                    f,
-                    "{count} inv entries in one message exceeds {INV_COUNT_MAX}"
-                )
-            }
-            BoundViolation::HeadersPerMessage { count } => {
-                write!(
-                    f,
-                    "{count} headers in one message exceeds {HEADERS_COUNT_MAX}"
-                )
-            }
-            BoundViolation::GlobalMemory { used, requested } => write!(
+            MemoryBoundViolation::GlobalMemory { used, requested } => write!(
                 f,
                 "global p2p memory {used} + {requested} bytes exceeds {GLOBAL_MEMORY_BYTES_MAX}"
             ),
@@ -168,7 +147,7 @@ impl std::fmt::Display for BoundViolation {
     }
 }
 
-impl std::error::Error for BoundViolation {}
+impl std::error::Error for MemoryBoundViolation {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegisterError {
@@ -192,7 +171,7 @@ impl std::error::Error for RegisterError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerBoundError {
     UnknownPeer(PeerId),
-    Cut(BoundViolation),
+    Cut(MemoryBoundViolation),
 }
 
 impl std::fmt::Display for PeerBoundError {
@@ -225,27 +204,61 @@ impl std::fmt::Display for ReleaseError {
 
 impl std::error::Error for ReleaseError {}
 
-pub(crate) const fn check_addr_count(count: usize) -> Result<(), BoundViolation> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessageBoundViolation {
+    Addresses { count: usize },
+    Inventory { count: usize },
+    Headers { count: usize },
+}
+
+impl std::fmt::Display for MessageBoundViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MessageBoundViolation::Addresses { count } => {
+                write!(
+                    f,
+                    "{count} addresses in one message exceeds {ADDR_COUNT_MAX}"
+                )
+            }
+            MessageBoundViolation::Inventory { count } => {
+                write!(
+                    f,
+                    "{count} inv entries in one message exceeds {INV_COUNT_MAX}"
+                )
+            }
+            MessageBoundViolation::Headers { count } => {
+                write!(
+                    f,
+                    "{count} headers in one message exceeds {HEADERS_COUNT_MAX}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for MessageBoundViolation {}
+
+pub(crate) const fn check_addr_count(count: usize) -> Result<(), MessageBoundViolation> {
     if count <= ADDR_COUNT_MAX {
         Ok(())
     } else {
-        Err(BoundViolation::AddressesPerMessage { count })
+        Err(MessageBoundViolation::Addresses { count })
     }
 }
 
-pub(crate) const fn check_inv_count(count: usize) -> Result<(), BoundViolation> {
+pub(crate) const fn check_inv_count(count: usize) -> Result<(), MessageBoundViolation> {
     if count <= INV_COUNT_MAX {
         Ok(())
     } else {
-        Err(BoundViolation::InventoryPerMessage { count })
+        Err(MessageBoundViolation::Inventory { count })
     }
 }
 
-pub(crate) const fn check_headers_count(count: usize) -> Result<(), BoundViolation> {
+pub(crate) const fn check_headers_count(count: usize) -> Result<(), MessageBoundViolation> {
     if count <= HEADERS_COUNT_MAX {
         Ok(())
     } else {
-        Err(BoundViolation::HeadersPerMessage { count })
+        Err(MessageBoundViolation::Headers { count })
     }
 }
 
@@ -258,10 +271,6 @@ impl PeerUsage {
     pub(crate) const fn receive_buffer_bytes(self) -> usize {
         assert!(self.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         self.receive_buffer_bytes
-    }
-
-    pub(crate) const fn memory_bytes(self) -> usize {
-        self.receive_buffer_bytes()
     }
 }
 
@@ -288,7 +297,7 @@ impl ResourceTracker {
             self.peers
                 .values()
                 .copied()
-                .map(PeerUsage::memory_bytes)
+                .map(PeerUsage::receive_buffer_bytes)
                 .sum::<usize>()
         );
     }
@@ -311,7 +320,7 @@ impl ResourceTracker {
     pub(crate) fn remove(&mut self, peer: PeerId) -> Option<PeerUsage> {
         self.assert_invariants();
         let usage = self.peers.remove(&peer)?;
-        let bytes = usage.memory_bytes();
+        let bytes = usage.receive_buffer_bytes();
         assert!(self.global_memory_bytes >= bytes);
         self.global_memory_bytes -= bytes;
         assert!(!self.peers.contains_key(&peer));
@@ -335,7 +344,7 @@ impl ResourceTracker {
         self.global_memory_bytes
     }
 
-    fn cut(&mut self, peer: PeerId, violation: BoundViolation) -> Result<(), PeerBoundError> {
+    fn cut(&mut self, peer: PeerId, violation: MemoryBoundViolation) -> Result<(), PeerBoundError> {
         let removed = self.remove(peer);
         assert!(removed.is_some());
         assert!(!self.peers.contains_key(&peer));
@@ -359,7 +368,7 @@ impl ResourceTracker {
         else {
             return self.cut(
                 peer,
-                BoundViolation::ReceiveBuffer {
+                MemoryBoundViolation::ReceiveBuffer {
                     used,
                     requested: bytes,
                 },
@@ -372,7 +381,7 @@ impl ResourceTracker {
         else {
             return self.cut(
                 peer,
-                BoundViolation::GlobalMemory {
+                MemoryBoundViolation::GlobalMemory {
                     used: global_used,
                     requested: bytes,
                 },
@@ -381,7 +390,7 @@ impl ResourceTracker {
         slot.receive_buffer_bytes = next_bytes;
         assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         self.global_memory_bytes = next_global;
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        assert!(self.global_memory_bytes >= slot.receive_buffer_bytes());
         self.assert_invariants();
         Ok(())
     }
@@ -407,7 +416,7 @@ impl ResourceTracker {
         slot.receive_buffer_bytes = next_bytes;
         assert!(slot.receive_buffer_bytes <= RECEIVE_BUFFER_BYTES_MAX);
         self.global_memory_bytes -= bytes;
-        assert!(self.global_memory_bytes >= slot.memory_bytes());
+        assert!(self.global_memory_bytes >= slot.receive_buffer_bytes());
         self.assert_invariants();
         Ok(())
     }
@@ -476,7 +485,6 @@ mod tests {
 
         let removed = tracker.remove(peer).unwrap();
         assert_eq!(removed.receive_buffer_bytes(), 1_000);
-        assert_eq!(removed.memory_bytes(), 1_000);
         assert_eq!(tracker.peer_usage(peer), None);
         assert_eq!(tracker.peer_count(), super::PEERS_COUNT_MAX - 1);
         assert_eq!(tracker.global_memory_bytes(), 0);
@@ -514,7 +522,7 @@ mod tests {
         assert_eq!(
             tracker.charge_receive_buffer(peer, 1),
             Err(super::PeerBoundError::Cut(
-                super::BoundViolation::ReceiveBuffer {
+                super::MemoryBoundViolation::ReceiveBuffer {
                     used: super::RECEIVE_BUFFER_BYTES_MAX,
                     requested: 1,
                 }
@@ -551,7 +559,7 @@ mod tests {
         assert_eq!(
             tracker.charge_receive_buffer(peer, usize::MAX),
             Err(super::PeerBoundError::Cut(
-                super::BoundViolation::ReceiveBuffer {
+                super::MemoryBoundViolation::ReceiveBuffer {
                     used: 70,
                     requested: usize::MAX,
                 }
@@ -562,36 +570,36 @@ mod tests {
     }
 
     #[test]
-    fn peer_hitting_addr_count_bound_is_cut() {
+    fn check_addr_count_accepts_limit_and_rejects_excess() {
         assert_eq!(super::check_addr_count(0), Ok(()));
         assert_eq!(super::check_addr_count(super::ADDR_COUNT_MAX), Ok(()));
         assert_eq!(
             super::check_addr_count(super::ADDR_COUNT_MAX + 1),
-            Err(super::BoundViolation::AddressesPerMessage {
+            Err(super::MessageBoundViolation::Addresses {
                 count: super::ADDR_COUNT_MAX + 1,
             })
         );
     }
 
     #[test]
-    fn peer_hitting_inv_count_bound_is_cut() {
+    fn check_inv_count_accepts_limit_and_rejects_excess() {
         assert_eq!(super::check_inv_count(0), Ok(()));
         assert_eq!(super::check_inv_count(super::INV_COUNT_MAX), Ok(()));
         assert_eq!(
             super::check_inv_count(super::INV_COUNT_MAX + 1),
-            Err(super::BoundViolation::InventoryPerMessage {
+            Err(super::MessageBoundViolation::Inventory {
                 count: super::INV_COUNT_MAX + 1,
             })
         );
     }
 
     #[test]
-    fn peer_hitting_headers_count_bound_is_cut() {
+    fn check_headers_count_accepts_limit_and_rejects_excess() {
         assert_eq!(super::check_headers_count(0), Ok(()));
         assert_eq!(super::check_headers_count(super::HEADERS_COUNT_MAX), Ok(()));
         assert_eq!(
             super::check_headers_count(super::HEADERS_COUNT_MAX + 1),
-            Err(super::BoundViolation::HeadersPerMessage {
+            Err(super::MessageBoundViolation::Headers {
                 count: super::HEADERS_COUNT_MAX + 1,
             })
         );
@@ -615,7 +623,7 @@ mod tests {
         assert_eq!(
             tracker.charge_receive_buffer(offender, 1),
             Err(super::PeerBoundError::Cut(
-                super::BoundViolation::GlobalMemory {
+                super::MemoryBoundViolation::GlobalMemory {
                     used: super::GLOBAL_MEMORY_BYTES_MAX,
                     requested: 1,
                 }
@@ -643,7 +651,7 @@ mod tests {
         assert_eq!(tracker.charge_receive_buffer(peer, 0), Ok(()));
         assert_eq!(tracker.release_receive_buffer(peer, 0), Ok(()));
         assert_eq!(
-            tracker.peer_usage(peer).unwrap().memory_bytes(),
+            tracker.peer_usage(peer).unwrap().receive_buffer_bytes(),
             super::RECEIVE_BUFFER_BYTES_MAX
         );
         assert_eq!(
@@ -655,7 +663,7 @@ mod tests {
     #[test]
     fn error_display_messages_include_bounds() {
         assert_eq!(
-            super::BoundViolation::ReceiveBuffer {
+            super::MemoryBoundViolation::ReceiveBuffer {
                 used: super::RECEIVE_BUFFER_BYTES_MAX,
                 requested: 1,
             }
@@ -663,19 +671,19 @@ mod tests {
             "receive buffer 5000000 + 1 bytes exceeds 5000000"
         );
         assert_eq!(
-            super::BoundViolation::AddressesPerMessage { count: 1001 }.to_string(),
+            super::MessageBoundViolation::Addresses { count: 1001 }.to_string(),
             "1001 addresses in one message exceeds 1000"
         );
         assert_eq!(
-            super::BoundViolation::InventoryPerMessage { count: 50_001 }.to_string(),
+            super::MessageBoundViolation::Inventory { count: 50_001 }.to_string(),
             "50001 inv entries in one message exceeds 50000"
         );
         assert_eq!(
-            super::BoundViolation::HeadersPerMessage { count: 2001 }.to_string(),
+            super::MessageBoundViolation::Headers { count: 2001 }.to_string(),
             "2001 headers in one message exceeds 2000"
         );
         assert_eq!(
-            super::BoundViolation::GlobalMemory {
+            super::MemoryBoundViolation::GlobalMemory {
                 used: 134_217_728,
                 requested: 1,
             }
@@ -695,9 +703,12 @@ mod tests {
             "peer 4 is not tracked"
         );
         assert_eq!(
-            super::PeerBoundError::Cut(super::BoundViolation::HeadersPerMessage { count: 2001 })
-                .to_string(),
-            "peer cut: 2001 headers in one message exceeds 2000"
+            super::PeerBoundError::Cut(super::MemoryBoundViolation::ReceiveBuffer {
+                used: 5_000_000,
+                requested: 1
+            })
+            .to_string(),
+            "peer cut: receive buffer 5000000 + 1 bytes exceeds 5000000"
         );
         assert_eq!(
             super::ReleaseError::UnknownPeer(super::PeerId::new(5)).to_string(),
