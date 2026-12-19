@@ -192,11 +192,9 @@ enum ChainCommand {
     FilterHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
     },
-    ReadBlockFilter {
+    BlockFilterReadPlan {
         height: usize,
-        reply: tokio::sync::oneshot::Sender<
-            Result<Option<crate::index::StoredFilter>, crate::index::IndexError>,
-        >,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::FilterReadPlan>>,
     },
     UtxoStats {
         reply: tokio::sync::oneshot::Sender<
@@ -215,17 +213,30 @@ enum ChainCommand {
             Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
         >,
     },
-    ReadFilterByHash {
+    FilterReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
-            Result<crate::index::StoredFilter, crate::chain::ReadIndexError>,
+            Result<crate::chain::FilterReadPlan, crate::chain::ReadIndexError>,
         >,
     },
-    ReadIndexedTransaction {
+    FilterReadEpoch {
+        reply: tokio::sync::oneshot::Sender<Option<crate::storage::FilterReadEpoch>>,
+    },
+    TxIndexLookupPlan {
         txid: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
-            Result<crate::chain::IndexedTransaction, crate::chain::ReadIndexError>,
+            Result<crate::chain::TxIndexLookupPlan, crate::chain::ReadIndexError>,
         >,
+    },
+    ResolveTxCandidates {
+        epoch: crate::storage::TxIndexReadEpoch,
+        candidates: Vec<crate::storage::TxCandidatePos>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::TxCandidatesResolution, crate::chain::ReadIndexError>,
+        >,
+    },
+    TxIndexReadEpoch {
+        reply: tokio::sync::oneshot::Sender<Option<crate::storage::TxIndexReadEpoch>>,
     },
     OpenIndexes {
         config: crate::index::IndexConfig,
@@ -634,8 +645,34 @@ impl ChainHandle {
         height: usize,
     ) -> Result<Result<Option<crate::index::StoredFilter>, crate::index::IndexError>, ChainCallError>
     {
-        self.call(|reply| ChainCommand::ReadBlockFilter { height, reply })
-            .await
+        for attempt in 0..=1 {
+            let Some(plan) = self
+                .call(|reply| ChainCommand::BlockFilterReadPlan { height, reply })
+                .await?
+            else {
+                return Ok(Ok(None));
+            };
+            let epoch = plan.epoch();
+            match plan.read() {
+                Ok(Some(filter)) => return Ok(Ok(Some(filter))),
+                Ok(None) => {
+                    if attempt == 0 && self.filter_read_epoch().await? != Some(epoch) {
+                        continue;
+                    }
+                    return Ok(Ok(None));
+                }
+                Err(error) => {
+                    if attempt == 0
+                        && crate::chain::is_corrupt_index_error(&error)
+                        && self.filter_read_epoch().await? != Some(epoch)
+                    {
+                        continue;
+                    }
+                    return Ok(Err(error));
+                }
+            }
+        }
+        unreachable!()
     }
 
     pub async fn utxo_stats(
@@ -674,15 +711,92 @@ impl ChainHandle {
         Ok((snapshot.block_count(), snapshot.indexes))
     }
 
+    pub(crate) async fn filter_read_plan(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<crate::chain::FilterReadPlan, crate::chain::ReadIndexError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::FilterReadPlan { hash, reply })
+            .await
+    }
+
+    pub(crate) async fn filter_read_epoch(
+        &self,
+    ) -> Result<Option<crate::storage::FilterReadEpoch>, ChainCallError> {
+        self.call(|reply| ChainCommand::FilterReadEpoch { reply })
+            .await
+    }
+
+    pub(crate) async fn tx_index_lookup_plan(
+        &self,
+        txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Result<crate::chain::TxIndexLookupPlan, crate::chain::ReadIndexError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::TxIndexLookupPlan { txid, reply })
+            .await
+    }
+
+    pub(crate) async fn resolve_tx_candidates(
+        &self,
+        epoch: crate::storage::TxIndexReadEpoch,
+        candidates: Vec<crate::storage::TxCandidatePos>,
+    ) -> Result<
+        Result<crate::chain::TxCandidatesResolution, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ResolveTxCandidates {
+            epoch,
+            candidates,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn tx_index_read_epoch(
+        &self,
+    ) -> Result<Option<crate::storage::TxIndexReadEpoch>, ChainCallError> {
+        self.call(|reply| ChainCommand::TxIndexReadEpoch { reply })
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn read_filter_by_hash(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Result<crate::index::StoredFilter, crate::chain::ReadIndexError>, ChainCallError>
     {
-        self.call(|reply| ChainCommand::ReadFilterByHash { hash, reply })
-            .await
+        for attempt in 0..=1 {
+            let plan = match self.filter_read_plan(hash).await? {
+                Ok(plan) => plan,
+                Err(error) => return Ok(Err(error)),
+            };
+            let epoch = plan.epoch();
+            match plan.read() {
+                Ok(Some(filter)) => {
+                    assert_eq!(filter.block_hash, hash);
+                    return Ok(Ok(filter));
+                }
+                Ok(None) => {
+                    if attempt == 0 && self.filter_read_epoch().await? != Some(epoch) {
+                        continue;
+                    }
+                    return Ok(Err(crate::chain::ReadIndexError::FilterNotFound));
+                }
+                Err(error) => {
+                    if attempt == 0
+                        && crate::chain::is_corrupt_index_error(&error)
+                        && self.filter_read_epoch().await? != Some(epoch)
+                    {
+                        continue;
+                    }
+                    return Ok(Err(crate::chain::ReadIndexError::Index(error)));
+                }
+            }
+        }
+        unreachable!()
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_indexed_transaction(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -690,8 +804,57 @@ impl ChainHandle {
         Result<crate::chain::IndexedTransaction, crate::chain::ReadIndexError>,
         ChainCallError,
     > {
-        self.call(|reply| ChainCommand::ReadIndexedTransaction { txid, reply })
-            .await
+        for attempt in 0..=1 {
+            let plan = match self.tx_index_lookup_plan(txid).await? {
+                Ok(plan) => plan,
+                Err(error) => return Ok(Err(error)),
+            };
+            let epoch = plan.epoch();
+            let candidates = match plan.find_candidates() {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    if attempt == 0
+                        && crate::chain::is_corrupt_index_error(&error)
+                        && self.tx_index_read_epoch().await? != Some(epoch)
+                    {
+                        continue;
+                    }
+                    return Ok(Err(crate::chain::ReadIndexError::Index(error)));
+                }
+            };
+            let resolved = match self.resolve_tx_candidates(epoch, candidates).await? {
+                Ok(crate::chain::TxCandidatesResolution::Stale) => {
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Ok(Err(crate::chain::ReadIndexError::TransactionNotFound));
+                }
+                Ok(crate::chain::TxCandidatesResolution::Ready(resolved)) => resolved,
+                Err(error) => return Ok(Err(error)),
+            };
+            match crate::chain::resolve_and_verify_tx_candidates(txid, &resolved) {
+                Ok(Some(indexed)) => {
+                    assert_eq!(indexed.stored.txid, txid);
+                    return Ok(Ok(indexed));
+                }
+                Ok(None) => {
+                    if attempt == 0 && self.tx_index_read_epoch().await? != Some(epoch) {
+                        continue;
+                    }
+                    return Ok(Err(crate::chain::ReadIndexError::TransactionNotFound));
+                }
+                Err(error) => {
+                    if attempt == 0
+                        && crate::chain::is_corrupt_index_error(&error)
+                        && self.tx_index_read_epoch().await? != Some(epoch)
+                    {
+                        continue;
+                    }
+                    return Ok(Err(crate::chain::ReadIndexError::Index(error)));
+                }
+            }
+        }
+        unreachable!()
     }
 
     pub(crate) async fn open_indexes(
@@ -960,8 +1123,8 @@ fn owner_loop(
             ChainCommand::FilterHeight { reply } => {
                 let _ = reply.send(inner.filter_height());
             }
-            ChainCommand::ReadBlockFilter { height, reply } => {
-                let _ = reply.send(inner.read_block_filter(height));
+            ChainCommand::BlockFilterReadPlan { height, reply } => {
+                let _ = reply.send(inner.filter_read_plan_by_height(height));
             }
             ChainCommand::UtxoStats { reply } => {
                 let _ = reply.send(inner.utxo_stats());
@@ -979,11 +1142,24 @@ fn owner_loop(
                     .map(|found| found.map(|(stored, _)| stored));
                 let _ = reply.send(result);
             }
-            ChainCommand::ReadFilterByHash { hash, reply } => {
-                let _ = reply.send(inner.read_filter_by_hash(hash));
+            ChainCommand::FilterReadPlan { hash, reply } => {
+                let _ = reply.send(inner.filter_read_plan_by_hash(hash));
             }
-            ChainCommand::ReadIndexedTransaction { txid, reply } => {
-                let _ = reply.send(inner.read_indexed_transaction(txid));
+            ChainCommand::FilterReadEpoch { reply } => {
+                let _ = reply.send(inner.filter_read_epoch());
+            }
+            ChainCommand::TxIndexLookupPlan { txid, reply } => {
+                let _ = reply.send(inner.tx_index_lookup_plan(txid));
+            }
+            ChainCommand::ResolveTxCandidates {
+                epoch,
+                candidates,
+                reply,
+            } => {
+                let _ = reply.send(inner.resolve_tx_candidates(epoch, &candidates));
+            }
+            ChainCommand::TxIndexReadEpoch { reply } => {
+                let _ = reply.send(inner.tx_index_read_epoch());
             }
             ChainCommand::OpenIndexes { config, reply } => {
                 let result = match inner

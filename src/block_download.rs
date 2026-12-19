@@ -2158,6 +2158,10 @@ mod tests {
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
                 self.inner.block_sector_reader()
             }
+
+            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+                self.inner.index_sector_reader()
+            }
         }
 
         let shared = crate::storage::test_support::SharedSimStorage::new(

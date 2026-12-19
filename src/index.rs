@@ -5314,6 +5314,10 @@ mod tests {
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5398,6 +5402,10 @@ mod tests {
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
         }
     }
 
@@ -5720,6 +5728,10 @@ mod tests {
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5806,6 +5818,17 @@ mod tests {
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
+
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            self.inner.sector_reader(file)
         }
     }
 
