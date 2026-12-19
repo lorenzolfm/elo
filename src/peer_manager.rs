@@ -124,7 +124,8 @@ pub enum PeerPolicy {
 }
 
 impl PeerPolicy {
-    pub fn default_automatic() -> Self {
+    #[cfg(test)]
+    pub(crate) fn default_automatic() -> Self {
         Self::Automatic {
             full_slots: OUTBOUND_FULL_MAX,
             block_relay_slots: BLOCK_RELAY_ONLY_MAX,
@@ -133,7 +134,8 @@ impl PeerPolicy {
         }
     }
 
-    pub fn automatic_with_manual(
+    #[cfg(test)]
+    pub(crate) fn automatic_with_manual(
         manual_peers: impl IntoIterator<Item = impl Into<crate::net::NetSocketAddr>>,
     ) -> Self {
         Self::Automatic {
@@ -231,7 +233,8 @@ impl PeerManagerConfig {
         self
     }
 
-    pub fn default_automatic() -> Self {
+    #[cfg(test)]
+    pub(crate) fn default_automatic() -> Self {
         Self {
             policy: ValidatedPolicy::Automatic {
                 full_slots: OUTBOUND_FULL_MAX,
@@ -251,7 +254,8 @@ impl PeerManagerConfig {
         self
     }
 
-    pub fn new(policy: PeerPolicy, dial_timeout_secs: u64) -> Result<Self, ConfigError> {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn new(policy: PeerPolicy, dial_timeout_secs: u64) -> Result<Self, ConfigError> {
         Self::new_with_named_manual(policy, 0, dial_timeout_secs)
     }
 
@@ -475,11 +479,13 @@ pub struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
-    pub const fn peer(&self) -> PeerId {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) const fn peer(&self) -> PeerId {
         self.peer
     }
 
-    pub fn addr(&self) -> &crate::net::RemoteAddr {
+    #[cfg(test)]
+    pub(crate) fn addr(&self) -> &crate::net::RemoteAddr {
         &self.addr
     }
 
@@ -495,11 +501,13 @@ impl ConnectedPeer {
         self.role
     }
 
-    pub const fn connected_at_secs(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) const fn connected_at_secs(&self) -> u64 {
         self.connected_at_secs
     }
 
-    pub const fn last_block_at_secs(&self) -> Option<u64> {
+    #[cfg(test)]
+    pub(crate) const fn last_block_at_secs(&self) -> Option<u64> {
         self.last_block_at_secs
     }
 
@@ -691,7 +699,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.assert_invariants();
     }
 
-    pub fn select_feeler_addr(
+    #[cfg(test)]
+    pub(crate) fn select_feeler_addr(
         &mut self,
         now_secs: u64,
         rng: &mut impl crate::addrman::AddrRng,
@@ -720,7 +729,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .map(|active| Self::to_connected_peer(peer, active))
     }
 
-    pub fn peers(&self) -> impl Iterator<Item = ConnectedPeer> + '_ {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn peers(&self) -> impl Iterator<Item = ConnectedPeer> + '_ {
         self.peers
             .iter()
             .map(|(&peer, active)| Self::to_connected_peer(peer, active))
@@ -741,7 +751,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         counts
     }
 
-    pub fn distinct_automatic_groups(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn distinct_automatic_groups(&self) -> usize {
         let groups: std::collections::BTreeSet<crate::netgroup::NetGroup> = self
             .peers
             .values()
@@ -783,7 +794,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         addrs
     }
 
-    pub fn pending_dial_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn pending_dial_count(&self) -> usize {
         assert!(self.pending_dials.len() <= TOTAL_PEERS_WITH_EXTRA_MAX);
         self.pending_dials.len()
     }
@@ -833,7 +845,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         }
     }
 
-    pub fn peer_relays_addrs(&self, peer: PeerId) -> bool {
+    #[cfg(test)]
+    pub(crate) fn peer_relays_addrs(&self, peer: PeerId) -> bool {
         self.peers
             .get(&peer)
             .is_some_and(|active| active.addr_relay.is_some())
@@ -1022,6 +1035,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 .any(|pending| pending.role.is_automatic_outbound() && pending.group == group)
     }
 
+    #[cfg(test)]
     fn is_feeler_candidate_eligible(&self, addr: crate::net::NetSocketAddr) -> bool {
         let canonical = canonical_socket(addr);
         let network = crate::addr_relay::AddrNetwork::from_net_addr(canonical.addr());

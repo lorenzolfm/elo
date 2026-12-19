@@ -2732,8 +2732,12 @@ mod tests {
     fn sync_completes_past_block_978274_with_castor_4mb_drop_bridge_and_partial_bridge() {
         let (initial_stump, expected_stump, blocks, store) = build_978273_to_978275_chain();
         let network = crate::chainparams::Network::Mainnet;
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-        let metrics = crate::metrics::Metrics::new(&chain);
+        let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
+            crate::chainparams::Network::Regtest,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let metrics = crate::metrics::Metrics::from_handle(&chain);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -2844,6 +2848,9 @@ mod tests {
 
             castor_task.await.unwrap();
             partial_task.await.unwrap().unwrap();
+            drop(metrics);
+            drop(chain);
+            owner.shutdown_without_flush().await.unwrap();
         });
     }
 

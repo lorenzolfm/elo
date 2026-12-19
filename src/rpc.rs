@@ -229,6 +229,22 @@ const HELP_ARGS: [HelpArg; 1] = [HelpArg {
     description: "The command to get help on. Omit it or pass an empty string to list all commands.",
 }];
 
+macro_rules! block_header_help_fields {
+    () => {
+        "  \"height\": n,                   (numeric) The block height
+  \"version\": n,                  (numeric) The block version
+  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
+  \"merkleroot\": \"hex\",           (string) The merkle root
+  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
+  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
+  \"nonce\": n,                    (numeric) The nonce
+  \"bits\": \"hex\",                 (string) The bits
+  \"target\": \"hex\",               (string) The difficulty target
+  \"difficulty\": n,               (numeric) The difficulty
+  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)\n"
+    };
+}
+
 impl RpcMethod {
     const ALL: &[RpcMethod] = &[
         RpcMethod::GetBestBlockHash,
@@ -278,26 +294,17 @@ impl RpcMethod {
                 synopsis: "getblock \"blockhash\" ( verbosity )",
                 description: "Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir.",
                 args: &GET_BLOCK_ARGS,
-                result: "\
+                result: concat!(
+                    "\
 For verbosity = 0:
 \"hex\"    (string) Serialized, hex-encoded data for block 'hash'.
 
 For verbosity = 1:
 {
   \"hash\": \"hex\",                 (string) The block hash
-  \"confirmations\": n,            (numeric) Number of confirmations on the active chain
-  \"height\": n,                   (numeric) The block height
-  \"version\": n,                  (numeric) The block version
-  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
-  \"merkleroot\": \"hex\",           (string) The merkle root
-  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
-  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
-  \"nonce\": n,                    (numeric) The nonce
-  \"bits\": \"hex\",                 (string) The bits
-  \"target\": \"hex\",               (string) The difficulty target
-  \"difficulty\": n,               (numeric) The difficulty
-  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
-  \"nTx\": n,                      (numeric) The number of transactions in the block
+  \"confirmations\": n,            (numeric) Number of confirmations on the active chain\n",
+                    block_header_help_fields!(),
+                    "  \"nTx\": n,                      (numeric) The number of transactions in the block
   \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
   \"nextblockhash\": \"hex\",        (string, optional) The hash of the next block
   \"strippedsize\": n,             (numeric) The block size excluding witness data
@@ -315,6 +322,7 @@ For verbosity = 1:
     ...
   ]
 }",
+                ),
             },
             RpcMethod::GetBlockchainInfo => HelpEntry {
                 category: HelpCategory::Blockchain,
@@ -378,29 +386,21 @@ For verbosity = 1:
                 synopsis: "getblockheader \"blockhash\" ( verbose )",
                 description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
                 args: &GET_BLOCK_HEADER_ARGS,
-                result: "\
+                result: concat!(
+                    "\
 For verbose = false:
 \"hex\"    (string) Serialized, hex-encoded data for blockheader 'hash'.
 
 For verbose = true:
 {
   \"hash\": \"hex\",                 (string) The block hash
-  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain
-  \"height\": n,                   (numeric) The block height
-  \"version\": n,                  (numeric) The block version
-  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
-  \"merkleroot\": \"hex\",           (string) The merkle root
-  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
-  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
-  \"nonce\": n,                    (numeric) The nonce
-  \"bits\": \"hex\",                 (string) The bits
-  \"target\": \"hex\",               (string) The difficulty target
-  \"difficulty\": n,               (numeric) The difficulty
-  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
-  \"nTx\": n,                      (numeric) Transaction count, or 0 for an unconnected header
+  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain\n",
+                    block_header_help_fields!(),
+                    "  \"nTx\": n,                      (numeric) Transaction count, or 0 for an unconnected header
   \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
   \"nextblockhash\": \"hex\"         (string, optional) The hash of the next block
 }",
+                ),
             },
             RpcMethod::GetChainTips => HelpEntry {
                 category: HelpCategory::Blockchain,
@@ -876,130 +876,8 @@ fn block_read_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
     std::sync::Arc::new(tokio::sync::Semaphore::new(BLOCK_READ_CONCURRENCY_MAX))
 }
 
-enum RpcChain {
-    View(crate::chain::ChainView),
-    Handle(crate::chain::ChainHandle),
-}
-
-impl RpcChain {
-    fn block_count(&self) -> usize {
-        match self {
-            RpcChain::View(view) => view.block_count(),
-            RpcChain::Handle(handle) => handle.snapshot().block_count(),
-        }
-    }
-
-    fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        match self {
-            RpcChain::View(view) => view.best_block_hash(),
-            RpcChain::Handle(handle) => handle.snapshot().best_block_hash(),
-        }
-    }
-
-    fn blockchain_info(&self, clock: u64) -> crate::chain::BlockchainInfo {
-        match self {
-            RpcChain::View(view) => view.blockchain_info(clock),
-            RpcChain::Handle(handle) => handle.snapshot().blockchain_info(clock),
-        }
-    }
-
-    fn tip_bits(&self) -> u32 {
-        match self {
-            RpcChain::View(view) => view.tip_bits(),
-            RpcChain::Handle(handle) => handle.snapshot().tip_bits(),
-        }
-    }
-
-    fn chain_tips(&self) -> crate::chain::ChainTips {
-        match self {
-            RpcChain::View(view) => view.chain_tips(),
-            RpcChain::Handle(handle) => handle.snapshot().chain_tips(),
-        }
-    }
-
-    async fn block_hash(
-        &self,
-        height: usize,
-    ) -> Result<Option<bitcoin_hashes::sha256d::Hash>, crate::chain::ChainCallError> {
-        match self {
-            RpcChain::View(view) => Ok(view.block_hash(height)),
-            RpcChain::Handle(handle) => handle.block_hash(height).await,
-        }
-    }
-
-    async fn header(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Option<crate::block::BlockHeader>, crate::chain::ChainCallError> {
-        match self {
-            RpcChain::View(view) => Ok(view.header(hash)),
-            RpcChain::Handle(handle) => handle.header(hash).await,
-        }
-    }
-
-    async fn header_info(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Option<crate::chain::HeaderInfo>, crate::chain::ChainCallError> {
-        match self {
-            RpcChain::View(view) => Ok(view.header_info(hash)),
-            RpcChain::Handle(handle) => handle.header_info(hash).await,
-        }
-    }
-
-    async fn block_read_plan(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<
-        Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
-        crate::chain::ChainCallError,
-    > {
-        match self {
-            RpcChain::View(view) => Ok(view.block_read_plan(hash)),
-            RpcChain::Handle(handle) => handle.block_read_plan(hash).await,
-        }
-    }
-
-    fn index_status(&self) -> Result<(usize, crate::chain::ActiveIndexHeights), RpcError> {
-        match self {
-            RpcChain::View(view) => view.index_status().map_err(index_error),
-            RpcChain::Handle(handle) => handle
-                .index_status()
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")),
-        }
-    }
-
-    async fn read_filter_by_hash(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<crate::index::StoredFilter, RpcError> {
-        match self {
-            RpcChain::View(view) => view.read_filter_by_hash(hash),
-            RpcChain::Handle(handle) => handle
-                .read_filter_by_hash(hash)
-                .await
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?,
-        }
-        .map_err(index_error)
-    }
-
-    async fn read_indexed_transaction(
-        &self,
-        txid: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<crate::chain::IndexedTransaction, RpcError> {
-        match self {
-            RpcChain::View(view) => view.read_indexed_transaction(txid),
-            RpcChain::Handle(handle) => handle
-                .read_indexed_transaction(txid)
-                .await
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?,
-        }
-        .map_err(index_error)
-    }
-}
-
 pub struct Server {
-    chain: RpcChain,
+    chain: crate::chain::ChainHandle,
     cookie: CookieFile,
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
@@ -1022,45 +900,6 @@ impl std::fmt::Debug for Server {
 }
 
 impl Server {
-    pub fn start(
-        chain: crate::chain::ChainView,
-        cookie_path: std::path::PathBuf,
-        started: std::time::Instant,
-        peers: impl Fn() -> Vec<PeerInfo> + 'static,
-        stale_tip: impl Fn() -> bool + 'static,
-    ) -> Result<Server, std::io::Error> {
-        Self::start_with_proxy(
-            chain,
-            cookie_path,
-            started,
-            peers,
-            stale_tip,
-            crate::net::ProxyConfig::default(),
-        )
-    }
-
-    pub fn start_with_proxy(
-        chain: crate::chain::ChainView,
-        cookie_path: std::path::PathBuf,
-        started: std::time::Instant,
-        peers: impl Fn() -> Vec<PeerInfo> + 'static,
-        stale_tip: impl Fn() -> bool + 'static,
-        proxy: crate::net::ProxyConfig,
-    ) -> Result<Server, std::io::Error> {
-        let cookie = CookieFile::create(cookie_path)?;
-        Ok(Server {
-            chain: RpcChain::View(chain),
-            cookie,
-            started,
-            peers: Box::new(peers),
-            stale_tip: Box::new(stale_tip),
-            proxy,
-            indexes: crate::index::IndexConfig::default(),
-            stop: std::cell::Cell::new(false),
-            block_reads: block_read_slots(),
-        })
-    }
-
     pub fn start_with_handle(
         chain: crate::chain::ChainHandle,
         cookie_path: std::path::PathBuf,
@@ -1088,7 +927,7 @@ impl Server {
     ) -> Result<Server, std::io::Error> {
         let cookie = CookieFile::create(cookie_path)?;
         Ok(Server {
-            chain: RpcChain::Handle(chain),
+            chain,
             cookie,
             started,
             peers: Box::new(peers),
@@ -1357,12 +1196,13 @@ impl Server {
             RpcMethod::GetBlockCount => {
                 require_no_params(params)?;
                 Ok(crate::json::Value::unsigned(usize_to_u64(
-                    self.chain.block_count(),
+                    self.chain.snapshot().block_count(),
                 )))
             }
             RpcMethod::GetBestBlockHash => {
                 require_no_params(params)?;
-                let hash = crate::chain::hash_display(self.chain.best_block_hash()).to_string();
+                let hash =
+                    crate::chain::hash_display(self.chain.snapshot().best_block_hash()).to_string();
                 Ok(crate::json::Value::String(hash))
             }
             RpcMethod::GetBlock => self.get_block(params).await,
@@ -1410,15 +1250,7 @@ impl Server {
 
     async fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbosity_value] = take_params(params, &GET_BLOCK_ARGS)?;
-        let hash_value = hash_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
-        let Some(hash_str) = hash_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let hash = parse_display_hash(hash_str)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Json)?;
         self.with_block(hash, move |plan| execute_get_block(plan, verbosity))
             .await
@@ -1480,15 +1312,7 @@ impl Server {
 
     async fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbose_value] = take_params(params, &GET_BLOCK_HEADER_ARGS)?;
-        let hash_value = hash_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
-        let Some(hash_str) = hash_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let hash = parse_display_hash(hash_str)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let verbose = match verbose_value {
             None => true,
             Some(value) if value.is_null() => true,
@@ -1516,7 +1340,7 @@ impl Server {
     }
 
     fn get_blockchain_info(&self) -> crate::json::Value {
-        let info = self.chain.blockchain_info(crate::net::clock());
+        let info = self.chain.snapshot().blockchain_info(crate::net::clock());
         crate::json::Value::Object(vec![
             (
                 String::from("chain"),
@@ -1581,7 +1405,7 @@ impl Server {
     }
 
     fn get_chain_tips(&self) -> crate::json::Value {
-        let tips = self.chain.chain_tips();
+        let tips = self.chain.snapshot().chain_tips();
         let mut items = Vec::with_capacity(2);
         if let Some(headers_only) = tips.headers_only {
             items.push(chain_tip_json(
@@ -1601,23 +1425,21 @@ impl Server {
     }
 
     fn get_difficulty(&self) -> crate::json::Value {
-        crate::json::Value::float(crate::pow::difficulty(self.chain.tip_bits()))
+        crate::json::Value::float(crate::pow::difficulty(self.chain.snapshot().tip_bits()))
     }
 
     fn get_index_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [index_name_value] = take_params(params, &GET_INDEX_INFO_ARGS)?;
-        let filter_name = match index_name_value.as_ref() {
-            None | Some(crate::json::Value::Null) => "",
-            Some(value) => value.as_str().ok_or_else(|| {
-                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
-            })?,
-        };
+        let filter_name = optional_str_param(index_name_value.as_ref())?.unwrap_or("");
         let txindex = self.indexes.txindex && matches!(filter_name, "" | "txindex");
         let blockfilter =
             self.indexes.blockfilterindex && matches!(filter_name, "" | "basic block filter index");
         let mut entries = Vec::with_capacity(2);
         if txindex || blockfilter {
-            let (block_count, heights) = self.chain.index_status()?;
+            let (block_count, heights) = self
+                .chain
+                .index_status()
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?;
             if txindex {
                 let best_height = heights.txpos.zip(heights.txid).map(|(pos, id)| pos.min(id));
                 entries.push((
@@ -1637,21 +1459,8 @@ impl Server {
 
     async fn get_block_filter(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, filtertype_value] = take_params(params, &GET_BLOCK_FILTER_ARGS)?;
-        let hash_value = hash_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
-        let Some(hash_str) = hash_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let hash = parse_display_hash(hash_str)?;
-        let filtertype = match filtertype_value.as_ref() {
-            None | Some(crate::json::Value::Null) => "basic",
-            Some(value) => value.as_str().ok_or_else(|| {
-                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
-            })?,
-        };
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
+        let filtertype = optional_str_param(filtertype_value.as_ref())?.unwrap_or("basic");
         if filtertype != "basic" {
             return Err(RpcError::new(
                 RPC_INVALID_ADDRESS_OR_KEY,
@@ -1664,7 +1473,12 @@ impl Server {
                 "Index is not enabled for filtertype basic",
             ));
         }
-        let stored = self.chain.read_filter_by_hash(hash).await?;
+        let stored = self
+            .chain
+            .read_filter_by_hash(hash)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(index_error)?;
         assert_eq!(stored.block_hash, hash);
         Ok(crate::json::Value::Object(vec![
             (
@@ -1681,33 +1495,13 @@ impl Server {
     async fn get_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [txid_value, verbosity_value, blockhash_value] =
             take_params(params, &GET_RAW_TRANSACTION_ARGS)?;
-        let txid_value =
-            txid_value.ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: txid"))?;
-        let Some(txid_str) = txid_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let txid = parse_hash_argument("txid", txid_str)?;
+        let txid = require_hash_param(txid_value.as_ref(), "txid")?;
         let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Hex)?;
-        let blockhash = match blockhash_value.as_ref() {
-            None | Some(crate::json::Value::Null) => None,
-            Some(value) => {
-                let Some(blockhash_str) = value.as_str() else {
-                    return Err(RpcError::new(
-                        RPC_TYPE_ERROR,
-                        "JSON value is not a string as expected",
-                    ));
-                };
-                Some(parse_display_hash(blockhash_str)?)
-            }
-        };
+        let blockhash = optional_str_param(blockhash_value.as_ref())?
+            .map(parse_display_hash)
+            .transpose()?;
 
-        let network = match &self.chain {
-            RpcChain::View(view) => view.network(),
-            RpcChain::Handle(handle) => handle.network(),
-        };
+        let network = self.chain.network();
         if txid.as_byte_array() == &network.genesis().merkle_root {
             return Err(RpcError::new(
                 RPC_INVALID_ADDRESS_OR_KEY,
@@ -1728,7 +1522,12 @@ impl Server {
                 "No such mempool transaction. Use --txindex or provide a block hash to enable blockchain transaction queries.",
             ));
         }
-        let indexed = self.chain.read_indexed_transaction(txid).await?;
+        let indexed = self
+            .chain
+            .read_indexed_transaction(txid)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(index_error)?;
         assert_eq!(indexed.stored.txid, txid);
         let bytes = indexed.stored.bytes();
         Ok(match verbosity {
@@ -1985,13 +1784,7 @@ impl Server {
 
     fn help(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [command_value] = take_params(params, &HELP_ARGS)?;
-        let command = match command_value.as_ref() {
-            None => "",
-            Some(value) if value.is_null() => "",
-            Some(value) => value.as_str().ok_or_else(|| {
-                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
-            })?,
-        };
+        let command = optional_str_param(command_value.as_ref())?.unwrap_or("");
         if command.is_empty() {
             let mut out = String::new();
             let mut current_category: Option<HelpCategory> = None;
@@ -2091,6 +1884,36 @@ fn parse_verbosity(
             "Verbosity must be 0 or 1",
         )),
     }
+}
+
+fn parse_str_param(value: &crate::json::Value) -> Result<&str, RpcError> {
+    value
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected"))
+}
+
+fn require_str_param<'a>(
+    value: Option<&'a crate::json::Value>,
+    name: &str,
+) -> Result<&'a str, RpcError> {
+    let value =
+        value.ok_or_else(|| RpcError::new(RPC_MISC_ERROR, format!("Missing parameter: {name}")))?;
+    parse_str_param(value)
+}
+
+fn optional_str_param(value: Option<&crate::json::Value>) -> Result<Option<&str>, RpcError> {
+    value
+        .filter(|value| !value.is_null())
+        .map(parse_str_param)
+        .transpose()
+}
+
+fn require_hash_param(
+    value: Option<&crate::json::Value>,
+    name: &str,
+) -> Result<bitcoin_hashes::sha256d::Hash, RpcError> {
+    let text = require_str_param(value, name)?;
+    parse_hash_argument(name, text)
 }
 
 fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::json::Value {
@@ -3140,10 +2963,20 @@ pub(crate) mod fuzz {
         "__cookie__:0000000000000000000000000000000000000000000000000000000000000000";
 
     thread_local! {
-        static SERVER: (super::Server, String, tokio::runtime::Runtime) = {
-            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        static SERVER: (
+            crate::chain_owner::ChainOwner,
+            super::Server,
+            String,
+            tokio::runtime::Runtime,
+        ) = {
+            let network = crate::chainparams::Network::Regtest;
+            let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+                network,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .expect("rpc fuzz chain owner");
             let server = super::Server {
-                chain: super::RpcChain::View(chain.view()),
+                chain: handle,
                 cookie: super::CookieFile {
                     path: std::path::PathBuf::new(),
                     credentials: String::from(FUZZ_CREDENTIALS),
@@ -3160,7 +2993,7 @@ pub(crate) mod fuzz {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("rpc fuzz runtime");
-            (server, auth, runtime)
+            (owner, server, auth, runtime)
         };
     }
 
@@ -3322,7 +3155,7 @@ pub(crate) mod fuzz {
             }
         }
 
-        SERVER.with(|(server, auth, runtime)| {
+        SERVER.with(|(_owner, server, auth, runtime)| {
             server.stop.set(false);
             assert!(server.authorized(Some(auth.as_str())));
             assert!(!server.authorized(None));
@@ -3411,7 +3244,10 @@ mod tests {
         ))
     }
 
-    fn chain_with_connected_block() -> (crate::chain::Chain, crate::block::Block) {
+    fn chain_with_connected_block() -> (
+        crate::chain_owner::test_support::TestChain,
+        crate::block::Block,
+    ) {
         let regtest = crate::chainparams::Network::Regtest;
         let genesis = regtest.genesis();
         let mut script_sig = crate::block::encode_bip34_height(std::num::NonZeroUsize::MIN)
@@ -3467,15 +3303,18 @@ mod tests {
         )
         .unwrap();
         chain.connect_blocks(&checked, &[]).unwrap();
-        (chain, block)
+        (
+            crate::chain_owner::test_support::TestChain::from_chain(chain),
+            block,
+        )
     }
 
     fn start_server(
-        chain: &crate::chain::Chain,
+        chain: &crate::chain_owner::test_support::TestChain,
         path: std::path::PathBuf,
     ) -> Result<super::Server, std::io::Error> {
-        super::Server::start(
-            chain.view(),
+        super::Server::start_with_handle(
+            chain.handle.clone(),
             path,
             std::time::Instant::now(),
             Vec::new,
@@ -3576,7 +3415,8 @@ mod tests {
     #[test]
     fn cookie_file_has_owner_only_permissions_and_is_deleted_on_drop() {
         let path = temp_cookie("perms");
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         {
             let server = start_server(&chain, path.clone()).unwrap();
             let contents = std::fs::read_to_string(&path).unwrap();
@@ -3597,7 +3437,8 @@ mod tests {
     #[test]
     fn http_method_path_and_auth_are_checked() {
         let path = temp_cookie("auth");
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let server = start_server(&chain, path).unwrap();
 
         assert_eq!(
@@ -3659,7 +3500,7 @@ mod tests {
     #[test]
     fn rpc_methods_return_chain_state_and_errors() {
         let path = temp_cookie("methods");
-        let (mut chain, block_1) = chain_with_connected_block();
+        let (chain, block_1) = chain_with_connected_block();
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -3823,12 +3664,7 @@ mod tests {
             time: block_1.header.time + 10,
             ..block_1.header
         });
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&[header_2]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+        chain.extend(&[header_2]);
         let header_2_hash = crate::chain::hash_display(header_2.hash()).to_string();
         let header_2_reply = call(&format!(
             r#"{{"jsonrpc":"2.0","id":15,"method":"getblockheader","params":["{header_2_hash}"]}}"#
@@ -3859,7 +3695,8 @@ mod tests {
     #[test]
     fn jsonrpc_v1_errors_batch_and_notifications_follow_protocol() {
         let path = temp_cookie("proto");
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -4220,7 +4057,8 @@ mod tests {
         tmp_os.push(".tmp");
         let tmp_path = std::path::PathBuf::from(tmp_os);
         std::fs::write(&tmp_path, b"stale").unwrap();
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         {
             let server = start_server(&chain, path.clone()).unwrap();
             assert!(!tmp_path.exists());
@@ -4265,7 +4103,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let path = temp_cookie("serve");
-            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
             let server = start_server(&chain, path).unwrap();
             let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
@@ -4348,7 +4188,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let path = temp_cookie("rpc-failures");
-            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
             let server = start_server(&chain, path).unwrap();
             let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
@@ -4426,7 +4268,9 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let path = temp_cookie("rpc-failure-err");
-            let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
             let server = start_server(&chain, path).unwrap();
             let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
@@ -4489,7 +4333,7 @@ mod tests {
     }
 
     fn stored_chain_with_two_blocks() -> (
-        crate::chain::Chain,
+        crate::chain_owner::test_support::TestChain,
         crate::storage::test_support::SharedSimStorage,
         crate::block::Block,
         Vec<u8>,
@@ -4625,13 +4469,20 @@ mod tests {
         assert_eq!(block_2.header, header_2);
         chain.connect_blocks(&checked_2, &[]).unwrap();
 
-        (chain, storage, block_1, raw_1, block_2, raw_2)
+        (
+            crate::chain_owner::test_support::TestChain::from_chain(chain),
+            storage,
+            block_1,
+            raw_1,
+            block_2,
+            raw_2,
+        )
     }
 
     #[test]
     fn getblock_reads_stored_blocks_and_handles_verbosity_and_errors() {
         let path = temp_cookie("getblock");
-        let (mut chain, storage, block_1, raw_1, block_2, raw_2) = stored_chain_with_two_blocks();
+        let (chain, storage, block_1, raw_1, block_2, raw_2) = stored_chain_with_two_blocks();
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -4793,12 +4644,7 @@ mod tests {
             time: block_2.header.time + 10,
             ..block_2.header
         });
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&[header_3]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+        chain.extend(&[header_3]);
         let hash_3 = crate::chain::hash_display(header_3.hash()).to_string();
         let unstored_err = call(&format!(
             r#"{{"jsonrpc":"2.0","id":5,"method":"getblock","params":["{hash_3}"]}}"#
@@ -4845,7 +4691,7 @@ mod tests {
             );
         }
 
-        chain.flush().unwrap();
+        chain.flush();
         storage
             .disk()
             .corrupt_bit(crate::storage::FileId::BlockSegment(0), 0, 0);
@@ -4903,7 +4749,7 @@ mod tests {
     #[test]
     fn getchaintips_and_getdifficulty_reflect_active_and_headers_only_tips() {
         let path = temp_cookie("tips");
-        let (mut chain, block_1) = chain_with_connected_block();
+        let (chain, block_1) = chain_with_connected_block();
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -4944,12 +4790,7 @@ mod tests {
             time: header_2.time + 10,
             ..header_2
         });
-        chain
-            .extend(
-                crate::fixtures::headers_batch(&[header_2, header_3]),
-                crate::fixtures::CLOCK,
-            )
-            .unwrap();
+        chain.extend(&[header_2, header_3]);
         let hash_3 = crate::chain::hash_display(header_3.hash()).to_string();
 
         let tips_ahead = call(r#"{"jsonrpc":"2.0","id":3,"method":"getchaintips","params":[]}"#);
@@ -4973,7 +4814,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert!((diff_ahead - crate::pow::difficulty(block_1.header.bits)).abs() < 1e-24);
-        assert_eq!(chain.view().tip_bits(), block_1.header.bits);
+        assert_eq!(chain.handle.snapshot().tip_bits(), block_1.header.bits);
 
         for method in ["getchaintips", "getdifficulty"] {
             let err = call(&format!(
@@ -4986,14 +4827,15 @@ mod tests {
     #[test]
     fn network_peer_uptime_and_help_methods_return_expected_shapes() {
         let path = temp_cookie("net");
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let peers_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::<super::PeerInfo>::new()));
         let peers_reader = std::rc::Rc::clone(&peers_cell);
         let started = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(42))
             .unwrap();
-        let server = super::Server::start(
-            chain.view(),
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
             path,
             started,
             move || peers_reader.borrow().clone(),
@@ -5564,7 +5406,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let now = crate::net::clock();
         let block_time = u32::try_from(now).unwrap();
-        let mut chain = crate::chain::Chain::open(
+        let chain = crate::chain::Chain::open(
             regtest,
             &dir,
             now,
@@ -5572,6 +5414,7 @@ mod tests {
         )
         .unwrap();
         let cookie = temp_cookie("blockchaininfo-disk");
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let server = start_server(&chain, cookie).unwrap();
         let auth = format!(
             "Basic {}",
@@ -5623,14 +5466,8 @@ mod tests {
                 rest: Vec::new(),
             }),
         };
-        chain
-            .extend(crate::fixtures::headers_batch(&[header]), now)
-            .unwrap();
-        let pos = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
-        let mut raw = Vec::new();
-        crate::serialize::Encode::encode(&block, &mut raw);
-        let checked = crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap();
-        chain.connect_blocks(&checked, &[]).unwrap();
+        chain.extend_at(&[header], now);
+        chain.connect_range(1, std::slice::from_ref(&block));
 
         let after = call(r#"{"jsonrpc":"2.0","id":2,"method":"getblockchaininfo","params":[]}"#);
         let after_obj = field(&after, "result");
@@ -5683,7 +5520,8 @@ mod tests {
     #[test]
     fn batch_response_size_limit_enforces_exact_boundary_aborts_early_and_rolls_back_stop() {
         let path = temp_cookie("batch-limit");
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let mut server = start_server(&chain, path).unwrap();
         server.peers = Box::new(|| {
             panic!("batch dispatched getconnectioncount after exceeding the byte limit")
@@ -5887,6 +5725,7 @@ mod tests {
         );
         chain.connect_blocks(&checked, &[]).unwrap();
 
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -5961,14 +5800,15 @@ mod tests {
 
     #[test]
     fn peer_info_exposes_stall_traffic_and_connection_type_and_warnings_reflect_peer_health() {
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let peers_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::<super::PeerInfo>::new()));
         let peers_reader = std::rc::Rc::clone(&peers_cell);
         let stale_tip_cell = std::rc::Rc::new(std::cell::Cell::new(false));
         let stale_tip_reader = std::rc::Rc::clone(&stale_tip_cell);
         let cookie = temp_cookie("peer-diagnostics");
-        let server = super::Server::start(
-            chain.view(),
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
             cookie,
             std::time::Instant::now(),
             move || peers_reader.borrow().clone(),
@@ -6357,6 +6197,7 @@ mod tests {
         let (block_1, _) = connect_regtest_block_1(&mut chain, regtest);
 
         let path = temp_cookie("drop-permit");
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
@@ -6481,8 +6322,9 @@ mod tests {
         let (block_1, raw_1) = connect_regtest_block_1(&mut chain, regtest);
 
         let path = temp_cookie("concurrent-metrics");
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let server = start_server(&chain, path).unwrap();
-        let metrics = crate::metrics::Metrics::new(&chain);
+        let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
         let auth = format!(
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())
@@ -6578,6 +6420,7 @@ mod tests {
         )
         .unwrap();
         let _ = connect_regtest_block_1(&mut posix_chain, regtest);
+        let posix_chain = crate::chain_owner::test_support::TestChain::from_chain(posix_chain);
         let posix_server = start_server(&posix_chain, temp_cookie("posix-bench")).unwrap();
         let posix_auth = format!(
             "Basic {}",
@@ -6662,7 +6505,6 @@ mod tests {
 
     #[test]
     fn getnetworkinfo_reports_live_proxy_and_onlynet_state() {
-        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let proxy_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9050));
         let onion_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9150));
 
@@ -6742,8 +6584,11 @@ mod tests {
                 super::ConnectionType::Manual,
                 None,
             );
-            let server = super::Server::start_with_proxy(
-                chain.view(),
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let server = super::Server::start_with_handle_and_proxy(
+                chain.handle.clone(),
                 cookie,
                 std::time::Instant::now(),
                 move || {
@@ -7073,6 +6918,7 @@ mod tests {
         let unknown_hash = "11".repeat(32);
 
         let cookie_off = temp_cookie("indexes-off");
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let server_off = start_server(&chain, cookie_off).unwrap();
         let auth_off = format!(
             "Basic {}",
@@ -7175,8 +7021,8 @@ mod tests {
             txindex: true,
         };
         let cookie_on = temp_cookie("indexes-on");
-        let server_on = super::Server::start_with_proxy(
-            chain.view(),
+        let server_on = super::Server::start_with_handle_and_proxy(
+            chain.handle.clone(),
             cookie_on,
             std::time::Instant::now(),
             Vec::new,
@@ -7219,8 +7065,10 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut runner = crate::index::IndexRunner::open(chain.view(), indexes).unwrap();
-            runner.run_all_to_height(1).await;
+            let mut runner = crate::index::IndexRunner::open_handle(chain.handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 1).await;
         });
 
         let synced_info =
@@ -7282,7 +7130,7 @@ mod tests {
         let filter_resp = call_on(&format!(
             r#"{{"jsonrpc":"2.0","id":12,"method":"getblockfilter","params":["{block1_hash}","basic"]}}"#
         ));
-        let stored_filter = chain.read_block_filter(1).unwrap().unwrap();
+        let stored_filter = chain.read_block_filter(1).unwrap();
         assert_eq!(
             field(field(&filter_resp, "result"), "filter").as_str(),
             Some(super::hex_lower(stored_filter.bytes()).as_str())
@@ -7543,41 +7391,208 @@ mod tests {
             "-1.00000001"
         );
         assert!(format!("{server_on:?}").contains("blockfilterindex: true"));
-        let header3 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-            prev: header2.hash(),
-            time: header2.time + 1,
-            ..header2
-        });
-        let step = chain
-            .prepare_extend(crate::fixtures::headers_batch(&[header3]), now)
-            .unwrap();
-        let crate::chain::ChainStep::Pending(token, commit) = step else {
-            panic!("persistent chain extend must yield a pending commit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn string_and_hash_param_helpers_handle_missing_null_and_wrong_types() {
+        let string_value = crate::json::Value::String(String::from("hello"));
+        let empty_value = crate::json::Value::String(String::new());
+        let null_value = crate::json::Value::Null;
+        let missing = |message: &str| super::RpcError::new(super::RPC_MISC_ERROR, message);
+        let invalid = |message: &str| super::RpcError::new(super::RPC_INVALID_PARAMETER, message);
+        let type_error = || {
+            super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            )
         };
-        for (method, params) in [
-            ("getindexinfo", String::from("[]")),
-            ("getblockfilter", format!(r#"["{block1_hash}"]"#)),
-            ("getrawtransaction", format!(r#"["{cb_txid}"]"#)),
+
+        assert_eq!(
+            super::require_str_param(None, "blockhash"),
+            Err(missing("Missing parameter: blockhash"))
+        );
+        assert_eq!(
+            super::require_str_param(Some(&null_value), "blockhash"),
+            Err(type_error())
+        );
+        for wrong in [
+            crate::json::Value::Bool(true),
+            crate::json::Value::unsigned(7),
+            crate::json::Value::Array(Vec::new()),
+            crate::json::Value::Object(Vec::new()),
         ] {
-            let response = call_on(&format!(
-                r#"{{"jsonrpc":"2.0","id":29,"method":"{method}","params":{params}}}"#
-            ));
+            assert_eq!(
+                super::require_str_param(Some(&wrong), "txid"),
+                Err(type_error())
+            );
+            assert_eq!(super::optional_str_param(Some(&wrong)), Err(type_error()));
+        }
+        assert_eq!(
+            super::require_str_param(Some(&string_value), "blockhash"),
+            Ok("hello")
+        );
+        assert_eq!(
+            super::require_str_param(Some(&empty_value), "blockhash"),
+            Ok("")
+        );
+
+        assert_eq!(super::optional_str_param(None), Ok(None));
+        assert_eq!(super::optional_str_param(Some(&null_value)), Ok(None));
+        assert_eq!(
+            super::optional_str_param(Some(&string_value)),
+            Ok(Some("hello"))
+        );
+        assert_eq!(super::optional_str_param(Some(&empty_value)), Ok(Some("")));
+
+        let valid_hash_value = crate::json::Value::String(format!("{}01", "00".repeat(31)));
+        let short_hash_value = crate::json::Value::String(String::from("abcd"));
+        let non_hex_value = crate::json::Value::String("g".repeat(64));
+        let mut valid_hash_bytes = [0_u8; 32];
+        valid_hash_bytes[0] = 1;
+
+        assert_eq!(
+            super::require_hash_param(None, "txid"),
+            Err(missing("Missing parameter: txid"))
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&null_value), "blockhash"),
+            Err(type_error())
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&short_hash_value), "txid"),
+            Err(invalid("txid must be of length 64 (not 4)"))
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&non_hex_value), "blockhash"),
+            Err(invalid("blockhash must be hexadecimal string"))
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&valid_hash_value), "blockhash"),
+            Ok(bitcoin_hashes::sha256d::Hash::from_byte_array(
+                valid_hash_bytes
+            ))
+        );
+    }
+
+    #[test]
+    fn rpc_handlers_return_exact_param_errors_and_block_header_help_text() {
+        let path = temp_cookie("param_helpers");
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, path).unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let error_cases = [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"getblock","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":2,"method":"getblock","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"getblock","params":[123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":4,"method":"getblockheader","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":5,"method":"getblockheader","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":6,"method":"getblockheader","params":[false]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"getindexinfo","params":[42]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":8,"method":"getblockfilter","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"getblockfilter","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":10,"method":"getblockfilter","params":["0000000000000000000000000000000000000000000000000000000000000001",123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":11,"method":"getrawtransaction","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: txid",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":12,"method":"getrawtransaction","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":13,"method":"getrawtransaction","params":["0000000000000000000000000000000000000000000000000000000000000001",false,123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":14,"method":"help","params":[123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+        ];
+        for (request, expected_code, expected_message) in error_cases {
+            let response = call(request);
             let error = field(&response, "error");
             assert_eq!(
                 field(error, "code").as_i64(),
-                Some(super::RPC_INTERNAL_ERROR)
+                Some(expected_code),
+                "{request}"
             );
             assert_eq!(
                 field(error, "message").as_str(),
-                Some("Storage commit in flight")
+                Some(expected_message),
+                "{request}"
             );
         }
-        chain.finish_header_commit(token, commit.run()).unwrap();
-        assert_eq!(
-            call_on(r#"{"jsonrpc":"2.0","id":8,"method":"getindexinfo"}"#),
-            synced_info
-        );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        for (request, expected_digest) in [
+            (
+                r#"{"jsonrpc":"2.0","id":15,"method":"help","params":["getblock"]}"#,
+                "6c644ee95098877d307310587f48f826e84b0c046207a2d6c6b67776166161a6",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":16,"method":"help","params":["getblockheader"]}"#,
+                "b57779d133cb77e7bcfb29809444fb08abaa1d5ca6f145e44896adcfae0ffd22",
+            ),
+        ] {
+            let response = call(request);
+            let help_text = field(&response, "result").as_str().unwrap();
+            let digest = bitcoin_hashes::sha256::Hash::hash(help_text.as_bytes());
+            assert_eq!(
+                super::hex_lower(digest.as_byte_array()),
+                expected_digest,
+                "{help_text}"
+            );
+        }
     }
 }
