@@ -175,7 +175,7 @@ impl From<crate::index::IndexError> for ReadIndexError {
 #[derive(Debug)]
 pub(crate) struct IndexedTransaction {
     pub(crate) stored: crate::index::StoredTransaction,
-    pub(crate) transaction: crate::transaction::Transaction,
+    pub(crate) transaction: crate::transaction::HashedTransaction,
     pub(crate) block_time: u32,
     pub(crate) confirmations: std::num::NonZeroU64,
 }
@@ -4946,7 +4946,8 @@ pub(crate) fn resolve_and_verify_tx_candidates(
                 },
             ));
         }
-        if tx.txid() == target_txid {
+        let transaction = crate::transaction::HashedTransaction::new(tx);
+        if transaction.txid() == target_txid {
             return Ok(Some(IndexedTransaction {
                 stored: crate::index::StoredTransaction {
                     txid: target_txid,
@@ -4954,7 +4955,7 @@ pub(crate) fn resolve_and_verify_tx_candidates(
                     block_height: candidate.height,
                     bytes: raw_tx,
                 },
-                transaction: tx,
+                transaction,
                 confirmations: candidate.confirmations,
                 block_time: candidate.block_time,
             }));

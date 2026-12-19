@@ -2049,10 +2049,11 @@ struct TransactionLocation {
 }
 
 fn transaction_json(
-    tx: &crate::transaction::Transaction,
+    hashed: &crate::transaction::HashedTransaction,
     raw_tx: &[u8],
     location: TransactionLocation,
 ) -> crate::json::Value {
+    let tx = hashed.transaction();
     let size = raw_tx.len();
     assert_eq!(tx.size_with_witness(), size);
     assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
@@ -2140,11 +2141,11 @@ fn transaction_json(
     let mut fields = vec![
         (
             String::from("txid"),
-            crate::json::Value::String(crate::chain::hash_display(tx.txid()).to_string()),
+            crate::json::Value::String(crate::chain::hash_display(hashed.txid()).to_string()),
         ),
         (
             String::from("hash"),
-            crate::json::Value::String(crate::chain::hash_display(tx.wtxid()).to_string()),
+            crate::json::Value::String(crate::chain::hash_display(hashed.wtxid()).to_string()),
         ),
         (
             String::from("version"),
@@ -2215,45 +2216,50 @@ fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcErro
     }
 }
 
-fn execute_get_raw_transaction(
-    plan: crate::chain::BlockReadPlan,
+fn execute_get_raw_transaction_bytes(
+    raw_block: &[u8],
+    info: &crate::chain::HeaderInfo,
     txid: bitcoin_hashes::sha256d::Hash,
     verbosity: Verbosity,
 ) -> Result<crate::json::Value, RpcError> {
-    let raw_block = plan.read_raw().map_err(read_stored_block_error)?;
-    let info = plan.info();
-    let Some(block) = crate::block::Block::decode_exact(&raw_block) else {
-        return Err(RpcError::new(
-            RPC_INTERNAL_ERROR,
-            "Block data could not be decoded",
-        ));
+    let raw_tx = match crate::block::Block::find_raw_transaction(raw_block, txid) {
+        Ok(Some(raw_tx)) => raw_tx,
+        Ok(None) => {
+            return Err(RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "No such transaction found in the provided block.",
+            ));
+        }
+        Err(crate::block::RawBlockTransactionError::Decode) => {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data could not be decoded",
+            ));
+        }
+        Err(crate::block::RawBlockTransactionError::Empty) => {
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "Block data has no transactions",
+            ));
+        }
     };
-    let Some(transactions) = &block.transactions else {
-        return Err(RpcError::new(
-            RPC_INTERNAL_ERROR,
-            "Block data has no transactions",
-        ));
-    };
-    let Some(tx) = transactions
-        .iter()
-        .find(|candidate| candidate.txid() == txid)
-    else {
-        return Err(RpcError::new(
-            RPC_INVALID_ADDRESS_OR_KEY,
-            "No such transaction found in the provided block.",
-        ));
-    };
-    let mut raw_tx = Vec::with_capacity(tx.size_with_witness());
-    <crate::transaction::Transaction as crate::serialize::Encode>::encode(tx, &mut raw_tx);
     match verbosity {
-        Verbosity::Hex => Ok(crate::json::Value::String(hex_lower(&raw_tx))),
+        Verbosity::Hex => Ok(crate::json::Value::String(hex_lower(raw_tx))),
         Verbosity::Json => {
+            let mut tx_input = raw_tx;
+            let tx = <crate::transaction::Transaction as crate::serialize::Decode>::decode(
+                &mut tx_input,
+            )
+            .expect("validated raw transaction span decodes");
+            assert!(tx_input.is_empty());
+            let hashed = crate::transaction::HashedTransaction::new(tx);
+            assert_eq!(hashed.txid(), txid);
             let crate::chain::HeaderStatus::Connected { confirmations, .. } = info.status else {
                 unreachable!("block_read_plan only returns connected blocks");
             };
             Ok(transaction_json(
-                tx,
-                &raw_tx,
+                &hashed,
+                raw_tx,
                 TransactionLocation {
                     source: TransactionSource::Explicit,
                     hash: info.hash,
@@ -2263,6 +2269,15 @@ fn execute_get_raw_transaction(
             ))
         }
     }
+}
+
+fn execute_get_raw_transaction(
+    plan: crate::chain::BlockReadPlan,
+    txid: bitcoin_hashes::sha256d::Hash,
+    verbosity: Verbosity,
+) -> Result<crate::json::Value, RpcError> {
+    let raw_block = plan.read_raw().map_err(read_stored_block_error)?;
+    execute_get_raw_transaction_bytes(&raw_block, &plan.info(), txid, verbosity)
 }
 
 fn execute_get_block(
@@ -7372,7 +7387,7 @@ mod tests {
             &mut regular_raw,
         );
         let regular_json = super::transaction_json(
-            &regular_tx,
+            &crate::transaction::HashedTransaction::new(regular_tx),
             &regular_raw,
             super::TransactionLocation {
                 source: super::TransactionSource::Indexed,
@@ -8069,6 +8084,256 @@ mod tests {
                 .await;
             owner.shutdown().await.unwrap();
         });
+    }
+
+    #[test]
+    fn execute_get_raw_transaction_streams_spans_and_matches_decode_exact_output() {
+        let header = crate::chainparams::Network::Regtest.genesis();
+        let coinbase = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: vec![0x01, 0x01],
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let legacy = crate::transaction::Transaction::new(
+            1,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: coinbase.txid(),
+                        vout: 0,
+                    },
+                    script_sig: vec![0x01, 0x51],
+                    sequence: 0xffff_fffe,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::hash(b"prev"),
+                        vout: 1,
+                    },
+                    script_sig: vec![0x52],
+                    sequence: 0xffff_ffff,
+                    witness: crate::transaction::Witness::default(),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            10,
+        )
+        .unwrap();
+        let mut witness_bytes = Vec::new();
+        crate::serialize::write_compact_size(&mut witness_bytes, 2);
+        crate::serialize::write_string(&mut witness_bytes, &[0xde, 0xad]);
+        crate::serialize::write_string(&mut witness_bytes, &[0xbe, 0xef]);
+        let mut witness_slice = witness_bytes.as_slice();
+        let witness =
+            <crate::transaction::Witness as crate::serialize::Decode>::decode(&mut witness_slice)
+                .unwrap();
+        let segwit = crate::transaction::Transaction::new(
+            2,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: legacy.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_fffd,
+                    witness: crate::transaction::Witness::default(),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: coinbase.txid(),
+                        vout: 0,
+                    },
+                    script_sig: vec![0x01, 0xaa],
+                    sequence: 0xffff_fffe,
+                    witness,
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: 500,
+                script_pubkey: vec![0x00, 0x14, 0x11, 0x22],
+            }],
+            42,
+        )
+        .unwrap();
+
+        let txs = [coinbase, legacy, segwit];
+        let mut raw_block = Vec::new();
+        <crate::block::BlockHeader as crate::serialize::Encode>::encode(&header, &mut raw_block);
+        crate::serialize::write_compact_size(&mut raw_block, txs.len());
+        for tx in &txs {
+            <crate::transaction::Transaction as crate::serialize::Encode>::encode(
+                tx,
+                &mut raw_block,
+            );
+        }
+
+        let confirmations = std::num::NonZeroU64::new(5).unwrap();
+        let info = crate::chain::HeaderInfo {
+            header,
+            hash: header.hash(),
+            status: crate::chain::HeaderStatus::Connected {
+                confirmations,
+                tx_count: std::num::NonZeroU32::new(3).unwrap(),
+                next_hash: None,
+            },
+            height: 1,
+            median_time: header.time,
+            target: [0xff; 32],
+            chain_work: crate::pow::Work::ZERO,
+            prev_hash: Some(header.prev),
+        };
+
+        for tx in &txs {
+            let txid = tx.txid();
+            let mut expected_raw = Vec::new();
+            <crate::transaction::Transaction as crate::serialize::Encode>::encode(
+                tx,
+                &mut expected_raw,
+            );
+
+            let hex_val = super::execute_get_raw_transaction_bytes(
+                &raw_block,
+                &info,
+                txid,
+                super::Verbosity::Hex,
+            )
+            .unwrap();
+            assert_eq!(
+                hex_val.as_str(),
+                Some(super::hex_lower(&expected_raw).as_str())
+            );
+
+            let json_val = super::execute_get_raw_transaction_bytes(
+                &raw_block,
+                &info,
+                txid,
+                super::Verbosity::Json,
+            )
+            .unwrap();
+            let expected_json = super::transaction_json(
+                &crate::transaction::HashedTransaction::new(tx.clone()),
+                &expected_raw,
+                super::TransactionLocation {
+                    source: super::TransactionSource::Explicit,
+                    hash: info.hash,
+                    time: info.header.time,
+                    confirmations,
+                },
+            );
+            assert_eq!(json_val.to_json(), expected_json.to_json());
+            assert_eq!(field(&json_val, "in_active_chain").as_bool(), Some(true));
+            assert_eq!(
+                field(&json_val, "txid").as_str(),
+                Some(crate::chain::hash_display(txid).to_string().as_str())
+            );
+            assert_eq!(
+                field(&json_val, "hash").as_str(),
+                Some(crate::chain::hash_display(tx.wtxid()).to_string().as_str())
+            );
+        }
+
+        let missing = bitcoin_hashes::sha256d::Hash::hash(b"not-in-block");
+        let missing_err = super::execute_get_raw_transaction_bytes(
+            &raw_block,
+            &info,
+            missing,
+            super::Verbosity::Hex,
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.code, super::RPC_INVALID_ADDRESS_OR_KEY);
+        assert_eq!(
+            missing_err.message,
+            "No such transaction found in the provided block."
+        );
+
+        let mut empty_block = Vec::new();
+        <crate::block::BlockHeader as crate::serialize::Encode>::encode(&header, &mut empty_block);
+        crate::serialize::write_compact_size(&mut empty_block, 0);
+        let empty_err = super::execute_get_raw_transaction_bytes(
+            &empty_block,
+            &info,
+            missing,
+            super::Verbosity::Hex,
+        )
+        .unwrap_err();
+        assert_eq!(empty_err.code, super::RPC_INTERNAL_ERROR);
+        assert_eq!(empty_err.message, "Block data has no transactions");
+
+        let mut with_trailing = raw_block.clone();
+        with_trailing.push(0x00);
+        let trailing_err = super::execute_get_raw_transaction_bytes(
+            &with_trailing,
+            &info,
+            txs[0].txid(),
+            super::Verbosity::Hex,
+        )
+        .unwrap_err();
+        assert_eq!(trailing_err.code, super::RPC_INTERNAL_ERROR);
+        assert_eq!(trailing_err.message, "Block data could not be decoded");
+
+        let mut invalid_flags_block = Vec::new();
+        <crate::block::BlockHeader as crate::serialize::Encode>::encode(
+            &header,
+            &mut invalid_flags_block,
+        );
+        crate::serialize::write_compact_size(&mut invalid_flags_block, 1);
+        invalid_flags_block.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01]);
+        invalid_flags_block.extend_from_slice(&[0xaa; 32]);
+        invalid_flags_block
+            .extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+        invalid_flags_block
+            .extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        invalid_flags_block.extend_from_slice(&[0x01, 0x01, 0xaa, 0x00, 0x00, 0x00, 0x00]);
+        let invalid_flags_err = super::execute_get_raw_transaction_bytes(
+            &invalid_flags_block,
+            &info,
+            missing,
+            super::Verbosity::Hex,
+        )
+        .unwrap_err();
+        assert_eq!(invalid_flags_err.code, super::RPC_INTERNAL_ERROR);
+        assert_eq!(invalid_flags_err.message, "Block data could not be decoded");
+
+        let mut superfluous_witness_block = Vec::new();
+        <crate::block::BlockHeader as crate::serialize::Encode>::encode(
+            &header,
+            &mut superfluous_witness_block,
+        );
+        crate::serialize::write_compact_size(&mut superfluous_witness_block, 1);
+        superfluous_witness_block.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01]);
+        superfluous_witness_block.extend_from_slice(&[0xaa; 32]);
+        superfluous_witness_block
+            .extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff]);
+        superfluous_witness_block
+            .extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        superfluous_witness_block.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]);
+        let superfluous_err = super::execute_get_raw_transaction_bytes(
+            &superfluous_witness_block,
+            &info,
+            missing,
+            super::Verbosity::Hex,
+        )
+        .unwrap_err();
+        assert_eq!(superfluous_err.code, super::RPC_INTERNAL_ERROR);
+        assert_eq!(superfluous_err.message, "Block data could not be decoded");
     }
 
     #[test]
