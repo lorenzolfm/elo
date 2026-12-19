@@ -7738,7 +7738,10 @@ impl HeaderStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commit preparation threads fork height, kept and appended headers, new tip hash and work, and optional utxo checkpoint"
+    )]
     pub(crate) fn prepare_commit_with_utxo(
         &self,
         fork_height: usize,
@@ -11262,7 +11265,10 @@ impl TxIndexHeightMetaCursorCheck {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tx index metadata verification needs storage, file layout, chain identity, expected counts and digests, tail entries, and corruption reasons"
+)]
 fn verify_and_truncate_tx_index_meta_file(
     storage: &mut dyn Storage,
     file: FileId,

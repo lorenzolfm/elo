@@ -1144,7 +1144,6 @@ impl Chain {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn open_with_storage_work_min_nursery_and_progress<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1962,7 +1961,6 @@ impl ChainInner {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_storage_work_min_and_nursery<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
