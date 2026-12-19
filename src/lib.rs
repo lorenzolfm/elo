@@ -81,6 +81,7 @@ pub mod fuzz {
     pub use crate::config::fuzz::config_toml;
     pub use crate::grid::fuzz::grid;
     pub use crate::mempool::fuzz::mempool;
+    pub use crate::mempool_accept::fuzz::mempool_accept;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
     pub use crate::policy::fuzz::policy;

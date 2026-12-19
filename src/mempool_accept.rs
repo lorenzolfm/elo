@@ -1343,6 +1343,14 @@ pub(crate) mod support {
     }
 }
 
+#[cfg(fuzzing)]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    pub fn mempool_accept(data: &[u8]) {
+        super::support::mempool_accept(data);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::support::{self, OP_TRUE, chain_at, coin, core_chain, witness, witness_script_hash};
@@ -1686,6 +1694,18 @@ mod tests {
                 1 => data[1] = 0x10,
                 _ => {}
             }
+            outcomes.extend(support::mempool_accept(&data));
+        }
+        assert!(outcomes.iter().eq(&OUTCOMES), "{outcomes:?}");
+    }
+
+    #[cfg(fuzzing)]
+    #[test]
+    fn fuzz_seeds_agree_with_the_model() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/mempool_accept");
+        let mut outcomes = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let data = std::fs::read(entry.unwrap().path()).unwrap();
             outcomes.extend(support::mempool_accept(&data));
         }
         assert!(outcomes.iter().eq(&OUTCOMES), "{outcomes:?}");
