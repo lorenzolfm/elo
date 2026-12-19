@@ -1807,8 +1807,6 @@ impl TxidLsm {
         build: impl FnOnce(
             &mut crate::grid::ExternalGrid,
             &mut dyn crate::storage::Storage,
-            &TxidManifest,
-            TxidLsmConfig,
             &mut TxidManifest,
             &mut Vec<crate::grid::BlockAddress>,
         ) -> Result<(), TxidError>,
@@ -1833,8 +1831,6 @@ impl TxidLsm {
             build(
                 &mut self.grid,
                 storage,
-                &self.manifest,
-                self.config,
                 &mut next_manifest,
                 &mut release_addresses,
             )?;
@@ -1886,9 +1882,10 @@ impl TxidLsm {
         storage: &mut dyn crate::storage::Storage,
         mut keys: Vec<TxidKey>,
     ) -> Result<PreparedTxidUpdate, TxidError> {
+        let config = self.config;
         self.prepare_update(
             storage,
-            |grid, storage, _manifest, config, next_manifest, release_addresses| {
+            |grid, storage, next_manifest, release_addresses| {
                 assert!(!keys.is_empty());
                 keys.sort_unstable();
                 keys.dedup();
@@ -1915,6 +1912,7 @@ impl TxidLsm {
                         break;
                     }
                 }
+                assert_ne!(next_manifest.table_count(), 0);
                 Ok(())
             },
         )
@@ -1927,17 +1925,15 @@ impl TxidLsm {
     ) -> Result<PreparedTxidUpdate, TxidError> {
         self.prepare_update(
             storage,
-            |grid, storage, manifest, _config, next_manifest, release_addresses| {
+            |grid, storage, next_manifest, release_addresses| {
                 assert!(target_tx_num <= TX_NUM_COUNT_MAX);
                 for level_index in 0..TXID_LSM_LEVELS {
-                    if manifest.levels[level_index]
-                        .iter()
-                        .all(|table| table.max_tx_num < target_tx_num)
-                    {
+                    let level = std::sync::Arc::clone(&next_manifest.levels[level_index]);
+                    if level.iter().all(|table| table.max_tx_num < target_tx_num) {
                         continue;
                     }
                     let mut next_level = Vec::new();
-                    for table in manifest.levels[level_index].iter() {
+                    for table in level.iter() {
                         if table.max_tx_num < target_tx_num {
                             next_level.push(std::sync::Arc::clone(table));
                         } else if table.min_tx_num >= target_tx_num {
