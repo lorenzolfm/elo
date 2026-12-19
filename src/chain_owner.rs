@@ -1650,7 +1650,7 @@ mod tests {
     const RESPONSIVENESS_NURSERY_BYTES: std::num::NonZeroUsize =
         std::num::NonZeroUsize::new(1024 * 1024).unwrap();
 
-    const METADATA_REPLIES_MEDIAN_MIN: usize = 4;
+    const REPLIES_MEDIAN_MIN: usize = 4;
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -1881,6 +1881,58 @@ mod tests {
         assert_eq!(run([Attempt::Stale, Attempt::Stale]), (Err(changed), 0));
     }
 
+    async fn assert_responsive_during_connects<F: Future<Output = String>>(
+        handle: &super::ChainHandle,
+        blocks: &[crate::block::Block],
+        label: &str,
+        mut request: impl FnMut() -> F,
+    ) {
+        let mut checked_blocks = Vec::with_capacity(blocks.len());
+        for (index, block) in blocks.iter().enumerate() {
+            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+            let position = handle.block_position(height).await.unwrap().unwrap();
+            checked_blocks.push(check_block_at(block, position));
+        }
+        let mut connects = std::collections::VecDeque::new();
+        for checked in checked_blocks {
+            let connect = handle
+                .start_call(|reply| super::ChainCommand::ConnectBlocks {
+                    first: Box::new(checked),
+                    rest: Vec::new(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            connects.push_back(connect);
+        }
+
+        let mut replies = vec![0_usize; blocks.len()];
+        while !connects.is_empty() {
+            let response = request().await;
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            while let Some(connect) = connects.front_mut() {
+                match connect.try_recv() {
+                    Ok(result) => {
+                        result.unwrap();
+                        connects.pop_front();
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
+                    Err(error) => panic!("chain owner dropped a connect: {error}"),
+                }
+            }
+            if !connects.is_empty() {
+                replies[blocks.len() - connects.len()] += 1;
+            }
+        }
+
+        replies.sort_unstable();
+        let median = replies[replies.len() / 2];
+        assert!(
+            median >= REPLIES_MEDIAN_MIN,
+            "{label} waited for block connects: sorted replies per connect {replies:?}"
+        );
+    }
+
     #[test]
     fn metrics_scrape_stays_responsive_during_disk_backed_connect_blocks() {
         let dir = temp_dir("metrics");
@@ -1909,105 +1961,25 @@ mod tests {
             let listener = crate::metrics::Metrics::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
 
-            let done = std::cell::Cell::new(false);
-            let latencies = std::cell::RefCell::new(Vec::new());
-
             let server = metrics.serve(listener);
             let mut server = std::pin::pin!(server);
-            {
-                let work = async {
-                    let connect_handle = handle.clone();
-                    let connector = async {
-                        for (index, block) in blocks.iter().enumerate() {
-                            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
-                            let pos = connect_handle
-                                .block_position(height)
-                                .await
-                                .unwrap()
-                                .unwrap();
-                            let checked = check_block_at(block, pos);
-                            connect_handle
-                                .connect_blocks(checked, Vec::new())
-                                .await
-                                .unwrap()
-                                .unwrap();
-                        }
-                        done.set(true);
-                    };
-                    let scraper = async {
-                        let mut interval =
-                            tokio::time::interval(std::time::Duration::from_millis(50));
-                        loop {
-                            interval.tick().await;
-                            let start = std::time::Instant::now();
-                            let response = tokio::time::timeout(
-                                std::time::Duration::from_millis(200),
-                                http_get(address, "/metrics"),
-                            )
-                            .await
-                            .unwrap();
-                            let elapsed = start.elapsed();
-                            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                            latencies.borrow_mut().push(elapsed);
-                            if done.get() {
-                                break;
-                            }
-                        }
-                    };
-                    let mut connector = std::pin::pin!(connector);
-                    let mut scraper = std::pin::pin!(scraper);
-                    let mut connector_done = false;
-                    let mut scraper_done = false;
-                    std::future::poll_fn(|cx| {
-                        if !connector_done && connector.as_mut().poll(cx).is_ready() {
-                            connector_done = true;
-                        }
-                        if !scraper_done && scraper.as_mut().poll(cx).is_ready() {
-                            scraper_done = true;
-                        }
-                        if connector_done && scraper_done {
-                            std::task::Poll::Ready(())
-                        } else {
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                };
-                let mut work = std::pin::pin!(work);
-                std::future::poll_fn(|cx| {
-                    if work.as_mut().poll(cx).is_ready() {
-                        return std::task::Poll::Ready(());
-                    }
-                    match server.as_mut().poll(cx) {
-                        std::task::Poll::Ready(never) => match never {},
-                        std::task::Poll::Pending => std::task::Poll::Pending,
-                    }
+            let work = async {
+                assert_responsive_during_connects(&handle, &blocks, "metrics scrapes", || {
+                    http_get(address, "/metrics")
                 })
                 .await;
-            }
-
-            let final_body = {
-                let mut fetch = std::pin::pin!(http_get(address, "/metrics"));
-                std::future::poll_fn(|cx| {
-                    if let std::task::Poll::Ready(body) = fetch.as_mut().poll(cx) {
-                        return std::task::Poll::Ready(body);
-                    }
-                    match server.as_mut().poll(cx) {
-                        std::task::Poll::Ready(never) => match never {},
-                        std::task::Poll::Pending => std::task::Poll::Pending,
-                    }
-                })
-                .await
+                http_get(address, "/metrics").await
             };
+            let mut work = std::pin::pin!(work);
+            let final_body = std::future::poll_fn(|cx| {
+                if let std::task::Poll::Ready(body) = work.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(body);
+                }
+                assert!(server.as_mut().poll(cx).is_pending());
+                std::task::Poll::Pending
+            })
+            .await;
 
-            let mut samples = latencies.into_inner();
-            assert!(!samples.is_empty());
-            samples.sort_unstable();
-            let p99 = samples[(samples.len() * 99) / 100];
-            assert!(
-                p99 < std::time::Duration::from_millis(50),
-                "metrics scrape p99 latency {p99:?} exceeded 50ms"
-            );
             assert_eq!(metric_value(&final_body, "elo_block_height"), 40);
             assert_batched_flushes(
                 metric_value(&final_body, "elo_utxo_flushes_total"),
@@ -2062,54 +2034,20 @@ mod tests {
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
             let auth = encode_base64(cookie.as_bytes());
 
-            let mut checked_blocks = Vec::with_capacity(blocks.len());
-            for (index, block) in blocks.iter().enumerate() {
-                let height = std::num::NonZeroUsize::new(index + 1).unwrap();
-                let position = handle.block_position(height).await.unwrap().unwrap();
-                checked_blocks.push(check_block_at(block, position));
-            }
-            let mut metadata_replies = vec![0_usize; blocks.len()];
-
             {
                 let server =
                     rpc_server.serve(rpc_listener, |_| Ok::<(), std::convert::Infallible>(()));
                 let work = async {
-                    let mut connects = std::collections::VecDeque::new();
-                    for checked in checked_blocks {
-                        let connect = handle
-                            .start_call(|reply| super::ChainCommand::ConnectBlocks {
-                                first: Box::new(checked),
-                                rest: Vec::new(),
-                                reply,
-                            })
-                            .await
-                            .unwrap();
-                        connects.push_back(connect);
-                    }
-
                     let mut bodies = [
                         r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
                         r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
                     ]
                     .into_iter()
                     .cycle();
-                    while !connects.is_empty() {
-                        let response = rpc_post(rpc_addr, &auth, bodies.next().unwrap()).await;
-                        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                        while let Some(connect) = connects.front_mut() {
-                            match connect.try_recv() {
-                                Ok(result) => {
-                                    result.unwrap();
-                                    connects.pop_front();
-                                }
-                                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
-                                Err(error) => panic!("chain owner dropped a connect: {error}"),
-                            }
-                        }
-                        if !connects.is_empty() {
-                            metadata_replies[blocks.len() - connects.len()] += 1;
-                        }
-                    }
+                    assert_responsive_during_connects(&handle, &blocks, "metadata RPCs", || {
+                        rpc_post(rpc_addr, &auth, bodies.next().unwrap())
+                    })
+                    .await;
 
                     let tip_hash = crate::chain::hash_display(blocks.last().unwrap().header.hash())
                         .to_string();
@@ -2134,12 +2072,6 @@ mod tests {
                 .await;
             }
 
-            metadata_replies.sort_unstable();
-            let median = metadata_replies[metadata_replies.len() / 2];
-            assert!(
-                median >= METADATA_REPLIES_MEDIAN_MIN,
-                "metadata RPCs waited for block connects: sorted replies per connect {metadata_replies:?}"
-            );
             assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
 
             owner.shutdown().await.unwrap();
