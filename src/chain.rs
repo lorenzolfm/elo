@@ -3014,11 +3014,9 @@ impl ChainInner {
             } else {
                 match fork_height.cmp(&committed_height) {
                     std::cmp::Ordering::Equal => {
-                        let bitset_reorg = if self.utxo.spent_bitset().is_none() {
-                            crate::utxo::BitsetReorg::Untracked
-                        } else if fork_height == 0 {
+                        let bitset_reorg = if fork_height == 0 {
                             crate::utxo::BitsetReorg::ResetToGenesis
-                        } else {
+                        } else if self.utxo.spent_bitset().is_some() {
                             let steps = self
                                 .read_disconnect_steps(current_height, fork_height)
                                 .map_err(ExtendError::Storage)?
@@ -3026,6 +3024,8 @@ impl ChainInner {
                                 .map(DisconnectStep::to_bitset_disconnect)
                                 .collect();
                             crate::utxo::BitsetReorg::Disconnect(steps)
+                        } else {
+                            crate::utxo::BitsetReorg::Untracked
                         };
                         let StoreState::Persistent(store) = &self.store else {
                             unreachable!("committed_height implies persistent store");

@@ -818,11 +818,7 @@ impl UtxoSet {
                 }
             }
             BitsetReorg::Untracked => {
-                if height == 0 {
-                    assert_eq!(best_block, self.network.genesis().hash());
-                    assert_eq!(coins_count, 0);
-                    assert_eq!(next_out_num, 0);
-                }
+                assert!(height >= 1);
                 assert!(spent_bitset.is_none());
             }
         }
@@ -7922,19 +7918,6 @@ mod tests {
             0,
             super::BitsetReorg::ResetToGenesis,
         );
-        assert!(forest_utxo.spent_bitset().is_none());
-
-        let _ = forest_utxo
-            .connect_block_with_storage(
-                Some(&storage),
-                &b1,
-                super::Bip30Check::Enforce,
-                |_| genesis.time,
-                &mut script_pool,
-            )
-            .unwrap();
-        forest_utxo.clear_forest_nursery();
-        forest_utxo.set_tip_after_reorg(0, genesis.hash(), 0, 0, super::BitsetReorg::Untracked);
         assert!(forest_utxo.spent_bitset().is_none());
     }
 }

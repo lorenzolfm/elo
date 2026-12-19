@@ -847,6 +847,7 @@ impl BitsetPage {
         let word = &mut self.words[local_bit / 64];
         assert_eq!(*word & mask, 0);
         *word |= mask;
+        assert!(self.is_spent(local_bit));
         match std::num::NonZeroU32::new(self.unspent_count.get() - 1) {
             Some(remaining) => {
                 self.unspent_count = remaining;
@@ -862,6 +863,7 @@ impl BitsetPage {
         let word = &mut self.words[local_bit / 64];
         assert_ne!(*word & mask, 0);
         *word &= !mask;
+        assert!(!self.is_spent(local_bit));
         let next = self
             .unspent_count
             .checked_add(1)
@@ -941,6 +943,7 @@ impl SpentBitset {
         self.len - self.unspent_count
     }
 
+    #[cfg(any(test, fuzzing))]
     pub fn is_spent(&self, out_num: u64) -> bool {
         assert!(out_num < self.len);
         let page_index = out_num / SPENT_BITSET_PAGE_BITS_U64;
@@ -952,23 +955,32 @@ impl SpentBitset {
         }
     }
 
+    fn mark_unspent_in_page(
+        pages: &mut std::collections::BTreeMap<u64, Box<BitsetPage>>,
+        page_index: u64,
+        local_bit: usize,
+    ) -> &mut BitsetPage {
+        match pages.entry(page_index) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let page = entry.into_mut();
+                page.mark_unspent(local_bit);
+                page
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(BitsetPage::with_single_unspent(local_bit))
+            }
+        }
+    }
+
     pub(crate) fn mark_unspent(&mut self, out_num: crate::utxo_forest::OutNum) {
         let index = out_num.get();
         assert!(index < self.len);
         let page_index = index / SPENT_BITSET_PAGE_BITS_U64;
         let local_bit =
             usize::try_from(index % SPENT_BITSET_PAGE_BITS_U64).expect("remainder fits in usize");
-        match self.pages.entry(page_index) {
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().mark_unspent(local_bit);
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(BitsetPage::with_single_unspent(local_bit));
-            }
-        }
+        SpentBitset::mark_unspent_in_page(&mut self.pages, page_index, local_bit);
         self.unspent_count += 1;
         assert!(self.unspent_count <= self.len);
-        debug_assert!(!self.is_spent(index));
     }
 
     pub(crate) fn mark_spent(&mut self, out_num: crate::utxo_forest::OutNum) {
@@ -989,7 +1001,6 @@ impl SpentBitset {
         }
         assert!(self.unspent_count >= 1);
         self.unspent_count -= 1;
-        debug_assert!(self.is_spent(index));
     }
 
     pub(crate) fn connect_block(
@@ -1002,42 +1013,25 @@ impl SpentBitset {
         assert_eq!(first_out_num, self.len);
         let next_len = block.end_out_num();
         self.len = next_len;
-        let mut iter = unspent_new.into_iter().peekable();
-        while let Some(first_in_page) = iter.next() {
-            let index = first_in_page.get();
+        let mut page_recent: Option<(u64, &mut BitsetPage)> = None;
+        for out_num in unspent_new {
+            let index = out_num.get();
             assert!(index >= first_out_num);
             assert!(index < self.len);
             let page_index = index / SPENT_BITSET_PAGE_BITS_U64;
             let local_bit = usize::try_from(index % SPENT_BITSET_PAGE_BITS_U64)
                 .expect("remainder fits in usize");
-            let page = match self.pages.entry(page_index) {
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    let page = entry.into_mut();
-                    page.mark_unspent(local_bit);
-                    page.as_mut()
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => entry
-                    .insert(BitsetPage::with_single_unspent(local_bit))
-                    .as_mut(),
+            let page = if let Some((page_index_recent, page)) = page_recent
+                && page_index_recent == page_index
+            {
+                page.mark_unspent(local_bit);
+                page
+            } else {
+                SpentBitset::mark_unspent_in_page(&mut self.pages, page_index, local_bit)
             };
-            debug_assert!(!page.is_spent(local_bit));
+            page_recent = Some((page_index, page));
             self.unspent_count += 1;
             assert!(self.unspent_count <= self.len);
-            while let Some(&next_out) = iter.peek() {
-                let next_index = next_out.get();
-                if next_index / SPENT_BITSET_PAGE_BITS_U64 != page_index {
-                    break;
-                }
-                let _ = iter.next();
-                assert!(next_index >= first_out_num);
-                assert!(next_index < self.len);
-                let next_local_bit = usize::try_from(next_index % SPENT_BITSET_PAGE_BITS_U64)
-                    .expect("remainder fits in usize");
-                page.mark_unspent(next_local_bit);
-                debug_assert!(!page.is_spent(next_local_bit));
-                self.unspent_count += 1;
-                assert!(self.unspent_count <= self.len);
-            }
         }
         for out_num in spent_prior {
             assert!(out_num.get() < first_out_num);
