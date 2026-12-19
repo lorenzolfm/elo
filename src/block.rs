@@ -439,6 +439,12 @@ pub enum CheckError {
     Invalid(BlockError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RawBlockTransactionError {
+    Decode,
+    Empty,
+}
+
 fn weight_from_base(base: usize, witness: usize) -> usize {
     assert!(base > BLOCK_HEADER_SIZE);
     assert!(matches!(witness, 0 | 4..));
@@ -480,6 +486,39 @@ impl Block {
         }
         assert_eq!(block.size_with_witness(), raw.len());
         Some(block)
+    }
+
+    pub(crate) fn find_raw_transaction(
+        raw_block: &[u8],
+        target: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<&[u8]>, RawBlockTransactionError> {
+        let mut input = raw_block;
+        if BlockHeader::decode(&mut input).is_err() {
+            return Err(RawBlockTransactionError::Decode);
+        }
+        let Ok(count) = crate::serialize::read_compact_size(&mut input) else {
+            return Err(RawBlockTransactionError::Decode);
+        };
+        if count == 0 {
+            return Err(if input.is_empty() {
+                RawBlockTransactionError::Empty
+            } else {
+                RawBlockTransactionError::Decode
+            });
+        }
+        let mut matched = None;
+        for _ in 0..count {
+            let Ok(span) = crate::transaction::scan_raw(&mut input) else {
+                return Err(RawBlockTransactionError::Decode);
+            };
+            if matched.is_none() && span.txid() == target {
+                matched = Some(span.raw());
+            }
+        }
+        if !input.is_empty() {
+            return Err(RawBlockTransactionError::Decode);
+        }
+        Ok(matched)
     }
 
     #[cfg(any(test, fuzzing))]
@@ -2016,5 +2055,74 @@ mod tests {
             .unwrap();
         assert_eq!(trailing_input, &trailing);
         assert_eq!(checked_trailing.raw(), encoded.as_slice());
+    }
+
+    #[test]
+    fn find_raw_transaction_matches_decode_exact_and_validates_wire_format() {
+        let raw = crate::fixtures::hex(crate::fixtures::REGTEST_BLOCK_103);
+        let block = super::Block::decode_exact(&raw).unwrap();
+        let txs = block.transactions.as_ref().unwrap();
+        for tx in txs.iter() {
+            let mut expected = Vec::new();
+            tx.encode(&mut expected);
+            let found = super::Block::find_raw_transaction(&raw, tx.txid())
+                .unwrap()
+                .unwrap();
+            assert_eq!(found, expected.as_slice());
+        }
+
+        let missing = bitcoin_hashes::sha256d::Hash::hash(b"missing");
+        assert_eq!(super::Block::find_raw_transaction(&raw, missing), Ok(None));
+
+        let mut empty_block = Vec::new();
+        block.header.encode(&mut empty_block);
+        crate::serialize::write_compact_size(&mut empty_block, 0);
+        assert_eq!(
+            super::Block::find_raw_transaction(&empty_block, missing),
+            Err(super::RawBlockTransactionError::Empty)
+        );
+        let mut empty_with_trailing = empty_block;
+        empty_with_trailing.push(0x00);
+        assert_eq!(
+            super::Block::find_raw_transaction(&empty_with_trailing, missing),
+            Err(super::RawBlockTransactionError::Decode)
+        );
+
+        let first_txid = txs.first.txid();
+        let mut with_trailing = raw.clone();
+        with_trailing.push(0x00);
+        assert_eq!(
+            super::Block::find_raw_transaction(&with_trailing, first_txid),
+            Err(super::RawBlockTransactionError::Decode)
+        );
+        assert_eq!(
+            super::Block::find_raw_transaction(&with_trailing, missing),
+            Err(super::RawBlockTransactionError::Decode)
+        );
+
+        assert_eq!(
+            super::Block::find_raw_transaction(&raw[..raw.len() - 1], first_txid),
+            Err(super::RawBlockTransactionError::Decode)
+        );
+        assert_eq!(
+            super::Block::find_raw_transaction(&raw[..super::BLOCK_HEADER_SIZE - 1], first_txid),
+            Err(super::RawBlockTransactionError::Decode)
+        );
+
+        let mut malformed_second = Vec::new();
+        block.header.encode(&mut malformed_second);
+        crate::serialize::write_compact_size(&mut malformed_second, 2);
+        txs.first.encode(&mut malformed_second);
+        malformed_second.extend_from_slice(&[
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x01, 0xaa, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert_eq!(
+            super::Block::find_raw_transaction(&malformed_second, first_txid),
+            Err(super::RawBlockTransactionError::Decode)
+        );
     }
 }
