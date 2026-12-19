@@ -1776,6 +1776,11 @@ mod tests {
             crate::index::IndexErrorKind::ChangedDuringRead,
         ));
 
+        let corrupt = crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid);
+        let failed = crate::index::IndexError::new(crate::index::IndexErrorKind::ReadTaskFailed);
+        assert!(corrupt.is_corrupt());
+        assert!(!failed.is_corrupt());
+
         assert_eq!(run([Attempt::Settled(Ok(7)), Attempt::Stale]), (Ok(7), 1));
         assert_eq!(
             run([Attempt::Settled(Err(not_found)), Attempt::Stale]),
@@ -2689,6 +2694,18 @@ mod tests {
                 handle.resolve_tx_candidates(epoch, candidates).await.unwrap(),
                 Ok(crate::chain::TxCandidatesResolution::Ready(resolved)) if resolved.len() == 1
             ));
+
+            let mut same_prefix = block1_txid.to_byte_array();
+            same_prefix[31] ^= 1;
+            let same_prefix = bitcoin_hashes::sha256d::Hash::from_byte_array(same_prefix);
+            assert!(matches!(
+                handle
+                    .read_indexed_transaction(same_prefix, (), std::convert::identity)
+                    .await
+                    .unwrap(),
+                Err(crate::chain::ReadIndexError::TransactionNotFound)
+            ));
+            assert_eq!(handle.read_block_filter(3).await.unwrap(), Ok(None));
 
             let metrics_enabled =
                 crate::metrics::Metrics::from_handle_with_indexes(&handle, index_config);

@@ -1031,37 +1031,19 @@ pub(crate) trait IndexRead: std::fmt::Debug + Send + Sync {
         byte_len: u32,
     ) -> Result<Vec<u8>, ReadBlockError>;
 
-    fn read_txid_grid_sectors(
-        &self,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError>;
-
-    fn read_txid_grid_aligned_bytes(
-        &self,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError>;
+    fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader>;
 }
 
 #[derive(Debug)]
-struct IndexTxidGridReader(IndexSectorReader);
+struct StorageTxidGridReader<T>(std::sync::Arc<T>);
 
-impl SectorReader for IndexTxidGridReader {
+impl<T: Storage> SectorReader for StorageTxidGridReader<T> {
     fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
-        self.0.read_txid_grid_sectors(start_sector, out)
-    }
-
-    fn read_aligned_bytes(
-        &self,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        self.0.read_txid_grid_aligned_bytes(start_sector, out)
+        self.0.read_sectors(FileId::TxidGrid, start_sector, out)
     }
 }
 
-impl<T: Storage> IndexRead for T {
+impl<T: Storage + 'static> IndexRead for T {
     fn read_sector(
         &self,
         file: FileId,
@@ -1080,20 +1062,8 @@ impl<T: Storage> IndexRead for T {
         read_payload_sectors(self, FileId::FilterSegment(segment), start_sector, byte_len)
     }
 
-    fn read_txid_grid_sectors(
-        &self,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        self.read_sectors(FileId::TxidGrid, start_sector, out)
-    }
-
-    fn read_txid_grid_aligned_bytes(
-        &self,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        self.read_aligned_bytes(FileId::TxidGrid, start_sector, out)
+    fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader> {
+        std::sync::Arc::new(StorageTxidGridReader(self))
     }
 }
 
@@ -1283,7 +1253,7 @@ impl BlockRead for PosixBlockSectorReader {
 #[derive(Debug)]
 struct PosixIndexSectorReader {
     dir: std::path::PathBuf,
-    txid_grid: PosixTxidGridReader,
+    txid_grid: std::sync::Arc<PosixTxidGridReader>,
 }
 
 impl IndexRead for PosixIndexSectorReader {
@@ -1325,20 +1295,8 @@ impl IndexRead for PosixIndexSectorReader {
         })
     }
 
-    fn read_txid_grid_sectors(
-        &self,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        self.txid_grid.read_sectors(start_sector, out)
-    }
-
-    fn read_txid_grid_aligned_bytes(
-        &self,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        self.txid_grid.read_aligned_bytes(start_sector, out)
+    fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader> {
+        self.txid_grid.clone()
     }
 }
 
@@ -2015,7 +1973,7 @@ impl PosixStorage {
         });
         let index_sector_reader = std::sync::Arc::new(PosixIndexSectorReader {
             dir: dir.to_path_buf(),
-            txid_grid: PosixTxidGridReader::new(dir.to_path_buf()),
+            txid_grid: std::sync::Arc::new(PosixTxidGridReader::new(dir.to_path_buf())),
         });
 
         Ok(PosixStorage {
@@ -7149,6 +7107,15 @@ pub(crate) enum TxCandidateLookupError {
     CorruptTxpos { tx_num: u64 },
 }
 
+fn txid_lookup_error(error: crate::txindex::TxidError) -> ReadBlockError {
+    match error {
+        crate::txindex::TxidError::Grid(crate::grid::GridError::Io(error)) => {
+            ReadBlockError::Io(error)
+        }
+        _ => ReadBlockError::Corrupt,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StoredTxIndexLookupPlan {
     prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
@@ -7176,11 +7143,10 @@ impl StoredTxIndexLookupPlan {
         let mut candidates = match &self.txid_lsm {
             Some(lsm) => lsm
                 .find_candidates(self.prefix)
+                .map_err(txid_lookup_error)
                 .map_err(|error| match error {
-                    crate::txindex::TxidError::Grid(crate::grid::GridError::Io(io)) => {
-                        TxCandidateLookupError::Io(io)
-                    }
-                    _ => TxCandidateLookupError::CorruptTxid,
+                    ReadBlockError::Io(error) => TxCandidateLookupError::Io(error),
+                    ReadBlockError::Corrupt => TxCandidateLookupError::CorruptTxid,
                 })?,
             None => Vec::new(),
         };
@@ -11623,9 +11589,7 @@ impl HeaderStore {
         let txid_lsm = match &self.txid_lsm {
             Some(lsm) => {
                 assert!(!lsm.needs_recovery());
-                let grid_reader = std::sync::Arc::new(IndexTxidGridReader(reader.clone()))
-                    as std::sync::Arc<dyn SectorReader>;
-                Some(lsm.read_plan(grid_reader))
+                Some(lsm.read_plan(reader.clone().txid_grid()))
             }
             None => None,
         };
@@ -11657,12 +11621,7 @@ impl HeaderStore {
             Some(lsm) => {
                 assert!(!lsm.needs_recovery());
                 lsm.find_candidates(self.storage.as_ref(), prefix)
-                    .map_err(|error| match error {
-                        crate::txindex::TxidError::Grid(crate::grid::GridError::Io(io)) => {
-                            ReadBlockError::Io(io)
-                        }
-                        _ => ReadBlockError::Corrupt,
-                    })?
+                    .map_err(txid_lookup_error)?
             }
             None => Vec::new(),
         };
@@ -20878,6 +20837,14 @@ mod tests {
                 .collect();
             store.append_filters(&filter_records).unwrap();
             store.flush_filters().unwrap();
+            for height in [0, super::FILTER_METAS_PER_SECTOR, filters_count - 1] {
+                let filter = store
+                    .filter_read_plan(height)
+                    .read(*full_headers[height].hash().as_byte_array())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(filter.bytes, filter_payloads[height]);
+            }
             drop(store);
             let mut disk = shared.disk().reboot();
             super::test_support::downgrade_sim_disk_to_v3(&mut disk, network);
@@ -23978,6 +23945,29 @@ mod tests {
                 .unwrap_err();
         assert_eq!(removed_err.kind(), std::io::ErrorKind::UnexpectedEof);
 
+        let removed_meta = super::BlockMeta {
+            blk_segment: 2,
+            blk_sector: 0,
+            blk_len: 16,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: 1,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0; super::DIGEST_SIZE],
+            undo_digest: [0; super::DIGEST_SIZE],
+        };
+        assert_eq!(
+            super::Storage::block_sector_reader(&posix).read_block_part(&removed_meta, 0, 16),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            super::Storage::index_sector_reader(&posix).read_filter_payload(2, 0, 16),
+            Err(super::ReadBlockError::Corrupt)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -24549,12 +24539,61 @@ mod tests {
         drop(reopened);
 
         let verified_storage = super::PosixStorage::open(&dir).unwrap();
-        let (verified, _) =
+        let (mut verified, _) =
             super::HeaderStore::open_with_segment_limit(Box::new(verified_storage), network, 1024)
                 .unwrap();
         assert_eq!(verified.filter_count(), 40);
         assert_eq!(verified.txpos_count(), 40);
         assert_eq!(verified.txid_count(), 40);
+
+        let buffered_filters = [40usize, 41].map(|height| super::FilterRecord {
+            block_hash: hashes[height],
+            filter_hash: filter_hashes[height],
+            filter_header: filter_headers[height],
+            raw_filter: &filter_payloads[height],
+        });
+        verified.append_filters(&buffered_filters).unwrap();
+        assert_eq!(verified.persisted_filter_count(), 40);
+        for height in [39usize, 40, 41] {
+            let plan = verified.filter_read_plan(height);
+            let filter = plan.read(hashes[height]).unwrap().unwrap();
+            assert_eq!(filter.bytes, filter_payloads[height]);
+            assert!(plan.read(hashes[height + 1]).unwrap().is_none());
+        }
+
+        let buffered_txpos = [40usize, 41].map(|height| super::TxposBlockRecord {
+            block_hash: hashes[height],
+            positions: &pos_storage[height],
+        });
+        verified.append_txpos(&buffered_txpos).unwrap();
+        assert_eq!(verified.persisted_txpos_count(), 40);
+        for height in [39usize, 40, 41] {
+            let meta = verified.txpos_meta_read_plan(height).read().unwrap();
+            assert_eq!(meta.block_hash, hashes[height]);
+        }
+
+        let grid_bytes =
+            super::Storage::file_bytes(verified.storage(), super::FileId::TxidGrid).unwrap();
+        let grid_sector_count = usize::try_from(grid_bytes).unwrap() / super::SECTOR_SIZE;
+        let mut expected_grid = vec![super::Sector::ZERO; grid_sector_count];
+        super::Storage::read_sectors(
+            verified.storage(),
+            super::FileId::TxidGrid,
+            0,
+            &mut expected_grid,
+        )
+        .unwrap();
+        assert!(
+            expected_grid
+                .iter()
+                .any(|sector| *sector != super::Sector::ZERO)
+        );
+        let mut plan_grid = vec![super::Sector::ZERO; grid_sector_count];
+        super::Storage::index_sector_reader(verified.storage())
+            .txid_grid()
+            .read_sectors(0, &mut plan_grid)
+            .unwrap();
+        assert!(plan_grid == expected_grid);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
